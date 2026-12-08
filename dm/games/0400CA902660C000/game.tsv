@@ -1,0 +1,36 @@
+# Devil May Cry 5 (Switch 2), Capcom's RE Engine on SDK 21.4.3 and NVN2.
+
+# ---- Identity ----
+title_id	0400CA902660C000
+program_id	0400CA902660C000
+
+# ---- App ----
+name	Devil May Cry 5
+ipa	DevilMayCry5.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.1.0	main=bf763b253eea14c97b6c0d88cea6aaf8	subsdk2=5e5107c33c2dbda3f55deb1e455e33ec	sdk=1352b5ec49905e356da6c711ff55d9a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# main uses the Nintendo movie library in subsdk2. The host supplies the imports it needs from subsdk0 and subsdk1.
+modules	main subsdk2 sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 38.61 GiB into the alias region. Keep 640 MiB outside it for the original layout.
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Devil May Cry 5 shaders
+
+# ---- Graphics ----
+depth_mode	zero

@@ -19,13 +19,13 @@ private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
 enum PrewarmUpload {
     static let setting = "prewarm.upload"
     static let label = "Contribute prewarm lists automatically"
-    static let detail = "Sends pso_user.tsv, the game title ID, and version to the nxnative inbox."
-    static let filteredHeader = "# prewarm-filtered-v1"
+    static let detail = "Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox."
+    static let filteredHeader = "# prewarm-filtered-v2"
     private static let receipt = "prewarm.uploadedDigest"
     private static let maxBytes = 32 * 1024 * 1024
     private static let queue = DispatchQueue(label: "nxnative.prewarm-upload", qos: .utility)
     private static let session = URLSession(configuration: .ephemeral, delegate: PrewarmUploadDelegate(), delegateQueue: nil)
-    private static var task: URLSessionUploadTask?
+    private static var task: URLSessionTask?
     private static var inFlight = false
     private static let row = #/S\t[0-9a-f]{16}_b\t[0-7]|C\t[0-9a-f]{16}_b|G\t[0-9a-f]{16}\t[0-9a-f]{16}|(?:R\t|M\t(?:-|[0-9a-f]{16}_b)\t)(?:[0-9a-f]{864}|[0-9a-f]{880}|[0-9a-f]{1008}|[0-9a-f]{1024})/#
 
@@ -41,6 +41,13 @@ enum PrewarmUpload {
         let payloadSHA: String
     }
 
+    enum DiffResult: Equatable {
+        case added(Data)
+        case upToDate
+        case invalidManifest
+    }
+
+    typealias ManifestTransport = (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
     typealias UploadTransport = (URLRequest, Data, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
 
     private static var destination: URL? {
@@ -77,12 +84,13 @@ enum PrewarmUpload {
     }
 
     static func schedule() {
-        guard enabled, let destination, let shaderMap = bundledShaderMap,
+        guard enabled, let destination, let manifestURL = PrewarmManifestUpdate.sourceURL,
+              let shaderMap = bundledShaderMap,
               let save = getenv("DM_SAVE").map({ String(cString: $0) }) else { return }
         let file = URL(fileURLWithPath: save).deletingLastPathComponent().appendingPathComponent("pso_user.tsv")
         if let override = getenv("DM_PSO_USER"), !String(cString: override).isEmpty,
            URL(fileURLWithPath: String(cString: override)).standardizedFileURL != file.standardizedFileURL { return }
-        queue.async { send(file: file, to: destination, shaderMap: shaderMap) }
+        queue.async { send(file: file, to: destination, shaderMap: shaderMap, manifestURL: manifestURL) }
     }
 
     private static func loadShaderMap(data: Data) -> [String: String]? {
@@ -218,11 +226,63 @@ enum PrewarmUpload {
         return snapshot(captureData: rawCapture, shaderMapData: rawMap)
     }
 
-    static func send(file: URL, to destination: URL, shaderMap: URL, defaults: UserDefaults = .standard,
-                     isEnabled: () -> Bool = { enabled },
+    private static func canonicalRowDigest(_ bytes: UnsafeBufferPointer<UInt8>) -> SHA256Digest {
+        var end = bytes.count
+        // R/M hex keys zero-extend older shorter pso_skey structs (864/880/1008 -> 1024 hex chars).
+        if end > 2, bytes[0] == 0x52 || bytes[0] == 0x4d {
+            while end > 2 && bytes[end - 1] == 0x30 { end -= 1 }
+        }
+        return SHA256.hash(data: UnsafeRawBufferPointer(start: bytes.baseAddress, count: end))
+    }
+
+    private static func canonicalRowDigest(_ line: Substring) -> SHA256Digest {
+        if let digest = line.utf8.withContiguousStorageIfAvailable({ canonicalRowDigest($0) }) {
+            return digest
+        }
+        let copy = Array(line.utf8)
+        return copy.withUnsafeBufferPointer { canonicalRowDigest($0) }
+    }
+
+    static func subtractManifest(from filteredData: Data, manifestGz: Data?,
+                                 maxCompressed: Int = PrewarmManifestUpdate.maxCompressedBytes,
+                                 maxInflated: Int = PrewarmManifestUpdate.maxInflatedBytes) -> DiffResult {
+        guard let text = String(data: filteredData, encoding: .ascii),
+              text.hasPrefix(filteredHeader + "\n"), text.hasSuffix("\n") else { return .upToDate }
+        let rawLines = text.dropFirst(filteredHeader.count + 1).dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        var candidates: [(line: Substring, digest: SHA256Digest)] = []
+        candidates.reserveCapacity(rawLines.count)
+        var remaining = Set<SHA256Digest>()
+        remaining.reserveCapacity(rawLines.count)
+        for line in rawLines where !line.isEmpty {
+            let digest = canonicalRowDigest(line)
+            if remaining.insert(digest).inserted {
+                candidates.append((line, digest))
+            }
+        }
+        guard !candidates.isEmpty else { return .upToDate }
+        if let manifestGz {
+            let scanned = PrewarmManifestUpdate.scanValidated(manifestGz, maxCompressed: maxCompressed, maxInflated: maxInflated) { row in
+                guard !row.isEmpty else { return }
+                let b0 = row[0]
+                if b0 == 0x52 || b0 == 0x43 || b0 == 0x4d || b0 == 0x47 {
+                    remaining.remove(canonicalRowDigest(row))
+                }
+            }
+            guard scanned != nil else { return .invalidManifest }
+        }
+        let added = candidates.compactMap { remaining.contains($0.digest) ? $0.line : nil }
+        guard !added.isEmpty else { return .upToDate }
+        return .added(Data((filteredHeader + "\n" + added.joined(separator: "\n") + "\n").utf8))
+    }
+
+    static func send(file: URL, to destination: URL, shaderMap: URL,
+                     manifestURL: URL? = PrewarmManifestUpdate.sourceURL,
+                     defaults: UserDefaults = .standard,
+                     isEnabled: @escaping () -> Bool = { enabled },
                      filter: (Data, Data) -> Data? = { snapshot(captureData: $0, shaderMapData: $1) },
+                     manifestTransport: ManifestTransport? = nil,
                      transport: UploadTransport? = nil) {
-        guard !inFlight, task == nil, isEnabled(),
+        guard !inFlight, task == nil, isEnabled(), let manifestURL,
               let rawCapture = readCaptureFile(file),
               let rawMap = try? Data(contentsOf: shaderMap) else { return }
         let destKey = destination.absoluteString
@@ -236,32 +296,81 @@ enum PrewarmUpload {
            stored.filterVersion == filteredHeader {
             return
         }
-        guard let data = filter(rawCapture, rawMap), !data.isEmpty, data.count <= maxBytes else { return }
-        let digest = sha256Hex(data)
-        if let stored, stored.destination == destKey, stored.payloadSHA == digest {
-            saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
-                                      filterVersion: filteredHeader, payloadSHA: digest), to: defaults)
-            return
-        }
+        guard let filtered = filter(rawCapture, rawMap), !filtered.isEmpty, filtered.count <= maxBytes else { return }
         guard isEnabled() else { return }
-        var request = URLRequest(url: destination, timeoutInterval: 60)
-        request.httpMethod = "POST"
-        request.setValue("text/tab-separated-values", forHTTPHeaderField: "Content-Type")
-        let complete: (Data?, URLResponse?, Error?) -> Void = { body, response, error in
-            inFlight = false
+
+        var manifestRequest = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        manifestRequest.httpMethod = "GET"
+
+        let finishManifest: (Data?, URLResponse?, Error?) -> Void = { body, response, error in
             task = nil
-            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
-               let body, (try? JSONDecoder().decode(Receipt.self, from: body))?.sha256 == digest {
+            var startedUpload = false
+            defer {
+                if !startedUpload {
+                    inFlight = false
+                    task = nil
+                }
+            }
+            guard error == nil, let http = response as? HTTPURLResponse, isEnabled() else { return }
+            let manifestGz: Data?
+            switch http.statusCode {
+            case 200:
+                guard let body else { return }
+                manifestGz = body
+            case 404:
+                manifestGz = nil
+            default:
+                return
+            }
+            let data: Data
+            switch subtractManifest(from: filtered, manifestGz: manifestGz) {
+            case .invalidManifest:
+                return
+            case .upToDate:
+                saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
+                                          filterVersion: filteredHeader, payloadSHA: ""), to: defaults)
+                return
+            case .added(let payload):
+                guard !payload.isEmpty, payload.count <= maxBytes else { return }
+                data = payload
+            }
+            let digest = sha256Hex(data)
+            if let stored, stored.destination == destKey, stored.payloadSHA == digest {
                 saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
                                           filterVersion: filteredHeader, payloadSHA: digest), to: defaults)
+                return
+            }
+            guard isEnabled() else { return }
+            var request = URLRequest(url: destination, timeoutInterval: 60)
+            request.httpMethod = "POST"
+            request.setValue("text/tab-separated-values", forHTTPHeaderField: "Content-Type")
+            let complete: (Data?, URLResponse?, Error?) -> Void = { body, response, error in
+                inFlight = false
+                task = nil
+                if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+                   let body, (try? JSONDecoder().decode(Receipt.self, from: body))?.sha256 == digest {
+                    saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
+                                              filterVersion: filteredHeader, payloadSHA: digest), to: defaults)
+                }
+            }
+            startedUpload = true
+            if let transport {
+                transport(request, data, complete)
+            } else {
+                let next = session.uploadTask(with: request, from: data) { body, response, error in
+                    queue.async { complete(body, response, error) }
+                }
+                task = next
+                next.resume()
             }
         }
+
         inFlight = true
-        if let transport {
-            transport(request, data, complete)
+        if let manifestTransport {
+            manifestTransport(manifestRequest, finishManifest)
         } else {
-            let next = session.uploadTask(with: request, from: data) { body, response, error in
-                queue.async { complete(body, response, error) }
+            let next = PrewarmManifestUpdate.session.dataTask(with: manifestRequest) { body, response, error in
+                queue.async { finishManifest(body, response, error) }
             }
             task = next
             next.resume()
@@ -318,7 +427,7 @@ enum PrewarmManifestUpdate {
     private static let etagKey = "prewarm.manifest.etag"
     private static let rowsKey = "prewarm.manifest.rows"
     private static let host = "raw.githubusercontent.com"
-    private static let session = URLSession(configuration: .ephemeral, delegate: PrewarmManifestDelegate(allowedHost: host), delegateQueue: nil)
+    fileprivate static let session = URLSession(configuration: .ephemeral, delegate: PrewarmManifestDelegate(allowedHost: host), delegateQueue: nil)
 
     static var titleID: String? {
         guard let title = Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String,
@@ -424,51 +533,123 @@ enum PrewarmManifestUpdate {
         return true
     }
 
-    /// Validate a downloaded gzipped manifest without allocating a full-file Swift String. Returns the count of R/C/M pipeline rows, or nil if invalid.
-    static func validate(_ gzData: Data, maxCompressed: Int = maxCompressedBytes, maxInflated: Int = maxInflatedBytes) -> Int? {
-        guard (1...maxCompressed).contains(gzData.count), let raw = gunzip(gzData, maxBytes: maxInflated) else { return nil }
-        return raw.withUnsafeBytes { buf -> Int? in
-            let s = buf.bindMemory(to: UInt8.self)
-            var pipelines = 0
-            var pos = 0
-            while pos < s.count {
-                var end = pos
-                while end < s.count && s[end] != 0x0a { end += 1 }
-                let len = end - pos
-                if len > 0 {
-                    let b0 = s[pos]
-                    if b0 == 0x23 {   // comment line (#): verify valid UTF-8
-                        guard String(bytes: s[pos..<end], encoding: .utf8) != nil else { return nil }
-                    } else {
-                        guard len >= 3, s[pos + 1] == 0x09 else { return nil }   // <kind><TAB>...
-                        switch b0 {
-                        case 0x52:   // R<TAB><hex>
-                            guard isHexRun(s, pos + 2, end) else { return nil }
-                            pipelines += 1
-                        case 0x43:   // C<TAB><key>_b
-                            guard isLib(s, pos + 2, end, allowSuffix: false) else { return nil }
-                            pipelines += 1
-                        case 0x4d:   // M<TAB>(-|<key>_b)<TAB><hex>
-                            var tab = pos + 2
-                            while tab < end && s[tab] != 0x09 { tab += 1 }
-                            guard tab < end else { return nil }
-                            let validTask = (tab == pos + 3 && s[pos + 2] == 0x2d) || isLib(s, pos + 2, tab, allowSuffix: false)
-                            guard validTask, isHexRun(s, tab + 1, end) else { return nil }
-                            pipelines += 1
-                        case 0x53:   // legacy S<TAB><key>_b[suffix]<TAB>[0-7]
-                            guard len >= 5, s[end - 2] == 0x09, s[end - 1] >= 0x30, s[end - 1] <= 0x37,
-                                  isLib(s, pos + 2, end - 2, allowSuffix: true) else { return nil }
-                        case 0x47:   // G<TAB><16hex><TAB><16hex>
-                            guard len == 35, s[pos + 18] == 0x09, isKey16(s, pos + 2), isKey16(s, pos + 19) else { return nil }
-                        default:
-                            return nil
-                        }
-                    }
-                }
-                pos = end < s.count ? end + 1 : s.count
-            }
-            return pipelines
+    private static func validateLine(_ s: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, pipelines: inout Int) -> Bool {
+        let len = end - start
+        if len == 0 { return true }
+        let b0 = s[start]
+        if b0 == 0x23 {   // comment line (#): verify valid UTF-8
+            return String(bytes: s[start..<end], encoding: .utf8) != nil
         }
+        guard len >= 3, s[start + 1] == 0x09 else { return false }   // <kind><TAB>...
+        switch b0 {
+        case 0x52:   // R<TAB><hex>
+            guard isHexRun(s, start + 2, end) else { return false }
+            pipelines += 1
+            return true
+        case 0x43:   // C<TAB><key>_b
+            guard isLib(s, start + 2, end, allowSuffix: false) else { return false }
+            pipelines += 1
+            return true
+        case 0x4d:   // M<TAB>(-|<key>_b)<TAB><hex>
+            var tab = start + 2
+            while tab < end && s[tab] != 0x09 { tab += 1 }
+            guard tab < end else { return false }
+            let validTask = (tab == start + 3 && s[start + 2] == 0x2d) || isLib(s, start + 2, tab, allowSuffix: false)
+            guard validTask, isHexRun(s, tab + 1, end) else { return false }
+            pipelines += 1
+            return true
+        case 0x53:   // legacy S<TAB><key>_b[suffix]<TAB>[0-7]
+            return len >= 5 && s[end - 2] == 0x09 && s[end - 1] >= 0x30 && s[end - 1] <= 0x37
+                && isLib(s, start + 2, end - 2, allowSuffix: true)
+        case 0x47:   // G<TAB><16hex><TAB><16hex>
+            return len == 35 && s[start + 18] == 0x09 && isKey16(s, start + 2) && isKey16(s, start + 19)
+        default:
+            return false
+        }
+    }
+
+    /// Stream-inflate and validate a gzipped manifest (single- or multi-member) in constant memory (~64 KiB).
+    /// Calls `onRow` for each validated non-comment line. Returns the count of R/C/M pipeline rows, or nil if invalid.
+    static func scanValidated(_ gzData: Data, maxCompressed: Int = maxCompressedBytes, maxInflated: Int = maxInflatedBytes,
+                              onRow: ((UnsafeBufferPointer<UInt8>) -> Void)? = nil) -> Int? {
+        guard (1...maxCompressed).contains(gzData.count),
+              gzData.count >= 2, gzData[gzData.startIndex] == 0x1f, gzData[gzData.index(after: gzData.startIndex)] == 0x8b,
+              gzData.count <= Int(UInt32.max) else { return nil }
+        return gzData.withUnsafeBytes { raw -> Int? in
+            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return nil }
+            var zs = z_stream()
+            guard inflateInit2_(&zs, 15 + 32, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+            defer { inflateEnd(&zs) }
+            zs.next_in = UnsafeMutablePointer(mutating: base)
+            zs.avail_in = uInt(raw.count)
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            var lineBuf = [UInt8]()
+            lineBuf.reserveCapacity(1200)
+            var totalInflated = 0
+            var pipelines = 0
+
+            func consumeLine(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> Bool {
+                guard validateLine(buf, start, end, pipelines: &pipelines) else { return false }
+                if let onRow, end > start, buf[start] != 0x23 {
+                    onRow(UnsafeBufferPointer(rebasing: buf[start..<end]))
+                }
+                return true
+            }
+
+            while true {
+                let rc: Int32 = chunk.withUnsafeMutableBytes { dst in
+                    zs.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                    zs.avail_out = uInt(dst.count)
+                    return inflate(&zs, Z_NO_FLUSH)
+                }
+                let have = chunk.count - Int(zs.avail_out)
+                if have > 0 {
+                    if totalInflated + have > maxInflated { return nil }
+                    totalInflated += have
+                    let ok = chunk.withUnsafeBufferPointer { cbuf -> Bool in
+                        var pos = 0
+                        while pos < have {
+                            var nl = pos
+                            while nl < have && cbuf[nl] != 0x0a { nl += 1 }
+                            if nl < have {
+                                if lineBuf.isEmpty {
+                                    if !consumeLine(cbuf, pos, nl) { return false }
+                                } else {
+                                    lineBuf.append(contentsOf: cbuf[pos..<nl])
+                                    let valid = lineBuf.withUnsafeBufferPointer { consumeLine($0, 0, $0.count) }
+                                    lineBuf.removeAll(keepingCapacity: true)
+                                    if !valid { return false }
+                                }
+                                pos = nl + 1
+                            } else {
+                                lineBuf.append(contentsOf: cbuf[pos..<have])
+                                pos = have
+                            }
+                        }
+                        return true
+                    }
+                    if !ok { return nil }
+                }
+                if rc == Z_STREAM_END {
+                    if zs.avail_in == 0 {
+                        if !lineBuf.isEmpty {
+                            let valid = lineBuf.withUnsafeBufferPointer { consumeLine($0, 0, $0.count) }
+                            if !valid { return nil }
+                        }
+                        return pipelines
+                    }
+                    guard zs.avail_in >= 2, zs.next_in[0] == 0x1f, zs.next_in[1] == 0x8b,
+                          inflateReset(&zs) == Z_OK else { return nil }
+                    continue
+                }
+                if rc != Z_OK { return nil }
+            }
+        }
+    }
+
+    /// Validate a downloaded gzipped manifest without allocating a full-file buffer or Swift String. Returns the count of R/C/M pipeline rows, or nil if invalid.
+    static func validate(_ gzData: Data, maxCompressed: Int = maxCompressedBytes, maxInflated: Int = maxInflatedBytes) -> Int? {
+        scanValidated(gzData, maxCompressed: maxCompressed, maxInflated: maxInflated)
     }
 
     static func update(url: URL? = sourceURL, destination: URL? = destinationFile, defaults: UserDefaults = .standard,

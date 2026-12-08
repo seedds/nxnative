@@ -38,6 +38,24 @@ static void *import(const char *name) {
     return fn;
 }
 
+static void test_rg16_upload(void) {
+    assert(!S.unpack_swap);
+    int cv;
+    int format = fmt_pick(GL_RG16, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
+    assert(format == F_RG16 && cv == CV_COPY && g_fmt[format].pf == MTLPixelFormatRG16Unorm);
+    size_t pitch;
+    uint8_t rgba[] = {0xff, 0x80, 0x11, 0x33, 0x40, 0x00, 0xff, 0xff};
+    uint16_t expected[] = {0xffff, 0x8080, 0x4040, 0};
+    void *data = pixels_convert(rgba, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, format, cv, &pitch);
+    assert(pitch == sizeof expected && !memcmp(data, expected, pitch));
+    free(data);
+
+    uint16_t rg[] = {0xf123, 0x4401, 0xcafe, 0x00fe};
+    data = pixels_convert(rg, 2, 1, GL_RG, GL_UNSIGNED_SHORT, format, cv, &pitch);
+    assert(pitch == sizeof rg && !memcmp(data, rg, pitch));
+    free(data);
+}
+
 // ---------- Vertex arrays: GL 4.3's separate format and binding (glVertexAttribFormat / glVertexAttribBinding / glBindVertexBuffer, Fire Emblem: Shadow
 // Dragon), glVertexAttribPointer and glVertexAttribDivisor as GL's shorthand for them, and a binding's literal stride 0 ----------
 static void (*gen_vao)(GLsizei, GLuint *), (*bind_vao)(GLuint), (*gen_buf)(GLsizei, GLuint *), (*bind_buf)(GLenum, GLuint), (*del_buf)(GLsizei, const GLuint *);
@@ -3284,6 +3302,11 @@ int main(int argc, char **argv) {
             assert(h_eglGetProcAddress(sec[i].name) == sec[i].fn); count++;
         }
     assert(count > 100);
+    test_rg16_upload();
+    assert(import("_glGetString") == import("glGetString"));
+    assert(import("_glShaderSource") == import("glShaderSource"));
+    assert(!hle_implements("_glMissingFunctionForTest"));
+    assert(!hle_implements("_eglGetProcAddress"));
     assert((void *)resolve_import(NULL, "eglGetProcAddress") == (void *)h_eglGetProcAddress_bs);
     assert(!h_eglGetProcAddress(NULL));
     assert(!h_eglGetProcAddress("not_a_GL_function"));

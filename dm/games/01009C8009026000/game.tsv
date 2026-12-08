@@ -1,0 +1,22 @@
+# LIMBO 1.0.3 for Nintendo Switch. Format and keys: ../README.md.
+title_id	01009C8009026000
+program_id	01009C8009026000
+name	LIMBO
+ipa	Limbo.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=de4f2ab4297a0693b4116781a59721e3	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v196608
+shader_versions	v196608
+
+# The host provides the EGL and direct OpenGL calls exported by NintendoSDK_OpenGL (subsdk0).
+modules	main sdk
+romfs_marker	data/audio/nx/l_default.bnk
+zip_store	.bnk:.pkg:.pkg_:.png:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares zero system-resource bytes, so virtual address memory is disabled.
+sys_resource	0x0

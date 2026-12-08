@@ -124,9 +124,11 @@ def check_sword_shield_period_table(module, start):
 
 
 # Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot.
+# them again, then select the existing 60 Hz entry for each slot when
+# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
 sword_shield_scheduler = {
     'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'fps_60': True,
     'functions': [
         {
             'size': 0x3d8,
@@ -787,7 +789,149 @@ def unity_wait_before_renderer_release(ctx):
     ctx.put(site, [nso_asm.BL(site, entry)], 'Unity: join camera culling jobs before releasing renderer caches')
 
 
+# HAL Laboratory's Basil engine (Kirby and the Forgotten Land, Kirby's Dream
+# Buffet): Scn.Step.Modules.Initialize queues InitializeBaseSystem,
+# InitializeInfo and InitializeDecor in one parallel batch. InitializeInfo
+# dereferences managers that InitializeBaseSystem creates (_sfxManager,
+# GamePauseManager, etc.) without a barrier. Wrap Parallel.Manager.Add so that
+# adding Scn.Step.Modules.InitializeBaseSystem immediately drains the queue via
+# ExecuteAndWait before the caller queues Info and Decor (which still run in
+# parallel). Complete-function fingerprints locate Add, ExecuteAndWait and the
+# task runner that proves the instance/type-name layout.
+def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
+    """Complete BaseSystem before the caller queues dependent Info setup."""
+    execute = ctx.others.get('execute and wait')
+    if execute is None or ctx.others.get('task runner') is None:
+        return  # The matcher already reported the missing companion; install nothing.
+    add = ctx.base
+    ctx.site(add, 'ff0302d1')       # sub sp,sp,#0x80
+    ctx.site(execute, execute_prologue)
+    start, words, labels = ctx.here(), [], {}
+
+    def label(name):
+        labels[name] = start + 4 * len(words)
+
+    def address(register, name):
+        words.append(lambda pc: nso_asm.ADRP(register, pc, labels[name]))
+        words.append(lambda pc: nso_asm.ADDI(register, register, labels[name] & 0xfff))
+
+    def match_string(name):
+        address(10, name)
+        label(name + ' loop')
+        words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
+        words.append(lambda pc: nso_asm.BEQ(pc, labels['return']) | 1)  # b.ne return
+        words.append(lambda pc: nso_asm.CBNZW(11, pc, labels[name + ' loop']))
+
+    # Keep the original native-call context across Add, whose x0 result is not
+    # the context. Its argument slots remain {queue, instance, method name}.
+    words.extend((nso_asm.STP_PRE(29, 30, 31, -0x20), 0x910003fd, nso_asm.STRX(0, 31, 2)))
+    words.append(lambda pc: nso_asm.BL(pc, labels['original']))
+    words.extend((nso_asm.LDRX(0, 31, 2), nso_asm.LDRX(8, 0), nso_asm.LDRX(8, 8, args_offset // 8), nso_asm.LDRX(9, 8, 2)))
+    # Null names/instances are not the Modules task; compare the full names,
+    # including NUL, so unrelated tasks and similarly named classes keep Add.
+    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
+    match_string('method')
+    words.append(nso_asm.LDRX(9, 8, 1))
+    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
+    words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
+    match_string('class')
+    words.append(nso_asm.LDRX(0, 31, 2))
+    words.append(lambda pc: nso_asm.ADRP(16, pc, execute))
+    words.extend((nso_asm.ADDI(16, 16, execute & 0xfff), nso_asm.BLR(16)))
+    label('return')
+    words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
+    label('original')
+    words.append(0xd10203ff)  # original sub sp,sp,#0x80
+    words.append(lambda pc: nso_asm.B(pc, add + 4))
+    for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
+        label(name)
+        value += b'\0' * (-len(value) % 4)
+        words.extend(struct.unpack('<' + 'I' * (len(value) // 4), value))
+    for word in words:
+        ctx.emit(word(ctx.here()) if callable(word) else word)
+    ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+
+
+def hal_basil_initialize_base_system_80(ctx):
+    _hal_basil_initialize_base_system(ctx, 0x80, 'f657bda9')  # stp x22,x21,[sp,#-0x30]!
+
+
+def hal_basil_initialize_base_system_88(ctx):
+    _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
+
+
+# Koei Tecmo's KTGL compressed stream reader splits reads into 16 KiB chunks and
+# enqueues every CInflateTask up front before entering its work-stealing drain
+# loop. All tasks share a fixed 16,000-slot slab allocator (0x1f4000 / 0x80)
+# whose callers do not null-check the result. On fast host storage (NVMe or warm
+# page cache) with all six Switch 2 cores active, two concurrent ~140-153 MB
+# shader-package loads request 9,330 + 8,531 = 17,861 slots in one dispatch
+# batch and dereference NULL at CInflateTask construction. Cap each parallel
+# batch to 512 chunks (8 MiB, <= 2,560 slots across 5 workers) and loop back to
+# the parallel dispatch after draining while full 16 KiB chunks remain.
+def ktgl_batch_inflate_tasks(ctx):
+    cap_site = ctx.base + 0x84    # lsr x26, x24, #14
+    loop_entry = ctx.base + 0x140 # ldr x24, [x20, #0x4030]
+    next_site = ctx.base + 0x2a0  # subs x23, x23, x19
+    ctx.site(cap_site, '1aff4ed3')
+    ctx.site(loop_entry, '981a60f9')
+    ctx.site(next_site, 'f70213eb')
+
+    batch = 512
+    lsr_x26_x24_14 = 0xd34eff1a
+    cmp_x26_batch = 0xf100001f | (batch << 10) | (26 << 5)  # cmp x26, #512
+    bls_skip_mov = 0x54000049                                # b.ls +8
+    mov_w26_batch = 0x52800000 | (batch << 5) | 26           # mov w26, #512
+    sub_x24_x23_x19 = 0xcb1302f8                             # sub x24, x23, x19
+    subs_x23_x23_x19 = 0xeb1302f7                            # subs x23, x23, x19
+
+    # Cap the initial batch size before deciding between 0, 1, or parallel chunks.
+    cap_stub = ctx.here()
+    ctx.emit(lsr_x26_x24_14)
+    ctx.emit(cmp_x26_batch)
+    ctx.emit(bls_skip_mov)
+    ctx.emit(mov_w26_batch)
+    ctx.emit(nso_asm.B(ctx.here(), cap_site + 4))
+
+    # After draining a batch, loop while at least one full 16 KiB chunk remains.
+    next_stub = ctx.here()
+    ctx.emit(sub_x24_x23_x19)
+    ctx.emit(lsr_x26_x24_14)
+    cbz_at = ctx.here()
+    ctx.emit(0xb4000000 | (5 << 5) | 26)  # cbz x26, +20 (done)
+    ctx.emit(cmp_x26_batch)
+    ctx.emit(bls_skip_mov)
+    ctx.emit(mov_w26_batch)
+    ctx.emit(nso_asm.B(ctx.here(), loop_entry))
+    assert ctx.here() == cbz_at + 20
+    ctx.emit(subs_x23_x23_x19)
+    ctx.emit(nso_asm.B(ctx.here(), next_site + 4))
+
+    ctx.put(cap_site, [nso_asm.B(cap_site, cap_stub)], 'KTGL: cap parallel CInflateTask batch to 512 chunks')
+    ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'KTGL compressed stream parallel inflate batching',
+     'size': 0x3b8,
+     'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
+     'stub': ktgl_batch_inflate_tasks},
+    {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
+     'size': 224,
+     'fingerprints': ['aaf9960da3bd195612fbdff97c220b53274c9d02fbd997e51b686f27a5c5ce45'],
+     'stub': hal_basil_initialize_base_system_80,
+     'others': {
+         'execute and wait': {'size': 200, 'fingerprints': ['e8b8e3105dea93c52f04056b5225bff69087ab699767cb6b1e52a20572356408']},
+         'task runner': {'size': 312, 'fingerprints': ['73e310e7c4768c5fe396cd324cd76a1a3adf54804c9249b16e4a142b7958985a']},
+     }},
+    {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
+     'size': 248,
+     'fingerprints': ['0904214804ff466cc9a0d9911656bb8888f89d08a9b5819b4709f696b8bdceca'],
+     'stub': hal_basil_initialize_base_system_88,
+     'others': {
+         'execute and wait': {'size': 208, 'fingerprints': ['436e2422d30d906519630af2c9f3da3e7019c30f23d692d5246b39d5f6217494']},
+         'task runner': {'size': 672, 'fingerprints': ['6d177ae833a2260661809aeee11c69454659857235deed9000bfc44a9ec33913']},
+     }},
     {'name': 'Unity renderer cleanup after culling',
      'size': 0x5c,
      'fingerprints': ['ff15e164b3e4e6ec40eec4a116e572808624e0f4dab9c1c4f8fa96a2dfcc4125'],

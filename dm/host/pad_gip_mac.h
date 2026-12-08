@@ -33,7 +33,6 @@ static void gippad_read(gip_pad *d);
 
 // A request completed: a removed pad is freed with its last one (the close aborts them, and each completion still comes, on the main queue)
 static void gip_done(gip_pad *d) { if (--d->pending == 0 && d->gone) free(d); }
-static void gip_free(gip_pad *d) { d->gone = 1; if (!d->pending) free(d); }
 static void gip_send(gip_pad *d, const uint8_t *p, size_t n) {
     if (d->gone || !d->out) return;
     IOUSBHostPipe *out = (__bridge IOUSBHostPipe *)d->out; NSError *err = nil;

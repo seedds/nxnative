@@ -36,7 +36,35 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         if let appPath { return "app\u{0}" + appPath }
         let c = config
         let trim: (String) -> String = { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return ["build", trim(c.inputPath), trim(c.outputPath), trim(c.workDir), c.platform.rawValue, trim(c.titleID), trim(c.packageVersion)].joined(separator: "\u{0}")
+        let output = trim(c.outputPath)
+        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), trim(c.packageVersion)]
+        if c.platform == .macApp && Self.usesImplicitMacProductName(outputPath: output) {
+            parts.append(Self.normalizedMacAppName(c.appName))
+        }
+        return parts.joined(separator: "\u{0}")
+    }
+
+    /// Matches `out_target` in `scripts/build_ipa_from_nsp.py`: empty output or a non-`.app` directory path
+    /// derives the `.app` filename from `--app-name` / `mac_app_name`.
+    private static func usesImplicitMacProductName(outputPath: String) -> Bool {
+        if outputPath.isEmpty { return true }
+        let expanded = (outputPath as NSString).expandingTildeInPath
+        if URL(fileURLWithPath: expanded).pathExtension.lowercased() == "app" {
+            return false
+        }
+        if outputPath.hasSuffix("/") { return true }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// Matches `mac_app_name` in `scripts/build_ipa_from_nsp.py`, keeping an empty requested name distinct
+    /// as the default-name identity (`""`, since `--app-name` is omitted when blank).
+    private static func normalizedMacAppName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let replaced = trimmed.replacingOccurrences(of: #"\s*[:/]\s*"#, with: " - ", options: .regularExpression)
+        let stripped = replaced.trimmingCharacters(in: CharacterSet(charactersIn: " .-"))
+        return stripped.isEmpty ? "nxnative" : stripped
     }
 }
 

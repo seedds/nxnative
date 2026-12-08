@@ -58,7 +58,11 @@ class JobSelection(unittest.TestCase):
 
     def test_game_profile_selection(self):
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/game.tsv']), ['tool-tests', 'build'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/README.md']), ['tool-tests'])
         self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/README.md']), ['tool-tests'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/pso_manifest.tsv.gz']), [])
+        self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/pso_manifest.tsv.gz']), [])
+        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/pso_manifest.tsv']), ['tool-tests'])
 
     def test_fast_lint_c_files_only_for_pure_sources(self):
         self.assertEqual(check_ci.fast_lint_c_files(['dm/host/hle_hid.c', 'docs/development.md']), ['dm/host/hle_hid.c'])

@@ -56,6 +56,7 @@ LINT_PY_PATTERNS = (
 )
 C_SOURCE_EXTS = ('.c', '.m', '.mm', '.cpp')
 LINT_C_SKIP = ('dm/third_party/', 'dm/host/gen/', 'dm/gfx/nvn/include/')
+PREWARM_MANIFEST_RE = re.compile(r'dm/games/[0-9A-Fa-f]{16}/pso_manifest\.tsv\.gz')
 # Git sets these inside hooks (e.g. pre-push); strip them before running child tools/tests so temp git repos do not hit the outer repo.
 GIT_HOOK_ENV_VARS = (
     'GIT_DIR',
@@ -124,19 +125,25 @@ def is_host_or_gfx_code(path: str) -> bool:
     return False
 
 
+def is_prewarm_manifest(path: str) -> bool:
+    return bool(PREWARM_MANIFEST_RE.fullmatch(path))
+
+
 def is_build_path(path: str, profiles: tuple[str, ...]) -> bool:
     if is_host_or_gfx_code(path) or path.startswith('dm/ios/'):
         return True
     if path == 'dm/gfx/tools/own_compilers.py':
         return True
-    return any(path.startswith(f'dm/games/{g}/') for g in profiles)
+    return any(path == f'dm/games/{g}/game.tsv' for g in profiles)
 
 
 def is_docs_path(path: str) -> bool:
-    return path.startswith(('docs/', 'dm/games/')) or path.endswith('.md')
+    return path.startswith('docs/') or path.endswith('.md')
 
 
 def is_tool_tests_path(path: str) -> bool:
+    if is_prewarm_manifest(path):
+        return False
     if path.endswith('.py'):
         return True
     if path in ('pyproject.toml', 'README.md', 'AGENTS.md', '.clang-tidy'):

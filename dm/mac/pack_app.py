@@ -158,12 +158,14 @@ def info_plist(a, minos, icon):
     return p
 
 
-def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; None outside a checkout
+def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; falls back to .nxnative-commit in bundled GUI payloads
     repo = HERE.parent.parent
     try:
         head = subprocess.run(['git', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(['git', '-C', repo, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError): return None
+    except (OSError, subprocess.CalledProcessError):
+        stamp = repo / '.nxnative-commit'
+        return stamp.read_text(encoding='utf-8').strip() or None if stamp.is_file() else None
     return head + ('+dirty' if dirty else '') if head else None
 
 
@@ -427,12 +429,13 @@ def runtime_sources():
     sys.path.insert(0, str(tools))
     import dmsh_chain
     files = {(gfx / name).resolve() for name in dmsh_chain.FILES}
+    files.update(p.resolve() for p in dmsh_chain.xlate_source_files(gfx))
     files.update(tools.glob('dmsh_*.py'))
     files.update(tools / name for name in ('shader_regressions.py', 'tool_lock.py', 'uepak.py',
                                            'spirv_cross_bin/spirv-cross', 'spirv_cross_bin/LICENSE',
                                            'dmsh_xlate_bin/dmsh_xlate'))
     files.update(p for p in (tools / 'spirv_cross_bin/LICENSES').iterdir() if p.is_file())
-    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
+    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
                                                           'shader_cache.py', 'shader_lib.py'))
     files.update(HERE.parent / 'games' / name for name in ('game.py', 'profile_guess.py'))
     files.add(HERE.parent / 'third_party/ryujinx/LICENSE.txt')

@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP with LZ4B files stops at codec 2
+
+- **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.
+- **Cause:** the archive uses [the LZ4B framing proposed for NUP codec 2](https://github.com/a55uka/nup/issues/43). The reader only handled raw files and single zstd frames.
+- **Fix:** `pack_nup.py` checks the LZ4B header and offset table and streams one raw or LZ4 block at a time. Survey reads decode only the blocks needed for the prefix. Verification and extraction check the full decoded size and SHA-256.
+- **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md). All 2,123 files in the supplied NUP verified, including 1,868 LZ4B files. `test_nsp_nup.py` covers mixed blocks, prefix reads, RomFS extraction, and malformed extents.
+
 ### A whole Switch 2 update in a Switch 1 dump
 
 - **Symptom:** packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`.
@@ -53,6 +60,14 @@
 - **Not known from the file:** whether the update is the whole game. The flag does not promise it (the spec says such an update needs a matching base elsewhere), and an update holding only changed files would pack and then fail at boot, after a full shader build. The scripts print that the update is taken as the whole game. Measured: both NUPs at hand have an update RomFS that holds every path of its base (Age of Imprisonment: 2,065 base files, 2,153 in the update, none missing; Yoshi and the Mysterious Book: 147 and 147, none missing).
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md). Reproduced with its base dump repackaged by the reference tool as a standalone-update fixture; this checks packaging, not the reported 1.8.0's contents or gameplay. Synthetic tests cover both entry points, both forms of no base, multiple versions, control data, DLC and incomplete updates.
 
+### A NUP leaves its indexed program's RomFS unindexed
+
+- **Symptom:** `no romfs/ in this package or the base game` during the survey or extraction, even though the NUP tree has `program/1/romfs/dummy.bin`.
+- **Cause:** the NUP producer indexed `program/1/exefs` in its package record and left `romfs_dir` at `0xFFFFFFFF`. The RomFS is present beside that ExeFS in the package tree. The producer is expected to supply the index for each payload directory. [NUP specification](https://github.com/a55uka/nup/blob/meow/SPEC.md#313-canonical-tree-shape)
+- **Fix:** when `romfs_dir` is absent, find the unique `program/<index>` whose `exefs` directory is the one indexed by the package record. Use that program's `romfs` if present. The regular base fallback and missing-RomFS error still apply if the search finds no match. DLC remains mounted by its add-on index.
+- **Check:** `test_nsp_nup` covers survey, disk sizing and image packing with two program directories and a separate add-on.
+- **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0, program 1.
+
 ### A completed build still needs its original package or NUP
 
 - **Symptom:** after a successful build, removing the original NSPs or NUP saves tens of gigabytes, but the next `build_ipa_from_nsp.py` run asks for `prod.keys` or reports no package. The build already holds the complete `extract/v*/ExeFS` and `RomFS.img` that the game runs from.
@@ -71,7 +86,7 @@
 
 - **Symptom:** `merge_prewarm_seeds.py` reports `profile package v0` and `missing shader` for rows captured on an update. A capture with only duplicates and missing shaders can disappear from the local inbox.
 - **Cause:** the importer checked every capture against the repository profile's shader map. Its cleanup treated a key absent from that map as missing from the capture's version. Separately, once `shader_map.tsv` was no longer committed in `dm/games/`, falling back to format-only validation when no shader map was found allowed cross-game `pso_user.tsv` uploads (e.g., from shared-directory launchers) to pollute `pso_manifest.tsv.gz`.
-- **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v1` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv`); validate against available local shader maps when present, and when no local map is available allow `# prewarm-filtered-v1` captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
+- **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v2` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv` and diffed against GitHub's `pso_manifest.tsv.gz`; `merge_prewarm_seeds.py` also still imports existing `# prewarm-filtered-v1` files); validate against available local shader maps when present, and when no local map is available allow filtered captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#180) (update map mismatch) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (cross-game manifest contamination).
 
 ### A NUP or a dump of a game with no profile stops before the survey
@@ -397,6 +412,14 @@
 - **Measurement:** the [original PR](https://github.com/seedds/nxnative/pull/3295) measured against `002724b8` on an 18-core M5 Pro, Python 3.13, `J=18`, three cold scratch splits each: 75.7 to 78.8 s (961 to 987 s CPU) became 12.2 to 13.9 s (126 to 132 s CPU) with the C decoder (the first run building the library), and 41.2 to 44.0 s (521 to 527 s CPU) with the Python decoder alone. On one core, 330 of the game's Yaz0 files (304 MB decoded) went from 34.5 to 1,115 MB/s (71.4 MB/s in Python). The package and all six tables were byte-identical in every run.
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game), while profiling the shader split.
 - **Check:** `test_split_yaz0.py` keeps the old decoder as the reference and compares it on 7,257 generated streams (random, every length at short distances, sizes ending inside a group or a copy, every truncation, back-references before the start) with the C decoder alone (nothing written past the size), with `yaz0()` as bytes, bytearray and memoryview, and with the Python decoder alone, plus `DM_YAZ0_NATIVE=0`, `_pool_init`, `tool_inputs.shader_split_files` and Python-only fuzzing checks. `test_native_c.py` covers compilation, caching, build failures, unsafe temp folders, other platforms and Macs without Xcode. `dm/gfx/tests/t_yaz0.c` tests `yaz0.c` with exact-size heap buffers under ASan and UBSan (`make -C dm/gfx/tests yaz0-asan`) and brings `yaz0.c` into `lint_c.py`.
+
+### Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`
+
+- **Symptom:** `nro_collect.py` fails to find a registered NRO stored as a zstd-dictionary-compressed `.nro.zs` file (printing `1 registered NROs not found`, or with `--missing-ok` scanning every file in the RomFS and then falling back to `capture_nro` boot capture).
+- **Cause:** `nro_collect.py` decompressed with `zstd.ZstdDecompressor()` and no dictionary, which fails with `ZstdError: Dictionary mismatch` on frames compressed with the dictionaries of `Pack/ZsDic.pack.zs`; the scan caught the error and passed the frame over, the initial RomFS walk did not look at `.nro.zs` files, and the walk went on after the last registered hash was found.
+- **Fix:** `dm/tools/decomp.py` shares `ZSTD_MAGIC`, `zs_dict_id`, and `sarc_zs_dicts` between `dm/gfx/tools/shader_split.py` and `dm/tools/nro_collect.py` (and `scripts/build_ipa_from_nsp.py` `collect_nros` includes `dm/tools/decomp.py` in its cache fingerprint). `dm/tools/nro_collect.py` loads zstd dictionaries from `Pack/ZsDic.pack.zs` when present, decompresses `.nro.zs` and `.nro.zst` files (including compressed files under 64 bytes) with the frame header's dictionary ID in the initial pass, reuses RomFS image descriptors (`reuse_descriptors`), stops the walk once every registered hash has been matched (when no indexed `smash_arc` archive is present), and initializes `scan()` pool workers once with the loaded dictionaries, a per-worker digested `ZstdDict` cache, and `reuse_descriptors`.
+- **Check:** `dm/tools/tests/test_decomp.py` covers `zs_dict_id` and `sarc_zs_dicts` (LE/BE SARC and malformed bounds). `dm/tools/tests/test_nro_collect.py` (`test_zstd_dict_nro_is_collected`, `test_zstd_dict_nro_in_archive_scan_is_collected`) verifies offline collection of both a dictionary-compressed `.nro.zs` and a dictionary-compressed zstd frame embedded inside another file via the `scan()` worker pool, plus malformed `Pack/ZsDic.pack.zs` fallback. On [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md)'s 308,542-file `RomFS.img` (PR #3787): `1 of 1 registered NROs found`, collecting `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` in 2.2 s, matching the SHA-256 (`db9b23be…a49c`) of the capture boot's NRO.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md#found-on-this-game).
 
 ## Diagnostic reports
 

@@ -16,8 +16,8 @@
 # LLVM's clang-tidy is needed (Apple's toolchain has none): LLVM=<folder with bin/> (a release from github.com/llvm/llvm-project), else Homebrew's llvm@23 or llvm, else PATH.
 # The baseline names the LLVM it was made with, the release CI downloads (LLVM_VERSION in .github/workflows/lint-c.yml; test_lint_c.py keeps the two in step); another major
 # version finds other things, and tidy says so.
-# Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--report FILE] [-j N] [FILE...]
-import argparse, collections, concurrent.futures, json, os, pathlib, re, shlex, shutil, subprocess, sys
+# Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--report FILE] [--cache-dir DIR] [-j N] [FILE...]
+import argparse, collections, concurrent.futures, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DB_DIR = REPO / 'dm' / 'host' / 'gen'
@@ -111,6 +111,115 @@ def tidy_one(tool, f):
         sys.exit(f'[RED] lint_c: clang-tidy crashed on {rel(f)} (exit {r.returncode}):\n{r.stderr[-4000:]}')
     return f, parse_diags(r.stdout)
 
+
+def parse_depfile(text):
+    # GNU Make depfile from `clang -MM -MT dep`: `dep: a.c b.h \\\n  c.h` (handles backslash-escaped spaces).
+    joined = text.replace('\\\r\n', ' ').replace('\\\n', ' ')
+    _, _, rhs = joined.partition(':')
+    deps, cur, i = [], [], 0
+    while i < len(rhs):
+        ch = rhs[i]
+        if ch == '\\' and i + 1 < len(rhs) and rhs[i + 1] in (' ', '#', '$', '\\'):
+            cur.append(rhs[i + 1]); i += 2
+        elif ch.isspace():
+            if cur: deps.append(''.join(cur)); cur = []
+            i += 1
+        else:
+            cur.append(ch); i += 1
+    if cur: deps.append(''.join(cur))
+    return deps
+
+
+def tu_deps(entry):
+    # Local dependency list of a compile_commands entry via `clang -MM -MT dep`, resolved to absolute paths.
+    args = list(entry.get('arguments', []))
+    if not args: return None
+    cmd = [args[0], '-MM', '-MT', 'dep', '-w', *[a for a in args[1:] if a != '-c']]
+    r = subprocess.run(cmd, cwd=entry['directory'], capture_output=True, text=True)
+    if r.returncode != 0: return None
+    base = pathlib.Path(entry['directory'])
+    paths = []
+    for p in parse_depfile(r.stdout):
+        pp = pathlib.Path(p)
+        paths.append(str((pp if pp.is_absolute() else base / pp).resolve()))
+    src = str(pathlib.Path(entry['file']).resolve())
+    if src not in paths: paths.insert(0, src)
+    return sorted(set(paths))
+
+
+def file_sha256(path, memo):
+    h = memo.get(path)
+    if h is not None: return h
+    try:
+        h = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    except OSError:
+        h = None
+    memo[path] = h
+    return h
+
+
+def cache_meta(version, entry, clang_tidy_sha, sdk_id):
+    payload = json.dumps({
+        'v': 1,
+        'version': version,
+        'config': clang_tidy_sha,
+        'sdk': sdk_id,
+        'directory': entry.get('directory', ''),
+        'arguments': entry.get('arguments', []),
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def cache_path(cache_dir, f):
+    key = rel(f) or f
+    return pathlib.Path(cache_dir) / f'{hashlib.sha256(key.encode()).hexdigest()}.json'
+
+
+def cache_load(cache_dir, f, meta, memo):
+    p = cache_path(cache_dir, f)
+    if not p.is_file(): return None
+    try:
+        doc = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    if doc.get('meta') != meta: return None
+    deps = doc.get('deps')
+    if not isinstance(deps, dict) or not deps: return None
+    for dep_path, saved_sha in deps.items():
+        if file_sha256(dep_path, memo) != saved_sha:
+            return None
+    return [tuple(d) for d in doc.get('diags', [])]
+
+
+def cache_save(cache_dir, f, entry, meta, diags, memo):
+    deps = tu_deps(entry)
+    if not deps: return
+    dep_hashes = {}
+    for dep_path in deps:
+        h = file_sha256(dep_path, memo)
+        if h is None: return
+        dep_hashes[dep_path] = h
+    p = cache_path(cache_dir, f)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps({'meta': meta, 'deps': dep_hashes, 'diags': [list(d) for d in diags]}))
+    tmp.replace(p)
+
+
+def sdk_identity():
+    if sys.platform != 'darwin' or not shutil.which('xcrun'): return ''
+    r = subprocess.run(['xcrun', '--show-sdk-version'], capture_output=True, text=True)
+    p = subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True)
+    return f'{r.stdout.strip()}|{p.stdout.strip()}'
+
+
+def order_files(files):
+    # Largest translation units first (e.g. nvn_mtl.m) so heavy files start immediately instead of trailing at the end.
+    def size_of(f):
+        try: return os.path.getsize(f)
+        except OSError: return 0
+    return sorted(files, key=lambda f: (-size_of(f), f))
+
 def parse_diags(text):
     # clang-tidy's findings in dm/host and dm/gfx as (file, line, column, check, message); a finding of several checks counts for each
     out = []
@@ -192,13 +301,50 @@ def tidy(args):
     dbf = DB_DIR / 'compile_commands.json'
     if not dbf.exists(): sys.exit(f'{dbf.relative_to(REPO)} is missing: run lint_c.py compdb first')
     if (args.update or args.rebaseline) and args.files: sys.exit('--update and --rebaseline write the whole baseline: run them without files')
-    files = [e['file'] for e in json.loads(dbf.read_text())]
+    db_entries = json.loads(dbf.read_text())
+    entry_by_file = {e['file']: e for e in db_entries}
+    files = [e['file'] for e in db_entries]
     if args.files: files = [str((REPO / f).resolve()) for f in args.files]
+    cache_dir = getattr(args, 'cache_dir', None)
+    if not isinstance(cache_dir, (str, os.PathLike)): cache_dir = None
     found = set()
+    hits = 0
+    to_run = []
+    meta_by_file = {}
+    sha_memo = {}
+    if cache_dir:
+        cfg_sha = file_sha256(str(REPO / '.clang-tidy'), sha_memo) or ''
+        sdk_id = sdk_identity()
+        for f in files:
+            entry = entry_by_file.get(f)
+            if entry is not None:
+                meta = cache_meta(version, entry, cfg_sha, sdk_id)
+                meta_by_file[f] = meta
+                cached = cache_load(cache_dir, f, meta, sha_memo)
+                if cached is not None:
+                    found.update(cached)
+                    hits += 1
+                    continue
+            to_run.append(f)
+    else:
+        to_run = list(files)
+    done = hits
+    if cache_dir:
+        print(f'lint_c cache: {hits} hits, {len(to_run)} misses (of {len(files)} sources)', flush=True)
+
+    def run_and_cache(f):
+        f, out = tidy_one(tool, f)
+        if cache_dir and f in meta_by_file and f in entry_by_file:
+            cache_save(cache_dir, f, entry_by_file[f], meta_by_file[f], out, {})
+        return f, out
+
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
-        for i, (f, out) in enumerate(ex.map(lambda f: tidy_one(tool, f), files)):
+        futs = [ex.submit(run_and_cache, f) for f in order_files(to_run)]
+        for fut in concurrent.futures.as_completed(futs):
+            f, out = fut.result()
+            done += 1
             found.update(out)   # a header's finding comes once from every source that includes it
-            print(f'[{i + 1}/{len(files)}] {rel(f)}: {sum(1 for o in out if o[0] == rel(f))} findings', flush=True)
+            print(f'[{done}/{len(files)}] {rel(f)}: {sum(1 for o in out if o[0] == rel(f))} findings', flush=True)
     found = sorted(found)
     counts = collections.Counter((f, c) for f, _, _, c, _ in found)
     if args.report:
@@ -241,7 +387,8 @@ def main():
     g.add_argument('--update', action='store_true', help='shrink the baseline to the findings the code still has')
     g.add_argument('--rebaseline', action='store_true', help='write every current finding (only after raising LLVM_VERSION)')
     p.add_argument('--against', metavar='REV', help='also fail when the baseline grew over the one at REV')
-    p.add_argument('--report'); p.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
+    p.add_argument('--report'); p.add_argument('--cache-dir', help='directory for per-TU clang-tidy cache')
+    p.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     p.add_argument('files', nargs='*')
     a = ap.parse_args()
     if a.cmd == 'compdb': compdb(a.game); return 0

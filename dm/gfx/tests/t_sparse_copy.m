@@ -359,6 +359,51 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&many_phys);
         free(many_mem);
     }
+    // Sorted g_vp binary-search lookups across many virtual pools and removals, plus backing-aware tex_storage_overlap.
+    {
+        enum { NVP = 16 };
+        pool_t vps[NVP];
+        uint64_t vaddrs[NVP];
+        memset(vps, 0, sizeof vps);
+        pool_builder_t vpb = {.mem = NULL, .size = 0x10000, .flags = 0x208};
+        int init_ok = 1;
+        for (int i = 0; i < NVP; i++) {
+            init_ok &= h_nvnMemoryPoolInitialize((NVNmemoryPool *)&vps[i], (NVNmemoryPoolBuilder *)&vpb);
+            vaddrs[i] = (uint64_t)(uintptr_t)vps[i].mem;
+        }
+        CHECK(init_ok, "16 small virtual pools initialize");
+        int sorted_ok = 1, found_ok = 1;
+        pthread_mutex_lock(&g_vp_mu);
+        for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
+        pthread_mutex_unlock(&g_vp_mu);
+        for (int i = 0; i < NVP; i++) {
+            if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
+        }
+        CHECK(sorted_ok, "g_vp stays sorted and disjoint after inserting 16 virtual pools");
+        CHECK(found_ok, "binary-search nvn_sparse_alias and nvn_host_readable match all 16 virtual pools");
+        // Finalize odd-indexed pools (front/middle/back in address order) and verify remaining entries stay sorted and accurate.
+        for (int i = 1; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
+        sorted_ok = 1; found_ok = 1;
+        pthread_mutex_lock(&g_vp_mu);
+        for (int i = 1; i < g_nvp; i++) if (g_vp[i - 1]->base + g_vp[i - 1]->len > g_vp[i]->base) sorted_ok = 0;
+        pthread_mutex_unlock(&g_vp_mu);
+        for (int i = 0; i < NVP; i += 2) {
+            if (!nvn_sparse_alias(vaddrs[i], vaddrs[i] + 64) || nvn_host_readable(vaddrs[i], 64)) found_ok = 0;
+        }
+        CHECK(sorted_ok && found_ok, "g_vp remains sorted and accurate after removing half the virtual pools");
+        // tex_storage_overlap: virtual texture vs unrelated physical render target must not false-alias; virtual vs sparse-backed physical or virtual vs virtual must still alias.
+        tex_t tv0 = {0}, tv1 = {0}, tp_unrelated = {0}, tp_backed = {0};
+        tv0.serial = 90001; tv0.mem = vps[0].mem; tv0.L.size = 0x10000;
+        tv1.serial = 90002; tv1.mem = vps[2].mem; tv1.L.size = 0x10000;
+        tp_unrelated.serial = 90003; tp_unrelated.mem = cmem; tp_unrelated.L.size = 0x10000;
+        tp_backed.serial = 90004; tp_backed.mem = pmem + 0x1F0000; tp_backed.L.size = alias_size;
+        CHECK(!tex_storage_overlap(&tv0, &tp_unrelated) && !tex_storage_overlap(&tp_unrelated, &tv0),
+              "sparse texture does not alias an unrelated non-backing physical render target");
+        CHECK(tex_storage_overlap(&tv0, &tp_backed) && tex_storage_overlap(&tp_backed, &tv0),
+              "sparse texture still aliases a physical target whose range backed a sparse mapping");
+        CHECK(tex_storage_overlap(&tv0, &tv1), "two sparse textures conservatively alias");
+        for (int i = 0; i < NVP; i += 2) h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vps[i]);
+    }
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
     gather_only(1, &virt, &gphys, gmem, 0x300000, 0x00000);
     dispatch_sync(res_commit_q(), ^{});

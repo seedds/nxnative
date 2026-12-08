@@ -357,15 +357,18 @@ def page():
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():
-            for i, r in enumerate(rules):
+            seen_names = set()
+            for r in rules:
+                first_of_group = r['name'] not in seen_names
+                seen_names.add(r['name'])
                 if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
-                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * first_of_group
                     lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
                                  + 'on the reviewed builds ' + '; '.join(dict.fromkeys(reviewed_sites(g) for g in got)))
                     continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
-                n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
+                n_fs += (len(sites) + sum(map(len, in_others.values()))) * first_of_group
                 lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ('; native frame targets require the complete correction' if r.get('fps_required') else ''))

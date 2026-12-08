@@ -3,10 +3,12 @@ import XCTest
 @testable import NxNativeCore
 
 final class BuildQueueTests: XCTestCase {
-    private func builder(_ input: String, out: String = "") -> QueuedBuild {
+    private func builder(_ input: String, out: String = "", appName: String = "", platform: BuildPlatform = .macApp) -> QueuedBuild {
         var config = BuildJobConfig()
         config.inputPath = input
         config.outputPath = out
+        config.appName = appName
+        config.platform = platform
         return .fromBuilder(config)
     }
 
@@ -70,5 +72,57 @@ final class BuildQueueTests: XCTestCase {
         let job = QueuedBuild.fromBuilder(config)
         config.inputPath = "/x/B.nup"   // the builder's form edited afterwards
         XCTAssertEqual(job.config.inputPath, "/x/A.nup")
+    }
+
+    func testImplicitMacBuildsDistinguishAndNormalizeProductNames() throws {
+        var queue = BuildQueue()
+        let running = builder("/Volumes/One/Game.nup", out: "", appName: "First Edition")
+
+        // Distinct implicit product names enqueue alongside the running job.
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "Second Edition"), running: running))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "First Edition"), running: running))
+
+        // Names normalizing to the same mac_app_name filename coalesce.
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/Volumes/Two/Apps/", appName: "Hero: Deluxe")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/Volumes/Two/Apps/", appName: "Hero / Deluxe")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/Volumes/Two/Apps/", appName: ".. Hero - Deluxe --")))
+
+        // Existing directory path without trailing slash also uses implicit product naming.
+        let outDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-queue-outdir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outDir) }
+
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: outDir.path, appName: "Alpha")))
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: outDir.path, appName: "Beta")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: outDir.path, appName: "Alpha")))
+
+        // Empty/whitespace appName keeps default-name identity separate from explicit "nxnative" (or punctuation-only).
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "   ")))
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "nxnative")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: ":::")))
+    }
+
+    func testExplicitMacOutputRebuildAndIOSIgnoreAppNameInQueueKey() {
+        var queue = BuildQueue()
+
+        // Explicit .app destination (with or without trailing slash) coalesces regardless of appName.
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/a/Game.app", appName: "First")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/a/Game.app", appName: "Second")))
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/a/Other.app/", appName: "First")))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "/a/Other.app/", appName: "Second")))
+
+        // iOS IPA output filename comes from the profile, not --app-name, so distinct appNames still coalesce.
+        XCTAssertTrue(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "First", platform: .ios)))
+        XCTAssertFalse(queue.enqueue(builder("/Volumes/One/Game.nup", out: "", appName: "Second", platform: .ios)))
+
+        // In-place rebuilds still key only on appPath.
+        let r1 = rebuild("Star Fox")
+        var c2 = r1.config
+        c2.appName = "Renamed Star Fox"
+        let r2 = QueuedBuild(title: "Star Fox", config: c2, remember: BuildJobConfig(), appPath: r1.appPath)
+        XCTAssertTrue(queue.enqueue(r1))
+        XCTAssertFalse(queue.enqueue(r2))
     }
 }

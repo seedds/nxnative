@@ -280,7 +280,9 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             for kind, module, rules in ((table_kind, mod_name, entries) for table_kind in ('MATCH_FRAME_STEP', 'MATCH_STUBS') for mod_name, entries in getattr(m, table_kind, {}).items()):
                 self.assertEqual((p.name, module), ('patches.py', 'main'), f'{p}')
-                self.assertTrue(rules); self.assertEqual(len({r['name'] for r in rules}), 1, f'{p}: a main has one frame step')
+                self.assertTrue(rules)
+                if kind == 'MATCH_FRAME_STEP':
+                    self.assertEqual(len({r['name'] for r in rules}), 1, f'{p}: a main has one frame step')
                 for rule in rules:
                     if 'fps_required' in rule:
                         self.assertEqual(kind, 'MATCH_STUBS'); self.assertIsInstance(rule['fps_required'], bool)

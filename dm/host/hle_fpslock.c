@@ -314,6 +314,34 @@ static void lanoire_tick(int target, const char *src) {
     }
 }
 
+// FromSoftware's CSFlipper target frame-time table in main's rodata (dm/tools/fps_target.py, FROMSOFT_FLIPPER_TABLE / _COUNT):
+// CSFlipper::Execute loads table[mode - 4] (10 floats: 1/30, 1/60, 1/40x6, 1/120, 1/40) and spin-waits on nn::os::GetSystemTick until elapsed >= target_dt,
+// while stepping simulation by real measured elapsed time (Game.IsVFRMode = 1). Subtract MS_MARGIN at 60 fps so the host's display link paces frames
+// instead of CSFlipper burning CPU spinning past a vsync.
+static struct { uint8_t *base; uint64_t table; uint32_t count; } fs_flip;
+static void fromsoft_flipper_tick(int target, const char *src) {
+    static int nlog;
+    float want = ms_want(target) * 1e-3f;
+    uint32_t want_bits; memcpy(&want_bits, &want, sizeof want_bits);
+    int changed = 0; float first_old = 0;
+    for (uint32_t i = 0; i < fs_flip.count; i++) {
+        uint64_t a = (uint64_t)(uintptr_t)(fs_flip.base + fs_flip.table + 4 * (uint64_t)i);
+        uint32_t cur;
+        if (!rd(a, &cur, sizeof cur)) return;
+        float f; memcpy(&f, &cur, sizeof f);
+        if (cur == want_bits || !(f >= 1.0f / 120.0f && f <= 0.1f)) continue;
+        uint32_t *p = (uint32_t *)(uintptr_t)a;
+        dm_guest_write_prepare(p, sizeof *p);
+        __atomic_store_n(p, want_bits, __ATOMIC_RELAXED);
+        if (!changed) first_old = f;
+        changed++;
+    }
+    if (changed && nlog < 8) {
+        nlog++;
+        LOG("main: FromSoftware CSFlipper frame time (%d slots, e.g. %.5f s) → %.5f s (%d fps; %s)", changed, first_old, want, target, src);
+    }
+}
+
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
 static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
@@ -332,6 +360,12 @@ static void lock_find(void) {
                 lanoire.field = m->fps_target_field; lanoire.skip = m->lanoire_render_skip;
             }
         } else if (target_row(m, &target_lock)) { rows[nrow++] = &target_lock; base = m->base; }
+        if (m->fromsoft_flipper_table && m->fromsoft_flipper_count > 0 && m->fromsoft_flipper_count <= 32 &&
+            (m->fromsoft_flipper_table & 3) == 0 && m->fromsoft_flipper_table >= m->ro_off &&
+            m->fromsoft_flipper_table <= m->data_off &&
+            m->data_off - m->fromsoft_flipper_table >= 4 * (uint64_t)m->fromsoft_flipper_count) {
+            fs_flip.base = m->base; fs_flip.table = m->fromsoft_flipper_table; fs_flip.count = m->fromsoft_flipper_count;
+        }
         if (g_mod[i].monolith_interval) {
             monolith_lock = (lock_t){ "", "Monolith frame interval", 0, (uint32_t)g_mod[i].monolith_interval, VSYNCS_DEFAULT2_I32, 1, 0 };
             rows[nrow++] = &monolith_lock; base = g_mod[i].base;
@@ -364,7 +398,7 @@ static void lock_find(void) {
 // Whether fps_target reaches this main's own timing, through its startup interval or a live engine limiter.
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
-int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || lanoire.base || startup_interval; }
+int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || lanoire.base || fs_flip.base || startup_interval; }
 int nvn_fps_high_now(void);   // hle_nvn.c
 void dm_fps_lock_tick(void) {
     dynamic_resolution_tick();   // separate from the FPS cap
@@ -372,15 +406,16 @@ void dm_fps_lock_tick(void) {
     if (state == -1) return;
     if (state == -2) {
         state = -1; pthread_once(&g_found, lock_find);
-        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !ue_missing) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !fs_flip.base && !ue_missing) return;
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET; src = e ? "DM_FPS_TARGET" : "game profile fps_target";
         if (t != 0 && t != 30 && t != 60 && t != 120) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30, 60 or 120; leaving the game's frame limit", e); t = 0; }
         if (t == 120 && DM_GAME_FPS_MAX < 120) { LOG("[RED] DM_FPS_TARGET=120: this game's speed at 120 fps is not checked (profile fps_max); running at 60"); t = 60; }
         high = t == 120;
         if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
-        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !fs_flip.base) return;
         if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", rows[r]->what, src); if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
-                  if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src); return; }
+                  if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src);
+                  if (fs_flip.base) LOG("main: FromSoftware CSFlipper frame time left as the game sets it (%s)", src); return; }
         target = t; state = 0;
     }
     if (high) target = nvn_fps_high_now();   // 120 while frames fit, else 60: the game's step stays what the screen shows (hle_nvn.c fps_high)
@@ -409,6 +444,7 @@ void dm_fps_lock_tick(void) {
     if (fb.n) fb_tick(target, src);
     if (uq.base) unity_vsync_tick(target, src);
     if (lanoire.base) lanoire_tick(target, src);
+    if (fs_flip.base) fromsoft_flipper_tick(target, src);
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet

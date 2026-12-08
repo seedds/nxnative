@@ -167,7 +167,7 @@ def output(label, name):
     data = STORE.get(f'{STAGE}/{label}/{name}')   # put before its file is removed (commit), so a file gone meanwhile is found here
     if data is not None or not want: return data
     m = OUT_KEY.match(name); old = OLD_IMAGE.get(label)
-    if old is None or not m or owned_output(m.group(1)): return None   # a product this build makes has no older outputs: the start removed them
+    if old is None or not m or owned_output(label, m.group(1)): return None   # a product this build makes has no older outputs: the start removed them
     try: return (old / name).read_bytes()
     except OSError: return None
 
@@ -217,7 +217,7 @@ def publish_library(label, on_progress=None):
         old_img = romfs.Image(old)
         for name, k in old_img.children(0):
             m = OUT_KEY.match(name)
-            if (m and owned_output(m.group(1))) or (name == dmsh_chain.STAMP and STAMP_BEFORE != INPUTS): continue
+            if (m and owned_output(label, m.group(1))) or (name == dmsh_chain.STAMP and STAMP_BEFORE[label] != INPUTS): continue
             files[name] = str(old / name)
             share[name] = ('old', *old_img.entry(k)[:2])
     staged = STORE.blob_ids(prefix)
@@ -585,11 +585,15 @@ def job_for(key, name, rec, w):
     extra = {}
     if dmsh_ampere.is_nvn2(rec[ci:]):
         # NVN2 (Switch 2): Ampere code (a 0x80-byte SPH for the graphics stages, then the instructions, control +0x38 long), which the translator's Ampere
-        # frontend reads (job arch sm86); its c1 segment lies between control +0x40 and +0x44. The NVN control fields the NVN1 branch reads (VertexA / B,
-        # transform feedback) are not in an NVN2 section; early fragment tests are, at +0x5b (early_fragment_tests, after both branches)
+        # frontend reads (job arch sm86); its c1 segment lies between control +0x40 and +0x44. NVN2 has its own transform feedback table and early fragment tests flag.
         c1 = dmsh_ampere.c1_segment(rec[ci:], code)
         code = code[:dmsh_ampere.inst_len(rec[ci:])]
         extra['arch'] = 'sm86'
+        if stage in ('vs', 'gs'):
+            try:
+                if tf := dmsh_ampere.transform_feedback(rec[ci:]): extra['tf'] = tf
+            except ValueError as e:
+                print(f'[RED] {key}: {e}: no capture entry point', flush=True)
         # Compute lays out c[0] per shader. The control section counts the words of all eight push blocks (+0xa9..+0xb0), then the entries in the uniform,
         # storage and texture tables (+0xb1..+0xb6). AMapC0 maps these to c[24] and the fixed driver tables. Graphics already uses the fixed tables.
         if stage == 'cs':
@@ -647,7 +651,7 @@ def tf_layout(key, ctl):
         if not 1 <= count <= 128 or any(not 0x20 <= x < 0x40 for x in locs) or any(not 1 <= n <= 4 for n in sizes) or strides[b] != 4 * sum(sizes):
             print(f'[RED] {key}: transform feedback buffer {b} has a layout of unknown form (stride {strides[b]}, outputs {locs}, components {sizes}): no capture entry point; see tf_layout', flush=True)
             return None
-        out.append({'stride': strides[b], 'outputs': [[o - 0x20, n] for o, n in zip(locs, sizes)]})
+        out.append({'stride': strides[b], 'outputs': [[o - 0x20, 0, n] for o, n in zip(locs, sizes)]})
     return out
 
 def vs_tf(src, tf, geometry=False):
@@ -666,8 +670,8 @@ def vs_tf(src, tf, geometry=False):
     for b, e in enumerate(tf):
         if not e: continue
         offset = 0
-        for o, n in e['outputs']:
-            for i, c in enumerate('xyzw'[:n]):
+        for o, start, n in e['outputs']:
+            for i, c in enumerate('xyzw'[start:start + n]):
                 value = f'as_type<uint>(out.{names[o]}.{c})' if o in names else ('0x3f800000u' if c == 'w' else '0u')
                 stores.append(f'dm_tf{b}[dm_tf.offset[{b}] / 4 + dm_linear * {e["stride"] // 4} + {offset + i}] = {value};')
             offset += n
@@ -952,6 +956,7 @@ def finish(key, w, j, c1):
     except ValueError as e: return 'float atomic add rewrite failed', str(e)[:160], None
     try: src = dmsh_rewrite.gather_offsets(src)   # four gathers instead of a wrapper's loop over their offsets (see gather_offsets)
     except ValueError as e: return 'gather offsets rewrite failed', str(e)[:160], None
+    src = dmsh_rewrite.ldsm_barriers(src)   # LDSM's brackets order device memory as well: the barrier after the reads waits for them (see ldsm_barriers); before hmma_msl, whose helper has barriers of its own
     try: src = dmsh_rewrite.hmma_msl(src)   # Ampere HMMA through simdgroup_matrix (see hmma_msl)
     except ValueError as e: return 'HMMA rewrite failed', str(e)[:160], None
     try: src = dmsh_rewrite.shared_store_msl(src)   # shared memory byte and half-word stores as Metal byte stores (see shared_store_msl)
@@ -1087,7 +1092,8 @@ def finish(key, w, j, c1):
 
 keys = build_keys(want, loc, PAIRS)
 if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pixel build cannot leave old MSL for padding
-keys = [key for key in keys if key not in RT_KEYS]   # one universal RT library includes every discovered module, even on a partial build
+BUILD_RT = bool(RT_KEYS) and (not want or not RT_KEYS.isdisjoint(want))
+keys = [key for key in keys if key not in RT_KEYS]   # when requested, one RT library includes every discovered module
 NJ = int(os.environ.get('J', '8'))
 PROCS = 0 if SOURCE_ONLY else int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
 BATCH = 4 * NJ   # shaders translated and finished together: the next batch is translated while this one is finished, and a shader's working files go when it is (fin).
@@ -1098,8 +1104,11 @@ BATCH = 4 * NJ   # shaders translated and finished together: the next batch is t
 # A full build also removes the image (as the NSP script does before it): a stopped build leaves no library, rather than one with old shaders for those it had not reached. A partial build
 # builds on the image (OLD_IMAGE), less the outputs of the keys it builds, which publish_library leaves out
 OUT_KEY = re.compile(r'([0-9a-f]{16}|rt_library)_b')
-def owned_output(key): return key == dmsh_rt_compile.KEY or key in want   # the universal catalog is replaced whole, including when the last RT module left the map
-STAMP_BEFORE = shader_lib.read_stamp(out).get('inputs')
+STAMP_BEFORE = {label: shader_lib.read_stamp(label_dir(label)).get('inputs') for label in ('mac', 'ios') if label_dir(label)}
+def owned_output(label, key):
+    if key != dmsh_rt_compile.KEY: return key in want
+    # Keep an unrequested RT catalog only when a full build stamped this target for these inputs.
+    return BUILD_RT or not RT_KEYS or STAMP_BEFORE[label] != INPUTS
 OLD_IMAGE = {}
 for _label, _d in (('mac', out), ('ios', IOSOUT)):
     if not _d: continue
@@ -1110,8 +1119,8 @@ for _label, _d in (('mac', out), ('ios', IOSOUT)):
     if os.path.isdir(_d):
         for _n in os.listdir(_d):   # a partial build over a folder (an older chain's, or one a stopped build left)
             _m = OUT_KEY.match(_n)
-            if _m and owned_output(_m.group(1)): os.unlink(os.path.join(_d, _n))
-        if STAMP_BEFORE != INPUTS and os.path.exists(os.path.join(_d, dmsh_chain.STAMP)): os.unlink(os.path.join(_d, dmsh_chain.STAMP))
+            if _m and owned_output(_label, _m.group(1)): os.unlink(os.path.join(_d, _n))
+        if STAMP_BEFORE[_label] != INPUTS and os.path.exists(os.path.join(_d, dmsh_chain.STAMP)): os.unlink(os.path.join(_d, dmsh_chain.STAMP))
 STORE.delete_prefix(STAGE + '/')   # what a stopped build of this folder staged
 
 def sweep_work(root):
@@ -1183,7 +1192,7 @@ def rec_of(key):
                  f'split the shaders again (the NSP script does when {dm_dir} is removed)')
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
-try: RT_PLAN = dmsh_rt_build.make_job(dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)) if RT_KEYS else None
+try: RT_PLAN = dmsh_rt_build.make_job(dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)) if BUILD_RT else None
 except ValueError as _e: sys.exit(f'[RED] RT library inputs: {_e}')
 for key in keys: digests[key] = shader_key(key, *rec_of(key))
 def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
@@ -1443,7 +1452,10 @@ if not want:
         _r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), _tool), out, str(GAME.table(_table))], capture_output=True, text=True)
         if _r.returncode: sys.exit(f'[RED] {_tool} failed ({_r.returncode}): {_r.stderr.strip()[-500:]}')
         print(f'{_table}: {(_r.stdout.strip().splitlines() or [""])[-1]}', flush=True)
-elif STAMP_BEFORE != INPUTS: print(f'no library stamp: the profile\'s inputs changed since the last full build ({STAMP_BEFORE} → {INPUTS}), and a partial build does not rebuild the rest', flush=True)
+else:
+    for _label, _stamp in STAMP_BEFORE.items():
+        if _stamp != INPUTS:
+            print(f'no {_label} library stamp: the profile\'s inputs changed since the last full build ({_stamp} → {INPUTS}), and a partial build does not rebuild the rest', flush=True)
 if PROGRESS:
     try: os.unlink(PROGRESS)
     except FileNotFoundError: pass

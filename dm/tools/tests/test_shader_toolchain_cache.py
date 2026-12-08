@@ -53,7 +53,7 @@ class ShaderCache(unittest.TestCase):
                        BF_WANT=set(), STORE=shader_cache.Store(root / 'cas.db'), out=str(root / 'out'),
                        CHAIN='test-chain', clone=shutil.copyfile, shader_rule_source=lambda name: b'',
                        STAGE='stage/test', STAGE_DIR={}, want=set(), OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), OLD_IMAGE={}, shader_lib=shader_lib, romfs=romfs, shutil=shutil,
-                       STAMP_BEFORE=None, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, RT_KEYS=set())
+                       STAMP_BEFORE={'mac': None}, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, BUILD_RT=False, RT_KEYS=set())
         (root / 'out').mkdir()
         names = {'tool_fingerprint', 'shader_key', 'cache_path', 'cache_outputs', 'restore_cache', 'publish_cache', 'atomic_json', 'cache_meta_path',
                  'vs_pad', 'partner_inputs', 'label_dir', 'stage_dir', 'output', 'commit', 'publish_library', 'owned_output', 'submit', 'results'}
@@ -283,7 +283,7 @@ class ShaderCache(unittest.TestCase):
         self.assertNotEqual(image.entry(image.find(f'{a}_b.metallib'))[:2], image.entry(image.find(f'{b}_b.metallib'))[:2])
         self.assertEqual((shader_lib.view(out) / f'{a}_b.metallib').read_bytes(), b'disk override')
         out.mkdir()
-        self.ns.update(want={a}, OLD_IMAGE={'mac': romfs.Path(img_path)}, STAMP_BEFORE='inputs', INPUTS='inputs')
+        self.ns.update(want={a}, OLD_IMAGE={'mac': romfs.Path(img_path)}, STAMP_BEFORE={'mac': 'inputs'}, INPUTS='inputs')
         (out / f'{a}_b.metallib').write_bytes(b'rebuilt a'); self.ns['commit'](a)
         self.ns['publish_library']('mac')
         image = romfs.Image(img_path)
@@ -295,7 +295,7 @@ class ShaderCache(unittest.TestCase):
         out, built, kept = Path(self.ns['out']), '1' * 16, '2' * 16
         shader_lib.write({built + '_b.metal': b'old', built + '_bf.metallib': b'old variant', kept + '_b.metal': b'kept', 'inputs.tsv': b'game\tid\ninputs\told\n'},
                          shader_lib.image_of(str(out)))
-        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE='old', INPUTS='new')
+        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE={'mac': 'old'}, INPUTS='new')
         self.assertIsNone(self.ns['output']('mac', built + '_b.metal'), 'a key this build makes has no older outputs')
         self.assertEqual(self.ns['output']('mac', kept + '_b.metal'), b'kept')
         (out / (built + '_b.metal')).write_text('new'); self.ns['commit'](built)
@@ -340,7 +340,7 @@ class ShaderCache(unittest.TestCase):
     def test_partial_build_enospc_restores_staged_files_into_folder(self):
         out, built, kept = Path(self.ns['out']), '1' * 16, '2' * 16
         shader_lib.write({kept + '_b.metal': b'kept', 'inputs.tsv': b'game\tid\ninputs\tinputs\n'}, shader_lib.image_of(str(out)))
-        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE='inputs', INPUTS='inputs')
+        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE={'mac': 'inputs'}, INPUTS='inputs')
         (out / (built + '_b.metal')).write_text('new'); self.ns['commit'](built)
         self.ns['shader_lib'] = types.SimpleNamespace(image_of=shader_lib.image_of, write=mock.Mock(side_effect=OSError(errno.ENOSPC, 'No space left on device')))
         output = io.StringIO()
@@ -919,7 +919,8 @@ class BuildProgress(unittest.TestCase):
             STORE=store, STAGE='stage/test', STAGE_DIR={}, OLD_IMAGE={}, OUT_KEY=re.compile(r'([0-9a-f]{16})_b'),
             out=str(mac_dir), IOSOUT=str(ios_dir) if ios else None, want=set(want),
             GAME=types.SimpleNamespace(id='0100000000000000', table=lambda n: self.root / n),
-            INPUTS='aaaaaaaaaaaa', STAMP_BEFORE='aaaaaaaaaaaa', __file__=str(TOOLS / 'dmsh_build.py'),
+            INPUTS='aaaaaaaaaaaa', STAMP_BEFORE=dict.fromkeys(('mac', 'ios') if ios else ('mac',), 'aaaaaaaaaaaa'),
+            __file__=str(TOOLS / 'dmsh_build.py'),
             subprocess=types.SimpleNamespace(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, 'ok\n', '')),
         )
         exec(compile(ast.Module(body=funcs, type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)

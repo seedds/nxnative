@@ -245,3 +245,19 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
     *row = (uint32_t)r;
     return *h == 1 || r == (uint64_t)NVN_TBUF_ROW * bpb;   // several rows must lie back to back, as the wrapped address assumes
 }
+
+// NVN storage class (NVNstorageClass): the GPU page-table storage kind with bit 8 (0x100) set.
+// 0x100 is NVN_STORAGE_CLASS_BUFFER (pitch-linear: BUFFER target, LINEAR and LINEAR_RENDER_TARGET).
+// On Maxwell (NVN1, nvn2 == 0), pitch-linear (0x100) and non-compressible block-linear (0x1FE = 0x100 | NV_MMU_PTE_KIND_GENERIC_16BX2) are separate storage classes.
+// On Ampere (NVN2 / Switch 2, nvn2 != 0), Turing/Ampere unified pitch and non-compressible block-linear into generic memory (NVN_STORAGE_CLASS_BUFFER = 0x100):
+// ELDEN RING Tarnished Edition routes storage class 0x100 to its 2176 MB main pool and everything else (other than the probe class) to dedicated COMPRESSIBLE pools (main+0x2eec11c);
+// separating non-compressible block-linear from 0x100 on NVN2 left the 2176 MB pool unused and overflowed the 512 MB fallback pool on world load.
+// Compressible textures (NVN_TEXTURE_FLAGS_COMPRESSIBLE) take distinct classes by depth/stencil format or color bytes-per-block and sample count.
+int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
+    if (d->target == 0xA || (d->flags & 0x50)) return 0x100;   // NVN_STORAGE_CLASS_BUFFER (BUFFER target, LINEAR, LINEAR_RENDER_TARGET)
+    if (!(d->flags & 0x8)) return nvn2 ? 0x100 : 0x1FE;        // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
+    int ms = d->samples >= 8 ? 3 : d->samples >= 4 ? 2 : d->samples >= 2 ? 1 : 0;
+    if (d->format >= 0x31 && d->format <= 0x36) return 0x120 + (d->format - 0x31) * 4 + ms;
+    int bpb = fmt_of(d->format).bpb;
+    return 0x140 + (bpb & 0x1F) * 4 + ms;
+}

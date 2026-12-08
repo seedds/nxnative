@@ -34,6 +34,17 @@ static id<MTLBuffer> table(void) {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission completed");
     return held;
 }
+static id<MTLBuffer> tbuf_table(void) {
+    mtl_sub_begin();
+    __unsafe_unretained id<MTLBuffer> b = nil;
+    os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &b); os_unfair_lock_unlock(&g_rmu);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the buffer-table submission completed");
+    return b;
+}
+static uint32_t tbuf_lead_of(id<MTLBuffer> b, int i) {
+    uint32_t off = *(const uint32_t *)(const void *)((const uint8_t *)b.contents + DMSH_POOL_BIAS);
+    return ((const uint32_t *)(const void *)((const uint8_t *)b.contents + off))[i];
+}
 static pool_snap *snap(void) { for (int k = 0; k < POOL_SNAPS; k++) if (g_psnap[k].buf && !g_psnap[k].samp && g_psnap[k].dtt == MTLTextureType2D && g_psnap[k].dpf == NVN_DPF_FLOAT && !g_psnap[k].base) return &g_psnap[k]; return NULL; }
 static uint64_t entry(id<MTLBuffer> b, int i) { return ((const uint64_t *)((const uint8_t *)b.contents + DMSH_POOL_HEAD))[i]; }
 static uint64_t dummy_of(id<MTLBuffer> b) { return entry(b, (int)*(const uint32_t *)b.contents); }
@@ -276,6 +287,96 @@ int main(void) { @autoreleasepool {
     CHECK(g_stat_pool_builds == builds + 1 && entry(b19, 8) != dummy_of(b19), "own_epoch() forces a whole pool_walk that still resolves retired ID 8");
     CHECK(own_peek_ref(sw) == NULL, "the whole pool_walk did not refresh ghost_used on idle texture W, so commit trimmed it");
     mtl_reg_tex(8, NULL, NULL);
+
+    // Retired buffer textures: kept in g_alias without g_ghost entries, spared by overlapping buffer takeovers while registered (own_treg_hold),
+    // reclaimed once their g_treg slot is overwritten without bumping g_treg_ep, evicted with own_epoch() if a non-buffer texture takes over their storage,
+    // and incrementally patched (entries + leads[]) in TextureBuffer pool tables.
+    {
+        NVNtextureBuilder bb = {0}; h_nvnTextureBuilderSetDefaults(&bb);
+        h_nvnTextureBuilderSetTarget(&bb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&bb, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetWidth(&bb, 64);
+        h_nvnTextureBuilderSetHeight(&bb, 1);
+        h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x20000);
+        NVNtexture bt1 = {0}, bt2 = {0}, bt3 = {0}, bt4 = {0};
+        CHECK(h_nvnTextureInitialize(&bt1, &bb), "buffer texture 1 initialized");
+        uint64_t sb1 = ((const tex_t *)&bt1)->serial;
+        mtl_reg_tex(8, (const tex_t *)&bt1, NULL);
+        h_nvnTextureFinalize(&bt1);   // retired before first resolution
+        id<MTLBuffer> tb0 = tbuf_table();
+        id<MTLTexture> bm1 = (__bridge id<MTLTexture>)g_treg[8].view;
+        CHECK(bm1 && g_treg[8].retired && own_peek_ref(sb1) == NULL, "retired buffer texture resolves through g_alias without entering g_ghost");
+        CHECK(entry(tb0, 8) != dummy_of(tb0) && tbuf_lead_of(tb0, 8) == 0, "buffer pool table holds ID 8 with lead 0");
+
+        // Unrelated 2D registration keeps the TextureBuffer table without rebuilding
+        builds = g_stat_pool_builds; kept = g_stat_pool_kept;
+        mtl_reg_tex(7, (const tex_t *)&t9, NULL);
+        id<MTLBuffer> tb1 = tbuf_table();
+        CHECK(tb1 == tb0 && g_stat_pool_builds == builds && g_stat_pool_kept == kept + 1, "unrelated 2D registration keeps the buffer pool table");
+
+        // Overlapping buffer texture at an unaligned offset (+4 bytes -> lead 1) after ALIAS_IDLE: spares registered ID 8 and patches the table + leads[]
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "idle commit");
+        h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x20004);
+        CHECK(h_nvnTextureInitialize(&bt2, &bb), "overlapping buffer texture 2 initialized");
+        mtl_reg_tex(9, (const tex_t *)&bt2, NULL);
+        h_nvnTextureFinalize(&bt2);
+        builds = g_stat_pool_builds; patched = g_stat_pool_patched; taken = alias_taken(); ep = g_treg_ep;
+        id<MTLBuffer> tb2 = tbuf_table();
+        pthread_mutex_lock(&g_smu); int bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
+        CHECK(bm1_shared && alias_taken() == taken && g_treg_ep == ep, "overlapping buffer texture spares still-registered retired buffer texture");
+        CHECK(g_stat_pool_builds == builds && g_stat_pool_patched == patched + 1, "buffer pool table patches incrementally instead of rebuilding whole");
+        CHECK(entry(tb2, 8) == entry(tb0, 8) && entry(tb2, 9) != dummy_of(tb2) && tbuf_lead_of(tb2, 8) == 0 && tbuf_lead_of(tb2, 9) == 1,
+              "patched buffer pool table preserves ID 8 and writes ID 9 with unaligned lead 1");
+        // Verify patched TextureBuffer table (entries + leads[]) matches a whole rebuild
+        uint64_t bwhole = g_stat_pool_builds; atomic_fetch_add(&g_reg_gen, 1);
+        id<MTLBuffer> tbw = tbuf_table();
+        CHECK(g_stat_pool_builds == bwhole + 1 && entry(tb2, 8) == entry(tbw, 8) && entry(tb2, 9) == entry(tbw, 9) &&
+              tbuf_lead_of(tb2, 8) == tbuf_lead_of(tbw, 8) && tbuf_lead_of(tb2, 9) == tbuf_lead_of(tbw, 9),
+              "patched buffer pool table matches a whole rebuild (entries and leads)");
+
+        // Overwrite ID 8's slot (releasing own_treg_hold on bm1): an overlapping buffer texture after ALIAS_IDLE reclaims dead bm1 without bumping g_treg_ep
+        mtl_reg_tex(8, NULL, NULL);
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "idle commit after unregister");
+        h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x20008);
+        CHECK(h_nvnTextureInitialize(&bt3, &bb), "overlapping buffer texture 3 initialized");
+        mtl_reg_tex(8, (const tex_t *)&bt3, NULL);
+        h_nvnTextureFinalize(&bt3);
+        builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
+        id<MTLBuffer> tb3 = tbuf_table();
+        pthread_mutex_lock(&g_smu); bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
+        CHECK(!bm1_shared && alias_taken() > taken && g_treg_ep == ep && g_stat_pool_builds == builds,
+              "unregistered dead buffer texture is reclaimed by buffer takeover without an epoch reset or full rebuild");
+        CHECK(entry(tb3, 8) != dummy_of(tb3) && tbuf_lead_of(tb3, 8) == 2 && entry(tb3, 9) == entry(tb2, 9),
+              "buffer pool table patches ID 8 (lead 2) while keeping registered ID 9");
+
+        // A non-buffer 2D texture overlapping registered retired ID 9 after ALIAS_IDLE DOES evict it and bumps g_treg_ep (own_epoch)
+        id<MTLTexture> bm2 = (__bridge id<MTLTexture>)g_treg[9].view;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "idle commit before 2D takeover");
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&epool, 0x20000);
+        CHECK(h_nvnTextureInitialize(&bt4, &tb), "overlapping 2D texture initialized");
+        mtl_reg_tex(7, (const tex_t *)&bt4, NULL);
+        ep = g_treg_ep;
+        table();   // materializes bt4 -> alias_take_over evicts bm2 and emits own_epoch()
+        pthread_mutex_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); pthread_mutex_unlock(&g_smu);
+        CHECK(!bm2_shared && g_treg_ep > ep, "non-buffer texture overlapping a registered retired buffer texture evicts it with own_epoch()");
+
+        // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost
+        h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x30000);
+        NVNtexture bt5 = {0};
+        CHECK(h_nvnTextureInitialize(&bt5, &bb), "retired buffer image initialized");
+        uint64_t sb5 = ((const tex_t *)&bt5)->serial;
+        mtl_reg_image(8, (const tex_t *)&bt5, NULL);
+        h_nvnTextureFinalize(&bt5);
+        nvn_rbind rb_img = {.kind = NVN_RB_IMG, .dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_FLOAT, .rw = 1};
+        mtl_sub_begin();
+        image_prepare_one(8, &rb_img, 0);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "image_prepare_one submission completed");
+        CHECK(own_peek_ref(sb5) == NULL, "image_prepare_one honors retired buffer texture without inserting into g_ghost");
+
+        mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(8, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
+        h_nvnTextureFinalize(&bt4);
+    }
 
     mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(5, NULL, NULL); mtl_reg_tex(6, NULL, NULL); mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
     mtl_tex_release(&t2); h_nvnTextureFinalize(&t1); h_nvnTextureFinalize(&t5); h_nvnTextureFinalize(&t9); h_nvnTextureFinalize(&t10);

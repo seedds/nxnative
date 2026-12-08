@@ -1430,6 +1430,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** the texture, buffer and event builders return the pool and offset `SetStorage` stored (the pool getters return its address, as `nvnTextureGetMemoryPool` does; the [buffer and texture query declarations are now corrected](#builder-queries-return-pointers-and-retained-state); event queries still use `NVN_NOPROTO`), and the texture builder's raw storage class is the texture's (1): it only names the page kind a virtual pool maps (`NVNmappingRequest.storageClass`), which the host's virtual pools do not distinguish.
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (SDK 22, Frostbite's NVN renderer NRO).
 
+### Texture storage classes (`GetStorageClass`)
+
+- **Symptom:** out-of-memory error (`9`) inside the game's texture allocator, leaving `GXTexture+0x40` NULL and crashing at `main+0x18cb844` on boot (before the title screen) or at `main+0x2a23818` when loading the 3D world.
+- **Cause:** `nvnTextureBuilderGetStorageClass` and `nvnTextureGetStorageClass` both returned `0`. FromSoftware's NVN allocator (`main+0x2eec11c`) routes textures by storage class: `0x100` (`NVN_STORAGE_CLASS_BUFFER`) goes to its 2,176 MB main pool, the non-compressible 2D probe class (`256×256 RGBA8`) goes to its 512 MB fallback pool, and any other class allocates a dedicated `NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE` pool. Returning `0` for every texture dumped all compressible render targets, depth buffers, and streamed textures into the 512 MB pool (exhausting it on boot); separating NVN2 non-compressible block-linear from `0x100` still left the 2,176 MB pool unused and exhausted the 512 MB pool on world load. On Tegra Ampere (NVN2), pitch-linear and non-compressible block-linear share the unified generic storage class (`0x100`), whereas Maxwell (NVN1) separates pitch-linear (`0x100`) from non-compressible block-linear (`0x1FE`); compressible textures take distinct format/sample classes on both.
+- **Fix:** `nvn_tex_storage_class` (`dm/gfx/nvn/nvn_tex.c`) returns `0x100` for buffer/linear textures and (when `dm_sdk_ounce()` is set for NVN2) non-compressible block-linear textures, `0x1FE` for NVN1 non-compressible block-linear textures, and distinct classes for `NVN_TEXTURE_FLAGS_COMPRESSIBLE` keyed by depth/stencil format or color bytes-per-block and sample count. Both `nvnTextureBuilderGetStorageClass` and `nvnTextureGetStorageClass` call it.
+- **Check:** `make -C dm/gfx/tests GAME=0400F5802371E000 t_tex_layout && ./dm/gfx/tests/t_tex_layout`.
+- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (1.0.1, SDK 19.3.9, NVN2).
+
 ### `Map` of a pool without CPU access returns NULL
 
 - **Symptom:** `[nvn-mtl] FATAL buffer copy address is in no memory pool src=0x70d08a8b00 dst=0 n=0x29a00` as a match loads: a recorded `CopyBufferToBuffer` whose destination is 0.

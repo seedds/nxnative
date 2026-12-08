@@ -75,6 +75,34 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 62) {
+        // 62: 60 fps writes ms_want(60)*1e-3 to all 10 slots; 63: 30 fps writes 1/30; 64: 0 leaves untouched;
+        // 65: out-of-range table (past data_off) rejected; 66: count > 32 rejected
+        g_mod[0].ro_off = 0x4000; g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fromsoft_flipper_table = which == 65 ? 0x6000 : 0x4100;
+        g_mod[0].fromsoft_flipper_count = which == 66 ? 33 : 10;
+        if (which == 62) setenv("DM_FPS_TARGET", "60", 1);
+        else if (which == 63) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 64) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        float orig[10] = { 1.0f / 30, 1.0f / 60, 0.025f, 0.025f, 0.025f, 0.025f, 0.025f, 0.025f, 1.0f / 120, 0.025f };
+        float *tbl = (float *)(base + 0x4100);
+        memcpy(tbl, orig, sizeof orig);
+        assert(dm_fps_lock_engine() == (which < 65));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 62) {
+            float want = (1000.0f / 60.0f - 0.5f) * 1e-3f;
+            for (int k = 0; k < 10; k++) assert(fabsf(tbl[k] - want) < 1e-6f);
+            assert(writes == 10);
+        } else if (which == 63) {
+            for (int k = 0; k < 10; k++) assert(fabsf(tbl[k] - 1.0f / 30.0f) < 1e-6f);
+            assert(writes == 9);   // slot 0 was already 1/30
+        } else {
+            for (int k = 0; k < 10; k++) assert(tbl[k] == orig[k]);
+            assert(writes == 0);
+        }
+        munmap(base, len); return;
+    }
     if (which >= 58) {
         uint8_t *skip = base + 0x6010;
         skip[-1] = 0x91; skip[1] = 0x37;
@@ -341,7 +369,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 62; i++) {
+    for (int i = 0; i < 67; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

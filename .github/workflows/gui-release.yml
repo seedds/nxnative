@@ -1,11 +1,27 @@
-# Automatically builds, tests, and publishes a new macOS GUI .dmg release on every push to main,
-# using UTC datetime build numbers (YYYYMMDDHHMM), cancelling any in-progress older run when a
-# newer commit arrives, and retaining only the 10 most recent GUI DMG releases.
+# Automatically builds, tests, and publishes a new macOS GUI .dmg release whenever gui/ or
+# the bundled build files (dm/, scripts/, LICENSE) change on main, using UTC datetime build
+# numbers (YYYYMMDDHHMM), cancelling any in-progress older run when a newer commit arrives,
+# and retaining only the 10 most recent GUI DMG releases.
 name: gui-release
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'gui/**'
+      - 'dm/**'
+      - 'scripts/**'
+      - 'LICENSE'
+      - '.github/workflows/gui-release.yml'
+      - '!dm/host/tests/**'
+      - '!dm/gfx/tests/**'
+      - '!dm/tools/tests/**'
+      - '!dm/tools/fuzz/**'
+      - '!dm/ios/tests/**'
+      - '!dm/sanitizers/**'
+      - '!dm/games/*/README.md'
+      - '!dm/games/*/pso_manifest.tsv.gz'
+      - '!dm/games/*/pso_manifest.tsv'
   workflow_dispatch:
 
 permissions:
@@ -32,6 +48,10 @@ jobs:
 
       - name: Run GUI unit tests
         run: swift test --package-path gui
+
+      - name: Check the GUI's privacy usage strings and bundled repo
+        # gui/-only changes skip the Tool tests (tests.yml), so the release checks build_app.sh's Info.plist and bundle_repo.py directly
+        run: python3 -m unittest dm/tools/tests/test_gui_app.py
 
       - name: Compute datetime build number
         id: version

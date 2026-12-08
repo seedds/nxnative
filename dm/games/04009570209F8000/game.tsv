@@ -1,0 +1,38 @@
+# Hogwarts Legacy (Switch 2, base v0, in-game build 1484050).
+# Unreal Engine 4.27.2, Nintendo SDK 20.5.7 (Ounce), NVN2, Wwise audio, Bink 2 movies.
+# Modules main + subsdk0 (nnSdk); subsdk1 (dlss.nss) and subsdk2 (cuda.nss) are not loaded.
+
+# ---- Identity ----
+title_id	04009570209F8000
+program_id	04009570209F8000
+
+# ---- App ----
+name	Hogwarts Legacy
+ipa	HogwartsLegacySwitch2.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	v0	main=cc7a50d7be519b885f078bc748fbc5a2	subsdk0=733ddba7e891fa4d3d3e1c2e994adb41
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0
+romfs_marker	Phoenix/Content/Paks/pakchunk10-Switch.ucas
+zip_store	.bk2:.pak:.png:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Hogwarts Legacy Switch 2 shaders

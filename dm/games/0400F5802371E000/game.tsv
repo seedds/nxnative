@@ -1,0 +1,39 @@
+# ELDEN RING Tarnished Edition (Switch 2): 1.0.1, SDK 19.3.9 (Ounce), NVN2; FromSoftware's engine with Havok, Wwise, Bink 2 and Oodle. See README.md
+
+# ---- Identity ----
+title_id	0400F5802371E000
+program_id	0400F5802371E000
+
+# ---- App ----
+name	ELDEN RING Tarnished Edition
+ipa	EldenRingTarnishedEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.1	main=ae47a0f46afa8322153bc8541855a908	sdk=dac74593b6e47b63a30113fdb936cea9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (DLSS/NGX), subsdk1 (CUDA)
+modules	main sdk
+romfs_marker	shader/shaderbdle.shaderbdlebnd.dcx
+zip_store	.dcx:.pck:.bk2:.metallib
+
+# ---- Memory ----
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool; NPDM declares 0 MB system resource
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/shader/=shader
+shader_note	ELDEN RING Tarnished Edition shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero
+# CSFlipper hardcodes a 40 fps spin-wait cap (30 fps handheld) while stepping by real elapsed time (Game.IsVFRMode = 1)
+fps_target	60

@@ -9,9 +9,10 @@ static struct { const void *k; void *v; } om[8];
 void *objmap_get(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) return om[i].v; return NULL; }
 void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i].k) { om[i].k = k; om[i].v = v; return; } }
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
-static _Atomic int g_sig;
-void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
-int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
+static _Atomic int release_signals;
+static int bound_signals;
+void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&release_signals, 1); }
+int hle_signal_bound_system_event(void *g) { (void)g; bound_signals++; return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -25,9 +26,16 @@ int main(void) {
     char name[0x100];
     h_os_DefaultDev(name);
     if (!name[0]) FAIL("no default virtual device name");
+    char names[3 * VDEV_NAME];
+    memset(names, 'x', sizeof names);
+    if (h_os_List(names, 0) != 0 || h_os_List(names, 2) != 1 ||
+        strcmp(names, name) || names[VDEV_NAME] != '\0' || names[2 * VDEV_NAME] != 'x') FAIL("virtual output device list");
     if (h_os_State(stream) != OS_NONE) FAIL("state of a stream never opened");
     int32_t fmt[3] = {OS_FLOAT, 2, 48000};
+    if (h_os_FmtSupported(name, fmt) || !h_os_FmtSupported("AudioExternalOutput", fmt)) FAIL("virtual output format support");
     if (h_os_Open(stream, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0)) FAIL("open");
+    const os_format *opened_format = h_os_Format(stream);
+    if (opened_format->format != fmt[0] || opened_format->channels != fmt[1] || opened_format->rate != fmt[2]) FAIL("open stream format");
     if (h_os_State(stream) != OS_STOPPED || h_os_Free(stream) != CAP) FAIL("after open: state %d, free %d", h_os_State(stream), h_os_Free(stream));
     // the properties of the host's one virtual output device (Nintendo Switch Sports Resort reads them before each open, main+0x5eda90): its name, the shortest stream
     // as a duration and the unidentified word; any other name is no device of the host's
@@ -39,7 +47,10 @@ int main(void) {
     if (h_os_OpenNoFlags(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES) || h_os_State(nf) != OS_STOPPED || h_os_Free(nf) != CAP) FAIL("open without flags");   // NOLINT(clang-analyzer-core.StackAddressEscape): the host keeps the stream only while it is open, and it is closed below before this returns
     h_os_Close(nf);
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
+    if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
+    h_os_Close(nf);
     int32_t bad[3] = {OS_FLOAT, 2, 44100};
+    if (!h_os_FmtSupported(name, bad)) FAIL("44.1 kHz format reported as supported");
     char other[0x350] = {0};
     if (!h_os_Open(other, NULL, NULL, 0, name, bad, CAP, 0, 0) || h_os_State(other) != OS_NONE) FAIL("a 44.1 kHz stream opened");
 
@@ -62,7 +73,7 @@ int main(void) {
     uint64_t ms = (now_ns() - t0) / 1000000;
     if (h_os_Free(stream) != CAP) FAIL("frames not played back in 5 s: free %d", h_os_Free(stream));
     if (ms < 60) FAIL("100 ms of frames played in %llu ms", (unsigned long long)ms);
-    if (!atomic_load(&g_sig)) FAIL("no release event");
+    if (!atomic_load(&release_signals)) FAIL("no release event");
 
     // stopped with frames queued, a purge drops them
     for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write after playing");
@@ -71,23 +82,18 @@ int main(void) {
     h_os_Purge(stream);
     if (h_os_Free(stream) != CAP) FAIL("purge left %d frames queued", CAP - h_os_Free(stream));
 
-    // os_reclaim drains multiple completed blocks internally without emitting spurious re-signals on the stream's event.
+    // Reclaim must not re-signal synchronously. The worker can still deliver release notifications from Stop and pull.
     for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write for reclaim test %d", i);
     atomic_store(&a->state, STATE_STARTED);
     static int16_t played[2 * FRAMES * 2];
-    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
     pull(a, (uint8_t *)played, sizeof played);
-    t0 = now_ns();
-    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
-    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
-    if (sig1 == sig0) FAIL("no release signal after pulling two OutputStream blocks");
     if (h_os_Free(stream) != CAP) FAIL("os_reclaim did not reclaim both blocks");
-    if (atomic_load_explicit(&g_sig, memory_order_acquire) != sig1) FAIL("os_reclaim emitted spurious release signal");
+    if (bound_signals) FAIL("os_reclaim emitted a synchronous re-signal");
     atomic_store(&a->state, STATE_STOPPED);
 
     h_os_Close(stream);
     if (h_os_State(stream) != OS_NONE) FAIL("state after close");
-    printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&g_sig));
+    printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&release_signals));
     return 0;
 }
 

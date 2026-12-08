@@ -390,18 +390,44 @@ class DeriveProfile(Base):
         (moved / 'game.tsv').write_text('\n'.join(text) + '\n')
         self.assertEqual(dmsh_chain.inputs(game.Game(moved)), dmsh_chain.inputs(g))
 
+    def test_provisional_prep_seeds_manifest_from_repo_manifest_only_folder(self):
+        F = {'romfs': {'dirs': collections.Counter(), 'extb': {}, 'exts': {}, 'extc': {}, 'biggest': (0, 'big.bin')}, 'sdk': '14', 'program': None, 'mods': {'main': {'bid': BID}}}
+        fake_repo = self.tmp / 'repo'
+        repo_dir = fake_repo / 'dm/games' / f'{TID:016X}'
+        repo_dir.mkdir(parents=True)
+        seed = game.gzip_bytes('# Prewarm\nC\t0000000000000001_b\n')
+        (repo_dir / 'pso_manifest.tsv.gz').write_bytes(seed)
+
+        pdir = self.tmp / 'provisional_seeded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir))
+        self.assertEqual((pdir / 'pso_manifest.tsv.gz').read_bytes(), seed)
+        self.assertFalse((pdir / 'pso_manifest.tsv').exists())
+
+        # Existing non-empty local pso_manifest.tsv is preserved.
+        pdir2 = self.tmp / 'provisional_recorded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir2, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        (pdir2 / 'pso_manifest.tsv').write_text('# Local\nC\t0000000000000002_b\n')
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir2))
+        self.assertFalse((pdir2 / 'pso_manifest.tsv.gz').exists())
+        self.assertIn('0000000000000002_b', (pdir2 / 'pso_manifest.tsv').read_text())
+
     def test_region_stamp_follows_the_rewrite(self):   # a derived build is checked once per rewrite: a new cut checks again, a reused derivation keeps the stamp
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\n')   # every profile has one (the host is built with it)
         self.derive(); patched = self.tmp / 'work/patched_v65536'
         logs = self.tmp / 'logs'; logs.mkdir()
+        aoc = self.tmp / 'aoc'
         def boot(host, patched_dir, henv, *args):
             self.assertNotIn('DM_ALIAS_SIZE', henv)
             self.assertEqual(henv.get('DM_KEEP_ALIAS_CUTS'), '1')
+            self.assertEqual(henv.get('DM_AOC_DIR'), str(aoc))
             (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text('# table\n'); return 0
         def check(key):
             patched.with_name(patched.name + '.key').parent.mkdir(parents=True, exist_ok=True); patched.with_name(patched.name + '.key').write_text(key + '\n')
             with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir))
+                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir), aoc=aoc)
         g = check('a' * 64)
         self.assertTrue(nsp.region_checked(g, patched))
         self.derive(); self.assertTrue(nsp.region_checked(game.Game(self.pdir), patched))   # the derivation's inputs are unchanged: its stamp stays
@@ -468,7 +494,7 @@ class DeriveProfile(Base):
 
     def test_main_tells_the_region_check_the_builds_target(self):   # the stamp and the verdict above depend on it
         text = (Path(REPO) / 'scripts/build_ipa_from_nsp.py').read_text()
-        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac)', text)
+        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)', text)
 
     def test_region_check_sets_stdalloc_cap(self):   # set when the regions need it, worked out again by a later check, never over a value set by hand
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\n')

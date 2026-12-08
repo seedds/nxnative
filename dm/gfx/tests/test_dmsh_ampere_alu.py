@@ -5,7 +5,7 @@ F2I from a half, UP2UR, MEMBAR and ERRBAR). Needs DMSH_TEST_XLATE (the translato
 import math, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_ampere_mem import EXIT, PixelCovered, Translated, inst
+from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
 
 STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
 
@@ -944,6 +944,108 @@ class AmpereFloat64(Alu):
             with self.subTest(i2f=(src_sz, signed)):
                 msl = self.kept(self._i2f64(4, 10, src_sz=src_sz, dst_sz=3, signed=signed), to_f32, srcs=(10, 11))
                 self.assertNotIn('double', msl)
+
+
+class I2f64(Alu):
+    """I2F from 64-bit integer (op9 0x112) in the other operand forms. The movie upscaler f5aa4f8bf92f407b of the Switch 2 Edition takes it at +0x900 from
+    c[1][0] (form 5, the game's instruction below with its destination moved to R6); the translator took a register pair only (form 1) and stopped the shader there"""
+    GAME_C1 = (0x000e300000309000, 0x0040000000067b12)        # I2F.F32.U64.RP R6, c[1][0]: bank 1 at bits 54..58, byte offset 0 at 38..53, unsigned (bit 74 clear)
+    C1 = (0x000e300000301000, 0x0040400000067b12)             # I2F.F32.U64 R6, c[1][0x100], round to nearest (vec4 16)
+    C1_SIGNED = (0x000e300000301400, 0x0040400000067b12)      # I2F.F32.S64 R6, c[1][0x100], signed (bit 74)
+    ULDC_C1 = (0x000fe20000000a00, 0x0040000000047ab9)        # ULDC.64 UR4, c[1][0]
+    UREG = (0x000e300000301000, 0x0000000400067d12)           # I2F.F32.U64 R6, UR4:UR5 (form 6)
+    IMMEDIATE = (0x000e200000301000, 0x0000000100067912)      # I2F.F32.U64 R6, 0x1 (form 4): a 32-bit immediate as a 64-bit source, not seen in any shader
+
+    def assert_translated(self, msl):
+        notes = ' '.join(self.res.get('notes', []))
+        self.assertNotIn('not implemented', msl + notes)
+        self.assertNotIn('Exception', msl + notes)
+        self.assertRegex(msl, r'\w+\[int\(\w+\)\] = ')   # the kept() sink: the result was written to Rd (or Rd:Rd+1)
+        return msl
+
+    def words_low_first(self, msl, word):
+        """Both words of the source are read, the low one first: top = (high word is zero) ? low : high"""
+        self.assertRegex(msl, rf'\? as_type<int>\([^;]*_m0\[{word}\]\.x\) : as_type<int>\([^;]*_m0\[{word}\]\.y\)')
+
+    def test_the_games_c1_words_translate(self):
+        msl = self.assert_translated(self.kept(self.GAME_C1))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 0)
+
+    def test_c1_words_translate(self):
+        msl = self.assert_translated(self.kept(self.C1))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 16)   # c[1][0x100] and c[1][0x104]: two words of the c1 binding
+        msl = self.assert_translated(self.kept(self.C1_SIGNED))
+        for word in ('x', 'y'):   # signed: the magnitude of the two's complement, both words
+            self.assertRegex(msl, rf'_m0\[16\]\.{word}\)')
+
+    def test_uniform_pair_translates(self):
+        msl = self.assert_translated(self.kept(self.ULDC_C1, self.UREG))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 0)
+
+    def test_a_64_bit_immediate_is_refused(self):
+        """What a 32-bit immediate means as a 64-bit integer source is not known, so it is not guessed"""
+        with self.assertRaises(AssertionError) as raised:
+            self.kept(self.IMMEDIATE)
+        self.assertIn('I2F from a 64-bit immediate', str(raised.exception))
+
+
+def i2f32_bits(value, signed, rnd):
+    """The float32 bits of a 64-bit integer (two's complement when signed), rounded as rnd: 0 nearest (a tie to even), 1 down, 2 up, 3 toward zero. Whole numbers only"""
+    sign = 0x80000000 if signed and value >> 63 else 0
+    m = (1 << 64) - value if sign else value
+    if m == 0: return 0
+    e = m.bit_length() - 1
+    q, r = (m << (23 - e), 0) if e <= 23 else divmod(m, 1 << (e - 23))
+    if r:
+        half = 1 << (e - 24)
+        up = r > half or (r == half and q & 1) if rnd == 0 else (bool(sign) if rnd == 1 else not sign if rnd == 2 else False)
+        if up: q += 1
+    if q == 1 << 24: q >>= 1; e += 1
+    return sign | ((e + 127) << 23) | (q & 0x7fffff)
+
+
+class I2f64OnGpu(Alu):
+    """The conversion on this Mac's GPU: one thread loads a 64-bit integer from storage buffer 0, converts it and adds the float to word 0, which starts at 0"""
+    LDG64 = (HalfRed.LDG_R6[0] | 1 << 9, 0x0000083f08047981)   # LDG.E.64 R4, [R8.64 + 8]
+    RED = (FloatRed.RED_E[0], FloatRed.RED_E[1] | 7 << 12)     # RED.E.F32.FTZ.RN [R8.64], R6, not predicated
+    VALUES = (0x0000000001000001, 0x0000000001000003, 0x000000007fffffff, 0x0123456789abcdef, 0x8000000000000001, 0xffffffffffffffff)
+
+    def convert(self, value, signed, rnd):
+        import metal_kernel
+        i2f = (0x000fe20000000000 | (int(signed) << 10) | (2 << 11) | (rnd << 14) | (3 << 20), 0x112 | 1 << 9 | 7 << 12 | 6 << 16 | 4 << 32)   # I2F.F32.{U,S}64 R6, R4:R5
+        msl = self.translate(b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, self.LDG64)) + inst(*waiting(i2f)) + inst(*waiting(self.RED)) + inst(*EXIT),
+                             nvn2_cs=[0, 1, 0, 0x20, 0])
+        return metal_kernel.run(msl, 'main0', [0, 0, value & 0xffffffff, value >> 32], 1, argument_buffer=True)[0]
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_rounds_as_the_modes_say(self):
+        # Unsigned and signed, nearest and up (the movie upscaler's instruction rounds up). Unsigned 2^24 + 1 is a tie: nearest goes to the even 2^24, up to 2^24 + 2.
+        # Signed, the same words are negatives: 0x8000000000000001 is -(2^63 - 1), next to 2^63, whose next float below is 2^63 - 2^39: nearest -2^63, up (toward zero) -(2^63 - 2^39)
+        for signed in (False, True):
+            for rnd in (0, 2):
+                for value in self.VALUES:
+                    with self.subTest(signed=signed, rnd=rnd, value=hex(value)):
+                        self.assertEqual(self.convert(value, signed, rnd), i2f32_bits(value, signed, rnd))
+
+
+class DeferredWrites(Alu):
+    """Scoreboard writes deferred to the first wait (Translator.EmitOpsAmpere): how many shadow registers a block holds at once is unbounded. A guarded write holds two,
+    its value and the guard as it was at issue. Tears of the Kingdom Switch 2 Edition's movie upscaler shaders 32a8e9fb72b6396c, 37263a996082ba77, 738a7ae40b71def4 and
+    ab432a6f2ceb2edb hold 362 in their first block, and the translator previously stopped each at 256 with "more deferred register writes pending at once than shadow registers\""""
+
+    @staticmethod
+    def guarded_s2r(rd):   # @P0 S2R Rd, SR_TID.X: write barrier 0, waits on nothing (s2r_tid under P0 instead of PT)
+        hi, lo = s2r_tid(rd)
+        return (hi, lo & ~(7 << 12))
+
+    def test_more_writes_at_once_than_the_old_256_shadow_limit(self):
+        regs = [r for r in range(160) if r not in (5, 9)][:150]   # 150 registers, R6 among them; not R5 (P0 reads it) nor R9 (the store's index)
+        msl = self.translate(inst(*GuardedWrites.MOV_R5) + inst(*GuardedWrites.P0) + b''.join(inst(*self.guarded_s2r(r)) for r in regs) + inst(*waiting(STORE)) + inst(*EXIT), shared=0x1000)
+        self.assertEqual(msl.count('? 1065353216 : 0;'), 150)   # every deferred register keeps its guard as it was at issue
+        self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ class NroPack(unittest.TestCase):
         self.repo = self.tmp / 'repo'; self.exe = self.tmp / 'game/ExeFS'; self.rom = self.exe.parent / 'RomFS'
         self.exe.mkdir(parents=True); self.rom.mkdir(); (self.exe / 'main').write_bytes(b'NSO0' + bytes(0x50))
         (self.rom / 'game.nrr').write_bytes(b'registered')
-        for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
+        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
             p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
         self.out = self.tmp / 'patched_test'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.g = types.SimpleNamespace(words=lambda k: ['main'], modules_in=lambda folder: ['main'])
@@ -59,8 +59,10 @@ class NroPack(unittest.TestCase):
         self.build()
         (self.repo / 'dm/gfx/tools/smash_arc.py').write_text('v2'); self.build()
         self.assertEqual((self.collections, self.rewrites), (2, 1))   # identical collected bytes can reuse the rewrite
+        (self.repo / 'dm/tools/decomp.py').write_text('v2'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (3, 1))
         (self.repo / 'dm/tools/nso_syms.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (3, 2))   # the rewriter also reads symbols directly
+        self.assertEqual((self.collections, self.rewrites), (4, 2))   # the rewriter also reads symbols directly
 
     def test_removed_registration_drops_stale_manifest(self):
         self.build(); (self.rom / 'game.nrr').unlink(); self.build()
@@ -315,7 +317,7 @@ class CaptureNro(unittest.TestCase):
             sized.append(g.get('mem_reserve'))
             return g
 
-        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False):
+        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=None):
             events.append('region_check')
             raise RuntimeError('stop after region_check')
 

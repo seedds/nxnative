@@ -170,30 +170,36 @@ int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const mod
     }
     return snprintf(buf, cap, " %s%s%#llx", tag, sep, (unsigned long long)a);
 }
-void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
-#define off crash_off
+static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
     module_t *m = module_of((void *)a);
     Dl_info di;
-    int have = !m && dladdr((void *)a, &di);
+    // Return addresses point one instruction past the call (bl/blr); for a noreturn call at the end of a function
+    // (die/abort, diag_abort), a lands at +0 of the next symbol in .text, so look up a - 1 for host symbolization.
+    int have = !m && dladdr((void *)(is_ra && a ? a - 1 : a), &di);
     char b[256];
     crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
-    fputs(b, stderr);
+    fputs(b, f);
+}
+void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
+#define off crash_off
+    crash_off_to(stderr, tag, a, 0);
 }
 // Frame pointer backtrace: x29 chain [fp]=previous frame's fp, [fp+8]=return address; only 8-byte aligned, monotonically increasing frames are walked.
 // Each frame is read with vm_read_overwrite, which fails instead of faulting: code built without frame pointers keeps data in x29 (STEINS;GATE RE:BOOT's main+0x38921c: x29 = 0x430),
 // and a probe's backtrace there used to crash the host
-void dm_backtrace(uint64_t fp) {
-    fprintf(stderr, "[dm] bt:");
+void dm_backtrace_to(FILE *f, uint64_t fp) {
+    fputs("[dm] bt:", f);
     for (int i = 0; i < 32 && fp && !(fp & 7); i++) {
         uint64_t w[2]; vm_size_t got = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) break;
         uint64_t nfp = w[0], ra = w[1];
-        off("", ra);
+        crash_off_to(f, "", ra, 1);
         if (nfp <= fp) break;
         fp = nfp;
     }
-    fputc('\n', stderr);
+    fputc('\n', f);
 }
+void dm_backtrace(uint64_t fp) { dm_backtrace_to(stderr, fp); }
 // ---------- Page fault hooks (write-protect dirty page tracking) ----------
 // Called in registration order before on_crash prints the crash state; returning 1 = handled (return directly and re-execute the faulting instruction); the crash path is taken only when all return 0.
 // Hooks run in signal handler context: only table lookups / atomic operations / mprotect are allowed, no memory allocation and no locking.
@@ -299,7 +305,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     funlockfile(stderr);
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); off("lr", uc->uc_mcontext->__ss.__lr);
+    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); crash_off_to(stderr, "lr", uc->uc_mcontext->__ss.__lr, 1);
     fprintf(stderr, " sp=%#llx\n", uc->uc_mcontext->__ss.__sp);
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");

@@ -27,11 +27,32 @@ struct AppSettingsView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             pathRow(
                                 title: "Repository Root",
-                                placeholder: "Path to nxnative checkout",
+                                placeholder: state.hasBundledRepo ? "Built-in (bundled with NxNative.app)" : "Path to nxnative checkout",
                                 text: $state.repoRootPath,
-                                chooseDirectories: true
+                                chooseDirectories: true,
+                                trailingButton: state.hasBundledRepo && !state.repoRootPath.isEmpty
+                                    ? ("Use Bundled", { state.useBundledRepo() })
+                                    : nil
                             ) {
                                 state.runHealthCheck()
+                            }
+
+                            if state.hasBundledRepo && state.repoRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                if state.isPreparingBundledRepo {
+                                    Text("Preparing built-in nxnative build files…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if let err = state.bundledRepoError {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                } else {
+                                    let commitNote = state.bundledCommit.map { " (\($0))" } ?? ""
+                                    Text("Using built-in nxnative build files\(commitNote). Leave empty to use the bundled copy, or choose a local checkout to override.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
 
                             // A venv folder or an interpreter. Symlinks are kept: a venv's bin/python3 is a
@@ -174,9 +195,54 @@ struct AppSettingsView: View {
                         }
                         .padding(6)
                     }
+
+                    GroupBox("App Updates") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("NxNative.app \(state.currentAppVersion)")
+                                        .font(.subheadline.weight(.medium))
+                                    Text(updateSummaryText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let release = state.updateStatus.availableRelease {
+                                    Button("Update…") {
+                                        onClose()
+                                        state.showingUpdateSheet = true
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .help("Update to \(release.version)")
+                                }
+                                Button("Check for Updates") {
+                                    onClose()
+                                    state.checkForUpdates(userInitiated: true)
+                                }
+                                .controlSize(.small)
+                                .disabled(state.updateStatus.isBusy)
+                            }
+                        }
+                        .padding(6)
+                    }
                 }
                 .padding(20)
             }
+        }
+    }
+
+    private var updateSummaryText: String {
+        switch state.updateStatus {
+        case .idle: return "Checks GitHub Releases automatically on launch."
+        case .checking: return "Checking GitHub Releases…"
+        case .upToDate: return "You are running the latest release."
+        case .available(let r): return "Version \(r.version) is available."
+        case .downloading(let r, let frac, _, _):
+            return frac.map { "Downloading \(r.version) (\(Int(($0 * 100).rounded()))%)…" } ?? "Downloading \(r.version)…"
+        case .installing(_, let stage): return stage
+        case .readyToOpenDMG(let r, _, _): return "Downloaded \(r.assetName). Open the DMG to install."
+        case .failed(let msg): return msg
         }
     }
 
@@ -188,6 +254,7 @@ struct AppSettingsView: View {
         chooseDirectories: Bool,
         keepSymlinks: Bool = false,
         selection: @escaping (URL) -> String = { $0.path },
+        trailingButton: (title: String, action: () -> Void)? = nil,
         onChanged: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
@@ -209,6 +276,9 @@ struct AppSettingsView: View {
                     text.wrappedValue = selection(url)
                     onChanged()
                 }
+            }
+            if let trailingButton {
+                Button(trailingButton.title, action: trailingButton.action)
             }
         }
     }

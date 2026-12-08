@@ -516,8 +516,9 @@ class BindlessCbCoalesced(Translated):
         self.assertIsNone(HELPER.search(msl))
         self.assertIsNone(HELPER2.search(msl))
 
-    def test_dynamic_index_ldc64_coalesces_to_one_base(self):
-        # Dynamic-index LDC.64 (size=5) reads word (Pattern 3) and word+4 (Pattern 2) from the same handle -> 1 dmsh_raw_base.
+    def test_size_two_bindless_dynamic_pair_does_not_coalesce(self):
+        # A standalone dynamic-index LDC.64 (2 loads: word and word+4) stays uncoalesced because dmsh_raw_base + 2 LoadRawOff
+        # is larger than 2 scalar lookups; minimum group size for bindless-CB handles is 3.
         code = (
             self.s2ur(4, 0x21), self.s2ur(5, 0x22),
             s2r_tid(9),
@@ -525,12 +526,24 @@ class BindlessCbCoalesced(Translated):
             sts(6, 0), sts(7, 4),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertNotIn('dmsh_raw_base(', msl)
+
+    def test_size_three_bindless_group_coalesces(self):
+        # Three bindless-CB loads sharing (UR4, UR5) meet the >= 3 threshold and coalesce to 1 dmsh_raw_base + 3 LoadRawOff.
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            sts(6, 0), sts(7, 4), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         self.assertIn('int dmsh_raw_base(', msl)
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
         off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
         self.assertTrue(off_fn, msl[:4000])
-        self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 2, main)
+        self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
     def test_folded_zero_handle_hi_coalesces(self):
         # When UR5 is unwritten (Const(0)), baseHi folds to (UR4 >> 28) [& 0x1ffff] without BitwiseOr; still coalesces.
@@ -550,12 +563,14 @@ class BindlessCbCoalesced(Translated):
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
     def test_non_dominating_sibling_branches_do_not_hoist(self):
-        # One bindless-CB load under P0 and one under !P0 (sibling conditional blocks): neither dominates the other -> 0 dmsh_raw_base.
+        # Two bindless-CB loads under P0 and two under !P0 (sibling conditional blocks): neither dominates the other -> 0 dmsh_raw_base.
         code = (
             self.s2ur(4, 0x21), self.s2ur(5, 0x22),
             self.ldc_bindless(6, 4, rb=255, off=0, pred=0),
-            self.ldc_bindless(7, 4, rb=255, off=4, pred=8),
-            sts(6, 0), sts(7, 4),
+            self.ldc_bindless(7, 4, rb=255, off=4, pred=0),
+            self.ldc_bindless(8, 4, rb=255, off=8, pred=8),
+            self.ldc_bindless(10, 4, rb=255, off=12, pred=8),
+            sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         self.assertNotIn('dmsh_raw_base(', msl)
@@ -567,8 +582,9 @@ class BindlessCbCoalesced(Translated):
             s2r_tid(9), s2r_tid(5),
             self.ldc_bindless(6, 4, rb=255, off=0),
             self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
             ATOMG_INC,
-            sts(6, 0), sts(7, 4),
+            sts(6, 0), sts(7, 4), sts(8, 8),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+' + CACHE12 + r',', msl)
@@ -581,7 +597,8 @@ class BindlessCbCoalesced(Translated):
             self.s2ur(4, 0x21), self.s2ur(5, 0x22),
             self.ldc_bindless(6, 4, rb=255, off=0),
             self.ldc_bindless(7, 4, rb=255, off=4),
-            sts(6, 0), sts(7, 4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            sts(6, 0), sts(7, 4), sts(8, 8),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000, stage_memory=[0, 0, 0, 0, 0])
         self.assertNotIn('dmsh_raw_base(', msl)

@@ -2062,7 +2062,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             foreach ((RawBaseKey key, List<RawLoadCandidate> list) in byKey)
             {
-                if (list.Count < 2)
+                // For bindless-CB handle groups, dmsh_raw_base + 2 LoadRawOff helpers costs more instructions/registers
+                // than 2 plain scalar lookups (e.g. standalone dynamic LDC.64 pairs); require >= 3 members to coalesce.
+                int minGroupSize = key.IsBindlessHandle ? 3 : 2;
+                if (list.Count < minGroupSize)
                 {
                     continue;
                 }
@@ -2110,7 +2113,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         used[j] = true;
                     }
 
-                    if (members.Count < 2)
+                    if (members.Count < minGroupSize)
                     {
                         continue;
                     }

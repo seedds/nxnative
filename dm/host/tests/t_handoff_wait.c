@@ -6,13 +6,13 @@
 #include <stdatomic.h>
 #include <unistd.h>
 static int observe_handoff_wait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
-#define pthread_cond_timedwait observe_handoff_wait
+#define pthread_cond_timedwait_relative_np observe_handoff_wait
 #include "../hle_thread.c"
-#undef pthread_cond_timedwait
+#undef pthread_cond_timedwait_relative_np
 
 enum { WAIT_STORM, WAIT_NOTIFY, WAIT_BACKSTOP };
 static _Atomic int wait_case, entered_wait;
-static int observe_handoff_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
+static int observe_handoff_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *rel) {
     int phase = atomic_load(&wait_case);
     if (phase != WAIT_STORM && (cv == &g_hand_cv || cv == &cur()->hcv)) {
         atomic_store(&entered_wait, 1);
@@ -20,7 +20,7 @@ static int observe_handoff_wait(pthread_cond_t *cv, pthread_mutex_t *mu, const s
         // even if a timer would have rescued the handoff in production.
         if (phase == WAIT_NOTIFY) return pthread_cond_wait(cv, mu);
     }
-    return pthread_cond_timedwait(cv, mu, deadline);
+    return pthread_cond_timedwait_relative_np(cv, mu, rel);
 }
 
 static void timeout(int sig) { (void)sig; const char m[] = "[RED] handoff wait test timed out\n"; write(2, m, sizeof m - 1); _exit(99); }

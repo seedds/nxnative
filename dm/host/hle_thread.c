@@ -110,9 +110,9 @@ static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: coun
 static int g_core_preempt;   // also check already-runnable peers after every thread SVC (profile / DM_PREEMPT)
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
-// G is taken, let go and waited on only through g_lock, g_unlock and g_cond_wait. A wake is signalled with G let go: signalled while the waker held G, the woken thread woke
+// G is taken, let go and waited on only through g_lock, g_unlock, g_cond_wait and g_cond_wait_until. A wake is signalled with G let go: signalled while the waker held G, the woken thread woke
 // into G still held and slept again on it (Breath of the Wild's main thread on the Mac: _pthread_mutex_firstfit_lock_slow under its cond_wait, 5-7% of its busy time).
-// wake() queues the thread on its waker's short list (t_wdef; past WDEF it signals at once), g_unlock signals the list after the unlock, and g_cond_wait, which can only let
+// wake() queues the thread on its waker's short list (t_wdef; past WDEF it signals at once), g_unlock signals the list after the unlock, and g_cond_wait / g_cond_wait_until, which can only let
 // G go inside the wait, first lets it go and returns as a spurious wakeup. thr_free waits out a signal still in flight to the thread it frees (sig_pend).
 // DM_WAKE_UNLOCKED=0 signals under G, as before
 enum { WDEF = 8 };
@@ -130,10 +130,21 @@ static inline void g_unlock(void) {
     pthread_mutex_unlock(&G);
     for (int i = 0; i < n; i++) wake_signal(d[i]);
 }
-// Wait on cv holding G (dl: CLOCK_REALTIME deadline, NULL none); as pthread_cond_wait, it may return early, and every caller rechecks its condition in a loop
-static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
+// Wait on cv holding G, with no timeout; as pthread_cond_wait, it may return early, and every caller rechecks its condition in a loop
+static inline int g_cond_wait(pthread_cond_t *cv) {
     if (t_nwdef) { g_unlock(); g_lock(); return 0; }   // this hold's wakes first, with G let go: a spurious wakeup to the caller
-    return dl ? pthread_cond_timedwait(cv, &G, dl) : pthread_cond_wait(cv, &G);
+    return pthread_cond_wait(cv, &G);
+}
+// As g_cond_wait, until a monotonic deadline (host ns on CLOCK_UPTIME_RAW, the base of mono_deadline): each pass waits for what is left of it
+// (pthread_cond_timedwait_relative_np). A CLOCK_REALTIME deadline for pthread_cond_timedwait ends every pending wait early, or holds it for as long, when the wall clock
+// is stepped (a time sync, a manual change). Not now_ns(): tests replace it with a clock they drive
+static inline uint64_t mono_deadline(uint64_t ns) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ns; }
+static inline int g_cond_wait_until(pthread_cond_t *cv, uint64_t deadline) {
+    if (t_nwdef) { g_unlock(); g_lock(); return 0; }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= deadline) return ETIMEDOUT;
+    uint64_t left = deadline - now; struct timespec rel = {(time_t)(left / 1000000000u), (long)(left % 1000000000u)};
+    return pthread_cond_timedwait_relative_np(cv, &G, &rel);
 }
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
@@ -276,14 +287,11 @@ int dm_yield_to_core_peers(int all) {
             if (t != self && t->started && !t->exited && !t->host_owned && t->mask == bit && t->prio < self->prio && thr_runnable(t) && (all || thr_in_handoff(t, self))) busy = 1;
         if (!busy) break;
         waited = 1;
-        struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_nsec += HANDOFF_BACKSTOP_NS;
-        if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+        uint64_t dl = mono_deadline(HANDOFF_BACKSTOP_NS);
         int rc;
         if (all) {
             g_hand_waiters++;
-            rc = g_cond_wait(&g_hand_cv, &dl);
+            rc = g_cond_wait_until(&g_hand_cv, dl);
             g_hand_waiters--;
         } else {
             if (!self->hcv_init) {
@@ -292,7 +300,7 @@ int dm_yield_to_core_peers(int all) {
                 self->hcv_init = 1;
             }
             self->hwait = 1;
-            rc = g_cond_wait(&self->hcv, &dl);
+            rc = g_cond_wait_until(&self->hcv, dl);
             self->hwait = 0;
         }
         if (rc == ETIMEDOUT) atomic_fetch_add_explicit(&g_hand_timeouts, 1, memory_order_relaxed);
@@ -354,11 +362,9 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
-    struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000;
-                  if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    uint64_t dl = ns > 0 ? mono_deadline((uint64_t)ns) : 0;   // monotonic: a wall-clock step does not move it
     while (!t->woke) {
-        int rc = g_cond_wait(&t->cv, ns > 0 ? &dl : NULL);
+        int rc = ns > 0 ? g_cond_wait_until(&t->cv, dl) : g_cond_wait(&t->cv);
         if (rc == ETIMEDOUT && !t->woke) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     }
     return t->wres;
@@ -437,7 +443,7 @@ static void *thread_main(void *p) {
     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
     // CloseHandle before StartThread ends the thread here (closed_unstarted): as on Horizon, closing the last handle of a thread that never ran destroys it.
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
-    g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
+    g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv);
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
@@ -461,7 +467,7 @@ static void thr_put(thr_t *t) {   // Holding G; drop a reference taken with t->r
 static void act_wait(thr_t *t) {   // Holding G, caller holds a reference on t: wait out an in-flight SetThreadActivity pause on t (Horizon's KThread::m_activity_pause_lock)
     if (!t->act_busy) return;
     t->act_waiters++;
-    while (t->act_busy) g_cond_wait(&t->pcv, NULL);
+    while (t->act_busy) g_cond_wait(&t->pcv);
     t->act_waiters--;
 }
 static void wake_sync_waiters(const void *obj);
@@ -507,7 +513,7 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
         t->ctx_sp = __darwin_arm_thread_state64_get_sp(*ss) - 32; t->ctx_pc = __darwin_arm_thread_state64_get_pc(*ss); t->ctx_pstate = ss->__cpsr;
         memcpy(t->ctx_v, uc->uc_mcontext->__ns.__v, sizeof t->ctx_v); t->ctx_fpcr = uc->uc_mcontext->__ns.__fpcr; t->ctx_fpsr = uc->uc_mcontext->__ns.__fpsr;
         t->ctx_ok = 1;
-        while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }
+        while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv); }
         t->paused = 0; t->ctx_ok = 0;
     }
     g_unlock();
@@ -525,7 +531,7 @@ void thr_svc_leave(void) {
     thr_t *t = pthread_getspecific(g_keythr); if (!t) return;
     int in = 1; if (atomic_compare_exchange_strong(&t->svc_state, &in, 0)) { atomic_store(&t->svc_regs, NULL); return; }   // no pause requested: G is not needed (every other thread's SVC takes it)
     g_lock();
-    while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }
+    while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv); }
     t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store(&t->svc_regs, NULL);
     g_unlock();
 }
@@ -1308,8 +1314,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                     while (!t->paused && !t->exited) {
                         g_unlock(); pthread_kill(t->pt, SIGUSR2); g_lock();
                         if (t->paused || t->exited) break;
-                        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-                        g_cond_wait(&t->pcv, &dl);
+                        g_cond_wait_until(&t->pcv, mono_deadline(100000));   // 100 us
                         if (!warned && now_ns() - t0 > 1000000000ull) { warned = 1; LOG("[RED] thread %#x still not suspended after more than 1 second (stuck in host code?)", t->handle); }
                     }
                     t->act_busy = 0;

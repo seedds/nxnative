@@ -1,7 +1,7 @@
 // Short timed waits as polls, through real thread SVCs on one guest thread.
 // Drive the run/gap clock explicitly: a CI deschedule longer than SPIN_GAP_NS
 // legitimately resets the run, so 20 ms of wall time need not include a backoff.
-// Host condition waits still use the real clock and pthread timed waits. Sleep
+// Host condition waits still use the real (monotonic) clock and pthread relative timed waits. Sleep
 // requests are observed without waiting: the frozen poll clock would otherwise
 // make sleep_precise repeat each real sleep until its iteration limit, which
 // exhausted the watchdog on CI.
@@ -22,18 +22,24 @@ static int test_nanosleep(const struct timespec *request, struct timespec *remai
     if (sleep_hook) sleep_hook();
     return 0;
 }
-static _Thread_local struct timespec wait_start;
+// A wall-clock step: every CLOCK_REALTIME read the host makes is moved by wall_step_ns (a time sync, a manual change). Guest timed waits must not depend on it
+static _Atomic int64_t wall_step_ns; static _Atomic unsigned realtime_reads;
 static int test_clock_gettime(clockid_t clock, struct timespec *ts) {
     int r = clock_gettime(clock, ts);
-    if (!r && clock == CLOCK_REALTIME) wait_start = *ts;
+    if (!r && clock == CLOCK_REALTIME) {
+        int64_t ns = (int64_t)ts->tv_sec * 1000000000ll + ts->tv_nsec + atomic_load(&wall_step_ns);
+        ts->tv_sec = (time_t)(ns / 1000000000ll); ts->tv_nsec = (long)(ns % 1000000000ll); atomic_fetch_add(&realtime_reads, 1);
+    }
     return r;
 }
 static int signal_wait, waiter_ready;   // signal_wait is set before starting the signaller; waiter_ready is protected by G
 static pthread_cond_t ready_cv = PTHREAD_COND_INITIALIZER;
-static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct timespec *deadline) {
-    if (!signal_wait) return pthread_cond_timedwait(cv, mutex, deadline);
-    int64_t ns = (deadline->tv_sec - wait_start.tv_sec) * 1000000000ll + deadline->tv_nsec - wait_start.tv_nsec;
-    assert(ns == 250000);   // the production wait must have been lengthened, not merely counted as a backoff
+// block() waits for what is left of a monotonic deadline (g_cond_wait_until: pthread_cond_timedwait_relative_np): the first pass of the lengthened wait asks for at most
+// 250 us, less only by the time between taking the deadline and waiting
+static int test_timedwait_rel(pthread_cond_t *cv, pthread_mutex_t *mutex, const struct timespec *rel) {
+    if (!signal_wait) return pthread_cond_timedwait_relative_np(cv, mutex, rel);
+    int64_t ns = rel->tv_sec * 1000000000ll + rel->tv_nsec;
+    assert(ns > 0 && ns <= 250000);   // the production wait must have been lengthened, not merely counted as a backoff
     waiter_ready = 1; pthread_cond_signal(&ready_cv);
     // Only the signal case has no OS timeout: the signaller must run after this
     // waiter releases G, even when CI takes longer than 250 us to schedule it.
@@ -42,12 +48,12 @@ static int test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mutex, const stru
 }
 #define now_ns test_now_ns
 #define clock_gettime test_clock_gettime
-#define pthread_cond_timedwait test_timedwait
+#define pthread_cond_timedwait_relative_np test_timedwait_rel
 #define nanosleep test_nanosleep
 #include "../hle_thread.c"
 #undef now_ns
 #undef clock_gettime
-#undef pthread_cond_timedwait
+#undef pthread_cond_timedwait_relative_np
 #undef nanosleep
 
 static _Atomic uint32_t mutex_word, condition_key;
@@ -159,7 +165,7 @@ static void sleep_run(int64_t ns, int steps, int expect_backoff) {
 static void *signaller(void *unused) {
     (void)unused;
     g_lock();
-    while (!waiter_ready) g_cond_wait(&ready_cv, NULL);
+    while (!waiter_ready) g_cond_wait(&ready_cv);
     assert(g_wait && g_wait->wkind == 2 && g_wait->wkey == (uint64_t)&condition_key);
     g_unlock();
     uint64_t r[32] = {(uint64_t)&condition_key, 1}; svc_thread(0x1D, r);
@@ -214,6 +220,21 @@ int main(void) {
     assert(backoffs() == b0 + 1);
     poll_step(500, 0, 0); assert(backoffs() == b0 + 1);
     puts("PASS: a lengthened wait returns at the signal and the next poll starts a new run");
+
+    // A wall-clock step moves no guest timeout: a 20 ms wait lasts 20 ms (not an hour, not nothing) with the clock stepped 1 hour forward or back before and during it
+    {
+        const int64_t steps[] = {3600ll * 1000000000ll, -3600ll * 1000000000ll};
+        for (int i = 0; i < 2; i++) {
+            atomic_store(&wall_step_ns, steps[i]); unsigned rt0 = atomic_load(&realtime_reads);
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            assert(cv_wait(20000000) == R_TIMEOUT);
+            uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+            atomic_store(&wall_step_ns, 0);
+            assert(took >= 20000000 && took < 2000000000ull);
+            assert(atomic_load(&realtime_reads) == rt0);   // the deadline never reads the wall clock
+        }
+    }
+    puts("PASS: a guest timed wait lasts its own length when the wall clock is stepped an hour either way");
 
     poll_run(0, 0, 0);
     puts("PASS: zero-timeout condition variable waits time out at once and back off at 2 ms, not before");

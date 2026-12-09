@@ -87,7 +87,7 @@ static void *work(void *arg) {
     if (wait_kind == 0) {
         g_lock();
         worker_ready = 1;
-        while (!worker.started) g_cond_wait(&worker.cv, NULL);
+        while (!worker.started) g_cond_wait(&worker.cv);
         g_unlock();
     }
     uint32_t handle = event_read; uint64_t r[32] = {0};
@@ -335,7 +335,7 @@ static int request_test_sleep(const struct timespec *ts, struct timespec *remain
 
 static void *request_work(void *arg) {
     thr_t *t = arg; pthread_setspecific(g_keythr, t); t->host_work = &dm_host_work;
-    g_lock(); worker_ready = 1; while (!t->started) g_cond_wait(&t->cv, NULL); g_unlock();
+    g_lock(); worker_ready = 1; while (!t->started) g_cond_wait(&t->cv); g_unlock();
     in_request = 1;
     for (int i = 0; i < request_calls; i++) dm_thread_service_request();
     in_request = 0;

@@ -9138,14 +9138,19 @@ static int gsb_geom(const tex_t *t, unsigned level, unsigned slice, unsigned n, 
 }
 static void gsb_missed(const tex_t *t, unsigned level, const char *why);
 // The swizzle into the storage: src the GPU address of the linear region's first image at column xb0 & ~15 (rows pitch apart, images img apart)
-static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img) {
+static id<MTLComputePipelineState> gsb_swz_pso(void) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (failed) return;
+    if (failed) return nil;
     if (!ps) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("deswz", &e); id<MTLFunction> fn = [lib newFunctionWithName:@"swz"];
         ps = fn ? dev_cps(fn, &e) : nil;
-        if (!ps) { failed = 1; MLOG("[RED] cannot create the GPU swizzle into texture storage: %s (what the GPU writes into textures stays out of their storage)", e.localizedDescription.UTF8String); return; }
+        if (!ps) { failed = 1; MLOG("[RED] cannot create the GPU swizzle into texture storage: %s (what the GPU writes into textures stays out of their storage)", e.localizedDescription.UTF8String); return nil; }
     }
+    return ps;
+}
+// Encode one swizzle dispatch into an already-open compute encoder (*ce, opened via dispatch_enc on first use so a batch shares one barrier and one PSO bind).
+static void gsb_swz_one(id<MTL4ComputeCommandEncoder> *ce, id<MTLComputePipelineState> ps, const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img, int already_noted) {
+    if (!ps) return;
     void *pb; uint64_t po, pg, pt = 0, va = (uint64_t)(uintptr_t)t->mem, lo = 0, hi = 0;
     int sparse = t->pool && nvn_sparse_pool(t->pool);
     if (sparse) {   // the physical memory mapped behind the pages the store reaches, a table of their GPU addresses in the arena (sp_pages_gpu): the images' spans of the level
@@ -9163,20 +9168,35 @@ static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, 
     struct { uint64_t src_off, dst_off, base, pitch, img, layer_stride, e0n, e1s, e1n, pt, va, pt_pg; uint32_t x0, x1, y0, rows, th, gobs_x, gob2, td, z0, blocks_y, d3, lin; } *p = (void *)((uint8_t *)qb.contents + qo);
     _Static_assert(sizeof *p <= 160, "the swz parameters fit their arena slot");
     *p = (typeof(*p)){0, 0, g->base, pitch, img, g->layer_stride, e0n, e1s, e1n, pt, va, (va + lo) >> 12, g->xb0, g->xb1, g->by0, g->rows, g->th, g->gobs_x, (uint32_t)nvn_gob_order(&t->d), g->td, g->z0, g->blocks_y, g->d3, g->lin};
-    g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU);
-    id<MTL4ComputeCommandEncoder> e = dispatch_enc(); enc_c_pso(e, ps);
+    if (!already_noted) { g_wr_epoch++; g_mdx_epoch++; sbw_note(va, t->L.size, SBW_GPU); }
+    id<MTL4ComputeCommandEncoder> e = *ce;
+    if (!e) { e = dispatch_enc(); enc_c_pso(e, ps); *ce = e; } else { g_gp_disp++; }
     enc_c_args(e, src, 0); enc_c_args(e, pg, 1); enc_c_args(e, qb.gpuAddress + qo, 2); enc_c_args(e, eb ? eb.gpuAddress : pg, 3);
     uint32_t nx = (g->xb1 - (g->xb0 & ~15u) + 15) / 16;
     enc_c_dispatch(e, MTLSizeMake((nx + 31) / 32, g->rows, n), MTLSizeMake(32, 1, 1));
-    gsb_hold(t->mem, t->L.size);
+    if (!already_noted) gsb_hold(t->mem, t->L.size);
     if (pk) pk->stored++;
     g_gsb_bytes += (uint64_t)(g->xb1 - g->xb0) * g->rows * n;
     if (g_gsb_stores++ < 4) MLOG("texture in storage the CPU can read ser=%llu %ux%ux%u format %#x: what the GPU wrote is written into its storage on the GPU (bytes %u-%u of %u rows from %u, %u images)",
                                  (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, g->xb0, g->xb1, g->rows, g->by0, n);
 }
+static void gsb_swz(const tex_t *t, const gsb_geo *g, unsigned n, uint64_t src, size_t pitch, size_t img) {
+    id<MTL4ComputeCommandEncoder> ce = nil;
+    gsb_swz_one(&ce, gsb_swz_pso(), t, g, n, src, pitch, img, 0);
+}
 static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a write the storage of a texture uploaded from it does not get: its next upload drops it
     static int n; if (tex_storage_dst(t) && n++ < 8) MLOG("[RED] GPU write into ser=%llu %ux%ux%u format %#x target %d level %u not written into its storage (%s): the next upload from there drops it",
                                                          (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, level, why);
+}
+// GPU-only staging buffer reused across gsb_store and batched rt_mirror_drain (blit() and dispatch_enc() serialize every use); avoids exhausting the shared per-frame arena on repeated array-alias writes
+static id<MTLBuffer> g_gsb_st;
+static int gsb_st_ensure(size_t need) {
+    if (g_gsb_st && g_gsb_st.length >= need) return 1;
+    if (g_gsb_st) defer_obj_release(g_gsb_st);
+    g_gsb_st = [g_dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+    if (!g_gsb_st) return 0;
+    res_add(g_gsb_st);
+    return 1;
 }
 // After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host texture mt
 static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) {
@@ -9187,20 +9207,14 @@ static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigne
     if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return;
     uint32_t pad = g.xb0 & 15u;
     size_t pitch = ((size_t)(g.xb1 - (g.xb0 & ~15u)) + 15) & ~(size_t)15, img = pitch * g.rows, need = img * n;
-    static id<MTLBuffer> st;   // GPU-only staging buffer reused across stores (blit() and dispatch_enc() serialize every use); avoids exhausting the shared per-frame arena on repeated array-alias writes
-    if (!st || st.length < need) {
-        if (st) defer_obj_release(st);
-        st = [g_dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
-        if (!st) { gsb_missed(t, level, "no staging buffer"); return; }
-        res_add(st);
-    }
+    if (!gsb_st_ensure(need)) { gsb_missed(t, level, "no staging buffer"); return; }
     id<MTL4ComputeCommandEncoder> e = blit();
     for (unsigned z = 0; z < n; z++)
         enc_b_copy_texture_buffer(e, mt, g.d3 ? 0 : slice + z, level, MTLOriginMake((NSUInteger)g.tx, (NSUInteger)g.ty, g.d3 ? slice + z : 0), MTLSizeMake((NSUInteger)g.tw, (NSUInteger)g.tth, 1),
-                                  st, z * img + pad, pitch, img);
+                                  g_gsb_st, z * img + pad, pitch, img);
     int shift = rb_copy_shift(t, mt);   // into the guest's order
-    if (shift && !rb_swap_gpu(st.gpuAddress + pad, pitch, img, st.gpuAddress + pad, pitch, img, (size_t)(g.xb1 - g.xb0), g.rows, n, shift)) return;
-    gsb_swz(t, &g, n, st.gpuAddress, pitch, img);
+    if (shift && !rb_swap_gpu(g_gsb_st.gpuAddress + pad, pitch, img, g_gsb_st.gpuAddress + pad, pitch, img, (size_t)(g.xb1 - g.xb0), g.rows, n, shift)) return;
+    gsb_swz(t, &g, n, g_gsb_st.gpuAddress, pitch, img);
 }
 // After a buffer-to-texture copy into it: the region from the copy's source, at GPU address src (its first texel; rows row apart, images img apart), which holds the storage's bytes
 static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r, uint64_t src, size_t row, size_t img) {
@@ -9230,8 +9244,9 @@ static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
 // Deferred render-target storage mirrors within the current command buffer: consecutive passes into CPU-visible render targets coalesce repeated writes to the same subresource and
 // share a single compute/copy encoder when drained (at segment/submission end or before any reader/alias of their backing memory), instead of opening and closing a compute encoder after
 // every pass. Sparse virtual textures stay immediate so range checks only need ordinary backing spans.
-enum { RTMD_MAX = 256 };
+enum { RTMD_MAX = 256, RTMD_STAGING_CAP = 8u << 20 };
 typedef struct { tex_t t; void *tex; unsigned level, slice, n; uint64_t lo, hi; } rtmd_ent;
+typedef struct { gsb_geo g; size_t pitch, img, need; int shift, ok; } rtmd_plan;
 static rtmd_ent g_rtmd[RTMD_MAX];
 static uint64_t g_rtmd_env_lo = UINT64_MAX, g_rtmd_env_hi = 0;
 static int rtmd_hits_range(uint64_t lo, uint64_t hi) {
@@ -9253,6 +9268,8 @@ static int rtmd_overlaps_alias(const tex_t *t) {
     for (int i = 0; i < g_nrtmd; i++) if (g_rtmd[i].t.serial != t->serial && tex_storage_overlap(&g_rtmd[i].t, t)) return 1;
     return 0;
 }
+// Drain all deferred render-target writebacks in staging-capped batches: 1 copy phase -> 1 blit_barrier() -> 1 shared swz compute phase (0 inter-copy / inter-dispatch barriers).
+// Disjointness of every entry's written bytes in dst and edge snapshots is guaranteed by rt_mirror_defer (different serials have disjoint storage; same serials have distinct levels or disjoint slice runs).
 static void rt_mirror_drain(void) {
     if (!g_nrtmd || g_rtmd_flushing) return;
     if (g_enc) rp_end();
@@ -9262,14 +9279,73 @@ static void rt_mirror_drain(void) {
     memcpy(tmp, g_rtmd, (size_t)n * sizeof tmp[0]);
     g_nrtmd = 0; g_rtmd_env_lo = UINT64_MAX; g_rtmd_env_hi = 0;
     g_rtmd_flushing = 1;
+    rtmd_plan plan[RTMD_MAX];
+    int valid[RTMD_MAX], nv = 0;
     for (int i = 0; i < n; i++) {
-        id<MTLTexture> mt = CFBridgingRelease(tmp[i].tex);
-        gsb_store(&tmp[i].t, mt, tmp[i].level, tmp[i].slice, tmp[i].n, NULL);
+        rtmd_plan p = {0};
+        id<MTLTexture> mt = (__bridge id<MTLTexture>)tmp[i].tex;
+        if (tmp[i].n && mt && gsb_target(&tmp[i].t)) {
+            if (!gsb_host_ok(&tmp[i].t, mt) || tmp[i].level >= mt.mipmapLevelCount) {
+                gsb_missed(&tmp[i].t, tmp[i].level, "the host texture does not hold its bytes");
+            } else if (gsb_geom(&tmp[i].t, tmp[i].level, tmp[i].slice, tmp[i].n, NULL, &p.g) || (16 % p.g.bpb)) {
+                gsb_missed(&tmp[i].t, tmp[i].level, "a region or layout the store does not take");
+            } else if (p.g.d3 || tmp[i].slice + tmp[i].n <= mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) {
+                p.pitch = ((size_t)(p.g.xb1 - (p.g.xb0 & ~15u)) + 15) & ~(size_t)15;
+                p.img = p.pitch * p.g.rows; p.need = p.img * tmp[i].n;
+                p.shift = rb_copy_shift(&tmp[i].t, mt);
+                p.ok = 1;
+                valid[nv++] = i;
+            }
+        }
+        plan[i] = p;
     }
+    id<MTLComputePipelineState> ps = nv ? gsb_swz_pso() : nil;
+    for (int s = 0; s < nv; ) {
+        size_t offs[RTMD_MAX], total = 0;
+        int e = s;
+        while (e < nv) {
+            size_t padded = (plan[valid[e]].need + 255u) & ~(size_t)255u;
+            if (e > s && total + padded > RTMD_STAGING_CAP) break;
+            offs[e] = total; total += padded; e++;
+        }
+        if (!total || !gsb_st_ensure(total)) {
+            for (int k = s; k < e; k++) gsb_missed(&tmp[valid[k]].t, tmp[valid[k]].level, "no staging buffer");
+            s = e; continue;
+        }
+        id<MTL4ComputeCommandEncoder> be = blit();
+        for (int k = s; k < e; k++) {
+            int i = valid[k];
+            id<MTLTexture> mt = (__bridge id<MTLTexture>)tmp[i].tex;
+            const gsb_geo *g = &plan[i].g;
+            uint32_t pad = g->xb0 & 15u;
+            for (unsigned z = 0; z < tmp[i].n; z++)
+                enc_b_copy_texture_buffer(be, mt, g->d3 ? 0 : tmp[i].slice + z, tmp[i].level,
+                                          MTLOriginMake((NSUInteger)g->tx, (NSUInteger)g->ty, g->d3 ? tmp[i].slice + z : 0),
+                                          MTLSizeMake((NSUInteger)g->tw, (NSUInteger)g->tth, 1),
+                                          g_gsb_st, offs[k] + (size_t)z * plan[i].img + pad, plan[i].pitch, plan[i].img);
+        }
+        for (int k = s; k < e; k++) {
+            int i = valid[k];
+            if (!plan[i].shift) continue;
+            const gsb_geo *g = &plan[i].g;
+            uint32_t pad = g->xb0 & 15u;
+            if (!rb_swap_gpu(g_gsb_st.gpuAddress + offs[k] + pad, plan[i].pitch, plan[i].img,
+                             g_gsb_st.gpuAddress + offs[k] + pad, plan[i].pitch, plan[i].img,
+                             (size_t)(g->xb1 - g->xb0), g->rows, tmp[i].n, plan[i].shift)) plan[i].ok = 0;
+        }
+        id<MTL4ComputeCommandEncoder> ce = nil;
+        for (int k = s; k < e; k++) {
+            int i = valid[k];
+            if (plan[i].ok) gsb_swz_one(&ce, ps, &tmp[i].t, &plan[i].g, tmp[i].n, g_gsb_st.gpuAddress + offs[k], plan[i].pitch, plan[i].img, 1);
+        }
+        s = e;
+    }
+    for (int i = 0; i < n; i++) CFBridgingRelease(tmp[i].tex);
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     g_rtmd_flushing = 0;
 }
-// After the pass has ended, defer every non-sparse layer it drew into g_rtmd (deduplicating same-subresource overwrites); flush sparse or colliding aliases immediately in order.
+// After the pass has ended, defer every non-sparse layer it drew into g_rtmd (coalescing contiguous/overlapping slices of one (serial, tex, level) across attachments and passes);
+// flush sparse or colliding aliases immediately in order.
 // Callers of rp_end rely on no encoder being left open (with g_blit left open, Tears of the Kingdom stopped presenting on loading its opening at frame 1983).
 static void rt_mirror_defer(void) {
     int n = g_nrtm; g_nrtm = 0;
@@ -9296,17 +9372,27 @@ static void rt_mirror_defer(void) {
         }
         if (covered) { CFBridgingRelease(tex); continue; }
         if (need_drain) rt_mirror_drain();
-        int w = 0;
-        for (int j = 0; j < g_nrtmd; j++) {
-            if (g_rtmd[j].t.serial == t.serial && g_rtmd[j].tex == tex && g_rtmd[j].level == lv
-                && sl <= g_rtmd[j].slice && g_rtmd[j].slice + g_rtmd[j].n <= sl + cnt) {
-                CFBridgingRelease(g_rtmd[j].tex);
-                continue;
+        // Coalesce overlapping or contiguous [slice, slice + n) runs of the same (serial, tex, level) into one multi-slice entry (e.g. 6 cubemap faces attached in any order).
+        unsigned end = sl + cnt;
+        int merged = 1;
+        while (merged) {
+            merged = 0;
+            int w = 0;
+            for (int j = 0; j < g_nrtmd; j++) {
+                if (g_rtmd[j].t.serial == t.serial && g_rtmd[j].tex == tex && g_rtmd[j].level == lv
+                    && g_rtmd[j].slice <= end && sl <= g_rtmd[j].slice + g_rtmd[j].n) {
+                    if (g_rtmd[j].slice < sl) sl = g_rtmd[j].slice;
+                    if (g_rtmd[j].slice + g_rtmd[j].n > end) end = g_rtmd[j].slice + g_rtmd[j].n;
+                    CFBridgingRelease(g_rtmd[j].tex);
+                    merged = 1;
+                    continue;
+                }
+                if (w != j) g_rtmd[w] = g_rtmd[j];
+                w++;
             }
-            if (w != j) g_rtmd[w] = g_rtmd[j];
-            w++;
+            g_nrtmd = w;
         }
-        g_nrtmd = w;
+        cnt = end - sl;
         if (g_nrtmd == RTMD_MAX) rt_mirror_drain();
         g_rtmd[g_nrtmd++] = (rtmd_ent){t, tex, lv, sl, cnt, lo, hi};
         if (lo < g_rtmd_env_lo) g_rtmd_env_lo = lo;
@@ -25090,8 +25176,11 @@ static int rtmd_conflict_prog(__unsafe_unretained NvProg *pr, const p_draw *dw, 
         uint64_t va = S.vbuf[s_].address, vsz = S.vbuf[s_].size;
         if (va && vsz && (vsz > UINT64_MAX - va || rtmd_hits_range(va, va + vsz))) return 1;
     }
-    if (di && di->ibuf && rtmd_hits_range(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 1;
-    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && rtmd_hits_range(ind, ind + 32)) return 1;
+    if (di && di->ibuf) {
+        if (di->ind) { if (rtmd_sbuf_addr_hit(di->ibuf)) return 1; }
+        else { uint64_t ib = (uint64_t)di->count * 4; if (ib > UINT64_MAX - di->ibuf || rtmd_hits_range(di->ibuf, di->ibuf + ib)) return 1; }
+    }
+    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && rtmd_sbuf_addr_hit(ind)) return 1;
     uint64_t cnt = dw ? dw->mdi_cnt : di ? di->mdi_cnt : 0; if (cnt && rtmd_hits_range(cnt, cnt + 4)) return 1;
     for (int st = 0; st < 5; st++) if (pr->sh[st] && rtmd_conflict_sh(pr->sh[st], st)) return 1;
     return 0;

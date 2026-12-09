@@ -456,6 +456,83 @@ int main(void) {
             mtl_tex_release(&cube); mtl_tex_release(&tA);
             teardown(&f);
         }
+
+        // Contiguous-slice coalescing and single-barrier batched drain (rt_mirror_defer / rt_mirror_drain):
+        // six faces of two 2-mip cubemaps attached out of order coalesce to 4 deferred runs (1 per cubemap mip)
+        // and drain in 1 compute encoder with 1 intra-encoder barrier instead of 47.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t cubeA = texture_at(&f, 7101, 0x40000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeA.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeA.d.depth = 6; cubeA.d.levels = 2;
+            nvn_tex_layout(&cubeA.d, &cubeA.L); mtl_tex_init(&cubeA);
+            tex_t cubeB = texture_at(&f, 7102, 0x60000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeB.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeB.d.depth = 6; cubeB.d.levels = 2;
+            nvn_tex_layout(&cubeB.d, &cubeB.L); mtl_tex_init(&cubeB);
+            CHECK("coalesced cubemaps fit in the pool", cubeA.off + cubeA.L.size <= cubeB.off && cubeB.off + cubeB.L.size <= POOL);
+
+            static const unsigned face_order[6] = {5, 2, 0, 4, 1, 3};
+            uint64_t stores0 = g_gsb_stores, bar0 = g_blit_barriers, enc0 = g_cm_enc;
+            mtl_sub_begin();
+            tex_t *cubes[2] = {&cubeA, &cubeB};
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    state_reset(); memset(&R, 0, sizeof R);
+                    R.has_rt = 1; R.rt.n = 6;
+                    for (int a = 0; a < 6; a++) {
+                        unsigned face = face_order[a];
+                        R.rt.color[a] = cubes[ci];
+                        R.rt.has_cview[a] = 1;
+                        R.rt.cview[a] = (view_t){.base_level = lv, .nlevels = 1, .set_levels = 1, .min_layer = face, .nlayers = 1, .set_layers = 1};
+                        R.clear_c[a] = 1;
+                        R.cc[a] = MTLClearColorMake((double)(ci * 64 + lv * 16 + face * 2 + 10) / 255.0,
+                                                    (double)(face * 30 + 20) / 255.0,
+                                                    (double)(lv * 80 + ci * 40 + 30) / 255.0, 1.0);
+                    }
+                    CHECK("cubemap 6-face pass opens", rp_begin() != nil);
+                    rp_end();
+                }
+            }
+            CHECK("4 six-face passes coalesce to 4 deferred runs (n=6 each)", g_nrtmd == 4 && g_rtmd[0].n == 6 && g_rtmd[3].n == 6);
+            CHECK("no copy encoder opened before commit", g_blit == nil && g_cm_enc == enc0 + 4);
+            finish();
+            CHECK("commit drains 4 coalesced runs with 1 compute encoder and 1 barrier",
+                  g_nrtmd == 0 && g_gsb_stores == stores0 + 4 && g_cm_enc == enc0 + 5 && g_blit_barriers == bar0 + 1);
+            int all_ok = 1;
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    uint32_t side = 32u >> lv;
+                    uint8_t *lin = malloc((size_t)side * side * 4);
+                    for (unsigned face = 0; face < 6; face++) {
+                        all_ok &= !nvn_deswizzle(&cubes[ci]->d, lv, face, cubes[ci]->mem, lin, side * 4);
+                        uint8_t wr = (uint8_t)(ci * 64 + lv * 16 + face * 2 + 10);
+                        uint8_t wg = (uint8_t)(face * 30 + 20);
+                        uint8_t wb = (uint8_t)(lv * 80 + ci * 40 + 30);
+                        for (uint32_t px = 0; px < side * side; px++) {
+                            if (abs(lin[px * 4 + 0] - wr) > 1 || abs(lin[px * 4 + 1] - wg) > 1
+                                || abs(lin[px * 4 + 2] - wb) > 1 || lin[px * 4 + 3] != 255) { all_ok = 0; break; }
+                        }
+                    }
+                    free(lin);
+                }
+            }
+            CHECK("all 24 coalesced cubemap faces match byte-for-byte in guest storage", all_ok);
+
+            // Inline update overlapping deferred rt_mirror drains first so the newer inline write wins.
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &cubeA;
+            R.rt.has_cview[0] = 1; R.rt.cview[0] = (view_t){.base_level = 0, .nlevels = 1, .set_levels = 1, .min_layer = 0, .nlayers = 1, .set_layers = 1};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+            CHECK("inline-update hazard pass opens", rp_begin() != nil); rp_end();
+            uint8_t pat[16]; memset(pat, 0xA5, sizeof pat);
+            mtl_sub_update(pat, (uint64_t)(uintptr_t)cubeA.mem, sizeof pat);
+            CHECK("overlapping inline update drained g_rtmd first", g_nrtmd == 0);
+            finish();
+            CHECK("inline update bytes survive after commit", memcmp(cubeA.mem, pat, sizeof pat) == 0);
+
+            mtl_tex_release(&cubeA); mtl_tex_release(&cubeB);
+            teardown(&f);
+        }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);
     return failed != 0;

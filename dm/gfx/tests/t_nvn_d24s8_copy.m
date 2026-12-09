@@ -12,6 +12,7 @@ static int upload(id<MTLTexture> source, unsigned layer, unsigned level, unsigne
                   const float *depth, const uint8_t *stencil) {
     id<MTLBuffer> zd = [g_dev newBufferWithBytes:depth length:width*height*4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> sb = [g_dev newBufferWithBytes:stencil length:width*height options:MTLResourceStorageModeShared];
+    if (!zd || !sb) return 0;
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     MTLSize ext = MTLSizeMake(width,height,1);

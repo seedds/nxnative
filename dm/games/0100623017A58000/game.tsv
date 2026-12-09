@@ -1,0 +1,36 @@
+# Alan Wake Remastered for Switch, base game 1.0.0. See dm/games/README.md for the profile format.
+# Remedy's in-house engine (NX64) with Havok physics and FMOD audio, on Nintendo SDK 13.3.0 and NVN.
+# The shaders are 75 `RFX ` version 9 .shaderbin files in the RomFS, not in main; shader_split.py reads them (rfx_shaders).
+
+# ---- Identity ----
+title_id	0100623017A58000
+program_id	0100623017A58000
+
+# ---- App ----
+name	Alan Wake Remastered
+ipa	AlanWakeRemastered.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=e3d4c44d41e65899946655ca9f1a83f3	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# load order as on Horizon: main, sdk
+modules	main sdk
+romfs_marker	data/ep999-000.rmdp
+zip_store	.bik:.rmdp:.shaderbin:.metallib
+
+# ---- Memory ----
+# the survey's values; they carried a real boot to the title screen and Chapter 1
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, so no heap check runs
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/data/=data /shaders/=shaders
+shader_note	Alan Wake Remastered shaders (Remedy RFX v9)

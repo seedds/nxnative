@@ -268,14 +268,16 @@ int main(void) { @autoreleasepool {
         EXPECT("border constant in main0_z: the host's specialized base found", 1, [zeroArchive newRenderPipelineStateWithDescriptor:pre_desc(@"vb", @"f1", 1) error:nil] != nil);
         EXPECT("border constant in main0_z: no main0 base", 0, [zeroArchive newRenderPipelineStateWithDescriptor:pre_desc(@"vb", @"f1", 0) error:nil] != nil);
     }
-    // Pixel shaders with dm_blend_off (alone and beside dm_border_off): pso_offline.py specializes dm_blend_off = false (and dm_border_off = true),
-    // so both pre_desc and hybrid_get (FN_OFF_BORDER, shader_load's dm_blend_off = false) find the base in the archive, while FN_OFF_BLEND does not
+    // Pixel shaders with dm_bz_fc + dm_rop_fc (alone and beside dm_border_off): pso_offline.py specializes both to BLEND_FC_DYNAMIC (and dm_border_off = true),
+    // so both pre_desc and hybrid_get (FN_OFF_BORDER, fn_load's dynamic constants) find the base in the archive, while specialized steady-state words (0/0 or 0/0x1050) are distinct
     NSString *fb = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_border_off [[function_constant(%d)]];\n"
-        "constant bool dm_blend_off [[function_constant(%d)]];\n"
-        "fragment float4 main0() { return float4(is_function_constant_defined(dm_border_off) && dm_border_off ? 1 : 0, is_function_constant_defined(dm_blend_off) && dm_blend_off ? 1 : 0, 0, 1); }\n",
-        DMSH_BORDER_FC, DMSH_BLEND_OFF_FC];
-    NSString *fb0 = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_blend_off [[function_constant(%d)]];\n"
-        "fragment float4 main0() { return float4(0, is_function_constant_defined(dm_blend_off) && dm_blend_off ? 1 : 0, 0, 1); }\n", DMSH_BLEND_OFF_FC];
+        "constant uint dm_bz_fc [[function_constant(%d)]];\nconstant uint dm_rop_fc [[function_constant(%d)]];\n"
+        "fragment float4 main0() { return float4(is_function_constant_defined(dm_border_off) && dm_border_off ? 1 : 0, is_function_constant_defined(dm_bz_fc) ? float(dm_bz_fc & 1u) : 0, is_function_constant_defined(dm_rop_fc) ? float(dm_rop_fc & 1u) : 0, 1); }\n",
+        DMSH_BORDER_FC, DMSH_BLEND_ZERO_FC, DMSH_BLEND_ROUND_FC];
+    NSString *fb0 = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant uint dm_bz_fc [[function_constant(%d)]];\nconstant uint dm_rop_fc [[function_constant(%d)]];\n"
+        "fragment float4 main0() { return float4(0, is_function_constant_defined(dm_bz_fc) ? float(dm_bz_fc & 1u) : 0, is_function_constant_defined(dm_rop_fc) ? float(dm_rop_fc & 1u) : 0, 1); }\n",
+        DMSH_BLEND_ZERO_FC, DMSH_BLEND_ROUND_FC];
     if (!lib(msl, @"fb_b", fb) && !lib(msl, @"fb0_b", fb0)) {
         put([msl stringByAppendingPathComponent:@"fb_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"blend_zero\": true}", DMSH_CHAIN]);
         put([msl stringByAppendingPathComponent:@"fb0_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"blend_zero\": true}", DMSH_CHAIN]);
@@ -295,13 +297,15 @@ int main(void) { @autoreleasepool {
         id<MTLFunction> vf = fn4_note([vl newFunctionWithName:@"main0"], vl, @"main0", nil);
         for (NSString *fk in @[@"fb_b", @"fb0_b"]) {
             id<MTLLibrary> fl = lib_from_file([msl stringByAppendingFormat:@"/%@.metallib", fk], NULL);
-            MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new]; BOOL no = NO; [fcv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC];
-            id<MTLFunction> ff = fn_spec(fl, @"main0", fcv, nil);
+            id<MTLFunction> ff = fn_load(fl, @"main0", nil);
             MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
             d.vertexFunction = vf; d.fragmentFunction = ff; d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            MTL4RenderPipelineDescriptor *p0 = pso_desc4(d, 1, FN_OFF_BORDER), *p1 = pso_desc4(d, 1, FN_OFF_BORDER | FN_OFF_BLEND);
-            EXPECT("hybrid stand-in (FN_OFF_BORDER) matches pair archive", 1, p0 && [boArchive newRenderPipelineStateWithDescriptor:p0 error:nil] != nil);
-            EXPECT("steady-state blend-off (FN_OFF_BORDER|FN_OFF_BLEND) is distinct", 0, p1 && [boArchive newRenderPipelineStateWithDescriptor:p1 error:nil] != nil);
+            MTL4RenderPipelineDescriptor *p0 = pso_desc4(d, 1, FN_OFF_BORDER);
+            MTL4RenderPipelineDescriptor *p1 = pso_desc4(d, 1, fn_off_blend(FN_OFF_BORDER, 0, 0));
+            MTL4RenderPipelineDescriptor *p2 = pso_desc4(d, 1, fn_off_blend(FN_OFF_BORDER, 0, 0x1050));
+            EXPECT("hybrid stand-in (FN_OFF_BORDER, dynamic blend/ROP) matches pair archive", 1, p0 && [boArchive newRenderPipelineStateWithDescriptor:p0 error:nil] != nil);
+            EXPECT("steady-state blend/ROP 0/0 is distinct", 0, p1 && [boArchive newRenderPipelineStateWithDescriptor:p1 error:nil] != nil);
+            EXPECT("steady-state blend/ROP 0/0x1050 is distinct", 0, p2 && [boArchive newRenderPipelineStateWithDescriptor:p2 error:nil] != nil);
         }
     }
     // KK3 ballot workaround constant (dm_mwa3_fc) in both render and compute shaders: pso_offline.py specializes it as nvn_mtl.m mwa_on does (false by default),

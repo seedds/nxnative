@@ -90,7 +90,8 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.constants(p), {'main0': ('dm_border_off',), 'main0_u': ('dm_border_off', 'spvLinearTextureAlignmentOverride'), 'vs': ()})
             self.assertEqual(po.functions(p), {'main0': True, 'main0_u': True, 'vs': False})
             self.assertEqual(po.HOST_CONSTANTS['dm_border_off'], (216, True))   # dmsh_abi.h DMSH_BORDER_FC, set as nvn_mtl.m pre_fn sets it
-            self.assertEqual(po.HOST_CONSTANTS['dm_blend_off'], (217, False))   # dmsh_abi.h DMSH_BLEND_OFF_FC: false in the pair archive so hybrid stand-ins serve every blend state
+            self.assertEqual(po.HOST_CONSTANTS['dm_bz_fc'], (217, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ZERO_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every blend state
+            self.assertEqual(po.HOST_CONSTANTS['dm_rop_fc'], (221, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ROUND_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every ROP state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
             self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
@@ -198,6 +199,13 @@ class Plan(unittest.TestCase):
                          [('fnd:pull_bp.main0.host', 'fnd:fb_b.main0.host'), ('fnd:pull_bp.main0.host', 'fnd:fs_b.main0')])
         self.shader('plain', {}, {'_b': vz})
         self.assertNotIn('specialized_function_descriptors', po.script(self.d, [('plain_b', 'main0', 'fs_b', 'main0')])['function_descriptors'])   # none: the script as before
+        self.shader('fbr', {}, {'_b': [('main0', ('dm_border_off', 'dm_bz_fc', 'dm_rop_fc'))]})
+        jbr = po.script(self.d, [('plain_b', 'main0', 'fbr_b', 'main0')])
+        self.assertEqual(jbr['function_descriptors']['specialized_function_descriptors'][0]['constant_values'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 217}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 221}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
+        ])
 
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]

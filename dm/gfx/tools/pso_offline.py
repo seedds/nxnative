@@ -57,10 +57,10 @@ import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
-# The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool value). dm_border_off and dm_sparse_off are true (almost no
-# draw or dispatch binds a border twin or a sparse virtual-pool storage buffer); dm_blend_off is false so one pulling base in the pair archive serves both blend_live = 0 and 1 draws as
-# hybrid stand-ins (hybrid_get), while steady-state pipelines specialize it true when both blend words are 0; dm_mwa3_fc is false by default (matching nvn_mtl.m mwa_on: opt-in via
-# DM_NVN_METALWA=1 after issue #3405). A pair whose functions declare another constant is left to the device (rest_pairs.tsv)
+# The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool or uint value). dm_border_off and dm_sparse_off are true (almost no
+# draw or dispatch binds a border twin or a sparse virtual-pool storage buffer); dm_bz_fc and dm_rop_fc are BLEND_FC_DYNAMIC (0x80000000) so one pulling base in the pair archive serves
+# every blend and ROP state as hybrid stand-ins (hybrid_get), while steady-state pipelines specialize exact per-pipeline words (compiling dm_blend0 away at 0/0 and constant-folding per output
+# otherwise); dm_mwa3_fc is false by default (matching nvn_mtl.m mwa_on: opt-in via DM_NVN_METALWA=1 after issue #3405). A pair whose functions declare another constant is left to the device (rest_pairs.tsv)
 def mwa_on(platform, osmin):
     """Whether the target OS uses KK3's ballot rewrite by default (nvn_mtl.m mwa_on): off by default until a macOS 26 / iOS-verified lowering is established (issue #3405)."""
     return False
@@ -68,7 +68,7 @@ def mwa_on(platform, osmin):
 
 def rop_f16_for(platform):
     """The value of DM_NVN_ROP_F16 the prebuild tool runs with: the target's answer, not this Mac's. nvn_mtl.m rop_f16_need probes whether the GPU converts float colours into 16-bit
-    float targets toward zero; where it does not, pixel shaders writing such a target round themselves, which sets the blend fix-up's function constant (DMSH_BLEND_OFF_FC) to false.
+    float targets toward zero; where it does not, pixel shaders writing such a target round themselves, which sets the ROP rounding function constant (DMSH_BLEND_ROUND_FC) to include DMSH_ROUND_F16.
     Apple M4 Pro / M5 Pro / M6 Macs convert toward zero and iPhones and iPads do not (iPhone 17 Pro Max, iPad Pro M4, the Duo's A20 Pro), so a prewarm made with the Mac's own probe
     held the other variant of every base drawn into R16F / RG16F / RGBA16F, and the device compiled them (Ocarina of Time on the Duo: 59 of 60 logged misses). None: the Mac app,
     which runs on Macs like the one building"""
@@ -76,7 +76,8 @@ def rop_f16_for(platform):
 
 
 def host_constants(platform='ios', osmin=None):
-    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_bz_fc': (abi.BLEND_ZERO_FC, abi.BLEND_FC_DYNAMIC), 'dm_rop_fc': (abi.BLEND_ROUND_FC, abi.BLEND_FC_DYNAMIC),
+            'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
 
 
 HOST_CONSTANTS = host_constants()
@@ -307,7 +308,7 @@ def script(lib_dir, bases, computes=(), constants_map=None):
         if not cs: return f'fnd:{label}'
         if label not in specs:
             specs[label] = {'label': f'{label}.host', 'function_descriptor': f'fnd:{label}',
-                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}}
+                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool' if isinstance(v, bool) else 'ConstantUInt', 'value': {'data': v}}
                                                 for i, v in sorted(cmap[c] for c in cs if c in cmap)]}
         return f'fnd:{label}.host'
     for vl, ve, fl, fe in bases:

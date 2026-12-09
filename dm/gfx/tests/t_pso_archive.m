@@ -2004,13 +2004,13 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("constants: the vertex function given to it is specialized once", 1, fn_dev(cv) != cv && fn_dev(cv) == fn_dev(cv));
         EXPECT("constants: a function without constants is its own", 1, fn_dev(cd.fragmentFunction) == cd.fragmentFunction);
         // fn4_note(..., nil) must never publish or downgrade to an unspecialized descriptor for a function declaring constants, and concurrent fn_load never exposes an unspecialized window
-        id<MTLLibrary> bl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_blend_off [[function_constant(217)]];\n"
-            "fragment float4 bfs() { return is_function_constant_defined(dm_blend_off) && dm_blend_off ? float4(1) : float4(0); }\n" options:nil error:&err];
+        id<MTLLibrary> bl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant uint dm_bz_fc [[function_constant(217)]];\nconstant uint dm_rop_fc [[function_constant(221)]];\n"
+            "fragment float4 bfs() { return float4(is_function_constant_defined(dm_bz_fc) ? float(dm_bz_fc & 1u) : 0, is_function_constant_defined(dm_rop_fc) ? float(dm_rop_fc & 1u) : 0, 0, 1); }\n" options:nil error:&err];
         id<MTLFunction> raw_bfs = [bl newFunctionWithName:@"bfs"];
         fn4_note(raw_bfs, bl, @"bfs", nil);
         EXPECT("constants: fn4_note(nil) refuses function with constants", 1, fn4_of(raw_bfs) == nil);
         id<MTLFunction> bf = fn_load(bl, @"bfs", &se);
-        EXPECT("constants: fn_load specializes dm_blend_off function", 1, bf != nil && [fn4_of(bf) isKindOfClass:MTL4SpecializedFunctionDescriptor.class]);
+        EXPECT("constants: fn_load specializes dm_bz_fc/dm_rop_fc function", 1, bf != nil && [fn4_of(bf) isKindOfClass:MTL4SpecializedFunctionDescriptor.class]);
         fn4_note(raw_bfs, bl, @"bfs", nil);
         EXPECT("constants: fn4_note(nil) does not downgrade specialized descriptor", 1, [fn4_of(bf) isKindOfClass:MTL4SpecializedFunctionDescriptor.class]);
         __block _Atomic int bad_race = 0;

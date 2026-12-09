@@ -202,10 +202,13 @@
 // The corrections' function constant (bool, every stage): true turns them off, for a pipeline whose draw or dispatch binds no sampler with a
 // twin (nvn_mtl.m border_need, fn_off). The twin samples go, and the registers they kept: Ocarina of Time's 1080p material passes spilled 300-400 bytes a thread with them. Undefined, every sample corrects as its bit says
 #define DMSH_BORDER_FC 216
-// The blend fix-up's function constant (bool, pixel shaders with dm_blend0, dmsh_rewrite.py blend_zero): true for a pipeline whose blend words are both 0 (nvn_mtl.m bz_word_for /
-// rop_word_for: no zero-weight NaN rule and no NVIDIA rounding for any of its targets), so the fix-up and the read of its words go. False or undefined, the words are read at
-// DMSH_BLEND_BUFFER as before (pair archives keep false so one pulling base serves every draw of a shader pair)
-#define DMSH_BLEND_OFF_FC 217
+// The blend/ROP fix-up's function constants (uint, pixel shaders with dm_blend0, dmsh_rewrite.py blend_zero): exact per-pipeline bz_word (DMSH_BLEND_ZERO_FC) and rop_word
+// (DMSH_BLEND_ROUND_FC) for steady-state pipelines (nvn_mtl.m pso_off / fn_off), so 0/0 compiles dm_blend0 and the DMSH_BLEND_BUFFER load away completely and non-zero words
+// constant-fold per output (dropping dead dm_bz, dead dm_f32_to_f16 and unrounded outputs). DMSH_BLEND_FC_DYNAMIC (bit 31 set) or undefined reads runtime dm_blend at
+// DMSH_BLEND_BUFFER (pair archives keep DMSH_BLEND_FC_DYNAMIC so one pulling base serves every draw of a shader pair)
+#define DMSH_BLEND_ZERO_FC 217
+#define DMSH_BLEND_ROUND_FC 221
+#define DMSH_BLEND_FC_DYNAMIC 0x80000000
 // Texture-pool read-tracking function constant (bool, shaders with dm_pool_mark, dmsh_reflect.py POOL_MARK): true compiles out the bitmap load and atomic OR when the host does not need
 // GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
 // on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)

@@ -34,6 +34,8 @@ The work folder is `<NSP folder>/010019A01E2F2000-work`: `host.sh` copies the wo
 
 ## Found on this game
 
+- Stationary Scan Visor targeting could jump between scannable objects when their stencil tags were lost in [packed D24S8 texture-to-buffer copies](../../../docs/reference/rendering.md#packed-d24s8-texture-to-buffer-copies). Gameplay on a patched pinned host confirmed the observed jumping stopped. The upstream port was checked with the standalone Metal regression.
+
 General tool changes first needed here; each applies to every game:
 
 - **60-byte pack entries, zstd program records and `MTRL` forms, and program records whose control length is not a multiple of 0x40**, which the reader had skipped without a word in Metroid Prime Remastered too (28,479 of its shaders) (`rfrm_shaders`, `snvn_records`): [shaders.md](../../../docs/reference/shaders.md#snvn-program-records-in-retro-studios-rfrm-forms).

@@ -27174,6 +27174,60 @@ static size_t copy_buf_align(id<MTLTexture> t, int bpb) {
 // Whether a copy into or out of this host texture crosses between the guest's order and Metal's for the RGB565 family: the red bit position (rb_packed_shift), 0 for other formats and for a
 // texture on a pool's buffer, which holds the guest's bits (linear and buffer textures)
 static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
+// The host depth/stencil substitute has separate float and stencil planes.
+static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsigned level, unsigned layer,
+                                 unsigned slices, id<MTLBuffer> dst, size_t offset, size_t row, size_t image) {
+    size_t width = r->width, height = r->height;
+    if (row < width * 4 || row > UINT32_MAX || image > UINT32_MAX ||
+        image < (height - 1) * row + width * 4 ||
+        layer + (uint64_t)slices > t.arrayLength * (t.textureType == MTLTextureTypeCube ||
+                                                     t.textureType == MTLTextureTypeCubeArray ? 6u : 1u)) {
+        MLOG("[RED] invalid D24S8 texture-to-buffer layout");
+        return;
+    }
+
+    static id<MTLComputePipelineState> pipeline;
+    if (!pipeline) {
+        NSError *error = nil;
+        id<MTLFunction> fn = [host_lib("pack_d24s8", &error) newFunctionWithName:@"pack_d24s8"];
+        pipeline = fn ? dev_cps(fn, &error) : nil;
+        if (!pipeline) {
+            MLOG("[RED] cannot create D24S8 copy packer: %s", error.localizedDescription.UTF8String);
+            return;
+        }
+    }
+
+    // The submission arena keeps both planes and the arguments resident through GPU completion.
+    size_t depth_row = (width * 4 + 255) & ~(size_t)255;
+    size_t stencil_row = (width + 255) & ~(size_t)255;
+    size_t depth_image = depth_row * height, stencil_image = stencil_row * height;
+    id<MTLBuffer> depths, stencils, parameters;
+    size_t depth_offset = arena_alloc(depth_image * slices, &depths);
+    size_t stencil_offset = arena_alloc(stencil_image * slices, &stencils);
+    struct {
+        uint64_t depth, stencil, dst;
+        uint32_t width, height, depth_pitch, stencil_pitch, row, image;
+    } params = {depths.gpuAddress + depth_offset, stencils.gpuAddress + stencil_offset, dst.gpuAddress + offset,
+                (uint32_t)width, (uint32_t)height, (uint32_t)(depth_row / 4), (uint32_t)stencil_row,
+                (uint32_t)row, (uint32_t)image};
+    size_t parameter_offset = arena_alloc(sizeof params, &parameters);
+    memcpy((uint8_t *)parameters.contents + parameter_offset, &params, sizeof params);
+
+    MTLOrigin origin = MTLOriginMake(r->xoffset, r->yoffset, 0);
+    MTLSize extent = MTLSizeMake(width, height, 1);
+    id<MTL4ComputeCommandEncoder> encoder = blit();
+    for (unsigned z = 0; z < slices; ++z) {
+        enc_b_copy_texture_buffer_opt(encoder, t, layer + z, level, origin, extent, depths,
+                                     depth_offset + z * depth_image, depth_row, 0, MTLBlitOptionDepthFromDepthStencil);
+        enc_b_copy_texture_buffer_opt(encoder, t, layer + z, level, origin, extent, stencils,
+                                     stencil_offset + z * stencil_image, stencil_row, 0, MTLBlitOptionStencilFromDepthStencil);
+    }
+    encoder = dispatch_enc();
+    at_addr(g_ct, parameters.gpuAddress + parameter_offset, 0, "D24S8 packing args", 0);
+    enc_c_pso(encoder, pipeline);
+    enc_c_dispatch(encoder, MTLSizeMake((width + 63) / 64, height, slices), MTLSizeMake(64, 1, 1));
+}
+
 static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
     g_wr_epoch++; g_mdx_epoch++;
@@ -27194,6 +27248,14 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     sbw_note(c->src, img * nz, SBW_GPU);
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
+    // The depth/stencil mode selects an aspect for sampling. The packed copy retains both.
+    if (!c->flags && !is3d && c->r.width > 0 && c->r.height > 0 && nz > 0 &&
+        c->r.zoffset >= 0 && c->tex->d.format == NVN_FORMAT_DEPTH24_STENCIL8 &&
+        (!c->has_view || !c->view.set_format || c->view.format == NVN_FORMAT_DEPTH24_STENCIL8) &&
+        t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && t.sampleCount == 1) {
+        copy_d24s8_to_buffer(t, &c->r, level, layer0 + c->r.zoffset, nz, db, mo, row, img);
+        return;
+    }
     size_t align = copy_buf_align(t, bpb);
     int bad_off = align > 1 && (mo % align != 0);
     int bad_row = align > 1 && (row % align != 0);

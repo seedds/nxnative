@@ -2570,16 +2570,24 @@ typedef struct { __unsafe_unretained id<MTLBuffer> sbuf; uint64_t addr, size, gp
 static sh_ent g_sh_p[SH_RNG]; static int g_sh_pn;   // the argument block being encoded names these: their dispatch is next
 static sh_ent g_sh_open[SH_MAX]; static int g_sh_n;   // the open encoder's copies its dispatched kernels have written: to go back before the range is read or written again, and at the encoder's end (not g_sh: a test that includes this file has a g_sh of its own)
 static sh_cand g_sh_c[SH_RNG]; static int g_sh_cn;
-static struct { uint64_t lo, hi; uint8_t rw, cand, ovl; } g_sh_rng[SH_RNG]; static int g_sh_rng_n, g_sh_any, g_sh_enc;   // the storage buffers one encode binds (guest ranges): cand = a candidate + 1, ovl = it overlaps another; g_sh_any: the shader reaches memory no range names
+typedef struct { uint64_t lo, hi; uint8_t rw, cand, ovl; } sh_rng;   // a storage buffer one encode binds (a guest range): cand = a candidate + 1, ovl = it overlaps another
+static sh_rng g_sh_rng[SH_RNG]; static int g_sh_rng_n, g_sh_any, g_sh_enc;   // the storage buffers one encode binds: g_sh_any: the shader reaches memory no range names
+static uint64_t g_sh_bar_n;   // the barriers the copies put on the encoders (the unit test counts them)
 enum { SH_WW = 64 };
 static uint64_t g_sh_ww_lo[SH_WW], g_sh_ww_hi[SH_WW]; static int g_sh_ww_n, g_sh_wany, g_sh_ops, g_sh_blits;   // what this encoder wrote since its last barrier, apart from the copy encoder's own sets (blit_buf, dispatch_enc_cs); g_sh_ops: it encoded anything; g_sh_blits: it holds copies back that no barrier has yet ordered before a dispatch
-static uint64_t g_sh_in_n, g_sh_out_n; static int g_sh_mode = -1;
+static uint64_t g_sh_in_n, g_sh_out_n, g_sh_in_b, g_sh_out_b, g_sh_bat_runs, g_sh_bat_jobs; static int g_sh_mode = -1;   // copies made and written back, and their bytes; bat: the geometry runs whose jobs' copies were made together (sh_jobs), and the jobs in them
 static id g_sh_e;   // the submit thread's encoder the copies' state belongs to: the last a dispatch was encoded in or copies went back in. Its end flushes and clears it
 static void sh_flush(id e); static int sh_hit(uint64_t lo, uint64_t hi);
-// Off with the profile key shader_sb_unaligned: its shaders count their storage offsets from the binding rounded down to 16 bytes, and encode_args_ binds the buffer there, so a copy of the exact
-// address would feed them the wrong bytes (such a binding is aligned there, so it is no candidate either)
+// Off with the profile key shader_sb_unaligned: its shaders count their storage offsets from the binding rounded down to 16 bytes, and the buffer is bound there (sb_rounded), so a copy of the
+// exact address would feed them the wrong bytes (such a binding is aligned there, so it is no candidate either)
 static int sbuf_shadow_on(void) { if (g_sh_mode < 0) g_sh_mode = DM_GAME_SB_UNALIGNED ? 0 : sw_mode("DM_NVN_SBUF_SHADOW", 1); return sw_on(g_sh_mode); }
+static int sbuf_batch_on(void) {   // DM_NVN_SBUF_BATCH=0: every job of a geometry run makes its copies before its own kernel (for measuring what making them together saves)
+    static int m = -1;
+    if (m < 0) { m = sw_mode("DM_NVN_SBUF_BATCH", 1); if (!m) MLOG("DM_NVN_SBUF_BATCH=0: each job of a geometry run makes its aligned copies before its own kernel"); }
+    return sw_on(m);
+}
 void mtl_sbuf_shadow_stats(uint64_t *in, uint64_t *out) { *in = g_sh_in_n; *out = g_sh_out_n; }
+static void sh_count(uint64_t *c) { c[0] = g_sh_in_n; c[1] = g_sh_out_n; c[2] = g_sh_bar_n; c[3] = g_sh_bat_runs; c[4] = g_sh_bat_jobs; c[5] = g_sh_in_b; c[6] = g_sh_out_b; }
 static inline void m4_end(id e) {
     // The storage copies' state belongs to one encoder of the submit thread (g_sh_e), and that encoder's end is what writes the copies back and clears it. Another thread's encoder (the
     // present pass's, ended on the display link's) and another command buffer's on the submit thread (an upload batch's) end without it. Every encoder's end used to do it: with a copy
@@ -9039,10 +9047,11 @@ static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_p
 enum { AB_MAXF = 4096 };
 static float g_ab_gpu[AB_MAXF], g_ab_fr[AB_MAXF]; static int g_ab_nf; static long g_ab_ph = -1; static uint64_t g_ab_bw0[2], g_ab_pass0, g_ab_f0;
 static uint64_t g_ab_bw1[2], g_ab_pass1, g_ab_f1;   // the counters at the switch to the current phase (taken in ab_frame), copied to *0 when the previous phase is reported
+static uint64_t g_ab_sh1[7], g_ab_sh0[7]; static void sh_count(uint64_t *c);   // the aligned copies' counters (sh_count, in their section): taken the same way
 static int flt_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
 static void ab_frame(uint64_t f) {   // frame f begins (mtl_set_frame): the phase follows the frame number
     long ph = (long)(f / (uint64_t)g_ab_len);
-    if (atomic_load(&g_ab_phase) != ph || f % (uint64_t)g_ab_len == 0) { g_ab_bw1[0] = g_bw_load; g_ab_bw1[1] = g_bw_store; g_ab_pass1 = g_stat_pass; g_ab_f1 = f; }
+    if (atomic_load(&g_ab_phase) != ph || f % (uint64_t)g_ab_len == 0) { g_ab_bw1[0] = g_bw_load; g_ab_bw1[1] = g_bw_store; g_ab_pass1 = g_stat_pass; g_ab_f1 = f; sh_count(g_ab_sh1); }
     atomic_store(&g_ab_phase, ph);
 }
 static void ab_report(long ph) {
@@ -9058,6 +9067,11 @@ static void ab_report(long ph) {
     MLOG("[ab] phase %ld %s: %d frames, GPU p50 %.2f / p90 %.2f / mean %.2f ms, frame p50 %.2f / p90 %.2f / mean %.2f ms; per frame: attachments load %.0f MB store %.0f MB, passes %.1f",
          ph, o ? on : "base", m, g[m / 2], g[m * 9 / 10], gs / m, fr[m / 2], fr[m * 9 / 10], fs / m,
          (g_ab_bw1[0] - g_ab_bw0[0]) / nf / 1048576.0, (g_ab_bw1[1] - g_ab_bw0[1]) / nf / 1048576.0, (g_ab_pass1 - g_ab_pass0) / nf);
+    if (g_ab_sh1[0] > g_ab_sh0[0])   // the aligned copies' cost beside the GPU time: how many were made, and how many geometry runs made them together
+        MLOG("[ab] phase %ld: aligned copies per frame: %.1f made (%.1f MB), %.1f written back (%.1f MB), %.1f barriers; %.2f geometry runs made them together, %.1f jobs in each",
+             ph, (g_ab_sh1[0] - g_ab_sh0[0]) / nf, (g_ab_sh1[5] - g_ab_sh0[5]) / nf / 1048576.0, (g_ab_sh1[1] - g_ab_sh0[1]) / nf, (g_ab_sh1[6] - g_ab_sh0[6]) / nf / 1048576.0,
+             (g_ab_sh1[2] - g_ab_sh0[2]) / nf, (g_ab_sh1[3] - g_ab_sh0[3]) / nf,
+             g_ab_sh1[3] > g_ab_sh0[3] ? (double)(g_ab_sh1[4] - g_ab_sh0[4]) / (double)(g_ab_sh1[3] - g_ab_sh0[3]) : 0.0);
     free(g); free(fr);
 }
 // Once per frame with that frame's GPU time and whole frame time (hle_nvn.c, 8 frames late); the phase is the one frame f ran in
@@ -9067,7 +9081,7 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
     if (ph != g_ab_ph) {
         if (g_ab_ph >= 0) ab_report(g_ab_ph);
         g_ab_ph = ph; g_ab_nf = 0;
-        memcpy(g_ab_bw0, g_ab_bw1, sizeof g_ab_bw0); g_ab_pass0 = g_ab_pass1; g_ab_f0 = g_ab_f1;
+        memcpy(g_ab_bw0, g_ab_bw1, sizeof g_ab_bw0); g_ab_pass0 = g_ab_pass1; g_ab_f0 = g_ab_f1; memcpy(g_ab_sh0, g_ab_sh1, sizeof g_ab_sh0);
     }
     if (g_ab_nf < AB_MAXF) { g_ab_gpu[g_ab_nf] = (float)gpu_ms; g_ab_fr[g_ab_nf] = (float)frame_ms; g_ab_nf++; }
 }
@@ -12981,7 +12995,7 @@ static int sh_ww_hit(uint64_t lo, uint64_t hi) {
     for (int i = 0; i < g_sh_ww_n; i++) if (lo < g_sh_ww_hi[i] && g_sh_ww_lo[i] < hi) return 1;
     return 0;
 }
-static void sh_bar(id e, MTLStages after, MTLStages before) { [(id<MTL4ComputeCommandEncoder>)e barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:blit_vis()]; }   // the stages a compute encoder has
+static void sh_bar(id e, MTLStages after, MTLStages before) { g_sh_bar_n++; [(id<MTL4ComputeCommandEncoder>)e barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:blit_vis()]; }   // the stages a compute encoder has
 static int sh_may_write(__unsafe_unretained NvShader *sh) {   // a kernel whose block was reused: its bindings are not read again, so its reach is known only this far
     if (sh->rf.ngptr) return 1;
     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
@@ -12996,7 +13010,7 @@ static void sh_flush(id e) {
     for (int i = 0; i < g_sh_n; i++) {
         sh_ent *k = &g_sh_open[i];
         [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:k->dbuf sourceOffset:k->doff toBuffer:k->sbuf destinationOffset:k->soff + k->pre size:k->wlen];
-        g_sh_out_n++;
+        g_sh_out_n++; g_sh_out_b += k->wlen;
         sh_ww_add(k->glo, k->glo + k->wlen);
         if (copyenc) { if (g_bw_n == BW_MAX) blit_barrier(); g_bw_lo[g_bw_n] = k->glo; g_bw_hi[g_bw_n++] = k->glo + k->wlen; }
     }
@@ -13025,7 +13039,7 @@ static void sh_dispatch(id e, uint64_t ind, __unsafe_unretained NvShader *sh) {
         for (int i = 0; i < g_sh_pn; i++) {
             sh_ent *k = &g_sh_p[i];
             [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:k->sbuf sourceOffset:k->soff toBuffer:k->dbuf destinationOffset:k->doff - SH_PRE size:k->pre + k->len];
-            g_sh_in_n++;
+            g_sh_in_n++; g_sh_in_b += k->pre + k->len;
         }
         sh_bar(e, MTLStageBlit, MTLStageDispatch);   // the kernel reads what the copies wrote
         g_sh_blits = 0;
@@ -13041,6 +13055,68 @@ static void sh_dispatch(id e, uint64_t ind, __unsafe_unretained NvShader *sh) {
     g_sh_ops = 1;
 }
 static inline void sh_go(id e, uint64_t ind, __unsafe_unretained NvShader *sh) { if (__builtin_expect(g_sh_enc | g_sh_pn | g_sh_n, 0)) sh_dispatch(e, ind, sh); }   // before every guest kernel's dispatch
+
+// Several argument blocks encoded one after another whose kernels follow together, as a geometry run binds its jobs (each a list of its own at an unaligned address): the copies are
+// made together. After a block is encoded sh_job_take keeps what sh_dispatch would have read for it; sh_jobs then makes every job's copies behind one barrier, and one more barrier
+// orders the kernels after them, when the jobs can go in that order (sh_jobs says which cannot). Else each job's copies are made before its kernel, as sh_dispatch makes them, at
+// sh_kernel. DM_NVN_SBUF_BATCH=0 keeps every job on that path. Measured on DOOM (2016) at 60 fps in alternating phases of one run, on an M2 Pro: a copy and a blit-to-dispatch barrier
+// before every job's kernel cost 0.9-2.2 ms of GPU time a frame against no copies; making them together saves 0.55 ms of that in a heavy scene (61 copies in four runs: 96 barriers a
+// frame against 11) and 0.1-0.3 ms in a light one
+typedef struct { sh_ent p[SH_RNG]; sh_rng rng[SH_RNG]; __unsafe_unretained NvShader *sh; __unsafe_unretained id<MTLBuffer> ab; uint64_t ab_gpu; size_t ab_off; NSUInteger abi; int pn, rng_n, any, enc, together; } sh_job;   // ab, ab_gpu, ab_off, abi: its argument block, to bind again at its kernel (the argument table is the encoder's state then, and later jobs' blocks have been bound since)
+static void sh_job_take(sh_job *j, __unsafe_unretained NvShader *sh) {
+    memcpy(j->p, g_sh_p, sizeof j->p); j->pn = g_sh_pn; memcpy(j->rng, g_sh_rng, sizeof j->rng); j->rng_n = g_sh_rng_n;
+    j->any = g_sh_any; j->enc = g_sh_enc; j->sh = sh; j->together = 0;
+    j->ab = sh->ab_buf; j->ab_gpu = sh->ab_gpu; j->ab_off = sh->ab_off; j->abi = sh->rf.abi;
+    g_sh_pn = 0; g_sh_enc = 0;
+}
+static void sh_jobs(id e, sh_job *jobs, int n) {
+    g_sh_e = e;
+    int copyenc = e != nil && e == (id)g_blit;   // not in the copy encoder, where a blit may stand between the kernels
+    int dis = !copyenc, any = 0, nrw = 0, noenc = 0, hit = 0;
+    for (int i = 0; i < n; i++) {
+        any |= jobs[i].any; noenc |= !jobs[i].enc;
+        for (int a = 0; a < jobs[i].pn; a++) nrw += jobs[i].p[a].rw != 0;
+        for (int r = 0; r < jobs[i].rng_n; r++) if (sh_hit(jobs[i].rng[r].lo, jobs[i].rng[r].hi)) hit = 1;   // a copy of before this run, which a kernel reaches
+    }
+    if ((noenc || any) && g_sh_n) hit = 1;
+    // Job by job, a job's kernel runs before the next job's copies are made and after the last one's. Made together, only the first holds. So the jobs stay job by job when the range
+    // of an earlier job's copy is one a later job reaches, bound by it or written in place by it (it would not see that kernel's output), and when a kernel reaches memory no range
+    // names or its bindings are not known. The bytes before a copy's address (SH_PRE, a read below what was bound) are not ordered against the kernels of the group: job by job
+    // they are what stood before an earlier kernel whenever that kernel's binding is a copy too, its output going back at the encoder's end. Lists bound back to back, each
+    // through a copy of its own, meet only there
+    if (noenc || any) dis = 0;
+    for (int i = 0; i < n && dis; i++) for (int j = i + 1; j < n && dis; j++) {
+        for (int r = 0; r < jobs[j].rng_n && dis; r++) { const sh_rng *g = &jobs[j].rng[r];   // the later job binds the earlier one's copied range
+            for (int b = 0; b < jobs[i].pn && dis; b++) { const sh_ent *k = &jobs[i].p[b]; if (g->lo < k->glo + k->wlen && k->glo < g->hi) dis = 0; } }
+        for (int r = 0; r < jobs[i].rng_n && dis; r++) { const sh_rng *g = &jobs[i].rng[r];   // the earlier job writes in place the later one's copied range
+            if (!g->rw || g->cand) continue;
+            for (int b = 0; b < jobs[j].pn && dis; b++) { const sh_ent *k = &jobs[j].p[b]; if (g->lo < k->glo + k->wlen && k->glo < g->hi) dis = 0; } }
+    }
+    if (!dis || g_sh_n + nrw > SH_MAX) return;   // job by job, at each kernel (sh_kernel)
+    g_sh_bat_runs++; g_sh_bat_jobs += (uint64_t)n;
+    if (hit) sh_flush(e);
+    int need = g_sh_blits || (copyenc && g_blit_ops);   // after the copies just made back, or after anything the copy encoder holds
+    for (int i = 0; i < n && !need; i++) for (int a = 0; a < jobs[i].pn && !need; a++) need = sh_ww_hit(jobs[i].p[a].glo - jobs[i].p[a].pre, jobs[i].p[a].glo + jobs[i].p[a].len);
+    if (need) { if (copyenc) blit_barrier(); else sh_bar(e, MTLStageDispatch | MTLStageBlit, MTLStageBlit); }   // after what wrote these ranges
+    int anyp = 0;
+    for (int i = 0; i < n; i++) for (int a = 0; a < jobs[i].pn; a++) { sh_ent *k = &jobs[i].p[a];
+        [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:k->sbuf sourceOffset:k->soff toBuffer:k->dbuf destinationOffset:k->doff - SH_PRE size:k->pre + k->len];
+        g_sh_in_n++; g_sh_in_b += k->pre + k->len; anyp = 1; }
+    if (anyp) { sh_bar(e, MTLStageBlit, MTLStageDispatch); g_sh_blits = 0; }   // the kernels read what the copies wrote
+    for (int i = 0; i < n; i++) {
+        for (int a = 0; a < jobs[i].pn; a++) if (jobs[i].p[a].rw) g_sh_open[g_sh_n++] = jobs[i].p[a];   // those a kernel writes wait in the copy until it goes back
+        for (int r = 0; r < jobs[i].rng_n; r++) if (jobs[i].rng[r].rw && !jobs[i].rng[r].cand) sh_ww_add(jobs[i].rng[r].lo, jobs[i].rng[r].hi);   // written as they are bound
+        if (!jobs[i].enc ? jobs[i].any : sh_may_write(jobs[i].sh)) g_sh_wany = 1;
+        jobs[i].together = 1;
+    }
+    if (copyenc) g_blit_ops += n;
+    g_sh_ops = 1;
+}
+static void sh_kernel(id e, sh_job *j) {   // a job's kernel goes on the encoder: after the copies sh_jobs made, or after its own, made here as sh_dispatch makes them
+    if (j->together) return;
+    memcpy(g_sh_p, j->p, sizeof g_sh_p); g_sh_pn = j->pn; memcpy(g_sh_rng, j->rng, sizeof g_sh_rng); g_sh_rng_n = j->rng_n; g_sh_any = j->any; g_sh_enc = j->enc;
+    sh_dispatch(e, 0, j->sh);
+}
 
 // ---------- Draw state ----------
 static struct {

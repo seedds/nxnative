@@ -1310,10 +1310,13 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
     else if (j->has_di) enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->unique_count, MTLIndexTypeUInt32, j->capture_ix, j->nu * 4, j->di.instances, j->di.base_vertex, j->first_instance);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->dw.first, j->dw.count, j->dw.instances, j->first_instance);
 }
-static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
+// A job's geometry arguments, in its state (the base instance and the geometry's own buffers are read here), and its geometry kernel with its compaction
+static void geo_gs_args(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso); sh_go(ce, 0, j->gs);
+    args_dirty_all(); encode_args(ce, j->gs, 2, 0);
+}
+static void geo_gs_kernel(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
     enc_c_dispatch(ce, MTLSizeMake((j->np + 31) / 32, j->dw.instances, j->gs->geo_invocations), MTLSizeMake(32, 1, 1));
     if (j->lean) {
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1322,6 +1325,9 @@ static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
     }
     // its guest storage writes are noted (geo_prep, encode_args), so a drain's list of later writes holds them (g_wr_tracked, drw_valid)
     swrite_note(j->pr); udc_note_draw(j->pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
+}
+static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
+    geo_gs_args(ce, j); enc_c_pso(ce, j->gs->geo_pso); sh_go(ce, 0, j->gs); geo_gs_kernel(ce, j);
 }
 static void geo_raster(const geo_job *j, int last_in_run) {
     g_geo_bind[1] = j->output;
@@ -1430,16 +1436,31 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     id<MTL4ComputeCommandEncoder> ce = nil;
-    int packs = 0;
+    int packs = 0, first = -1;   // first: the first job whose block names an aligned copy; the jobs from it on bind their arguments first, and their copies are made together (sh_jobs)
+    static sh_job gsh[GEO_RUN];
     for (int i = 0; i < n; i++) {
+        const geo_job *j = &g_geo_run[i];
         if (i) {
             const uint8_t *p; op_hdr h; const void *a;
             while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
         }
         if (!ce) ce = enc_c_begin();
-        geo_gs_one(ce, &g_geo_run[i]);
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
+        if (g_geo_split_compute) { geo_gs_one(ce, j); enc_c_end(ce); ce = nil; }
+        else if (first >= 0) { geo_gs_args(ce, j); sh_job_take(&gsh[i], j->gs); }   // every job's arguments first: their copies are known then
+        else if (sbuf_batch_on()) {
+            // a job without a copy goes as before, its kernel behind its arguments; from the first with one the run's kernels wait for their copies
+            geo_gs_args(ce, j);
+            if (g_sh_pn) { sh_job_take(&gsh[i], j->gs); first = i; }
+            else { enc_c_pso(ce, j->gs->geo_pso); sh_go(ce, 0, j->gs); geo_gs_kernel(ce, j); }
+        } else geo_gs_one(ce, j);
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
+    }
+    if (first >= 0) {
+        sh_jobs(ce, &gsh[first], n - first);
+        for (int i = first; i < n; i++) {   // each job's block is bound again at its kernel: the argument table holds the last job's since the loop
+            bind_args((id<MTLCommandEncoder>)ce, 2, 0, gsh[i].ab, gsh[i].ab_gpu, gsh[i].ab_off, gsh[i].abi);
+            enc_c_pso(ce, g_geo_run[i].gs->geo_pso); sh_kernel(ce, &gsh[i]); geo_gs_kernel(ce, &g_geo_run[i]);
+        }
     }
     if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
     int legacy = geo_pack_legacy(), small = 0;

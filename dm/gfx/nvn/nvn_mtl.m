@@ -28242,7 +28242,7 @@ static void copy_t2t(const p_copy_t2t *c) {
 // NVN2's DLSS on MetalFX's temporal scaler, one scaler per network and set of formats and texture sizes (hle_nvn.c "NVN2's DLSS"). The flags are NGX's feature flags (the game passes 0x2000000a: motion
 // vectors at the input's size, inverted depth, with 0x40 for its DLSSAutoExposure). Where MetalFX takes no scaler for the formats, or a depth or motion texture is missing, the input is scaled
 // bilinearly into the output with a red line: the frame stays whole, without the temporal gain
-enum { DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
+enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
 // The networks are named by their serials (hle_nvn.c nvnDlssNetworkInitialize), so one made again in the same memory is another network here. A scaler retired on
 // nvnDlssNetworkFinalize (mtl_dlss_forget) or evicted when the cache is full (Fast Fusion had made 8 networks by its 9th minute) is held until this submission completes
 // (defer_obj_release): a Metal 4 command buffer does not retain what is encoded into it, and the network's earlier evaluations in the submission still use it. Dropped at once, the
@@ -28294,14 +28294,16 @@ typedef struct {
     uint64_t net, used;
     id<MTL4FXTemporalScaler> sc;
     id<MTLTexture> inputs[DLSS_TEXTURES];
-    NSUInteger key[10];
+    id<MTLTexture> mv_in;   // pre-27 fallback: output-size motion vectors drawn down to the input's size (dlss_motion_to_input)
+    NSUInteger key[11];
     float lo, hi;
-    int fresh, mask, cur, staged;
+    int fresh, mask, cur, staged, out_mv;
 } dlss_scaler;
 #define DLSS_KEEP 12
 static dlss_scaler g_dlss[DLSS_KEEP];
 static uint64_t g_dlss_use;
 static id<MTL4Compiler> g_dlss_comp;
+static int g_dlss_no_native_out_mv;   // test hook for t_dlss_mfx.m to exercise the pre-27 downscale fallback on macOS 27+
 static void dlss_scaler_drop(dlss_scaler *e) {
     if (e->sc) defer_obj_release(e->sc);
     e->sc = nil;
@@ -28309,7 +28311,9 @@ static void dlss_scaler_drop(dlss_scaler *e) {
         if (e->inputs[k]) defer_obj_release(e->inputs[k]);
         e->inputs[k] = nil;
     }
-    e->staged = 0;
+    if (e->mv_in) defer_obj_release(e->mv_in);
+    e->mv_in = nil;
+    e->staged = e->out_mv = 0;
 }
 static pthread_mutex_t g_dlss_retire_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t *g_dlss_retire;
@@ -28350,13 +28354,20 @@ void dlss_retire_drain(void) {
         }
     }
 }
+// Without NGX's MVLowRes flag (1 << 1), DLSS takes motion vectors at the output's size in output pixels (NVIDIA's dilated high-resolution vectors, the default of Unreal's DLSS
+// plugin: r.NGX.DLSS.DilateMotionVectors 1). A map that does not cover the output (e.g. an input-size map without the flag) stays on the input-size path.
+static int dlss_motion_is_output_res(const p_dlss *c, id<MTLTexture> mot, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh) {
+    int mx = c->base[DLSS_MOTION][0], my = c->base[DLSS_MOTION][1];
+    return !(c->flags & DLSS_F_MV_LOWRES) && mx >= 0 && my >= 0 && (ow > iw || oh > ih) &&
+           mot.width >= (NSUInteger)mx + ow && mot.height >= (NSUInteger)my + oh;
+}
 static int dlss_can_stage(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> bias,
-                          NSUInteger iw, NSUInteger ih, NSUInteger w, NSUInteger h) {
+                          NSUInteger iw, NSUInteger ih, NSUInteger w, NSUInteger h, int out_mv) {
     if (iw > w || ih > h) return 0;
     const id<MTLTexture> inputs[] = {col, dep, mot, nil, bias};
     for (int k = DLSS_COLOR; k <= DLSS_BIAS; k++) {
         id<MTLTexture> t = inputs[k];
-        if (!t) continue;
+        if (!t || (k == DLSS_MOTION && out_mv)) continue;
         int x = c->base[k][0], y = c->base[k][1];
         if (t.textureType != MTLTextureType2D || t.sampleCount != 1 || mtl_fmt_block(t.pixelFormat) || x < 0 || y < 0 ||
             (NSUInteger)x + iw > t.width || (NSUInteger)y + ih > t.height) return 0;
@@ -28365,9 +28376,15 @@ static int dlss_can_stage(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> de
 }
 static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih) {
     dlss_retire_drain();
-    NSUInteger bw = MIN(col.width, MIN(dep.width, mot.width)), bh = MIN(col.height, MIN(dep.height, mot.height));   // the input box every texture holds
+    const int out_mv = dlss_motion_is_output_res(c, mot, iw, ih, out.width, out.height);
+    int native_out_mv = 0;
+    if (out_mv && !g_dlss_no_native_out_mv) {
+        if (@available(macOS 27.0, iOS 27.0, *)) native_out_mv = 1;
+    }
+    NSUInteger bw = MIN(col.width, dep.width), bh = MIN(col.height, dep.height);   // the input box every input-res texture holds
+    if (!out_mv) { bw = MIN(bw, mot.width); bh = MIN(bh, mot.height); }
     if (bias) { bw = MIN(bw, bias.width); bh = MIN(bh, bias.height); }
-    NSUInteger key[10] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, bw, bh, out.width, out.height, c->flags};
+    NSUInteger key[11] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, bw, bh, out.width, out.height, c->flags, (NSUInteger)native_out_mv};
     float s_lo = MIN((float)out.width / (float)iw, (float)out.height / (float)ih), s_hi = MAX((float)out.width / (float)iw, (float)out.height / (float)ih);   // this evaluation's scale
     dlss_scaler *prev = NULL;
     for (int i = 0; i < DLSS_KEEP; i++)
@@ -28375,9 +28392,9 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     // Resolve the final descriptor before looking it up. A network changing
     // only its backing can reuse the history in its output-sized scaler.
     const int same_output = prev && !memcmp(prev->key, key, 5 * sizeof(*key)) &&
-        prev->key[7] == key[7] && prev->key[8] == key[8] && prev->key[9] == key[9];
+        prev->key[7] == key[7] && prev->key[8] == key[8] && prev->key[9] == key[9] && prev->key[10] == key[10];
     const int staged = same_output && (prev->staged || prev->key[5] != bw || prev->key[6] != bh) &&
-        dlss_can_stage(c, col, dep, mot, bias, iw, ih, out.width, out.height);
+        dlss_can_stage(c, col, dep, mot, bias, iw, ih, out.width, out.height, out_mv);
     if (staged) { key[5] = bw = out.width; key[6] = bh = out.height; }
     dlss_scaler *e = NULL, *spare = NULL;
     for (int i = 0; i < DLSS_KEEP; i++) {
@@ -28394,7 +28411,7 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
         e->staged = staged;
         return e->sc ? e : NULL;
     }
-    memcpy(e->key, key, sizeof key); dlss_scaler_drop(e); e->fresh = 1; e->staged = staged;
+    memcpy(e->key, key, sizeof key); dlss_scaler_drop(e); e->fresh = 1; e->staged = staged; e->out_mv = native_out_mv;
     NSError *err = nil;
     if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
     e->lo = MIN(s_lo, MAX(MIN((float)out.width / (float)bw, (float)out.height / (float)bh), [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev]));
@@ -28403,6 +28420,9 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
     d.inputWidth = bw; d.inputHeight = bh; d.outputWidth = out.width; d.outputHeight = out.height;
     d.autoExposureEnabled = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (native_out_mv) d.outputResolutionMotionVectorsEnabled = YES;
+    }
     // Build the final upscaler now, not in the background. With the default (NO), MetalFX hands back an interim upscaler and swaps in the one it compiles behind it; on
     // Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition (0400FF500E34A001, 2.0.0; M2 Pro, macOS 27.3 26C5035r) that swap failed every run on the 97th
     // evaluation of the fourth scaler the game's dynamic resolution made in its first second: MPSGraph's ANE region asserted `ANE inference operation failed`
@@ -28419,11 +28439,17 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
         d.reactiveMaskTextureEnabled = NO; e->mask = 0;
         e->sc = [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp];
     }
+    if (fx && !e->sc && native_out_mv) {
+        MLOG("DLSS: MetalFX made no temporal scaler with output-size motion vectors; drawing them down to the input's size");
+        if (@available(macOS 27.0, iOS 27.0, *)) d.outputResolutionMotionVectorsEnabled = NO;
+        e->out_mv = 0;
+        e->sc = [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp];
+    }
     if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat,
                      (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)bw, (unsigned long)bh, e->lo, e->hi, (unsigned long)out.width, (unsigned long)out.height);
-    else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu", (unsigned long)bw, (unsigned long)bh, e->lo, e->hi,
-              (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height, (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat,
-              e->mask ? (unsigned long)bias.pixelFormat : 0ul);
+    else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu%s, output %lu, reactive mask %lu", (unsigned long)bw, (unsigned long)bh, e->lo, e->hi,
+              (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height, (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat,
+              e->out_mv ? " (output-size)" : "", (unsigned long)out.pixelFormat, e->mask ? (unsigned long)bias.pixelFormat : 0ul);
     return e->sc ? e : NULL;
 }
 static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *src, NSUInteger iw, NSUInteger ih) {
@@ -28441,7 +28467,7 @@ static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> 
     };
     for (int k = DLSS_COLOR; k <= DLSS_BIAS; k++) {
         id<MTLTexture> t = src[k];
-        if (!t || (k == DLSS_BIAS && !e->mask) || e->inputs[k] ||
+        if (!t || (k == DLSS_BIAS && !e->mask) || (k == DLSS_MOTION && e->out_mv) || e->inputs[k] ||
             (t.width == sc.inputWidth && t.height == sc.inputHeight)) continue;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
             width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
@@ -28453,7 +28479,7 @@ static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> 
     }
     for (int k = DLSS_COLOR; k <= DLSS_BIAS; k++) {
         id<MTLTexture> t = src[k];
-        if (!t || (k == DLSS_BIAS && !e->mask) || (t.width == sc.inputWidth && t.height == sc.inputHeight)) continue;
+        if (!t || (k == DLSS_BIAS && !e->mask) || (k == DLSS_MOTION && e->out_mv) || (t.width == sc.inputWidth && t.height == sc.inputHeight)) continue;
         enc_b_copy_texture(blit(), t, 0, 0, MTLOriginMake((NSUInteger)a->base[k][0], (NSUInteger)a->base[k][1], 0),
             MTLSizeMake(iw, ih, 1), e->inputs[k], 0, 0, MTLOriginMake(0, 0, 0));
         src[k] = e->inputs[k];
@@ -28574,6 +28600,34 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
     g_last_end_relaxed = 0;
     return 1;
 }
+// Pre-27 fallback for output-size motion vectors (macOS / iOS 26.x, where MetalFX has no outputResolutionMotionVectorsEnabled): draw the output-size map down to the input's size
+// (nearest texel: averaging dilated vectors across an edge makes motion no pixel has) into e->mv_in and scale the motion vectors by input / output. Uses sc.outputWidth / outputHeight
+// (not the record's builder ow / oh, which NetworkResize leaves stale). → 0 when the texture or draw fails
+static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *mot, NSUInteger iw, NSUInteger ih) {
+    id<MTLTexture> m = *mot; id<MTL4FXTemporalScaler> sc = e->sc;
+    NSUInteger ow = sc.outputWidth, oh = sc.outputHeight;
+    if (!dlss_motion_is_output_res(a, m, iw, ih, ow, oh)) return 1;
+    if (!(m.usage & MTLTextureUsageShaderRead)) {
+        m = tex_upgrade(a->tex[DLSS_MOTION], m, m.usage | MTLTextureUsageShaderRead, m.pixelFormat);
+        if (!m || !(m.usage & MTLTextureUsageShaderRead)) return 0;
+        *mot = m;
+    }
+    if (!e->mv_in || e->mv_in.pixelFormat != m.pixelFormat) {
+        if (e->mv_in) defer_obj_release(e->mv_in);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:m.pixelFormat width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate; d.usage = sc.motionTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        e->mv_in = [g_dev newTextureWithDescriptor:d];
+        if (!e->mv_in) return 0;
+        e->mv_in.label = @"DLSS motion vectors at the input's size"; res_add(e->mv_in);
+        static int once; if (!once++) MLOG("DLSS: the game's motion vectors are at the output's size (%lux%lu, no MVLowRes flag): drawn down to the input's %lux%lu for MetalFX", (unsigned long)m.width, (unsigned long)m.height, (unsigned long)iw, (unsigned long)ih);
+    }
+    int mx = a->base[DLSS_MOTION][0], my = a->base[DLSS_MOTION][1];
+    NVNcopyRegion sr = {mx, my, 0, (int)ow, (int)oh, 1}, dr = {0, 0, 0, (int)iw, (int)ih, 1};
+    if (!copy_t2t_draw(m, e->mv_in, 0, 0, 0, 0, &sr, &dr, 0, 0)) return 0;
+    *mot = e->mv_in; a->base[DLSS_MOTION][0] = a->base[DLSS_MOTION][1] = 0;
+    a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
+    return 1;
+}
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
@@ -28597,6 +28651,10 @@ static void dlss_eval(const p_dlss *c) {
     id<MTLRenderPipelineState> alpha_ps = e && keep_alpha ? dlss_alpha_pso(out.pixelFormat) : nil;
     if (e && keep_alpha && !alpha_ps) e = NULL;   // a bilinear draw preserves all channels; never accept MetalFX's opaque output when alpha cannot be restored
     p_dlss a = *c;
+    if (e && mot && !e->out_mv && !dlss_motion_to_input(e, &a, &mot, iw, ih)) {
+        static int once; if (!once++) MLOG("[RED] DLSS: could not scale the output-size motion vectors down to the input; scaling bilinearly");
+        e = NULL;
+    }
     if (e && e->staged) {
         id<MTLTexture> inputs[] = {col, dep, mot, nil, bias};
         if (dlss_stage_inputs(e, &a, inputs, iw, ih)) {

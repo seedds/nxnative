@@ -73,10 +73,13 @@ static int alpha_flat(id<MTLTexture> t, float want) {   // every pixel, includin
     }
     free(p); return ok;
 }
-static float mean_diff(const float *x, const float *y, NSUInteger w, NSUInteger h) {   // over the middle half, RGB
+static float mean_diff_rect(const float *x, const float *y, NSUInteger w, NSUInteger x0, NSUInteger x1, NSUInteger y0, NSUInteger y1) {
     double d = 0; NSUInteger k = 0;
-    for (NSUInteger j = h / 4; j < h * 3 / 4; j++) for (NSUInteger i = w / 4; i < w * 3 / 4; i++) for (int c = 0; c < 3; c++, k++) d += fabsf(x[4 * (j * w + i) + c] - y[4 * (j * w + i) + c]);
+    for (NSUInteger j = y0; j < y1; j++) for (NSUInteger i = x0; i < x1; i++) for (int c = 0; c < 3; c++, k++) d += fabsf(x[4 * (j * w + i) + c] - y[4 * (j * w + i) + c]);
     return (float)(d / (double)k);
+}
+static float mean_diff(const float *x, const float *y, NSUInteger w, NSUInteger h) {   // over the middle half, RGB
+    return mean_diff_rect(x, y, w, w / 4, w * 3 / 4, h / 4, h * 3 / 4);
 }
 // A 4-pixel checkerboard, then the same board moved one pixel with motion vectors of 0 (what DLSS's bias mask is for: content the vectors do not carry), not reset. With
 // the reactive mask at 1 the scaler takes the current frame alone, as a reset does; at 0 it keeps some history. Returns the mean distance to the reset output
@@ -102,6 +105,37 @@ static float moved_board(int net, float mask_value) {
     float *fresh = readback(tex_mtl(&o2));
     const float r = mean_diff(moved, fresh, 2 * W, 2 * H); free(moved); free(fresh);
     return r;
+}
+// A spatially split checkerboard: left half shifts by +1 input pixel (c1(x) = c0(x + 1)), right half stays static. mv_out: the motion map is at the output's size (2W x 2H) in
+// output pixels, as DLSS takes it without MVLowRes; cw, ch: active input content inside W x H; len_left / len_right: vector X in each half (in map pixels); rec_ow, rec_oh: builder
+// output size recorded in p_dlss (may differ from texture size after NetworkResize). Returns the moved frame's output, the caller frees it.
+static float *moved_with_motion(int net, int mv_out, unsigned cw, unsigned ch, float len_left, float len_right, uint32_t flags, int rec_ow, int rec_oh) {
+    enum { W = 480, H = 270, OW = 2 * W, OH = 2 * H };
+    const unsigned mw = mv_out ? OW : W, mh = mv_out ? OH : H;
+    tex_t c0 = texture(400 + 10 * net, W, H, NVN_FORMAT_RGBA16F), c1 = texture(401 + 10 * net, W, H, NVN_FORMAT_RGBA16F), d = texture(402 + 10 * net, W, H, NVN_FORMAT_DEPTH32F),
+          m = texture(403 + 10 * net, mw, mh, NVN_FORMAT_RG16F), o = texture(404 + 10 * net, OW, OH, NVN_FORMAT_RGBA16F);
+    tex_t *all[] = {&c0, &c1, &d, &m, &o}; for (int i = 0; i < 5; i++) mtl_tex_init(all[i]);
+    static __fp16 px[2][W * H * 4];
+    memset(px, 0, sizeof px);
+    for (unsigned y = 0; y < ch; y++) for (unsigned x = 0; x < cw; x++) {
+        const int on0 = ((x >> 2) ^ (y >> 2)) & 1;
+        const unsigned sx = x < cw / 2 ? x + 1 : x;
+        const int on1 = ((sx >> 2) ^ (y >> 2)) & 1;
+        for (int ch_i = 0; ch_i < 4; ch_i++) {
+            px[0][4 * (y * W + x) + ch_i] = ch_i == 3 ? 1 : on0 ? 0.9f : 0.1f;
+            px[1][4 * (y * W + x) + ch_i] = ch_i == 3 ? 1 : on1 ? 0.9f : 0.1f;
+        }
+    }
+    upload(tex_mtl(&c0), px[0], 8); upload(tex_mtl(&c1), px[1], 8);
+    fill(tex_mtl(&d), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&m), MTLClearColorMake(0, 0, 0, 0), 0);
+    p_dlss c = {.tex = {&c0, &d, &m, &o, NULL}, .net = (uint64_t)net, .iw = (int32_t)cw, .ih = (int32_t)ch, .ow = rec_ow, .oh = rec_oh, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED | flags, .reset = 1};
+    for (int frame = 0; frame < 6; frame++) { mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull); c.reset = 0; }
+    __fp16 *mv = calloc((size_t)mw * mh * 2, sizeof *mv);
+    const unsigned split = mv_out ? OW / 2 : cw / 2;
+    for (unsigned y = 0; y < mh; y++) for (unsigned x = 0; x < mw; x++) mv[2 * ((size_t)y * mw + x)] = x < split ? len_left : len_right;
+    upload(tex_mtl(&m), mv, 4); free(mv);
+    c.tex[DLSS_COLOR] = &c1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
+    return readback(tex_mtl(&o));
 }
 int main(void) { @autoreleasepool {
     mtl_init();
@@ -236,6 +270,35 @@ int main(void) { @autoreleasepool {
     printf("moved board, mean distance to a reset: mask 0 %.4f, mask 1 %.4f\n", kept, dropped);
     CHECK(kept > 0.02f, "with the reactive mask at 0 the scaler keeps history the motion vectors do not carry");
     CHECK(dropped < kept * 0.25f, "with the reactive mask at 1 the scaler takes the current frame, as DLSS's bias mask asks");
+    // Motion vectors at the output's size (no MVLowRes flag: NVIDIA's dilated high-resolution vectors, Unreal's DLSS plugin default). The left half moves by +1 input pixel (+2 output
+    // pixels) and the right half stays static, so both magnitude scaling and spatial mapping are checked: reading the top-left quarter unscaled (as MetalFX did before) smears both halves.
+    // On macOS / iOS 27+, MetalFX takes the output-size map natively (outputResolutionMotionVectorsEnabled); pre-27 (exercised via g_dlss_no_native_out_mv) draws it down into e->mv_in.
+    float *ref = moved_with_motion(20, 0, 480, 270, 1.0f, 0.0f, DLSS_F_MV_LOWRES, 960, 540);
+    float *bad = moved_with_motion(21, 0, 480, 270, 2.0f, 2.0f, DLSS_F_MV_LOWRES, 960, 540);
+    float *nat = moved_with_motion(22, 1, 480, 270, 2.0f, 0.0f, 0, 960, 540);
+    g_dlss_no_native_out_mv = 1;
+    float *fb = moved_with_motion(23, 1, 480, 270, 2.0f, 0.0f, 0, 1920, 1080);   // stale builder ow/oh after NetworkResize: must still use sc.outputWidth/Height
+    g_dlss_no_native_out_mv = 0;
+    const float d_bad_l = mean_diff_rect(bad, ref, 960, 100, 380, 100, 440), d_bad_r = mean_diff_rect(bad, ref, 960, 580, 860, 100, 440);
+    const float d_nat_l = mean_diff_rect(nat, ref, 960, 100, 380, 100, 440), d_nat_r = mean_diff_rect(nat, ref, 960, 580, 860, 100, 440);
+    const float d_fb_l = mean_diff_rect(fb, ref, 960, 100, 380, 100, 440), d_fb_r = mean_diff_rect(fb, ref, 960, 580, 860, 100, 440);
+    free(ref); free(bad); free(nat); free(fb);
+    const dlss_scaler *sc22 = NULL, *sc23 = NULL;
+    for (int i = 0; i < DLSS_KEEP; i++) { if (g_dlss[i].sc && g_dlss[i].net == 22) sc22 = &g_dlss[i]; if (g_dlss[i].sc && g_dlss[i].net == 23) sc23 = &g_dlss[i]; }
+    printf("split board with output-size motion: native (L %.4f R %.4f), fallback (L %.4f R %.4f), wrong top-left 2x (L %.4f R %.4f)\n", d_nat_l, d_nat_r, d_fb_l, d_fb_r, d_bad_l, d_bad_r);
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        CHECK(sc22 && sc22->out_mv && !sc22->mv_in, "macOS / iOS 27+ uses MetalFX outputResolutionMotionVectorsEnabled with no downscale texture");
+    }
+    CHECK(sc23 && !sc23->out_mv && sc23->mv_in && sc23->mv_in.width == 480 && sc23->mv_in.height == 270, "the pre-27 fallback draws output-size motion vectors into an input-size texture");
+    CHECK(d_bad_l > 0.01f && d_bad_r > 0.01f && d_nat_l < d_bad_l * 0.1f && d_nat_r < d_bad_r * 0.1f, "native output-size motion vectors match input-size vectors in both moving and static halves");
+    CHECK(d_fb_l < d_bad_l * 0.1f && d_fb_r < d_bad_r * 0.1f, "fallback output-size motion vectors match input-size vectors even with stale builder ow/oh");
+    // Dynamic resolution inside fixed 480x270 input textures (360x202 -> 960x540, 2.667x): output-size vectors carry 960/360 output pixels per input pixel
+    float *dref = moved_with_motion(24, 0, 360, 202, 1.0f, 0.0f, DLSS_F_MV_LOWRES, 960, 540);
+    float *dnat = moved_with_motion(25, 1, 360, 202, 960.0f / 360.0f, 0.0f, 0, 960, 540);
+    const float dd_l = mean_diff_rect(dnat, dref, 960, 100, 380, 100, 440), dd_r = mean_diff_rect(dnat, dref, 960, 580, 860, 100, 440);
+    free(dref); free(dnat);
+    printf("dynamic-res split board (360x202 -> 960x540): native output-size motion vs input-size (L %.4f R %.4f)\n", dd_l, dd_r);
+    CHECK(dd_l < 0.01f && dd_r < 0.01f, "output-size motion vectors match input-size vectors at dynamic resolution");
     printf("t_dlss_mfx (encoding thread %s): %d checks, %d failed\n", rec_on() ? "on" : "off", checks, failed);
     return failed != 0;
 }}

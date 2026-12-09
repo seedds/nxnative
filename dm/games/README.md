@@ -174,7 +174,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [DREDGE](01008CD0172D6000/README.md) | `01008CD0172D6000` | 1.5.3 (Mac opening verified) | 14.3.0 | Unity 2021.3.5f1 IL2CPP, FMOD | NVN | [60 fps target](01008CD0172D6000/README.md#frame-rate) |
 | [Dungeons 4 - Nintendo Switch™ Edition](0100F7901971C000/README.md) | `0100F7901971C000` | v1.11 (Mac opening verified) | 17.5.8 | Unity 2022.3.31f1 IL2CPP, FMOD | NVN | [60 fps target](0100F7901971C000/README.md#frame-rate) |
 | [Dungeons of Dreadrock - The Dead King's Secret](0100DC601B96E000/README.md) | `0100DC601B96E000` | 1.07 (Mac opening verified) | 22.2.10 | Unity 6000.3.24f1 IL2CPP, FMOD | NVN | — |
-| [EA SPORTS FC 25](010054E01D878000/README.md) | `010054E01D878000` | 1.7e.e73a (Mac match tested) | 17.5.0 | Frostbite (its NVN renderer in an NRO) | NVN | — |
+| [EA SPORTS FC 25](010054E01D878000/README.md) | `010054E01D878000` | 1.7e.e73a (Mac match tested) | 17.5.0 | Frostbite (its NVN renderer in an NRO) | NVN | [60 fps target](010054E01D878000/README.md#frame-rate) |
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |
 | [EA SPORTS FC 27](0100C49025D3E000/README.md) | `0100C49025D3E000` | 1.8d.310c | 22.2.0 | Frostbite 2025.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](0100C49025D3E000/README.md#frame-rate) |
 | [ELDEN RING Tarnished Edition](0400F5802371E000/README.md) | `0400F5802371E000` | 1.0.1 (Switch 2) | 19.3.9 (Ounce) | FromSoftware's engine, Havok, Wwise, Bink 2 | NVN2 | [60 fps target](0400F5802371E000/README.md#frame-rate) |

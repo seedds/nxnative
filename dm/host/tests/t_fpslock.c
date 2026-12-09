@@ -61,6 +61,62 @@ static uint8_t *frostbite(uint8_t *base, uint8_t *inst) {
     return inst;
 }
 
+static void frostbite_inline_lookup(uint32_t *t, uint32_t i, uint64_t registry) {
+    adrp_add(t, i - 7, 8, registry);
+    t[i - 5] = 0xb9400016u;   // another load between materializing and reading the registry slot
+    t[i - 4] = 0xf9400117u;   // ldr x23, [x8]
+    t[i - 3] = 0x910202f4u;   // add x20, x23, #0x80
+    t[i - 2] = 0xaa1403e0u;   // mov x0, x20
+    t[i - 1] = 0x94000000u;   // bl (registry lock)
+    adrp_add(t, i, 10, 0x40000);
+    t[i + 2] = 0xb94102e9u;   // ldr w9, [x23, #0x100]
+    t[i + 3] = 0x9ac90948u;   // udiv x8, x10, x9
+    t[i + 4] = 0xf9407eebu;   // ldr x11, [x23, #0xf8]
+    t[i + 5] = 0x9b09a908u;   // msub x8, x8, x9, x10
+    t[i + 6] = 0xf8687968u;   // ldr x8, [x11, x8, lsl #3]
+}
+
+static void check_frostbite_inline(uint8_t *base, int which) {
+    uint64_t b = (uint64_t)(uintptr_t)base, ti = b + 0x40000;
+    uint32_t *t = (uint32_t *)base;
+    uint8_t inst[64] = {0};
+    frostbite(base, inst);
+    memset(t + 100, 0, 5 * sizeof *t);   // no compact registration sequence
+    g_mod[0].data_off = 0x40000;
+    *(uint64_t *)(base + 0x40000) = b + 0x3008;
+    frostbite_inline_lookup(t, 300, 0x42000);
+    if (which == 72) frostbite_inline_lookup(t, 320, 0x42008);
+
+    uint64_t object[33] = {0}, buckets[4] = {0}, other[3] = {0}, entry[3] = {ti, (uintptr_t)inst, 0};
+    *(uint64_t *)(base + 0x42000) = (uintptr_t)object;
+    object[0xf8 / 8] = (uintptr_t)buckets;
+    object[0x100 / 8] = 3;
+    other[2] = (uintptr_t)entry;
+    buckets[ti % 3] = (uintptr_t)other;   // a hash collision, followed by the typed entry
+    if (which == 73) *(uint64_t *)(inst + 8) = 0;
+    *(float *)(inst + 0x34) = 30;
+    *(int32_t *)(inst + 0x38) = 30;
+
+    adrp_add(t, 400, 8, 0x43000);
+    t[402] = 0xf9400108u;   // ldr x8, [x8]
+    t[403] = 0x5e21d800u;   // scvtf s0, s0
+    t[404] = 0x1e201820u;   // fdiv s0, s1, s0
+    t[405] = 0x6f01f7c1u;   // fmov v1.2d, #30.0
+    t[406] = 0x3c808101u;   // stur q1, [x8, #8]
+    t[407] = 0xb869691fu;   // ldr wzr, [x8, x9]
+    t[408] = which == 71 ? 0xd503201fu : 0xbc296900u;   // str s0, [x8, x9], or missing step store
+    double rates[] = {0, 30, 30};
+    *(uint64_t *)(base + 0x43000) = (uintptr_t)rates;
+
+    setenv("DM_FPS_TARGET", which == 70 ? "0" : "60", 1);
+    assert(dm_fps_lock_engine() == (which != 71 && which != 72));
+    dm_fps_lock_tick(); dm_fps_lock_tick();
+    int simulation = which == 69, regulator = which == 69 || which == 73;
+    assert(*(float *)(inst + 0x34) == (simulation ? 60 : 30) && *(int32_t *)(inst + 0x38) == (simulation ? 60 : 30));
+    assert(rates[1] == (regulator ? 60 : 30) && rates[2] == rates[1]);
+    assert(writes == 2 * (simulation + regulator));
+}
+
 static void check(int which) {
     size_t len = 0x13000000;
     uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -75,6 +131,10 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 69) {
+        check_frostbite_inline(base, which);
+        munmap(base, len); return;
+    }
     if (which >= 67) {
         // 67: DM_FPS_TARGET=0 with verified fresh-stamp waiter clears period at native vSyncCount 1,
         // leaves native vSyncCount 2 untouched, and clears again if the game returns to 1.
@@ -393,7 +453,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 69; i++) {
+    for (int i = 0; i < 74; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

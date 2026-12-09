@@ -49,6 +49,12 @@ int main(void) {
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
     if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
     h_os_Close(nf);
+    // started empty, the stream's event fires with nothing written: eFootball Kick-Off! waits on it before its first write (main+0x73050e4's streams)
+    if (h_os_Open(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Start(nf)) FAIL("open and start an empty stream");
+    uint64_t te = now_ns();
+    while (!atomic_load(&release_signals) && now_ns() - te < 1000000000ull) usleep(1000);
+    if (!atomic_load(&release_signals)) FAIL("an empty stream's start did not fire its event");
+    h_os_Stop(nf); h_os_Close(nf); atomic_store(&release_signals, 0);
     int32_t bad[3] = {OS_FLOAT, 2, 44100};
     if (!h_os_FmtSupported(name, bad)) FAIL("44.1 kHz format reported as supported");
     char other[0x350] = {0};

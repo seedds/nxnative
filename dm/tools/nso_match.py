@@ -229,10 +229,7 @@ class Image:
         fps_60 = fps_60 or bool(rule.get('fps_60'))
         validate(rule, position_independent=fps_60)
         if 'calls' in rule:
-            callers = self.callers(rule['calls'])
-            if len(callers) != 1:
-                raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
-            (start, calls), = callers.items()
+            start, calls = _locate_callers(self, rule['calls'])
             fn = Function(self, start, calls)
             raw_cuts = rule['find'](fn)
             try:
@@ -271,6 +268,38 @@ class Image:
             starts.add(start); cuts += got
         if misses: raise MatchError('; '.join(misses) + (f'; the other {n - len(misses)} matched' if len(misses) < n else ''))
         return cuts
+
+
+def _call_symbols(calls):
+    if isinstance(calls, str):
+        return (calls,) if calls else None
+    if not isinstance(calls, (list, tuple)) or not calls:
+        return None
+    syms = tuple(s for s in calls if isinstance(s, str) and s)
+    if len(syms) != len(calls) or len(set(syms)) != len(syms):
+        return None
+    return syms
+
+
+def _calls_label(calls):
+    syms = _call_symbols(calls)
+    if syms is None:
+        raise ValueError('invalid calls anchor')
+    return syms[0] if len(syms) == 1 else ' and '.join(syms)
+
+
+def _locate_callers(module, calls):
+    syms = _call_symbols(calls)
+    if syms is None:
+        raise ValueError('invalid calls anchor')
+    found = module.callers(syms[0])
+    for sym in syms[1:]:
+        other = module.callers(sym)
+        found = {s: cs for s, cs in found.items() if s in other}
+    if len(found) != 1:
+        raise MatchError(f'{len(found)} functions call {_calls_label(calls)} (need exactly one)')
+    (start, offsets), = found.items()
+    return start, offsets
 
 
 def validate_function(rule):
@@ -320,7 +349,7 @@ def validate_stub(rule):
         required = {'name', 'find', 'stub', 'reviewed'}
         if 'calls' in rule:
             required.add('calls')
-            if not isinstance(rule['calls'], str) or not rule['calls']:
+            if _call_symbols(rule['calls']) is None:
                 raise ValueError('an anchored frame-step rule names the imported symbol it calls')
         else:
             required.update(('size', 'fingerprints'))
@@ -374,9 +403,7 @@ def _locate_stub_rule(module, rule):
             return start, {label: others[label] for label in want}, got
         return start, {}, got
     if 'calls' in rule:
-        callers = module.callers(rule['calls'])
-        if len(callers) != 1: raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
-        (start, calls), = callers.items()
+        start, calls = _locate_callers(module, rule['calls'])
     else:
         start, calls = module.locate_rule(rule), []
     if 'find' not in rule:
@@ -418,7 +445,7 @@ def locate_stub(image, text_end, rules, report=print):
         report(f'[RED] frame step {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
         return None
     (i, rule, start, others, got), = found
-    how = f' (the one that calls {rule["calls"]})' if 'calls' in rule else f' ({rule["anchor"]})' if 'anchor' in rule else ''
+    how = f' (the one that calls {_calls_label(rule["calls"])})' if 'calls' in rule else f' ({rule["anchor"]})' if 'anchor' in rule else ''
     report(f'frame step {name!r}: matched the function at {start:#x}{how}'
            + (f' (implementation {i} of {len(rules)})' if len(rules) > 1 else ''))
     if others is not None:
@@ -457,7 +484,7 @@ def locate_stubs(image, text_end, rules, report=print, red=True):
             report(f'{"[RED] " if red else ""}stub {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
             continue
         (i, rule, start, others, got), = found
-        how = f' (the one that calls {rule["calls"]})' if 'calls' in rule else f' ({rule["anchor"]})' if 'anchor' in rule else ''
+        how = f' (the one that calls {_calls_label(rule["calls"])})' if 'calls' in rule else f' ({rule["anchor"]})' if 'anchor' in rule else ''
         report(f'stub {name!r}: matched the function at {start:#x}{how}'
                + (f' (implementation {i} of {len(alternatives)})' if len(alternatives) > 1 else ''))
         if others is not None:
@@ -563,7 +590,7 @@ def validate(rule, *, position_independent=False):
             raise ValueError('an anchored function patch needs name, calls and find (and optional alias_only or fps_60)')
         if not isinstance(rule['name'], str) or not rule['name']:
             raise ValueError('invalid function size/name')
-        if not isinstance(rule['calls'], str) or not rule['calls']:
+        if _call_symbols(rule['calls']) is None:
             raise ValueError('an anchored function patch names the imported symbol it calls')
         if not callable(rule['find']):
             raise ValueError('an anchored function patch find must be callable')

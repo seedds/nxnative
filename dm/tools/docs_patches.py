@@ -196,7 +196,10 @@ def anchor_description(rule):
     if 'locate' in rule:
         return rule.get('anchor', 'its image-anchored locator')
     if 'calls' in rule:
-        return f'the one function that calls `{rule["calls"]}`'
+        calls = rule['calls']
+        if isinstance(calls, str):
+            return f'the one function that calls `{calls}`'
+        return 'the one function that calls ' + ' and '.join(f'`{s}`' for s in calls)
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
 
 

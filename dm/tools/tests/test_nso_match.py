@@ -1038,5 +1038,57 @@ class Patches(unittest.TestCase):
             self.assertIn('0x104\t0x8\n', changed_txt)
             self.assertIn('0x200\t0x4\n', changed_txt)
 
+    def test_multi_import_calls_anchor(self):
+        # A tuple of imported symbols intersects their callers and passes the first symbol's call offsets to find().
+        def build(funcs):
+            out = image(funcs)
+            struct.pack_into('<i', out, 0x24, 0x2100 - 0x20)
+            for i, (tag, value) in enumerate(((20, 7), (23, 0x2200), (2, 48), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', out, 0x2100 + i * 16, tag, value)
+            names = [b'_ZN1a1fEv', b'_ZN1a1gEv']
+            strtab = bytearray(b'\0')
+            for idx, (sym, plt, slot) in enumerate(zip(names, (0x1800, 0x1820), (0x2500, 0x2508)), 1):
+                name_off = len(strtab)
+                strtab += sym + b'\0'
+                struct.pack_into('<QQq', out, 0x2200 + (idx - 1) * 24, slot, (idx << 32) | 1026, 0)
+                struct.pack_into('<I', out, 0x2300 + idx * 24, name_off)
+                lo = slot & 0xfff
+                struct.pack_into('<4I', out, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            out[0x2400:0x2400 + len(strtab)] = strtab
+            return out
+
+        bl = lambda pc, target: B(pc, target) | 0x80000000
+        # 0x100 calls only f, 0x200 calls both f and g, 0x300 calls only g.
+        img = build({
+            0x100: [bl(0x100, 0x1800), RET],
+            0x200: [MOV, bl(0x204, 0x1800), bl(0x208, 0x1820), RET],
+            0x300: [bl(0x300, 0x1820), RET],
+        })
+        seen_calls = []
+        rule = {
+            'name': 'both imports',
+            'fps_60': True,
+            'calls': ('_ZN1a1fEv', '_ZN1a1gEv'),
+            'find': lambda fn: (seen_calls.append(list(fn.calls)), [(0, 'e00317aa', 'e0031faa', 'clear')])[1],
+        }
+        fps_offs = set()
+        got = resolve(img, 0x2000, [rule], lambda _: None, fps_60=fps_offs)
+        self.assertEqual([c[0] for c in got], [0x200])
+        self.assertEqual(fps_offs, {0x200})
+        self.assertEqual(seen_calls, [[4]])
+
+        # Ambiguous intersection (two functions call both) fails closed.
+        amb = build({
+            0x100: [MOV, bl(0x104, 0x1800), bl(0x108, 0x1820), RET],
+            0x200: [MOV, bl(0x204, 0x1800), bl(0x208, 0x1820), RET],
+        })
+        with self.assertRaisesRegex(MatchError, '2 functions call _ZN1a1fEv and _ZN1a1gEv'):
+            Image(amb, 0x2000).match_patch(rule)
+
+        # Invalid multi-import declarations are rejected by validate().
+        for bad_calls in ((), ('',), ('_ZN1a1fEv', '_ZN1a1fEv'), (123,)):
+            with self.assertRaises(ValueError):
+                validate(dict(rule, calls=bad_calls))
+
 
 if __name__ == '__main__': unittest.main()

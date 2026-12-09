@@ -204,6 +204,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Game Boy – Nintendo Classics](0100C62011050000/README.md) | `0100C62011050000` | 3.1.0 | 20.5.3 | Nintendo's own Game Boy / Game Boy Color emulator (Lua UI, NintendoSDK_movie) | NVN | — |
 | [Game Boy Advance – Nintendo Classics](010012F017576000/README.md) | `010012F017576000` | 3.2.0 | 20.5.3 | Nintendo's own Game Boy Advance emulator (Lua UI, NintendoSDK_movie) | NVN | — |
 | [Ghost Trick: Phantom Detective](010029B018432000/README.md) | `010029B018432000` | 1.0.0 (base) | 13.3.0 | Capcom's RE Engine, Wwise | NVN | — |
+| [Gloomhaven](010035E0184E2000/README.md) | `010035E0184E2000` | 1.0.7.0 | 14.3.0 | Unity 2021.3.5f1 IL2CPP, FMOD | NVN | — |
 | [Grand Theft Auto III – The Definitive Edition](0100C3C012718000/README.md) | `0100C3C012718000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | [60 fps target](0100C3C012718000/README.md#frame-rate) |
 | [Grand Theft Auto: San Andreas – The Definitive Edition](010065A014024000/README.md) | `010065A014024000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | [60 fps target](010065A014024000/README.md#frame-rate) |
 | [Grand Theft Auto: Vice City – The Definitive Edition](0100182014022000/README.md) | `0100182014022000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | [60 fps target](0100182014022000/README.md#frame-rate) |

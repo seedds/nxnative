@@ -28,6 +28,12 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000
 
+# ---- Frame rate ----
+# Diesel keeps time separately from NVN's two-refresh presentation interval.
+# Use the shared display pacing mode for the player's 30 or 60 fps target.
+fps_target	60
+present_interval	display
+
 # ---- Shader split ----
 shader_groups	/assets/=assets
 shader_note	PAYDAY 2 shaders

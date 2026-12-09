@@ -1,0 +1,38 @@
+# Langrisser I & II 1.0.0, Unity 2018.1.3f1 IL2CPP, FMOD, Nintendo SDK 5.4.0, NVN.
+
+# ---- Identity ----
+title_id	0100BAB00E8C0000
+program_id	0100BAB00E8C0000
+
+# ---- App ----
+name	Langrisser I & II
+ipa	Langrisser.ipa
+app_category	public.app-category.strategy-games
+
+# ---- Versions ----
+build	v0	1.0.0	main=06b9d4461dc8a442a32cd79d79433180	subsdk0=2e8d3a967b3539eb77f50d1647380378	sdk=f7c7b7a90ecdc2d41c97508cc7236b8a
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource, so virtual address memory is disabled.
+# The Mac boot requested a 3.14 GiB heap, which fits the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	LANGRISSERⅠ&Ⅱ shaders
+
+# ---- Graphics ----
+# The game selects near-zero NVN depth, which the pipeline prebuild must match.
+depth_mode	zero

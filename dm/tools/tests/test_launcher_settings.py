@@ -263,6 +263,24 @@ class LauncherSettingsTests(unittest.TestCase):
                     shape = next(row for row in rows if row['env'] == 'DM_SCREEN_ASPECT')
                     self.assertEqual(shape['default'], 'auto')
 
+    def test_native_ultrawide_is_mac_only_and_independent_of_taller_shapes(self):
+        gid = '0100000000010000'
+        with tempfile.TemporaryDirectory() as tmp:
+            fixups = Path(tmp) / 'main.fixups.tsv'
+            for keys, mac_options, ios_options in (
+                ('SCREEN_ASPECT_WIDE', ['21:9', '0'], []),
+                ('SCREEN_ASPECT', ['1.6', '1.43', '0'], ['auto', '1.43', '0']),
+                ('SCREEN_ASPECT SCREEN_ASPECT_WIDE', ['1.6', '1.43', '21:9', '0'], ['auto', '1.43', '0']),
+            ):
+                fixups.write_text(''.join(f'# {key}\t1\n' for key in keys.split()), encoding='utf-8')
+                for platform, expected in (('mac', mac_options), ('ios', ios_options)):
+                    with self.subTest(keys=keys, platform=platform), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                        rows = settings.build(gid, tmp, Path(tmp) / 'control.nacp')['settings']
+                        shape = next((row for row in rows if row['env'] == 'DM_SCREEN_ASPECT'), None)
+                        self.assertEqual([value for value, _ in shape['options']] if shape else [], expected)
+                        if shape:
+                            self.assertEqual(shape['default'], '0' if platform == 'mac' else 'auto')
+
     def test_malformed_platform_defaults_are_rejected(self):
         for default in ('1|', '|0', '1|0|1'):
             with self.subTest(default=default), tempfile.TemporaryDirectory() as tmp:

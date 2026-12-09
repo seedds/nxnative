@@ -81,7 +81,7 @@ vertex main0_out main0(uint vid [[vertex_id]], constant uint& mask [[buffer(0)]]
     out.gl_Position = float4(points ? float2(0.0) : positions[vid], 0.0, 1.0);
     out.gl_PointSize = 64.0;
     float bits = as_type<float>(mask);
-    spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits).elements);
+    spvArrayCopyFromStackToStack(gl_ViewportMask, as_type<int>(bits));
     return out;
 }
 fragment float4 pixel() { return float4(1.0, 0.0, 0.0, 1.0); }
@@ -106,15 +106,49 @@ class GeometryReader(unittest.TestCase):
             dmsh_geometry.capture_input('unknown vertex_output;')
 
     def test_ordinary_reader_is_unchanged(self):
-        src = mask_reader().replace('    spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits).elements);\n', '')
+        src = mask_reader().replace('    spvArrayCopyFromStackToStack(gl_ViewportMask, as_type<int>(bits));\n', '')
         self.assertEqual(dmsh_geometry.reader(src), src)
 
     def test_unknown_mask_expression_is_rejected(self):
-        for expression in ('gl_BuiltIn_5253[0] = 1;',
-                           'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits + 1.0).elements);'):
+        for expression in ('gl_ViewportMask[0] = 1;',
+                           'spvArrayCopyFromStackToStack(gl_ViewportMask, as_type<int>(bits + 1.0));'):
             with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, 'viewport-mask expression'):
                 dmsh_geometry.reader(mask_reader().replace(
-                    'spvArrayCopyFromStackToStack(gl_BuiltIn_5253, as_type<int>(bits).elements);', expression))
+                    'spvArrayCopyFromStackToStack(gl_ViewportMask, as_type<int>(bits));', expression))
+
+    def test_translated_reader_viewport_mask_lowers_and_compiles(self):
+        root = Path(__file__).resolve().parents[3]
+        xlate = root / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
+        cross = root / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'
+        if not xlate.is_file() or not cross.is_file():
+            self.skipTest('requires pinned dmsh_xlate and spirv-cross')
+        table = (root / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read_text()
+        def inst(name, emitter=''):
+            pattern = r'Add\("([01x]{64})",\s*InstName\.' + name + r'\s*,'
+            if emitter: pattern += r'\s*InstEmit\.' + emitter + r'\s*,'
+            return int(re.search(pattern, table)[1].replace('x', '0'), 2) | (7 << 16)
+        ops = [inst('Ald') | (255 << 8) | (255 << 39) | (0x60 << 20),
+               inst('Ast') | (255 << 8) | (0x3a0 << 20), inst('Exit') | 15]
+        header = bytearray(0x50)
+        struct.pack_into('<5I', header, 0, (1 << 24) | (4 << 10) | (3 << 5) | 1, 0, 1 << 24, 7 << 24, 1)
+        with tempfile.TemporaryDirectory(prefix='dmsh_geometry_vpm_') as d:
+            work = Path(d); code = work / 'gs.bin'
+            code.write_bytes(header + struct.pack('<8Q', 0, *ops[:3], 0, 0, 0, 0))
+            (work / 'jobs.json').write_text(json.dumps([dict(
+                key='gs', stage='gs', code=str(code), geometry_topology=3,
+                tex={}, img={}, attr={}, fout={}, debug=True, reduced=True)]))
+            subprocess.run([str(xlate), str(work / 'jobs.json'), d], check=True, capture_output=True)
+            spv = work / 'gs.reader.spv'; dmsh_geometry.flatten_sets(spv)
+            r = subprocess.run([str(cross), *dmsh_chain.CROSS_MSL, str(spv)], check=True, capture_output=True, text=True)
+            self.assertIn('gl_ViewportMask', r.stdout)
+            lowered = dmsh_geometry.reader(r.stdout)
+            self.assertNotIn('gl_ViewportMask', lowered)
+            self.assertIn('dm_gs_viewport_mask', lowered)
+            if shutil.which('xcrun'):
+                msl = work / 'gs.reader.metal'; msl.write_text(lowered)
+                for sdk in ('macosx', 'iphoneos'):
+                    c = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-fsyntax-only', str(msl)], capture_output=True, text=True)
+                    self.assertEqual(c.returncode, 0, c.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'requires Metal on macOS')
     def test_mask_controls_viewport_zero_visibility(self):

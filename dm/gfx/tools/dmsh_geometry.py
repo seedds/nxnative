@@ -49,7 +49,7 @@ def reader(src):
     viewports is not implemented.
     Unknown expressions are rejected rather than losing their culling effect.
     """
-    builtin = 'gl_BuiltIn_5253'
+    builtin = 'gl_ViewportMask'
     if builtin not in src:
         return src
     store = re.compile(r'\bspvArrayCopyFromStackToStack\(\s*' + builtin

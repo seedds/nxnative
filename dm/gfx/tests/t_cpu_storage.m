@@ -349,6 +349,46 @@ int main(void) {
             mtl_tex_release(&bcc);
             teardown(&f);
         }
+
+        // Misaligned 64x64 RGBA8 (16 KB, zero whole 16 KB host pages) previously written by the GPU, then explicitly written by the CPU (WriteTexels / packaged data)
+        // on a sibling texture over the same offset (FINAL FANTASY TACTICS - The Ivalice Chronicles, GitHub issue #3876): explicit CPU storage writes clear g_gws so
+        // reused storage uploads fresh CPU pixels instead of falling through to a stale GPU alias.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t dst = texture_at(&f, 7101, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t slo = (uintptr_t)dst.mem, shi = slo + dst.L.size, wa, we;
+            whole_pages(slo, shi, &wa, &we);
+            CHECK("fixture: misaligned 64x64 RGBA8 spans zero whole host pages", dst.L.size == 0x4000 && we <= wa);
+            mtl_tex_init(&dst);
+            gpu_clear(&dst, 0.2f);
+            CHECK("misaligned 64x64 GPU target is GPU-owned", first_red(resolve(&dst)) == 51 && gws_owned(slo, shi));
+            mtl_tex_release(&dst);
+
+            tex_t stage = texture_at(&f, 7102, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            tex_t writer = texture_at(&f, 7103, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            mtl_tex_init(&stage); mtl_tex_init(&writer);
+            dm_guest_write_prepare(writer.mem, writer.L.size);
+            fill(&writer, writer.mem, 200);
+            mtl_tex_storage_cpu_written(&writer);
+            mtl_tex_cpu_written(&writer);
+            mtl_tex_release(&writer);
+            CHECK("explicit CPU write on a sibling texture clears zero-whole-page GPU ownership", !gws_owned(slo, shi));
+            CHECK("tex_cpu_content takes the sibling staging texture from storage", tex_cpu_content(&stage));
+            CHECK("and mtl_tex_cpu_rewritten uploads it instead of leaving it to the GPU", mtl_tex_cpu_rewritten(&stage) == MTL_REWRITE_UPLOADED);
+            CHECK("resolving the sibling staging texture sees the new CPU pixels", first_red(resolve(&stage)) == 200);
+            mtl_tex_release(&stage);
+
+            // Cutting the middle out of a larger GPU-written span clears only the written sub-range and keeps both outer remnants GPU-owned.
+            large = texture_at(&f, 7104, 0x80000, LARGE, NVN_FORMAT_RGBA8, 0);
+            tex_t mid = texture_at(&f, 7105, 0x80000 + 0x10200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t llo = (uintptr_t)large.mem, lhi = llo + large.L.size, mlo = (uintptr_t)mid.mem, mhi = mlo + mid.L.size;
+            mtl_tex_gpu_written(&large);
+            mtl_tex_storage_cpu_written(&mid);
+            CHECK("middle cut clears the written sub-range while keeping both outer GPU remnants",
+                  !gws_owned(mlo, mhi) && gws_owned(llo, mlo) && gws_owned(mhi, lhi));
+            mtl_tex_release(&mid); mtl_tex_release(&large);
+            teardown(&f);
+        }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);
     return failed != 0;

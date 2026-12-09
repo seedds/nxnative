@@ -403,16 +403,17 @@ namespace Ryujinx.Graphics.Shader.Translation
                 _ => 1
             };
 
+            BufferDescriptor[] cBuffers = resourceManager.GetConstantBufferDescriptors();
             BufferDescriptor[] sBuffers = resourceManager.GetStorageBufferDescriptors();
 
             ShaderFirstStore[] firstStores = Options.Flags.HasFlag(TranslationFlags.MetalFirstStore) &&
                 originalDefinitions.Stage == ShaderStage.Compute &&
                 definitions.Stage == ShaderStage.Compute
-                ? FirstStoreHoist.Extract(sInfo, definitions, sBuffers)
+                ? FirstStoreHoist.Extract(sInfo, definitions, cBuffers, sBuffers, GpuAccessor)
                 : Array.Empty<ShaderFirstStore>();
 
             ShaderProgramInfo info = new ShaderProgramInfo(
-                resourceManager.GetConstantBufferDescriptors(),
+                cBuffers,
                 sBuffers,
                 resourceManager.GetTextureDescriptors(),
                 resourceManager.GetImageDescriptors(),

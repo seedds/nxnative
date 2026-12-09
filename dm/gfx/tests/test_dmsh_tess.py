@@ -45,13 +45,60 @@ def fixture(out):
 class TessText(unittest.TestCase):
     def test_domain_control_layouts(self):
         expected = {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'}
-        for version, size, base in ((1, 0x880, 0x738), (0xc9, 0xe0, 0x58)):
-            with self.subTest(version=version):
-                control = bytearray(size)
-                struct.pack_into('<2I', control, 0, 0x98761234, version)
-                struct.pack_into('<4I', control, base, 0x0007, 0x0202, 0, 0x0901)
-                self.assertEqual(dmsh_tess.control_mode(control), expected)
-                self.assertIsNone(dmsh_tess.control_mode(control[:base + 0xf]))
+        nvn1 = bytearray(0x880)
+        struct.pack_into('<2I', nvn1, 0, 0x98761234, 1)
+        struct.pack_into('<4I', nvn1, 0x738, 0x0007, 0x0202, 0, 0x0901)
+        self.assertEqual(dmsh_tess.control_mode(nvn1, 'ds'), expected)
+        self.assertEqual(dmsh_tess.control_mode(nvn1, 'hs'), {})
+        self.assertIsNone(dmsh_tess.control_mode(nvn1[:0x747], 'ds'))
+
+        nvn2 = bytearray(0xe0)
+        struct.pack_into('<2I', nvn2, 0, 0x98761234, 0xc9)
+        struct.pack_into('<8I', nvn2, 0x58, 0x0007, 0x0202, 0, 0x0901, 1, 1, 0, 1)
+        self.assertEqual(dmsh_tess.control_mode(nvn2, 'ds'), expected)
+        self.assertIsNone(dmsh_tess.control_mode(nvn2[:0x77], 'ds'))
+
+    def test_nvn2_hull_domain_mode_resolution(self):
+        # HLSL-origin NVN2 pair (The Witcher 3 Switch 2): hull declares quads/fractional_even/cw, domain only declares quads
+        hs = bytearray(0xe0)
+        struct.pack_into('<2I', hs, 0, 0x98761234, 0xc9)
+        struct.pack_into('<8I', hs, 0x58, 0x0007, 0x8E7C, 0, 0x0900, 1, 1, 0, 1)
+        ds = bytearray(0xe0)
+        struct.pack_into('<2I', ds, 0, 0x98761234, 0xc9)
+        struct.pack_into('<8I', ds, 0x58, 0x0007, 0x0202, 0, 0x0901, 1, 0, 0, 0)
+        hm = dmsh_tess.control_mode(hs, 'hs')
+        dm = dmsh_tess.control_mode(ds, 'ds')
+        self.assertEqual(hm, {'mode': 'quads', 'spacing': 'fractional_even', 'winding': 'cw'})
+        self.assertEqual(dm, {'mode': 'quads'})
+        hs_md, hs_mask = dmsh_tess.mode_bits_mask(hm)
+        ds_md, ds_mask = dmsh_tess.mode_bits_mask(dm)
+        self.assertEqual(dmsh_tess.resolve_mode(ds_md, ds_mask, hs_md, hs_mask), 0x0c)   # quads, fractional_even, cw
+
+        # GLSL-origin NVN2 pair (Elden Ring / Welcome Tour): hull declares nothing, domain declares all
+        hs0 = bytearray(0xe0)
+        struct.pack_into('<2I', hs0, 0, 0x98761234, 0xc9)
+        struct.pack_into('<8I', hs0, 0x58, 0x0004, 0x0202, 0, 0x0901, 0, 0, 0, 0)
+        ds_all = bytearray(0xe0)
+        struct.pack_into('<2I', ds_all, 0, 0x98761234, 0xc9)
+        struct.pack_into('<8I', ds_all, 0x58, 0x0004, 0x8E7B, 0, 0x0900, 1, 1, 0, 1)
+        hm0 = dmsh_tess.control_mode(hs0, 'hs')
+        dm_all = dmsh_tess.control_mode(ds_all, 'ds')
+        self.assertEqual(hm0, {})
+        self.assertEqual(dm_all, {'mode': 'triangles', 'spacing': 'fractional_odd', 'winding': 'cw'})
+        self.assertEqual(dmsh_tess.resolve_mode(*dmsh_tess.mode_bits_mask(dm_all), *dmsh_tess.mode_bits_mask(hm0)), 0x0b)
+
+        # Domain overrides hull when both declare a field; neither declared falls back to OpenGL default (triangles, equal, ccw)
+        self.assertEqual(dmsh_tess.resolve_mode(*dmsh_tess.mode_bits_mask(dm_all), hs_md, hs_mask), 0x0b)
+        self.assertEqual(dmsh_tess.resolve_mode(0, 0, 0, 0), 0x01)
+
+        # Isolines and point mode propagate through the mask unless overridden by the domain stage
+        iso_md, iso_mask = dmsh_tess.mode_bits_mask({'mode': 'isolines'})
+        self.assertTrue(dmsh_tess.resolve_mode(0, 0, iso_md, iso_mask) & 0x10)
+        self.assertFalse(dmsh_tess.resolve_mode(ds_md, ds_mask, iso_md, iso_mask) & 0x10)
+        pt_md, pt_mask = dmsh_tess.mode_bits_mask({'point_mode': True})
+        self.assertTrue(dmsh_tess.resolve_mode(ds_md, ds_mask, pt_md, pt_mask) & 0x20)
+        no_pt_md, no_pt_mask = dmsh_tess.mode_bits_mask({'point_mode': False})
+        self.assertFalse(dmsh_tess.resolve_mode(no_pt_md, no_pt_mask, pt_md, pt_mask) & 0x20)
 
     def test_host_kernel_starts_with_the_shared_layout(self):
         self.assertTrue(host_kernel().startswith(HEAD + dmsh_tess.TESS_MSL),
@@ -82,7 +129,9 @@ struct main0_out
             spv.write_bytes(struct.pack('<5I', 0x07230203, 0x10000, 0, 1, 0))
             rewritten, facts = dmsh_tess.domain(src, spv, mode)
         self.assertEqual(facts['mode'], 'quads')
-        self.assertIn('float3 gl_TessCoord = dm_tvert(', rewritten)
+        self.assertEqual(facts['md'], 0)
+        self.assertEqual(facts['md_mask'], 0x1f)
+        self.assertIn('float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);', rewritten)
         self.assertIn('out.gl_Position = float4(gl_TessCoord, 1.0);', rewritten)
         self.assertNotIn('[[position_in_patch]]', rewritten)
         self.assertNotIn('patchIn', rewritten)

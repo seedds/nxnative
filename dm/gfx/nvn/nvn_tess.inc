@@ -250,6 +250,12 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     const p_draw *dw = dw0 ? &dwl : NULL; const p_draw_idx *di = di0 ? &dil : NULL;
     if (!vs || !vs->geo_fn) { tess_refuse(pr, dw, di, "no vertex capture entry"); return; }
     if (!hs || !hs->tess_ok || !ds || !ds->tess_ok) { tess_refuse(pr, dw, di, "hull or domain not rewritten for replay (dmsh_tess.py)"); return; }
+    // Resolve effective tessellation mode with NVN2 precedence (sdk+0x693fb4): domain > hull > OpenGL default (triangles, equal, ccw)
+    uint32_t dmask = ds->tess_mask, hmask = hs->tess_mask;
+    uint32_t md = (ds->tess_md & dmask) | (hs->tess_md & hmask & ~dmask) | (1u & ~(dmask | hmask));
+    if (md & 0x10u) { tess_refuse(pr, dw, di, "isolines domain not implemented"); return; }
+    if (md & 0x20u) { tess_refuse(pr, dw, di, "point mode not implemented"); return; }
+    md &= 0xfu;
     static const char *only; static int only_read;   // DM_NVN_TESS_ONLY=<hull key>,...: diagnostic, replay only those programs (to tell their effects apart)
     if (!only_read) { only = getenv("DM_NVN_TESS_ONLY"); only_read = 1; }
     if (only && !strstr(only, [[NSString stringWithUTF8String:hs->key] substringToIndex:MIN((NSUInteger)16, strlen(hs->key))].UTF8String)) { tess_refuse(pr, dw, di, "not in DM_NVN_TESS_ONLY"); return; }
@@ -355,9 +361,9 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
         free(cpi);
     }
-    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, (uint32_t)list_off, 0, (uint32_t)tess_max()};   // [0..1]: spvIndirectParams; [4..11]: the domain's dm_tinfo[0..1]
+    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, (uint32_t)list_off, md, (uint32_t)tess_max()};   // [0..1]: spvIndirectParams; [4..11]: the domain's dm_tinfo[0..1]
     memcpy((uint8_t *)b_par.contents + o_par, par, sizeof par);
-    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), ds->tess_md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
+    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
     memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
     geo_job gj; if (ggs && !geo_prep_gpu(pr, ds, ggs, greader, lcap * 2, binst, &gj)) { tess_refuse(pr, dw, di, "geometry shader after the domain: its job"); return; }
     nvn_geo_capture gc = {g_cap + 512, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
@@ -427,9 +433,9 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
         geo_raster(&gj, 1);
         g_tess_draws++; g_tess_patches += np;
-        static int gonce; if (gonce++ < 4) MLOG("tessellation (frame %lu) into geometry %s: vertex %s hull %s domain %s fragment %s, %u patches of %d control points, at most %u entries (%u triangles), %s %s%s",
-            (unsigned long)atomic_load(&g_cur_frame), pr->sh[2]->key, vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, ps, lcap, lcap * 2, ds->tess_md & 1 ? "triangles" : "quads",
-            (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[ds->tess_md >> 1 & 3], di ? ", indexed" : "");
+        static int gonce; if (gonce++ < 4) MLOG("tessellation (frame %lu) into geometry %s: vertex %s hull %s domain %s fragment %s, %u patches of %d control points, at most %u entries (%u triangles), %s %s%s%s",
+            (unsigned long)atomic_load(&g_cur_frame), pr->sh[2]->key, vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, ps, lcap, lcap * 2, md & 1 ? "triangles" : "quads",
+            (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3], md & 8 ? " cw" : "", di ? ", indexed" : "");
         if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
         return;
     }
@@ -443,7 +449,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
     g_tess_draws++; g_tess_patches += np;
     static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
-        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, ds->tess_md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[ds->tess_md >> 1 & 3],
-        ds->tess_md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", di ? "indexed" : "arrays");
+        (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],
+        md & 8 ? " cw" : "", tess_max(), tess_level() ? ", every level fixed" : "", di ? "indexed" : "arrays");
     if (g_tess_draws == 400 || g_tess_draws == 4000 || g_tess_draws % 40000 == 0) tess_stats_log();
 }

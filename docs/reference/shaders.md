@@ -2108,11 +2108,11 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### NVN2 domain shader tessellation mode
 
-- **Symptom:** `tessellated draw not replayed` reports that a hull or domain shader was not rewritten in a Switch 2 title.
-- **Cause:** `dmsh_tess.control_mode` read the original NVN control offsets at `0x738`, `0x73c` and `0x744`. NVN2 places the same enum fields at `0x58`, `0x5c` and `0x64` in the domain control section.
-- **Fix:** select the offsets from the control header version and feed those fields to the existing quad and triangle subdivision path. The six Witcher domain shaders specify quads, equal spacing and counterclockwise winding.
-- **Check:** `test_dmsh_tess.py` checks both control layouts and rejects a truncated header. The two domain shaders from the material and static caches translate with the recovered mode.
-- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md).
+- **Symptom:** `tessellated draw not replayed` reports that a hull or domain shader was not rewritten in a Switch 2 title, or tessellated geometry (such as outdoor terrain in The Witcher 3 Switch 2 Edition) has inverted winding and gets backface-culled into skybox holes with wrong LOD spacing.
+- **Cause:** NVN2 places `(mode, spacing, point_mode, order)` at `+0x58..+0x64` and four per-field presence flags (`has_mode`, `has_spacing`, `has_point_mode`, `has_order`) at `+0x68..+0x74` in both hull and domain control sections, and the NVN2 driver resolves each field at draw time with precedence `domain > hull > OpenGL default` (`triangles`, `equal`, `ccw`). HLSL-origin shaders (such as REDengine 3's terrain and water) declare `fractional_even` spacing and `cw` winding on the hull shader and leave the domain shader's spacing and order unset (`has=(1, 0, 0, 0)` with unused default values `equal`, `ccw`). Reading only the domain's `+0x58..+0x64` without checking `+0x68..+0x74` or the hull shader baked `equal, ccw` into the domain shader, flipping every terrain triangle inside-out under backface culling (`MTLCullModeBack` + `MTLWindingClockwise`).
+- **Fix:** `dmsh_tess.control_mode` reads NVN2's `+0x58..+0x74` with its `has_*` flags for both hull and domain stages (`dmsh_build.py` passes both stages' modes into `dmsh_tess.hull` / `dmsh_tess.domain`), domain shaders read `md` from the draw-uniform `dm_tinfo[1].z` slot instead of a compile-time constant, and `nvn_tess.inc` resolves `domain > hull > default` at draw time for both `dm_tinfo[1].z` and the expansion kernel's `dm_targs.md`.
+- **Check:** `test_dmsh_tess.py` checks NVN1 and NVN2 control layouts, truncated headers, HLSL-split (`hs` + `ds`) and GLSL (`ds`-only) pairs, domain-over-hull precedence, defaults, isolines and point mode.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md) ([issue #3864](https://github.com/seedds/nxnative/issues/3864)).
 
 ### Tessellation stages drawn without a Metal tessellator
 

@@ -4622,19 +4622,42 @@ def ue_inline_shaders(d, label, out):
     if d.startswith(GLSLC_MAGIC) and glslc_layout(d, 0)[0] == len(d):
         out.extend(glslc_shaders(d, label, need=False, offsets=(0,)))
     def take(s, at, *, probe=False):
+        if s.startswith(b'LSLG') and s[4:6] in UE_RT_TAG:
+            modules = uepak.lslg_rt_records(s)
+            if modules is None:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has invalid LSLG ray module ranges')
+            items = []
+            for j, (ctl, code) in enumerate(modules):
+                where = f'{label}#UE{at:x}#RT{j}'
+                why = check(where, 'rt', ctl, code) if code else 'empty code area'
+                if why:
+                    if probe: return False
+                    red(f'{where}: {why}')
+                items.append((where, 'rt', bytes(ctl), bytes(code)))
+            out.extend(items)
+            return True
         rec = uepak.lslg(s)
-        if not rec:
-            if probe: return False
-            red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
-        tag, ctl, code = rec; st = UE_TAG.get(tag)
-        if not st:
-            if probe: return False
-            red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
+        if rec:
+            tag, ctl, code = rec; st = UE_TAG.get(tag)
+            if not st:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
+        else:
+            sage = uepak.sage_record(s) if s.startswith(b'LSLG') else None
+            if not sage:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
+            _, ctl, code = sage; st = nvn2_stage(ctl, code)
+            tag = s[4:6].decode('latin1')
+            if not st or UE_TAG.get(tag) != st:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has stage tag {tag} (control says {st})')
         why = check(label, st, ctl, code) if code else 'empty code area'
         if why:
             if probe: return False
             red(f'{label}: shader at {at:#x} ({st}): {why}')
-        out.append((f'{label}#UE{at:x}', st, ctl, code))
+        out.append((f'{label}#UE{at:x}', st, bytes(ctl), bytes(code)))
         return True
     view = memoryview(d)
     for m in ZLIB_HEAD.finditer(d):

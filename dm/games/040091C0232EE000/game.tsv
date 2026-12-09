@@ -1,0 +1,39 @@
+# Persona 3 Reload (Switch 2, update v262144).
+# Unreal Engine 4.27.2, Nintendo SDK 19.3.5 (Ounce), NVN2 231.16, CRIWARE audio, NintendoSDK_movie (H.264).
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	040091C0232EE000
+program_id	040091C0232EE000
+
+# ---- App ----
+name	Persona 3 Reload
+ipa	Persona3ReloadSwitch2.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v262144	v262144	main=d6c415c3d1ff71490b10784f46ec5c2a	subsdk0=413fe48b03bf528376347df982f3c7c2	sdk=a8436a172f701924d86a656217651d03
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	xrd777/Content/Paks/pakchunk1-Sage.pak
+zip_store	.pak:.png:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The Mac opens a 128 GiB alias region; the 4.375 GiB iPhone layout aborts on Unreal's 62 GiB reservation before nnMain.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	GlobalShaderCache=global #Engine/=engine #xrd777/=game
+shader_note	Persona 3 Reload Switch 2 shaders

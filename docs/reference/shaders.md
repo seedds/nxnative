@@ -966,6 +966,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** The two-module synthetic hit group checks range truncation and frequency mismatches. The tagged metadata fixture checks the fingerprint and entry offsets. The Stellar Blade archives split seven ray records into eight validated modules.
 - **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
+### Inline Switch 2 LSLG shaders and SDK 19 RTCore outer metadata
+
+- **Symptom:** The shader split fails on inline Unreal Engine 4.27 packages with `[RED] ... GlobalShaderCache-SF_GLSL_SAGE.bin: the shader record at 0x281c is not an LSLG record of the known layout`, and then fails on its ray-tracing modules with `invalid RT metadata: invalid outer entry count`.
+- **Cause:** Two. (1) `shader_split.py` (`ue_inline_shaders` → `take`) only parsed Maxwell `LSLG` records (`uepak.lslg`) and did not handle inline Switch 2 `LSLG`-prefixed NVN2 Sage records (`uepak.sage_record`) or inline `LSLG` ray-tracing records (`S1`/`S2`/`S3`, `uepak.lslg_rt_records`). (2) Switch 2 SDK 19 (NVN2 231.16) emits a 56-byte RTCore outer metadata header without the `region_selectors` offset word at `h[8]`, shifting `reloc_count`, `reloc_off`, `entry_count`, `entry_counts_off`, and `outer_flag` to `h[8..12]` with `h[13] == 0`.
+- **Fix:** General, in `dm/gfx/tools/shader_split.py` and `dm/gfx/tools/dmsh_rt.py` (chain bumped). `ue_inline_shaders` handles `UE_RT_TAG` via `uepak.lslg_rt_records` and falls back from `uepak.lslg` to `uepak.sage_record` while verifying `UE_TAG[tag] == nvn2_stage(ctl, code)`. `dmsh_rt.parse_module` detects both outer header layouts and defaults missing region selectors to `-1` (`0xffffffff`).
+- **Check:** `test_split_rt.py` (`test_ue_inline_shaders_extracts_sage_and_rt_lslg_records`) and `test_dmsh_rt.py` (`test_sdk19_outer_header_without_region_selectors`). On Persona 3 Reload, the split extracts all 32,293 unique shaders (including 8 ray-tracing modules) with 0 unreadable files.
+- **Found on:** [Persona 3 Reload](../../dm/games/040091C0232EE000/README.md#found-on-this-game).
+
 ### Unreal Engine 5.6 IoStore shader libraries
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`, the split's log ending in `shaders: 0`, and no `UE shader decode` step, on a game whose container holds shader libraries and whose pak names `GlobalShaderCache-`: from 2026-11-04 until [issue #1277](https://github.com/seedds/nxnative/issues/1277) was fixed, such a pak counted as inline.

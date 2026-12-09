@@ -331,6 +331,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [PAYDAY 2](0100274004052000/README.md) | `0100274004052000` | 1.1.0 (provisional Mac profile) | 3.5.1 | Diesel, Wwise | NVN | [60 fps target](0100274004052000/README.md#frame-rate) |
 | [Pentiment](010036F01AE9E000/README.md) | `010036F01AE9E000` | 1.3.2 | 16.2.0 | Unity 2021.3.23f1 IL2CPP, FMOD | NVN | — |
 | [Persona 3 Portable](0100DCD01525A000/README.md) | `0100DCD01525A000` | 1.0.2 | 14.3.0 | Atlus in-house (CRI middleware) | NVN | — |
+| [Persona 3 Reload](040091C0232EE000/README.md) | `040091C0232EE000` | v262144 | 19.3.5 (Ounce) | Unreal Engine 4.27.2, CRIWARE | NVN2 | [60 fps target](040091C0232EE000/README.md#frame-rate) |
 | [Persona 4 Golden](010062B01525C000/README.md) | `010062B01525C000` | 1.0.2 | 14.3.0 | Atlus in-house (CRI middleware) | NVN | — |
 | [Persona 5 Royal](01005CA01580E000/README.md) | `01005CA01580E000` | 1.0.2 | 13.3.2 | Atlus GFD / Needle (CRI middleware) | NVN | <!-- frame-rate-note --> [60 fps target](01005CA01580E000/README.md#frame-rate) |
 | [Persona 5 Strikers](0100801011C3E000/README.md) | `0100801011C3E000` | 1.0.0 (base) | 8.3.2 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](0100801011C3E000/README.md#frame-rate) |

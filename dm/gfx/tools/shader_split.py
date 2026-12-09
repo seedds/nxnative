@@ -62,6 +62,7 @@
 #   · Anvil / Scimitar forges (Ubisoft, forge.py): version 28 (Immortals Fenyx Rising, 'GPUCODEONLY' records in Oodle containers and loose ShaderDataNVN.bin), versions 25 / 31 (Assassin's
 #     Creed: The Ezio Collection, control sections followed by code areas in Oodle blocks), and version 27 (Assassin's Creed III Remastered, BNSH in LZO1X blocks), see forge_jobs and forge_shaders
 #   · IPK (Ubisoft's UbiArt, Rayman Legends: Definitive Edition v7, Just Dance 2022 v5): whole GLSLC outputs in the .fxb effect files of bundle_*.ipk (zlib entries), see ipk_shaders
+#   · Diesel (PAYDAY 2): BNSH programs in zlib-compressed shader resources indexed by bundle_db.blb and stream headers, see diesel_bundle.py
 #   · APF (Vector Unit, Beach Buggy Racing 2: Island Adventure): whole GLSLC outputs in the VuShaderAsset entries (LZ4 blocks) of Assets.apf, see apf_entries and apf_shaders
 #   · Falcom .pkg / .pka (Trails into Reverie): headerless .pkg tables (LZ4 block or zstd entries) and deduplicated .pka archives (0x7ff7cf0d) holding BNSH or Phyre RYHP GLSLC effects, see falcom_pkg, falcom_pka_jobs
 #   · NXSD (TETRIS THE GRAND MASTER 4): descriptor-referenced NVN control sections and code areas, one stage per entry; see nxsd_shaders
@@ -98,6 +99,7 @@ from romfs import os, open, is_image, reuse_descriptors
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, visual_concepts
 from halley_pack import MAGIC as HALLEY_PACK, shader_members as halley_shader_members
+import diesel_bundle
 from vfs3 import HEADER as VFS3, shader_members as vfs3_shader_members
 from shader_binary import (CS_MAGIC, CTL_MAGIC, GFX_MAGIC, NVN2_KEY_CTL, UE3_TAG, check, ctl_len, field,
                            nvn2_ctl, nvn2_stage, red, span, sph_stage, ue3_chunk_start, ue3_package, zstd_mod)
@@ -6499,6 +6501,16 @@ def scan_file_in(args):
         for name, record in halley_shader_members(path, args[2][1]):
             found.extend(bnsh_shaders(record, 12, f'/{rel}/{name}'))
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == 'diesel':
+        try:
+            for asset, record in diesel_bundle.shader_members(path, args[2][1]):
+                shaders = []
+                scan_blob(record, f'/{rel}#{asset}', shaders)
+                if not shaders: red(f'{rel}: Diesel shader resource {asset} contains no BNSH programs')
+                found.extend(shaders)
+        except (OSError, ValueError, zlib.error) as e:
+            red(f'{rel}: {e}')
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == TTDAT:
         if args[2][1] is None: red(args[2][2])
         ttdat_shaders(path, rel, args[2][1], found)
@@ -6915,6 +6927,29 @@ def file_heads(paths):   # the five archive finders share one read per path
     return heads
 
 
+def diesel_jobs(files):
+    labels = dict(files)
+    jobs, packs = [], set()
+    for db, rel in files:
+        if os.path.basename(db) != 'bundle_db.blb': continue
+        directory = os.path.dirname(db)
+        streams = [p[:-4] for p in labels if p.endswith('.bfs') and os.path.dirname(p) == directory and p[:-4] + '_h.bundle' in labels]
+        if not streams: continue
+        try:
+            ids = diesel_bundle.shader_ids(db)
+            found = set()
+            for base in streams:
+                for pack, ranges in diesel_bundle.packs(base, ids):
+                    packs.add(pack)
+                    if ranges:
+                        jobs.append((pack, labels[pack], ('diesel', ranges)))
+                        found.update(asset for asset, _, _ in ranges)
+            if missing := ids - found: red(f'{rel}: missing Diesel shader resource(s) {sorted(missing)}')
+        except (OSError, ValueError, struct.error, zlib.error) as e:
+            red(f'{rel}: {e}')
+    return jobs, packs
+
+
 def plan_jobs(files, heads, romfs_v, main_v):
     import idcl, kpka
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
@@ -6947,12 +6982,14 @@ def plan_jobs(files, heads, romfs_v, main_v):
     pd_jobs, pdats = pdat_jobs(starting(PDAT))   # Kirby Air Riders' PDAT archives: the PMAP records in byte ranges
     rp_jobs, rpfs = rpf_jobs(starting(RPF6), main_v)   # Red Dead Redemption's RPF6 archives, their tables decrypted with the key in main (rpf6.py)
     ea_work, ea_paths = ea_jobs(files, heads, romfs_v, main_v)   # EA BIG4 / EASF / NXSHADER archives; keys come from their own version's main
+    diesel_work, diesel_packs = diesel_jobs(files)
+    files = [(p, r) for p, r in files if p not in diesel_packs]
     ls_jobs, lsps = lspk_jobs(files)   # Larian's packages: indexed BSHD programs, without reading unrelated assets
     kt_jobs, kits = kit_jobs(files)   # Unravel TWO's KIT shards: chained LZ4 resources and Phyre effects
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += vc_work + ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
+    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
     files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
     return big, files
 

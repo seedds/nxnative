@@ -172,6 +172,13 @@ static uint32_t buf_max_res(int *w, int *h, int *fixed) {
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
     return r;
 }
+// The docked TV's resolution for a Switch 2 game (nn::oe::GetDefaultDisplayResolution, hle_oe.c): the tier QueryDisplayBufferMaxResolution and ListDisplays report. 0 when not docked.
+int dm_vi_docked_res(int *w, int *h) {
+    if (dm_opmode() != 1) return 0;
+    int dw, dh, fixed; uint32_t r = buf_max_res(&dw, &dh, &fixed);
+    if (r > 3) return 0;
+    if (w) *w = k_buf_max_res[r][0]; if (h) *h = k_buf_max_res[r][1]; return 1;
+}
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
 //   name[0x40], bool has a layer limit at +0x40, then u64 layer count limit, largest layer width and height. One display, "Default", as Horizon lists for an application.
 // Star Fox sizes its docked window from the largest layer and clamps it to QueryDisplayBufferMaxResolution. Both replies use the same tier for Switch 2.

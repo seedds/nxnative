@@ -127,6 +127,7 @@ typedef struct { const char *name; sf_answer answer; } sf_service_ent;
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
 void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after

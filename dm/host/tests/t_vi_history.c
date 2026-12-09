@@ -209,8 +209,17 @@ int main(void) {
         assert(lim[1] == 2560 && lim[2] == 1440);
     }
     assert(h_vi_BufMaxRes(NULL, display) == RES_OK);
+    // dm_vi_docked_res (oe::GetDefaultDisplayResolution's TV, hle_oe.c): the same tier docked, none handheld
+    int rw = 0, rh = 0;
+    setenv("DM_DISPLAY_RES", "1440", 1); g_disp_w = 3840; g_disp_h = 2160;
+    assert(dm_vi_docked_res(&rw, &rh) && rw == 2560 && rh == 1440);
+    setenv("DM_DISPLAY_RES", "1080", 1); assert(dm_vi_docked_res(&rw, &rh) && rw == 1920 && rh == 1080);
+    unsetenv("DM_DISPLAY_RES"); assert(dm_vi_docked_res(&rw, &rh) && rw == 3840 && rh == 2160);
+    g_disp_w = g_disp_h = 0; assert(dm_vi_docked_res(&rw, &rh) && rw == 1920 && rh == 1080);
+    g_opmode = 0; rw = rh = 7; assert(!dm_vi_docked_res(&rw, &rh) && rw == 7 && rh == 7);
+    g_opmode = 1;
     unsetenv("DM_DISPLAY_RES");
-    puts("vi display resolution: handheld 1080p, docked auto tiers, DM_DISPLAY_RES override shared with Switch 2 ListDisplays, strict token check");
+    puts("vi display resolution: handheld 1080p, docked auto tiers, DM_DISPLAY_RES override shared with Switch 2 ListDisplays and oe::GetDefaultDisplayResolution, strict token check");
 
     // --- VRR capability and extended swap interval ---
     uint8_t vrr_on = 9;

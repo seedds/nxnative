@@ -23,6 +23,9 @@ void hle_signal_system_event(void *g) { (void)g; ev_sig = 1; }
 void hle_clear_system_event(void *g) { (void)g; ev_sig = 0; }
 static int hid_moves;   // hle_hid.c signals the npads' style events there; here only that a mode change reports to it
 void dm_hid_opmode_changed(void) { hid_moves++; }
+static int ounce, tv_w, tv_h;   // a Switch 2 SDK (loader.c) and the docked TV tier (hle_vi.c): 0 when the tier is not known
+int dm_sdk_ounce(void) { return ounce; }
+int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
 static unsigned pushed_users;
 unsigned dm_account_pushed_users(void) { return pushed_users; }
 static int checks, fails;
@@ -285,6 +288,16 @@ int main(void) {
     dm_set_opmode(0); CHECK(h_oe_GfxScale() == 0, "graphics scale handheld: tier 0");
     setenv("DM_GFX_SCALE", "2", 1); CHECK(h_oe_GfxScale() == 2, "DM_GFX_SCALE=2: tier 2");
     setenv("DM_GFX_SCALE", "7", 1); CHECK(h_oe_GfxScale() == 0, "DM_GFX_SCALE=7: no such tier, 0"); unsetenv("DM_GFX_SCALE");
+    // the default display resolution: a Switch 1 game docked 1920x1080 whatever the TV; a Switch 2 game docked the TV tier (hle_vi.c), 1920x1080 when none is known; handheld 1280x720
+    int dw = 0, dh = 0; tv_w = 2560; tv_h = 1440;
+    dm_set_opmode(1); ounce = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1920 && dh == 1080, "default resolution, a Switch 1 game docked: 1920x1080 at any TV tier");
+    ounce = 1; h_oe_DefRes(&dw, &dh); CHECK(dw == 2560 && dh == 1440, "a Switch 2 game docked: the TV tier (2560x1440)");
+    tv_w = 3840; tv_h = 2160; h_oe_DefRes(&dw, &dh); CHECK(dw == 3840 && dh == 2160, "a Switch 2 game docked follows the tier (3840x2160)");
+    tv_w = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1920 && dh == 1080, "a Switch 2 game docked with no tier known: 1920x1080");
+    tv_w = 2560; tv_h = 1440; dm_set_opmode(0); h_oe_DefRes(&dw, &dh); CHECK(dw == 1280 && dh == 720, "a Switch 2 game handheld: 1280x720");
+    ounce = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1280 && dh == 720, "a Switch 1 game handheld: 1280x720");
+    dm_set_opmode(1); ounce = 1; h_oe_DefRes(NULL, &dh); h_oe_DefRes(&dw, NULL); CHECK(dw == 2560 && dh == 1440, "null outputs are skipped");
+    ounce = 0; tv_w = 0;
     reset(); h_oe_EnableCrashReport(); h_oe_DisableCrashReport();
     CHECK(empty() && h_oe_GetFocus() == 1, "crash-report service switches require no SDK proxy or notifications");
     plan_checks();

@@ -52,6 +52,7 @@ Game speed during healing and standing up matched the stock 30 fps run.
 - [SDK-wide rules when nnSdk is packaged in subsdk](../../../docs/reference/rewriter.md#sdk-wide-rules-when-nnsdk-is-packaged-in-subsdk): `patch_nso.py` and `profile_guess.py` only checked module name `sdk`, missing the node-area cut and Switch 2 `spec: Ounce` pool when `nnSdk` shipped in `subsdk0`.
 - [Non-inline Unreal .ucas and .pak files scanned whole in shader_split.py](../../../docs/reference/shaders.md#non-inline-unreal-ucas-and-pak-files-scanned-whole-in-shader_splitpy): `shader_split.py` was OOM-killed reading multi-GB `.ucas` and `.pak` containers as loose files.
 - [DLSS motion vectors at the output's size](../../../docs/reference/rendering.md#dlss-motion-vectors-at-the-outputs-size): its DLSS takes NVIDIA's dilated 1920x1080 motion vectors (no `MVLowRes` flag) beside 960x540 colour and depth; handed to MetalFX as input-size vectors, they left trails behind the scenery while walking forward.
+- [The default display resolution docked](../../../docs/reference/services.md#the-default-display-resolution-docked): `oe::GetDefaultDisplayResolution` answered 1920x1080 docked, so it rendered 960x540 at every TV resolution; it now follows the TV tier (1440p: 1280x720 into 2560x1440, about 43 fps on an M4 MacBook Pro; 1080p: about 59 fps).
 
 ## Open
 

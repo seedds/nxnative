@@ -6408,6 +6408,46 @@ def ktgl_databin_shaders(path, label):
     return found
 
 
+RFX = b'RFX '
+def rfx_shaders(d, label):
+    """4A Games' RFX version 9 shader container (Alan Wake Remastered: 75 .shaderbin files under shaders/build/switch, 238 MiB, none of them compressed):
+    'RFX ', u32 version 9, u32, u32 name length, the name ('Clear.rfx'), then each effect's metadata (its name strings, the include list, the constants,
+    textures and samplers) followed by its programs. No table indexes the programs, so the control sections are walked by their 0x98761234 marker: a
+    program is its own metadata, then the code area, then its 0x880-byte NVN control section, whose +0x704 holds the code area's length, so the code starts
+    at C - u32(C + 0x704). A graphics code area starts with 0x12345678 and takes its stage from its SPH word (sph_stage); a compute one with 0x12345679.
+    The marker also occurs inside metadata and code, so a candidate is taken only when that link holds, its length is one a control section has, and both
+    header magics and check() agree; every other candidate is a coincidence and skipped. All 48,950 programs pass, 46,677 of them duplicates of another's
+    key; CopyVideoMemory.shaderbin is a 43-byte stub with no program at all.
+    A pass is stored as consecutive records, vertex then pixel (24,471 vs→ps transitions over the 75 files, one fewer ps→vs per file; Skinning.shaderbin
+    starts with 8 compute records), so the accepted vertex a pixel record directly follows is its partner: the (vertex key, pixel key) pairs dmsh_build.py
+    pads (vs_pad). A compute record ends the chain, and a pixel record with no vertex before it gives none.
+    → ([(label#RFX@offset, stage, ctl, code)], {(vertex key, pixel key)})"""
+    out, pairs, last_vs = [], set(), None
+    i = 0
+    while (C := d.find(CTL_MAGIC, i)) >= 0:
+        i = C + 1
+        if C + 0x708 > len(d): continue
+        L = struct.unpack_from('<I', d, C + 0x20)[0]   # the section's own length, which ctl_len keys on
+        if not 0x760 <= L <= 0x880: continue
+        n = struct.unpack_from('<I', d, C + 0x704)[0]
+        if not 0 < n <= C: continue
+        at = C - n
+        magic = d[at:at + 4]
+        if magic not in (GFX_MAGIC, CS_MAGIC): continue   # a 0x98761234 inside metadata (or code), not a control section
+        ctl, code = d[C:C + L], d[at:C]
+        st = 'cs' if magic == CS_MAGIC else sph_stage(code)
+        why = check(label, st, ctl, code) if st else 'no stage in its code area'
+        if why: red(f'{label} RFX @{at:#x}: {why}')
+        out.append((f'{label}#RFX@{at:#x}', st, ctl, code))
+        if st == 'vs': last_vs = skey(ctl, code)
+        elif st == 'ps':
+            if last_vs is not None: pairs.add((last_vs, skey(ctl, code)))
+            last_vs = None
+        elif st == 'cs': last_vs = None
+        i = C + L   # the record is whole: the next control section starts after this one
+    return out, pairs
+
+
 def scan_file_in(args):
     import idcl, iga, kpka
     path, rel = args[:2]
@@ -6746,6 +6786,11 @@ def scan_file_in(args):
                     if entries is not None:
                         falcom_pkg_shaders(d, entries, '/' + rel, found)
                         return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == RFX:   # 4A Games' RFX v9 shader container (Alan Wake Remastered: 75 .shaderbin files, 238 MiB, one 0x880 control section per program and no table)
+        from romfs import mmap   # mapped, not read: Taken.shaderbin alone is 74 MiB
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            found, pairs = rfx_shaders(d, '/' + rel)
+        return rel, uniq_keys(found), pairs, trees
     if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
     else:
         with open(path, 'rb') as f: d = f.read()

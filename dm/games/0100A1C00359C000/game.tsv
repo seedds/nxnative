@@ -28,6 +28,15 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Frame rate ----
+# The game turns MonoGame's fixed time step off (main+0x92c900) and steps each frame by the time that passed: its present interval is its only limit, so display mode's one frame
+# a tick is right for it. The player's Frame rate picks 30 or 60, and 120 on a 120 Hz screen (fps_max: its speed checked against 60 on the trial's own timer, README.md Frame rate).
+# fps_hold off: no game step has to keep the screen's rate, so a late frame is shown as soon as it is ready instead of stepping down to 60
+present_interval	display
+fps_target	60
+fps_max	120
+fps_hold	off
+
 # ---- Shader split ----
 shader_groups	/Content/=content /DarkWorldContent/=darkworldcontent
 shader_note	TowerFall shaders

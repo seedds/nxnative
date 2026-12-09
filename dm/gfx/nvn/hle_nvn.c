@@ -3248,14 +3248,17 @@ static int thermal_capped(void) {
 // on a 60 Hz screen at half speed: late frames step the hold up (nvn_fstep.h), the target follows the hold, and the game's step stays what the screen shows. The cap is 60 on a screen
 // below 120 Hz, while a movie plays (its pictures are paced for the Switch's 30 and 60) and under the thermal cap. No window (headless): nothing limits the rate but the pacer's clock.
 // A game with a frame step state page is out: its stubs hand the game whole vsyncs of 1/60 s
+// A game whose present interval is its only limit needs no limiter: display mode (present_interval display) declares that it steps by the time that passed (fps_present_cap below), so
+// there the holds pace the screen alone and there is no target to write (TowerFall: MonoGame with its fixed time step off, 120 and 60 at the same game time)
+static int display_mode(void);
 static int g_fps_high = -1;
 static _Atomic int g_high_cap = 60;
 static int fps_high(void) {
     int v = __atomic_load_n(&g_fps_high, __ATOMIC_RELAXED);
     if (v < 0) {
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
-        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && dm_fps_lock_engine();
-        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes");
+        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && (dm_fps_lock_engine() || display_mode());
+        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes, and display mode is off");
         __atomic_store_n(&g_fps_high, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -3426,7 +3429,8 @@ static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval 
 // whatever the game set, and answering the game's own let it pace for that interval itself. Luigi's Mansion 3 (30 fps on the Switch, interval 2) reads the newest frame-history entry
 // and the interval before each present (main+0xb7a4b8): while that frame is not shown it sleeps 16.67 ms per vsync of the interval, and once shown it waits until (interval - 1)
 // vsyncs after its present time. At 60 fps (fps_target 60, present_interval display) that held it at about 25 fps once vi::ListFrameHistory listed the presents (issue #1705)
-static int window_interval(const win_t *o) { present_cfg(o); return g_display_mode ? present_itv(o) : o->interval; }
+// Convert ticks of 1/fstep_hz() back to NVN's 60 Hz vsync units (at 120 fps mode, hold 1 and hold 2 both read back 1 so a 60 fps cap or step-down is not reported as 30 fps)
+static int window_interval(const win_t *o) { present_cfg(o); if (!g_display_mode) return o->interval; int itv = present_itv(o), pv = fstep_hz() / 60; return (itv + pv - 1) / pv; }
 // The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with VRR / present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
 static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by acq_mu

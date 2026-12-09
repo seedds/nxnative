@@ -1,5 +1,9 @@
 // NVN null device unit tests: look up addresses from nvnBootstrapLoader the way the game does and go all the way to present; all expected values are hand-calculated, without calling the implementation under test.
 // For build and run see dm/gfx/tests/Makefile (make -C dm/gfx/tests).
+#include "game_profile.h"   // the profile's macros first: as t_link_ticks.m, the tests decide whether the game was checked at 120
+#undef DM_GAME_FPS_MAX
+static int test_fps_max = 120;
+#define DM_GAME_FPS_MAX test_fps_max
 #include "../nvn/hle_nvn.c"
 #include "../tex/nvn_deswizzle.h"
 #include <time.h>
@@ -471,6 +475,9 @@ int main(void) {
       EXPECT("no limiter: the game's present interval stays",2,present_itv(&w));
       setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;w.interval=1;
       EXPECT("no limiter: the 30 cap is not applied",1,present_itv(&w));
+      setenv("DM_FPS_TARGET","120",1);g_present_cap=-1;g_fps_high=-1;
+      EXPECT("no limiter, game mode: a target of 120 is not this game's",0,fps_high());
+      EXPECT("no limiter, game mode: 120 applies no cap",0,fps_present_cap());
       _Alignas(8) uint8_t state[64]={0};float cap=60;memcpy(state,&cap,4);dm_fps_state=state;
       EXPECT("a frame step page needs no limiter",60,fps_present_cap());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;g_engine_stub=1;nvn_present_config(0,0);
@@ -487,6 +494,23 @@ int main(void) {
       EXPECT("display mode, no limiter: 30 Hz display-link target",30,nvn_game_fps());
       setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
       EXPECT("display mode, no limiter, no cap: one frame per tick",1,present_itv(&w));
+      // A game checked at 120 whose present interval is its only limit (TowerFall): the 120 fps mode needs no limiter to write, its holds are the frame step's ticks of 1/120 s
+      setenv("DM_FPS_TARGET","120",1);g_present_cap=-1;g_fps_high=-1;nvn_present_config(120,1);
+      EXPECT("display mode, no limiter: a target of 120 takes the 120 fps mode",1,fps_high());
+      atomic_store(&g_high_cap,120);atomic_store(&g_fs_k,1);
+      EXPECT("display mode, no limiter: the 120 cap is the screen's",120,fps_present_cap());
+      EXPECT("display mode, no limiter: hold 1 is one tick of 1/120 s",1,present_itv(&w));
+      EXPECT("display mode, no limiter: period ns",8333333,present_period(&w));
+      EXPECT("display mode, no limiter: 120 Hz display-link target",120,nvn_game_fps());
+      EXPECT("display mode, no limiter, at 120: the game reads back 1",1,window_interval(&w));
+      atomic_store(&g_fs_k,2);
+      EXPECT("display mode, no limiter: hold 2 is two ticks",2,present_itv(&w));
+      EXPECT("display mode, no limiter, hold 2 (60 fps): the game reads back 1 vsync",1,window_interval(&w));
+      atomic_store(&g_high_cap,60);
+      EXPECT("display mode, no limiter: a screen below 120 Hz caps at 60",60,fps_present_cap());
+      EXPECT("display mode, no limiter: 60 Hz display-link target",60,nvn_game_fps());
+      EXPECT("display mode, no limiter, capped to 60: the game reads back 1 vsync",1,window_interval(&w));
+      atomic_store(&g_fs_k,0);g_fps_high=-1;
       nvn_present_config(-1,0);setenv("DM_PRESENT_INTERVAL","display",1);setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
       EXPECT("the cap asked for before the window's first interval: display mode from the environment",30,fps_present_cap());
       unsetenv("DM_PRESENT_INTERVAL");unsetenv("DM_FPS_TARGET");g_present_cap=-1;g_engine_stub=1;nvn_present_config(0,0);

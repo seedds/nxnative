@@ -255,6 +255,23 @@ int main(int argc, char **argv) { @autoreleasepool {
     atomic_store(&g_high_cap, 60); g_link_mode = 1;
     acquire_ticks(120, 0, 1, 1, "a screen below 120 Hz: hold 2 is one tick of a 60 Hz link");
     CHECK(nvn_game_fps() == 60, "a screen below 120 Hz configures a 60 Hz link");
+    // 120 fps without a limiter the host writes: display mode declares that the game steps by the time that passed, its present interval being its only limit (TowerFall), so the
+    // same holds pace it with no target to write; in game mode such a main keeps its own interval logic, which a frame-counted game would run at double speed
+    g_engine_stub = 0; g_present_cap = -1; g_fps_high = -1;
+    CHECK(!fps_high(), "no limiter, game mode: a target of 120 is not this game's");
+    nvn_present_config(120, 1); g_fps_high = -1;
+    CHECK(fps_high(), "no limiter, display mode: a game checked at 120 takes the 120 fps target");
+    CHECK(fstep_on(), "no limiter, display mode: the frame step's holds pace the screen");
+    atomic_store(&g_high_cap, 120); atomic_store(&g_fs_k, 1); g_link_mode = 2;
+    acquire_ticks(120, 1, 2, 1, "no limiter, display mode: hold 1 is one tick, whatever interval the game asks for");
+    CHECK(nvn_game_fps() == 120 && nvn_fps_high_now() == 120, "no limiter, display mode: hold 1 presents 120");
+    atomic_store(&g_fs_k, 2);
+    acquire_ticks(120, 1, 1, 2, "no limiter, display mode: hold 2 is two ticks");
+    CHECK(nvn_fps_high_now() == 60, "no limiter, display mode: hold 2 presents 60");
+    atomic_store(&g_high_cap, 60); g_link_mode = 1;
+    acquire_ticks(120, 1, 1, 1, "no limiter, display mode: a screen below 120 Hz: hold 2 is one tick of a 60 Hz link");
+    CHECK(nvn_game_fps() == 60, "no limiter, display mode: a screen below 120 Hz configures a 60 Hz link");
+    g_link_mode = 1; g_engine_stub = 1; nvn_present_config(120, 0);
     g_link_mode = 2; test_fps_max = 60; g_present_cap = -1; g_fps_high = -1;
     CHECK(!fps_high(), "a game not checked at 120 does not take it");
     atomic_store(&g_fs_k, 0);

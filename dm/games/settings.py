@@ -93,6 +93,7 @@ def build(gid, patched, control, other_programs=()):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
         if cond == 'mac-mic': return mac_mic
+        if cond == 'picture-shape': return 'SCREEN_ASPECT' in keys or (platform == 'mac' and 'SCREEN_ASPECT_WIDE' in keys)
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))
             return vi_hdr[0]

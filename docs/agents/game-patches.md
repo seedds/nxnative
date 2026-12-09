@@ -55,6 +55,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | guard delegate registration when RedpointEOS is absent | runtime | blocked: the 1.0.0 game-mode function has no unwind entry for the existing function matcher | checked: 1.0.0 startup with and without the stub and disassembly of the subsystem lookup and epilogue | 1 | [Tetris® Effect: Connected](../../dm/games/0100DE501433A000/README.md) | the game dereferences the null RedpointEOS subsystem during offline startup |
 | `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
+| `build` → `game` | native 21:9 swapchain, views and layout covers (DM_SCREEN_ASPECT) | rendering | blocked: Only the shared 1.3.0/1.4.1 main has been reviewed; the hooks depend on its register and pane layouts. | judgement | 1 | [Super Mario Odyssey](../../dm/games/0100000000010000/README.md) | The NVN crop, dynamic scene targets, projection and layout canvas must agree on the wider frame. |
 | `build` → `game` | screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT) | rendering | blocked: the stubs have no function-matched form yet | judgement | 1 | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) | the output size is the host's, but where the game takes its sizes, its cameras and its layouts are this build's code |
 | `build` → `game` | Select the native 60 fps timing mode for one-player races | frame rate | blocked: the selector is an inline site outside the unwind ranges in 1.41; the base has the equivalent selection in a separate leaf without an unwind range | checked: the selector and native timing table in base and 1.41; the race startup reads the requested row to set Unreal, the race interval and the race scale | 1 | [Sonic Racing: CrossWorlds](../../dm/games/01006E001823C000/README.md) | Sonic chooses its simulation and Unreal rates together. The shared Unreal override alone leaves the 30 Hz race step and speeds up the countdown. |
 | `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
@@ -135,6 +136,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` |
+| [Super Mario Odyssey](#super-mario-odyssey) | 0 | 0 | 11 | 0 | 0 | `build` → `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -937,6 +939,26 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0xf254`: Run Course Practice without its network check
   - cut `+0x9c2f0`: Open the built-in courses in Course Practice
 - **function-matched** (`main` of builds without CUTS): Offline Course Practice: 2 functions, 2 cuts
+
+### Super Mario Odyssey
+
+[Super Mario Odyssey](../../dm/games/0100000000010000/README.md), `0100000000010000`, [patches.py](../../dm/games/0100000000010000/patches.py).
+
+- **`build` → `game`**, rendering, blocked: Only the shared 1.3.0/1.4.1 main has been reviewed; the hooks depend on its register and pane layouts., judgement: native 21:9 swapchain, views and layout covers (DM_SCREEN_ASPECT). The NVN crop, dynamic scene targets, projection and layout canvas must agree on the wider frame.
+
+- **1.4.1 `main`** `b424be15…` ([patches.py:150](../../dm/games/0100000000010000/patches.py#L150))
+  - frame step `+0x4bf2a4`: NVN swapchain: backing texture width at 900p
+  - frame step `+0x4bf34c`: render framework: 900p backing framebuffer width
+  - frame step `+0x4bf354`: render framework: 720p backing framebuffer width
+  - frame step `+0x4e27bc`: NVN present crop: docked width
+  - frame step `+0x4e27d8`: NVN present crop: handheld width
+  - frame step `+0x5efc24`: scene resolution: widen the configured width limit
+  - frame step `+0x74f198`: screen layout viewport and projection: width at unchanged layout scale
+  - frame step `+0x74f1f0`: main logical framebuffer: perspective aspect follows width/height
+  - frame step `+0x789d74`: screen effect buffer: keep allocation and reported tiled width in sync
+  - frame step `+0x78a6c8`: screen effect buffer: keep allocation and reported tiled width in sync
+  - frame step `+0x908bcc`: UI2D: extend full-screen fades, wipes, and menu shade/capture panes
+  - launcher capabilities: SCREEN_ASPECT_WIDE, SCREEN_ASPECT_WIDE_ONLY
 
 ### Super Smash Bros. Ultimate
 

@@ -229,7 +229,9 @@ mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\
 if [ -f "$ICON" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
   # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked
-  sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
+  # cut to its centre square before scaling (a front end's cover for a dump may be box art, taller than wide): -z alone would stretch it
+  SIDE=$(sips -g pixelWidth -g pixelHeight "$ICON" 2> /dev/null | awk '/pixel(Width|Height):/ {print $2}' | sort -n | head -1)
+  sips -s format png ${SIDE:+-c "$SIDE" "$SIDE"} "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] && sips -z 1024 1024 "$AI/icon.png" > /dev/null || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
   printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"

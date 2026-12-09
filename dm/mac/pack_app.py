@@ -117,10 +117,11 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
 
-def icon_png(jpg, size, png):
-    """One size of the app icon, by sips. An icon it cannot convert stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a
-    file it does not take as an image (an empty one), so its output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
-    try: r = subprocess.run(['sips', '-s', 'format', 'png', '-z', str(size), str(size), str(jpg), '--out', str(png)], capture_output=True, text=True)
+def icon_png(jpg, png, *ops, src=None):
+    """A step of the app icon, by sips: the icon, or src (an earlier step's PNG), as a PNG after ops (-c h w crops to the centre, -z h w scales). An icon it cannot convert
+    stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a file it does not take as an image (an empty one), so its
+    output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
+    try: r = subprocess.run(['sips', '-s', 'format', 'png', *map(str, ops), str(src or jpg), '--out', str(png)], capture_output=True, text=True)
     except OSError as e: said = str(e)
     else:
         if not r.returncode and png.is_file() and png.stat().st_size > 0: return
@@ -128,12 +129,16 @@ def icon_png(jpg, size, png):
     raise SystemExit(f'sips: cannot convert the icon {jpg} ({said}): --icon (the NSP script\'s --icon / ICON) names another image, a JPEG or PNG')
 
 
-def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .icns holds
+def make_icns(jpg, out):   # the icon at every size an .icns holds: the game's own (a 256x256 JPEG) or any image --icon gives, such as a front end's cover for a dump (box
+    # art is taller than wide), cut to its centre square first: sips -z alone would stretch it. The first step converts the icon as it is, so a bad one stops there
     with tempfile.TemporaryDirectory(dir=out.parent) as t:
         s = Path(t) / 'AppIcon.iconset'; s.mkdir()
+        full, square = Path(t) / 'full.png', Path(t) / 'square.png'; icon_png(jpg, full)
+        side = min(int(v) for v in re.findall(r'pixel(?:Width|Height): (\d+)', run(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', full])))
+        icon_png(jpg, square, '-c', side, side, src=full)
         for n in ICON_SIZES:
             for k, suffix in ((1, ''), (2, '@2x')):
-                icon_png(jpg, n * k, s / f'icon_{n}x{n}{suffix}.png')
+                icon_png(jpg, s / f'icon_{n}x{n}{suffix}.png', '-z', n * k, n * k, src=square)
         run(['iconutil', '-c', 'icns', s, '-o', out])
 
 

@@ -522,6 +522,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
+        else if (!strcmp(key, "SCREEN_ASPECT_WIDE")) m->screen_aspect_wide = v == 1;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
@@ -594,14 +595,16 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+static int g_screen_aspect_wide;
 static void install_fps_state(module_t *m) {
-    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : m->screen_aspect_wide ? 0xb8 : 0x40;
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
+    g_screen_aspect_wide = m->screen_aspect_wide;
 }
 static int g_fps_cut_active;
 int dm_fps_cut_active(void) { return g_fps_cut_active; }
@@ -661,7 +664,20 @@ void dm_fps_state_apply(void) {
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
     const char *as = getenv("DM_SCREEN_ASPECT");
-    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
+    if (as && !strcmp(as, "21:9")) {
+        if (!g_screen_aspect_wide) LOG("[RED] DM_SCREEN_ASPECT=21:9: this build has no ultrawide stubs; keeping 16:9");
+        else {
+            // Widths at the game's unchanged 1080, 1440 and 720 heights; float virtual/base widths and canvas scale.
+            const struct { uint32_t base, display, layout; float virtual_w, base_w, scale; } wide =
+                {2520, 3360, 1680, 1680.0f, 2520.0f, 21.0f / 16.0f};
+            memcpy(dm_fps_state + 0xa0, &wide, sizeof wide);
+            // Shared Ocarina projection helper: nonzero aspect enables it; zero +0x60 keeps the vertical FOV.
+            const float aspect = 21.0f / 9.0f;
+            memcpy(dm_fps_state + 0x58, &aspect, sizeof aspect);
+            extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(2520, 1080);
+            LOG("%s: screen shape 21:9: 3360x1440 display, 2520x1080 base (DM_SCREEN_ASPECT)", g_fps_mod);
+        }
+    } else if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // auto: iOS resolves it to the screen's shape
         char *end; float a = strtof(as, &end);
         if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
         else {

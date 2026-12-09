@@ -26,7 +26,7 @@ Started from the NSP script's provisional profile, which booted at 60 fps with n
 
 ## Mac playtest
 
-On 2026-12-09, the Mac app built from this profile (nxnative `fcb3cb31`) ran on an Apple M2 Pro (macOS 27.2.1, Xcode 27.2) at 1920×1080, driven with `DM_CTL`. From a fresh boot it showed the publisher logos, started a New Game and played Lucilis's opening and the class questions. It then opened the Class Tree and Commander Details screens, the Chapter 1 (Castle Escape) world map and Battle Preparations, and started the first battle with its dialogue. Menus, sprites, portraits and the battle map drew correctly, and **A**, **B** and **X** did what the on-screen prompts say.
+On 2026-12-09, a Mac app built from the provisional profile (nxnative `fcb3cb31`; the same keys but the app name, category and `depth_mode`, which only the prebuild reads, as the host follows the mode the game sets) ran on an Apple M2 Pro (macOS 27.2.1, Xcode 27.2) at 1920×1080, driven with `DM_CTL`. From a fresh boot it showed the publisher logos, started a New Game and played Lucilis's opening and the class questions. It then opened the Class Tree and Commander Details screens, the Chapter 1 (Castle Escape) world map and Battle Preparations, and started the first battle with its dialogue. Menus, sprites, portraits and the battle map drew correctly, and **A**, **B** and **X** did what the on-screen prompts say.
 
 The power lines read 58.3 to 60.1 fps over more than 10,500 frames, most of them 60.0. The log had `stubs=0` and one `[RED]` event, the compute shader under [Open](#open). Audio had 21 underruns (100 ms padded) in the first 2,000 callbacks of boot and none after. The host exited with 0 when the app was quit.
 

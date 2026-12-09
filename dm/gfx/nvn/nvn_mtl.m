@@ -2556,7 +2556,40 @@ static void gp_end(id e);
 // any later encoder reads them. A copy encoder that wrote through an aliased buffer address (g_blit_alias) keeps the alias flush on its end barrier as well
 // DM_NVN_END_ALIAS=1 puts the alias flush back on every end barrier (ab: alternated with the DM_AB phases, for measuring)
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
+// ---------- Storage buffers bound at an unaligned address ----------
+// On this GPU a 32-bit load, store or atomic at an address that is not a multiple of 4 acts on the aligned word below it: the low two address bits are dropped (measured, dm/gfx/tests/t_sbuf_unaligned.m).
+// NVIDIA's serves the exact four bytes, and a game depends on that wherever it cuts its buffers finer than 4 bytes: DOOM (2016)'s culling geometry shaders append 16-bit indices with a 32-bit
+// compare-and-swap to lists carved out of one buffer back to back, so every list at 2 mod 4 kept each index one entry early and the shading pass drew triangles strung between neighbours.
+// No Metal operation is atomic across the two aligned words such an access straddles, so the translator cannot repair it; the host gives a compute dispatch's binding an aligned copy instead:
+// the bound range is copied into the frame arena before the dispatch and bound there, and written back once the kernel is done, before anything else reads or writes the range. The copies
+// are buffer copies on the encoder the kernel is dispatched in (they change no pipeline or argument state), ordered by barriers as the encoder's other work is. A raster stage's binding gets
+// no copy (a copy there costs the end of its draw pass): it is noted once per shader. DM_NVN_SBUF_SHADOW=0 binds as before (for measurement)
+enum { SH_MAX = 512, SH_RNG = 16, SH_PRE = 256, SH_SLACK = 256, SH_GUARD = 64u << 10, SH_SIZE_MAX = 16u << 20 };   // SH_PRE bytes before the address are copied too (a read at a small negative offset), SH_SLACK after its end read 0; SH_GUARD more follow, unwritten: a kernel that stores past the range it bound finds room there, as it finds the next list on the console, and those stores are dropped (the copy back writes the bound range only)
+typedef struct { __unsafe_unretained id<MTLBuffer> sbuf, dbuf; uint64_t glo, gpu; uint32_t soff, pre, len, wlen, doff, rw; } sh_ent;   // guest address glo is Metal address gpu, in sbuf at soff + pre: len bytes are copied in, the first wlen back out, from dbuf at doff
+typedef struct { __unsafe_unretained id<MTLBuffer> sbuf; uint64_t addr, size, gpu, mo, room; uint32_t aid, reg, rw, why, rng; } sh_cand;   // a binding at an unaligned address: why 0 = it can have a copy, 1 its size is not all in its first Metal buffer, 2 it is too large, 3 it is sparse
+static sh_ent g_sh_p[SH_RNG]; static int g_sh_pn;   // the argument block being encoded names these: their dispatch is next
+static sh_ent g_sh_open[SH_MAX]; static int g_sh_n;   // the open encoder's copies its dispatched kernels have written: to go back before the range is read or written again, and at the encoder's end (not g_sh: a test that includes this file has a g_sh of its own)
+static sh_cand g_sh_c[SH_RNG]; static int g_sh_cn;
+static struct { uint64_t lo, hi; uint8_t rw, cand, ovl; } g_sh_rng[SH_RNG]; static int g_sh_rng_n, g_sh_any, g_sh_enc;   // the storage buffers one encode binds (guest ranges): cand = a candidate + 1, ovl = it overlaps another; g_sh_any: the shader reaches memory no range names
+enum { SH_WW = 64 };
+static uint64_t g_sh_ww_lo[SH_WW], g_sh_ww_hi[SH_WW]; static int g_sh_ww_n, g_sh_wany, g_sh_ops, g_sh_blits;   // what this encoder wrote since its last barrier, apart from the copy encoder's own sets (blit_buf, dispatch_enc_cs); g_sh_ops: it encoded anything; g_sh_blits: it holds copies back that no barrier has yet ordered before a dispatch
+static uint64_t g_sh_in_n, g_sh_out_n; static int g_sh_mode = -1;
+static id g_sh_e;   // the submit thread's encoder the copies' state belongs to: the last a dispatch was encoded in or copies went back in. Its end flushes and clears it
+static void sh_flush(id e); static int sh_hit(uint64_t lo, uint64_t hi);
+// Off with the profile key shader_sb_unaligned: its shaders count their storage offsets from the binding rounded down to 16 bytes, and encode_args_ binds the buffer there, so a copy of the exact
+// address would feed them the wrong bytes (such a binding is aligned there, so it is no candidate either)
+static int sbuf_shadow_on(void) { if (g_sh_mode < 0) g_sh_mode = DM_GAME_SB_UNALIGNED ? 0 : sw_mode("DM_NVN_SBUF_SHADOW", 1); return sw_on(g_sh_mode); }
+void mtl_sbuf_shadow_stats(uint64_t *in, uint64_t *out) { *in = g_sh_in_n; *out = g_sh_out_n; }
 static inline void m4_end(id e) {
+    // The storage copies' state belongs to one encoder of the submit thread (g_sh_e), and that encoder's end is what writes the copies back and clears it. Another thread's encoder (the
+    // present pass's, ended on the display link's) and another command buffer's on the submit thread (an upload batch's) end without it. Every encoder's end used to do it: with a copy
+    // waiting, the present pass's end wrote it into that render encoder, where a buffer copy is not a method of the encoder (an uncaught NSInvalidArgumentException: DOOM (2016) at 60
+    // fps ended in half of the test runs, 86-108 s in), and a copy written into a command buffer that runs before its kernel gives the range back what stood before the kernel
+    if (on_sub_thread() && e == g_sh_e) {
+        if (__builtin_expect(g_sh_n, 0)) sh_flush(e);
+        g_sh_ops = g_sh_ww_n = g_sh_wany = g_sh_blits = 0;   // nothing of the encoder that ends is unordered after it (its end barrier, the next one's start barrier)
+        g_sh_e = nil;
+    }
     gp_end(e);
     static int end_alias = -1; if (end_alias < 0) end_alias = sw_mode("DM_NVN_END_ALIAS", 0);
     MTL4VisibilityOptions vis = e == g_blit && g_blit_alias ? blit_vis() : end_alias && sw_on(end_alias) ? resource_vis() : MTL4VisibilityOptionDevice; if (e == g_blit) g_blit_alias = 0;
@@ -2917,6 +2950,7 @@ static void blit_barrier(void) {
     // Only the stages a compute encoder has: MTLStageAll here fails Metal validation (macOS 27: "must be a valid combination of MTLStages for the current encoder type")
     [g_blit barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
     g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_barriers++;
+    g_sh_ww_n = g_sh_wany = 0;   // the storage copies' own list of writes: ordered too
 }
 uint64_t mtl_blit_barriers(void) { return g_blit_barriers; }
 static int bw_hit(uint64_t lo, uint64_t hi) { for (int i = 0; i < g_bw_n; i++) if (lo < g_bw_hi[i] && g_bw_lo[i] < hi) return 1; return 0; }
@@ -2957,6 +2991,8 @@ static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64
     g_blit_alias = 1;   // before blit_raw, so an encoder it opens starts with alias visibility
     id<MTL4ComputeCommandEncoder> e = blit_raw();
     g_blit_alias = 1;   // again: blit_raw may have ended an encoder in between
+    // A copy of a storage buffer a dispatched kernel wrote goes back first: a copy that reads the range would read what stood before the kernel, one that writes it would be overwritten by it
+    if (__builtin_expect(g_sh_n, 0) && (sh_hit(rlo, rhi) || sh_hit(wlo, whi))) sh_flush(e);
     // Sparse mappings can join unrelated physical runs, so conservatively order
     // their operations with everything before and after. Ordinary pools keep the
     // range-based batching, including separate Metal buffers over one CPU range.
@@ -12931,6 +12967,81 @@ static inline __attribute__((always_inline)) arena_at arena_take_u(size_t n, __u
 static arena_at arena_take(size_t n, __strong id<MTLBuffer> *buf) { __unsafe_unretained id<MTLBuffer> b; arena_at r = arena_take_u(n, &b); *buf = b; return r; }
 static size_t arena_alloc(size_t n, __strong id<MTLBuffer> *buf) { return arena_take(n, buf).off; }   // the offset alone: for a caller that addresses its slot through *buf
 
+// The aligned copies of storage buffers bound at an unaligned address (the rule and the state above m4_end)
+static int sh_hit(uint64_t lo, uint64_t hi) {   // does [lo, hi) meet a range a dispatched kernel wrote in a copy that has not gone back
+    for (int i = 0; i < g_sh_n; i++) if (lo < g_sh_open[i].glo + g_sh_open[i].wlen && g_sh_open[i].glo < hi) return 1;
+    return 0;
+}
+static void sh_ww_add(uint64_t lo, uint64_t hi) {   // written in this encoder since its last barrier
+    if (g_sh_ww_n == SH_WW) { g_sh_wany = 1; return; }
+    g_sh_ww_lo[g_sh_ww_n] = lo; g_sh_ww_hi[g_sh_ww_n++] = hi;
+}
+static int sh_ww_hit(uint64_t lo, uint64_t hi) {
+    if (g_sh_wany) return 1;
+    for (int i = 0; i < g_sh_ww_n; i++) if (lo < g_sh_ww_hi[i] && g_sh_ww_lo[i] < hi) return 1;
+    return 0;
+}
+static void sh_bar(id e, MTLStages after, MTLStages before) { [(id<MTL4ComputeCommandEncoder>)e barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:blit_vis()]; }   // the stages a compute encoder has
+static int sh_may_write(__unsafe_unretained NvShader *sh) {   // a kernel whose block was reused: its bindings are not read again, so its reach is known only this far
+    if (sh->rf.ngptr) return 1;
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+        if ((b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGP) && b->rw) return 1; }
+    return 0;
+}
+// The copies the open encoder's dispatched kernels wrote go back to their storage buffers, after everything encoded before
+static void sh_flush(id e) {
+    g_sh_e = e;
+    int copyenc = e != nil && e == (id)g_blit;   // the copy encoder: its sets order the copies and dispatches after this too
+    if (g_sh_ops) sh_bar(e, MTLStageDispatch, MTLStageBlit);
+    for (int i = 0; i < g_sh_n; i++) {
+        sh_ent *k = &g_sh_open[i];
+        [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:k->dbuf sourceOffset:k->doff toBuffer:k->sbuf destinationOffset:k->soff + k->pre size:k->wlen];
+        g_sh_out_n++;
+        sh_ww_add(k->glo, k->glo + k->wlen);
+        if (copyenc) { if (g_bw_n == BW_MAX) blit_barrier(); g_bw_lo[g_bw_n] = k->glo; g_bw_hi[g_bw_n++] = k->glo + k->wlen; }
+    }
+    if (copyenc) g_blit_ops++;
+    g_sh_n = 0; g_sh_ops = 1; g_sh_blits = 1;
+}
+// A guest kernel of shader sh is about to be dispatched on e (ind: its indirect record's guest address, 0 for a direct one). The copies its argument block names are made first, after
+// whatever wrote their ranges in this encoder, and the kernel sees them (a barrier after the copies). The copies earlier kernels of this encoder wrote go back before this kernel reads or
+// writes their ranges through anything else: its other storage buffers, its indirect record, or memory no range names
+static void sh_dispatch(id e, uint64_t ind, __unsafe_unretained NvShader *sh) {
+    g_sh_e = e;
+    int enc = g_sh_enc; g_sh_enc = 0;   // the ranges of the encode whose block this dispatch binds, until now
+    int hit = (!enc || g_sh_any) && g_sh_n > 0;   // the kernel may reach any range
+    for (int r = 0; r < g_sh_rng_n; r++) {
+        if (sh_hit(g_sh_rng[r].lo, g_sh_rng[r].hi)) hit = 1;
+        else if (g_sh_rng[r].rw && !g_sh_rng[r].cand) sh_ww_add(g_sh_rng[r].lo, g_sh_rng[r].hi);   // written as it is bound: no copy stands for it
+    }
+    if (!hit && ind) hit = sh_hit(ind, ind + 12);
+    if (enc ? g_sh_any : sh_may_write(sh)) g_sh_wany = 1;   // it may have written where no range says
+    if (hit) sh_flush(e);
+    int copyenc = e != nil && e == (id)g_blit;
+    if (g_sh_pn) {
+        int need = g_sh_blits || (copyenc && g_blit_ops);   // after the copies just made back, or after anything the copy encoder holds
+        for (int i = 0; i < g_sh_pn && !need; i++) need = sh_ww_hit(g_sh_p[i].glo - g_sh_p[i].pre, g_sh_p[i].glo + g_sh_p[i].len);
+        if (need) { if (copyenc) blit_barrier(); else sh_bar(e, MTLStageDispatch | MTLStageBlit, MTLStageBlit); }   // after what wrote these ranges
+        for (int i = 0; i < g_sh_pn; i++) {
+            sh_ent *k = &g_sh_p[i];
+            [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:k->sbuf sourceOffset:k->soff toBuffer:k->dbuf destinationOffset:k->doff - SH_PRE size:k->pre + k->len];
+            g_sh_in_n++;
+        }
+        sh_bar(e, MTLStageBlit, MTLStageDispatch);   // the kernel reads what the copies wrote
+        g_sh_blits = 0;
+        int w = 0;
+        for (int i = 0; i < g_sh_pn; i++) if (g_sh_p[i].rw) g_sh_p[w++] = g_sh_p[i];   // those the kernel writes wait in the copy until they go back: the others are done with
+        g_sh_pn = 0;
+        if (w) {
+            if (g_sh_n + w > SH_MAX) { sh_flush(e); sh_bar(e, MTLStageBlit, MTLStageDispatch); g_sh_blits = 0; }
+            memcpy(&g_sh_open[g_sh_n], g_sh_p, (size_t)w * sizeof g_sh_open[0]); g_sh_n += w;
+        }
+    } else if (g_sh_blits) { sh_bar(e, MTLStageBlit, MTLStageDispatch); g_sh_blits = 0; }   // the kernel reads what the copies that went back wrote
+    if (copyenc) g_blit_ops++;
+    g_sh_ops = 1;
+}
+static inline void sh_go(id e, uint64_t ind, __unsafe_unretained NvShader *sh) { if (__builtin_expect(g_sh_enc | g_sh_pn | g_sh_n, 0)) sh_dispatch(e, ind, sh); }   // before every guest kernel's dispatch
+
 // ---------- Draw state ----------
 static struct {
     const prog_t *prog;
@@ -21244,6 +21355,57 @@ static const uint64_t ZA_ADDR_KINDS = ZA_K(CBUF) | ZA_K(SBUFP) | ZA_K(SUPPORT) |
                                       ZA_K(SAMPH) | ZA_K(BORDER) | ZA_K(PUSH) | ZA_K(GMEM) | ZA_K(GMEML) | ZA_K(CBSIZE) | ZA_K(SBUFQ) | ZA_K(TBIAS) | ZA_K(SBLEN) |
                                       ZA_K(RT_PARAMETERS) | ZA_K(RT_ERRORS) | ZA_K(RT_INSTANCE_SBT) | ZA_K(RT_BANK0) | ZA_K(RT_BANK3) | ZA_K(TEXQUERY);   // binding kinds whose slot holds a GPU address
 #undef ZA_K
+// A storage buffer bound by address (encode_args_slow's sbufp branch): its guest range is what the dispatch reads and writes (sh_dispatch), and an address that is not a multiple of 4
+// becomes a candidate for an aligned copy (sh_finalize). Returns the address to bind for now. room: the bytes mapped from gpu in sbuf
+static uint64_t sh_sbuf(const nvn_rbind *b, int rw, __unsafe_unretained id<MTLBuffer> sbuf, uint64_t addr, uint64_t size, uint64_t gpu, uint64_t mo, uint64_t room, uint64_t sparse) {
+    if (g_sh_rng_n == SH_RNG) { g_sh_any = 1; return gpu; }
+    int r = g_sh_rng_n++;
+    typeof(g_sh_rng[0]) *q = &g_sh_rng[r];
+    q->lo = addr; q->hi = addr + size; q->rw = (uint8_t)rw; q->cand = 0; q->ovl = 0;
+    for (int i = 0; i < r; i++) if (addr < g_sh_rng[i].hi && g_sh_rng[i].lo < addr + size) g_sh_rng[i].ovl = q->ovl = 1;
+    if ((gpu & 3) && g_sh_cn < SH_RNG) {
+        q->cand = (uint8_t)(g_sh_cn + 1);
+        g_sh_c[g_sh_cn++] = (sh_cand){.sbuf = sbuf, .addr = addr, .size = size, .gpu = gpu, .mo = mo, .room = room, .aid = b->aid, .reg = b->reg, .rw = (uint32_t)rw,
+                                      .why = sparse ? 3 : room < size ? 1 : size > SH_SIZE_MAX ? 2 : 0, .rng = (uint32_t)r};
+    }
+    return gpu;
+}
+// A binding at an address that is not a multiple of 4 where no copy is made: once per shader
+static void sh_note(__unsafe_unretained NvShader *sh, int nvn_stage, const char *what, uint64_t addr, const char *why) {
+    if (sh->logged & 32) return;
+    sh->logged |= 32;
+    MLOG("shader %s (stage %d): %s is bound at %#llx, not a multiple of 4: a 32-bit access there acts on the word below on this GPU, and it is bound as it is (%s)",
+         sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?", nvn_stage, what, (unsigned long long)addr, why);
+}
+// The end of an argument encode that bound storage buffers: each candidate gets its copy and its slot names it (the block is then never reused: ab_pass), or why it has none is noted
+static void sh_finalize(__unsafe_unretained NvShader *sh, int nvn_stage, uint64_t *slots) {
+    for (int c = 0; c < g_sh_cn; c++) {
+        sh_cand *k = &g_sh_c[c];
+        const char *why = !(nvn_stage == 5 || (nvn_stage == 2 && !g_args_mesh) || (nvn_stage == 3 && g_args_hull)) ? "a raster stage gets no copy"
+            : !sbuf_shadow_on() ? (DM_GAME_SB_UNALIGNED ? "the profile key shader_sb_unaligned: its shaders count from the binding rounded down to 16 bytes" : "DM_NVN_SBUF_SHADOW=0")
+            : k->why == 1 ? "its bound size is not all in its first Metal buffer" : k->why == 2 ? "it is larger than 16 MB" : k->why == 3 ? "it is a sparse binding"
+            : g_sh_any ? "the shader reaches memory no range names" : g_sh_rng[k->rng].ovl ? "it overlaps another storage buffer of the shader"
+            : g_sh_pn == SH_RNG ? "too many in one argument block" : NULL;
+        if (why) {
+            if (!(sh->logged & 32)) { sh->logged |= 32;
+                MLOG("shader %s (stage %d): storage buffer %u is bound at %#llx, not a multiple of 4: a 32-bit access there acts on the word below on this GPU, and it is bound as it is (%s)",
+                     sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?", nvn_stage, k->reg, (unsigned long long)k->addr, why); }
+            g_sh_rng[k->rng].cand = 0;   // written as it is bound
+            continue;
+        }
+        uint64_t len = MIN((k->size + 255) & ~255ull, k->room);
+        __unsafe_unretained id<MTLBuffer> db; arena_at at = arena_take_u(SH_PRE + len + SH_GUARD, &db);
+        uint32_t pre = k->mo >= SH_PRE ? SH_PRE : (uint32_t)k->mo;
+        memset(at.cpu, 0, SH_PRE - pre); memset(at.cpu + SH_PRE + len, 0, SH_SLACK);   // what is not copied reads 0
+        g_sh_p[g_sh_pn++] = (sh_ent){.sbuf = k->sbuf, .dbuf = db, .glo = k->addr, .gpu = k->gpu, .soff = (uint32_t)k->mo - pre, .pre = pre, .len = (uint32_t)len, .wlen = (uint32_t)k->size,
+                                     .doff = (uint32_t)(at.off + SH_PRE), .rw = k->rw};
+        slots[k->aid] = at.gpu + SH_PRE;
+        PD("S %llu st%d key=%s reg%u addr=%#llx size=%llu copy=%#llx rw=%u", g_stat_pass, nvn_stage, sh->key[0] ? sh->key : "?", k->reg, (unsigned long long)k->addr,
+           (unsigned long long)k->size, (unsigned long long)(at.gpu + SH_PRE), k->rw);
+    }
+    static int nlog;
+    if (g_sh_pn && !nlog++) MLOG("a storage buffer is bound at an address that is not a multiple of 4: on this GPU a 32-bit access there acts on the word below it, so a compute dispatch's binding gets an aligned copy, made before the dispatch and written back after it (first such binding; DM_NVN_SBUF_SHADOW=0 binds as before)");
+}
 static void args_check_addresses(const nvn_refl *rf, const uint64_t *slots, size_t arg_len, int nvn_stage) {
     for (int i = 0; i < rf->nb; i++) { const nvn_rbind *b = &rf->b[i];
         // The composed mesh uses the lean kernel's layout, but dmsh_mesh.compose replaces capture, output and topology accesses
@@ -21356,6 +21518,7 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
 }
 static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     cbs_note(sh); za_shader((__bridge const void *)sh, sh->key[0] ? sh->key : sh->builtin ? sh->builtin : "?"); AP_B;
+    g_sh_enc = 0;   // a block reused below binds ranges that were not read again (encode_args_slow sets it)
     int r;
     if (__builtin_expect((unsigned)nvn_stage < NVN_RESOURCE_STAGES && nvn_stage != 5 && nvn_stage != NVN_RT_RESOURCE_STAGE && !sh->rf.ngptr && !passdump() && !g_ks_watch, 1)) {
         if (__builtin_expect(!sh->ae, 0)) { r = 1; goto out; }
@@ -21444,7 +21607,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                     if (sbuf_sparse(sblen, b, baddr, bsize, room))
                         return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
                     if (ok) {
-                        p[b->aid] = gpu;
+                        p[b->aid] = gpu; if (gpu & 3) sh_note(sh, nvn_stage, "storage buffer", u->addr, "a mesh stage gets no copy");
                         if (sblen && b->sbx) sblen_put_len(sblen, b, blen, mo);
                         if (is_rw) sbw_note(u->addr, MIN(wlen, room > blo ? room - blo : 0), SBW_GPU);   // the game's own range, from its address
                     } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
@@ -21466,6 +21629,10 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
 static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, NSUInteger arg_len, int render_binding) {
     int gmem_aid = -1; id<MTLBuffer> raw_map = nil; int gml_taken = 0;   // the slot that holds the raw pool table (gmem_slot_note), and the table this block's log and table slot share
     uint64_t slots[NVN_REFL_MAXARG]; memset(slots, 0, arg_len < sizeof slots ? arg_len : sizeof slots);   // only the bytes that are copied out (they used to be zeroed in full, before the reuse check too)
+    // The storage buffers this encode binds are followed until their dispatch (sh_dispatch): g_sh_enc says so to it. A block encoded before whose copies never met their dispatch is a host bug
+    static int lost_note;
+    if (__builtin_expect(g_sh_pn, 0) && !lost_note++) MLOG("[RED] %d aligned copies of storage buffers were made for a dispatch that never came (a dispatch path without sh_dispatch); their blocks are gone", g_sh_pn);
+    g_sh_pn = 0; g_sh_enc = 1; g_sh_rng_n = g_sh_cn = 0; g_sh_any = sh->rf.ngptr != 0;
     #define USE(r, u) do { (void)(u); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
     // DM_NVN_PASSDUMP: on the first new encode per pass per stage, records the shader key (K) and the actual source of each binding (B: UBO address / length / first 4 floats, texture ID and serial, or "dummy")
     static uint64_t bl_pass[NVN_RESOURCE_STAGES]; static int bl_all = -1; if (bl_all < 0) bl_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;   // Record on every new encode (otherwise only the first time per pass per stage)
@@ -21787,7 +21954,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             has_sparse_buf |= sparse != 0;
             if (hit) {
                 __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mb;
-                slots[aid] = gpu; USE(buf, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead);
+                slots[aid] = sh_sbuf(b, b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1)), buf, u->addr, u->size, gpu, mo, room, sparse); USE(buf, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead);
                 sblen_put_len(sblen, b, blen, mo);
             } else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
             if ((hit || sparse) && b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1)))
@@ -21803,6 +21970,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                                                                             sblen_put_len(sblen, b, blen, mo); }   // size not known: bounded by the buffer that holds it
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
             if (bl) PD("B %llu st%d sbufu reg%d+%#x addr=%#llx %s", g_stat_pass, nvn_stage, reg, b->off, (unsigned long long)addr, b->rw ? "rw" : "ro");
+            g_sh_any = 1; if (addr & 3) sh_note(sh, nvn_stage, "a storage buffer whose address the game keeps in a uniform slot", addr, "its size is not known, so no copy can be made");
         } else if (b->kind == NVN_RB_SBUFQ) {   // B: a storage buffer whose GPU address the game pushed (c[24] at b->off, both blocks: PRAGMATA's compute buffer entries); resolved like NVN_RB_SBUFU
             uint64_t addr = 0; const uint8_t *pb = S.push[nvn_stage == 5 ? 1 : 0]; if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
             addr = ucb_handle_addr(addr);
@@ -21819,6 +21987,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                    else if (!sp && !g_red_once[165]) { char note[400]; dm_gfx_addr_note(addr, note, sizeof note);   // what is known of it: a sparse pool's page, a texture's storage
                        RED_ONCE(165,"shader %s: the buffer address the game pushed at c[24] + %#x is %#llx, in no memory pool: bound to a dummy buffer (frame %llu;%s)", sh->key, b->off, (unsigned long long)addr, (unsigned long long)atomic_load(&g_cur_frame), note); } }
             if (bl) PD("B %llu st%d sbufq push+%#x addr=%#llx %s", g_stat_pass, nvn_stage, b->off, (unsigned long long)addr, b->rw ? "rw" : "ro");
+            g_sh_any = 1; if (addr & 3) sh_note(sh, nvn_stage, "a storage buffer whose address the game pushed", addr, "its size is not known, so no copy can be made");
         } else if (b->kind == NVN_RB_C1) {      // B: the shader's own constant segment, built when the shader is fetched
             id<MTLBuffer> cb = sh->c1buf ? sh->c1buf : zero_bank();   // c1 has length 0 (600 of them in the whole library) yet the shader still declares it: reads 0
             slots[aid] = (sh->c1buf ? sh->c1_gpu : zero_bank_gpu()) + (sh->c1buf ? sh->c1off : 0);
@@ -21910,6 +22079,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     #undef USE
     os_unfair_lock_unlock(&g_rmu);
     if (render_binding && (id)g_enc != en) return 0;
+    if (g_sh_cn) sh_finalize(sh, nvn_stage, slots);   // the slots that get a copy name it from here on
     args_check_addresses(&sh->rf, slots, arg_len, nvn_stage);
     __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(arg_len, &ab); size_t off = at.off;
     memcpy(at.cpu, slots, arg_len);
@@ -21920,6 +22090,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     sh->ab_sbuf_epoch = has_sparse_buf ? sbuf_epoch : 0;
     sh->ab_sbuf_gen = g_args_sparse_seen;
     g_args_wrote[nvn_stage] = g_args_seq;
+    if (g_sh_pn) sh->ab_pass = ~0ull;   // its slots name copies that live only until their dispatch's encoder ends: never reused
     g_stat_args_enc++;
     return 1;
 }
@@ -27138,6 +27309,7 @@ static void dispatch_(const p_dispatch *dp) {
     encode_args(nil, cs, 5, 0);
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc_cs(cs, dp->ind);
     enc_c_pso(ce, ps);
+    sh_go(ce, dp->ind, cs);
     if (cs->rf.loop_sites) enc_c_args(ce, loop_state(cs), DMSH_LOOP_SLOT);
     if (tg_groups) {
         __strong id<MTLBuffer> tb = nil; size_t to = arena_alloc((size_t)(tg_groups * cs->rf.tg_spill), &tb);

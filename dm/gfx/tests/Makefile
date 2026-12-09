@@ -1398,6 +1398,20 @@ check_t_b2t_snap: t_b2t_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 
+# A storage buffer bound at an address that is not a multiple of 4: an aligned copy for a compute dispatch (nvn_mtl.m). The copies are off with the profile key
+# shader_sb_unaligned, so this test's copy of the profile header has the key off, whatever the game given to make
+SBOFF_HDR = $(OBJ_DIR)/sb_exact/game_profile.h
+$(SBOFF_HDR): $(GAME_H)
+	@mkdir -p $(dir $@)
+	sed 's/^#define DM_GAME_SB_UNALIGNED .*/#define DM_GAME_SB_UNALIGNED 0/' $< > $@
+$(OBJ_DIR)/t/t_sbuf_unaligned.m.o: CFLAGS := -I$(dir $(SBOFF_HDR)) $(CFLAGS)
+$(OBJ_DIR)/t/t_sbuf_unaligned.m.o: $(SBOFF_HDR)
+t_sbuf_unaligned: $(OBJ_DIR)/t/t_sbuf_unaligned.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_sbuf_unaligned
+check_t_sbuf_unaligned: t_sbuf_unaligned
+	MTL_DEBUG_LAYER=1 ./t_sbuf_unaligned
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

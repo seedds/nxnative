@@ -93,6 +93,34 @@ This route covers sustained hub rendering and Slosher effects.
 Tutorial stages and boss fights need separate routes.
 The reported slowdown still needs a comparison between a known good build and an affected build.
 
+## Uniform snapshot cache measurement
+
+The 2026-12-09 full regression check compares main `6713c1c6102e` with the uniform snapshot cache in `966c254e0308`.
+Both revisions use chain `09447fabad2b`, all 27,190 shaders, the matching offline pipeline bundle and the same isolated archive with the 104-row hub prewarm list.
+The Apple M4 runs macOS 27.0.1 and Xcode 27.2.
+Each revision runs the Slosher hub route twice for 300 seconds, with a 90-second measurement after 180 seconds of warmup.
+Every run uses the same copied save, console mode, threaded encoding and the built-in display at 60 Hz and 2x scaling.
+
+The table takes the median of the two per-run summaries.
+
+| Metric | Main | Snapshot cache |
+|---|---:|---:|
+| FPS | 42.45 | 41.75 |
+| Frame p99 (ms) | 31.92 | 33.84 |
+| Submit CPU time per frame (ms) | 11.462 | 11.398 |
+| Submit CPU time per draw (microseconds) | 4.888 | 4.876 |
+| Submit instructions per draw | 30,805 | 30,528 |
+| GPU time (ms) | 16.339 | 16.342 |
+
+The cache removes repeated validation in the deterministic lookup test.
+Observed instructions per draw decrease by 0.9%, but the gameplay comparison shows no measurable FPS or CPU-time improvement.
+The broader slowdown remains open.
+All four runs reach frame 3,000 before 210 seconds, with no red errors, crashes, hangs or window suppression.
+More than 99.8% of measured frames have positive on-screen intervals.
+The original save and frozen fixture retain their checksums.
+The full regression result is PASS, with no changed shaders or new pipeline interface failures.
+Only this game has a local Switch build; other NVN games and iOS remain unchecked.
+
 ## Open
 
 - A GPU address fault after 4-6 minutes of the tutorial on an M5, Metal 4, then a frozen picture while the game runs on ([issue #1289](https://github.com/seedds/nxnative/issues/1289)), and after 12 minutes on an M5 Max (3 failed of 357,641 command buffers). Never on the M4 Pro (to frame 31,200, as far as the first fort) or the M6. Cause unknown. All 18 of the M5's macOS reports are reads at address 0 (one at 0x40), in data master 2 (the fragment stage on the M6): a binding whose base address is 0, not a freed or evicted object, which faults at its own address, nor an overrun ([A GPU fault at address 0](../../../docs/reference/rendering.md#a-gpu-fault-at-address-0)). `DM_RES_CHECK=1` cannot see it and reported nothing. Not the cube in a cube array slot below: those 180 binds all come at frame 0. No game shader is in every failed command buffer. The next log from an M5 has `[RED] zero GPU address` lines, and after each failure the zero addresses its command buffer was handed, or none.
@@ -133,4 +161,4 @@ The reported slowdown still needs a comparison between a known good build and an
 - [An upscaler's colour read from its code](../../../docs/reference/rendering.md#an-upscalers-colour-read-from-its-code): the washed-out picture with `DM_UPSCALER=metalfx` ([#1156](https://github.com/seedds/nxnative/issues/1156)).
 - [Unused border corrections retain sample registers](../../../docs/reference/rendering.md#unused-border-corrections-retain-sample-registers): after the first cutscene a 236-draw 1920x1080 pass took 20-21 ms of a 31.6 ms frame on an M1 in handheld, its pixel shaders spilling 592-720 bytes a thread for a correction none of its samplers needs; 9.3 ms and 19.8 ms with the corrections taken out at build time (PR #1203). Open: not measured again with the function constant that landed.
 - [Unchanged uniform snapshots repeat validation](../../../docs/reference/frame-rate.md#unchanged-uniform-snapshots-repeat-validation): the hub replay profile shows repeated snapshot validation during argument encoding.
-  GPU correctness and lookup-reuse checks pass; the final gameplay timing comparison remains pending.
+  GPU correctness, lookup-reuse and full hub regression checks pass; the [gameplay comparison](#uniform-snapshot-cache-measurement) shows no measurable FPS improvement.

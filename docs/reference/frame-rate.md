@@ -1162,7 +1162,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
   The target runs snapshot modes 0, 1 and 2 with direct and threaded encoding, including `DM_NVN_UB_DEFER=0`.
   The candidate passes 230 checks.
   The lookup-reuse check fails on unmodified main (`6713c1c61`) and passes with the cache.
-  The final gameplay timing comparison remains pending.
+  The full hub comparison passes regression tolerances but shows no measurable FPS improvement ([measurements](../../dm/games/0400380020056000/README.md#uniform-snapshot-cache-measurement)).
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md#found-on-this-game), in replay profiles of the hub benchmark.
 
 ### Per-draw checks walked every reflected binding

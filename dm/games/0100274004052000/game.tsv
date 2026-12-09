@@ -33,6 +33,14 @@ app_pool	0xCD500000
 # the NPDM declares 16 MB of system resource
 sys_resource	0x1000000
 
+# ---- Frame rate ----
+# 60 fps default, 120 offered: the game asks for present interval 2 once and has no engine frame limit the host writes, so display mode is its
+# only cap (fps_high's display_mode arm). It steps by the time that passed: a fixed-wall-time comparison of the title animation leaves a
+# residual of 0.117 against real-time steps and 0.767 against a 2x run (README.md Frame rate: 60.0 fps p50 16.66-16.67 ms, 120.0 fps p50 8.32-8.34 ms)
+fps_target	60
+fps_max	120
+present_interval	display
+
 # ---- Shader split ----
 shader_groups	/assets/=assets /movies/=movies /Icons/=icons /build_version/=buildversion /vibration_data/=vibrationdata
 shader_note	PAYDAY 2 shaders

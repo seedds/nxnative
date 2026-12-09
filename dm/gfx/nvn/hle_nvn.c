@@ -3247,12 +3247,18 @@ static int thermal_capped(void) {
 // A game with a frame step state page is out: its stubs hand the game whole vsyncs of 1/60 s
 static int g_fps_high = -1;
 static _Atomic int g_high_cap = 60;
+static int display_mode(void);   // present_cfg's choice (below): display = one frame per display tick
 static int fps_high(void) {
     int v = __atomic_load_n(&g_fps_high, __ATOMIC_RELAXED);
     if (v < 0) {
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
-        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && dm_fps_lock_engine();
-        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes");
+        // Route 2, the cap the host cannot write: display mode is the game's declaration that its own present interval is its only
+        // limit and it steps by the time that passed, so the display tick is the cap and 120 needs no engine limiter row.
+        int display = !dm_fps_lock_engine() && display_mode();
+        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && (dm_fps_lock_engine() || display);
+        if (t == 120 && DM_GAME_FPS_MAX >= 120 && v && display)
+            LOG("[nvn] 120 fps: present_interval display: the game steps by the time that passed, so the cap is the display tick (this main has no engine frame limit the host writes)");
+        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : !display_mode() ? "no engine frame limit the host writes and no display-mode present interval" : "no engine frame limit the host writes");
         __atomic_store_n(&g_fps_high, v, __ATOMIC_RELAXED);
     }
     return v;

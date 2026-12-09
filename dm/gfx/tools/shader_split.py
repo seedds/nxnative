@@ -55,6 +55,7 @@
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
+#   · SER v5 (id Tech 6, DOOM 2016): GLSLC outputs in the renderProg generated/nx/*.sb members of resource containers, raw Deflate streams, the newest index of a family naming each resource's current copy; see ser_jobs
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
 #   · Liquid Engine (Frostpunk): single NVN stages in indexed .dat archives, see liquid_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
@@ -4061,6 +4062,60 @@ def idcl_shaders(path, rel, entries):
     return found
 
 
+def ser_jobs(files, parts=64):
+    """Split SER shader members by decoded size. Unrelated resources are never read."""
+    import ser
+    families, jobs = {}, []
+    for path, rel in files:
+        if os.path.splitext(path)[1].lower() in ser.INDEX_EXTENSIONS: families.setdefault((os.path.dirname(path), ser.family(path)[0]), []).append((path, rel))
+    containers = []
+    for indexes in families.values():   # one family at a time: a damaged index leaves its family's shaders out, the other families go on
+        try:
+            containers += ser.shader_members(indexes, files)
+        except (OSError, ValueError) as error:
+            # the job names the index the error starts with (ser.shader_members); one that names no index of the family (an OSError) is theirs together
+            named = [(p, r) for p, r in indexes if str(error).startswith(p + ':')]
+            jobs += [(p, r, (ser.MAGIC, None, str(error))) for p, r in named or indexes]
+    step = max(1, sum(size for _, _, members in containers for _, _, _, size in members) / parts)
+    for path, rel, members in containers:
+        batch, size = [], 0
+        for member in members:
+            batch.append(member)
+            size += member[3]
+            if size >= step:
+                jobs.append((path, rel, (ser.MAGIC, batch)))
+                batch, size = [], 0
+        if batch:
+            jobs.append((path, rel, (ser.MAGIC, batch)))
+    return jobs
+
+def ser_shaders(path, rel, entries):
+    """Read the shader members of a SER container: stored, or a raw Deflate stream; each an 8-byte header and a GLSLC output.
+    The streams end without Deflate's end-of-stream marker, so zlib's eof stays unset after a complete one: the inflated length is checked against the index, with the read capped one byte above it"""
+    import ser
+    found = []
+    if entries is None: return found
+    with open(path, 'rb') as container:
+        for file, offset, stored, size in entries:
+            label = f'/{rel}#{file}'
+            container.seek(offset)
+            data = container.read(stored)
+            if len(data) != stored:
+                red(f'{label}: truncated shader member'); continue
+            if stored != size:
+                dec = zlib.decompressobj(-15)
+                try: data = dec.decompress(data, size + 1)
+                except zlib.error as error: red(f'{label}: invalid Deflate stream ({error})'); continue
+                if len(data) != size:
+                    red(f'{label}: the Deflate stream does not inflate to the {size} bytes the index says'); continue
+            if len(data) < ser.PROGRAM_SIZE:
+                red(f'{label}: truncated program header'); continue
+            if struct.unpack_from('>I', data, 4)[0] != len(data) - ser.PROGRAM_SIZE:
+                red(f'{label}: program header size does not match the member'); continue
+            found.extend(glslc_shaders(data[ser.PROGRAM_SIZE:], label))
+    return found
+
+
 FORGE, FORGE_DATA, ANVIL_CODE = b'scimitar\0', bytes.fromhex('33aafb5799fa0410'), b'GPUCODEONLY\0'
 ANVIL_FORGE = 'Anvil forge'
 
@@ -6451,7 +6506,7 @@ def ktgl_databin_shaders(path, label):
 
 
 def scan_file_in(args):
-    import idcl, iga, kpka
+    import idcl, iga, kpka, ser
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext.lower() == '.drp':
@@ -6629,6 +6684,11 @@ def scan_file_in(args):
         if args[2][1] is None:
             red(args[2][2])
         found = idcl_shaders(path, rel, args[2][1])
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == ser.MAGIC:
+        if args[2][1] is None:
+            red(args[2][2])
+        found = ser_shaders(path, rel, args[2][1])
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == ANVIL_FORGE:   # files of a Ubisoft Anvil / Scimitar forge (forge_jobs)
         if args[2][1] is None: red(args[2][2])
@@ -6993,12 +7053,13 @@ def diesel_jobs(files):
 
 
 def plan_jobs(files, heads, romfs_v, main_v):
-    import idcl, kpka
+    import idcl, kpka, ser
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
     liquid_files = {p[:-4] + ext for p, _, _ in liquid for ext in ('.idx', '.str', '.dat')}
     vc_work, vc_stores = vc_jobs(files, heads)
     idcl_files = [(p, r) for p, r in files if heads[p] == idcl.MAGIC]
-    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] != idcl.MAGIC]
+    ser_files = [(p, r) for p, r in files if heads[p][:len(ser.MAGIC)] == ser.MAGIC]
+    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] != idcl.MAGIC and heads[p][:len(ser.MAGIC)] != ser.MAGIC]
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
     big = liquid + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
@@ -7031,7 +7092,7 @@ def plan_jobs(files, heads, romfs_v, main_v):
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
+    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files) + ser_jobs(ser_files)
     files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
     return big, files
 

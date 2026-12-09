@@ -35,6 +35,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_idcl.py` covers both header layouts, RomFS image input, odd string reference indices, raw and compressed members, paired stages, and malformed ranges. The game notes record the archive and shader counts.
 - **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md), [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md).
 
+### id Tech render programs in SER containers
+
+- **Symptom:** the shader split finds no shaders and reports that the game keeps them in a form it does not read. The game reaches its first `nvnProgramSetShaders` and the host stops for want of the shader map.
+- **Cause:** DOOM (2016) keeps its render programs in id Tech 6's SER version 5 resource containers. An index (`.index`, or a patch's `.pindex`) lists resources with the container holding each copy (`gameresources.resources`, `.patch`, `_002.patch`, `_003.patch`): a big-endian count at +0x20, then entries up to the end of the file, each a resource id, three little-endian length-prefixed strings (type, name, file), an offset, a size, a stored size, flags and the container's number. The newest index of a family is the game's list: the base index still lists 812 shader members of the game's first version that the newest one no longer has, and the newest one lists 263 members twice, at two offsets with the same bytes. A shader member is a `renderProg` file `generated/nx/*.sb`: a raw Deflate stream without the end-of-stream marker, behind an 8-byte header, holding a GLSLC output of one, two or three stages. `master.index` is a list of index names, not an index.
+- **Fix:** `ser.py` reads each family's newest index and lists its shader members once each. `ser_jobs` keeps every SER file from the loose scan (the two largest containers are 4.5 GB and 3.7 GB) and queues the members per container, in batches by decoded size. `ser_shaders` inflates a member to the length the index names, capped one byte above it, without asking zlib for the end of the stream, and hands the GLSLC output to the reader the IDCL members use.
+- **Check:** `test_split_ser.py` builds a family of three generations beside an index list: the newest copy of each member, a member only an older generation lists, stored and flushed Deflate members, a packed RomFS image, damage reported by its index, cut and over-long streams, and the command line.
+- **Found on:** DOOM (2016) (`0100416004C00000`, update 1.4; its profile and note are in a PR of their own): 1,015 members of 752 render programs give 863 shaders, and the 52 programs its title screen sets are among them.
+
 ### Super Evil Megacorp PAK2 shader resources
 
 - **Symptom:** the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`.

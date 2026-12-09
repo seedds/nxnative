@@ -141,17 +141,20 @@ _shape_anchor = (
     '31018052f4feff17')
 
 # Per-view Vert+ helper for sead::PerspectiveProjection (x8 = proj, x16 = state; x9..x12, x17, s0..s5, nzcv free).
-# Keeps 64 move-to-front LRU slots of {u64 view, f32 fovy, f32 tan} packed from state +0x400 (MRU) to +0x7ff (LRU);
-# first zero view ends the populated prefix. Steady-state hits at slot 0 return with zero writes; evictions drop slot 63.
+# Serialized by a leaf ARMv8.0 spinlock (ldaxr/stlxr + yield, stlr wzr on exit) at state +0x3fc because camera update
+# and device proj run concurrently across main and worker threads. Keeps 64 move-to-front LRU slots of
+# {u64 view, f32 fovy, f32 tan} packed from state +0x400 (MRU) to +0x7ff (LRU); first zero view ends the populated
+# prefix. Steady-state hits at slot 0 return with zero table writes; evictions drop slot 63.
 proj_apply_body = (
-    0xbd40b105, 0xbd405a00, 0xbd00b100, 0xbd406200, 0x1e202008, 0x54000ded,                           # s5 = old aspect; aspect = r; tol <= 0 (Hor-): ret
-    0xbd40a103, 0xbd40ad04, 0x1e202088, 0x54000d6d,                                                   # s3 = fovy, s4 = tan; tan <= 0 or NaN: ret
+    0x910ff20a, 0x5280002c, 0x885ffd49, 0x35000069, 0x8809fd4c, 0x34000069, 0xd503203f, 0x17fffffb,   # acquire spinlock at state +0x3fc (ldaxr/stlxr + yield)
+    0xbd40b105, 0xbd405a00, 0xbd00b100, 0xbd406200, 0x1e202008, 0x54000ded,                           # s5 = old aspect; aspect = r; tol <= 0 (Hor-): unlock & ret
+    0xbd40a103, 0xbd40ad04, 0x1e202088, 0x54000d6d,                                                   # s3 = fovy, s4 = tan; tan <= 0 or NaN: unlock & ret
     0x9110020a, 0x9120020c, 0xaa0a03eb,                                                               # x10 = state+0x400 (MRU), x12 = state+0x800, x11 = x10
     0xf9400169, 0xeb08013f, 0x54000140, 0xb40000a9, 0x9100416b, 0xeb0c017f, 0x54ffff41, 0xd100418b,   # find view == x8 (hit), view == 0 (miss), or evict slot[63]
-    0xbd405a01, 0x1e2120a0, 0x54000ba0, 0x1400000f,                                                   # miss: old aspect == r -> untracked view, leave alone; else promote
+    0xbd405a01, 0x1e2120a0, 0x54000ba0, 0x1400000f,                                                   # miss: old aspect == r -> untracked view, unlock & ret; else promote
     0x2d410961, 0x1e232020, 0x54000060, 0x1e242040, 0x54000141,                                       # hit: check own slot's (fovy, tan) first; changed -> promote & widen
-    0xeb0a017f, 0x54000aa0,                                                                           # steady state at slot[0] (MRU): zero-write fast return
-    0xa9ff4569, 0xa9014569, 0xeb0a017f, 0x54ffffa1, 0xf9000148, 0x2d010941, 0xd65f03c0,               # steady state at slot[i>0]: shift [0..i-1] -> [1..i], write MRU, ret
+    0xeb0a017f, 0x54000aa0,                                                                           # steady state at slot[0] (MRU): zero-write fast unlock & ret
+    0xa9ff4569, 0xa9014569, 0xeb0a017f, 0x54ffffa1, 0xf9000148, 0x2d010941, 0x1400004e,               # steady state at slot[i>0]: shift [0..i-1] -> [1..i], write MRU, unlock & ret
     0xeb0a017f, 0x540000a0, 0xa9ff4569, 0xa9014569, 0xeb0a017f, 0x54ffffa1, 0xf9000148,               # promote into slot[0]: shift [0..x11-16], slot[0].view = x8
     0x9100414b, 0xeb0c017f, 0x54000140, 0xf9400169, 0xb4000109,                                       # scan populated slot[1..63] (stop on view == 0) for copied angle
     0x2d410961, 0x1e232020, 0x540007c0, 0x1e242040, 0x54000780, 0x9100416b, 0x17fffff6,               # match fovy or tan -> record in slot[0] without double-widening
@@ -164,7 +167,8 @@ proj_apply_body = (
     0x1e200801, 0x529e1a31, 0x72a7b491, 0x1e270223, 0x528370b1, 0x72b7c1d1, 0x1e270224, 0x1f011063,   # odd degree-7 minimax polynomial in z = x^2
     0x52924bf1, 0x72a7c991, 0x1e270224, 0x1f011063, 0x52954551, 0x72b7d551, 0x1e270224, 0x1f011063,
     0x1e210863, 0x1f000063, 0x1e232842, 0x1e222842, 0xbd00a102,                                       # fovy' = 2 * atan(tan'); str fovy', [x8, #0xa0]
-    0xbd40a103, 0xbd40ad04, 0x2d011143, 0xd65f03c0)                                                   # record (fovy', tan') in slot[0] + 8; ret
+    0xbd40a103, 0xbd40ad04, 0x2d011143,                                                               # record (fovy', tan') in slot[0] + 8
+    0x910ff20a, 0x889ffd5f, 0xd65f03c0)                                                               # release spinlock at state +0x3fc (stlr wzr); ret
 
 screen_shape_functions = {
     'graphics init': {'size': 0x570, 'fingerprints': ['f2c5558922a471ab585d374cc9293013d48da1562d43169367efdc8ea90a3fe8']},   # main+0x1202ce0
@@ -276,11 +280,12 @@ def screen_shape(ctx):
     #   +0xa8 = 1 / sqrt(1 + tan'^2), +0xa4 = tan' * cos', and +0xa0 = 2 * atan(tan') (Cephes single-precision range reduction +
     #   degree-7 odd minimax polynomial, < 1e-7 rad error).
     # - Whether a view is widened already is kept per view in a 64-slot move-to-front LRU table at state +0x400..+0x7ff of
-    #   {view, fovy, tan} as the helper last left them (populated entries packed from slot 0 upward, ending at view == 0).
-    #   A steady-state hit checks its own slot first (zero writes when already MRU); an angle change (sead's setFovy writes
-    #   fovy/sin/cos/tan, not the aspect) promotes the view and widens it unless another populated slot holds that widened fovy
-    #   or tan (copied widened angle). Active views stay hot so transient projections evict only the LRU tail (slot 63).
-    #   A view at r without a slot is left alone.
+    #   {view, fovy, tan} as the helper last left them (populated entries packed from slot 0 upward, ending at view == 0),
+    #   serialized by a leaf ARMv8.0 spinlock at state +0x3fc (camera update and device proj run across main and worker threads;
+    #   issue #3827). A steady-state hit checks its own slot first (zero table writes when already MRU); an angle change (sead's
+    #   setFovy writes fovy/sin/cos/tan, not the aspect) promotes the view and widens it unless another populated slot holds
+    #   that widened fovy or tan (copied widened angle). Active views stay hot so transient projections evict only the LRU tail
+    #   (slot 63). A view at r without a slot is left alone.
     #   The earlier guard keyed on aspect != 16:9 and a 64-entry ring of fovy values shared by all views: an angle set again
     #   after the aspect had become r was drawn unwidened (11% narrower at 16:10), and a widened angle evicted from the ring by
     #   other views' updates was widened twice, so the 3D view jumped between the two at random.

@@ -298,6 +298,19 @@ class IoStore(unittest.TestCase):
         rec, ctl, code = self.sage()
         self.assertEqual(uepak.sage_record(rec), ('Global/FShader/0:/Engine/Private/X.usf|MainPS', ctl, code))
 
+    def test_lz4_shader_archive_accepts_switch_2_records(self):
+        import lz4.block
+
+        record, _, _ = self.sage()
+        compressed = lz4.block.compress(record, store_size=False)
+        archive = {'code': 0, 'shaders': [(0, len(compressed), len(record), 3)]}
+        self.assertEqual(uepak.lz4_shaders(compressed, archive), [record])
+
+        other = b'not a shader' * 40
+        compressed = lz4.block.compress(other, store_size=False)
+        archive = {'code': 0, 'shaders': [(0, len(compressed), len(other), 3)]}
+        self.assertIsNone(uepak.lz4_shaders(compressed, archive))
+
     def test_a_record_whose_lengths_disagree_is_refused(self):
         rec, ctl, code = self.sage()
         self.assertIsNone(uepak.sage_record(rec.replace(struct.pack('<I', len(code)) + code, struct.pack('<I', len(code) + 4) + code, 1)))
@@ -319,6 +332,24 @@ class IoStore(unittest.TestCase):
         with patch.object(ss, 'nvn2_stage', return_value='ms'), patch.object(ss, 'check', return_value=None):
             self.assertEqual(ss.ue_shaders(self.decoded_archive([(rec, 1)]), 'A')[0][1], 'ms')   # UE 5's 1 is mesh, UE 4's hull
         with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(b'neither' * 20, 3)]), 'A')
+
+    def test_lslg_ray_hit_group_keeps_both_modules(self):
+        codes = (b'\x11' * 16, b'\x22' * 32)
+        controls = []
+        for code in codes:
+            ctl = bytearray(0x68 + 8 + 16)
+            ctl[:8] = uepak.CTL_NVN2
+            ctl[0x56] = 8
+            struct.pack_into('<III', ctl, 0x5c, 8, 0x68, len(code))
+            controls.append(bytes(ctl))
+        code_blob, control_blob = b''.join(codes), b''.join(controls)
+        record = (b'LSLGS1\0\0' + struct.pack('<I', len(code_blob)) + code_blob
+                  + struct.pack('<I', len(control_blob)) + control_blob)
+        with patch.object(ss, 'check', return_value=None):
+            expected = [(f'A#UE0#RT{i}', 'rt', ctl, code) for i, (ctl, code) in enumerate(zip(controls, codes))]
+            self.assertEqual(ss.ue_shaders(self.decoded_archive([(record, 8)]), 'A'), expected)
+            with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(record, 6)]), 'A')
+        self.assertIsNone(uepak.lslg_rt_records(record[:-1]))
 
     def untagged(self, code=ss.GFX_MAGIC + bytes(0x3c)):
         """Unreal 4.27 Switch shaders without the 'LSLG' + stage tag: the same layout from its header on (code length, code, control length, control, tail)"""

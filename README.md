@@ -25,6 +25,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
+- [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md) — title and Mt. Kafuku Summit tested
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
@@ -37,7 +38,9 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md) — opening tested
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
+- [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md) — opening tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
+- [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md) — opening tested
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md) — prologue tested
 - [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)

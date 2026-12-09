@@ -1,4 +1,4 @@
-"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, PRAGMATA's (block table, 0x110-byte SDF entries) and Resident Evil 4's (0x60-byte stage record headers)."""
+"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18) and Resident Evil 4's (0x60-byte stage record headers)."""
 from pathlib import Path
 import re
 import struct
@@ -20,7 +20,7 @@ def nvn2(stage_byte, sph_type):
 
 
 def sdf(layout, stages):
-    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (PRAGMATA) or 2 (Resident Evil 4)"""
+    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA) or 3 (Resident Evil 4)"""
     base, size, lens, at = kpka.SDF_LAYOUTS[layout]
     head = b'SDF\0' + struct.pack('<HH', 1, 1) + bytes(base - 8)
     body, offs, o = b'', [0] * 6, base + size
@@ -33,20 +33,21 @@ def sdf(layout, stages):
 
 class SdfTests(unittest.TestCase):
     def test_every_layout(self):
-        vs, ps = nvn2(0, 1), nvn2(0, 5)
+        vs, ps, cs = nvn2(0, 1), nvn2(0, 5), nvn2(5, 0)
         for layout in range(len(kpka.SDF_LAYOUTS)):
             with self.subTest(layout=layout):
                 got = kpka.sdf_shaders(sdf(layout, {0: vs, 4: ps}), 'x')
                 self.assertEqual([(st, c, k) for _, st, c, k in got], [('vs', *vs), ('ps', *ps)])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {0: vs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
+                self.assertEqual(kpka.sdf_layout(sdf(layout, {5: cs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
 
     def test_mesh_shader_in_the_hull_slot(self):   # PRAGMATA keeps mesh shaders in the hull slot
-        got = kpka.sdf_shaders(sdf(1, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')
+        got = kpka.sdf_shaders(sdf(2, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')
         self.assertEqual([st for _, st, _, _ in got], ['ms', 'ps'])
 
     def test_wrong_slot_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, r'the stage \(ps\) does not match'):
-            kpka.sdf_shaders(sdf(1, {0: nvn2(0, 5)}), 'x')
+            kpka.sdf_shaders(sdf(2, {5: nvn2(0, 5)}), 'x')
 
 
 class OcioTests(unittest.TestCase):

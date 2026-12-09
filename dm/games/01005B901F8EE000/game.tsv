@@ -1,0 +1,29 @@
+# LEGO Voyagers (Switch update 1.1.0, v262144). Unity 2022.3.52f1 IL2CPP, FMOD, SDK 18.3.2, NVN.
+title_id	01005B901F8EE000
+program_id	01005B901F8EE000
+name	LEGO® Voyagers
+ipa	LegoVoyagers.ipa
+app_category	public.app-category.games
+
+build	v262144	1.1.0	main=2ac5d7d991da9a6f3614a3ecb8236469	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v262144
+shader_versions	v262144
+
+# subsdk0 is NintendoSDK_movie; the game also loads five NROs from RomFS.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets3.assets.resS
+zip_store	.assets:.bank:.dat:.nro:.nrs:.png:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity and kitt_support (nro4) reserve their own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity and kitt_support in the 4.375 GiB unentitled iOS alias layout.
+stdalloc_cap	0x40000000
+
+# The game sets NVN depth to near zero. Build the offline pipeline bases in that mode.
+depth_mode	zero
+shader_groups	/Data/=data /.nrr/=nrr /nro/=nro /.nrs/=nrs
+shader_note	LEGO® Voyagers shaders

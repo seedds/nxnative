@@ -3806,10 +3806,26 @@ def raw_shaders(d, label, known=()):
         size, _, first, _ = glslc_layout(d, m.start())
         if (0 if first == 0xa8 else 0x760) < size <= len(d) - m.start(): skip.append((m.start(), m.start() + size))
     for m in re.finditer(b'BNSH\0\0\0\0', d): skip.append((m.start(), m.start() + struct.unpack_from('<I', d, m.start() + 0x1c)[0]))
-    ctls = [c for m in re.finditer(re.escape(CTL_MAGIC), d) if (c := m.start()) + 0x708 <= len(d) and not any(a <= c < b for a, b in skip)
-            and (not c & 3 or adjacent(c) is not None or adjacent_shader(d, c, start=c) is not None)
-            and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known]
-    if not ctls: return []
+    out, ctls = [], []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if any(a <= c < b for a, b in skip): continue
+        if nvn2_ctl(d[c:c + NVN2_KEY_CTL]):
+            # Creation Engine also embeds individual NVN2 payloads in main. The
+            # four FXP range words immediately precede the control, at any alignment.
+            if c < 16: continue
+            cn, kn = struct.unpack_from('<I16xI', d, c + 0x30)
+            if cn < NVN2_KEY_CTL or not kn or c + cn + kn > len(d): continue
+            if struct.unpack_from('<4I', d, c - 16) != (16, cn, 16 + cn, kn): continue
+            ctl, code = d[c:c + cn], d[c + cn:c + cn + kn]
+            st = glslc_stage(ctl, code)
+            if st and ctl not in known and not check(label, st, ctl, code):
+                out.append((f'{label}#RAW@{c:#x}', st, ctl, code))
+            continue
+        if (c + 0x708 <= len(d) and (not c & 3 or adjacent(c) is not None or adjacent_shader(d, c, start=c) is not None)
+                and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known):
+            ctls.append(c)
+    if not ctls: return out
     rel, code_of, cset = rel_targets(d), {}, set(ctls)
     for s, c in rel.items():
         if c not in cset or c in code_of: continue
@@ -3822,7 +3838,7 @@ def raw_shaders(d, label, known=()):
                 code_of[c] = k
     built = adrp_targets(d, min(ctls) - 0x100000, max(ctls) + 0x100000) if any(c not in code_of for c in ctls) else {}
     targets = set(rel.values())
-    out, prev_end = [], 0
+    prev_end = 0
     for c in ctls:
         nctl, n = struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]
         r = c - n - 0x14   # a SHAD record's start (shad_record), when this control section ends one
@@ -5794,6 +5810,7 @@ def hvp_shaders(path, label):
 
 
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
+UE_RT_TAG = {b'S3': 6, b'S2': 7, b'S1': 8}   # ray generation, miss, and hit group
 def main_imports(img):   # the names main imports (its dynamic symbols)
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../tools')); import nso_syms
     return {s for s, defined, _ in nso_syms.dynsyms(img) if not defined}
@@ -5811,11 +5828,22 @@ def ue_shaders(d, label):
     SP pixel, SC compute), checked against the archive entry's frequency. The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs).
     Unreal Engine 5.6 for the Switch 2 (Orbitals: SF_GLSL_SWITCH2 / SP_GLSL_SWITCH2) keeps NVN2 records with no LSLG in the archives, as 5.4's cooked packages do (uepak.sage_record): the stage is
     then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain.
+    LSLG ray shaders for NVN2 can pack multiple modules into one archive entry. Each module is keyed and validated independently.
     Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering."""
     a, out = uepak.archive(d), []
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
+        rt_frequency = UE_RT_TAG.get(s[4:6]) if s.startswith(b'LSLG') else None
+        if rt_frequency is not None:
+            if rt_frequency != fr: red(f'{label}: shader {i} has ray tag {s[4:6]!r} but frequency {fr}')
+            modules = uepak.lslg_rt_records(s)
+            if modules is None: red(f'{label}: shader {i} has invalid LSLG ray module ranges')
+            for j, (ctl, code) in enumerate(modules):
+                where = f'{label}#UE{i}#RT{j}'
+                if why := check(where, 'rt', ctl, code): red(f'{where}: {why}')
+                out.append((where, 'rt', ctl, code))
+            continue
         rec = uepak.lslg(s)
         if rec:
             tag, ctl, code = rec; st = UE_TAG.get(tag)
@@ -6099,7 +6127,8 @@ FXP_RECORD = 0x11223344
 
 def fxp_shaders(d, label):
     """Creation Engine Switch shader packs. Groups have one compute count, or vertex and pixel counts followed by each stage's records in order.
-    Each record starts with a marker, body length and permutation key, followed by stage-specific metadata and a body with control/code offsets and lengths."""
+    Each record starts with a marker, body length and permutation key, followed by stage-specific metadata and a body with control/code offsets and lengths.
+    Switch 2 keeps the same record framing with an NVN2 control section instead of the longer NVN1 section."""
     out, at = [], 0
     while at < len(d):
         count, next_word = field(d, '<II', at, label)
@@ -6116,10 +6145,14 @@ def fxp_shaders(d, label):
                 if magic != FXP_RECORD: red(f'{where}: invalid shader record marker')
                 body = span(d, at + header, length, where)
                 co, cn, ko, kn = field(body, '<4I', 0, where)
-                if co != 16 or cn < 0x760 or ko != co + cn or not kn or ko + kn != len(body):
+                if co != 16 or ko != co + cn or not kn or ko + kn != len(body):
                     red(f'{where}: inconsistent control and code ranges')
                 ctl, code = body[co:ko], body[ko:]
-                if field(ctl, '<I', 0x20, where)[0] != cn or glslc_stage(ctl, code) != stage:
+                nvn2 = nvn2_ctl(ctl)
+                if not nvn2 and cn < 0x760:
+                    red(f'{where}: NVN1 control section is too short')
+                length_at = 0x30 if nvn2 else 0x20
+                if field(ctl, '<I', length_at, where)[0] != cn or glslc_stage(ctl, code) != stage:
                     red(f'{where}: control length or stage disagrees with the record')
                 if why := check(where, stage, ctl, code): red(f'{where}: {why}')
                 out.append((where, stage, ctl, code))
@@ -6138,8 +6171,10 @@ def bsa_shaders(path, label):
         if index < 36 or names_at + names_size > size: red(f'{label}: BSA index outside the archive')
         f.seek(index)
         index_data = f.read(names_at + names_size - index)
-        names = index_data[names_at - index:].split(b'\0')
-        if len(names) != nfiles + 1 or names[-1]: red(f'{label}: invalid BSA filename table')
+        # The declared filename table can include zero padding after its last name.
+        *names, padding = index_data[names_at - index:].split(b'\0', nfiles)
+        if len(names) != nfiles or not all(names) or padding.strip(b'\0'):
+            red(f'{label}: invalid BSA filename table')
         files, out = 0, []
         for _, count, offset in struct.iter_unpack('<QI4xQ', index_data[:dirs_end - index]):
             folder = offset - names_size - index
@@ -7026,7 +7061,8 @@ def main():
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
-        found += raw_shaders(img, 'main' + ('@' + tag if tag else ''), {c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})   # compared at their own length, as raw_shaders reads them
+        found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
+                             {c if nvn2_ctl(c) else c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})
         # NROs the game decodes at run time (Mario Tennis Fever: main is a boot stub, and the real code's data holds 11 shaders the game draws its UI and sky with): scanned like main, as no RomFS file holds them
         if not i:
             for n in boot_nros():

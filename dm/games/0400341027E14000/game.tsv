@@ -1,0 +1,31 @@
+# Stellar Blade Complete Edition (Switch 2, base v0)
+# Unreal Engine 4.26.2, SDK 21.4.0 (Ounce), NVN2, Bink 2. Format: see dm/games/README.md.
+
+title_id	0400341027E14000
+program_id	0400341027E14000
+name	Stellar Blade Complete Edition
+ipa	StellarBladeCompleteEdition.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+# The NUP has no display-version metadata. The title screen shows 1.0.0.
+build	v0	1.0.0	main=7dd1a600b0d3d1a623d1f77c44eb8f25	subsdk2=c4bbc9e0ef506043dd933b3c540cafe3	sdk=7a68b13d88183767fb9c7babffe89f3d
+package	v0
+shader_versions	v0
+
+# The host supplies the DLSS and libc interfaces needed from the other two subsdks.
+modules	main subsdk2 sdk
+romfs_marker	SB/Content/Paks/pakchunk0-Sage.ucas
+zip_store	.bk2:.pak:.png:.ucas:.utoc:.metallib
+
+# The Mac opens a 128 GiB alias region. The 4.375 GiB iPhone-sized layout aborts on the 62 GiB Unreal reservation.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# The boot calls nvnDeviceSetDepthMode with near = 0.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	0400341027E14000 shaders

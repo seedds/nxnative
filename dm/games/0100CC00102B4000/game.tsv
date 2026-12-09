@@ -31,6 +31,8 @@ sys_resource	0x5000000
 # ---- Graphics ----
 # The game calls nvnDeviceSetDepthMode with near = 0.
 depth_mode	zero
+# Use the Unreal frame-rate and present-interval variables found by name.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	GlobalShaderCache=global #Engine/=engine #Base/=game

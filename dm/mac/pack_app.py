@@ -429,12 +429,13 @@ def runtime_sources():
     sys.path.insert(0, str(tools))
     import dmsh_chain
     files = {(gfx / name).resolve() for name in dmsh_chain.FILES}
+    files.update(p.resolve() for p in dmsh_chain.xlate_source_files(gfx))
     files.update(tools.glob('dmsh_*.py'))
     files.update(tools / name for name in ('shader_regressions.py', 'tool_lock.py', 'uepak.py',
                                            'spirv_cross_bin/spirv-cross', 'spirv_cross_bin/LICENSE',
                                            'dmsh_xlate_bin/dmsh_xlate'))
     files.update(p for p in (tools / 'spirv_cross_bin/LICENSES').iterdir() if p.is_file())
-    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
+    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
                                                           'shader_cache.py', 'shader_lib.py'))
     files.update(HERE.parent / 'games' / name for name in ('game.py', 'profile_guess.py'))
     files.add(HERE.parent / 'third_party/ryujinx/LICENSE.txt')

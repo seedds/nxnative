@@ -537,15 +537,15 @@ def decoded_archive(b, raws):
     return head + bytes(ents) + b[tail_at:a['code']] + b''.join(raws)
 
 def lz4_shaders(b, a):
-    """Every shader of an archive decoded as an LZ4 block (Unreal Engine 4.26 and later compress shaders with LZ4 unless the project picks another format: DRAGON QUEST VII Reimagined's
-    64,949), or None when one of the compressed ones is no LZ4 block that decodes to its raw size as an LSLG record (Octopath Traveler 0's Oodle: the game's own decoder is needed)"""
+    """Decode an LZ4 shader archive after checking that each compressed record expands to its declared size as LSLG or as a Switch 2 Sage record.
+    Return None for archives that need the game's Oodle decoder, such as OCTOPATH TRAVELER 0's."""
     out = []
     for off, size, raw, _ in a['shaders']:
         c = b[a['code'] + off:a['code'] + off + size]
         if size == raw: out.append(c); continue
         try: d = lz4_block(c, raw)
         except ValueError: return None
-        if d[:4] != b'LSLG': return None
+        if not d.startswith(b'LSLG') and sage_record(d) is None: return None
         out.append(d)
     return out
 
@@ -906,6 +906,32 @@ def lslg(s):
     sections = _maxwell_sections(s, s.find(CTL_MAGIC))
     if sections is None: return None
     return s[4:6].decode('latin1'), *sections
+
+def lslg_rt_records(s):
+    """Read the sequential code areas and control sections in an Unreal LSLG ray shader.
+
+    A hit group can contain two modules. Each RT control section ends with 16 bytes after its metadata.
+    """
+    first = s.find(CTL_NVN2)
+    if first < 8: return None
+    end = first + struct.unpack_from('<I', s, first - 4)[0]
+    if end > len(s): return None
+    controls, pos = [], first
+    while pos < end:
+        if end - pos < 0x68 or s[pos:pos + 8] != CTL_NVN2 or s[pos + 0x56] != 8: return None
+        nmeta, pmeta, ncode = struct.unpack_from('<III', s, pos + 0x5c)
+        limit = pos + pmeta + nmeta + 16
+        if pmeta < 0x68 or not nmeta or not ncode or limit > end: return None
+        controls.append((s[pos:limit], ncode))
+        pos = limit
+    total = sum(n for _, n in controls)
+    pos = first - 4 - total
+    if not controls or pos < 4 or struct.unpack_from('<I', s, pos - 4)[0] != total: return None
+    records = []
+    for ctl, ncode in controls:
+        records.append((ctl, s[pos:pos + ncode]))
+        pos += ncode
+    return records
 
 def raw_record(s):
     """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.

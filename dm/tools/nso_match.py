@@ -226,8 +226,8 @@ class Image:
         return start
 
     def match(self, rule, *, fps_60=False):
-        validate(rule)
         fps_60 = fps_60 or bool(rule.get('fps_60'))
+        validate(rule, position_independent=fps_60)
         if 'calls' in rule:
             callers = self.callers(rule['calls'])
             if len(callers) != 1:
@@ -519,7 +519,9 @@ def _validate_cuts(cuts, size, *, position_independent=False):
         if not isinstance(delta, int) or not isinstance(old, str) or not isinstance(new, str) or not isinstance(reason, str):
             raise ValueError('invalid function-relative cut')
         ob, nb = bytes.fromhex(old), bytes.fromhex(new)
-        if (not reason or len(ob) != len(nb) or not ob or len(ob) % 4 or delta % 4
+        # Runtime-selectable cuts run both sequences in a trampoline. Only in-place cuts need equal lengths.
+        if (not reason or not ob or not nb or len(ob) % 4 or len(nb) % 4 or delta % 4
+                or (not position_independent and len(ob) != len(nb))
                 or not 0 <= delta <= size - len(ob)): raise ValueError('invalid function-relative cut')
         span = set(range(delta, delta + len(ob)))
         if used & span: raise ValueError('overlapping cuts')

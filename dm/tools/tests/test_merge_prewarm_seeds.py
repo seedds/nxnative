@@ -83,8 +83,8 @@ class ImportSeeds(unittest.TestCase):
         self.env['DM_GAMES_DIR'] = str(root)
         return profile
 
-    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False, filtered=True):
-        lines = ('# prewarm-filtered-v1', *rows) if filtered else rows
+    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False, filtered=True, header='# prewarm-filtered-v2'):
+        lines = (header, *rows) if filtered else rows
         data = ('\n'.join(lines) + '\n').encode()
         digest = '0' * 64 if corrupt else hashlib.sha256(data).hexdigest()
         path = self.inbox / f'{title}--{version}--{digest}.tsv'
@@ -118,11 +118,11 @@ class ImportSeeds(unittest.TestCase):
                     f'G\t{VERTEX[:-2]}\t{"0" * 16}', 'R\t00',
                     version='1.0.1')
         self.upload(f'S\t{VERTEX}\t0', corrupt=True)
-        self.upload(compute, title='0100000000000001')
+        self.upload(compute, title='0100000000000800')
         preview = self.run_import().stdout
         for expected in ('2 added', '2 duplicate', '2 ignored S', 'invalid pipeline', '2 missing shader',
                          'stage mismatch', 'no matching version map', 'SHA-256 mismatch',
-                         'no repository profile', 'Preview'):
+                         'invalid application title ID', 'Preview'):
             self.assertIn(expected, preview)
         self.assertEqual(self.read_manifest(), self.original)
         self.run_import('--apply')
@@ -344,12 +344,23 @@ class ImportSeeds(unittest.TestCase):
         unfiltered = self.upload(f'C\t{COMPUTE}', filtered=False)
         empty_filtered = self.upload()
         applied = self.run_import('--apply').stdout
-        self.assertIn('expected filtered inbox header (# prewarm-filtered-v1)', applied)
+        self.assertIn('expected filtered inbox header (# prewarm-filtered-v1 or # prewarm-filtered-v2)', applied)
         self.assertIn('empty filtered inbox capture', applied)
         self.assertIn('No manifest updates.', applied)
         self.assertTrue(unfiltered.is_file())
         self.assertTrue(empty_filtered.is_file())
         self.assertEqual(self.read_manifest(), self.original)
+
+    def test_v1_and_v2_filtered_captures_both_import(self):
+        v1 = self.upload(f'C\t{COMPUTE}', header='# prewarm-filtered-v1')
+        render = f'R\t{key(SECOND_VERTEX)}'
+        v2 = self.upload(render, header='# prewarm-filtered-v2')
+        self.run_import('--apply')
+        self.assertFalse(v1.exists())
+        self.assertFalse(v2.exists())
+        manifest = self.read_manifest()
+        self.assertIn(f'C\t{COMPUTE}\n', manifest)
+        self.assertIn(f'{render}\n', manifest)
 
     def test_without_shader_map_imports_filtered_capture_and_rejects_sw2_mesh_on_sw1(self):
         self.manifest.with_name('shader_map.tsv').unlink()
@@ -564,3 +575,89 @@ class ImportSeeds(unittest.TestCase):
         self.assertIn('pre-receive hook declined', result.stderr)
         self.assertIn(seed, self.read_manifest())
         self.assertTrue(capture.is_file())
+
+    def test_imports_and_pushes_manifest_only_folder_for_game_without_profile(self):
+        bare = self.init_origin()
+        sw1_title = '0100000000000002'
+        sw2_title = '0400000000000002'
+        seed = f'C\t{COMPUTE}'
+        mesh = f'M\t{TASK}\t{key(MESH, 4)}'
+
+        sw1_capture = self.upload(seed, title=sw1_title)
+        sw1_bad_mesh = self.upload(mesh, title=sw1_title)
+        bad_update = self.upload(seed, title='0100000000000800')
+        bad_dlc = self.upload(seed, title='0100000000001000')
+        bad_prefix = self.upload(seed, title='0200000000000000')
+
+        preview = self.run_import().stdout
+        self.assertIn('no shader map available, client-filtered format check only', preview)
+        self.assertIn('1 stage mismatch', preview)
+        self.assertIn('invalid application title ID', preview)
+        self.assertFalse((self.repo / 'dm/games' / sw1_title).exists())
+
+        pushed = self.run_import('--push').stdout
+        self.assertIn(f'{sw1_title}: 1 new rows (1 C)', pushed)
+        self.assertIn('Deleted 1 inbox capture(s).', pushed)
+        self.assertFalse(sw1_capture.exists())
+        self.assertTrue(sw1_bad_mesh.is_file())
+        self.assertTrue(bad_update.is_file())
+        self.assertTrue(bad_dlc.is_file())
+        self.assertTrue(bad_prefix.is_file())
+
+        sw1_dir = self.repo / 'dm/games' / sw1_title
+        sw1_manifest = sw1_dir / 'pso_manifest.tsv.gz'
+        self.assertEqual([p.name for p in sw1_dir.iterdir()], ['pso_manifest.tsv.gz'])
+        self.assertIn(seed + '\n', self.read_manifest(sw1_manifest))
+        self.assertEqual(self.git('log', '-1', '--format=%s'), f'game/{sw1_title}: add prewarm seeds')
+        self.assertEqual(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines(),
+                         [sw1_manifest.relative_to(self.repo).as_posix()])
+        self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=bare), self.git('rev-parse', 'HEAD'))
+
+        # Switch 2 title without a profile accepts M rows and appends on subsequent runs.
+        sw2_capture = self.upload(mesh, title=sw2_title)
+        sw1_second = self.upload(f'R\t{key(VERTEX)}', title=sw1_title, version='1.0.1')
+        self.run_import('--push')
+        self.assertFalse(sw2_capture.exists())
+        self.assertFalse(sw1_second.exists())
+        sw2_manifest = self.repo / 'dm/games' / sw2_title / 'pso_manifest.tsv.gz'
+        self.assertEqual([p.name for p in sw2_manifest.parent.iterdir()], ['pso_manifest.tsv.gz'])
+        self.assertIn(mesh + '\n', self.read_manifest(sw2_manifest))
+        self.assertIn(f'R\t{key(VERTEX)}\n', self.read_manifest(sw1_manifest))
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'tools/prewarm: import inbox seed lists')
+
+    def test_manifest_only_folder_uses_local_shader_map_and_prunes(self):
+        unprofiled = '0100000000000003'
+        games_dir = self.root / 'builds'
+        local = games_dir / f'Unprofiled [{unprofiled}]' / f'{unprofiled}_build' / 'profile' / unprofiled
+        local.mkdir(parents=True)
+        (local / 'game.tsv').write_text(
+            f'title_id\t{unprofiled}\nbuild\tv0\t1.0.0\npackage\tv0\nshader_versions\tv0\n')
+        (local / 'shader_map.tsv').write_text(f'cs.bin\t0\tcompute\t{COMPUTE[:-2]}\n')
+
+        good = f'C\t{COMPUTE}'
+        foreign = f'C\t{"f" * 16}_b'
+        capture = self.upload(good, foreign, title=unprofiled)
+
+        # With --games-dir, the local provisional shader map validates the capture.
+        applied = self.run_import('--games-dir', str(games_dir), '--apply').stdout
+        self.assertIn('1 added, 1 missing shader', applied)
+        self.assertTrue(capture.is_file())
+        manifest = self.repo / 'dm/games' / unprofiled / 'pso_manifest.tsv.gz'
+        self.assertEqual([p.name for p in manifest.parent.iterdir()], ['pso_manifest.tsv.gz'])
+        self.assertIn(good + '\n', self.read_manifest(manifest))
+        self.assertNotIn(foreign, self.read_manifest(manifest))
+
+        # Without --games-dir, the foreign row is imported; --prune with --games-dir later removes it.
+        self.run_import('--apply')
+        self.assertFalse(capture.exists())
+        self.assertIn(foreign + '\n', self.read_manifest(manifest))
+
+        pruned = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--games', unprofiled, '--games-dir', str(games_dir), '--apply'],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn(f'{unprofiled}: kept 1, removed 1 (1 missing shader)', pruned)
+        self.assertIn('Updated 1 manifest(s).', pruned)
+        text = self.read_manifest(manifest)
+        self.assertIn(good + '\n', text)
+        self.assertNotIn(foreign, text)

@@ -299,7 +299,7 @@ struct GameDetailView: View {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
                             Picker("", selection: $selectedUserSlot) {
-                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
@@ -735,7 +735,7 @@ struct GameDetailView: View {
                             .disabled(saveSummary?.exists != true)
 
                             Button {
-                                openOrCreateDirectory(game.saveURL)
+                                openOrCreateDirectory(SaveAndLogInspector.resolveSaveURL(for: game))
                             } label: {
                                 Label("Reveal Save Folder", systemImage: "folder")
                             }
@@ -900,7 +900,7 @@ struct GameDetailView: View {
                     Toggle(isOn: Binding(get: { prewarmUpload }, set: { prewarmUpload = $0; game.preferences.prewarmUpload = $0 })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Contribute prewarm lists automatically")
-                            Text("Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.")
+                            Text("Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1025,6 +1025,7 @@ struct GameDetailView: View {
                     .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
             }
             reloadSettings()
+            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
             envSaveFeedback = "Saved"
         } catch {
             envSaveFeedback = "Error: \(error.localizedDescription)"

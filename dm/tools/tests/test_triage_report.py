@@ -64,7 +64,9 @@ class Server:
 def build(root):
     s = Server(root)
     s.git('init', '-q')
-    base = s.commit({'a.c': A_C, 'b.c': 'b\n', 'x.c': 'x\n', 'README.md': 'nxnative\n', 'dm/games/0100AE00096EA000/game.tsv': 'hyrule\n'}, 'Base', '2026-10-01T00:00:00Z')
+    base = s.commit({'a.c': A_C, 'b.c': 'b\n', 'x.c': 'x\n', 'README.md': 'nxnative\n',
+                     'dm/games/0100AE00096EA000/game.tsv': 'hyrule\n',
+                     'dm/games/010049900F546000/pso_manifest.tsv.gz': 'seeds\n'}, 'Base', '2026-10-01T00:00:00Z')
     for n, files in HEADS.items():
         s.git('checkout', '-q', '--detach', base)
         s.git('update-ref', 'refs/pull/%d/head' % n, s.commit(files, 'PR %d' % n, '2026-10-15T00:00:00Z'))

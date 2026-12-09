@@ -251,8 +251,10 @@ def _resource(r: _Reader) -> Resource:
                     r.data[start:r.pos])
 
 
-def _inner(metadata: bytes, start: int, size: int):
+def _inner(metadata: bytes, start: int, size: int, *, versioned: bool = False):
     r = _Reader(metadata, start, size)
+    if versioned:
+        _require(r.u32() == 2, 'unknown inner metadata version')
     fingerprint = r.take(16)
     r.vector(1)
     r.align(8)
@@ -343,7 +345,13 @@ def parse_module(metadata: bytes, code: bytes, *,
         except UnicodeDecodeError as exc:
             raise InvalidModule('invalid UTF-8 region name') from exc
         regions.append(Region(offset, size, name, selector if selector < (1 << 31) else selector - (1 << 32)))
-    fingerprint, entries, resources, module160, module_fields = _inner(metadata, h[3], h[2])
+    try:
+        inner = _inner(metadata, h[3], h[2])
+    except InvalidModule:
+        # Some RTCore serializers prefix the same 16-byte fingerprint with a u32 tag.
+        if metadata[h[3]:h[3] + 4] != b'\x02\0\0\0': raise
+        inner = _inner(metadata, h[3], h[2], versioned=True)
+    fingerprint, entries, resources, module160, module_fields = inner
     if expected_fingerprint is not None:
         _require(len(expected_fingerprint) == 16, 'expected fingerprint must contain 16 bytes')
         _require(fingerprint == bytes(expected_fingerprint), 'inner fingerprint mismatch')

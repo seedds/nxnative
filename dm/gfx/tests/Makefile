@@ -310,7 +310,7 @@ t_thread_rt: t_thread_rt.c ../nvn/nvn_rt.h
 	clang -O1 -Wall -o $@ t_thread_rt.c
 t_link_drain: t_link_drain.c ../nvn/nvn_link_drain.h ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_drain.c
-t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(MTL_T_OBJ)
+t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(OBJ_DIR)/t/t_link_ticks_screen.c.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_latch.c

@@ -13,6 +13,7 @@
 @implementation FakeLinkUpdate
 @end
 static CAMetalLayer *g_test_layer;
+int test_screen_hz, test_capable_hz, test_low_power;   // t_link_ticks_screen.c: screen refresh rate override (0 = unknown)
 void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -241,5 +242,24 @@ int main(void) { @autoreleasepool {
       CHECK("frame 0 with one CB left still reports running", mtl_gpu_done(0, &end) == 0);
       gpu_tag_done(0, 10.002, 10.009);
       CHECK("frame 0 reports done with the latest GPUEndTime", mtl_gpu_done(0, &end) == 1 && end == (uint64_t)(10.009 * 1e9)); }
+
+    // 10. 48 Hz display under a 60 Hz link: normal single-tick frames (~19.8 ms queue age) must not trigger false plain drains when the latch is off/backed off
+    { g_link_mode = 1; g_link_vperiod = 0; g_link_vhalf = 0; g_link_hold_until = 0;
+      test_screen_hz = 48; g_gap = 1. / 48;
+      g_link_drain = (nvn_link_drain){0}; g_link_drain.back = 2;   // latch re-entry needs 8 s; a buggy 1/60 tick would fire a false plain drain at 2 s
+      g_link_latch_health = (nvn_link_latch_health){0}; atomic_store(&g_link_drain_req, 0);
+      g_link_latch_misses = LINK_LATCH_GIVE_UP;   // latch in give-up so frames stand one normal 48 Hz tick in the queue
+      while (queued()) tick();
+      pthread_mutex_lock(&g_link_mu); g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu);
+      present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);   // seed one normal single-tick frame
+      uint64_t drains0 = g_link_drain.drains, empty0 = g_link_empty;
+      const int frames48 = (int)(LINK_DRAIN_SECS * 48) + 20;   // > 2.4 s at 48 Hz
+      int ok48 = 1;
+      for (int i = 0; i < frames48; i++) ok48 &= frame1(500);
+      CHECK("48 Hz display under 60 Hz link: >2 s of normal single-tick frames trigger no false plain drain",
+            ok48 && g_link_drain.drains == drains0 && !atomic_load(&g_link_drain_req) && g_link_empty == empty0 && queued() == 1);
+      while (queued()) tick();
+      test_screen_hz = 0; g_gap = 1. / 60; }
+
     printf("t_link_latch_cb: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -25,5 +25,7 @@ stdalloc_cap	0x60000000
 
 # NVN sets near depth to zero at startup.
 depth_mode	zero
+# Use the Unity frame-rate controls found by the shared rewriter.
+fps_target	60
 shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
 shader_note	Gloomhaven shaders

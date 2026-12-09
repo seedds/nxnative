@@ -130,6 +130,25 @@ class KpkaTests(unittest.TestCase):
             self.assertEqual(kpka.entry_data(pak, es[1], blocks=bt), big)
             self.assertEqual(kpka.entry_data(pak, es[1], 4, bt), big[:4])
 
+    def test_block_table_after_hash_table(self):   # Resident Evil Requiem patch PAKs: feature 0x40 sits before feature 0x20's block table
+        zstd = zstd_mod()
+        bl = 0x100
+        big = bytes(range(256)) + b'tail' * 16
+        b0, b1 = big[:bl], zstd.compress(big[bl:].ljust(bl, b'\0'))
+        n = 1; hash_table = struct.pack('<II', 2, 0) + struct.pack('<QQ', 0xaaa, 0xaaa) * 2
+        table_end = 16 + 0x30 * n
+        blocks_at = table_end + len(hash_table) + 8; data_at = blocks_at + 16
+        b0_off = data_at; b1_off = b0_off + len(b0)
+        ents = struct.pack('<Qqqqqq', 0x2222, 0, len(b0) + len(b1), len(big), kpka.KPKA_IN_BLOCKS, 0)
+        blocks = struct.pack('<II', bl, 2) + struct.pack('<QQ', b0_off | len(b0) << 42, b1_off | len(b1) << 42)
+        pak = b'KPKA' + bytes([4, 2]) + struct.pack('<HII', kpka.KPKA_BLOCKS | kpka.KPKA_HASH_TABLE, n, 0) + ents + hash_table + blocks + b0 + b1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 're_chunk_000.pak.patch_002.pak'; path.write_bytes(pak)
+            es = kpka.read_entries(str(path)); bt = kpka.read_blocks(str(path))
+            self.assertEqual([e[0] for e in es], [0x2222])
+            self.assertEqual(bt, (bl, [(b0_off, len(b0)), (b1_off, len(b1))]))
+            self.assertEqual(kpka.entry_data(pak, es[0], blocks=bt), big)
+
     def test_unknown_feature_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'x.pak'; path.write_bytes(b'KPKA' + bytes([4, 0]) + struct.pack('<HII', 0x8, 0, 0))

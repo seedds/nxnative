@@ -1,8 +1,8 @@
 # The Legend of Zelda: Tears of the Kingdom (0100F2C0115B6000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
-# CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
+# CUTS, OBS, FRAME_STEP and STUBS as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import bisect
 import struct
-from nso_asm import ADRP, B, BL, CBNZW, NOP, STP_PRE
+from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, LDP_POST, NOP, STP_PRE
 from nso_match import Function, MatchError
 
 # Tears of the Kingdom 1.4.x picks a present interval each frame (1.4.3 main+0x2db174: 2 = 30 fps, 3 under load) and steps its game time by 60 / fps (int fps at timing +0x50,
@@ -556,6 +556,152 @@ def stub(ctx):
     fs_put(view + dyn_off, [B(view + dyn_off, start)], 'dynamic resolution only at render scale 1.0')
 
 
+def _wide_stub(ctx, site, original, emit_wide, why, *, original_first=False):
+    """Replay the original instructions; the width gate preserves x16 and x17."""
+    ctx.site(site, struct.pack(f'<{len(original)}I', *original).hex())
+    start = ctx.here()
+    if original_first:
+        for word in original:
+            ctx.emit(word)
+    ctx.emit(STP_PRE(16, 17, 31, -16))
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    ctx.emit(0xb940a211)    # ldr w17,[x16,#0xa0]: 1080-line width, zero at any other shape
+    gate = ctx.here()
+    body = emit_wide(gate + 4)
+    ctx.emit(CBNZW(17, gate, gate + 4 * (len(body) + 1)) ^ 0x01000000)
+    for word in body:
+        ctx.emit(word)
+    ctx.emit(LDP_POST(16, 17, 31, 16))
+    if not original_first:
+        for word in original:
+            ctx.emit(word)
+    ctx.emit(B(ctx.here(), site + 4 * len(original)))
+    ctx.put(site, [B(site, start)], why)
+
+
+def _wide_pane(_):
+    # nn::ui2d calculates the pane's local X scale s4 and translation s0
+    # before composing with its parent's matrix. x0 is the pane, x9 its
+    # parent, and x10/x11/s2 are dead at the injection site.
+    # Keep authored UI at its 16:9 geometry, including full-size map content.
+    # Only identified fades, backgrounds, and their captures fill the screen.
+    body, targets, branches = [], {}, []
+
+    def jump(label, opcode=0):
+        branches.append((len(body), label, opcode))
+        body.append(0)
+
+    body.extend((0xb940500a, 0x52a89e0b, 0x6b0b015f))  # width == 1920
+    jump('scissor', 0x54000001)                          # b.ne
+    body.extend((0xb940540a, 0x52a890eb, 0x6b0b015f))  # height >= 1080
+    jump('done', 0x54000003)                             # b.lo
+    jump('backdrop', 0xb5000009)                         # cbnz x9
+    body.extend((0xbd40b602, 0x1e221884, 0x1e221800))   # s4 and s0 /= state +0xb4
+    jump('done')
+    targets['backdrop'] = len(body)
+    body.append(0xb940b00a)                            # ldr w10,[x0,#0xb0]: pane name
+    for prefix in (b'P_BG', b'P_bg', b'P_Ca', b'C_Ca', b'P_Pi', b'P_Fa', b'P_Sy',
+                   b'P_Gr', b'P_Bl', b'P_Bo', b'P_Sh', b'P_Co', b'P_Ab'):
+        tag = int.from_bytes(prefix, 'little')
+        body.extend((0x5280000b | ((tag & 0xffff) << 5),  # mov w11,#tag low
+                     0x72a0000b | ((tag >> 16) << 5),   # movk w11,#tag high,lsl #16
+                     0x6b0b015f))                       # cmp w10,w11
+        jump('widen', 0x54000000)                       # b.eq
+    jump('done')
+    targets['scissor'] = len(body)
+    # Camera shutter's 1922×1082 scissor; widen its subtree with it.
+    body.extend((0xf940280a, 0xd288000b, 0xf2a89e0b, 0xf2c8000b, 0xf2e890eb, 0xeb0b015f))
+    jump('done', 0x54000001)
+    body.extend((0x7941600a, 0x528bea6b, 0x6b0b015f))  # name starts S_
+    jump('done', 0x54000001)
+    targets['widen'] = len(body)
+    body.extend((0xbd40b602, 0x1e220884))                # s4 *= state +0xb4
+    targets['done'] = len(body)
+    for at, label, opcode in branches:
+        src, dst = 4 * at, 4 * targets[label]
+        body[at] = opcode | (BEQ(src, dst) & 0x00ffffe0) if opcode else B(src, dst)
+    return body
+
+
+def screen_wide(ctx):
+    """Native 21:9 for the verified 1.4.3 main; earlier frame-step layouts remain independent."""
+    if not ctx.state:
+        return
+    # nnMain passes {1920,1080} to the framework's swapchain allocation. Replace
+    # its width before the original MOVK writes the height. The crop stays separate.
+    _wide_stub(ctx, 0xbdb578, (0xd280f008,), lambda _: (0x2a1103e8,),
+               '21:9 native swapchain width', original_first=True)  # mov w8,w17
+
+    # Publish the requested width to display slot 0 and the active crop, retaining
+    # the game's docked/handheld height. x9 is set again before it is read.
+    def canvas(_):
+        return (0xd360fc64,  # lsr x4,x3,#32
+                0xb940aa09,  # ldr w9,[x16,#0xa8] (1680 at 720 lines)
+                0x710b409f,  # cmp w4,#720
+                0x1a891231,  # csel w17,w17,w9,ne
+                0xb3407e23,  # bfi x3,x17,#0,#32
+                0xf9000a63)  # str x3,[x19,#0x10]
+
+    _wide_stub(ctx, 0x3dcb28, (0xd360fc64, 0xf9028663), canvas, '21:9 display canvas and presentation crop')
+
+    # The renderer scales both scene axes by the display width relative to the
+    # mode's nominal width. Undo that increase on its base height only, before
+    # the normal dynamic-resolution and DM_RENDER_SCALE calculations.
+    def scene_height(_):
+        return (0x3c9f0ff1,  # str q17,[sp,#-16]!
+                0xbd40b611,  # ldr s17,[x16,#0xb4] (21/16)
+                0x1e311800,  # fdiv s0,s0,s17
+                0x3cc107f1)  # ldr q17,[sp],#16
+
+    _wide_stub(ctx, 0x585e54, (0x1e220140,), scene_height,
+               '21:9 keeps the scene render height', original_first=True)
+
+    # Only change the scene projection aspect. The two camera setup/update
+    # paths have just stored the vertical angle and its sine/cosine/tangent.
+    for site, word in ((0x628c74, 0xbd414260), (0xb43460, 0xbd406ac0),
+                       (0x1ff04f4, 0x1e211800), (0x253fbb0, 0x1e211800)):
+        def perspective(start):
+            return (0x5291c731,  # mov w17,#0x8e39
+                    0x72a7fc71,  # movk w17,#0x3fe3,lsl #16; 16/9
+                    0x1e260010,  # fmov w16,s0
+                    0x4a100231,  # eor w17,w17,w16
+                    CBNZW(17, start + 16, start + 28),  # leave other aspects alone
+                    ADRP(16, start + 20, ctx.state),
+                    0xbd405a00)  # ldr s0,[x16,#0x58] (21/9)
+
+        _wide_stub(ctx, site, (word,), perspective,
+                   '21:9 scene perspective; vertical FOV unchanged', original_first=True)
+
+    # Grow both the dynamic target heap and its Graphics parent. The named
+    # HeapDef reader returns its result in bytes but loads the Size in KiB here.
+    site = 0x92d94c
+    dynamic_name = ctx.address(0xd46e30)
+    graphics_name = ctx.address(0x2b3f6b8)
+    def heap(start):
+        return (0xf9400289,  # ldr x9,[x20], the requested name
+                ADRP(17, start + 4, dynamic_name),
+                ADDI(17, 17, dynamic_name & 0xfff),
+                0xeb11013f,  # cmp x9,x17
+                0x54000120,  # b.eq grow
+                ADRP(17, start + 20, graphics_name),
+                ADDI(17, 17, graphics_name & 0xfff),
+                0xf940012a,  # ldr x10,[x9] (first eight name bytes)
+                0xf9400231,  # ldr x17,[x17] ("Graphics")
+                0xeb11015f,  # cmp x10,x17
+                0x54000081,  # b.ne done
+                0x3940212a,  # ldrb w10,[x9,#8]
+                0x3500004a,  # cbnz w10,done
+                ADDI(8, 8, 28, 1))  # add x8,x8,#28,lsl #12 (112 MiB in KiB)
+
+    _wide_stub(ctx, site, (0xd376d508,), heap, '21:9 transient render-target and parent heap budgets')
+    _wide_stub(ctx, 0x10d75d8, (0x2d471402,), _wide_pane,
+               '21:9 Ui2d keeps centred UI geometry and covers the screen with backdrop panes')
+    ctx.capabilities.add('SCREEN_ASPECT_WIDE')
+
+
+STUBS = {'277178b7dba1b6d4949a84778d4abc58': screen_wide}
+
+
 # Anchored on the one caller of nn::oe::TryPopNotificationMessage (read1, which calls step directly), locating all six functions and verifying every site's instructions, branches and
 # dead registers in each build's code: survives updates that move code or change register allocation (1.4.3 checked byte-identical; 1.4.2's x25/s9 menu fade variant covered).
 MATCH_FRAME_STEP = {'main': [
@@ -570,6 +716,10 @@ MATCH_FRAME_STEP = {'main': [
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
+    {'what': 'native 21:9 output, 3D view and UI', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': '1.4.3 writes the swapchain and active canvas separately. Its scene, perspective and Ui2d transforms and named render heaps must match together.',
+     'blocked': 'Other builds have not been checked at all of those sites; their frame-step rules remain independent.',
+     'checked': 'original 1.4.3 main at every hook, and 1.4.3 layout pane dimensions. ARM64 tests exercise stock and wide output, scene height, projection, heap and pane transforms.'},
     {'what': 'fractional game, cloth and integer fade clocks', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': 'the timing object, four actor animation sites and four byte fades belong to this game. Matching the actor functions and direct callees plus the relocated '
             'time constants and shared FrameRateMgr slot allows code movement across updates. A changed clock layout retains the ordinary frame step.',

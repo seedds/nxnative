@@ -342,9 +342,26 @@ def bahs_shaders(d, label):
         bahs_variations(d, label, offsets, records, end)
     return [s for a, s in candidates if a in offsets]
 
+def sead_prim_nvn1(d, label):
+    """NVN1 primitive drawer and font programs share the four-offset header. Both controls precede the code areas."""
+    if d[:4] != b'\x10\0\0\0' or d[0x10:0x14] != CTL_MAGIC or nvn2_ctl(d[0x10:0x58]): return []
+    vc, pc, vk, pk = struct.unpack_from('<4I', d)
+    if not (vc < pc < vk < pk < len(d)): return []
+    out = []
+    for stage, c, cend, k, kend in (('vs', vc, pc, vk, pk), ('ps', pc, vk, pk, len(d))):
+        if cend - c < 0x760 or d[c:c + 4] != CTL_MAGIC or nvn2_ctl(d[c:c + 0x48]): return []
+        nc = struct.unpack_from('<I', d, c + 0x20)[0]
+        nk = struct.unpack_from('<I', d, c + 0x704)[0]
+        if not (0x760 <= nc <= cend - c and 0x80 <= nk <= kend - k): return []
+        ctl, code = d[c:c + nc], d[k:k + nk]
+        if sph_stage(code) != stage or check(label, stage, ctl, code): return []
+        out.append((f'{label}#SEADPRIM#var0', stage, ctl, code))
+    return out
+
 def sead_prim_shaders(d, label):
-    """sead's primitive drawer for NVN2 (Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin, Donkey Kong Bananza): four u32 offsets (vertex control section,
-    pixel control section, vertex code area, pixel code area); each control section names its own length (+0x30) and its code area's (+0x44)"""
+    """sead's primitive drawer (Ring Fit Adventure, Donkey Kong Bananza): four u32 offsets for vertex control, pixel control, vertex code and pixel code.
+    NVN2 controls name their own length at +0x30 and the code length at +0x44."""
+    if shaders := sead_prim_nvn1(d, label): return shaders
     if len(d) < 0x10: return []
     offs = struct.unpack_from('<4I', d)
     out = []
@@ -6809,6 +6826,8 @@ def scan_file_in(args):
             d = head_d if len(head_d) >= struct.unpack_from('<I', d, 10)[0] else xnb_decompress(d)
         else:
             d = xnb_decompress(d)
+    if shaders := sead_prim_nvn1(d, '/' + rel):
+        return rel, uniq_keys(shaders), var_pairs(shaders), trees
     if (asset := unity_asset(d)) is not None:
         import unityfs
         try: pairs = unity_shaders(asset, '/' + rel, found, trees if not TREES else dict(TREES))

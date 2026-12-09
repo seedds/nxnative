@@ -1,5 +1,4 @@
-"""Loose .nvn program files: one NVN program behind a 16-byte header {control length, control offset, code length, code offset} naming the
-control section and code area that follow it. Synthetic bytes only."""
+"""Loose NVN files with single and paired stages. Synthetic bytes only."""
 import contextlib
 import io
 import struct
@@ -38,6 +37,17 @@ def nvn_file(ctl, code, co=0x10, pad=0, code_first=False):
         return struct.pack('<4I', len(ctl), ctl_off, len(code), ko) + bytes(ko - 0x10) + code + bytes(pad) + ctl
     ko = co + len(ctl) + pad
     return struct.pack('<4I', len(ctl), co, len(code), ko) + bytes(co - 0x10) + ctl + bytes(pad) + code
+
+
+def sead_file(vs, ps):
+    vs_ctl, vs_code = vs
+    ps_ctl, ps_code = ps
+    sections = (vs_ctl, ps_ctl + bytes(0x20), vs_code, ps_code)
+    data = bytearray(0x10)
+    for i, section in enumerate(sections):
+        struct.pack_into('<I', data, 4 * i, len(data))
+        data.extend(section)
+    return data
 
 
 class LooseNvn(unittest.TestCase):
@@ -96,6 +106,28 @@ class LooseNvn(unittest.TestCase):
         keys = {**vs_keys, **ps_keys}
         vs_key, ps_key = ss.skey(vs_ctl, vs_code), ss.skey(ps_ctl, ps_code)
         self.assertEqual(ss.separable_pairs(keys), ({(vs_key, ps_key)}, [ps_key]))
+
+    def test_sead_program_keeps_both_stages_and_their_pair(self):
+        vs, ps = fz.VS, fz.PS
+        data = sead_file(vs, ps)
+        expected = {ss.skey(*vs): ('vs', *vs), ss.skey(*ps): ('ps', *ps)}
+        pair = {(ss.skey(*vs), ss.skey(*ps))}
+        for name, blob in (('primitive.bin', data), ('shaders.sarc', fz.sarc([(b'primitive.bin', data)]))):
+            with self.subTest(name=name):
+                (_, keys, pairs, _), log = self.scan(blob, rel=name)
+                self.assertEqual(log, '')
+                self.assertEqual({key: value[1:] for key, value in keys.items()}, expected)
+                self.assertEqual(pairs, pair)
+
+    def test_sead_program_rejects_overlaps_truncation_and_wrong_stage(self):
+        data = sead_file(fz.VS, fz.PS)
+        vc, pc, _, pk = struct.unpack_from('<4I', data)
+        for offset, value in ((vc + 0x20, pc - vc + 1), (vc + 0x704, len(data)), (pk + 0x30, 0x461)):
+            with self.subTest(offset=offset):
+                bad = bytearray(data)
+                struct.pack_into('<I', bad, offset, value)
+                self.assertEqual(ss.sead_prim_nvn1(bad, 'primitive.bin'), [])
+        self.assertEqual(ss.sead_prim_nvn1(data[:-1], 'primitive.bin'), [])
 
     def test_rejects(self):
         ctl, code = fz.VS

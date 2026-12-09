@@ -231,6 +231,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Vengeance Hunters (`01008EF020C98000`, no profile; reported in [PR #2669](https://github.com/seedds/nxnative/pull/2669)): eight RomFS `.nvn` files, one vertex and seven pixel shaders (the game's textured, coloured and CRT-filter programs), every program the game asked for up to its title among them.
 - **Check:** `dm/tools/tests/test_split_nvn.py` covers vertex, pixel and compute stages, non-minimal offsets, code-before-control layout, archive members via `scan_blob`, single-stage cover pairing, and rejection cases (missing control or code magic, overlapping spans, out-of-bounds offsets, control code-length mismatch, and short files).
 
+### NVN1 primitive drawer and font programs
+
+- **Symptom:** NVN1 vertex and pixel shader keys from the primitive drawer and font renderer are missing from the shader map.
+- **Cause:** The shared four-offset header names the vertex control, pixel control, vertex code and pixel code. The reader supported the NVN2 control layout. The NVN1 controls store their sizes at `+0x20` and their code sizes at `+0x704`. Loose files also failed the scanner's container filter.
+- **Fix:** `shader_split.py` uses the NVN1 control lengths and SPH stages to validate the ordered, non-overlapping records. The same reader handles loose files and archive members and keeps their vertex and pixel stages paired.
+- **Found on:** [Ring Fit Adventure](../../dm/games/01002FF008C24000/README.md).
+- **Check:** `test_split_nvn.py` checks the decoded stages and pairing for both entry points and rejects overlapping, truncated and wrong-stage records.
+
 ### Diablo III's console packages
 
 - **Symptom:** the split finds no shaders (`[RED] the shader split found no shaders in main or the RomFS`), the RomFS holds only `.cpk` files, and `cpk.py` refuses them (`not a CPK`); the run prints `[RED] shader … is not in the shader map` for every program.

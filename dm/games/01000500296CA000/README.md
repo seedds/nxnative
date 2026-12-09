@@ -20,11 +20,15 @@ From a fresh save, press A to highlight **Enter the Cosmos**, then A again to en
 
 ## Frame pacing
 
-The game requests NVN present interval 2, aiming for 30 fps. Counting on-screen timestamps across discarded frames, the default Mac window averaged 27.2 displayed fps at the title (7.5 s) and 26.6 on the Chapter 1 board (8 s). The 95th-percentile display interval on the board was 53.5 ms, with a 5.4 ms median GPU time. The display-link trace shows the host frequently taking three callbacks to show the next frame at a two-tick hold and discarding older queued frames.
+The game requests NVN present interval 2, aiming for 30 fps. Before the display-link hold fix, the default Mac window averaged 27.2 displayed fps at the title (7.5 s) and 26.6 on the Chapter 1 board (8 s, 95th-percentile display interval 53.5 ms, 5.4 ms median GPU time) with frequent three-tick holds, discarded frames, zero drains, and 83–89 ms enqueue-to-target latency; `DM_PRESENT_DRAIN=0` bypassed the hold check via the 30 Hz link (30.1 fps, zero discards, 44.7 ms p95) at the cost of +26 ms enqueue-to-target latency (~107 ms).
 
-On the same route, direct presentation (`DM_PRESENT_LINK=0`) stopped discarding on the board and reached 27.1 fps with a 46.5 ms 95th-percentile interval. The 120 Hz link at latency 2 reached 28.8 fps at the title. `DM_PRESENT_DRAIN=0` selected the 30 Hz link and reached 30.1 fps over 7.5 s at the title with zero discards. Its 95th-percentile interval was still 44.7 ms, and the enqueue-to-target median increased by about 26 ms over the first 300 displayed frames. The 30 Hz link was checked at the title only.
+**Resolved (host hold mismatch):** bounding the callback's multi-tick hold by counted ticks alongside wall-clock time ([Wall-clock multi-tick holds stretch under display-link jitter](../../../docs/reference/frame-rate.md#wall-clock-multi-tick-holds-stretch-under-display-link-jitter)) eliminated the extra holds and merge-drops while keeping the default 60 Hz link and standing-frame drain active. In a 3-minute Mac HUD run at the title screen (Apple M6 Mac mini, macOS 27.2.1, DELL U2725QE 120 Hz window, default `DM_PRESENT_DRAIN=1`), settled frames 300–5,600 took exact 2-tick holds on 5,303/5,303 frames with zero discards after one drain at frame 74; enqueue-to-target p50 fell from 83.1 ms to 40.7–40.8 ms (max 45.4 ms) and enqueue-to-screen p50 fell from 88.5 ms to 46.3–46.6 ms. Residual on-screen interval spread (p95 44–46 ms) is external to nxnative: a standalone Apple `CAMetalDisplayLink` probe on the same monitor and window showed the same spread (p95 43–50 ms) with empty clear drawables.
+
+## Found on this game
+
+- [Wall-clock multi-tick holds stretch under display-link jitter](../../../docs/reference/frame-rate.md#wall-clock-multi-tick-holds-stretch-under-display-link-jitter)
 
 ## Open
 
-- Uneven Mac presentation remains open. The profile uses the game's original 30 fps pacing.
-- Later gameplay, the base package alone and iOS runtime are unverified. Final Mac app and iOS IPA packaging were skipped.
+- External macOS `CAMetalDisplayLink`/WindowServer interval jitter (~44–46 ms p95 on the DELL U2725QE window) remains outside the host. The profile uses the game's original 30 fps pacing.
+- Chapter 1 board retest after the hold fix, later gameplay, the base package alone and iOS runtime are unverified. Final Mac app and iOS IPA packaging were skipped.

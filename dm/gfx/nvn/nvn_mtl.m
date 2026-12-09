@@ -220,7 +220,7 @@ static uint64_t g_link_waiter, g_link_latched, g_link_latch_out, g_link_latch_ex
 static _Atomic uint64_t g_link_latch_late_gpu;   // latched presents whose GPU completion passed update.targetTimestamp (feedback handler -> display-link callback)
 static nvn_link_latch_health g_link_latch_health;   // display-link callback thread only
 static double g_present_gpu_s;   // under g_pq_mu: smoothed GPU duration (seconds) of present_now's command buffer (bilinear or MetalFX)
-static double g_link_hold_until; static uint64_t g_link_held;   // Changed only on the display-link callback thread: the time the previous frame must stay on screen until by its present interval (0 = no hold), and the ticks that took no new frame because of it
+static double g_link_hold_until; static uint64_t g_link_hold_tick, g_link_held;   // Changed only on the display-link callback thread: the time and counted tick the previous frame must stay on screen until by its present interval (0 = no hold), and the ticks that took no new frame because of it
 static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to the GPU whose completion callback has not arrived yet
 static _Atomic int g_link_presenting;   // Display-link callbacks that have taken a frame but have not finished handing it off
 static _Atomic int g_present_suspended;
@@ -31730,7 +31730,7 @@ static uint64_t g_pq_in;
 static double g_link_vperiod, g_link_vhalf;   // virtual ticks (link_range): seconds per counted tick (0 = every callback is a tick) and half a refresh of the screen
 // Frame generation on the display link (DM_FRAMEGEN, see fg_on): a present whose generated frame was shown owes its own picture half its present hold later (g_fg_owe_at).
 // Under g_pq_mu; g_fg_owing (display link thread only) marks that present for present_now.
-static pq_item g_fg_owe; static uint64_t g_fg_owe_tk; static double g_fg_owe_at; static int g_fg_owed;
+static pq_item g_fg_owe; static uint64_t g_fg_owe_tk, g_fg_owe_tick; static double g_fg_owe_at; static int g_fg_owed;
 static uint64_t g_fg_late;
 #define FG_STEADY 3
 static int g_fg_steady, g_fg_starved; static uint64_t g_fg_paused_late, g_fg_paused_behind;
@@ -31862,9 +31862,10 @@ static struct timespec link_deadline(uint64_t ns);
     // Checked again: the queue lock was released to publish the tick, and rescue or a mode change can take the queue away from this callback in that interval.
     if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered)) { fg_owe_clear_locked(); pthread_mutex_unlock(&g_pq_mu); return; }
     // Keep a multi-tick frame on screen until its hold ends, even if the next frame is already queued.
-    const int hold = g_link_hold_until > 0 && tick_time < g_link_hold_until - 0.002;
+    // Release once either the counted hold ticks have elapsed (matching mtl_link_wait_ticks even when CAMetalDisplayLink callbacks jitter slightly short of the nominal period) or the wall-clock presentation hold has elapsed (when macOS skipped a callback).
+    const int hold = g_link_hold_until > 0 && tick < g_link_hold_tick && tick_time < g_link_hold_until - 0.002;
     // Frame generation: show the real picture owed after its generated frame once half the hold has elapsed (unless the hold is over and a newer present already waits).
-    if (g_fg_owed && tick_time >= g_fg_owe_at - 0.002) {
+    if (g_fg_owed && (tick >= g_fg_owe_tick || tick_time >= g_fg_owe_at - 0.002)) {
         int newer = !hold && g_pq_read != g_pq_in;
         pq_item ow = g_fg_owe; uint64_t tk = g_fg_owe_tk;
         g_fg_owe.src = NULL; g_fg_owed = 0;
@@ -31981,13 +31982,14 @@ static struct timespec link_deadline(uint64_t ns);
     }
     g_link_latch_health.prev = submitted && latched_now;
     g_link_hold_until = submitted && hold_ticks >= 2 ? tick_time + hold_ticks * tick_period : 0;
+    g_link_hold_tick = g_link_hold_until > 0 ? tick + (uint64_t)hold_ticks : 0;
     atomic_fetch_sub(&g_link_presenting, 1);
     link_slow_note(gen ? "a generated frame" : "a present", p0 - s0, now_ns() - p0, g_present_alloc_wait_ns - a0);
     if (gen) {
         if (submitted && !atomic_load(&g_present_suspended)) {
             pthread_mutex_lock(&g_pq_mu);
             fg_owe_clear_locked();
-            g_fg_owe = it; g_fg_owe_tk = ticket; g_fg_owe_at = tick_time + hold_ticks * tick_period / 2.0; g_fg_owed = 1;
+            g_fg_owe = it; g_fg_owe_tk = ticket; g_fg_owe_at = tick_time + hold_ticks * tick_period / 2.0; g_fg_owe_tick = tick + (uint64_t)ceil(hold_ticks / 2.0); g_fg_owed = 1;
             pthread_mutex_unlock(&g_pq_mu);
         } else if (it.src) {
             CFRelease(it.src); it.src = NULL;

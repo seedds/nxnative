@@ -64,10 +64,10 @@ static int next_wakes(void) { pthread_mutex_lock(&g_link_mu); int r = g_link_wai
 static void frame_start(int ticks, int delay_us) { g_ticks = ticks; g_delay_us = delay_us; dispatch_semaphore_signal(t_go); }
 static int frame_done(void) { return dispatch_semaphore_wait(t_done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0; }
 static uint64_t queued(void) { pthread_mutex_lock(&g_pq_mu); uint64_t n = g_pq_in - g_pq_read; pthread_mutex_unlock(&g_pq_mu); return n; }
-static void hold_case(int mode, int screen_hz, int fps, int callbacks, const char *name) {
+static void hold_case_step(int mode, int screen_hz, int fps, double step, int callbacks, const char *name) {
     g_link_mode = mode;
-    g_link_hold_until = 0;
-    double step = 1. / screen_hz, target = CACurrentMediaTime() + 0.050;
+    g_link_hold_until = 0; g_link_hold_tick = 0;
+    double target = CACurrentMediaTime() + 0.050;
     const int rate = mtl_link_rate();
     g_link_vperiod = screen_hz == rate ? 0 : 1. / rate;
     g_link_vhalf = g_link_vperiod > 0 ? step / 2 : 0;
@@ -88,6 +88,9 @@ static void hold_case(int mode, int screen_hz, int fps, int callbacks, const cha
     }
     tick_at(target + callbacks * step);
     CHECK(name, waited && g_pq_read == second && queued() == 0 && g_link_dropped == 0);
+}
+static void hold_case(int mode, int screen_hz, int fps, int callbacks, const char *name) {
+    hold_case_step(mode, screen_hz, fps, 1. / screen_hz, callbacks, name);
 }
 // One frame of a 1-tick acquire: the game blocks, the callback wakes it, the game presents delay_us later. Returns 0 when the game never blocked
 static int frame1(int delay_us) { frame_start(1, delay_us); int w = waiting(0); tick(); return frame_done() && w; }
@@ -232,6 +235,9 @@ int main(void) { @autoreleasepool {
     hold_case(2, 120, 120, 1, "120 fps on a 120 Hz link can take a frame on the next tick");
     hold_case(2, 120, 75, 1, "75 fps on a 120 Hz link can take a frame on the next tick");
     hold_case(1, 60, 30, 2, "30 fps on a 60 Hz link takes the queued frame on the second tick");
+    hold_case_step(1, 60, 30, 0.015, 2, "30 fps on a 60 Hz link releases on tick 2 even when two ticks span 30 ms");
+    hold_case_step(2, 120, 30, 0.0075, 4, "30 fps on a 120 Hz link releases on tick 4 even when four ticks span 30 ms");
+    hold_case_step(1, 60, 30, 1. / 30, 1, "30 fps on a 60 Hz link still releases after a skipped callback (33.3 ms)");
     hold_case(3, 30, 30, 1, "30 fps on a 30 Hz link can take a frame on the next tick");
     // 9. mtl_gpu_done: frame 0 is distinct from an untouched zero-initialized slot, stays 0 while any CB is pending, and reports the latest GPUEndTime once all finish
     { uint64_t end = 123;

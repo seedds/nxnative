@@ -805,12 +805,13 @@ static void s2pad_read(s2_pad *d) {
     g_s2_cap_held = cap;
     int p = s2pad_player(d);
     uint64_t m; int32_t s[4]; if (!s2_pad_input(&d->st, &m, s)) return;
+    uint64_t eff = pad_map_apply(&g_padmap, m);   // unassigned GL / GR stay a no-op for press-to-join and DM_PAD_MERGE rumble
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
-        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0) return;
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, eff) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
-    if (m) merge_rumble_to(dm_switch2_rumble);
+    if (eff) merge_rumble_to(dm_switch2_rumble);
     pad_set(p, m, s[0], s[1], s[2], s[3]);
 }
 static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
@@ -1091,7 +1092,7 @@ static void pads_reassign(void) {
         if (hidpad_full(d) ? d->pro_m : pad_hid_buttons(&d->st)) pad_slot_hold_until_release(&g_slots, d);
     for (gip_pad *d = g_gippads; d; d = d->next)
         if (d->st.buttons) pad_slot_hold_until_release(&g_slots, d);
-    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && pad_map_apply(&g_padmap, m)) pad_slot_hold_until_release(&g_slots, d); }
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { uint64_t m; int32_t s[4]; if (jc1_pad_state(d, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
     if (g_kbd_own) pad_slot_take(&g_slots, &g_kbd_owner, "keyboard");
     g_press_to_join = 1;
@@ -1135,7 +1136,7 @@ static void pads_start(void) {
     dm_jc1_start(g_merge);
     hidpad_start();
     gippad_start();
-    static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked};
+    static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
     dm_switch2_start(&s2front);
     if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
 }

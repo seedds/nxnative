@@ -397,7 +397,9 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     int right = _pid == S2_PID_JOYCON_R;
     if (!blocked) {   // the Joy-Con's own buttons, stick and sensor, in its own frame (upright: the pair's map)
         int32_t st[2]; s2_joy_stick(dev, right, st);
-        dm_joy_set(player, right, s2_joy_buttons(r.buttons, right), st[0], st[1]);
+        uint64_t jb = s2_joy_buttons(r.buttons, right);
+        jb = g_front.padmap ? pad_map_apply_back(g_front.padmap, jb) : (jb & ~(DM_BTN_GL | DM_BTN_GR));
+        dm_joy_set(player, right, jb, st[0], st[1]);
         if (g_motion) { float acc[3], rot[3]; s2_motion(r.raw, g_map_set ? g_map : s2_map_pair, _rest.have ? _rest.bias : NULL, g_gyro, acc, rot); dm_motion_set_joy(player, right, acc, rot, ts); }
         // The mouse sensor, once it is on and reporting: the movement since the last report, none while lifted (the counters drift with no surface under them)
         if (_mouseOn && s2_mouse_present(&r)) {

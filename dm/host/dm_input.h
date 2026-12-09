@@ -13,6 +13,8 @@ enum {
     // Joy-Con rail buttons (NpadButton 24..27). For whole controllers, use RSL/RSR to request SL/SR on the single Joy-Con shown to the game.
     DM_BTN_LSL = 1u << 24, DM_BTN_LSR = 1u << 25, DM_BTN_RSL = 1u << 26, DM_BTN_RSR = 1u << 27,
 };
+#define DM_BTN_GL    (1ull << 61)   // not an NpadButton: Switch 2 GL back button, assigned via DM_PAD_MAP (input_map.h); never reaches the game's buttons directly
+#define DM_BTN_GR    (1ull << 62)   // not an NpadButton: Switch 2 GR back button, assigned via DM_PAD_MAP (input_map.h); never reaches the game's buttons directly
 #define DM_BTN_SHAKE (1ull << 63)   // not an NpadButton: the controller is shaken while set (its six-axis sensor, hle_hid.c); never reaches the game's buttons
 // Face buttons by position (the default): right A, bottom B, top X, left Y, as on a Switch controller, so the game's prompts point at the right place but an Xbox pad's letters
 // differ. DM_PAD_LETTERS=1 (the Buttons by letter setting): a pad with an Xbox pad's letters (A bottom, B right, X left, Y top) presses the Switch button of the letter it shows.

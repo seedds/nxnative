@@ -1087,15 +1087,19 @@ class App(unittest.TestCase):
             self.assertEqual((r.get('DM_KEYMAP'), r.get('DM_PAD_MAP')), (None, None))
             self.assertIn('saved controls ignored (DM_SAVED_CHOICES=0)', text)
             self.assertEqual(subprocess.run(['defaults', 'read', domain, 'launcher.DM_KEYMAP'], capture_output=True, text=True).stdout.strip(), 'A=40,B=38,RUp=126,SL=18')
-            # Invalid values (including modifier-only keycode 56) are ignored whole; valid peer still applies
-            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=56', 'A=63', 'A=abc', 'A=LUp'):
+            # Invalid values (including modifier-only keycode 56 and back buttons in DM_KEYMAP) are ignored whole; valid peer still applies
+            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=56', 'A=63', 'A=abc', 'A=LUp', 'GL=40'):
                 with self.subTest(bad=bad):
                     save('DM_KEYMAP', '-string', bad)
                     r, text = run()
                     self.assertNotIn('DM_KEYMAP', r)
                     self.assertEqual(r['DM_PAD_MAP'], 'A=B,B=A,X=Y,Y=X')
                     self.assertIn(f'saved choice DM_KEYMAP={bad} ignored: the host does not take it', text)
-            for bad in ('A=40', 'A=LUp', 'SL=A', ''):
+            # Switch 2 GL / GR back buttons are valid sources in DM_PAD_MAP, not targets
+            save('DM_PAD_MAP', '-string', 'GL=B,GR=A')
+            r, text = run()
+            self.assertEqual(r['DM_PAD_MAP'], 'GL=B,GR=A')
+            for bad in ('A=40', 'A=LUp', 'SL=A', 'A=GL', 'GL=GR', ''):
                 with self.subTest(bad_pad=bad):
                     save('DM_PAD_MAP', '-string', bad)
                     r, text = run()

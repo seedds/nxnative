@@ -94,21 +94,34 @@ int main(void) {
     // DM_PAD_MAP
     pad_map m; pad_map_default(&m);
     CHECK(pad_map_is_default(&m) && pad_map_apply(&m, DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE) == (DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE), "default: every button sends itself, rail and Shake bits pass through");
+    CHECK(pad_map_apply(&m, DM_BTN_GL | DM_BTN_GR) == 0 && pad_map_apply(&m, DM_BTN_A | DM_BTN_GL | DM_BTN_RSL) == (DM_BTN_A | DM_BTN_RSL), "default: unassigned GL and GR send nothing");
     CHECK(pad_map_parse(&m, "A=B,B=A,X=Y,Y=X") == 0 && !pad_map_is_default(&m), "four-face-button swap parses");
     CHECK(pad_map_apply(&m, DM_BTN_A) == DM_BTN_B && pad_map_apply(&m, DM_BTN_B) == DM_BTN_A && pad_map_apply(&m, DM_BTN_X) == DM_BTN_Y && pad_map_apply(&m, DM_BTN_Y) == DM_BTN_X, "A/B and X/Y swap cleanly");
     CHECK(pad_map_apply(&m, DM_BTN_A | DM_BTN_B | DM_BTN_DOWN) == (DM_BTN_A | DM_BTN_B | DM_BTN_DOWN), "combined buttons and unnamed buttons preserve expected bits");
     CHECK(pad_map_parse(&m, "ZL=L,minus=none") == 0, "two buttons on one and none parse");
     CHECK(pad_map_apply(&m, DM_BTN_ZL) == DM_BTN_L && pad_map_apply(&m, DM_BTN_L | DM_BTN_ZL) == DM_BTN_L && pad_map_apply(&m, DM_BTN_MINUS) == 0, "ZL sends L, Minus sends nothing");
+    // Switch 2 GL / GR back buttons (source-only, unassigned by default)
     pad_map_default(&m);
-    CHECK(pad_map_parse(&m, "A=LUp,LUp=A,Shake=B,SL=A,A=SR,Y=X") == 5 && m.to[3] == 2 && m.to[0] == 0, "sticks, rail buttons and Shake are rejected in pad map; Y=X applies");
+    CHECK(pad_map_parse(&m, "GL=B,GR=A") == 0 && !pad_map_is_default(&m), "GL and GR assignments parse and mark map non-default");
+    CHECK(pad_map_apply(&m, DM_BTN_GL) == DM_BTN_B && pad_map_apply(&m, DM_BTN_GR) == DM_BTN_A && pad_map_apply(&m, DM_BTN_GL | DM_BTN_GR) == (DM_BTN_B | DM_BTN_A), "GL and GR map to assigned Switch buttons");
+    CHECK(pad_map_parse(&m, "A=B,B=A,gl=A,gr=ZL") == 0, "case-insensitive gl/gr parse alongside standard swaps");
+    CHECK(pad_map_apply(&m, DM_BTN_GL) == DM_BTN_A && pad_map_apply(&m, DM_BTN_A | DM_BTN_GL) == (DM_BTN_B | DM_BTN_A) && pad_map_apply(&m, DM_BTN_GR) == DM_BTN_ZL, "GL/GR map directly to target button without chaining");
+    CHECK(pad_map_apply_back(&m, DM_BTN_A | DM_BTN_LSL | DM_BTN_GL | DM_BTN_GR) == (DM_BTN_A | DM_BTN_LSL | DM_BTN_ZL), "pad_map_apply_back resolves GL/GR while leaving standard and rail buttons untouched");
+    CHECK(pad_map_parse(&m, "A=A,B=B,GL=none,GR=none") == 0 && pad_map_is_default(&m), "GL=none and GR=none restore unassigned default");
+    CHECK(pad_map_apply(&m, DM_BTN_GL | DM_BTN_GR) == 0 && pad_map_apply_back(&m, DM_BTN_LSL | DM_BTN_GL) == DM_BTN_LSL, "unassigned GL/GR are stripped on both apply paths");
+    pad_map_default(&m);
+    CHECK(pad_map_parse(&m, "A=LUp,LUp=A,Shake=B,SL=A,A=SR,A=GL,GL=GR,GR=GL,GL=LUp,Y=X") == 9 && m.to[3] == 2 && m.to[0] == 0 && m.to[IM_PAD_GL] == -1 && m.to[IM_PAD_GR] == -1, "sticks, rail buttons, Shake, and GL/GR targets are rejected in pad map; Y=X applies");
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "GL=40,GR=38,GL=none") == 3 && key_map_fn(&k, 40) == 1 && key_map_fn(&k, 38) == 0, "GL and GR are rejected in DM_KEYMAP");
 
     // input_map_valid (strict whole-value launcher check)
     CHECK(input_map_valid("A=40,B=38", 0) && input_map_valid("RUp=126,Up=none,SL=33,SR=30,Shake=49", 0) && input_map_valid("a=49,", 0), "keymap: valid swaps, sticks, SL/SR, none, trailing comma");
     CHECK(input_map_valid("A=0,B=53,X=64,Y=127", 0), "keymap: boundary codes valid");
-    CHECK(input_map_valid("A=B,B=A,X=Y,Y=X", 1) && input_map_valid("ZL=L,minus=none", 1), "pad map: swaps and none valid");
-    CHECK(!input_map_valid("Q=1", 0) && !input_map_valid("A=40,Q=1", 0), "keymap: unknown name invalid alone or mixed");
+    CHECK(input_map_valid("A=B,B=A,X=Y,Y=X", 1) && input_map_valid("ZL=L,minus=none", 1) && input_map_valid("GL=B,GR=A", 1) && input_map_valid("gl=ZL,gr=none,A=B", 1), "pad map: swaps, GL/GR and none valid");
+    CHECK(!input_map_valid("Q=1", 0) && !input_map_valid("A=40,Q=1", 0) && !input_map_valid("GL=40", 0) && !input_map_valid("GR=none", 0), "keymap: unknown names and GL/GR invalid");
     CHECK(!input_map_valid("A=128", 0) && !input_map_valid("A=abc", 0) && !input_map_valid("A=-1", 0) && !input_map_valid("A=+1", 0) && !input_map_valid("A= 40", 0) && !input_map_valid("A=", 0) && !input_map_valid("A", 0), "keymap: out-of-range, text, sign, space, empty value invalid");
     CHECK(!input_map_valid("A=LUp", 1) && !input_map_valid("Shake=B", 1) && !input_map_valid("SL=A", 1) && !input_map_valid("A=SR", 1) && !input_map_valid("A=Q", 1) && !input_map_valid("A=40", 1), "pad map: sticks, rail buttons, Shake, unknown names and key codes invalid");
+    CHECK(!input_map_valid("A=GL", 1) && !input_map_valid("A=GR", 1) && !input_map_valid("GL=GR", 1) && !input_map_valid("GR=GL", 1) && !input_map_valid("GL=40", 1) && !input_map_valid("GL=LUp", 1), "pad map: GL/GR invalid as targets or with non-button values");
     CHECK(!input_map_valid("A=B", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "the two maps are not interchangeable");
     CHECK(!input_map_valid("", 0) && !input_map_valid("", 1) && !input_map_valid(NULL, 0) && !input_map_valid(NULL, 1), "empty and NULL invalid");
     CHECK(!input_map_valid(",", 0) && !input_map_valid("A=40,,B=38", 0) && !input_map_valid(",A=40", 0), "empty entries invalid");

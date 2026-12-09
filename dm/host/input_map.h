@@ -1,4 +1,4 @@
-// Mac front end keyboard and controller button maps (front_mac.m; pure C so t_input_map.c tests it without AppKit or controllers,
+// Front end keyboard (Mac front_mac.m) and controller button maps (Mac front_mac.m, iOS DmGamepad.m; pure C so t_input_map.c tests it without AppKit/UIKit or controllers,
 // and dm/mac/launcher.c validates saved choices with the same parser).
 //
 // DM_KEYMAP=<name>=<key code>,... moves a function to another macOS virtual key code (NSEvent.keyCode, decimal 0..127), or "none" to leave it unbound.
@@ -8,8 +8,9 @@
 // Shift+arrow keys drive the right stick only while an arrow key retains its default D-pad assignment; explicit remaps take precedence.
 // key_state tracks each pressed physical key's bound function until key-up, so key repeats, mid-hold Shift changes, or two keys driving the same function never collide or stick.
 //
-// DM_PAD_MAP=<name>=<name>,... remaps the 16 standard controller buttons after default mapping (pad_apple.h / pad_hid.h / pad_gip_mac.h / Switch 2 / Joy-Con merged paths).
-// "none" drops a button; unnamed buttons keep their default; bits above 0..15 (rail buttons, DM_BTN_SHAKE) pass through unchanged.
+// DM_PAD_MAP=<name>=<name>,... remaps the 16 standard controller buttons and assigns Switch 2 GL / GR back buttons (Pro Controller 2, Joy-Con 2 charging grip) after default mapping
+// (pad_apple.h / pad_hid.h / pad_gip_mac.h / Switch 2 / Joy-Con merged paths, plus GL / GR on Switch 2 separate Joy-Con device states).
+// "none" drops a button; unnamed standard buttons keep their default; GL and GR are source-only and stay unassigned until named; other high bits (rail buttons, DM_BTN_SHAKE) pass through unchanged.
 //
 // In the host, malformed entries are logged with [RED] and skipped while valid entries still apply.
 // input_map_valid() runs the same parser silently so the Mac launcher only applies saved choices the host accepts whole.
@@ -27,11 +28,12 @@ enum {
     IM_SL, IM_SR, IM_SHAKE,
     IM_N
 };
+enum { IM_PAD_GL = IM_BUTTONS, IM_PAD_GR, IM_PAD_N };   // source-only controller back buttons (DM_BTN_GL / DM_BTN_GR), unassigned (-1) by default
 #define IM_KEYS 128   // macOS virtual key codes are 0..127
 
 typedef struct { int8_t fn[IM_KEYS]; } key_map;         // function held by each virtual key code, -1 = none
 typedef struct { uint8_t fn[IM_KEYS]; uint32_t held; } key_state;   // per-key pressed function + 1 (0 = released), and ORed held function bitmask
-typedef struct { int8_t to[IM_BUTTONS]; } pad_map;      // destination button bit (0..15) for each default button, -1 = none
+typedef struct { int8_t to[IM_PAD_N]; } pad_map;        // destination button bit (0..15) for each default button (0..15) and GL / GR (16..17), -1 = none
 
 static const char *const im_names[IM_N] = {
     "A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down",
@@ -40,6 +42,14 @@ static const char *const im_names[IM_N] = {
 
 static inline int im_name(const char *s, size_t n) {
     for (int f = 0; f < IM_N; f++) if (strlen(im_names[f]) == n && !strncasecmp(s, im_names[f], n)) return f;
+    return -1;
+}
+
+static inline int im_pad_source(const char *s, size_t n) {
+    int f = im_name(s, n);
+    if (f >= 0 && f < IM_BUTTONS) return f;
+    if (n == 2 && !strncasecmp(s, "GL", 2)) return IM_PAD_GL;
+    if (n == 2 && !strncasecmp(s, "GR", 2)) return IM_PAD_GR;
     return -1;
 }
 
@@ -63,17 +73,18 @@ static inline void key_map_default(key_map *m) {
 
 static inline void pad_map_default(pad_map *m) {
     for (int b = 0; b < IM_BUTTONS; b++) m->to[b] = (int8_t)b;
+    m->to[IM_PAD_GL] = m->to[IM_PAD_GR] = -1;
 }
 
 // Walks "<name>=<value>,...", calling one(ctx, fn, value, len) for each entry; returns the count of malformed entries.
-static inline int im_parse(const char *spec, int max_fn, int (*one)(void *, int, const char *, size_t), void *ctx, int log) {
+static inline int im_parse(const char *spec, int (*lookup)(const char *, size_t), int (*one)(void *, int, const char *, size_t), void *ctx, int log) {
     int bad = 0;
     for (const char *p = spec; p && *p; ) {
         const char *end = strchr(p, ',');
         size_t n = end ? (size_t)(end - p) : strlen(p);
         const char *eq = (const char *)memchr(p, '=', n);
-        int f = eq ? im_name(p, (size_t)(eq - p)) : -1;
-        if (f < 0 || f >= max_fn || !one(ctx, f, eq + 1, n - (size_t)(eq + 1 - p))) {
+        int f = eq ? lookup(p, (size_t)(eq - p)) : -1;
+        if (f < 0 || !one(ctx, f, eq + 1, n - (size_t)(eq + 1 - p))) {
             if (log) fprintf(stderr, "[dm] [RED] input map: '%.*s' is not <name>=<value>, left out\n", (int)n, p);
             bad++;
         }
@@ -109,14 +120,14 @@ static inline int im_pad_one(void *ctx, int f, const char *v, size_t n) {
     return 1;
 }
 
-static inline int key_map_parse(key_map *m, const char *spec) { return im_parse(spec, IM_N, im_key_one, m, 1); }
-static inline int pad_map_parse(pad_map *m, const char *spec) { return im_parse(spec, IM_BUTTONS, im_pad_one, m, 1); }
+static inline int key_map_parse(key_map *m, const char *spec) { return im_parse(spec, im_name, im_key_one, m, 1); }
+static inline int pad_map_parse(pad_map *m, const char *spec) { return im_parse(spec, im_pad_source, im_pad_one, m, 1); }
 
 // 1 when spec is a non-empty DM_KEYMAP (pad = 0) or DM_PAD_MAP (pad = 1) value that the host accepts whole; pure and silent.
 static inline int input_map_valid(const char *spec, int pad) {
     if (!spec || !*spec) return 0;
-    if (pad) { pad_map m; pad_map_default(&m); return !im_parse(spec, IM_BUTTONS, im_pad_one, &m, 0); }
-    key_map k; key_map_default(&k); return !im_parse(spec, IM_N, im_key_one, &k, 0);
+    if (pad) { pad_map m; pad_map_default(&m); return !im_parse(spec, im_pad_source, im_pad_one, &m, 0); }
+    key_map k; key_map_default(&k); return !im_parse(spec, im_name, im_key_one, &k, 0);
 }
 
 static inline int key_map_fn(const key_map *m, unsigned code) { return code < IM_KEYS ? m->fn[code] : -1; }
@@ -167,14 +178,25 @@ static inline void key_state_sticks(uint32_t held, int32_t *lx, int32_t *ly, int
 #undef IM_D
 }
 
-// Remaps the 16 standard controller buttons (DM_BTN_* bits 0..15); higher bits (rail buttons, DM_BTN_SHAKE) pass through.
+// Resolves only GL / GR back buttons (DM_BTN_GL / DM_BTN_GR), leaving standard and rail buttons untouched (separate Joy-Con device states).
+static inline uint64_t pad_map_apply_back(const pad_map *m, uint64_t btn) {
+    uint64_t out = btn & ~(DM_BTN_GL | DM_BTN_GR);
+    if ((btn & DM_BTN_GL) && m->to[IM_PAD_GL] >= 0) out |= 1ull << m->to[IM_PAD_GL];
+    if ((btn & DM_BTN_GR) && m->to[IM_PAD_GR] >= 0) out |= 1ull << m->to[IM_PAD_GR];
+    return out;
+}
+
+// Remaps the 16 standard controller buttons (DM_BTN_* bits 0..15) and assigns GL / GR back buttons (DM_BTN_GL / DM_BTN_GR);
+// other high bits (rail buttons, DM_BTN_SHAKE) pass through.
 static inline uint64_t pad_map_apply(const pad_map *m, uint64_t btn) {
-    uint64_t out = btn & ~0xffffull;
+    uint64_t out = btn & ~(0xffffull | DM_BTN_GL | DM_BTN_GR);
     for (int b = 0; b < IM_BUTTONS; b++) if ((btn >> b & 1ull) && m->to[b] >= 0) out |= 1ull << m->to[b];
+    if ((btn & DM_BTN_GL) && m->to[IM_PAD_GL] >= 0) out |= 1ull << m->to[IM_PAD_GL];
+    if ((btn & DM_BTN_GR) && m->to[IM_PAD_GR] >= 0) out |= 1ull << m->to[IM_PAD_GR];
     return out;
 }
 
 static inline int pad_map_is_default(const pad_map *m) {
     for (int b = 0; b < IM_BUTTONS; b++) if (m->to[b] != b) return 0;
-    return 1;
+    return m->to[IM_PAD_GL] < 0 && m->to[IM_PAD_GR] < 0;
 }

@@ -124,6 +124,97 @@ class Registry(unittest.TestCase):
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate_stub(rule)
 
+    def test_gsys_model_cmd_pool_round_stub(self):
+        import types
+        import nso_asm
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rules = [r for r in m['MATCH_STUBS']['main'] if r['stub'].__name__ == 'gsys_model_cmd_pool_round']
+        self.assertEqual(len(rules), 1)
+        stub = rules[0]['stub']
+
+        def run_stub(others, got=0x1d6ea90):
+            base, patch_base = 0xfafc1c, 0x1ea0000
+            emitted, sites, puts = [], [], []
+            ctx = types.SimpleNamespace(
+                base=base, others=others,
+                here=lambda: patch_base + 4 * len(emitted),
+                emit=lambda w: emitted.append(w & 0xffffffff),
+                site=lambda off, orig: sites.append((off, orig)),
+                put=lambda off, words, why: puts.append((off, list(words), why)),
+                address=lambda off, lo_off=None: got,
+            )
+            stub(ctx)
+            return base, patch_base, emitted, sites, puts
+
+        # Missing required companion functions leaves the code untouched
+        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': None, 'GPUMemMgr::alloc': 0xec0640})[4], [])
+        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': None})[4], [])
+
+        base, patch_base, words, sites, puts = run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': 0xec0640})
+        site = base + 0xc1c
+        self.assertEqual(sites, [(site, '01f57e92')])
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], site)
+        self.assertEqual(puts[0][1], [nso_asm.B(site, patch_base)])
+        self.assertEqual(len(words), 15)
+        self.assertEqual(words[-1], nso_asm.B(patch_base + 56, site + 4))
+
+        # Execute the emitted ARM64 sequence across all control-flow paths
+        got, s_inst_ptr, mgr_ptr = 0x1d6ea90, 0x2000000, 0x3000000
+
+        def eval_stub(x8_in, mgr_valid=True, flags=2, min_pool=0x4000):
+            regs = {i: 0 for i in range(32)}
+            regs[8] = x8_in
+            mem64 = {got: s_inst_ptr, s_inst_ptr: mgr_ptr if mgr_valid else 0, mgr_ptr + 0x78: min_pool}
+            mem8 = {mgr_ptr + 0x80: flags}
+            hi_flag = False
+            pc = patch_base
+            for _ in range(32):
+                if pc == site + 4:
+                    return regs[1]
+                idx = (pc - patch_base) // 4
+                w = words[idx]
+                if w == 0x927ef501: regs[1] = regs[8] & ~3
+                elif w == 0x913ffc28: regs[8] = (regs[1] + 0xfff) & ((1 << 64) - 1)
+                elif w == 0x9274cd08: regs[8] &= ~0xfff
+                elif (w & 0x9f000000) == 0x90000000:
+                    rd = w & 31
+                    imm = (((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3) << 12
+                    if imm & (1 << 32): imm -= 1 << 33
+                    regs[rd] = (pc & ~0xfff) + imm
+                elif (w & 0xffc00000) == 0xf9400000:
+                    rd, rn, imm = w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8
+                    regs[rd] = mem64[regs[rn] + imm]
+                elif (w & 0xff000000) == 0xb4000000:
+                    rt = w & 31
+                    imm = ((w >> 5) & 0x7ffff) << 2
+                    if regs[rt] == 0: pc += imm; continue
+                elif (w & 0xffc00000) == 0x39400000:
+                    rd, rn, imm = w & 31, (w >> 5) & 31, (w >> 10) & 0xfff
+                    regs[rd] = mem8[regs[rn] + imm]
+                elif (w & 0x7f000000) == 0x37000000:
+                    rt, bit, imm = w & 31, ((w >> 19) & 0x1f), ((w >> 5) & 0x3fff) << 2
+                    if (regs[rt] >> bit) & 1: pc += imm; continue
+                elif w == 0x913ffd29: regs[9] = (regs[9] + 0xfff) & ((1 << 64) - 1)
+                elif w == 0x9274cd29: regs[9] &= ~0xfff
+                elif w == 0xeb09011f: hi_flag = regs[8] > regs[9]
+                elif w == 0x9a898101: regs[1] = regs[8] if hi_flag else regs[9]
+                elif (w & 0xfc000000) == 0x14000000:
+                    imm = w & 0x3ffffff
+                    if imm & (1 << 25): imm -= 1 << 26
+                    pc += imm * 4; continue
+                else:
+                    self.fail(f'unexpected stub word {w:#010x} at {pc:#x}')
+                pc += 4
+            self.fail('stub did not return to site + 4')
+
+        self.assertEqual(eval_stub(0x2478 + 0x203), 0x4000)           # BotW FldObj_RuinStatueKnight_A-03: rounded to min_pool_size
+        self.assertEqual(eval_stub(0x5200 + 0x203), 0x6000)           # larger than min_pool_size: rounded to 4 KB multiple
+        self.assertEqual(eval_stub(0x3e00 + 0x203), 0x4000)           # exact min_pool_size boundary
+        self.assertEqual(eval_stub(0x2478 + 0x203, min_pool=0x1500), 0x3000)  # non-4K min_pool_size rounds to 0x2000 < align4K(0x2678)
+        self.assertEqual(eval_stub(0x2478 + 0x203, mgr_valid=False), 0x2678)  # null sInstance keeps original req_size
+        self.assertEqual(eval_stub(0x2478 + 0x203, flags=3), 0x2678)          # single-block pool mode keeps original req_size
+
     def test_redengine_va_reserve_check(self):
         # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
         import struct

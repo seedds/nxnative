@@ -911,7 +911,64 @@ def ktgl_batch_inflate_tasks(ctx):
     ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
 
 
+def gsys_model_cmd_pool_round(ctx):
+    """Round gsys::ModelResource::create's one-shot command-memory pool request up to the
+    backing pool size so agl::GPUMemMgr does not allocate unused sub-allocator free-list
+    metadata when compact host NVN recordings are smaller than Switch NVN1 pushbuffers.
+
+    agl::GPUMemMgr::createPool sizes a new pool to pool_size = max(align4K(req), min_pool_size)
+    (min_pool_size at [GPUMemMgr + 0x78], 0x4000 in Breath of the Wild) and allocates
+    32 * min(pool_size >> 9, 0x80) + 0x240 bytes of sub-allocator metadata before the 4 KB-aligned
+    pool whenever pool_size - req >= 0x200, against 0x260 bytes (1 node) when slack < 0x200.
+    Compact host records are smaller than Switch NVN1's fixed 16-slot vertex attrib/stream writes
+    (0x2678 vs 0x3e54 on BotW's FldObj_RuinStatueKnight_A-03), turning slack < 0x200 into
+    slack >= 0x200 in the same 0x4000 pool and jumping metadata 0x260 -> 0x640 (+0x3e0 B), which
+    pushes the 4 KB-aligned pool up a page and overflows the model's RSTB resource heap.
+    ModelResource::create allocates this mem_type=1 command pool once right before the model's
+    FrameHeap is sealed (x19 for recording is untouched), so rounding req to pool_size uses zero
+    extra GPU memory and keeps metadata at 0x260 without changing GPUMemPool's lifetime.
+    """
+    alloc_impl = ctx.others['GPUMemBlockBase::allocImpl']
+    if alloc_impl is None or ctx.others['GPUMemMgr::alloc'] is None:
+        return
+    gpumem_got = ctx.address(alloc_impl + 0x2c, alloc_impl + 0x34)
+    assert gpumem_got % 8 == 0
+    site = ctx.base + 0xc1c
+    ctx.site(site, '01f57e92')  # and x1, x8, #0xfffffffffffffffc
+
+    # x8 holds x19 + 0x203; x8, x9, x10 and NZCV are dead before bl GPUMemBlockBase::alloc at +0xc30.
+    start = ctx.here()
+    ctx.emit(0x927ef501)  # and  x1, x8, #~3 (original req_size; kept if mgr is null or single-block mode)
+    ctx.emit(0x913ffc28)  # add  x8, x1, #0xfff
+    ctx.emit(0x9274cd08)  # and  x8, x8, #~0xfff (align4K(req_size))
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), gpumem_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (gpumem_got & 0xfff) // 8))
+    ctx.emit(0xf9400129)  # ldr  x9, [x9] (agl::GPUMemMgr::sInstance)
+    cbz_at = ctx.here()
+    ctx.emit(0xb4000109)  # cbz  x9, done (+32)
+    ctx.emit(0x3942012a)  # ldrb w10, [x9, #0x80] (GPUMemMgr flags)
+    tbnz_at = ctx.here()
+    ctx.emit(0x370000ca)  # tbnz w10, #0, done (+24: single-block pool mode uses align4K(req) + 0x108)
+    ctx.emit(0xf9403d29)  # ldr  x9, [x9, #0x78] (GPUMemMgr min_pool_size)
+    ctx.emit(0x913ffd29)  # add  x9, x9, #0xfff
+    ctx.emit(0x9274cd29)  # and  x9, x9, #~0xfff (align4K(min_pool_size))
+    ctx.emit(0xeb09011f)  # cmp  x8, x9
+    ctx.emit(0x9a898101)  # csel x1, x8, x9, hi (max(align4K(req_size), align4K(min_pool_size)))
+    assert ctx.here() == cbz_at + 32 and ctx.here() == tbnz_at + 24
+    ctx.emit(nso_asm.B(ctx.here(), site + 4))
+    ctx.put(site, [nso_asm.B(site, start)],
+            'gsys::ModelResource::create: round one-shot command pool request to pool size to avoid unused GPUMemMgr free-list metadata')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'gsys ModelResource command pool request rounded to backing pool size',
+     'size': 0xd6c,
+     'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],
+     'stub': gsys_model_cmd_pool_round,
+     'others': {
+         'GPUMemBlockBase::allocImpl': {'size': 0x7c, 'fingerprints': ['2d46d09ee232269116e4c7052a7c1e6d8a7dcb74684caf7b9d17d6bd36a5586a']},
+         'GPUMemMgr::alloc': {'size': 0x2fc, 'fingerprints': ['fa7cdd275d4a39761ffee799722db81ede03e5cf5e76613cfaf1c2c0c8d2ad75']},
+     }},
     {'name': 'KTGL compressed stream parallel inflate batching',
      'size': 0x3b8,
      'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],

@@ -652,7 +652,25 @@ def reflect(key, stage, msl, res):
                 e['sbx'] = b['slot']
     if any('sbx' in e for e in binds) and not any(e['kind'] == abi.KIND_SBLEN for e in binds):
         raise ValueError(f'{key}: bounded storage buffers without their length table')
+    for e in binds:
+        if e['kind'] == abi.KIND_DRVCB and e['bank'] == 0 and c0_storage_rows(stage, msl, e['msl_name'], binds): e['sbuf_rows'] = True
     return binds
+
+
+def c0_storage_rows(stage, msl, name, binds):
+    """Whether a shader's uses of driver segment c0 (the argument buffer member name) are all reads of rows of storage buffers it declares: every use but the declaration reads
+    (*spvDescriptorSet0.<name>)._m0[k].x (y, z, w) with k the row of this stage's storage buffer slot r (SSBO[stage] + C0_ROW r) for which a KIND_SBUF binding has reg r.
+    Through c0 such a shader reaches no memory beyond those bindings: the profile key shader_sb_unaligned makes a translation read each storage buffer's address there (Program.cs
+    GlobalToStorage; DOOM (2016)'s culling geometry shaders), and a geometry run groups its draw with the others by those bindings' ranges (nvn_geometry.inc geo_access_of).
+    Another row, a computed index, the member handed to a function: no fact, and the run takes the shader's reach as unknown"""
+    base = SSBO.get(stage)
+    if base is None: return False
+    rows = {base + abi.C0_ROW * e['reg'] for e in binds if e['kind'] == abi.KIND_SBUF and e.get('reg') is not None}
+    word = r'\b' + re.escape(name) + r'\b'
+    uses, declared = len(re.findall(word, msl)), len(re.findall(word + r'\s*\[\[id\(\d+\)', msl))
+    reads = [int(k) * abi.C0_ROW for k in re.findall(r'\(\*spvDescriptorSet0\.' + re.escape(name) + r'\)\._m0\[(\d+)u?\]\.[xyzw]\)', msl)]
+    return bool(reads) and uses == declared + len(reads) and all(r in rows for r in reads)
+
 
 _GPTR_SITE = re.compile(r'translator: gptr site (\d+): c(\d+)\[(\d+)\] \+(\d+)$')
 

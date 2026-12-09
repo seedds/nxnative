@@ -16577,6 +16577,15 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, u
     return ps;
 }
 static id<MTLRenderPipelineState> pso_build(MTLRenderPipelineDescriptor *d, uint64_t off, NSError **e) { return pso_build_ex(d, off, e, 1); }   // off: host specialization (pso_off)
+// Profile key shader_sb_unaligned: these shaders count their storage offsets from the binding's address rounded down to 16 bytes (dmsh_xlate's QueryHasUnalignedStorageBuffer reads the
+// game's address from c0, which keeps it as the game set it), so the range the shader addresses starts there: the binding's address less its offset in its 16-byte block, and its size
+// grown by that offset. Returns the address and sets *size. The game's own range stays what a write is noted for and what the barriers track. For a storage buffer and for a compute
+// stage's uniform buffer alike: both are c0 pointers, which the translation traces the same way
+static inline uint64_t sb_rounded(const p_bind_buf *u, uint64_t *size) {
+    uint64_t lo = DM_GAME_SB_UNALIGNED && u ? (u->addr & 15) : 0;
+    *size = u && u->size ? u->size + lo : 0;
+    return u ? u->addr - lo : 0;
+}
 // Whether any sized storage/uniform binding on sh may need the sparse page-table fallback (sbuf_sparse).
 // Fast path: returns 0 immediately when the shader has no SBLEN table or no sparse virtual pool has ever been mapped.
 static int sbuf_sparse_need_sh(NvShader *sh, int nvn_stage) {
@@ -16585,10 +16594,11 @@ static int sbuf_sparse_need_sh(NvShader *sh, int nvn_stage) {
         const nvn_rbind *b = &sh->rf.b[i];
         if (!b->sbx || (b->kind != NVN_RB_SBUFP && b->kind != NVN_RB_UBOP) || b->reg >= 16) continue;
         const p_bind_buf *u = b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][b->reg] : &S.ssbo[nvn_stage][b->reg];
-        if (!u->addr || !u->size || (u->addr & 3) || u->size / 4 > INT32_MAX) continue;
+        uint64_t bsize; const uint64_t baddr = sb_rounded(u, &bsize);   // the range the shader addresses, as encode_args_slow binds it
+        if (!baddr || !bsize || (baddr & 3) || bsize / 4 > INT32_MAX) continue;
         void *mb; uint64_t mo = 0, gpu = 0, blen = 0;
-        if (mtl_gpu_addr_len(u->addr, u->size, &mb, &mo, &gpu, &blen) && blen > mo && blen - mo >= u->size) continue;
-        if (nvn_sparse_alias(u->addr, u->addr + u->size)) return 1;
+        if (mtl_gpu_addr_len(baddr, bsize, &mb, &mo, &gpu, &blen) && blen > mo && blen - mo >= bsize) continue;
+        if (nvn_sparse_alias(baddr, baddr + bsize)) return 1;
     }
     return 0;
 }
@@ -21413,29 +21423,30 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                 const p_bind_buf *u = reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][reg] : &S.ssbo[nvn_stage][reg]) : NULL; void *mb; uint64_t mo = 0, gpu = 0;
                 static struct { uint64_t gen; pc_ent pc; } g_sbm[NVN_RESOURCE_STAGES][16];
                 if (u && u->addr && u->size) {
-                    uint64_t sz = u->size, wlen = 0, blen = 0; int ok = 0;
+                    uint64_t bsize; const uint64_t baddr = sb_rounded(u, &bsize), blo = u->addr - baddr;   // the range the shader addresses (sb_rounded); blo: the game's address's offset in it
+                    uint64_t wlen = 0, blen = 0; int ok = 0;
                     int sm = b->kind == NVN_RB_SBUFP && reg < 16 && pc_tp() == g_pc_rep_tp;
-                    if (sm && g_sbm[nvn_stage][reg].gen == pgen && u->addr >= g_sbm[nvn_stage][reg].pc.lo && u->addr < g_sbm[nvn_stage][reg].pc.hi && sz <= UINT64_MAX - u->addr && pc_holds(&g_sbm[nvn_stage][reg].pc, u->addr, sz)) {
-                        mo = u->addr - g_sbm[nvn_stage][reg].pc.base; gpu = g_sbm[nvn_stage][reg].pc.gpu + mo; blen = g_sbm[nvn_stage][reg].pc.blen;
+                    if (sm && g_sbm[nvn_stage][reg].gen == pgen && baddr >= g_sbm[nvn_stage][reg].pc.lo && baddr < g_sbm[nvn_stage][reg].pc.hi && bsize <= UINT64_MAX - baddr && pc_holds(&g_sbm[nvn_stage][reg].pc, baddr, bsize)) {
+                        mo = baddr - g_sbm[nvn_stage][reg].pc.base; gpu = g_sbm[nvn_stage][reg].pc.gpu + mo; blen = g_sbm[nvn_stage][reg].pc.blen;
                         wlen = u->size;
                         ok = 1;
-                    } else if (mtl_gpu_addr_len(u->addr, sz, &mb, &mo, &gpu, &blen)) {
-                        if (sm) { const pc_ent *c = pc_get(u->addr, sz); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { g_sbm[nvn_stage][reg].gen = pgen; g_sbm[nvn_stage][reg].pc = *c; } else g_sbm[nvn_stage][reg].pc.hi = 0; }
-                        wlen = sbw_len(u->size, mb, mo); ok = 1;
-                    } else if (u->size > 1) {
+                    } else if (mtl_gpu_addr_len(baddr, bsize, &mb, &mo, &gpu, &blen)) {
+                        if (sm) { const pc_ent *c = pc_get(baddr, bsize); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { g_sbm[nvn_stage][reg].gen = pgen; g_sbm[nvn_stage][reg].pc = *c; } else g_sbm[nvn_stage][reg].pc.hi = 0; }
+                        wlen = sbw_len(u->size, mb, mo + blo); ok = 1;
+                    } else if (bsize > 1) {
                         uint64_t plo = 0, phi = 0;
-                        uint64_t clamped = mtl_pool_span(u->addr, &plo, &phi) && phi > u->addr && u->size > phi - u->addr ? phi - u->addr : 1;
-                        if (mtl_gpu_addr_len(u->addr, clamped, &mb, &mo, &gpu, &blen) || (clamped > 1 && mtl_gpu_addr_len(u->addr, 1, &mb, &mo, &gpu, &blen))) {
-                            wlen = sbw_len(u->size, mb, mo); ok = 1;
+                        uint64_t clamped = mtl_pool_span(baddr, &plo, &phi) && phi > baddr && bsize > phi - baddr ? phi - baddr : 1;
+                        if (mtl_gpu_addr_len(baddr, clamped, &mb, &mo, &gpu, &blen) || (clamped > 1 && mtl_gpu_addr_len(baddr, 1, &mb, &mo, &gpu, &blen))) {
+                            wlen = sbw_len(u->size, mb, mo + blo); ok = 1;
                         }
                     }
                     uint64_t room = blen > mo ? blen - mo : 0;
-                    if (sbuf_sparse(sblen, b, u->addr, u->size, room))
+                    if (sbuf_sparse(sblen, b, baddr, bsize, room))
                         return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
                     if (ok) {
                         p[b->aid] = gpu;
                         if (sblen && b->sbx) sblen_put_len(sblen, b, blen, mo);
-                        if (is_rw) sbw_note(u->addr, MIN(wlen, room), SBW_GPU);
+                        if (is_rw) sbw_note(u->addr, MIN(wlen, room > blo ? room - blo : 0), SBW_GPU);   // the game's own range, from its address
                     } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
                 } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
             }
@@ -21758,20 +21769,21 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             }
         } else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) {   // B: storage buffers / compute-stage uniforms are device pointers; the address is taken by NVN slot
             const p_bind_buf *u = reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][reg] : &S.ssbo[nvn_stage][reg]) : NULL;
+            uint64_t bsize; const uint64_t baddr = sb_rounded(u, &bsize), blo = u ? u->addr - baddr : 0;   // the range the shader addresses (sb_rounded); blo: the game's address's offset in it
             void *mb; uint64_t mo, gpu, blen = 0;
             // Bind the first Metal buffer directly. A sized sparse binding can also address later mapped pages through sbuf_sparse.
-            int hit = u && u->addr && u->size && mtl_gpu_addr_len(u->addr, u->size, &mb, &mo, &gpu, &blen);
-            if (!hit && u && u->addr && u->size > 1) {
+            int hit = baddr && bsize && mtl_gpu_addr_len(baddr, bsize, &mb, &mo, &gpu, &blen);
+            if (!hit && baddr && bsize > 1) {
                 uint64_t plo = 0, phi = 0;
-                uint64_t clamped = mtl_pool_span(u->addr, &plo, &phi) && phi > u->addr && u->size > phi - u->addr ? phi - u->addr : 1;
-                if (mtl_gpu_addr_len(u->addr, clamped, &mb, &mo, &gpu, &blen) || (clamped > 1 && mtl_gpu_addr_len(u->addr, 1, &mb, &mo, &gpu, &blen))) {
+                uint64_t clamped = mtl_pool_span(baddr, &plo, &phi) && phi > baddr && bsize > phi - baddr ? phi - baddr : 1;
+                if (mtl_gpu_addr_len(baddr, clamped, &mb, &mo, &gpu, &blen) || (clamped > 1 && mtl_gpu_addr_len(baddr, 1, &mb, &mo, &gpu, &blen))) {
                     hit = 1;
                     static int once; if (!once++) MLOG("storage buffer %#llx bound with %llu bytes, first Metal buffer covers %llu bytes (first such binding)",
-                                                       (unsigned long long)u->addr, (unsigned long long)u->size, (unsigned long long)(blen - mo));
+                                                       (unsigned long long)baddr, (unsigned long long)bsize, (unsigned long long)(blen - mo));
                 }
             }
             uint64_t room = hit && blen > mo ? blen - mo : 0;
-            uint64_t sparse = u && u->size ? sbuf_sparse(sblen, b, u->addr, u->size, room) : 0;
+            uint64_t sparse = bsize ? sbuf_sparse(sblen, b, baddr, bsize, room) : 0;
             has_sparse_buf |= sparse != 0;
             if (hit) {
                 __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mb;
@@ -21779,22 +21791,24 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 sblen_put_len(sblen, b, blen, mo);
             } else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
             if ((hit || sparse) && b->rw && b->kind == NVN_RB_SBUFP && !(reg < 32 && (sh->sb_ro >> reg & 1)))
-                sbw_note(u->addr, sparse ? sparse : MIN(sbw_len(u->size, mb, mo), room), SBW_GPU);
+                sbw_note(u->addr, sparse ? sparse : MIN(sbw_len(u->size, mb, mo + blo), room > blo ? room - blo : 0), SBW_GPU);   // the game's own range, from its address
             if (bl) PD("B %llu st%d sbufp reg%d %s addr=%#llx size=%llu %s direct=%llu sparse=%llu", g_stat_pass, nvn_stage, reg,
                        hit ? "real" : "dummy", u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull,
                        b->rw ? "rw" : "ro", (unsigned long long)room, (unsigned long long)sparse);
         } else if (b->kind == NVN_RB_SBUFU) {   // B: a storage buffer whose GPU address the game keeps in its own uniform buffer (Monster Hunter Rise's compute shaders: c3 + 0x38); read like a bindless handle
             uint64_t addr; ubo_read(nvn_stage, reg, b->off, 8, &addr); addr = ucb_handle_addr(addr);
+            const uint64_t baddr = DM_GAME_SB_UNALIGNED ? (addr & ~15ull) : addr, blo = addr - baddr;   // profile key shader_sb_unaligned: the shader counts from the address rounded down to 16 bytes (sb_rounded); its size is not known
             void *mb; uint64_t mo, gpu, blen = 0;
-            if (addr && mtl_gpu_addr_len_why(addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFU")) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) sbw_note(addr, sbw_len(0, mb, mo), SBW_GPU);
+            if (baddr && mtl_gpu_addr_len_why(baddr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFU")) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) sbw_note(addr, sbw_len(0, mb, mo + blo), SBW_GPU);
                                                                             sblen_put_len(sblen, b, blen, mo); }   // size not known: bounded by the buffer that holds it
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
             if (bl) PD("B %llu st%d sbufu reg%d+%#x addr=%#llx %s", g_stat_pass, nvn_stage, reg, b->off, (unsigned long long)addr, b->rw ? "rw" : "ro");
         } else if (b->kind == NVN_RB_SBUFQ) {   // B: a storage buffer whose GPU address the game pushed (c[24] at b->off, both blocks: PRAGMATA's compute buffer entries); resolved like NVN_RB_SBUFU
             uint64_t addr = 0; const uint8_t *pb = S.push[nvn_stage == 5 ? 1 : 0]; if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
             addr = ucb_handle_addr(addr);
+            const uint64_t baddr = DM_GAME_SB_UNALIGNED ? (addr & ~15ull) : addr, blo = addr - baddr;   // profile key shader_sb_unaligned, as SBUFU above
             void *mb; uint64_t mo, gpu, blen = 0;
-            if (addr && mtl_gpu_addr_len_why(addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFQ")) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) sbw_note(addr, sbw_len(0, mb, mo), SBW_GPU);
+            if (baddr && mtl_gpu_addr_len_why(baddr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFQ")) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) sbw_note(addr, sbw_len(0, mb, mo + blo), SBW_GPU);
                                                                             sblen_put_len(sblen, b, blen, mo); }
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0);
                    // An unmapped page of a sparse pool's reservation reads 0 on the GPU, as the dummy does: Resident Evil 4's 0ee0c5f004239ce2 at frame 5 is pushed an address 0x4400000 into

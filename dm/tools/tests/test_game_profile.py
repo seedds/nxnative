@@ -1,5 +1,6 @@
 # dm/games/game.py's profile-key validation, on a synthetic profile: pso_gpu (the GPU architectures the app's offline pipeline archive is made for, beside pso_mtl4) takes, none and no others,
-# and a profile without the key generates its header unchanged; the game's upscaler shaders (the launcher's Game's upscaler) are the compute shaders its shader map found in an NDSR pack, under any name or container
+# and a profile without the key generates its header unchanged; the game's upscaler shaders (the launcher's Game's upscaler) are the compute shaders its shader map found in an NDSR pack, under any name or container;
+# shader_sb_unaligned's define is 0 without the key and 1 with it on, and another value is refused
 from pathlib import Path
 import os
 import subprocess
@@ -183,6 +184,24 @@ class ShaderCovers(unittest.TestCase):
             for v in cov:
                 self.assertIn(v, builds, f'{g.id}: shader_covers {v} is not a registered build')
                 self.assertNotIn(v, sv, f'{g.id}: shader_covers repeats shader_versions {v}')
+
+
+class ShaderSbUnaligned(unittest.TestCase):
+    def test_define_and_validation(self):
+        texts = []
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir()
+            for rows in ('', 'shader_sb_unaligned\ton\n', 'shader_sb_unaligned\toff\n', 'shader_sb_unaligned\tmaybe\n'):
+                (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                out = Path(d, 'game.h')
+                r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
+                                   env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+                texts.append((r.returncode, out.read_text() if out.exists() else '', (r.stderr + r.stdout).strip()))
+        self.assertEqual([t[0] for t in texts[:3]], [0, 0, 0], texts)
+        self.assertEqual([[l for l in t[1].splitlines() if l.startswith('#define DM_GAME_SB_UNALIGNED ')] for t in texts[:3]],
+                         [['#define DM_GAME_SB_UNALIGNED 0'], ['#define DM_GAME_SB_UNALIGNED 1'], ['#define DM_GAME_SB_UNALIGNED 0']])
+        self.assertNotEqual(texts[3][0], 0)
+        self.assertIn('shader_sb_unaligned must be on or off: maybe', texts[3][2])
 
 
 class RepositoryProfileTables(unittest.TestCase):

@@ -119,22 +119,52 @@ static void empty_stream_contract(void) {
     EXPECT("a stream with data stays listed",1,csh_draw_reads(pr,&d,NULL,r,&n)&&n==1);
     state_reset();
 }
-enum { DEP_STORAGE, DEP_UNIFORM, RUN_EMPTY_STREAM, NORUN_UNALIGNED_STREAM };
+// A shader that reads driver segment c0 reaches whatever address it finds there, so a run takes its reach as unknown, unless every row it reads is the row of a
+// storage buffer it declares (the build records that it does: reflection sbuf_rows): then its reach is that binding's range, which the access adds. With the profile
+// key shader_sb_unaligned every shader with a storage buffer reads c0, and each of DOOM (2016)'s culling draws was a run of its own
+static void c0_reader_contract(void) {
+    NvProg *pr=[NvProg new];state_reset();NvShader *vs=[NvShader new];pr->sh[0]=vs;
+    S.ssbo[0][0]=(p_bind_buf){.addr=0x123002,.size=0x100};
+    vs->rf.nb=1;vs->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=0,.rw=1};geo_access a=geo_access_of(pr,nil);
+    EXPECT("a storage buffer alone is a known range",1,a.n==1&&!a.unknown);
+    vs->rf.nb=2;vs->rf.b[1]=(nvn_rbind){.kind=NVN_RB_DRV0,.aid=1};vs->rf.drv_read[0]=1;a=geo_access_of(pr,nil);
+    EXPECT("a shader reading c0 reaches memory no range names",1,a.unknown);
+    vs->rf.b[1].srows=1;a=geo_access_of(pr,nil);
+    EXPECT("c0 read at the rows of declared storage buffers only is a known reach",0,a.unknown);
+    EXPECT("the reach is the storage buffer's range, a write",1,a.n==1&&a.r[0].lo==0x123002&&a.r[0].hi==0x123102&&a.writes==1);
+    vs->rf.nb=3;vs->rf.b[2]=(nvn_rbind){.kind=NVN_RB_DRV0,.aid=2};a=geo_access_of(pr,nil);
+    EXPECT("a second c0 binding that reads other rows keeps the reach unknown",1,a.unknown);
+    state_reset();
+    char error[160]={0};NvShader *j=[NvShader new];   // the reflection's field, as the build writes it (dmsh_reflect.py c0_storage_rows)
+    NSDictionary *json=@{@"route":@"B",@"bindings":@[@{@"kind":@"drvcb",@"bank":@0,@"arg_id":@1,@"msl_name":@"vp_c0",@"msl_type":@"constant uint4*",@"sbuf_rows":@YES},
+                                      @{@"kind":@"drvcb",@"bank":@2,@"arg_id":@2,@"msl_name":@"vp_c2",@"msl_type":@"constant uint4*"}]};
+    EXPECT("sbuf_rows reaches the c0 binding and marks the segment read",1,nvn_refl_from_json(json,&j->rf,error,sizeof error)==0&&j->rf.nb==2&&j->rf.b[0].srows==1&&j->rf.b[1].srows==0&&j->rf.drv_read[0]&&j->rf.drv_read[2]);
+    json=@{@"route":@"B",@"bindings":@[@{@"kind":@"drvcb",@"bank":@0,@"arg_id":@1,@"msl_name":@"vp_c0",@"msl_type":@"constant uint4*"}]};NvShader *k=[NvShader new];
+    EXPECT("a c0 binding without the field keeps the reach unknown",1,nvn_refl_from_json(json,&k->rf,error,sizeof error)==0&&k->rf.b[0].srows==0);
+}
+enum { DEP_STORAGE, DEP_UNIFORM, RUN_EMPTY_STREAM, NORUN_UNALIGNED_STREAM, RUN_C0_ROWS, NORUN_C0_OTHER };
 static void dependency(int mode) {
     int uniform=mode==DEP_UNIFORM,independent=mode>=RUN_EMPTY_STREAM;   // independent: the two draws touch different memory
+    // c0: the geometry kernel reads its storage buffer's row of driver segment c0 (row 65: the geometry stage's slot 0), as a translation with the profile key
+    // shader_sb_unaligned does (DOOM (2016)'s culling geometry shaders); rows: every row it reads is the row of a storage buffer it declares (reflection sbuf_rows)
+    int c0=mode>=RUN_C0_ROWS,rows=mode==RUN_C0_ROWS;
     id<MTLLibrary> l=library(@"#include <metal_stdlib>\nusing namespace metal;\n"
       "struct B{device uint*p[[id(0)]];};struct C{device float*dst;uint4 info;};\n"
       "vertex float4 unused(constant B&b[[buffer(0)]]){return float4(float(b.p[0]),0,0,1);}\n"
       "vertex void capture(uint v[[vertex_id]],constant B&b[[buffer(0)]],constant C&c[[buffer(13)]]){c.dst[0]=float(b.p[0]);}\n"
       "struct G{device float*in[[id(0)]];device float4*out[[id(1)]];device uint*ix[[id(2)]];constant uint4*info[[id(3)]];device uint*map[[id(4)]];device uint*p[[id(5)]];};\n"
       "kernel void geometry(constant G&g[[buffer(0)]],uint3 t[[thread_position_in_grid]]){if(t.x||t.y||t.z)return;float x=g.in[0]*.8-.8;g.p[0]=uint(g.in[0])+1;g.out[0]=float4(x,-.5,0,1);g.out[1]=float4(x+.6,-.5,0,1);g.out[2]=float4(x,.5,0,1);g.ix[0]=0;g.ix[1]=1;g.ix[2]=2;g.ix[3]=0xffffffffu;}\n"
+      "struct H{device float*in[[id(0)]];device float4*out[[id(1)]];device uint*ix[[id(2)]];constant uint4*info[[id(3)]];device uint*map[[id(4)]];device uint*p[[id(5)]];constant uint4*seg[[id(6)]];};\n"
+      "kernel void geometry_c0(constant H&g[[buffer(0)]],uint3 t[[thread_position_in_grid]]){if(t.x||t.y||t.z)return;float x=g.in[0]*.8-.8;g.p[0]=g.seg[65].x>>4;g.out[0]=float4(x,-.5,0,1);g.out[1]=float4(x+.6,-.5,0,1);g.out[2]=float4(x,.5,0,1);g.ix[0]=0;g.ix[1]=1;g.ix[2]=2;g.ix[3]=0xffffffffu;}\n"
       "struct V{device float4*p[[id(0)]];};vertex float4 reader(uint v[[vertex_id]],constant V&a[[buffer(0)]]){return a.p[v];}\nfragment float4 red(){return float4(1,0,0,1);}\n");
     int helpers[]={0,1,2,3,4},rh[]={1};NvProg *pr=[NvProg new];
     pr->sh[0]=shader(l,@"unused",0,NULL,0);NvShader *vs=pr->sh[0];vs->geo_fn=[l newFunctionWithName:@"capture"];
     vs->rf.nb=1;vs->rf.b[0]=(nvn_rbind){.kind=uniform?NVN_RB_CBUF:NVN_RB_SBUFP,.reg=0,.aid=0};
     vs->ae=[vs->geo_fn newArgumentEncoderWithBufferIndex:0];vs->arg_len=vs->ae.encodedLength;
-    pr->sh[1]=shader(l,@"red",1,NULL,0);pr->sh[2]=shader(l,@"geometry",2,helpers,5);NvShader *gs=pr->sh[2];
-    gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=5,.rw=1};gs->ae=[gs->fn newArgumentEncoderWithBufferIndex:0];gs->arg_len=gs->ae.encodedLength;
+    pr->sh[1]=shader(l,@"red",1,NULL,0);pr->sh[2]=shader(l,c0?@"geometry_c0":@"geometry",2,helpers,5);NvShader *gs=pr->sh[2];
+    gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=5,.rw=1};
+    if(c0){gs->rf.b[gs->rf.nb++]=(nvn_rbind){.kind=NVN_RB_DRV0,.aid=6,.srows=(uint8_t)rows};gs->rf.drv_read[0]=1;}
+    gs->ae=[gs->fn newArgumentEncoderWithBufferIndex:0];gs->arg_len=gs->ae.encodedLength;
     strcpy(gs->key,"fedcba9876543210_b");gs->geo_vertices=3;gs->geo_invocations=1;gs->geo_output=7;gs->geo_stride=4;gs->geo_index_stride=4;
     g_shcache=[NSMutableDictionary dictionary];g_shcache[@"fedcba9876543210_bg0"]=gs;g_shcache[@"fedcba9876543210_bgv"]=shader(l,@"reader",0,rh,1);
     prog_t cp={.serial=9700+mode};serial_put(cp.serial,pr);
@@ -144,7 +174,7 @@ static void dependency(int mode) {
     p_set_rt rt={.n=1};rt.color[0]=&target;EMIT(OP_SET_RT,rt);p_viewports vp={.n=1};vp.v[0][2]=vp.v[0][3]=32;EMIT(OP_VIEWPORTS,vp);
     p_clear_color cl={.mask=15,.rgba={0,0,0,1}};EMIT(OP_CLEAR_COLOR,cl);p_bind_program bp={&cp,7};EMIT(OP_BIND_PROGRAM,bp);
     p_bind_buf bind={.stage=0,.index=0,.addr=(uint64_t)(cmd+32768),.size=4};if(uniform){EMIT(OP_BIND_UBO,bind);}else{EMIT(OP_BIND_SSBO,bind);}bind.stage=2;EMIT(OP_BIND_SSBO,bind);
-    if(independent){p_bind_vbuf vb={.first=3,.n=1};vb.r[0]=mode==RUN_EMPTY_STREAM?(NVNbufferRange){1,0}:(NVNbufferRange){(uint64_t)(cmd+24577),16};EMIT(OP_BIND_VBUF,vb);}
+    if(independent){p_bind_vbuf vb={.first=3,.n=1};vb.r[0]=mode==RUN_EMPTY_STREAM?(NVNbufferRange){1,0}:(NVNbufferRange){(uint64_t)(cmd+(mode==NORUN_UNALIGNED_STREAM?24577:24576)),16};EMIT(OP_BIND_VBUF,vb);}
     p_draw d={.prim=0,.count=1,.instances=1};EMIT(OP_DRAW,d);
     if(independent){bind.stage=0;bind.addr+=16;EMIT(OP_BIND_SSBO,bind);bind.stage=2;EMIT(OP_BIND_SSBO,bind);}
     EMIT(OP_DRAW,d);op_hdr end={OP_END,8};memcpy(cmd+used,&end,8);
@@ -153,9 +183,13 @@ static void dependency(int mode) {
     id<MTLBuffer> rb=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];EXPECT("readback buffer",1,rb!=nil);if(!rb)abort();[blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];finish();
     uint8_t *px=rb.contents;
     if(independent) {
-        EXPECT("first draw wrote its own storage",1,*(uint32_t*)(cmd+32768));EXPECT("second draw wrote its own storage",1,*(uint32_t*)(cmd+32768+16));
+        EXPECT("first draw wrote its own storage",1,c0?*(uint32_t*)(cmd+32768)!=0:*(uint32_t*)(cmd+32768)==1);EXPECT("second draw wrote its own storage",1,c0?*(uint32_t*)(cmd+32768+16)!=0:*(uint32_t*)(cmd+32768+16)==1);
         EXPECT("the draws cover their position",1,px[(14*32+5)*4]>200);
-        EXPECT(mode==RUN_EMPTY_STREAM?"an empty stream at an unaligned address does not keep draws out of a run":"a stream with data at an unaligned address stays out of a run",mode==RUN_EMPTY_STREAM?2:1,g_geo_nrun);
+        int joined=mode==RUN_EMPTY_STREAM||mode==RUN_C0_ROWS;
+        const char *why=mode==RUN_EMPTY_STREAM?"an empty stream at an unaligned address does not keep draws out of a run":mode==NORUN_UNALIGNED_STREAM?"a stream with data at an unaligned address stays out of a run":
+                        rows?"a kernel reading only rows of its declared storage buffers in c0 joins a run":"a kernel reading other rows of c0 stays out of a run";
+        EXPECT(why,joined?2:1,g_geo_nrun);
+        if(c0)EXPECT("each kernel read its own draw's row of c0",1,*(uint32_t*)(cmd+32768)==((uint32_t)(uint64_t)(cmd+32768)>>4)&&*(uint32_t*)(cmd+32768+16)==((uint32_t)(uint64_t)(cmd+32768+16)>>4));
     } else {
         EXPECT("next capture sees earlier GS write",2,*(uint32_t*)(cmd+32768));
         EXPECT("first draw covers original position",1,px[(14*32+5)*4]>200);EXPECT("dependent draw covers updated position",1,px[(14*32+18)*4]>200);
@@ -166,6 +200,7 @@ static void dependency(int mode) {
 }
 int main(int argc,char **argv){@autoreleasepool{
     if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
-    access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+    access_contract();drain_contract();mtl_init();empty_stream_contract();c0_reader_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+    dependency(RUN_C0_ROWS);dependency(NORUN_C0_OTHER);
     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

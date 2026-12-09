@@ -602,6 +602,19 @@ t_vbuf: $(OBJ_DIR)/t/t_vbuf.m.o $(MTL_T_OBJ)
 check_t_vbuf: t_vbuf
 	MTL_DEBUG_LAYER=1 ./t_vbuf
 	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
+# A storage buffer bound for shaders that count from the binding rounded down to 16 bytes (the profile key shader_sb_unaligned; nvn_mtl.m sb_rounded): this test's copy of
+# the profile header has the key on, whatever the game given to make
+SB_HDR = $(OBJ_DIR)/sb_rounded/game_profile.h
+$(SB_HDR): $(GAME_H)
+	@mkdir -p $(dir $@)
+	sed 's/^#define DM_GAME_SB_UNALIGNED .*/#define DM_GAME_SB_UNALIGNED 1/' $< > $@
+$(OBJ_DIR)/t/t_sbuf_rounded.m.o: CFLAGS := -I$(dir $(SB_HDR)) $(CFLAGS)
+$(OBJ_DIR)/t/t_sbuf_rounded.m.o: $(SB_HDR)
+t_sbuf_rounded: $(OBJ_DIR)/t/t_sbuf_rounded.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_sbuf_rounded
+check_t_sbuf_rounded: t_sbuf_rounded
+	MTL_DEBUG_LAYER=1 ./t_sbuf_rounded
 t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1

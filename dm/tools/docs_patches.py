@@ -122,6 +122,8 @@ SWITCH_BINDING = [
      'why': 'the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout'}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default"}),
+    ('shader_sb_unaligned', '', {'what': 'storage offsets from the binding rounded down to 16 bytes', 'now': 'game', 'goal': 'host', 'purpose': 'shaders',
+     'why': 'right for every game whose shaders bind storage buffers at any byte address, but it adds a constant buffer read to every storage access, so it stays a key until the translator keeps it to the shaders that need it'}),
     ('shader_key_skip', '', {'what': 'control-section bytes left out of shader keys', 'now': 'game', 'goal': 'game', 'purpose': 'shaders',
      'why': "the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key"}),
     ('ue_texture_pool', '', {'what': "Unreal's texture streaming pool", 'now': 'game', 'goal': 'game', 'purpose': 'memory', 'why': "the game's own budget, raised to its Windows value"}),

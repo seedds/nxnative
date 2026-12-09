@@ -172,6 +172,11 @@ static partial class SwshXlate
         public bool QueryHostSupportsNonConstantTextureGatherOffsets() => false;
         public bool QueryHostSupportsTextureShadowLod() => true;
         public bool QueryHostSupportsDepthClipControl() => false;   // Metal has no -1..1 clip control; the depth convention is not left to the translator, the rewrite is added per entry point in the MSL (see the file header)
+        // Job sb_unaligned = true (the profile's shader_sb_unaligned): the game binds storage buffers at any byte address. GlobalToStorage then reads each binding's address from c0 at run time and counts
+        // offsets from it rounded down to the host's storage buffer alignment, so a store narrower than a word, which the game computes from the full address, keeps the address's low bits; the replay binds
+        // such a buffer at that rounded address (nvn_mtl.m encode_args_). Without it an offset counts from the exact binding, which Metal cannot hold off a word boundary. A c0 read is added to every storage access, so it is a job flag
+        public bool QueryHasUnalignedStorageBuffer() => _job["sb_unaligned"] is JsonNode n && (bool)n;
+        public int QueryHostStorageBufferOffsetAlignment() => 16;
         // Job reduced = true: relaxed precision - the translator marks NoContraction only on operations that must be exact (the default marks all: keeps the bit-exact results of Maxwell's separate rounding, at the cost of many optimization-disabled spvFMul etc. in the MSL)
         public bool QueryHostReducedPrecision() => _job["reduced"] is JsonNode n && (bool)n;
         // Job softfloat64 = true: the host has no FP64, so Ryujinx's DoubleToFloat pass lowers double operations to float (Metal has no double type). Set only on the retry of a

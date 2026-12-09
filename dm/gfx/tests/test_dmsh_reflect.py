@@ -325,5 +325,60 @@ class DomainStorageBuffers(unittest.TestCase):
         self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
 
 
+class DriverSegmentStorageRows(unittest.TestCase):
+    # DOOM (2016)'s culling geometry kernel as the profile key shader_sb_unaligned translates it (1751093df6fb9610_bl0): each store counts from its storage
+    # buffer's address, which the kernel reads from the row of that buffer's slot in driver segment c0 (nvn_geometry.inc geo_c0_known reads the fact)
+    GS, VS = dmsh_abi.C0_SSBO_GS, dmsh_abi.C0_SSBO_VS   # the geometry and the vertex stages' storage buffer tables in c0
+
+    def reflected(self, stage, prefix, base, slots, body, extra=''):
+        source = ('struct spvDescriptorSetBuffer0 {\n' + ''.join(f'    device uint* {prefix}_s{i} [[id({i})]];\n' for i in range(len(slots)))
+                  + f'    constant int4* {prefix}_c0 [[id({len(slots) + 1})]];\n' + extra + '};\n'
+                  + 'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]) {\n' + body + '}\n')
+        res = {'sbufs': [{'binding': i, 'slot': r, 'cb_slot': 0, 'cb_offset': (base + dmsh_abi.C0_ROW * r) // 4, 'flags': 1} for i, r in enumerate(slots)]}
+        return {b['msl_name']: b for b in REFLECT('synthetic', stage, source, res)}
+
+    def test_the_rows_of_declared_storage_buffers(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0, 1), '    int _6575 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[65].x) & (-16);\n'
+                                                  '    int _6683 = _6665 + as_type<int>((*spvDescriptorSet0.gp_c0)._m0[66].x);\n')
+        self.assertTrue(gs['gp_c0']['sbuf_rows'])
+
+    def test_a_vertex_shader_counts_from_its_own_table(self):
+        vs = self.reflected('vs', 'vp', self.VS, (0,), '    int _49 = _47 + as_type<int>((*spvDescriptorSet0.vp_c0)._m0[17].x);\n')
+        self.assertTrue(vs['vp_c0']['sbuf_rows'])
+
+    def test_a_row_of_a_slot_the_shader_does_not_declare_is_no_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0, 2), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[66].x);\n')
+        self.assertNotIn('sbuf_rows', gs['gp_c0'])
+
+    def test_another_row_of_the_segment_is_no_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0,), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[65].x);\n'
+                                                '    float _2 = (*spvDescriptorSet0.gp_c0)._m0[99].w;\n')
+        self.assertNotIn('sbuf_rows', gs['gp_c0'])
+
+    def test_another_stages_table_is_no_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0,), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[17].x);\n')   # row 17: the vertex stage's slot 0
+        self.assertNotIn('sbuf_rows', gs['gp_c0'])
+
+    def test_a_computed_index_is_no_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0, 1), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[65].x);\n'
+                                                   '    int _2 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[int(_5)].x);\n')
+        self.assertNotIn('sbuf_rows', gs['gp_c0'])
+
+    def test_the_member_handed_to_a_function_is_no_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0, 1), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c0)._m0[65].x);\n'
+                                                   '    int _2 = helper((*spvDescriptorSet0.gp_c0), 1);\n')
+        self.assertNotIn('sbuf_rows', gs['gp_c0'])
+
+    def test_segment_c2_never_carries_the_fact(self):
+        gs = self.reflected('gs', 'gp', self.GS, (0,), '    int _1 = as_type<int>((*spvDescriptorSet0.gp_c2)._m0[65].x);\n',
+                             extra='    constant int4* gp_c2 [[id(2)]];\n')
+        self.assertEqual(gs['gp_c2']['bank'], 2)
+        self.assertNotIn('sbuf_rows', gs['gp_c2'])
+
+    def test_a_stage_whose_table_was_never_measured_is_no_fact(self):
+        hs = self.reflected('hs', 'hp', 0, (0,), '    int _1 = as_type<int>((*spvDescriptorSet0.hp_c0)._m0[65].x);\n')
+        self.assertNotIn('sbuf_rows', hs['hp_c0'])
+
+
 if __name__ == '__main__':
     unittest.main()

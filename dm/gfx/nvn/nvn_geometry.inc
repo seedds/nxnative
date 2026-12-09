@@ -325,6 +325,15 @@ static void geo_access_add(geo_access *a, uint64_t lo, uint64_t size, int write)
     a->r[a->n]=(geo_range){lo,lo+size,write};
     if(write)a->writes|=1ull<<a->n; a->n++;
 }
+// A shader that reads driver segment c0 reaches whatever address it finds there, so a run takes its reach as unknown. Unless every row it reads is the row of a storage
+// buffer it declares (the build records that it does: nvn_rbind srows): its reach is those bindings' ranges, which geo_access_of adds. The profile key shader_sb_unaligned
+// makes each shader with a storage buffer such a reader (it counts each offset from the binding's address, read from c0 as the game set it), which kept every one of
+// DOOM (2016)'s culling draws in a run of its own: 259 encoders a frame in its first stairwell, against 105-110 for the same draws in runs
+static int geo_c0_known(NvShader *sh) {
+    int n = 0;
+    for (int i = 0; i < sh->rf.nb; i++) { if (sh->rf.b[i].kind != NVN_RB_DRV0) continue; if (!sh->rf.b[i].srows) return 0; n++; }
+    return n > 0;
+}
 // A run moves every capture/GS ahead of every raster draw. Keep that ordering
 // only when external buffer accesses cannot communicate between its jobs.
 static geo_access geo_access_of(NvProg *pr, NvShader *gs) {
@@ -332,7 +341,7 @@ static geo_access geo_access_of(NvProg *pr, NvShader *gs) {
     for (int i=0;i<16;i++) if (S.vbuf[i].size) geo_access_add(&a,S.vbuf[i].address,S.vbuf[i].size,0);   // an empty stream reads no guest memory (an unknown range otherwise)
     for (int st=0;st<3;st++) {
         NvShader *sh=st==2?gs:pr->sh[st]; if (!sh) continue;
-        if (sh->rf.drv_read[0]) a.unknown=1;
+        if (sh->rf.drv_read[0] && !geo_c0_known(sh)) a.unknown=1;
         for (int i=0;i<sh->rf.nb;i++) {
             const nvn_rbind *b=&sh->rf.b[i];
             if ((b->kind==NVN_RB_TEX || b->kind==NVN_RB_TEXU || b->kind==NVN_RB_TEXD || b->kind==NVN_RB_TEXA) && b->dtt==MTLTextureTypeTextureBuffer) a.unknown=1;

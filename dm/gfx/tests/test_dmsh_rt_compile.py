@@ -77,7 +77,7 @@ class RtCompile(unittest.TestCase):
     def test_ordinary_nvn2_graphics_job_accepts_short_control_sections(self):
         code = bytes(0x100) + b'constant data'
         env = lift('job_for', dmsh_ampere=dmsh_ampere, abi=abi, struct=struct, os=os,
-                   FACTS={})
+                   FACTS={}, GAME={})
         with tempfile.TemporaryDirectory() as work:
             for size in (0x48, 0x50, 0x56, 0x57, 0xe0):
                 with self.subTest(control_size=size):
@@ -90,6 +90,20 @@ class RtCompile(unittest.TestCase):
                     self.assertEqual((job['stage'], job['arch']), ('vs', 'sm86'))
                     self.assertEqual(Path(job['code']).read_bytes(), code[:0x80])
                     self.assertEqual(c1, b'constant data')
+
+    def test_the_profile_key_shader_sb_unaligned_is_the_jobs_flag(self):
+        # The translator's QueryHasUnalignedStorageBuffer answers the job's sb_unaligned, which job_for sets from the profile's shader_sb_unaligned (a shader chain input, so the
+        # key is in every shader's cache key: shader_key). Off or absent, the job carries no flag
+        code = bytes(0x100) + b'constant data'
+        control = bytearray(0xe0)
+        struct.pack_into('<II', control, 0, 0x98761234, 0xc9)
+        struct.pack_into('<I', control, 0x38, 0x80)
+        struct.pack_into('<II', control, 0x40, 0x100, len(code))
+        for profile, wanted in (({'shader_sb_unaligned': 'on'}, True), ({'shader_sb_unaligned': 'off'}, False), ({}, False)):
+            env = lift('job_for', dmsh_ampere=dmsh_ampere, abi=abi, struct=struct, os=os, FACTS={}, GAME=profile)
+            with tempfile.TemporaryDirectory() as work:
+                job, _ = env['job_for']('sb-flag', 'vs_other.bin', bytes(0x38) + code + control, work)
+            self.assertEqual(job.get('sb_unaligned', False), wanted, profile)
 
     def test_ordinary_job_still_rejects_nvn2_rt_stage_when_present(self):
         env = lift('job_for', dmsh_ampere=dmsh_ampere)

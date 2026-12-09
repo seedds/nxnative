@@ -11,7 +11,7 @@ import unittest
 path = Path(__file__).resolve().parents[1] / 'tools/dmsh_build.py'
 nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name in ('early_fragment_tests', 'job_for', 'unity_acescc_lut')]
 sys.path.insert(0, str(path.parent)); import dmsh_ampere, dmsh_abi
-scope = {'struct': struct, 'os': os, 'hashlib': hashlib, 'dmsh_ampere': dmsh_ampere, 'abi': dmsh_abi, 'FACTS': {}, 'tf_layout': lambda key, ctl: None, 'vertex_ab': lambda key, code, ctl: None}
+scope = {'struct': struct, 'os': os, 'hashlib': hashlib, 'dmsh_ampere': dmsh_ampere, 'abi': dmsh_abi, 'FACTS': {}, 'GAME': {}, 'tf_layout': lambda key, ctl: None, 'vertex_ab': lambda key, code, ctl: None}   # GAME: the profile's keys, as job_for reads shader_sb_unaligned from
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
 early = scope['early_fragment_tests']; job_for = scope['job_for']
 

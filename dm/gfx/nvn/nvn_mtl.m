@@ -1988,6 +1988,11 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
 static uint32_t g_seg;   // Index of the segment being encoded in this submission (0 until the first sub_cut)
 static uint64_t g_cbgen; static int gsb_held(const void *mem, uint64_t size);   // main command buffers committed; whether storage overlaps what the one being encoded writes on the GPU (gsb_store)
+static int g_nrtmd, g_rtmd_flushing; static void rt_mirror_drain(void);
+static int rtmd_hits_range(uint64_t lo, uint64_t hi);
+static int rtmd_overlaps_tex(const tex_t *t);
+static int rtmd_overlaps_alias(const tex_t *t);
+static int tex_storage_overlap(const tex_t *a, const tex_t *b);
 typedef struct seg_clk seg_clk; static seg_clk *g_sclk; static void seg_clk_put(seg_clk *c);   // Counter timestamps by segment (see gpu_ticks)
 // ---------- Conditional rendering ----------
 // SetRenderEnableConditional(mode, rec) enables rendering if the 64-bit counter of the report at rec equals (RENDER_IF_EQUAL) or differs from (RENDER_IF_NOT_EQUAL) the one at
@@ -3119,6 +3124,7 @@ static void draw_copy_flush(void) {
 }
 static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     if (!n) return;
+    if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_hits_range(src, src + n) || rtmd_hits_range(dst, dst + n))) rt_mirror_drain();
     int forward = replay && enc_open() && draw_copy_defer(src, dst, n);
     if (!forward && replay && enc_open() && sub_copy_defer_ub(src, dst, n)) return;
     rc_copy(src,dst,n);
@@ -4035,6 +4041,7 @@ void mtl_ubp_stats(uint64_t *made, uint64_t *reused, uint64_t *refused) { *made 
 void mtl_ubp_why(uint64_t w[6]) { memcpy(w, g_ubp_why, sizeof g_ubp_why); }
 void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
     if (!n) return;
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_hits_range(dst, dst + n)) rt_mirror_drain();
     rc_write(dst,n,data,0);
     post_shadow_wb(dst, n);
     int pi = pend_add(dst, n, 1);
@@ -4063,6 +4070,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
 
 // In-order buffer fill within the submission: all four bytes equal → fillBuffer; otherwise copied in chunks from a 64 KiB pattern buffer
 static void sub_fill_buffer(uint64_t dst, uint64_t n, uint32_t value, void *db, uint64_t dof) {
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_hits_range(dst, dst + n)) rt_mirror_drain();
     rc_write(dst,n,&value,4);
     post_shadow_wb(dst, n);
     pend_add(dst, n, 3); g_mdx_epoch++;
@@ -4536,6 +4544,7 @@ static void treg_res_check(void);
 static void b2b_flush(void);
 static void cb_seal(void) {
     if (g_tf_enc) tf_pass_end();
+    if (g_nrtmd) rt_mirror_drain();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (g_b2b_n) b2b_flush();
     up_flush();
@@ -5292,6 +5301,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
 // The same upgrade adds render-target usage for a whole-level clear (clear_tex) of a texture made without it: Monster Hunter Rise clears a 32x80 packaged one
 static void tex_zero_fill(id<MTLTexture> mt);
 static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextureUsage add, MTLPixelFormat view_pf) {
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(t)) rt_mirror_drain();
     id holder = tex_get(t->serial);
     // A serial may hold a storage-sharing view of the asked texture, or the asked texture may be that view. Rebuild the view on the upgraded parent with its original mip range.
     id<MTLTexture> view = ![holder isKindOfClass:[NvPkg class]] && obj_is_tex(holder) && ((id<MTLTexture>)holder).parentTexture
@@ -9171,6 +9181,7 @@ static void gsb_missed(const tex_t *t, unsigned level, const char *why) {   // a
 // After a GPU write into level `level`, images [slice, slice + n) (layers, or a 3D texture's depth planes), of the texture: its region r (texels; NULL for the whole level) from the host texture mt
 static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r) {
     if (!n || !mt || !gsb_target(t)) return;
+    if (__builtin_expect(g_nrtmd != 0, 0) && !g_rtmd_flushing && rtmd_overlaps_tex(t)) rt_mirror_drain();
     if (!gsb_host_ok(t, mt) || level >= mt.mipmapLevelCount) { gsb_missed(t, level, "the host texture does not hold its bytes"); return; }
     gsb_geo g; if (gsb_geom(t, level, slice, n, r, &g) || (16 % g.bpb)) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
     if (!g.d3 && slice + n > mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6 : 1)) return;
@@ -9195,6 +9206,7 @@ static void gsb_store(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigne
 static void gsb_store_buf(const tex_t *t, unsigned level, unsigned slice, unsigned n, const NVNcopyRegion *r, uint64_t src, size_t row, size_t img) {
     int bw, bh;
     if (!n || !gsb_target(t) || !nvn_fmt_bpb(t->d.format, &bw, &bh) || bw <= 0 || bh <= 0) return;
+    if (__builtin_expect(g_nrtmd != 0, 0) && !g_rtmd_flushing && rtmd_overlaps_tex(t)) rt_mirror_drain();
     gsb_geo g;
     if (r->xoffset < 0 || r->yoffset < 0 || r->xoffset % bw || r->yoffset % bh || gsb_geom(t, level, slice, n, r, &g)
         || (uint32_t)((r->width + bw - 1) / bw) * g.bpb != g.xb1 - g.xb0 || (uint32_t)((r->height + bh - 1) / bh) != g.rows) { gsb_missed(t, level, "a region or layout the store does not take"); return; }
@@ -9215,15 +9227,92 @@ static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
         if (bcrt_is(c.texture)) continue;   // a bcrt shadow is always 1 slice/plane; keep the real target's slice/depthPlane from rp_begin_ex_
         g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_rtm[i].n = pd.renderTargetArrayLength > 1 ? (unsigned)pd.renderTargetArrayLength : 1; }
 }
-// After the pass has ended, every layer it drew. The stores open the copy encoder, which is closed again: callers of rp_end may open an encoder of their own next and rely on none being
-// open (with it left open, Tears of the Kingdom stopped presenting on loading its opening at frame 1983)
-static void rt_mirror_flush(void) {
-    int n = g_nrtm; g_nrtm = 0;
+// Deferred render-target storage mirrors within the current command buffer: consecutive passes into CPU-visible render targets coalesce repeated writes to the same subresource and
+// share a single compute/copy encoder when drained (at segment/submission end or before any reader/alias of their backing memory), instead of opening and closing a compute encoder after
+// every pass. Sparse virtual textures stay immediate so range checks only need ordinary backing spans.
+enum { RTMD_MAX = 256 };
+typedef struct { tex_t t; void *tex; unsigned level, slice, n; uint64_t lo, hi; } rtmd_ent;
+static rtmd_ent g_rtmd[RTMD_MAX];
+static uint64_t g_rtmd_env_lo = UINT64_MAX, g_rtmd_env_hi = 0;
+static int rtmd_hits_range(uint64_t lo, uint64_t hi) {
+    if (!g_nrtmd || hi <= lo) return 0;
+    if (nvn_sparse_alias(lo, hi)) {
+        for (int i = 0; i < g_nrtmd; i++) if (nvn_sparse_read_alias(g_rtmd[i].lo, g_rtmd[i].hi)) return 1;
+    }
+    if (lo >= g_rtmd_env_hi || hi <= g_rtmd_env_lo) return 0;
+    for (int i = 0; i < g_nrtmd; i++) if (lo < g_rtmd[i].hi && g_rtmd[i].lo < hi) return 1;
+    return 0;
+}
+static int rtmd_overlaps_tex(const tex_t *t) {
+    if (!g_nrtmd || !t) return 0;
+    for (int i = 0; i < g_nrtmd; i++) if (g_rtmd[i].t.serial == t->serial || tex_storage_overlap(&g_rtmd[i].t, t)) return 1;
+    return 0;
+}
+static int rtmd_overlaps_alias(const tex_t *t) {
+    if (!g_nrtmd || !t) return 0;
+    for (int i = 0; i < g_nrtmd; i++) if (g_rtmd[i].t.serial != t->serial && tex_storage_overlap(&g_rtmd[i].t, t)) return 1;
+    return 0;
+}
+static void rt_mirror_drain(void) {
+    if (!g_nrtmd || g_rtmd_flushing) return;
+    if (g_enc) rp_end();
+    int n = g_nrtmd;
+    if (!n) return;
+    rtmd_ent tmp[RTMD_MAX];
+    memcpy(tmp, g_rtmd, (size_t)n * sizeof tmp[0]);
+    g_nrtmd = 0; g_rtmd_env_lo = UINT64_MAX; g_rtmd_env_hi = 0;
+    g_rtmd_flushing = 1;
     for (int i = 0; i < n; i++) {
-        id<MTLTexture> mt = CFBridgingRelease(g_rtm[i].tex);
-        gsb_store(&g_rtm[i].t, mt, g_rtm[i].level, g_rtm[i].slice, g_rtm[i].n, NULL);
+        id<MTLTexture> mt = CFBridgingRelease(tmp[i].tex);
+        gsb_store(&tmp[i].t, mt, tmp[i].level, tmp[i].slice, tmp[i].n, NULL);
     }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    g_rtmd_flushing = 0;
+}
+// After the pass has ended, defer every non-sparse layer it drew into g_rtmd (deduplicating same-subresource overwrites); flush sparse or colliding aliases immediately in order.
+// Callers of rp_end rely on no encoder being left open (with g_blit left open, Tears of the Kingdom stopped presenting on loading its opening at frame 1983).
+static void rt_mirror_defer(void) {
+    int n = g_nrtm; g_nrtm = 0;
+    int immediate = 0;
+    for (int i = 0; i < n; i++) {
+        tex_t t = g_rtm[i].t; void *tex = g_rtm[i].tex;
+        unsigned lv = g_rtm[i].level, sl = g_rtm[i].slice, cnt = g_rtm[i].n;
+        if (!t.mem || !t.L.size || (t.pool && nvn_sparse_pool(t.pool)) || !g_cb) {
+            if (g_nrtmd && rtmd_overlaps_tex(&t)) rt_mirror_drain();
+            id<MTLTexture> mt = CFBridgingRelease(tex);
+            gsb_store(&t, mt, lv, sl, cnt, NULL);
+            immediate = 1;
+            continue;
+        }
+        uint64_t lo = (uint64_t)(uintptr_t)t.mem, hi = lo + t.L.size;
+        gsb_hold(t.mem, t.L.size);
+        g_wr_epoch++; g_mdx_epoch++; sbw_note(lo, t.L.size, SBW_GPU);
+        int need_drain = 0, covered = 0;
+        for (int j = 0; j < g_nrtmd; j++) {
+            if (g_rtmd[j].t.serial == t.serial) {
+                if (g_rtmd[j].tex != tex) { need_drain = 1; break; }
+                if (g_rtmd[j].level == lv && g_rtmd[j].slice <= sl && sl + cnt <= g_rtmd[j].slice + g_rtmd[j].n) { covered = 1; break; }
+            } else if (tex_storage_overlap(&g_rtmd[j].t, &t)) { need_drain = 1; break; }
+        }
+        if (covered) { CFBridgingRelease(tex); continue; }
+        if (need_drain) rt_mirror_drain();
+        int w = 0;
+        for (int j = 0; j < g_nrtmd; j++) {
+            if (g_rtmd[j].t.serial == t.serial && g_rtmd[j].tex == tex && g_rtmd[j].level == lv
+                && sl <= g_rtmd[j].slice && g_rtmd[j].slice + g_rtmd[j].n <= sl + cnt) {
+                CFBridgingRelease(g_rtmd[j].tex);
+                continue;
+            }
+            if (w != j) g_rtmd[w] = g_rtmd[j];
+            w++;
+        }
+        g_nrtmd = w;
+        if (g_nrtmd == RTMD_MAX) rt_mirror_drain();
+        g_rtmd[g_nrtmd++] = (rtmd_ent){t, tex, lv, sl, cnt, lo, hi};
+        if (lo < g_rtmd_env_lo) g_rtmd_env_lo = lo;
+        if (hi > g_rtmd_env_hi) g_rtmd_env_hi = hi;
+    }
+    if (immediate && g_blit) { enc_b_end(g_blit); g_blit = nil; }
 }
 static int g_nbcp; static void bcp_flush(void); static void bcp_wrote(const tex_t *t, id<MTLTexture> m, unsigned level); static void bcp_idx(int id_, const tex_t *t, int add);
 static int bcp_before(const tex_t *t, id<MTLTexture> m, tex_t *o); static void bcp_after(const tex_t *t, unsigned level, unsigned first, const NVNcopyRegion *r); static void bcp_after_to(const tex_t *t, const tex_t *op, unsigned level, unsigned first, const NVNcopyRegion *r);   // compressed-alias pairs: sides written in this pass or dispatch (bcp_wrote)
@@ -9248,9 +9337,9 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
     if (g_ndraw_copy) draw_copy_flush();
     ts_after(); ms_after(); if (__builtin_expect(g_ks_pass_natt, 0)) ks_pass_clear();
     if (g_nubd && g_nubd >= ubd_lazy()) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update); across passes they wait for the next copy or dispatch (blit_raw)
-    if (g_nbcrt) bcrt_flush();   // blocks drawn into shadows go back into their compressed textures
-    if (g_nrtm) rt_mirror_flush();
-    if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }   // sides of compressed-alias pairs the pass wrote go into their other sides, after the shadows' blocks (bcrt_flush); the copy encoder is closed again, as rt_mirror_flush does
+    if (g_nbcrt) { bcrt_flush(); if (g_blit && !g_nbcp) { enc_b_end(g_blit); g_blit = nil; } }   // blocks drawn into shadows go back into their compressed textures
+    if (g_nrtm) rt_mirror_defer();
+    if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }   // sides of compressed-alias pairs the pass wrote go into their other sides, after the shadows' blocks (bcrt_flush); the copy encoder is closed again
     if (g_nua_pend) ua_flush(1);
     AP_E(0);
 }
@@ -9519,6 +9608,11 @@ static void *rp_begin_ex_(int clear_only) {
     if (clear_only == 1) { dup_prefer = 0; for (int i = 0; i < R.rt.n && i < 8; i++) if (R.clear_c[i]) dup_prefer |= (uint8_t)(1u << i); }
     uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
     rt_dup_clear_transfer(dup_omit);
+    if (__builtin_expect(g_nrtmd != 0, 0)) {
+        int alias = R.rt.depth && rtmd_overlaps_alias(R.rt.depth);
+        for (int i = 0; i < R.rt.n && i < 8 && !alias; i++) if (R.rt.color[i] && rtmd_overlaps_alias(R.rt.color[i])) alias = 1;
+        if (alias) rt_mirror_drain();
+    }
     if (g_imfit_npend) img_fit_upgrade();   // no pass is open here: the upgrade's copy may run (img_fit)
     rt_view_upgrade_all(clear_only, dup_omit);   // as above: before any slot is attached (rt_view_upgrade_all)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -9840,6 +9934,7 @@ static int clear_rect_zero(int i) {
     size_t row = (size_t)(x1 - x0) * bpp;
     id<MTLBuffer> zb = zero_buf(row); if (!zb) return 0;   // in pieces of rows, so the zero buffer stays at its 4 MB (tex_zero_fill)
     if (g_nlc) { if (lc_sel_on()) lc_land_tex(t); else lc_land(); } rp_flush();   // waiting clears on this target (or all in legacy mode), then a pending full clear on the same attachment, must land first (oldest first), or they would overwrite this one
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(t)) rt_mirror_drain();
     if (!fam_is_valid(mt)) return 0;   // a compressed family member whose heap holds another size falls through to clear_color_tri/rp_begin_ex_ to sanitize the whole surface
     // A GPU write as a pass's would be (attach): noted for the sparse and use bookkeeping, a side of a compressed-alias pair filled first and copied into its other side after, the
     // rectangle stored into storage the CPU can read (rt_mirror_flush stores a pass's)
@@ -24920,6 +25015,88 @@ static inline __attribute__((always_inline)) int ubd_conflict(__unsafe_unretaine
 // The same for a dispatch: updates kept past their pass (DM_NVN_UB_LAZY) land before a dispatch that reads or writes their memory through a storage buffer or its indirect arguments, or reads a
 // part of a uniform binding the shadows cannot give (else they would land after it, at the next copy into the encoder it shares, dispatch_enc). Uniform reads they cover take shadows (encode_args)
 static int ubd_conflict_cs(NvShader *cs, uint64_t ind) { return (ind && ubd_hits(ind, ind + 12)) || ubd_conflict_sh(cs, 5); }
+// Whether a draw or dispatch can read or overwrite backing storage with deferred rt_mirror writes (g_rtmd).
+static int rtmd_sbuf_addr_hit(uint64_t addr) {
+    if (!addr) return 0;
+    uint64_t plo = 0, phi = 0;
+    if (!mtl_pool_span(addr, &plo, &phi) || phi <= addr) return 1;
+    return rtmd_hits_range(addr, phi);
+}
+static int rtmd_conflict_sh(__unsafe_unretained NvShader *sh, int st) {
+    if (!sh || sh->stage >= 6) return 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+            case NVN_RB_GMEM: case NVN_RB_IMGU: case NVN_RB_IMGP: case NVN_RB_TBUFU:
+                return 1;
+            case NVN_RB_IMG:
+                if (b->rw) return 1;
+                if (b->reg < 32) {
+                    int tid = bound_tex_id(bound_img(sh->stage, b->reg));
+                    if (tid >= 0) {
+                        os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
+                        if (t.serial && rtmd_overlaps_alias(&t)) return 1;
+                    }
+                }
+                break;
+            case NVN_RB_TBUF: {
+                int tid = bound_tex_id(bound_tex(sh->stage, b->reg));
+                if (tid >= 0) {
+                    os_unfair_lock_lock(&g_rmu); tex_t t = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0}; os_unfair_lock_unlock(&g_rmu);
+                    if (t.serial && rtmd_overlaps_tex(&t)) return 1;
+                }
+                break;
+            }
+            case NVN_RB_SBUFQ: {
+                uint64_t addr = 0; const uint8_t *pb = S.push[st == 5 ? 1 : 0];
+                if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
+                if (rtmd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1;
+                break;
+            }
+            case NVN_RB_SBUFU: {
+                if (b->n || b->reg >= 16) return 1;
+                const p_bind_buf *u = &S.ubo[st][b->reg];
+                if (u->addr) {
+                    uint64_t ul = u->size ? u->size : 1;
+                    if (rtmd_hits_range(u->addr, u->addr + ul)) return 1;
+                    uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
+                    if (rtmd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1;
+                }
+                break;
+            }
+            case NVN_RB_SBUFP:
+                if (b->reg < 16) {
+                    const p_bind_buf *u = &S.ssbo[st][b->reg];
+                    if (u->addr && rtmd_hits_range(u->addr, u->addr + (u->size ? u->size : 1))) return 1;
+                }
+                break;
+            case NVN_RB_CBUF: case NVN_RB_UBOP: case NVN_RB_TEXU: case NVN_RB_SAMPU:
+                if (b->reg < 16) {
+                    const p_bind_buf *u = &S.ubo[st][b->reg];
+                    uint64_t ul = b->kind == NVN_RB_CBUF ? cb_len(sh, b->reg, u->size) : (u->size ? u->size : 1);
+                    if (u->addr && rtmd_hits_range(u->addr, u->addr + ul)) return 1;
+                }
+                break;
+            default: break;
+        }
+    }
+    return 0;
+}
+static int rtmd_conflict_prog(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+    if (!pr) return 1;
+    unsigned vm = pr->sh[0] ? vs_streams(&pr->sh[0]->rf) : 0xffffu;
+    for (unsigned m = vm; m; m &= m - 1) {
+        int s_ = __builtin_ctz(m);
+        uint64_t va = S.vbuf[s_].address, vsz = S.vbuf[s_].size;
+        if (va && vsz && (vsz > UINT64_MAX - va || rtmd_hits_range(va, va + vsz))) return 1;
+    }
+    if (di && di->ibuf && rtmd_hits_range(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 1;
+    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && rtmd_hits_range(ind, ind + 32)) return 1;
+    uint64_t cnt = dw ? dw->mdi_cnt : di ? di->mdi_cnt : 0; if (cnt && rtmd_hits_range(cnt, cnt + 4)) return 1;
+    for (int st = 0; st < 5; st++) if (pr->sh[st] && rtmd_conflict_sh(pr->sh[st], st)) return 1;
+    return 0;
+}
+static int rtmd_conflict_cs(NvShader *cs, uint64_t ind) { return (ind && rtmd_hits_range(ind, ind + 12)) || rtmd_conflict_sh(cs, 5); }
 // Draws of an indirect-count multi-draw (hle_nvn.c nvnCommandBufferMultiDrawElementsIndirectCount): draw i is made only while i < the u32 count the game's GPU culling wrote earlier in the
 // submission. Metal cannot skip draws by a count in GPU memory. Most such draws are masked on the GPU (mdx_run below); the rest (quads, fans and 8-bit indices, whose records ixc_run
 // converts, and records or counts in no Metal buffer) wait here: before the first such draw after GPU writes (a dispatch, copy, update or fill since the last wait, g_wr_epoch; or a new
@@ -25148,6 +25325,21 @@ static int lc_same(const p_set_rt *a, int ka, const p_set_rt *b, int kb) {   // 
     uint32_t f2 = h2 && v2->set_format ? v2->format : t2->d.format;
     return f1 == f2 && rt_view_layers(t1, v1, h1, l1, x1) == rt_view_layers(t2, v2, h2, l2, x2);
 }
+// Whether two render-target bindings can touch the same pixels or storage: disjoint mip levels or layer ranges of the exact same texture object (same serial) never overlap, while
+// distinct texture objects fall back to whole-texture storage overlap.
+static int lc_rt_overlap(const p_set_rt *a, int ka, const p_set_rt *b, int kb) {
+    const tex_t *t1 = ka == 8 ? a->depth : a->color[ka], *t2 = kb == 8 ? b->depth : b->color[kb];
+    if (!t1 || !t2) return 0;
+    uint64_t s1, s2; int l1, l2, x1, x2; rt_sub(a, ka, &s1, &l1, &x1); rt_sub(b, kb, &s2, &l2, &x2);
+    if (s1 && s1 == s2) {
+        if (l1 != l2) return 0;
+        int h1 = ka == 8 ? a->has_dview : a->has_cview[ka], h2 = kb == 8 ? b->has_dview : b->has_cview[kb];
+        const view_t *v1 = ka == 8 ? &a->dview : &a->cview[ka], *v2 = kb == 8 ? &b->dview : &b->cview[kb];
+        uint32_t n1 = rt_view_layers(t1, v1, h1, l1, x1), n2 = rt_view_layers(t2, v2, h2, l2, x2);
+        return (uint32_t)x1 < (uint32_t)x2 + n2 && (uint32_t)x2 < (uint32_t)x1 + n1;
+    }
+    return tex_storage_overlap(t1, t2);
+}
 static void lc_land_group(const lc_group *g) {
     if (!g_cb || !lc_group_any(g)) return;
     if (g_enc) rp_end();
@@ -25235,6 +25427,25 @@ static void lc_land_storage_backed(void) {
     }
     if (any) lc_compact();
 }
+static int lc_tex_hits_range(const tex_t *t, uint64_t lo, uint64_t hi) {
+    if (!t || (!tex_from_storage(t) && !gsb_target(t))) return 0;
+    if (!t->mem || !t->L.size || (t->pool && nvn_sparse_pool(t->pool))) return 1;
+    uint64_t tlo = (uint64_t)(uintptr_t)t->mem, thi = tlo + t->L.size;
+    if (lo < thi && tlo < hi) return 1;
+    return nvn_sparse_alias(lo, hi) && nvn_sparse_read_alias(tlo, thi);
+}
+static void lc_land_storage_range(uint64_t lo, uint64_t hi) {
+    if (!g_nlc || hi <= lo) return;
+    int any = 0;
+    for (int gi = 0; gi < g_nlc; gi++) {
+        const lc_group *g = &g_lc[gi];
+        uint8_t cm = 0; int lds = 0;
+        for (int i = 0; i < 8; i++) if (g->clear_c[i] && lc_tex_hits_range(g->rt.color[i], lo, hi)) cm |= (uint8_t)(1u << i);
+        if ((g->clear_d || g->clear_s) && lc_tex_hits_range(g->rt.depth, lo, hi)) lds = 1;
+        if (cm || lds) { lc_land_sub(gi, cm, lds); any = 1; }
+    }
+    if (any) lc_compact();
+}
 // SetRenderTargets with clears pending and no draw since: the clears wait instead of opening a pass
 static void lc_push(void) {
     int any = R.clear_d || R.clear_s;
@@ -25273,9 +25484,9 @@ static void lc_push(void) {
                 if (s1 && s1 == s2 && l1 == l2 && x1 == x2 &&
                     rt_view_layers(ng.rt.color[j], &ng.rt.cview[j], ng.rt.has_cview[j], l2, x2) >=
                     rt_view_layers(o->rt.color[i], &o->rt.cview[i], o->rt.has_cview[i], l1, x1)) { covered = 1; break; }
-                if (tex_storage_overlap(o->rt.color[i], ng.rt.color[j])) overlap = 1;
+                if (lc_rt_overlap(&o->rt, i, &ng.rt, j)) overlap = 1;
             }
-            if (!covered && (ng.clear_d || ng.clear_s) && tex_storage_overlap(o->rt.color[i], ng.rt.depth)) overlap = 1;
+            if (!covered && (ng.clear_d || ng.clear_s) && lc_rt_overlap(&o->rt, i, &ng.rt, 8)) overlap = 1;
             if (covered) { o->clear_c[i] = 0; compacted = 1; }
             else if (overlap) land_c |= (uint8_t)(1u << i);
         }
@@ -25287,9 +25498,9 @@ static void lc_push(void) {
                     rt_view_layers(ng.rt.depth, &ng.rt.dview, ng.rt.has_dview, l2, x2) >=
                     rt_view_layers(o->rt.depth, &o->rt.dview, o->rt.has_dview, l1, x1)) {
                     cov_d = ng.clear_d != 0; cov_s = ng.clear_s != 0;
-                } else if (tex_storage_overlap(o->rt.depth, ng.rt.depth)) overlap = 1;
+                } else if (lc_rt_overlap(&o->rt, 8, &ng.rt, 8)) overlap = 1;
             }
-            for (int j = 0; j < 8 && !overlap; j++) if (ng.clear_c[j] && tex_storage_overlap(o->rt.depth, ng.rt.color[j])) overlap = 1;
+            for (int j = 0; j < 8 && !overlap; j++) if (ng.clear_c[j] && lc_rt_overlap(&o->rt, 8, &ng.rt, j)) overlap = 1;
             if (cov_d) { o->clear_d = 0; compacted = 1; }
             if (cov_s) { o->clear_s = 0; compacted = 1; }
             if (overlap && (o->clear_d || o->clear_s)) land_ds = 1;
@@ -25384,8 +25595,37 @@ static void lc_resolve_stage(NvShader *sh, int st) {
                 for (int k = 0; k < nh && g_nlc; k++) lc_land_tex(&hits[k]);
                 break;
             }
-            case NVN_RB_GMEM: case NVN_RB_SBUFP: case NVN_RB_SBUFU: case NVN_RB_SBUFQ:
+            case NVN_RB_GMEM:
                 sbuf_any = 1; break;
+            case NVN_RB_SBUFP:
+                if (b->reg < 16) {
+                    const p_bind_buf *u = &S.ssbo[st][b->reg];
+                    if (u->addr) lc_land_storage_range(u->addr, u->addr + (u->size ? u->size : 1));
+                }
+                break;
+            case NVN_RB_SBUFQ: {
+                uint64_t addr = 0; const uint8_t *pb = S.push[st == 5 ? 1 : 0];
+                if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
+                addr = ucb_handle_addr(addr);
+                if (addr) {
+                    uint64_t plo = 0, phi = 0;
+                    if (mtl_pool_span(addr, &plo, &phi) && phi > addr) lc_land_storage_range(addr, phi);
+                    else sbuf_any = 1;
+                }
+                break;
+            }
+            case NVN_RB_SBUFU:
+                if (b->n || b->reg >= 16) sbuf_any = 1;
+                else if (S.ubo[st][b->reg].addr) {
+                    uint64_t addr = 0; ubo_read(st, b->reg, b->off, 8, &addr);
+                    addr = ucb_handle_addr(addr);
+                    if (addr) {
+                        uint64_t plo = 0, phi = 0;
+                        if (mtl_pool_span(addr, &plo, &phi) && phi > addr) lc_land_storage_range(addr, phi);
+                        else sbuf_any = 1;
+                    }
+                }
+                break;
             case NVN_RB_TEXU: {
                 int n = b->n ? b->n : 1;
                 for (int k = 0; k < n && g_nlc; k++) {
@@ -25436,12 +25676,12 @@ static void lc_take_rt(void) {
         const lc_group *g = &g_lc[gi];
         uint8_t cm = 0; int lds = 0;
         for (int i = 0; i < 8; i++) if (g->clear_c[i]) {
-            for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && tex_storage_overlap(g->rt.color[i], R.rt.color[j])) { cm |= (uint8_t)(1u << i); break; }
-            if (!(cm & (1u << i)) && R.rt.depth && tex_storage_overlap(g->rt.color[i], R.rt.depth)) cm |= (uint8_t)(1u << i);
+            for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && lc_rt_overlap(&g->rt, i, &R.rt, j)) { cm |= (uint8_t)(1u << i); break; }
+            if (!(cm & (1u << i)) && R.rt.depth && lc_rt_overlap(&g->rt, i, &R.rt, 8)) cm |= (uint8_t)(1u << i);
         }
         if (g->clear_d || g->clear_s) {
-            if (R.rt.depth && tex_storage_overlap(g->rt.depth, R.rt.depth)) lds = 1;
-            for (int j = 0; j < R.rt.n && j < 8 && !lds; j++) if (R.rt.color[j] && tex_storage_overlap(g->rt.depth, R.rt.color[j])) lds = 1;
+            if (R.rt.depth && lc_rt_overlap(&g->rt, 8, &R.rt, 8)) lds = 1;
+            for (int j = 0; j < R.rt.n && j < 8 && !lds; j++) if (R.rt.color[j] && lc_rt_overlap(&g->rt, 8, &R.rt, j)) lds = 1;
         }
         if (cm || lds) { lc_land_sub(gi, cm, lds); any_landed = 1; }
     }
@@ -26053,6 +26293,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     // Xenoblade Chronicles 3 uses vertex-only work before its skinned-model draws; Metroid Prime Remastered fills its fog volume with image stores from points.
     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); return; }
     if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
     if (__builtin_expect(g_nlc != 0, 0)) {
         uint64_t l0 = g_lc_landed;
@@ -26680,6 +26921,7 @@ static void dispatch_(const p_dispatch *dp) {
                  m ? (unsigned long long)(dp->caller - (uint64_t)m->base) : (unsigned long long)dp->caller, dp->x, dp->y, dp->z, *(uint32_t *)u->addr);
         }
         if (g_nlc) lc_land();
+        if (g_nrtmd) rt_mirror_drain();
         rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         args_dirty_all();
         id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
@@ -26695,6 +26937,7 @@ static void dispatch_(const p_dispatch *dp) {
     if (dp->ind || (dp->x && dp->y && dp->z)) for (int i = 0; i < cs->rf.nfirst; i++)
         storage_initial_store(&S.ssbo[5][cs->rf.first[i].reg], cs->rf.first[i].word, cs->rf.first[i].value);
     if (g_nubd && ubd_conflict_cs(cs, dp->ind)) { g_ubd_conflicts++; ubd_land(); }   // see ubd_conflict_cs
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_cs(cs, dp->ind)) rt_mirror_drain();
     if (lc_sel_on()) {
         if (g_enc) rp_end();
         else {
@@ -26814,6 +27057,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     void *mb; uint64_t mo;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "texture→buffer copy destination is in no memory pool"); return; }
+    if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_overlaps_alias(c->tex) || rtmd_hits_range(c->src, c->src + img * nz))) rt_mirror_drain();
     sbw_note(c->src, img * nz, SBW_GPU);
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
     id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
@@ -26984,6 +27228,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
 }
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (!c->tex) return;
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
     tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
@@ -26999,6 +27244,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     PD("C ser=%llu target %d %ux%ux%u format %#x lv%u sl%u region %d,%d,%d %dx%dx%d from %#llx row %zu image %zu", c->tex->serial, c->tex->d.target, c->tex->d.width, c->tex->d.height, c->tex->d.depth,
        c->tex->d.format, level, layer0, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, (unsigned long long)c->src, row, img);
+    if (__builtin_expect(g_nrtmd != 0, 0) && !(c->flags & DM_COPY_SNAPSHOT) && rtmd_hits_range(c->src, c->src + img * (size_t)nz)) rt_mirror_drain();
     id<MTLBuffer> sb;
     uint64_t mo;
     if (c->flags & DM_COPY_SNAPSHOT) {
@@ -28078,6 +28324,7 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         if (!lc_sel_on()) lc_land();
         else lc_land_tex(c->src);
     }
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_alias(c->src)) rt_mirror_drain();
     id<MTLTexture> s = tex_mtl_all(c->src);
     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
     if (!s) return nil;
@@ -28116,6 +28363,7 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         }
         lc_land_tex(c->dst);
     }
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->dst)) rt_mirror_drain();
     if (bc_alias_copy(c, s, sl, sz0, dl, dz0)) return nil;   // the destination aliases a compressed texture: the bytes go there, and the alias's own texture is not made (see bc_alias_copy)
     id<MTLTexture> d = tex_mtl_all(c->dst); sparse_gpu_wrote(c->dst); tu_wrote(d);
     if (!d || !tex_level_ok(d, dl, "texture copy destination")) return nil;
@@ -28842,6 +29090,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned 
     return 1;
 }
 static void clear_tex(const p_clear_tex *c) {
+    if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
     PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
@@ -29035,6 +29284,7 @@ static void sub_cut_(int force) {
         if (ts_on()) { ts_boundary(); g_seg++; }
         g_cut_draw0 = g_stat_draw; return; }
     if (g_tf_enc) tf_pass_end();
+    if (g_nrtmd) rt_mirror_drain();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (ts_on()) ts_boundary();
     if (g_cut_copy) g_copy_cuts++;

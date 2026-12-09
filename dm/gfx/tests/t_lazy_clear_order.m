@@ -244,6 +244,97 @@ static void pass_split_tail_lookahead(void) {
     g_exec_next = NULL;
 }
 
+static void selective_cubemap_subresources(void) {
+    if (!lc_sel_on()) return;
+    enum { FACES = 6, MIPS = 5, SIZE = 64 };
+    void *mem = mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *other_mem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mem != MAP_FAILED && other_mem != MAP_FAILED, "cubemap lazy clear pools allocate");
+    if (mem == MAP_FAILED || other_mem == MAP_FAILED) return;
+    pool_t pool = {.magic = MAGIC('P','O','O','L'), .mem = mem, .size = 0x100000, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    mtl_pool_add(mem, 0x100000); mtl_pool_add(other_mem, 0x10000);
+    tex_t cube = {.magic = MAGIC('T','E','X',0), .serial = 99890, .mem = mem, .pool = &pool, .off = 0,
+        .d = {.target = NVN_TEXTURE_TARGET_CUBEMAP, .format = NVN_FORMAT_RGBA8, .width = SIZE, .height = SIZE, .depth = 6, .levels = MIPS, .samples = 1}};
+    nvn_tex_layout(&cube.d, &cube.L);
+    MTLTextureDescriptor *d = tex_desc(&cube, 0); d.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+    CHECK(mt != nil, "cubemap lazy clear target allocates");
+    if (!mt) { mtl_pool_del(mem); mtl_pool_del(other_mem); munmap(mem, 0x100000); munmap(other_mem, 0x10000); return; }
+    res_add(mt); mtl_tex_init(&cube); serial_put(cube.serial, mt);
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+    // Clear all 6 faces x 5 mip levels individually (exact DKB environment-probe pattern).
+    for (unsigned f = 0; f < FACES; f++) {
+        for (unsigned m = 0; m < MIPS; m++) {
+            p_set_rt rt = {.n = 1, .color = {&cube}, .has_cview = {1}};
+            rt.cview[0] = (view_t){.set_levels = 1, .base_level = m, .nlevels = 1, .set_layers = 1, .min_layer = f, .nlayers = 1};
+            R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1;
+            R.cc[0] = MTLClearColorMake((f + 1) / 8.0, (m + 1) / 8.0, 0.25, 1.0);
+            lc_push();
+        }
+    }
+    mtl_lc_stats(&t1, &l1);
+    CHECK(g_nlc == FACES * MIPS && l1 == l0, "all 30 disjoint cubemap face/mip clears stay queued with 0 landed");
+
+    // An SSBO bound in a disjoint memory pool must not flush queued storage-backed clears.
+    NvProg *pr_ssbo = [NvProg new]; pr_ssbo->sh[1] = [NvShader new]; pr_ssbo->sh[1]->stage = 1;
+    pr_ssbo->sh[1]->rf.nb = 1; pr_ssbo->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
+    S.ssbo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)other_mem, .size = 0x1000};
+    lc_resolve_prog(pr_ssbo);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(g_nlc == FACES * MIPS && l1 == l0, "disjoint SSBO does not flush queued storage-backed cubemap clears");
+
+    // Open 5 colors-6 passes (one per mip) adopting all 6 faces as load-action clears.
+    for (unsigned m = 0; m < MIPS; m++) {
+        p_set_rt rt = {.n = FACES};
+        for (unsigned f = 0; f < FACES; f++) {
+            rt.color[f] = &cube; rt.has_cview[f] = 1;
+            rt.cview[f] = (view_t){.set_levels = 1, .base_level = m, .nlevels = 1, .set_layers = 1, .min_layer = f, .nlayers = 1};
+        }
+        R.rt = rt; R.has_rt = 1;
+        lc_take(pr_ssbo);
+        CHECK(rp_begin() != nil, "6-face mip pass opens adopting its 6 queued clears");
+        rp_end();
+    }
+    mtl_lc_stats(&t1, &l1);
+    CHECK(g_nlc == 0 && t1 - t0 == FACES * MIPS && l1 == l0, "all 30 cubemap clears are adopted across 5 6-face passes with 0 landed");
+    id<MTLBuffer> out = [g_dev newBufferWithLength:FACES * MIPS * 256 options:MTLResourceStorageModeShared]; res_add(out);
+    for (unsigned f = 0; f < FACES; f++)
+        for (unsigned m = 0; m < MIPS; m++)
+            enc_b_copy_texture_buffer(blit(), mt, f, m, MTLOriginMake(0, 0, 0), MTLSizeMake(1, 1, 1), out, (NSUInteger)(f * MIPS + m) * 256, 256, 256);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "cubemap subresource clear submission completes cleanly");
+    int exact = 1;
+    for (unsigned f = 0; f < FACES; f++) for (unsigned m = 0; m < MIPS; m++) {
+        const uint8_t *px = (const uint8_t *)out.contents + (f * MIPS + m) * 256;
+        uint8_t wr = (uint8_t)lrintf(((f + 1) / 8.0f) * 255.f), wg = (uint8_t)lrintf(((m + 1) / 8.0f) * 255.f), wb = (uint8_t)lrintf(0.25f * 255.f);
+        exact &= abs(px[0] - wr) <= 1 && abs(px[1] - wg) <= 1 && abs(px[2] - wb) <= 1 && px[3] == 255;
+    }
+    CHECK(exact, "all 30 cubemap face/mip subresources hold their exact clear colours");
+
+    // Overlapping layer ranges on the same mip must still land the older clear first, and an overlapping SSBO must land storage-backed clears.
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    mtl_lc_stats(&t0, &l0);
+    {
+        p_set_rt rt02 = {.n = 1, .color = {&cube}, .has_cview = {1}};
+        rt02.cview[0] = (view_t){.set_levels = 1, .base_level = 0, .nlevels = 1, .set_layers = 1, .min_layer = 0, .nlayers = 3};
+        R.rt = rt02; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1); lc_push();
+        p_set_rt rt1 = {.n = 1, .color = {&cube}, .has_cview = {1}};
+        rt1.cview[0] = (view_t){.set_levels = 1, .base_level = 0, .nlevels = 1, .set_layers = 1, .min_layer = 1, .nlayers = 1};
+        R.rt = rt1; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1); lc_push();
+        mtl_lc_stats(&t1, &l1);
+        CHECK(l1 - l0 == 1 && g_nlc == 1, "overlapping layer range on same mip lands older clear in order");
+        S.ssbo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)mem, .size = 0x1000};
+        lc_resolve_prog(pr_ssbo);
+        mtl_lc_stats(&t1, &l1);
+        CHECK(l1 - l0 == 2 && g_nlc == 0, "SSBO overlapping texture storage lands queued storage-backed clear");
+    }
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "overlap and SSBO hazard submission completes cleanly");
+    mtl_tex_release(&cube);
+    mtl_pool_del(mem); mtl_pool_del(other_mem);
+    munmap(mem, 0x100000); munmap(other_mem, 0x10000);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -362,6 +453,7 @@ int main(void) { @autoreleasepool {
     selective_midpass_sample();
     selective_dispatch_and_copy();
     selective_partial_overlap_order();
+    selective_cubemap_subresources();
     pass_split_tail_lookahead();
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;

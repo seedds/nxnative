@@ -140,16 +140,92 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // Flush denormals for an FP32 comparison: skip flushing one operand when the other is a normal non-zero constant (|c| >= FLT_MIN or ±Inf),
-        // because every denormal compares identically to 0.0 against c under all 16 IEEE/SASS comparison modes.
+        // because every denormal compares identically to 0.0 against c under all 16 IEEE/SASS comparison modes. Also skip flushing when both
+        // operands denote the exact same value, because cmp(ftz(x), ftz(x)) === cmp(x, x) for all 16 modes.
         public static (Operand A, Operand B) FlushDenormalForCompare(EmitterContext context, Operand a, Operand b, bool ftz)
         {
-            if (!ftz)
+            if (!ftz || IsSameFloatOperand(a, b))
             {
                 return (a, b);
             }
             Operand fa = IsNormalNonZeroConstF32(b) ? a : FlushDenormal(context, a);
             Operand fb = IsNormalNonZeroConstF32(a) ? b : FlushDenormal(context, b);
             return (fa, fb);
+        }
+
+        public static bool TryUnwrapFlushDenormal(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation sel &&
+                sel.Inst == Instruction.ConditionalSelect &&
+                sel.GetSource(1).Type == OperandType.Constant &&
+                sel.GetSource(1).Value == 0 &&
+                sel.GetSource(0).AsgOp is Operation lt &&
+                lt.Inst == (Instruction.FP32 | Instruction.CompareLess) &&
+                lt.GetSource(1).Type == OperandType.Constant &&
+                lt.GetSource(1).Value == 0x00800000 &&
+                lt.GetSource(0).AsgOp is Operation abs &&
+                abs.Inst == (Instruction.FP32 | Instruction.Absolute) &&
+                IsSameFloatOperand(abs.GetSource(0), sel.GetSource(2)))
+            {
+                inner = sel.GetSource(2);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
+        // True when two float operands provably denote the exact same value (same register/constant/cbuf/SSA local,
+        // or identical unary FP Abs/Neg/FTZ wrappers around the same value).
+        public static bool IsSameFloatOperand(Operand a, Operand b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+
+            if (a.Type == b.Type && a.Type is OperandType.Register or OperandType.Constant or OperandType.ConstantBuffer)
+            {
+                return a.Value == b.Value;
+            }
+
+            if (a.AsgOp is Operation oa && b.AsgOp is Operation ob && oa.Inst == ob.Inst)
+            {
+                if (oa.Inst is (Instruction.FP32 | Instruction.Absolute) or (Instruction.FP32 | Instruction.Negate)
+                            or (Instruction.FP64 | Instruction.Absolute) or (Instruction.FP64 | Instruction.Negate))
+                {
+                    return IsSameFloatOperand(oa.GetSource(0), ob.GetSource(0));
+                }
+
+                if (TryUnwrapFlushDenormal(a, out Operand ua) && TryUnwrapFlushDenormal(b, out Operand ub))
+                {
+                    return IsSameFloatOperand(ua, ub);
+                }
+            }
+
+            return false;
+        }
+
+        // Unwrap Abs / Neg / FTZ wrappers when feeding IsNan: isnan(|x|) === isnan(-x) === isnan(ftz(x)) === isnan(x).
+        public static Operand UnwrapForIsNan(Operand v)
+        {
+            while (true)
+            {
+                if (TryUnwrapFlushDenormal(v, out Operand inner))
+                {
+                    v = inner;
+                }
+                else if (v.AsgOp is Operation op &&
+                         op.Inst is (Instruction.FP32 | Instruction.Absolute) or (Instruction.FP32 | Instruction.Negate)
+                                 or (Instruction.FP64 | Instruction.Absolute) or (Instruction.FP64 | Instruction.Negate))
+                {
+                    v = op.GetSource(0);
+                }
+                else
+                {
+                    return v;
+                }
+            }
         }
 
         private readonly struct OpEmitter

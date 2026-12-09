@@ -10,7 +10,17 @@ Update 1.4.1 (v393216) over the base game, SDK 7.3.2. Nintendo EPD's sead / agl 
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | from the NSP script's provisional profile |
 | Node area cut and 2 MB alignment of large regions (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `fcf93a41…` | DRAGON QUEST XI S's build, cut by the SDK-wide rules; Odyssey has no virtual address memory and never allocates an address region |
 
-No `patches.py`. `op_mode` stays docked: Odyssey only takes its motion moves in its default docked mode.
+`op_mode` stays docked: Odyssey only takes its motion moves in its default docked mode.
+
+## Ultrawide
+
+Select **21:9** in the launcher or start the rebuilt game with `DM_SCREEN_ASPECT=21:9`. The game renders to a 2100×900 docked framebuffer (stock 1600×900). The game’s handheld crop is 1680×720 (stock 1280×720). The game keeps its normal frame rate and dynamic resolution. At 16:9, the original game instructions run.
+
+The rewriter checks every site against the extracted 1.3.0 (`v262144`) executable, `main` build ID `b424be150a8e7d78701cbe7a439d9ebf`. The registered 1.4.1 profile names the same main; the patch is keyed to that executable ID, not the update label. Other main builds do not offer the setting.
+
+- **Render size:** `main+0x4bf140` sets the swapchain width and both mode targets; `+0x4e2730` selects the corresponding present crop. The scene renderer keeps its resolution scale and height (`+0x5f4940`, `+0x6f1340`); the width limit widens in `+0x5efc20`. The two screen-effect texture paths agree on the width rounded up to their eight-pixel unit.
+- **Camera:** the scene’s logical framebuffer becomes 1680×720; its aspect getter at `+0x74d2d0` divides width by height as usual. The wider aspect reveals more on both sides without changing vertical field of view.
+- **UI:** the screen layout canvas uses the same wider logical width at the same scale. Controls and artwork keep their authored sizes. The pane hook in `+0x908970` extends the full-width fades, pause capture and backdrop, and horizontal world-selection wipes by name. It does not resize Joy-Con artwork or guide movies. The public [ultrawide mod](https://github.com/Fl4sh9174/Switch-Emulator-Ultrawide-FPS-Mods) provided initial leads for the camera and layout paths.
 
 ## Input
 
@@ -62,6 +72,7 @@ No `patches.py`. `op_mode` stays docked: Odyssey only takes its motion moves in 
 - From that save, `f1000:A,f1300:A` resumes into play at about frame 1,500, and `f1600:LUp~7` walks straight across the fog to the hills by the bridge, where Cappy flees from Mario.
 - `DM_KEYS` takes `RLeft` / `RUp` / `RRight` / `RDown` for the right stick and `Shake` for the controller.
 - `smoke.tsv` (for `scripts/regress.py`) starts from a save made at the ship's "Look Around" hint, kept as `saves/look_around` in the NSP folder: `f1000:A,f1300:A` resume there, and Mario stands on the deck from about 40 s.
+- For an ultrawide smoke check, compare the same Cap Kingdom view at 16:9 and 21:9. Use **+** after Mario is in play to inspect the pause menu, then back out with **B**; check the title, controller prompt and transition fades as well.
 
 ## Found on this game
 

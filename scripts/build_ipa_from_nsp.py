@@ -2286,8 +2286,12 @@ def glslc_done(d):   # capture files written whole: a GLSLC output (magic 0x1986
     return out
 
 
-def apple_silicon():   # hw.optional.arm64 is 1 on Apple silicon (for a Python under Rosetta too); an Intel Mac has no such key
-    return subprocess.run(['sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True).stdout.strip() == '1'
+def apple_silicon():
+    """hw.optional.arm64 is 1 on Apple silicon (for a Python under Rosetta too); an Intel Mac has no such key. A process sandbox (Seatbelt) may refuse the sysctl read ("Operation not
+    permitted"): then the machine this Python runs as decides, arm64 on Apple silicon (x86_64 under Rosetta and on an Intel Mac, which are refused as before)"""
+    r = subprocess.run(['sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True)
+    if r.returncode == 0: return r.stdout.strip() == '1'
+    return os.uname().machine == 'arm64'
 
 
 HOST_DIRS = ('dm/host', 'dm/gfx', 'dm/gfx/nvn', 'dm/gfx/nvn/include', 'dm/gfx/tex', 'dm/gfx/vk', 'dm/gfx/gl')   # the folders the host's compile lines take their sources and headers from (dm/host/Makefile SRC, GFX)

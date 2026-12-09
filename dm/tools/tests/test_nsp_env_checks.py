@@ -126,6 +126,21 @@ class Rosetta(unittest.TestCase):
         with mock.patch.object(nsp.sys, 'platform', 'linux'), mock.patch.object(nsp.subprocess, 'run', side_effect=AssertionError): nsp.check_native_python()
 
 
+class AppleSilicon(unittest.TestCase):   # the Mac host runs the game's arm64 code natively: --platform mac / mac-app and the heap check need Apple silicon
+    def check(self, rc, out, machine):
+        sysctl = lambda cmd, **kw: subprocess.CompletedProcess(cmd, rc, out, '' if rc == 0 else 'sysctl: sysctl fmt -1 1024 1: Operation not permitted\n')
+        with mock.patch.object(nsp.subprocess, 'run', side_effect=sysctl), mock.patch.object(nsp.os, 'uname', return_value=types.SimpleNamespace(machine=machine)):
+            return nsp.apple_silicon()
+
+    def test_the_sysctl_key_decides_when_it_answers(self):   # 1 for a Python under Rosetta too, whose machine is x86_64
+        self.assertTrue(self.check(0, '1\n', 'x86_64'))
+        self.assertFalse(self.check(0, '0\n', 'arm64'))
+
+    def test_a_refused_or_missing_key_falls_back_to_the_machine(self):   # a sandbox that refuses the sysctl read on Apple silicon; an Intel Mac, which has no such key
+        self.assertTrue(self.check(1, '', 'arm64'))
+        self.assertFalse(self.check(1, '', 'x86_64'))
+
+
 class ChainCheck(unittest.TestCase):   # dmsh_build.py run directly (tool_lock.check_tools) names the translator that does not run, not an empty `xlate_source`
     def embedded(self, xlate):
         with mock.patch.object(tool_lock.subprocess, 'run', fake_run(xlate=xlate)): return tool_lock.xlate_embedded()

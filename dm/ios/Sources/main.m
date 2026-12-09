@@ -179,12 +179,19 @@ static bool boot_switches(NSString *doc, NSString *res) {
             }
         }
     }
-    if (variantText) {
-        const char *extra = getenv("DM_ROMFS_OVERLAY");
-        if (extra && *extra) variantRom = [variantRom stringByAppendingFormat:@":%s", extra];
-        setenv("DM_ROMFS_OVERLAY", variantRom.fileSystemRepresentation, 1);
-        fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n");
+    // The RomFS overlay, first match wins: the code variant's (its code needs those files), then what an env file or the launch set, then the mod folders the NSP script packed
+    // (--romfs-overlay → <App>/mods/<NNN>, in its priority order), which a player's own overlay can still replace
+    NSMutableArray<NSString *> *overlay = [NSMutableArray array];
+    if (variantText) { [overlay addObject:variantRom]; fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n"); }
+    const char *extra = getenv("DM_ROMFS_OVERLAY");
+    if (extra && *extra) [overlay addObject:@(extra)];
+    NSString *mods = [res stringByAppendingPathComponent:@"mods"];
+    for (NSString *name in [[fm contentsOfDirectoryAtPath:mods error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        BOOL directory = NO; NSString *mod = [mods stringByAppendingPathComponent:name];
+        if ([name hasPrefix:@"."] || ![fm fileExistsAtPath:mod isDirectory:&directory] || !directory) continue;
+        [overlay addObject:mod]; fprintf(stderr, "boot: packed mod folder %s\n", name.UTF8String);
     }
+    if (overlay.count) setenv("DM_ROMFS_OVERLAY", [overlay componentsJoinedByString:@":"].fileSystemRepresentation, 1);
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     return true;

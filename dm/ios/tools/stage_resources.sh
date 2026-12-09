@@ -38,6 +38,9 @@ if [ -n "$DM_RESOURCE_PROGRAMS" ]; then
     while IFS=$'\t' read -r pn romfs marker shaders msldir; do check_program "$romfs" "$marker" "$shaders" "$msldir"; done < <(prog_rows)
 else check_program "$DM_RESOURCE_ROMFS" "$DM_RESOURCE_MARKER" "$DM_RESOURCE_SHADERS" "$DM_RESOURCE_MSLDIR"; fi
 [ -z "$DM_RESOURCE_AOC" ] || [ -d "$DM_RESOURCE_AOC" ] || die "Add-on content unavailable: $DM_RESOURCE_AOC"
+DM_RESOURCE_MODS=${DM_RESOURCE_MODS:-}   # (a project prepared before packed mods has none)
+mods=(); IFS=: read -r -a mods <<< "$DM_RESOURCE_MODS"
+for m in ${mods[@]+"${mods[@]}"}; do [ -d "$m" ] || die "Mod folder unavailable: $m"; done
 DM_RESOURCE_PSO=${DM_RESOURCE_PSO:-}   # (a project prepared before the pipeline archive has none)
 [ -z "$DM_RESOURCE_PSO" ] || [ -f "$DM_RESOURCE_PSO/prebuilt.tsv" ] || die "Pipeline archive unavailable: $DM_RESOURCE_PSO"
 echo 'Copy game resources (the first build copies the complete game; later builds sync changes)'
@@ -135,6 +138,9 @@ if [ -n "$DM_RESOURCE_AOC" ]; then
 else
     rm -rf "$APP/aoc"
 fi
+# The mod folders (build_ipa.sh DM_IOS_ROMFS_OVERLAY) as mods/<NNN>, the names keeping their order for main.m
+rm -rf "$APP/mods"
+i=0; for m in ${mods[@]+"${mods[@]}"}; do sync_dir "$m" "$APP/mods/$(printf %03d $i)"; i=$((i + 1)); done
 # The pipeline archive made offline (the shader pairs' bases, build_ipa.sh): the app hands <App>/pso to the host as DM_PSO_BUNDLE
 if [ -n "$DM_RESOURCE_PSO" ]; then
     sync_dir "$DM_RESOURCE_PSO" "$APP/pso"

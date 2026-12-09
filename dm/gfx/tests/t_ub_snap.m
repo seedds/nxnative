@@ -205,6 +205,36 @@ int main(void) { @autoreleasepool {
         CHECK(pixels(BYTES, 0, 0, 255), "same-submission draw 2 after UpdateUniformBuffer draws blue");
     }
 
+    // A write between draws must invalidate the snapshot without an intervening readback.
+    uint32_t saved_extent = fs->cb_ext[0]; fs->cb_ext[0] = 16;
+    for (int copy = 0; copy < 2; copy++) {
+        set_color(UBO_A, 1, 0, 0, 1);
+        set_color(UBO_SRC, 0, 0, 1, 1);
+        const NVNtexture *colors[] = {&target};
+        const float vp[] = {0, 0, W, H};
+        float blue_ubo[4] = {0, 0, 1, 1};
+        P(nvnCommandBufferBeginRecording)(&cmd);
+        P(nvnCommandBufferSetRenderTargets)(&cmd, 1, colors, NULL, NULL, NULL);
+        P(nvnCommandBufferSetViewports)(&cmd, 0, 1, vp);
+        P(nvnCommandBufferSetScissor)(&cmd, 0, 0, W / 2, H);
+        P(nvnCommandBufferBindProgram)(&cmd, &prog_ubo, 3);
+        P(nvnCommandBufferBindUniformBuffer)(&cmd, NVN_SHADER_STAGE_FRAGMENT, 0, (NVNbufferAddress)(uintptr_t)(memory + UBO_A), 8192);
+        P(nvnCommandBufferDrawArrays)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        if (copy) P(nvnCommandBufferCopyBufferToBuffer)(&cmd, (NVNbufferAddress)(uintptr_t)(memory + UBO_SRC), (NVNbufferAddress)(uintptr_t)(memory + UBO_A), sizeof blue_ubo, 0);
+        else P(nvnCommandBufferUpdateUniformBuffer)(&cmd, (NVNbufferAddress)(uintptr_t)(memory + UBO_A), 8192, 0, sizeof blue_ubo, blue_ubo);
+        P(nvnCommandBufferSetScissor)(&cmd, W / 2, 0, W / 2, H);
+        P(nvnCommandBufferDrawArrays)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cmd, &target, NULL, &region, output_addr, 0);
+        submit_and_finish(P(nvnCommandBufferEndRecording)(&cmd));
+        int ok = 1;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const uint8_t want[] = {x < W / 2 ? 255 : 0, 0, x < W / 2 ? 0 : 255, 255};
+            if (memcmp(memory + OUTPUT + (y * W + x) * 4, want, sizeof want)) ok = 0;
+        }
+        CHECK(ok, copy ? "a GPU copy between draws invalidates the cached uniform snapshot" : "an inline update between draws invalidates the cached uniform snapshot");
+    }
+    fs->cb_ext[0] = saved_extent;
+
     // 4. Cross-submission WaitEvent: Submit 1 waits on CPU event, Submit 2 is submitted BEFORE CPU writes UBO and signals event.
     {
         P(nvnEventSignal)(&event, NVN_EVENT_SIGNAL_MODE_WRITE, 0);
@@ -287,6 +317,29 @@ int main(void) { @autoreleasepool {
         unsigned trimmed = 0;
         uint64_t freed_b = ubq_trim(0, &trimmed);
         CHECK(trimmed > 0 && freed_b > 0 && g_ubq_slabs_live == 0, "ubq_trim(0) reclaims all completed idle GPU slabs");
+        dm_host_mutex_lock(&g_sub_mu);
+        mtl_sub_begin();
+        (void)blit();
+        S.ubo[1][0] = (p_bind_buf){1, 0, a0, 8192}; args_dirty_ubo_reg(1, 0);
+        *(uint32_t *)(big_mem + 16) = 0x735ac18du;
+        NvShader *small = [NvShader new], *large = [NvShader new];
+        small->cb_ext[0] = 16; large->cb_ext[0] = 32;
+        nvn_rbind binding = {.kind = NVN_RB_CBUF, .reg = 0};
+        __unsafe_unretained id<MTLBuffer> snap_buf = nil;
+        uint64_t first = cbuf_slot_u(small, 1, &binding, pool_gen_cur(), &snap_buf);
+        uint64_t lookups = g_ubs_reused;
+        CHECK(cbuf_slot_u(small, 1, &binding, pool_gen_cur(), &snap_buf) == first && g_ubs_reused == lookups,
+              "an unchanged uniform binding reuses its validated snapshot without another lookup");
+        uint64_t second = cbuf_slot_u(large, 1, &binding, pool_gen_cur(), &snap_buf);
+        CHECK(first && second && first != second && snap_buf && *(uint32_t *)((uint8_t *)snap_buf.contents + second - snap_buf.gpuAddress + 16) == 0x735ac18du,
+              "a shader with a larger read extent gets all of its uniform bytes");
+        CHECK(cbuf_slot_u(small, 1, &binding, pool_gen_cur(), &snap_buf) == first, "switching back to a smaller shader read extent preserves its snapshot");
+        float updated[4] = {0, 0, 1, 1};
+        mtl_sub_update(updated, a0, sizeof updated);
+        CHECK(!g_nubd && cbuf_slot_u(small, 1, &binding, pool_gen_cur(), &snap_buf) != first, "a non-deferred upload invalidates the cached uniform snapshot");
+        sub_f = mtl_sub_commit();
+        pthread_mutex_unlock(&g_sub_mu);
+        mtl_wait(sub_f, 5000000000ull);
         mtl_pool_del(big_mem);
         munmap(big_mem, big_len);
 

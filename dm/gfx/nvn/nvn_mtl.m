@@ -3981,6 +3981,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
     rc_write(dst,n,data,0);
     post_shadow_wb(dst, n);
     int pi = pend_add(dst, n, 1);
+    ubd_dirty(dst, dst + n);
     void *db; uint64_t dof;
     if (!mtl_addr(dst, n, &db, &dof)) MDIE("uniform update target is in no memory pool dst=%#llx n=%#llx", (unsigned long long)dst, (unsigned long long)n);
     int defer = (enc_open() || (ubd_lazy() && !g_blit)) && g_nubd < UBD_MAX && ubd_on();
@@ -3999,7 +4000,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
         // Games rewrite one block before every draw group (Breath of the Wild: the same 64 bytes), so the list stays short: every lookup below scans it, for most bindings of most draws
         int k = 0; for (int i = 0; i < g_nubd; i++) if (!(dst <= g_ubd[i].lo && g_ubd[i].hi <= dst + n)) g_ubd[k++] = g_ubd[i];
         g_nubd = k;
-        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; ubd_dirty(dst, dst + n); }   // see ubd_shadow
+        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; }   // see ubd_shadow
     else enc_b_copy_buffer(blit_buf(0, 0, dst, dst + n), g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n);
     g_ubs_off += need;
 }
@@ -20640,12 +20641,31 @@ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, u
 static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> *use) {
     return cbuf_slot(sh, nvn_stage, b, use);
 }
+// Uniform generations invalidate snapshots on overlapping writes, as they invalidate argument blocks.
+// Copies, reports, pool or sparse-mapping changes and a different shader read extent still force validation.
+static struct {
+    uint64_t addr, size, len, ugen, pgen, sub, epoch, copy, sparse, gpu;
+    int reports;
+    __unsafe_unretained id<MTLBuffer> buf;
+} g_cbsnap[NVN_RESOURCE_STAGES][16];
 static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, uint64_t pgen, __unsafe_unretained id<MTLBuffer> *use) {
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL; void *mb; uint64_t gpu;
     if (u && u->addr && u->size && __builtin_expect(ub_bound(u->size) >= 4u * b->fixw, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size, pgen, &mb, &gpu)
         && (!g_nubd || !ubd_hits(u->addr, u->addr + cb_len(sh, reg, u->size)))) {
         *use = (__bridge id<MTLBuffer>)mb;
-        return __builtin_expect(mtl_ub_snap_mode() != 0, 1) ? ub_snap(u->addr, cb_len(sh, reg, u->size), u->size, gpu, use) : gpu;
+        if (__builtin_expect(mtl_ub_snap_mode() != 0, 1)) {
+            uint64_t len = cb_len(sh, reg, u->size), ugen = g_ubo_sgen[nvn_stage][reg], sparse = nvn_sparse_gen();
+            __typeof__(g_cbsnap[0][0]) *c = &g_cbsnap[nvn_stage][reg];
+            if (c->gpu && !g_sbw_over && !g_pend_over && c->addr == u->addr && c->size == u->size && c->len == len && c->ugen == ugen && c->pgen == pgen
+                && c->sub == g_sub_serial && c->epoch == g_arena_epoch && c->copy == g_mdx_epoch && c->reports == g_nhw_sub && c->sparse == sparse) {
+                *use = c->buf; return c->gpu;
+            }
+            uint64_t snap = ub_snap(u->addr, len, u->size, gpu, use);
+            *c = (__typeof__(*c)){.addr = u->addr, .size = u->size, .len = len, .ugen = ugen, .pgen = pgen, .sub = g_sub_serial,
+                .epoch = g_arena_epoch, .copy = g_mdx_epoch, .sparse = sparse, .gpu = snap != gpu ? snap : 0, .reports = g_nhw_sub, .buf = *use};
+            return snap;
+        }
+        return gpu;
     }
     return cbuf_slot_u_slow(sh, nvn_stage, b, use);
 }

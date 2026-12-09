@@ -1374,6 +1374,8 @@ check_t_ub_snap: t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=0 DM_NVN_UB_DEFER=0 ./t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=1 DM_NVN_UB_DEFER=0 ./t_ub_snap
 
 # Submit-time buffer-to-texture upload snapshots (DM_NVN_B2T_SNAP, issue #3711)
 t_b2t_snap: $(OBJ_DIR)/t/t_b2t_snap.m.o $(MTL_T_NOHLE_OBJ)

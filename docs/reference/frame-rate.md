@@ -1148,6 +1148,23 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#found-on-this-game), in the first form (binding changes only, no size table; [PR #1611](https://github.com/seedds/nxnative/pull/1611)): 7,094 full encodes a frame fell to 1,489 (5,645 patched); submit-thread instructions per draw 14.4k to 13.6k, 60 fps on both (M3 Pro, `scripts/bench.py`, 3 runs each, an early-game route the submit thread does not limit). The reuse was measured first in [issue #1290](https://github.com/seedds/nxnative/issues/1290). **Open:** the form here, with the size table and the deferred updates, is not measured on Bananza; the deferred updates matter most in Breath of the Wild (221 small updates of a uniform block a frame).
 - **Arena rollover fix:** the allocation must keep its own GPU address across allocating helpers: [An argument block points into another arena after a nested allocation](rendering.md#an-argument-block-points-into-another-arena-after-a-nested-allocation). The optimization remains enabled.
 
+### Unchanged uniform snapshots repeat validation
+
+- **Symptom:** replay profiles spend CPU time in `ub_snap` while argument blocks need new encodes.
+- **Cause:** the global snapshot lookup checks pending writes, earlier GPU writes, sparse aliases and host readability before returning a cached copy.
+  Re-encoding arguments repeats these checks even when the uniform binding has not changed.
+- **Fix:** `cbuf_slot_u` keeps a validated snapshot for each stage and uniform slot.
+  The key includes the binding, shader read extent, uniform generation, pool and sparse generations, submission, arena epoch, copy epoch and report count.
+  Overlapping writes invalidate the uniform generation.
+  Direct uploads advance that generation as deferred uploads do.
+  The cache retains only copied snapshots and preserves the existing validation path for a miss.
+- **Check:** `check_t_ub_snap` checks reuse without another global lookup, larger shader read extents, inline updates, GPU copies and direct uploads.
+  The target runs snapshot modes 0, 1 and 2 with direct and threaded encoding, including `DM_NVN_UB_DEFER=0`.
+  The candidate passes 230 checks.
+  The lookup-reuse check fails on unmodified main (`6713c1c61`) and passes with the cache.
+  The final gameplay timing comparison remains pending.
+- **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md#found-on-this-game), in replay profiles of the hub benchmark.
+
 ### Per-draw checks walked every reflected binding
 
 - **Symptom:** `fb_prepare`, `fb_depth_rule`, `ubd_conflict_textures` and `ubd_conflict_sh` in the replay thread's samples, mostly in their own loops.

@@ -2089,6 +2089,20 @@ def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec: str | None = None
     return ':'.join(resolved)
 
 
+def resolve_romfs_overlays(cli_dirs):
+    """The iOS app's packed mod folders (--romfs-overlay), each a RomFS root as DM_ROMFS_OVERLAY names one, in priority order (the first wins).
+
+    Returns a colon-separated string of resolved folder paths, or '' when none are given."""
+    resolved = []
+    for item in cli_dirs or []:
+        for d in exefs_patch.split_dirs(item):
+            p = Path(d).expanduser().resolve()
+            if not p.is_dir():
+                raise BuildError(f'--romfs-overlay folder does not exist: {p}')
+            resolved.append(str(p))
+    return ':'.join(resolved)
+
+
 def collect_nros(py, repo, romfs, dst, env, logs):
     """The NROs a game registers in NRR files (RomFS *.nrr) and loads at run time with nn::ro, found by their SHA-256 as loose files or inside the RomFS's archives (dm/tools/nro_collect.py):
     {module name: NRO path}, {} for a game without NRRs. The host maps their rewritten copies at start and loads one when the game asks (loader.c "NRO modules"; Super Smash Bros. Ultimate:
@@ -3810,6 +3824,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
             sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
+            sub.romfs_overlay = None   # packed once by program 0's iOS build
             if provisional: sub.profile_out = str(g.dir.parent)   # share program 0's profile root so one DM_GAMES_DIR reaches all provisional profiles
             if auto and info and info.get('in_base') and not info.get('in_update'):
                 sub.package = f'v{base_version}'   # sibling exists only in the base NSP (not patched by the update)
@@ -4025,6 +4040,7 @@ def parse_args(argv):
                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
+    ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
@@ -4279,6 +4295,9 @@ def _main(args, cleanup):
         if mac: raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
         speedfix = speedfix.expanduser().resolve()
         if not speedfix.is_dir(): raise BuildError(f'--acnh-speedfix checkout does not exist: {speedfix}')
+    romfs_overlay = getattr(args, 'romfs_overlay', None)
+    if romfs_overlay and mac:
+        raise BuildError(f'--romfs-overlay packs mod folders into the iPhone app: it cannot be combined with --platform {platform} (on the Mac, pass them in DM_ROMFS_OVERLAY when starting the game)')
     seen_shaders = SEEN_SHADERS if args.seen_shaders is None else args.seen_shaders
     if seen_shaders and not mac: raise BuildError('--seen-shaders / SEEN_SHADERS builds a partial library of Mac shaders: it needs --platform mac or mac-app')
     if args.mac_sign and not mac_pack: raise BuildError('--mac-sign signs the Mac app: it needs --platform mac-app')
@@ -4350,6 +4369,8 @@ def _main(args, cleanup):
         say(f'ExeFS code patches: {exefs_spec}')
     else:
         env.pop('DM_EXEFS_PATCHES', None)
+    overlay_spec = resolve_romfs_overlays(romfs_overlay)
+    if overlay_spec: say(f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
     if PROGRAM_INDEX and (dump == 'folder' or existing):
@@ -4722,6 +4743,8 @@ def _main(args, cleanup):
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
     if ios_variant:
         ipa_env.update(DM_IOS_VARIANT=str(ios_variant), PATCHED=str(ios_variant / 'patched'))
+    if overlay_spec: ipa_env['DM_IOS_ROMFS_OVERLAY'] = overlay_spec   # build_ipa.sh packs them as <App>/mods/<NNN>, which main.m layers over the RomFS
+    else: ipa_env.pop('DM_IOS_ROMFS_OVERLAY', None)
     ipa_env.pop('FONT_PY', None)
     if prepare_xcode: ipa_env['DM_XCODE_PROJECT_DIR'] = str(project.parent)
     separate = romfs_mode == 'separate'

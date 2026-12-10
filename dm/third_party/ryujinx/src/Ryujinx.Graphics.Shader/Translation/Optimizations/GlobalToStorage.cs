@@ -255,18 +255,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
-        // nxnative: a group of pure raw global loads sharing one base pointer (baseLo, baseHi, optional dynOff) with constant byte offsets within 4 KiB.
+        // nxnative: a group of pure raw global loads sharing one base pointer (baseLo, baseHi, optional dynOff & dynMask) with constant byte offsets within 4 KiB.
         // Because every gmem_map entry is 4 KiB page-aligned, a <= 4 KiB window crosses at most one entry boundary (at most two entries).
-        // One dmsh_raw_base call at the dominating anchor resolves (h0, r0, h1, split, r1); every member load executes inline with zero noinline calls.
+        // One dmsh_raw_base call at the dominating anchor (or lowest common dominator block for sibling guarded blocks) resolves (h0, r0, h1, split, r1);
+        // every member load executes inline with zero noinline calls.
         private sealed class RawCoalesceGroup
         {
             public readonly Operand BaseLo;
             public readonly Operand BaseHi;
             public readonly Operand DynOff;
+            public readonly int DynMask;
             public readonly int MinOff;
             public readonly int MaxOff;
             public readonly int MaxEnd;
             public readonly Operation Anchor;
+            public readonly BasicBlock HoistBlock;
+            public readonly bool ReconstructBindlessBase;
 
             public Operand H0Lo;
             public Operand H0Hi;
@@ -276,15 +280,28 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public Operand Split;
             public Operand R1;
 
-            public RawCoalesceGroup(Operand baseLo, Operand baseHi, Operand dynOff, int minOff, int maxOff, int maxEnd, Operation anchor)
+            public RawCoalesceGroup(
+                Operand baseLo,
+                Operand baseHi,
+                Operand dynOff,
+                int dynMask,
+                int minOff,
+                int maxOff,
+                int maxEnd,
+                Operation anchor,
+                BasicBlock hoistBlock = null,
+                bool reconstructBindlessBase = false)
             {
                 BaseLo = baseLo;
                 BaseHi = baseHi;
                 DynOff = dynOff;
+                DynMask = dynMask;
                 MinOff = minOff;
                 MaxOff = maxOff;
                 MaxEnd = maxEnd;
                 Anchor = anchor;
+                HoistBlock = hoistBlock;
+                ReconstructBindlessBase = reconstructBindlessBase;
             }
         }
 
@@ -1460,23 +1477,26 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public readonly Operand BaseLo;
             public readonly Operand BaseHi;
             public readonly Operand DynOff;
+            public readonly int DynMask;
             public readonly bool IsBindlessHandle;
 
-            public RawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, bool isBindlessHandle = false)
+            public RawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, int dynMask = -1, bool isBindlessHandle = false)
             {
                 BaseLo = baseLo;
                 BaseHi = baseHi;
                 DynOff = dynOff;
+                DynMask = dynMask;
                 IsBindlessHandle = isBindlessHandle;
             }
 
             public bool Equals(RawBaseKey other) =>
                 IsBindlessHandle == other.IsBindlessHandle &&
+                DynMask == other.DynMask &&
                 SameOperand(BaseLo, other.BaseLo) &&
                 SameOperand(BaseHi, other.BaseHi) &&
                 SameOperand(DynOff, other.DynOff);
             public override bool Equals(object obj) => obj is RawBaseKey other && Equals(other);
-            public override int GetHashCode() => HashCode.Combine(IsBindlessHandle, OperandHash(BaseLo), OperandHash(BaseHi), OperandHash(DynOff));
+            public override int GetHashCode() => HashCode.Combine(IsBindlessHandle, DynMask, OperandHash(BaseLo), OperandHash(BaseHi), OperandHash(DynOff));
         }
 
         // nxnative: Ampere bindless constant-buffer loads (InstEmitAmpere.ABindlessConstant) emit fresh SSA
@@ -1560,13 +1580,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return false;
         }
 
-        private static RawBaseKey MakeRawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, bool ampere)
+        private static RawBaseKey MakeRawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, int dynMask, bool ampere)
         {
             if (ampere && TryMatchBindlessHandleBase(baseLo, baseHi, out Operand hLo, out Operand hHi))
             {
-                return new RawBaseKey(hLo, hHi, dynOff, isBindlessHandle: true);
+                return new RawBaseKey(hLo, hHi, dynOff, dynMask, isBindlessHandle: true);
             }
-            return new RawBaseKey(baseLo, baseHi, dynOff, isBindlessHandle: false);
+            return new RawBaseKey(baseLo, baseHi, dynOff, dynMask, isBindlessHandle: false);
         }
 
         private readonly struct RawLoadCandidate
@@ -1576,10 +1596,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public readonly int BlockIndex;
             public readonly int Order;
             public readonly int AccessBytes;
-            public readonly int Pattern;   // 0 = exact (lo,hi), 1 = base+k, 2 = base+(dyn+k), 3 = base+dyn (zero-off P2)
+            public readonly int Pattern;   // 0 = exact (lo,hi), 1 = base+k, 2 = base+((dyn&mask)+k), 3 = base+dyn (zero-off P2)
             public readonly Operand BaseLo;
             public readonly Operand BaseHi;
             public readonly Operand DynOff;
+            public readonly int DynMask;
             public readonly int Offset;
 
             public RawLoadCandidate(
@@ -1592,6 +1613,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Operand baseLo,
                 Operand baseHi,
                 Operand dynOff,
+                int dynMask,
                 int offset)
             {
                 Op = op;
@@ -1603,6 +1625,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 BaseLo = baseLo;
                 BaseHi = baseHi;
                 DynOff = dynOff;
+                DynMask = dynMask;
                 Offset = offset;
             }
         }
@@ -1711,13 +1734,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     op = PeelCopy(o.GetSource(0));
                     if (op is { Type: OperandType.LocalVariable, AsgOp: Operation cmp } &&
                         cmp.Inst == Instruction.CompareLessU32 &&
-                        PeelCopy(cmp.GetSource(0)) == PeelCopy(cmp.GetSource(1)))
+                        (PeelCopy(cmp.GetSource(0)) == PeelCopy(cmp.GetSource(1)) ||
+                         PeelCopy(cmp.GetSource(1)) is { Type: OperandType.Constant, Value: 0 }))
                     {
                         return true;
                     }
                 }
                 else if (o.Inst == Instruction.CompareLessU32 &&
-                         PeelCopy(o.GetSource(0)) == PeelCopy(o.GetSource(1)))
+                         (PeelCopy(o.GetSource(0)) == PeelCopy(o.GetSource(1)) ||
+                          PeelCopy(o.GetSource(1)) is { Type: OperandType.Constant, Value: 0 }))
                 {
                     return true;
                 }
@@ -1774,47 +1799,122 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return false;
         }
 
+        private static uint KnownAlign(Operand op)
+        {
+            op = PeelZeroAdd(op);
+            if (op is not { Type: OperandType.LocalVariable, AsgOp: Operation asg })
+            {
+                return 0;
+            }
+            if (asg.Inst == Instruction.ShiftLeft && asg.GetSource(1) is { Type: OperandType.Constant } sh && sh.Value > 0 && sh.Value < 31)
+            {
+                return 1u << sh.Value;
+            }
+            if (asg.Inst is Instruction.Multiply or Instruction.BitwiseAnd)
+            {
+                Operand c = asg.GetSource(1).Type == OperandType.Constant ? asg.GetSource(1)
+                          : asg.GetSource(0).Type == OperandType.Constant ? asg.GetSource(0)
+                          : null;
+                if (c != null && c.Value != 0)
+                {
+                    uint v = (uint)c.Value;
+                    return v & (0u - v);
+                }
+            }
+            return 0;
+        }
+
         private static bool DynOffCannotWrap(Operand dynOff, int minOff, int maxOff)
         {
             if (minOff < 0 || maxOff < minOff)
             {
                 return false;
             }
-            dynOff = PeelZeroAdd(dynOff);
-            if (dynOff is not { Type: OperandType.LocalVariable, AsgOp: Operation op })
-            {
-                return false;
-            }
-            uint align = 0;
-            if (op.Inst == Instruction.ShiftLeft && op.GetSource(1) is { Type: OperandType.Constant } sh && sh.Value > 0 && sh.Value < 31)
-            {
-                align = 1u << sh.Value;
-            }
-            else if (op.Inst == Instruction.Multiply)
-            {
-                Operand c = op.GetSource(1).Type == OperandType.Constant ? op.GetSource(1)
-                          : op.GetSource(0).Type == OperandType.Constant ? op.GetSource(0)
-                          : null;
-                if (c != null && c.Value != 0)
-                {
-                    uint v = (uint)c.Value;
-                    align = v & (0u - v);
-                }
-            }
-            else if (op.Inst == Instruction.BitwiseAnd)
-            {
-                Operand c = op.GetSource(1).Type == OperandType.Constant ? op.GetSource(1)
-                          : op.GetSource(0).Type == OperandType.Constant ? op.GetSource(0)
-                          : null;
-                if (c != null && c.Value != 0)
-                {
-                    uint v = (uint)c.Value;
-                    align = v & (0u - v);
-                }
-            }
+            uint align = KnownAlign(dynOff);
             // If low log2(align) bits of dynOff are zero and 0 <= minOff <= maxOff < align, then
             // (dynOff + minOff) + (k - minOff) = dynOff | k can never carry out of bit log2(align)-1.
             return align > 0 && (uint)maxOff < align;
+        }
+
+        private static bool IsAlignMask(int mask)
+        {
+            if (mask >= -1)
+            {
+                return false;
+            }
+            uint lowBits = (uint)(~mask);
+            return (lowBits & (lowBits + 1u)) == 0;
+        }
+
+        // Extract (dynBase & dynMask) + k from:
+        //   dyn + k
+        //   (dyn + k1) & alignMask         (exact mod 2^32 when (k1 & ~alignMask) == 0)
+        //   ((dyn + k1) & alignMask) + k2  (e.g. ALdcBindless word 1: ((Rb + off) & -4) + 4)
+        //   (dyn & alignMask) + k2
+        //   dyn & alignMask                (when requireConst == false)
+        // Canonicalizes dynMask to -1 when KnownAlign(dynBase) already guarantees the masked bits are zero.
+        private static bool TryExtractDynOffset(Operand op, bool requireConst, out Operand dynBase, out int dynMask, out int k)
+        {
+            Operand cur = PeelCopy(op);
+            int totalK = 0;
+            int mask = -1;
+
+            if (TryExtractAddConst(cur, out Operand outerInner, out int k2))
+            {
+                totalK = k2;
+                cur = outerInner;
+            }
+
+            if (cur is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseAnd } andOp })
+            {
+                Operand s0 = andOp.GetSource(0);
+                Operand s1 = andOp.GetSource(1);
+                Operand c = s1.Type == OperandType.Constant ? s1
+                          : s0.Type == OperandType.Constant ? s0
+                          : null;
+                Operand x = c == s1 ? s0 : s1;
+                if (c != null && x.Type == OperandType.LocalVariable && IsAlignMask(c.Value))
+                {
+                    int alignMask = c.Value;
+                    int lowBits = ~alignMask;
+                    Operand inner = PeelCopy(x);
+                    if (TryExtractAddConst(inner, out Operand innerBase, out int k1) &&
+                        (k1 & lowBits) == 0 &&
+                        totalK + k1 <= RawCoalesceMaxWindow)
+                    {
+                        totalK += k1;
+                        mask = alignMask;
+                        cur = innerBase;
+                    }
+                    else
+                    {
+                        mask = alignMask;
+                        cur = inner;
+                    }
+                }
+            }
+
+            if (requireConst && totalK == 0)
+            {
+                dynBase = null;
+                dynMask = -1;
+                k = 0;
+                return false;
+            }
+
+            if (mask != -1)
+            {
+                uint needAlign = (uint)(~mask) + 1u;
+                if (KnownAlign(cur) >= needAlign)
+                {
+                    mask = -1;
+                }
+            }
+
+            dynBase = cur;
+            dynMask = mask;
+            k = totalK;
+            return true;
         }
 
         private static bool TryExtractAddConst(Operand op, out Operand baseOp, out int k)
@@ -1918,6 +2018,129 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return false;
         }
 
+        private static BasicBlock LowestCommonDominator(BasicBlock a, BasicBlock b)
+        {
+            if (a == null || b == null)
+            {
+                return null;
+            }
+            if (a == b)
+            {
+                return a;
+            }
+            HashSet<BasicBlock> ancestors = [];
+            for (BasicBlock cur = a; cur != null; cur = cur.ImmediateDominator == cur ? null : cur.ImmediateDominator)
+            {
+                ancestors.Add(cur);
+            }
+            for (BasicBlock cur = b; cur != null; cur = cur.ImmediateDominator == cur ? null : cur.ImmediateDominator)
+            {
+                if (ancestors.Contains(cur))
+                {
+                    return cur;
+                }
+            }
+            return null;
+        }
+
+        private static bool OperandDominates(Operand op, BasicBlock target, Dictionary<Operand, BasicBlock> defBlock, bool hasDom)
+        {
+            if (op == null || op.Type != OperandType.LocalVariable)
+            {
+                return true;
+            }
+            return defBlock.TryGetValue(op, out BasicBlock db) && Dominates(db, target, hasDom);
+        }
+
+        private static void ExtractCandidateBase(
+            RawBaseKey key,
+            RawLoadCandidate anchor,
+            out Operand baseLo,
+            out Operand baseHi,
+            out Operand dynOff,
+            out int dynMask)
+        {
+            if (anchor.Pattern == 3)
+            {
+                if (key.DynOff == null)
+                {
+                    baseLo = PeelCopy(anchor.Op.GetSource(0));
+                    baseHi = PeelZeroCarry(anchor.Op.GetSource(1), baseLo);
+                    dynOff = null;
+                    dynMask = -1;
+                }
+                else
+                {
+                    TryExtractDynOffset(anchor.DynOff, requireConst: false, out Operand dB, out int mB, out _);
+                    if (SameOperand(dB, key.DynOff) && mB == key.DynMask)
+                    {
+                        baseLo = anchor.BaseLo;
+                        baseHi = anchor.BaseHi;
+                        dynOff = dB;
+                        dynMask = mB;
+                    }
+                    else
+                    {
+                        TryExtractDynOffset(anchor.BaseLo, requireConst: false, out Operand dA, out int mA, out _);
+                        baseLo = anchor.DynOff;
+                        baseHi = anchor.BaseHi;
+                        dynOff = dA;
+                        dynMask = mA;
+                    }
+                }
+            }
+            else
+            {
+                baseLo = anchor.BaseLo;
+                baseHi = anchor.BaseHi;
+                dynOff = anchor.DynOff;
+                dynMask = anchor.DynMask;
+            }
+        }
+
+        private static bool TryResolveHoistBase(
+            RawBaseKey key,
+            RawLoadCandidate seed,
+            BasicBlock lca,
+            Dictionary<Operand, BasicBlock> defBlock,
+            bool hasDom,
+            out Operand baseLo,
+            out Operand baseHi,
+            out Operand dynOff,
+            out int dynMask,
+            out bool reconstructBindless)
+        {
+            ExtractCandidateBase(key, seed, out Operand candLo, out Operand candHi, out dynOff, out dynMask);
+            if (!OperandDominates(dynOff, lca, defBlock, hasDom))
+            {
+                baseLo = null;
+                baseHi = null;
+                reconstructBindless = false;
+                return false;
+            }
+            if (OperandDominates(candLo, lca, defBlock, hasDom) &&
+                OperandDominates(candHi, lca, defBlock, hasDom))
+            {
+                baseLo = candLo;
+                baseHi = candHi;
+                reconstructBindless = false;
+                return true;
+            }
+            if (key.IsBindlessHandle &&
+                OperandDominates(key.BaseLo, lca, defBlock, hasDom) &&
+                OperandDominates(key.BaseHi, lca, defBlock, hasDom))
+            {
+                baseLo = key.BaseLo;
+                baseHi = key.BaseHi;
+                reconstructBindless = true;
+                return true;
+            }
+            baseLo = null;
+            baseHi = null;
+            reconstructBindless = false;
+            return false;
+        }
+
         private static int RawAccessBytes(StorageKind kind, int vectorCount)
         {
             if (vectorCount > 1)
@@ -1981,50 +2204,70 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     int accessBytes = RawAccessBytes(op.StorageKind, vecCount);
 
                     Operand lo = PeelCopy(op.GetSource(0));
-                    Operand hi = PeelZeroAdd(op.GetSource(1));
+                    Operand hi = PeelZeroCarry(op.GetSource(1), lo);
 
                     // Pattern 1: lo = baseLo + k, hi = baseHi + carry(lo < baseLo)
                     if (TryExtractAddConst(lo, out Operand p1BaseLo, out int p1K) &&
                         TryMatchHiCarry(hi, lo, p1BaseLo, Const(p1K), out Operand p1BaseHi))
                     {
-                        explicitP1.Add(MakeRawBaseKey(p1BaseLo, p1BaseHi, null, gtsContext.Ampere));
-                        candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 1, p1BaseLo, p1BaseHi, null, p1K));
+                        explicitP1.Add(MakeRawBaseKey(p1BaseLo, p1BaseHi, null, -1, gtsContext.Ampere));
+                        candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 1, p1BaseLo, p1BaseHi, null, -1, p1K));
                         continue;
                     }
 
-                    // Pattern 2: lo = baseLo + (dynOff + k), hi = baseHi + carry(lo < baseLo)
+                    // Pattern 2: lo = baseLo + ((dynOff & dynMask) + k), hi = baseHi + carry(lo < baseLo)
                     if (lo is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } loAdd })
                     {
                         Operand a = PeelCopy(loAdd.GetSource(0));
                         Operand b = PeelCopy(loAdd.GetSource(1));
                         if (TryMatchHiCarry(hi, lo, a, b, out Operand p2BaseHi))
                         {
-                            if (TryExtractAddConst(b, out Operand dynB, out int kB))
+                            if (TryExtractDynOffset(b, requireConst: true, out Operand dynB, out int maskB, out int kB))
                             {
-                                explicitP2.Add(MakeRawBaseKey(a, p2BaseHi, dynB, gtsContext.Ampere));
-                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, a, p2BaseHi, dynB, kB));
+                                explicitP2.Add(MakeRawBaseKey(a, p2BaseHi, dynB, maskB, gtsContext.Ampere));
+                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, a, p2BaseHi, dynB, maskB, kB));
                                 continue;
                             }
-                            if (TryExtractAddConst(a, out Operand dynA, out int kA))
+                            if (TryExtractDynOffset(a, requireConst: true, out Operand dynA, out int maskA, out int kA))
                             {
-                                explicitP2.Add(MakeRawBaseKey(b, p2BaseHi, dynA, gtsContext.Ampere));
-                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, b, p2BaseHi, dynA, kA));
+                                explicitP2.Add(MakeRawBaseKey(b, p2BaseHi, dynA, maskA, gtsContext.Ampere));
+                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, b, p2BaseHi, dynA, maskA, kA));
                                 continue;
                             }
                             // Pattern 3: lo = a + b with carry (candidate zero-offset match for Pattern 2 (a, hi, b) or (b, hi, a), else Pattern 0)
-                            candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 3, a, p2BaseHi, b, 0));
+                            candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 3, a, p2BaseHi, b, -1, 0));
                             continue;
                         }
                     }
 
-                    // Pattern 0: exact (lo, hi) + 0 (peel trivial zero carry e.g. baseHi + (baseLo < baseLo ? 1 : 0))
-                    candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 0, lo, PeelZeroCarry(hi, lo), null, 0));
+                    // Pattern 0: exact (lo, hi) + 0
+                    candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 0, lo, hi, null, -1, 0));
                 }
             }
 
             if (candidates.Count < 2)
             {
                 return;
+            }
+
+            Dictionary<Operand, BasicBlock> defBlock = null;
+            if (hasDom)
+            {
+                defBlock = [];
+                foreach (BasicBlock block in blocks)
+                {
+                    for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                    {
+                        if (node.Value is Operation defOp && defOp.Dest != null)
+                        {
+                            defBlock[defOp.Dest] = block;
+                        }
+                        else if (node.Value is PhiNode phi && phi.Dest != null)
+                        {
+                            defBlock[phi.Dest] = block;
+                        }
+                    }
+                }
             }
 
             Dictionary<RawBaseKey, List<RawLoadCandidate>> byKey = [];
@@ -2034,12 +2277,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 RawBaseKey key;
                 if (c.Pattern == 1 || c.Pattern == 2)
                 {
-                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, gtsContext.Ampere);
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, c.DynMask, gtsContext.Ampere);
                 }
                 else if (c.Pattern == 3)
                 {
-                    RawBaseKey kAB = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, gtsContext.Ampere);
-                    RawBaseKey kBA = MakeRawBaseKey(c.DynOff, c.BaseHi, c.BaseLo, gtsContext.Ampere);
+                    TryExtractDynOffset(c.DynOff, requireConst: false, out Operand dB, out int mB, out _);
+                    TryExtractDynOffset(c.BaseLo, requireConst: false, out Operand dA, out int mA, out _);
+                    RawBaseKey kAB = MakeRawBaseKey(c.BaseLo, c.BaseHi, dB, mB, gtsContext.Ampere);
+                    RawBaseKey kBA = MakeRawBaseKey(c.DynOff, c.BaseHi, dA, mA, gtsContext.Ampere);
                     if (explicitP2.Contains(kAB))
                     {
                         key = kAB;
@@ -2051,12 +2296,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     else
                     {
                         Operand p0Lo = PeelCopy(c.Op.GetSource(0));
-                        key = MakeRawBaseKey(p0Lo, PeelZeroCarry(c.Op.GetSource(1), p0Lo), null, gtsContext.Ampere);
+                        key = MakeRawBaseKey(p0Lo, PeelZeroCarry(c.Op.GetSource(1), p0Lo), null, -1, gtsContext.Ampere);
                     }
                 }
                 else
                 {
-                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, null, gtsContext.Ampere);
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, null, -1, gtsContext.Ampere);
                 }
 
                 if (!byKey.TryGetValue(key, out List<RawLoadCandidate> list))
@@ -2077,8 +2322,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                // Partition into dominance-anchored groups; candidates are already in (BlockIndex, Order) order.
+                // Pass 1: dominance-anchored groups (zero speculation); candidates are already in (BlockIndex, Order) order.
                 bool[] used = new bool[list.Count];
+                List<int> memberIndices = [];
                 for (int i = 0; i < list.Count; i++)
                 {
                     if (used[i])
@@ -2087,11 +2333,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
 
                     RawLoadCandidate anchor = list[i];
-                    List<RawLoadCandidate> members = [anchor];
+                    memberIndices.Clear();
+                    memberIndices.Add(i);
                     int minOff = anchor.Offset;
                     int maxOff = anchor.Offset;
                     int maxEnd = anchor.Offset + anchor.AccessBytes;
-                    used[i] = true;
 
                     for (int j = i + 1; j < list.Count; j++)
                     {
@@ -2116,48 +2362,103 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         minOff = newMin;
                         maxOff = Math.Max(maxOff, cand.Offset);
                         maxEnd = newMaxEnd;
-                        members.Add(cand);
-                        used[j] = true;
+                        memberIndices.Add(j);
                     }
 
-                    if (members.Count < minGroupSize)
+                    if (memberIndices.Count < minGroupSize)
                     {
                         continue;
                     }
 
-                    // Pass the anchor's own address operands (shifted 49-bit base for bindless-CB handles, dominating anchor.Op).
-                    Operand groupBaseLo, groupBaseHi, groupDynOff;
-                    if (anchor.Pattern == 3)
+                    ExtractCandidateBase(key, anchor, out Operand groupBaseLo, out Operand groupBaseHi, out Operand groupDynOff, out int groupDynMask);
+
+                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, groupDynMask, minOff, maxOff, maxEnd, anchor.Op);
+                    foreach (int idx in memberIndices)
                     {
-                        if (key.DynOff == null)
-                        {
-                            groupBaseLo = PeelCopy(anchor.Op.GetSource(0));
-                            groupBaseHi = PeelZeroCarry(anchor.Op.GetSource(1), groupBaseLo);
-                            groupDynOff = null;
-                        }
-                        else if (SameOperand(anchor.DynOff, key.DynOff))
-                        {
-                            groupBaseLo = anchor.BaseLo;
-                            groupBaseHi = anchor.BaseHi;
-                            groupDynOff = anchor.DynOff;
-                        }
-                        else
-                        {
-                            groupBaseLo = anchor.DynOff;
-                            groupBaseHi = anchor.BaseHi;
-                            groupDynOff = anchor.BaseLo;
-                        }
+                        used[idx] = true;
+                        RawLoadCandidate m = list[idx];
+                        gtsContext.RawCoalesced[m.Op] = new RawCoalesceMember(group, m.Offset);
                     }
-                    else
+                }
+
+                // Pass 2: lowest-common-dominator (LCA) hoisting for sibling guarded blocks (e.g. sequential bounds-checked
+                // loads `if (cb_size >= k + 4) load(base + k)`). Requires >= 3 distinct blocks so 2-arm if/else pairs
+                // do not speculatively hoist, and verifies every required operand dominates the LCA block.
+                if (!hasDom)
+                {
+                    continue;
+                }
+
+                HashSet<BasicBlock> distinctBlocks = [];
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (used[i])
                     {
-                        groupBaseLo = anchor.BaseLo;
-                        groupBaseHi = anchor.BaseHi;
-                        groupDynOff = anchor.DynOff;
+                        continue;
                     }
 
-                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, minOff, maxOff, maxEnd, anchor.Op);
-                    foreach (RawLoadCandidate m in members)
+                    RawLoadCandidate seed = list[i];
+                    BasicBlock curLca = seed.Block;
+                    if (!TryResolveHoistBase(key, seed, curLca, defBlock, hasDom,
+                            out Operand baseLo, out Operand baseHi, out Operand dynOff, out int dynMask, out bool reconstructBindless))
                     {
+                        continue;
+                    }
+
+                    memberIndices.Clear();
+                    memberIndices.Add(i);
+                    distinctBlocks.Clear();
+                    distinctBlocks.Add(seed.Block);
+                    int minOff = seed.Offset;
+                    int maxOff = seed.Offset;
+                    int maxEnd = seed.Offset + seed.AccessBytes;
+
+                    for (int j = i + 1; j < list.Count; j++)
+                    {
+                        if (used[j])
+                        {
+                            continue;
+                        }
+
+                        RawLoadCandidate cand = list[j];
+                        int newMin = Math.Min(minOff, cand.Offset);
+                        int newMaxEnd = Math.Max(maxEnd, cand.Offset + cand.AccessBytes);
+                        if (newMaxEnd - newMin > RawCoalesceMaxWindow)
+                        {
+                            continue;
+                        }
+
+                        BasicBlock nextLca = LowestCommonDominator(curLca, cand.Block);
+                        if (nextLca == null ||
+                            !TryResolveHoistBase(key, seed, nextLca, defBlock, hasDom,
+                                out Operand nextLo, out Operand nextHi, out Operand nextDyn, out int nextMask, out bool nextReconstruct))
+                        {
+                            continue;
+                        }
+
+                        curLca = nextLca;
+                        baseLo = nextLo;
+                        baseHi = nextHi;
+                        dynOff = nextDyn;
+                        dynMask = nextMask;
+                        reconstructBindless = nextReconstruct;
+                        minOff = newMin;
+                        maxOff = Math.Max(maxOff, cand.Offset);
+                        maxEnd = newMaxEnd;
+                        memberIndices.Add(j);
+                        distinctBlocks.Add(cand.Block);
+                    }
+
+                    if (memberIndices.Count < minGroupSize || distinctBlocks.Count < 3 || curLca == seed.Block)
+                    {
+                        continue;
+                    }
+
+                    RawCoalesceGroup group = new(baseLo, baseHi, dynOff, dynMask, minOff, maxOff, maxEnd, seed.Op, curLca, reconstructBindless);
+                    foreach (int idx in memberIndices)
+                    {
+                        used[idx] = true;
+                        RawLoadCandidate m = list[idx];
                         gtsContext.RawCoalesced[m.Op] = new RawCoalesceMember(group, m.Offset);
                     }
                 }
@@ -2506,13 +2807,51 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             RawCoalesceGroup g = member.Group;
             if (g.R0 == null)
             {
-                Operand startLo, startHi, d0 = null;
+                void EmitSetup(Operation op)
+                {
+                    if (g.HoistBlock != null)
+                    {
+                        g.HoistBlock.Append(op);
+                    }
+                    else
+                    {
+                        node.List.AddBefore(node, op);
+                    }
+                }
+
+                Operand baseLo = g.BaseLo;
+                Operand baseHi = g.BaseHi;
+                if (g.ReconstructBindlessBase)
+                {
+                    Operand shlLo = Local();
+                    Operand shrLo = Local();
+                    EmitSetup(new Operation(Instruction.ShiftLeft, shlLo, g.BaseLo, Const(4)));
+                    EmitSetup(new Operation(Instruction.ShiftRightU32, shrLo, g.BaseLo, Const(28)));
+                    Operand hiBits;
+                    if (g.BaseHi is { Type: OperandType.Constant, Value: 0 })
+                    {
+                        hiBits = shrLo;
+                    }
+                    else
+                    {
+                        Operand shlHi = Local();
+                        hiBits = Local();
+                        EmitSetup(new Operation(Instruction.ShiftLeft, shlHi, g.BaseHi, Const(4)));
+                        EmitSetup(new Operation(Instruction.BitwiseOr, hiBits, shlHi, shrLo));
+                    }
+                    Operand maskedHi = Local();
+                    EmitSetup(new Operation(Instruction.BitwiseAnd, maskedHi, hiBits, Const(0x1ffff)));
+                    baseLo = shlLo;
+                    baseHi = maskedHi;
+                }
+
+                Operand startLo, startHi, d0 = null, effDyn = null;
                 if (g.DynOff == null)
                 {
                     if (g.MinOff == 0)
                     {
-                        startLo = g.BaseLo;
-                        startHi = g.BaseHi;
+                        startLo = baseLo;
+                        startHi = baseHi;
                     }
                     else
                     {
@@ -2520,31 +2859,37 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         Operand lt = Local();
                         Operand carry = Local();
                         startHi = Local();
-                        node.List.AddBefore(node, new Operation(Instruction.Add, startLo, g.BaseLo, Const(g.MinOff)));
-                        node.List.AddBefore(node, new Operation(Instruction.CompareLessU32, lt, startLo, g.BaseLo));
-                        node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
-                        node.List.AddBefore(node, new Operation(Instruction.Add, startHi, g.BaseHi, carry));
+                        EmitSetup(new Operation(Instruction.Add, startLo, baseLo, Const(g.MinOff)));
+                        EmitSetup(new Operation(Instruction.CompareLessU32, lt, startLo, baseLo));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
+                        EmitSetup(new Operation(Instruction.Add, startHi, baseHi, carry));
                     }
                 }
                 else
                 {
+                    effDyn = g.DynOff;
+                    if (g.DynMask != -1)
+                    {
+                        effDyn = Local();
+                        EmitSetup(new Operation(Instruction.BitwiseAnd, effDyn, g.DynOff, Const(g.DynMask)));
+                    }
                     if (g.MinOff == 0)
                     {
-                        d0 = g.DynOff;
+                        d0 = effDyn;
                     }
                     else
                     {
                         d0 = Local();
-                        node.List.AddBefore(node, new Operation(Instruction.Add, d0, g.DynOff, Const(g.MinOff)));
+                        EmitSetup(new Operation(Instruction.Add, d0, effDyn, Const(g.MinOff)));
                     }
                     startLo = Local();
                     Operand lt = Local();
                     Operand carry = Local();
                     startHi = Local();
-                    node.List.AddBefore(node, new Operation(Instruction.Add, startLo, g.BaseLo, d0));
-                    node.List.AddBefore(node, new Operation(Instruction.CompareLessU32, lt, startLo, g.BaseLo));
-                    node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
-                    node.List.AddBefore(node, new Operation(Instruction.Add, startHi, g.BaseHi, carry));
+                    EmitSetup(new Operation(Instruction.Add, startLo, baseLo, d0));
+                    EmitSetup(new Operation(Instruction.CompareLessU32, lt, startLo, baseLo));
+                    EmitSetup(new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
+                    EmitSetup(new Operation(Instruction.Add, startHi, baseHi, carry));
                 }
 
                 int maxNeed = g.MaxEnd - g.MinOff;
@@ -2557,17 +2902,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Operand h1Hi = Local();
                 Operand split = Local();
                 Operand rawR1 = Local();
-                node.List.AddBefore(node, new Operation(Instruction.Call, rawR0, Const(baseFn), startLo, startHi, Const(maxNeed)));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, h0Lo, Const(baseMem[0])));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, h0Hi, Const(baseMem[1])));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, h1Lo, Const(baseMem[2])));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, h1Hi, Const(baseMem[3])));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, split, Const(baseMem[4])));
-                node.List.AddBefore(node, new Operation(Instruction.Load, StorageKind.LocalMemory, rawR1, Const(baseMem[5])));
+                EmitSetup(new Operation(Instruction.Call, rawR0, Const(baseFn), startLo, startHi, Const(maxNeed)));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h0Lo, Const(baseMem[0])));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h0Hi, Const(baseMem[1])));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h1Lo, Const(baseMem[2])));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h1Hi, Const(baseMem[3])));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, split, Const(baseMem[4])));
+                EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, rawR1, Const(baseMem[5])));
 
                 Operand r0 = rawR0;
                 Operand r1 = rawR1;
-                if (g.DynOff != null && !DynOffCannotWrap(g.DynOff, g.MinOff, g.MaxOff))
+                if (effDyn != null && !DynOffCannotWrap(effDyn, g.MinOff, g.MaxOff))
                 {
                     uint maxSpan = (uint)(g.MaxOff - g.MinOff);
                     if (maxSpan > 0)
@@ -2575,9 +2920,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         Operand noWrap = Local();
                         r0 = Local();
                         r1 = Local();
-                        node.List.AddBefore(node, new Operation(Instruction.CompareLessOrEqualU32, noWrap, d0, Const(unchecked((int)(uint.MaxValue - maxSpan)))));
-                        node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, r0, noWrap, rawR0, Const(0)));
-                        node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, r1, noWrap, rawR1, Const(0)));
+                        EmitSetup(new Operation(Instruction.CompareLessOrEqualU32, noWrap, d0, Const(unchecked((int)(uint.MaxValue - maxSpan)))));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, r0, noWrap, rawR0, Const(0)));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, r1, noWrap, rawR1, Const(0)));
                     }
                 }
 

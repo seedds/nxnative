@@ -579,8 +579,47 @@ class BindlessCbCoalesced(Translated):
         self.assertTrue(off_fn, msl[:4000])
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
 
-    def test_non_dominating_sibling_branches_do_not_hoist(self):
-        # Two bindless-CB loads under dynamic P0 (tid.x >= 0x20) and two under !P0 (sibling blocks): neither dominates the other -> 0 dmsh_raw_base.
+    def test_dynamic_aligned_and_unaligned_bindless_loads_coalesce(self):
+        # Dynamic-index LDC / LDC.64 (ALdcBindless emits ((Rb + off) & -4) + 4*k): both aligned (tid << 4, eliding
+        # redundant & -4) and unaligned (tid, keeping DynMask = -4) coalesce onto one dmsh_raw_base + LoadRawOff.
+        # Unaligned dynamic index Rb = R12 (tid.x) with +0 (zero-off Pattern 3), +4 (LDC.64 -> +4, +8), +16
+        code_unaligned = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(12),
+            self.ldc_bindless(6, 4, rb=12, off=0, size=4),
+            self.ldc_bindless(8, 4, rb=12, off=4, size=5),
+            self.ldc_bindless(10, 4, rb=12, off=16, size=4),
+            sts(6, 0), sts(8, 4), sts(9, 8), sts(10, 12),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code_unaligned) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        self.assertIn('& (-4)', main)   # unaligned Rb keeps the 4-byte alignment mask once before dmsh_raw_base
+        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(HELPER2.search(msl))
+
+        # Aligned dynamic index Rb = R12 << 4 (via LEA R12, R12, RZ, 4): KnownAlign >= 4 elides the redundant & -4
+        code_aligned = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(12),
+            self.lea_shl4(12, 12, rb=255, rc=255, high=False),
+            self.ldc_bindless(6, 4, rb=12, off=8, size=5),
+            self.ldc_bindless(8, 4, rb=12, off=16, size=5),
+            sts(6, 0), sts(7, 4), sts(8, 8), sts(9, 12),
+        )
+        msl_a = self.translate(b''.join(inst(*waiting(i)) for i in code_aligned) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl_a)
+        main_a = msl_a[msl_a.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main_a)), 1, main_a)
+        self.assertNotIn('& (-4)', main_a)   # redundant mask elided when Rb is already 16-byte aligned
+        self.assertIsNone(HELPER.search(msl_a))
+        self.assertIsNone(HELPER2.search(msl_a))
+
+    def test_sibling_guarded_blocks_hoist_to_lca(self):
+        # Four predicated bindless-CB loads across 4 sibling blocks sharing a dominating handle (UR4, UR5)
+        # hoist one dmsh_raw_base to their lowest common dominator block (reconstructing the 49-bit base once),
+        # eliminating all uncoalesced helpers.
         isetp_p0 = (0x000fe20003f06070, 0x000000200200780c)   # ISETP.GE P0, R2, 0x20
         code = (
             self.s2ur(4, 0x21), self.s2ur(5, 0x22),
@@ -590,6 +629,32 @@ class BindlessCbCoalesced(Translated):
             self.ldc_bindless(8, 4, rb=255, off=8, pred=8),
             self.ldc_bindless(10, 4, rb=255, off=12, pred=8),
             sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        # Hoisted dmsh_raw_base precedes the first guarded branch
+        self.assertLess(main.index('dmsh_raw_base('), main.index('if ('), main)
+        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(HELPER2.search(msl))
+        # Generated Metal must compile cleanly (proves SSA dominance of all hoisted operands)
+        if shutil.which('xcrun') and sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as w:
+                w = Path(w)
+                (w / 'k.metal').write_text(raw_cache_by_value(raw_noinline(msl)))
+                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+
+    def test_two_sibling_blocks_do_not_speculatively_hoist(self):
+        # Two sibling guarded loads (only 2 distinct blocks, < 3 threshold) stay unhoisted.
+        isetp_p0 = (0x000fe20003f06070, 0x000000200200780c)   # ISETP.GE P0, R2, 0x20
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(2), isetp_p0,
+            self.ldc_bindless(6, 4, rb=255, off=0, pred=0),
+            self.ldc_bindless(8, 4, rb=255, off=8, pred=8),
+            sts(6, 0), sts(8, 8),
         )
         msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
         self.assertNotIn('dmsh_raw_base(', msl)

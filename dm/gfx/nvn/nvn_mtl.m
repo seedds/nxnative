@@ -9315,9 +9315,9 @@ static uint64_t g_fsp_npass, g_fsp_nwait;   // face-split passes; draws that kep
 void mtl_fsp_stats(uint64_t *np, uint64_t *nw) { *np = g_fsp_npass; *nw = g_fsp_nwait; }
 // Face-split draws merged by level (DM_NVN_FACE_MERGE, see fsm_plan): later face-split draws into other textures of the same level size join the open face-split pass, g_fsm[k] as
 // attachment k + 1, and the replay skips them where it reaches them (fsm_take)
-enum { FSM_MAX = 3, FSM_TAKEN = 64 };
+enum { FSM_MAX = 7, FSM_TAKEN = 64 };
 typedef struct { const uint8_t *op; p_set_rt rt; NSUInteger level, slice; uint64_t ser; int n; uint8_t layer[8]; __unsafe_unretained id<MTLRenderPipelineState> ps[8]; } fsm_draw;
-static fsm_draw g_fsm[FSM_MAX]; static int g_fsm_np, g_fsm_na, g_fsp_phys;   // planned for the pass rp_begin_ex opens next; attached to the open pass; the attachment fsp_encode draws into
+static fsm_draw g_fsm[FSM_MAX]; static int g_fsm_np, g_fsm_na, g_fsm_drain, g_fsp_phys;   // planned for the pass rp_begin_ex opens next; attached to the open pass; joined draw needs rt_mirror_drain; the attachment fsp_encode draws into
 static const uint8_t *g_fsm_taken[FSM_TAKEN]; static int g_fsm_ntaken; static uint64_t g_fsm_taken_sub;   // moved draws the replay has not reached yet, in submission g_fsm_taken_sub
 static uint64_t g_fsm_moved, g_fsm_npass;
 static MTLLogicalToPhysicalColorAttachmentMap *g_fsm_map[FSM_MAX + 1][8];   // colour output i to attachment k, made once
@@ -10173,10 +10173,11 @@ static void *rp_begin_ex_(int clear_only) {
     uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
     rt_dup_clear_transfer(dup_omit);
     if (__builtin_expect(g_nrtmd != 0, 0)) {
-        int alias = R.rt.depth && rtmd_overlaps_alias(R.rt.depth);
+        int alias = g_fsm_drain || (R.rt.depth && rtmd_overlaps_alias(R.rt.depth));
         for (int i = 0; i < R.rt.n && i < 8 && !alias; i++) if (R.rt.color[i] && rtmd_overlaps_alias(R.rt.color[i])) alias = 1;
         if (alias) rt_mirror_drain();
     }
+    g_fsm_drain = 0;
     if (g_imfit_npend) img_fit_upgrade();   // no pass is open here: the upgrade's copy may run (img_fit)
     rt_view_upgrade_all(clear_only, dup_omit);   // as above: before any slot is attached (rt_view_upgrade_all)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -10211,7 +10212,7 @@ static void *rp_begin_ex_(int clear_only) {
             ua_pend_add(R.rt.color[i], pd.colorAttachments[i].texture, 1, R.clear_c[i] != 0, zc, cbar);
         }
     }
-    if (g_fsp_plan.on && !clear_only && !g_geo_omit_colors && !R.rt.depth && !g_nrtm) {   // a face-split draw (see fsp_plan): its targets become the layers of one attachment
+    if (g_fsp_plan.on && !clear_only && !g_geo_omit_colors && !R.rt.depth) {   // a face-split draw (see fsp_plan): its targets become the layers of one attachment
         MTLRenderPassColorAttachmentDescriptor *c0 = pd.colorAttachments[0]; id<MTLTexture> t = c0.texture; int n = g_fsp_plan.n;
         int ok = t && t.pixelFormat == (MTLPixelFormat)g_fsp_plan.fmt && t.textureType != MTLTextureType3D && !bcrt_is(t);
         NSUInteger lo = NSUIntegerMax, hi = 0, sl[8];
@@ -10219,10 +10220,15 @@ static void *rp_begin_ex_(int clear_only) {
             ok = c.texture == t && c.level == c0.level && c.loadAction == MTLLoadActionLoad; sl[i] = c.slice; lo = MIN(lo, sl[i]); hi = MAX(hi, sl[i]);
             for (int j = 0; j < i && ok; j++) ok = sl[j] != sl[i]; }
         for (int i = n; i < 8 && ok; i++) ok = !pd.colorAttachments[i].texture;
-        if (ok && hi - lo < 8) {
+        if (ok && hi - lo < 8 && (!g_nrtm || (NSUInteger)n == hi - lo + 1)) {   // CPU-visible mirror covers lo..hi as one layered entry: require contiguous slices so no unattached gap is written back
             for (int i = 0; i < n; i++) g_fsp_layer[i] = (uint8_t)(sl[i] - lo);
             for (int i = 1; i < n; i++) pd.colorAttachments[i] = nil;
             c0.slice = lo; pd.renderTargetArrayLength = hi - lo + 1; pd.supportColorAttachmentMapping = YES;
+            if (g_nrtm > 0) {   // collapse per-slice mirror entries of attachment 0..n-1 into the one layered attachment 0 (rt_mirror_layers updates slice/n)
+                for (int i = 1; i < g_nrtm; i++) CFBridgingRelease(g_rtm[i].tex);
+                g_rtm[0].att = 0; g_rtm[0].slice = (unsigned)lo; g_rtm[0].n = (unsigned)(hi - lo + 1);
+                g_nrtm = 1;
+            }
             g_fsp_pass = 1; g_fsp_n = n; g_fsp_npass++;
             static int once; if (!once++) MLOG("face-split draw: a draw into %d layers of one texture level draws once per layer, one colour output each (first case pass %llu; DM_NVN_FACE_SPLIT)", n, g_stat_pass + 1);
             PD("L %llu face-split pass: targets 0-%d are layers %lu-%lu of one attachment", g_stat_pass + 1, n - 1, (unsigned long)lo, (unsigned long)hi);
@@ -10446,9 +10452,9 @@ static void *rp_begin_ex_(int clear_only) {
         if (pd.depthAttachment.texture) { id<MTLTexture> t = pd.depthAttachment.texture; NSUInteger have = t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) - pd.depthAttachment.slice; if (have < nl) nl = have; }
         if (nl != NSUIntegerMax && nl > 1) { pd.renderTargetArrayLength = nl; PD("L %llu layered pass: %lu layers", g_stat_pass + 1, (unsigned long)nl); }
     }
-    if (g_nrtm) rt_mirror_layers(pd);
     g_fsm_na = 0;
     if (g_fsm_np) { if (g_fsp_pass) fsm_attach(pd); g_fsm_np = 0; }   // later face-split draws of the same level size moved into this pass (fsm_plan)
+    if (g_nrtm) rt_mirror_layers(pd);   // after fsm_attach so joined CPU-visible targets also take renderTargetArrayLength
     { void td_note(id pd, NSUInteger nc); td_note(pd, (NSUInteger)R.rt.n);
       void ts_note(id pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n);
       void ms_note(id pd, NSUInteger nc); ms_note(pd, (NSUInteger)R.rt.n);
@@ -24928,7 +24934,22 @@ static void fsp_encode(id<MTLRenderCommandEncoder> en, MTLPrimitiveType mp, cons
     } else if (di) { void *mb; uint64_t mo, blen = 0;
         if (!mtl_gpu_addr_len(di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), &mb, &mo, &gpu, &blen)) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
         il = blen - mo; ty = di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32; }
+    int vis_on = g_vis_counting && g_vis_need && g_enc_has_vis, last = -1;
+    if (vis_on) {
+        for (int i = g_fsp_n - 1; i >= 0; i--) if (g_fsp_ps[i]) { last = i; break; }
+        if (last > 0 && g_enc_vis) { enc_r_visibility((id<MTL4RenderCommandEncoder>)en, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; }
+    }
     for (int i = 0; i < g_fsp_n; i++) { __unsafe_unretained id<MTLRenderPipelineState> ps = g_fsp_ps[i]; if (!ps) continue;
+        // Count once per draw on its last face (matching the un-split MRT draw). Counting on the last face rather than face 0 also avoids ending a standalone
+        // slot-0 pass in Disabled(0), which drops slot 0's count to 0 on Apple M4 Pro Metal 4 (MTL4RenderCommandEncoder).
+        if (vis_on && i == last) {
+            if (g_vis_n < VIS_SLOTS) {
+                g_vis_cur = (int)g_vis_n++; g_vis_cur_pass = g_pass.serial;
+                if (g_nvs == g_vscap) { g_vscap = g_vscap ? g_vscap * 2 : 64; g_vs = realloc_or_die(g_vs, g_vscap * sizeof *g_vs, "the visibility slots"); }
+                g_vs[g_nvs++] = (vis_slot){(void *)CFBridgingRetain(g_vis), (uint32_t)g_vis_cur};
+                enc_r_visibility((id<MTL4RenderCommandEncoder>)en, MTLVisibilityResultModeCounting, (NSUInteger)g_vis_cur * 8); g_enc_vis = g_vis_cur + 1;
+            } else RED_ONCE(35, "visibility slots exhausted");
+        }
         if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
         [(id<MTL4RenderCommandEncoder>)en setColorAttachmentMap:g_fsp_phys ? g_fsm_map[g_fsp_phys][i] : g_fsp_map[i]];
         MTLVertexAmplificationViewMapping vm = {0, g_fsp_layer[i]}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm];
@@ -25063,16 +25084,25 @@ static int fsm_scissor_empty(NSUInteger tw, NSUInteger th) {   // draw_'s test: 
     if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
     return x1 <= x0 || y1 <= y0;
 }
+static int rtmd_conflict_prog(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di);
 // The draw about to open a face-split pass (fsp_plan admitted it, g_fsp_plan): plan the later draws that join it (g_fsm, g_fsm_np)
 static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
-    g_fsm_np = 0;
-    if (!fsm_on() || !g_exec_next || g_ret_n > 8 || g_nlc || g_nubd || g_vis_counting || !pr0) return;
+    g_fsm_np = 0; g_fsm_drain = 0;
+    // Stops at any OP_RESET_COUNTER / OP_REPORT_COUNTER below, so every joined draw stays between the same samples-passed reset and report and counts once via fsp_encode.
+    if (!fsm_on() || !g_exec_next || g_ret_n > 8 || g_nlc || g_nubd || !pr0) return;
     if (g_fsm_taken_sub != g_sub_serial) { g_fsm_ntaken = 0; g_fsm_taken_sub = g_sub_serial; }   // a submission's moved draws are all reached in it
     if (g_fsm_ntaken > FSM_TAKEN - FSM_MAX) return;
     fsm_tgt t0; int n0 = g_fsp_plan.n; uint32_t fmt0 = g_fsp_plan.fmt;
-    if (!fsm_target(n0, &t0)) return;
+    size_t bpp = mtl_pf_bytes((MTLPixelFormat)fmt0);
+    int max_join = bpp && bpp <= 64 ? (int)(64 / bpp) - 1 : 0;   // stay within Apple7/8's 64 B/px color-attachment tile budget (4 B/8 B: up to 7 joined = 8 targets; 16 B: up to 3 = 4 targets)
+    if (max_join > FSM_MAX) max_join = FSM_MAX;
+    if (g_vis_counting && g_vis_need) {   // Metal forbids reusing a visibility offset after Disabled in the same encoder: each joined draw takes a fresh slot
+        int vis_room = g_vis_n < VIS_SLOTS ? (int)(VIS_SLOTS - g_vis_n) - 1 : VIS_SLOTS - 1;
+        if (max_join > vis_room) max_join = vis_room;
+    }
+    if (max_join <= 0 || !fsm_target(n0, &t0)) return;
     NSUInteger w0 = mip_extent(t0.tex.width, t0.level), h0 = mip_extent(t0.tex.height, t0.level), nl0 = t0.hi - t0.lo + 1;
-    enum { FW = 48, FR = 64 };
+    enum { FW = 48, FR = 128 };
     typedef struct { fsm_access a; NSUInteger level, lo, hi; } fsm_write;
     fsm_write wr[FW];
     fsm_access rd[FR];
@@ -25082,7 +25112,7 @@ static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
     static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
     __typeof__(g_fsp_plan) fp = g_fsp_plan; __unsafe_unretained id<MTLRenderPipelineState> fps[8]; for (int i = 0; i < 8; i++) fps[i] = g_fsp_ps[i];
     op_cursor cur = {.p = g_exec_next}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
-    for (int guard = 0, passed = 0; guard < 2048 && passed < 32 && g_fsm_np < FSM_MAX; guard++) {
+    for (int guard = 0, passed = 0; guard < 2048 && passed < 32 && g_fsm_np < max_join; guard++) {
         const uint8_t *q; op_hdr h; const void *a;
         if (!op_next(&cur, &q, &h, &a)) break;
         if (h.op == OP_SET_RT) { R.rt = *(const p_set_rt *)a; R.has_rt = 1; continue; }
@@ -25125,6 +25155,7 @@ static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
                 for (int i = 0; i < 8; i++) m->ps[i] = g_fsp_ps[i];
                 ua_prepare_prog(pr, 0x1f);
                 image_prepare(pr, 0x1f); vbuf_prepare(&pr->sh[0]->rf, d, x);
+                if (g_nrtmd && !g_fsm_drain && (rtmd_overlaps_alias(c0) || rtmd_conflict_prog(pr, d, x))) g_fsm_drain = 1;
                 wr[nw++] = (fsm_write){targets[0], t.level, t.lo, t.hi};
                 continue;
             }
@@ -25158,6 +25189,7 @@ static void fsm_attach(MTL4RenderPassDescriptor *pd) {
         if (!t || c.level != m->level || t.pixelFormat != c0.texture.pixelFormat || t.textureType == MTLTextureType2D || t.textureType == MTLTextureType3D || m->slice + nl > layers
             || mip_extent(t.width, c.level) != mip_extent(c0.texture.width, c0.level) || mip_extent(t.height, c.level) != mip_extent(c0.texture.height, c0.level)) { pd.colorAttachments[k + 1] = nil; break; }
         c.slice = m->slice; c.loadAction = MTLLoadActionLoad; c.storeAction = MTLStoreActionStore;
+        rt_mirror_add(m->rt.color[0], t, c.level, m->slice, k + 1);
         if (c.level == 0) { ua_before_read(m->rt.color[0], t); ua_pend_add(m->rt.color[0], t, 1, 0, 0, g_fb_bar); }
         uint64_t b = att_bytes(t, c.level); g_bw_load += b; g_bw_store += b;
         PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms1 lv%lu sl%lu load mtl=%p", g_stat_pass + 1, k + 1, (unsigned long long)m->ser, (unsigned long)t.pixelFormat, (unsigned long)t.width,
@@ -27194,7 +27226,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                                                     pr->sh[3] ? pr->sh[3]->key : "-", pr->sh[4] ? pr->sh[4]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); }
             PD("Z %llu draw skipped: primitive type %d", g_stat_pass, prim); return;
     }
-    if (g_vis_counting && g_vis_need) {   // Occlusion query counting: a new slot for this render pass (also switch to a new slot after a report / reset)
+    if (g_vis_counting && g_vis_need && !g_fsp_pass) {   // Occlusion query counting: a new slot for this render pass (fsp_encode allocates one per face-split draw on its last face)
         if (!g_enc_has_vis) RED_ONCE(34, "occlusion query counting began in a pass without a visibility buffer (the first reset happened mid-pass); that pass's samples are not counted");
         else {
             if (g_vis_cur < 0 || g_vis_cur_pass != g_pass.serial) {
@@ -27206,7 +27238,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             if (g_vis_cur >= 0 && g_enc_vis != g_vis_cur + 1) { enc_r_visibility(en, MTLVisibilityResultModeCounting, (NSUInteger)g_vis_cur * 8); g_enc_vis = g_vis_cur + 1; }
         }
     }
-    else if (g_vis_counting) {   // no report can see this draw (vis_need_scan)
+    else if (g_vis_counting && !g_vis_need) {   // no report can see this draw (vis_need_scan)
         if (!g_vis_unseen++) MLOG("occlusion queries: draws between a samples-passed report and the next reset are not counted (first in pass %llu; DM_NVN_VIS_NEED)", g_stat_pass);
         if (g_enc_vis) { enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; } }
     g_stat_draw++; g_ua_rp_bar = g_fb_bar;

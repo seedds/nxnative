@@ -12,6 +12,7 @@
 
 #define MATERIALIZE_S 60   // the longest a fetch waits for a listed iCloud item to download: the launcher's report (SaveSyncReport.waitMs); the host stops waiting sooner at the mount (FETCH_MS)
 
+#if !TARGET_OS_TV   // the Apple TV stores saves in its preferences instead (dm/ios/SourcesTV/TVSaves.m)
 int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id) {
     @autoreleasepool {
         if (id) memset(id, 0, sizeof *id);
@@ -81,6 +82,7 @@ int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_i
     }
 }
 
+#endif
 void front_save_backup_exclude(const char *dir) {
 #if !TARGET_OS_OSX
     @autoreleasepool {

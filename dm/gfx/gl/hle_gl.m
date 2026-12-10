@@ -170,6 +170,7 @@ enum {
     GL_FRAMEBUFFER_BINDING = 0x8ca6, GL_RENDERBUFFER_BINDING, GL_COLOR_ATTACHMENT0 = 0x8ce0, GL_DEPTH_ATTACHMENT = 0x8d00, GL_STENCIL_ATTACHMENT = 0x8d20,
     GL_FRAMEBUFFER = 0x8d40, GL_RENDERBUFFER, GL_STENCIL_INDEX8 = 0x8d48, GL_RGB565 = 0x8d62, GL_MAX_SAMPLES = 0x8d57,
     GL_COMPRESSED_RED_RGTC1 = 0x8dbb, GL_COMPRESSED_SIGNED_RED_RGTC1, GL_COMPRESSED_RG_RGTC2, GL_COMPRESSED_SIGNED_RG_RGTC2,
+    GL_SHADER_BINARY_FORMATS = 0x8df8, GL_NUM_SHADER_BINARY_FORMATS, GL_SHADER_COMPILER,
     GL_MAX_VERTEX_UNIFORM_VECTORS = 0x8dfb, GL_MAX_VARYING_VECTORS, GL_MAX_FRAGMENT_UNIFORM_VECTORS,
     GL_COMPRESSED_RGBA_BPTC_UNORM = 0x8e8c, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT,
     GL_COMPRESSED_RGBA_ASTC_4x4 = 0x93b0, GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 = 0x93d0,
@@ -2283,7 +2284,9 @@ static GLint framebuffer_component_bits(unsigned component) {
 GL(glGetIntegerv, void, GLenum p, GLint *v) {
     switch (p) {
         case GL_NUM_EXTENSIONS: *v = NEXTS; return;
-        case 0x8dfa: *v = 1; return;   // SHADER_COMPILER: GLSL sources are translated to Metal
+        case GL_SHADER_COMPILER: *v = 1; return;   // GLSL sources are translated to Metal
+        case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
+        case GL_SHADER_BINARY_FORMATS: return;   // the list is empty
         case 0xd52: case 0xd53: case 0xd54: case 0xd55: case 0xd56: case 0xd57:
             *v = framebuffer_component_bits(p - 0xd52); return;   // RED_BITS through STENCIL_BITS
         case GL_MAJOR_VERSION: *v = g_ctx_es ? g_ctx_es->major : 4; return;
@@ -2360,6 +2363,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
 }
 GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
     switch (p) {
+        case GL_SHADER_BINARY_FORMATS: return;
         case 0x0b72: *v = S.dmask; return;   // DEPTH_WRITEMASK
         case 0x0c23: for (int i = 0; i < 4; i++) v[i] = S.cmask[0] >> i & 1; return;   // COLOR_WRITEMASK
         case GL_FRAMEBUFFER_SRGB: *v = S.srgb; return;
@@ -2369,6 +2373,8 @@ GL(glGetBooleanv, void, GLenum p, uint8_t *v) {
 }
 GL(glGetFloatv, void, GLenum p, GLfloat *v) {
     switch (p) {
+        case GL_NUM_SHADER_BINARY_FORMATS: *v = 0; return;
+        case GL_SHADER_BINARY_FORMATS: return;
         case 0x0b70: v[0] = S.dnear; v[1] = S.dfar; return;   // DEPTH_RANGE
         case GL_MAX_TEXTURE_LOD_BIAS: *v = 15; return;
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
@@ -4121,6 +4127,11 @@ GL(glShaderSource, void, GLuint sh, GLsizei count, const GLchar *const *str, con
     for (GLsizei i = 0; i < count; i++) { size_t k = len && len[i] >= 0 ? (size_t)len[i] : strlen(str[i]); memcpy(s->src + s->len, str[i], k); s->len += k; }
     s->len = strnlen(s->src, s->len);   // the source ends at its first NUL (gl_shaders.py hashes the same text)
     s->compiled = 0;
+}
+// OpenGL ES 2.0 §2.10.2: the entry point exists even with no supported binary formats.
+GL(glShaderBinary, void, GLsizei count, const GLuint *shaders, GLenum format, const void *binary, GLsizei length) {
+    (void)shaders; (void)format; (void)binary;
+    gl_error(count < 0 || length < 0 ? GL_INVALID_VALUE : GL_INVALID_ENUM);
 }
 // The game can release the GL compiler after linking. The host owns no persistent GLSL compiler.
 GL(glReleaseShaderCompiler, void, void) {}

@@ -2668,7 +2668,7 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
-    if api == 'vk' and (route := g.get('vk_capture_route', '')): henv['DM_KEYS'] = route
+    if route := g.get(f'{api}_capture_route', ''): henv['DM_KEYS'] = route
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)

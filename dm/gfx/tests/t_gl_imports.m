@@ -957,7 +957,14 @@ static void test_egl_client_api(void) {
     get_integer(GL_MAJOR_VERSION, &n); assert(n == major);
     get_integer(GL_MINOR_VERSION, &n); assert(n == minor);
     get_integer(GL_MAX_TEXTURE_SIZE, &n); assert(n >= 2048);
-    get_integer(0x8dfa, &n); assert(n == 1);   // GL_SHADER_COMPILER
+    get_integer(GL_SHADER_COMPILER, &n); assert(n == 1);
+    get_integer(GL_NUM_SHADER_BINARY_FORMATS, &n); assert(n == 0);
+    n = -1;
+    get_integer(GL_SHADER_BINARY_FORMATS, &n); assert(n == -1);
+    void (*shader_binary)(GLsizei, const GLuint *, GLenum, const void *, GLsizei) = import("glShaderBinary");
+    assert(h_eglGetProcAddress("glShaderBinary") == (void *)shader_binary);
+    shader_binary(0, NULL, 0, NULL, 0);
+    assert(h_glGetError() == GL_INVALID_ENUM);
     assert(!strcmp(get_string(GL_SHADING_LANGUAGE_VERSION), "OpenGL ES GLSL ES 3.00"));
     GLuint fbo;
     uint32_t (*is_framebuffer)(GLuint) = import("glIsFramebuffer");

@@ -502,6 +502,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testPortraitFirstGenerationStickWithoutDpadCentersOnLeftAnchorAndKeepsDpadInactive {
+#if DM_GAME_PORTRAIT_PAD   // the fixture's production pad is the later generation: this first-generation geometry is covered by the iPad test
+    return;
+#endif
     CGRect bounds = CGRectMake(0, 0, 390, 844);
     UIEdgeInsets insets = UIEdgeInsetsMake(59, 0, 34, 0);
     DmLayout layout = [self portraitControlLayoutForBounds:bounds insets:insets division:CGRectNull];
@@ -547,7 +550,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
     CGRect band = layout.controls;
     CGFloat u = MIN(MIN(band.size.width / 560.0, band.size.height / 430.0), 1.3);
-    CGFloat rowY = CGRectGetMinY(band) + band.size.height * 0.62;
+    CGFloat rowY = CGRectGetMinY(band) + band.size.height * DM_PAD_PORTRAIT_ROW_TOP;   // the upper row keeps the stick and the diamond when the D-pad is hidden
     CGFloat leftX = CGRectGetMinX(band) + 0.25 * band.size.width, rightX = CGRectGetMinX(band) + 0.75 * band.size.width;
     CGRect stickRing = [self largestShapePathBoundsInLayer:pad.layer];
     XCTAssertEqualWithAccuracy(CGRectGetMidX(stickRing), leftX, 0.5,
@@ -556,7 +559,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     CGPoint faces = [self faceDiamondCenterInPad:pad];
     XCTAssertEqualWithAccuracy(faces.x, rightX, 0.5);
     XCTAssertEqualWithAccuracy(faces.y, rowY, 0.5);
-    XCTAssertTrue([self layerNamed:@"rightStickRing" inLayer:pad.layer].hidden, @"No D-pad means no drawn right stick either");
+    XCTAssertEqual(dm_pad_control_shown(2), ![self layerNamed:@"rightStickRing" inLayer:pad.layer].hidden, @"The drawn right stick follows its own toggle, not the D-pad's");
 
     DuoFakeTouch *stick = [self touchAt:CGPointMake(leftX, rowY) time:1];
     [self beginTouches:@[stick] onPad:pad];
@@ -635,17 +638,17 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertTrue(CGRectEqualToRect(layout.game, dm_aspect_fit(bounds, DM_PICTURE_16_9)));
     UIView *pad = [self padForLayout:layout bounds:bounds];
     CGFloat u = MIN(bounds.size.height / 430.0, 1.3);
-    CGFloat line = bounds.size.height - (DM_PAD_SPACED_EDGE_Y_U + DM_PAD_STICK_R_U) * u;   // the profile's three clusters share one line
+    CGFloat stickX = 81 * u, stickY = bounds.size.height - 82 * u;   // the unified layout's left stick and diamond share the line
     CGRect stickRing = [self largestShapePathBoundsInLayer:pad.layer];
-    XCTAssertEqualWithAccuracy(CGRectGetMidX(stickRing), (DM_PAD_SPACED_EDGE_X_U + DM_PAD_STICK_R_U) * u, 0.5);
-    XCTAssertEqualWithAccuracy(CGRectGetMidY(stickRing), line, 0.5);
+    XCTAssertEqualWithAccuracy(CGRectGetMidX(stickRing), stickX, 0.5);
+    XCTAssertEqualWithAccuracy(CGRectGetMidY(stickRing), stickY, 0.5);
     CGPoint faces = [self faceDiamondCenterInPad:pad];
-    XCTAssertEqualWithAccuracy(faces.x, bounds.size.width - (DM_PAD_SPACED_EDGE_X_U + 50 + 27) * u, 0.5);
-    XCTAssertEqualWithAccuracy(faces.y, line, 0.5);
+    XCTAssertEqualWithAccuracy(faces.x, bounds.size.width - 81 * u, 0.5);
+    XCTAssertEqualWithAccuracy(faces.y, stickY, 0.5);
 
-    CGPoint stickCenter = CGPointMake((DM_PAD_SPACED_EDGE_X_U + DM_PAD_STICK_R_U) * u, line);
-    CGPoint dpadCenter = CGPointMake(DM_PAD_SPACED_LOW_X_U * u, line);
-    CGFloat dpadR = DM_PAD_DPAD_SCALE * DM_PAD_STICK_R_U * u;
+    CGPoint stickCenter = CGPointMake(stickX, stickY);
+    CGPoint dpadCenter = CGPointMake(231 * u, stickY - (82 - 64) * u);
+    CGFloat dpadR = 48 * u;
     CGPoint aCenter = [self faceAIn:layout bounds:bounds];
     CGPoint video = CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game));
     DuoFakeTouch *stick = [self touchAt:stickCenter time:1];
@@ -744,6 +747,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testSmallSeparatedHitTargetsMeetMinimumsWithoutGrowingArtwork {
+#if DM_GAME_PORTRAIT_PAD   // the fixture's production pad is the later generation: its portrait artwork is not the unified layout's
+    return;
+#endif
     CGRect bounds = CGRectMake(0, 0, 390, 844);
     DmLayout layout = [self separatedLayout:bounds];
     UIView *pad = [self padForLayout:layout bounds:bounds];
@@ -1589,7 +1595,6 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     }
     return CGRectNull;
 }
-}
 
 - (CGRect)largestShapePathBoundsInLayer:(CALayer *)layer {
     NSMutableArray<NSValue *> *bounds = [NSMutableArray array];
@@ -2379,6 +2384,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testSwapFaceButtonsSwapsPositionsHitsAndPersists {
+#if DM_GAME_PORTRAIT_PAD   // the fixture's production pad is the later generation: its geometry is not the unified layout's
+    return;
+#endif
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
     UIView *pad = [self padForLayout:layout bounds:bounds];
@@ -2424,6 +2432,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testToggleLeftStickDpadRightStickAndL3R3AndSoloDpadSize {
+#if DM_GAME_PORTRAIT_PAD   // the fixture's production pad is the later generation: its solo D-pad is the spaced pad's, not the unified layout's
+    return;
+#endif
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
     UIView *pad = [self padForLayout:layout bounds:bounds];

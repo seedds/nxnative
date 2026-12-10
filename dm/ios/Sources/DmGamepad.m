@@ -588,10 +588,6 @@ static BOOL g_padSpaced = DM_GAME_PORTRAIT_PAD;
 }
 - (CGPoint)faceCenter { CGRect s = self.corner; CGFloat u = self.u;
     if (self.portraitControls) return [self portraitThumbCenter:YES];
-    if (self.spaced) {   // the diamond's outer edge keeps the shoulders' margin, on the stick's own line
-        CGFloat reach = (DM_PAD_SPACED_EDGE_X_U + K_FACE_GAP + K_FACE_R) * u;
-        return side(s, 1, reach, CGRectGetMaxY(s) - (DM_PAD_SPACED_EDGE_Y_U + K_FACE_GAP + K_FACE_R) * u);
-    }
     CGFloat edge = _layout.separated ? self.faceGap + self.faceHitR : 0;
     return side(s, 1, MAX(K_FACE_X * u, edge), CGRectGetMaxY(s) - MAX(K_PAD_Y * u, edge)); }
 - (CGFloat)faceGap { return (self.spacedPortrait ? [self portraitSizes].faceGap : K_FACE_GAP) * self.u; }
@@ -607,7 +603,6 @@ static BOOL g_padSpaced = DM_GAME_PORTRAIT_PAD;
         return p;
     }
     CGRect s = self.corner;
-    if (self.spaced) return side(s, 0, (DM_PAD_SPACED_EDGE_X_U + K_STICK_R) * self.u, CGRectGetMaxY(s) - (DM_PAD_SPACED_EDGE_Y_U + K_STICK_R) * self.u);
     return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);
 }
 // The drawn right stick is a little under the left one (DM_PAD_DPAD_SCALE, the D-pad's own measure), so the lower row reads as one size.
@@ -633,17 +628,16 @@ static BOOL g_padSpaced = DM_GAME_PORTRAIT_PAD;
         if (self.leftStickOn) p.x += [self stickR:0] + 6 * self.u;
         return p;
     }
+    if (!self.leftStickOn) return self.stickHome;   // D-pad-only: sit in the bottom-left thumb corner
     CGRect s = self.corner; CGFloat u = self.u;
-    if (self.spaced) return side(s, 0, DM_PAD_SPACED_LOW_X_U * u, CGRectGetMaxY(s) - (DM_PAD_SPACED_EDGE_Y_U + K_STICK_R) * u);   // on the stick's and the diamond's line
     return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);
 }
 - (CGFloat)dpadR {
     if (self.spacedPortrait) return [self portraitSizes].dpadR * self.u;
-    return (self.spaced ? DM_PAD_DPAD_SCALE * K_STICK_R : K_DPAD_R) * self.u;
+    return (self.leftStickOn ? K_DPAD_R : K_STICK_R) * self.u;
 }
 - (CGFloat)armW {
     if (self.spacedPortrait) return [self portraitSizes].armW * self.u;
-    if (self.spaced) return self.dpadR * DM_PAD_DPAD_ARM_RATIO;   // the later generation keeps the arms' 17:48 proportion at its larger reach
     return K_ARM_W * self.u;
 }
 - (CGFloat)armIn {
@@ -657,23 +651,21 @@ static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 - (CGFloat)splitScale { return self.spacedPortrait ? K_SPLIT_SCALE : 1; }
 - (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
     CGFloat edge = _layout.separated ? 22 : 0;
-    if (self.spaced) {
+    if (self.spacedPortrait) {
         // The later generation draws each shoulder at the ABXY key's radius, and its circle keeps the margin it had: the centre moves by however much
         // the radius changed. A standing phone's column also sits in from the edge and down from the band's top, and the two keys of a column stay the
-        // gap apart they had (ten points on a standing phone, a key and a half on a lying one).
+        // gap apart they had (ten points on a standing phone).
         CGFloat rNew = [self dropR:B_ZL], rOld = K_ZL_R * u * self.splitScale;
         CGFloat x = MAX(K_ZL_X * u, edge) + (rNew - rOld), y = MAX(K_ZL_Y * u, edge) + (rNew - rOld);
-        if (self.portraitControls) { x += s.size.width * DM_PAD_PORTRAIT_SHOULDER_SHIFT; y += s.size.height * DM_PAD_PORTRAIT_SHOULDER_SHIFT; }
-        if (!z) y += 2 * rNew + (self.portraitControls ? DM_PAD_PORTRAIT_GAP_U * u : (K_L_Y - K_ZL_Y - K_ZL_R - K_L_R) * u);
+        x += s.size.width * DM_PAD_PORTRAIT_SHOULDER_SHIFT; y += s.size.height * DM_PAD_PORTRAIT_SHOULDER_SHIFT;
+        if (!z) y += 2 * rNew + DM_PAD_PORTRAIT_GAP_U * u;
         return side(s, b == B_ZR || b == B_R, x, CGRectGetMinY(s) + y - K_TOP_LIFT);
     }
     return side(s, b == B_ZR || b == B_R, MAX((z ? K_ZL_X : K_L_X) * u, edge), CGRectGetMinY(s) + MAX((z ? K_ZL_Y : K_L_Y) * u, edge)); }
 // The later generation draws every shoulder at the ABXY key's own radius, so the top row and the diamond read as one size.
-- (CGFloat)dropR:(int)b { return (self.spaced ? K_FACE_R : (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.splitScale) * self.u; }
+- (CGFloat)dropR:(int)b { return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.splitScale * self.u; }
 - (CGPoint)clickCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; CGFloat edge = _layout.separated ? 22 : 0;
-    if (self.spaced && !self.portraitControls)   // the landscape layout's clicks go to the line between the column's two shoulders
-        return side(s, b == B_RS, MAX(K_CLICK_X * u, edge), CGRectGetMinY(s) + MAX((K_ZL_Y + K_L_Y) / 2 * u, edge));
-    if (self.spaced && self.portraitControls) {
+    if (self.spacedPortrait) {
         // On the line between the column's two shoulders, a gap from each: their radii differ, so the distance that clears the larger one wins and
         // the other keeps a little more room.
         CGPoint zl = [self dropCenter:B_ZL], l = [self dropCenter:B_L];
@@ -688,11 +680,11 @@ static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 // edge sits on the shoulders' top edge; another profile keeps the overlay's row.
 - (CGFloat)topRowCenter {
     CGRect s = self.safe; CGFloat u = self.u;
-    if (!self.spaced) return CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0);
-    CGFloat margin = MAX(K_ZL_Y * u, _layout.separated ? 22 : 0)
-                   + (self.portraitControls ? s.size.height * DM_PAD_PORTRAIT_SHOULDER_SHIFT : 0)
-                   - K_ZL_R * u * self.splitScale;
-    return CGRectGetMinY(s) + margin + K_PILL_H / 2 * u - K_TOP_LIFT;
+    if (self.spacedPortrait) {
+        CGFloat margin = MAX(K_ZL_Y * u, _layout.separated ? 22 : 0) + s.size.height * DM_PAD_PORTRAIT_SHOULDER_SHIFT - K_ZL_R * u * self.splitScale;
+        return CGRectGetMinY(s) + margin + K_PILL_H / 2 * u - K_TOP_LIFT;
+    }
+    return CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0);
 }
 - (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
     CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, [self topRowCenter]);   // − on the left, + on the right

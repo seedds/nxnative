@@ -1,12 +1,14 @@
 // Host service sessions (hle_sf.c) without a guest: a CMIF request on a served service (olsc:u; mnpp:app with its PID / Uid and input buffer; notif:a as a domain) succeeds with zeroed output and no special header; the camera context of the Switch 2
 // (nn::camera::sdk::CreateCameraContext) is a host session with no camera: Initialize's command 3 and Finalize's 4 succeed, 21 copies an event's read end to the client in the special header,
-// and the device commands (QueryDeviceConnection's 29, any other) fail with 0x7c4, "no camera device" (Star Fox's camera module and its game code read it so; the earlier 0xdc4 read as "no camera support")
+// and the device commands (QueryDeviceConnection's 29, any other) fail with 0x7c4, "no camera device" (Star Fox's camera module and its game code read it so; the earlier 0xdc4 read as "no camera support").
+// bt and btm:u (hle_bt_sv.c) are Bluetooth LE with no radio: btm:u's GetCore moves a core session, whose Acquire…Event commands copy an event with u8 1, bt's RegisterBleEvent copies one alone
 #include "../hle.h"
 #undef HLE_FORCE
 #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
 #include "../hle_sf.c"
 #include "../hle_irs.c"
 #include "../hle_hid_sv.c"
+#include "../hle_bt_sv.c"
 
 static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
@@ -453,6 +455,23 @@ int main(void) {
               "in-flight request completes reply after handle closed and slot was reused");
         CHECK(s3.closes == 1 && s3.alive == 0 && s3.calls == 1, "destructor runs exactly once when last in-flight request finishes");
         h_sf_Close(reused);
+    }
+    {   // Bluetooth LE with no radio (Pokémon Scarlet's Switch 2 program reaches both services from SDK code linked into main)
+        uint32_t bt = 0, btm = 0, core = 0; int before = events;
+        CHECK(h_sf_Connect(&bt, "bt") == RES_OK && bt && h_sf_Connect(&btm, "btm:u") == RES_OK && btm, "bt and btm:u are served");
+        CHECK(request(btm, m, 0) == RES_OK && m[6] == RES_OK && (m[1] >> 31) && m[2] == (1u << 5) && m[3] >= SF_H0, "btm:u GetCore moves a core session");
+        core = m[3];
+        static const unsigned acquire[] = {0, 17, 21, 26, 33};   // scan, connection, pairing, service discovery, MTU
+        for (size_t i = 0; i < sizeof acquire / sizeof *acquire; i++)
+            CHECK(request(core, m, acquire[i]) == RES_OK && m[6] == RES_OK && (m[2] >> 1 & 15) == 1 && m[3] == 0x1000u + (uint32_t)(before + (int)i + 1) && (m[8] & 0xff) == 1,
+                  "each Acquire…Event copies a new event with u8 1 (acquired)");
+        CHECK(request(core, m, 5) == RES_OK && m[6] == RES_OK && (m[8] & 0xff) == 0 && !(m[1] >> 31), "a scan finds nothing");
+        CHECK(request(core, m, 18) == RES_OK && m[6] == RES_FAIL, "a connect fails: no device");
+        CHECK(request(core, m, 36) == RES_OK && m[6] == RES_OK, "a GATT data path registers");
+        CHECK(request(bt, m, 9) == RES_OK && m[6] == RES_OK && (m[2] >> 1 & 15) == 1 && m[3] == 0x1000u + (uint32_t)(before + 6) && (m[1] & 0x3ff) == (0x100 - 0x10) / 4,
+              "bt RegisterBleEvent copies an event, with no output data of its own");
+        CHECK(request(bt, m, 0) == RES_OK && m[6] == RES_FAIL, "a GATT read fails: no connection");
+        h_sf_Close(core); h_sf_Close(btm); h_sf_Close(bt);
     }
     printf("t_sf: %d checks, %d failed\n", checks, fails);
     return fails != 0;

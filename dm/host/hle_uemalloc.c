@@ -244,3 +244,25 @@ void dm_ue_malloc_install(void) {
         }
     }
 }
+
+// The SDK's thread-local allocator (nn::os::SetMemoryAllocatorForThreadLocal): the SDK keeps two bare function pointers and AllocateMemoryForThreadLocal tail-calls the first
+// (sdk+0xbb3008 in SDK 21.4.2: nnosAllocateMemoryForThreadLocal = ldr x2; mov w1, #0x10; br x2). Unreal registers GMalloc's Malloc / Free with it, and with FMallocBinned3 cut that
+// bare pointer is Unreal's own code on an unmade object: Professor Layton and the New World of Steam (Unreal Engine 5.5 / 5.6, SDK 21.4.2) registered main+0x8fb60 (FMallocBinned3::Malloc
+// itself, not the vtable-calling trampoline Octopath Traveler 0's main+0x12e80 is), and the SDK's own static initialiser (DT_INIT) allocating 0x408 bytes for its TLS ran it before
+// nnMain: ldr x10, [x9] with x9 = 0 at main+0x92214. Earlier engines reach Malloc through the object, whose vtable the gate replaced, so only a callback that is Unreal code on the
+// cut object needs the host's. With the zone up, the game's two callbacks are logged and the SDK is given the host's; without it (every other game) the game's own are passed on.
+static void *tls_alloc(size_t n, size_t a) { void *p = alloc(n, (uint32_t)(a ? a : 16)); if (!p) die("Unreal heap: out of memory in the thread-local allocator (%zu bytes, alignment %zu, %.2f GB in use)", n, a, atomic_load(&g_used) / 1073741824.0); return p; }
+static void tls_free(void *p) { if (p) release(p); }
+static int ue_tls_installed;   // the game's callbacks were replaced once: SetMemoryAllocatorForThreadLocal takes the first pair only
+HLE_FORCE("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE", "with Unreal's allocator on the host zone the SDK's thread-local allocator gets the host's callbacks (Unreal's own are code on the cut FMallocBinned3: hle_uemalloc.c); otherwise the game's pair, as the SDK keeps it", void, h_ue_SetMemoryAllocatorForThreadLocal, void *(*alloc_fn)(size_t, size_t), void (*free_fn)(void *)) {
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    void *(*set)(void *(*)(size_t, size_t), void (*)(void *)) = NULL;
+    for (int i = 0; i < nms && !set; i++) set = (void *(*)(void *(*)(size_t, size_t), void (*)(void *)))module_sym(ms[i], "_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE");
+    if (!g_zone || ue_tls_installed || !alloc_fn || !free_fn) {
+        if (!set) die("nn::os::SetMemoryAllocatorForThreadLocal not found in the SDK");
+        set(alloc_fn, free_fn); return;
+    }
+    ue_tls_installed = 1;
+    LOG("%s: Unreal's thread-local allocator callbacks (alloc %p, free %p) are code on the cut FMallocBinned3: the SDK's thread-local allocator takes the host's", g_what, alloc_fn, free_fn);
+    set(tls_alloc, tls_free);
+}

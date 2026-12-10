@@ -7,17 +7,25 @@
 #pragma once
 #import <GameController/GameController.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "dm_input.h"
 
 static inline int dm_pad_labelled(GCController *c) {
     NSString *k = c.productCategory;
     return [k isEqualToString:@"Switch Pro Controller"] || [k containsString:@"Joy-Con"];
 }
+static inline int dm_pad_env_flag(const char *name) {
+    const char *e = getenv(name);
+    return e && *e && strcmp(e, "0") != 0;
+}
 // DM_BTN_A / B / X / Y of the pad's pressed face buttons
 static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {
     GCControllerButtonInput *a = g.buttonA, *b = g.buttonB, *x = g.buttonX, *y = g.buttonY;
     // by position: right A, bottom B, top X, left Y; with DM_PAD_LETTERS, by the letters GameController names them by, as an Xbox pad's (dm_input.h)
     if (!dm_pad_labelled(g.controller) && !dm_pad_letters()) { GCControllerButtonInput *t = a; a = b; b = t; t = x; x = y; y = t; }
+    if (dm_pad_env_flag("DM_INVERT_AB")) { GCControllerButtonInput *t = a; a = b; b = t; }
+    if (dm_pad_env_flag("DM_INVERT_XY")) { GCControllerButtonInput *t = x; x = y; y = t; }
     return (a.isPressed ? DM_BTN_A : 0) | (b.isPressed ? DM_BTN_B : 0) | (x.isPressed ? DM_BTN_X : 0) | (y.isPressed ? DM_BTN_Y : 0);
 }
 // Player lights (a Switch Pro Controller's LEDs, a DualSense's) for player p (0-based), through GameController's playerIndex. It has only players 1-4, so 5-8 and a free

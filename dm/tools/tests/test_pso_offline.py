@@ -2,6 +2,7 @@
 .metallib header, the bases the host's prebuild would make (pre_desc) and those it leaves out, the pipelines script, and the per-architecture reuse of metal-tt's archives.
 No game files, Xcode or GPU needed (metal-tt is replaced; temporary files only in a temporary folder)."""
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -351,6 +352,52 @@ class BuildCase(unittest.TestCase):
         args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
             return po.main(args)
+
+
+class LocalWork(BuildCase):
+    """main with the work folder on an SMB share (fs_type says so): metal-tt works in a local copy that is written back, so the share keeps every cache (local_work)"""
+    def setUp(self):
+        super().setUp()
+        self.local = self.t / 'local'; self.local.mkdir()
+
+    def fs(self, path): return 'smbfs' if str(Path(path)).startswith(str(self.work)) else 'apfs'
+
+    def on_share(self, *extra):
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local)): return self.main(*extra)
+
+    def test_metal_tt_works_locally_and_the_caches_come_back(self):
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.local)))   # metal-tt wrote in the local copy, not on the share
+        self.assertEqual((self.out / 'applegpu_g18p.mtl4a').read_bytes(), b'archive applegpu_g18p')
+        self.assertTrue((self.work / 'key.applegpu_g18p').is_file())   # written back
+        self.assertEqual(list(self.local.iterdir()), [])   # the copy removed
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0); self.assertEqual(len(self.calls), 1)   # reused from what the share kept
+        self.assertTrue(po.shader_lib.pack(str(self.lib), say=lambda m: None))   # a library image, as the NSP script gives: real_libraries copies its libraries into the work folder
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0); self.assertTrue((self.work / 'run.key').is_file())
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0); self.assertEqual(len(self.calls), 1)   # run.key from the share: nothing read again
+
+    def test_a_local_work_folder_stays_as_it_is(self):
+        with mock.patch.object(po.vol_space, 'fs_type', return_value='apfs'): self.assertEqual(self.main('--gpu', 'g18p'), 0)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.work)))
+
+    def test_publish_across_volumes(self):   # local_work's copy to --out on the share: os.replace cannot
+        src, dst = self.t / 'a.mtl4a', self.t / 'b.mtl4a'; src.write_bytes(b'archive')
+        real = os.replace
+        def replace(s, d):
+            if Path(s) == src: raise OSError(errno.EXDEV, 'Cross-device link')
+            return real(s, d)
+        with mock.patch.object(po.os, 'replace', replace): po.publish(src, dst)
+        self.assertEqual(dst.read_bytes(), b'archive'); self.assertFalse(src.exists()); self.assertFalse((self.t / 'b.mtl4a.partial').exists())
+
+    def test_mirror(self):
+        src, dst = self.t / 'src', self.t / 'dst'
+        (src / 'batches/00001').mkdir(parents=True); (src / 'batches/00001/key').write_text('k'); (src / 'run.key').write_text('r')
+        (src / 'libraries').mkdir(); (src / 'libraries/v_b.metallib').symlink_to(self.lib / 'v_b.metallib')
+        (dst / 'batches/00002').mkdir(parents=True); (dst / 'batches/00002/key').write_text('old'); (dst / 'run.key').write_text('stale')
+        po.mirror(src, dst)
+        self.assertEqual(sorted(str(p.relative_to(dst)) for p in dst.rglob('*')), ['batches', 'batches/00001', 'batches/00001/key', 'libraries', 'run.key'])
+        self.assertEqual((dst / 'run.key').read_text(), 'r')
 
 
 class Build(BuildCase):

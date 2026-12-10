@@ -48,7 +48,7 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, errno, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
@@ -1090,6 +1090,70 @@ def save_run(work, quick, out, archs):
         with contextlib.suppress(OSError): (work / 'run.key').write_text(json.dumps({'key': quick, 'outputs': outputs(out, work, archs)}, sort_keys=True) + '\n')
 
 
+LOCAL_SPARE = 4 << 30   # what local_root leaves free beside its copy of the work folder, for metal-tt's temporaries and archives (compile_archive checks each run's own need)
+
+
+def local_root(work):
+    """Where local_work copies a work folder that is on a volume vol_space.SLOW_SCRATCH_FS names: WORK (the NSP script's scratch folder for its child tools), else the system's temporary
+    folder, the first on another file system with room for the copy and LOCAL_SPARE. None (the work folder itself) on any other volume, or when neither will do"""
+    work = Path(work)
+    if vol_space.fs_type(work) not in vol_space.SLOW_SCRATCH_FS: return None
+    size = sum(f.stat().st_size for f in work.rglob('*') if f.is_file() and not f.is_symlink()) if work.is_dir() else 0
+    for root in ((os.environ.get('WORK') or '').strip(), tempfile.gettempdir()):
+        if root and Path(root).is_dir() and vol_space.fs_type(root) not in vol_space.SLOW_SCRATCH_FS and vol_space.free_bytes(root) >= size + LOCAL_SPARE: return Path(root)
+    print(f'[RED] pso_offline: {work} is on {vol_space.fs_type(work)} and neither WORK nor {tempfile.gettempdir()} can hold a local copy: metal-tt works there, and may hang on a network share', flush=True)
+    return None
+
+
+def mirror(src, dst):
+    """Make dst hold what src holds: files new or changed (size, modification time) copied with their times, files and folders src no longer has removed. Symbolic links (the libraries
+    real_libraries links for one compile) are left out"""
+    dst.mkdir(parents=True, exist_ok=True); keep = set()
+    for root, dirs, files in os.walk(src):
+        r = Path(root).relative_to(src)
+        for n in dirs:
+            if not (Path(root) / n).is_symlink(): (dst / r / n).mkdir(exist_ok=True); keep.add(r / n)
+        for n in files:
+            s, d = Path(root) / n, dst / r / n
+            if s.is_symlink(): continue
+            keep.add(r / n); a = s.stat()
+            try: b = d.stat()
+            except FileNotFoundError: b = None
+            if b is None or (b.st_size, b.st_mtime_ns) != (a.st_size, a.st_mtime_ns): shutil.copy2(s, d)
+    for root, dirs, files in os.walk(dst, topdown=False):
+        r = Path(root).relative_to(dst)
+        for n in files + dirs:
+            p = Path(root) / n
+            if r / n in keep: continue
+            if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
+            else: p.unlink()
+
+
+@contextlib.contextmanager
+def local_work(work):
+    """The folder a run works in: work, or, when work is on a network or FSKit volume (vol_space.SLOW_SCRATCH_FS), a copy of it on a local one (local_root), written back to work
+    (mirror) when the run ends, after a failure too, then removed. metal-tt reads the libraries real_libraries copies into the work folder and writes its temporaries (TMPDIR) and
+    archives there, and metal-pack reads those: with the work folder on an SMB share, metal-tt, air-tt and applegpu-nt hung in the kernel (state U) and Finder with them, and the
+    archive was never made (Mario Kart World; docs/reference/packing.md). The copy keeps every cache: run.key, key.<arch>, batches.<arch>/, prewarm/"""
+    root = local_root(work)
+    if root is None: yield work; return
+    local = Path(tempfile.mkdtemp(prefix='pso_offline-', dir=root))
+    print(f'pso_offline: {work} is on {vol_space.fs_type(work)}: metal-tt works in a local copy of it ({local})', flush=True)
+    try:
+        if work.is_dir(): shutil.copytree(work, local, symlinks=True, dirs_exist_ok=True)
+        try: yield local
+        finally: mirror(local, work)
+    finally: shutil.rmtree(local, ignore_errors=True)
+
+
+def publish(src, dst):
+    """src moved to dst, also from local_work's copy to --out on another volume: copied beside dst first there, so dst is never a partial file"""
+    try: os.replace(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV: raise
+        part = dst.with_name(dst.name + '.partial'); shutil.copyfile(src, part); os.replace(part, dst); os.unlink(src)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Build the pipeline archive of a game\'s shader pairs offline (metal-tt)')
     ap.add_argument('--msl', required=True, help='the shader libraries, b-<chain version> (with their reflection <key>_b.json)')
@@ -1122,7 +1186,12 @@ def main(argv=None):
         if a.depth not in ('gl', 'zero'): sys.exit(f'[RED] pso_offline: {g.id}: depth_mode must be gl or zero: {a.depth}')
     if not a.pairs: sys.exit('[RED] pso_offline: no pair lists (--pairs or --game)')
     a.depth = a.depth or 'gl'
-    lib_dir, out, work = shader_lib.view(a.msl), Path(a.out), Path(a.work)
+    with local_work(Path(a.work)) as work: return build(a, work)
+
+
+def build(a, work):
+    """main's run, in the work folder or local_work's copy of it"""
+    lib_dir, out = shader_lib.view(a.msl), Path(a.out)
     chain = shader_lib.name_of(lib_dir)[2:] if shader_lib.name_of(lib_dir).startswith('b-') else sys.exit(f'[RED] pso_offline: {lib_dir} is not a b-<chain version> folder')
     archs = sorted({arch_name(x) for x in a.gpu.split(',') if x.strip()})
     if not archs: sys.exit('[RED] pso_offline: no GPU architecture (--gpu)')
@@ -1188,7 +1257,7 @@ def main(argv=None):
         write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
         total = len(partials)
         published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
-        for src, target in zip(partials, published[arch]): os.replace(src, target)
+        for src, target in zip(partials, published[arch]): publish(src, target)
         parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
         print(f'pso_offline: {arch}: {files_note(published[arch])} in {time.time() - t1:.0f} s')
     keep = {f.name for files in published.values() for f in files}

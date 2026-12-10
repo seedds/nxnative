@@ -1,0 +1,37 @@
+# eFootball Kick-Off! (Switch 2, base v0).
+# Unreal Engine 5.4.2, Nintendo SDK 20.5.24 (Ounce), NVN2.
+# Modules main, subsdk2 (movie) and sdk; subsdk0 and subsdk1 (C / libc) are not loaded.
+
+# ---- Identity ----
+title_id	0400984020BE8000
+program_id	0400984020BE8000
+
+# ---- App ----
+name	eFootball Kick-Off!
+ipa	eFootballKickOff.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	v0	main=f935ab9617b3b3a69186a2bd0d79f4bb	subsdk2=e55b75180d118a56b2e15eaee9b0bda6	sdk=bb65d3589fea0982e389456b03d3df9b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk2 sdk
+romfs_marker	pak/pc3001_console_noz.ucas
+zip_store	.cpk:.pak:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# Unreal's 62 GB engine region goes past the 4.375 GB alias region; the host makes it fit
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	eFootball Kick-Off! shaders

@@ -4653,7 +4653,11 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
+        # a Switch 2 program reads the RomFS of the programs before it too (romfs_programs/<index>.img; Metroid Prime 4: Beyond – Nintendo Switch 2 Edition keeps MaterialArchive.arc and
+        # every pack there), so the split reads those images beside the add-ons; a program never reads a later one's
+        lower = sorted(p for v in sv[-1:] for p in (Path(rfs.source(dirs[v])).parent / 'romfs_programs').glob('*.img')
+                       if not p.name.startswith('._') and p.stem.isdigit() and int(p.stem) < int(g.id, 16) & 0xf)
+        pkey = split_shaders(py, repo, [rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, list(dlc_roms) + lower, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))

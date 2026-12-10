@@ -42,6 +42,7 @@ scripts/cheat_anchor.py	-	cheat files carried between builds offline: no game ru
 scripts/prepare_mod.py	-	offline mod exefs rewriter: no game runs it
 dm/tools/usage.py	-	the usage manifests
 dm/tools/il2cpp_sym.py	-	read-only IL2CPP address analysis; not part of a game build or the host
+dm/tools/nvdisasm_shader.py	-	read-only shader disassembly through NVIDIA's nvdisasm; not part of a game build, the host or the shader chain
 dm/tools/proc_group.py	-	subprocess process-group supervision in build and regression scripts; runs no game code
 dm/tools/run_tool_tests.py	-	parallel Python unittest runner; runs no game code
 dm/gfx/tools/tbdr_*.py	-	DM_NVN_PASSDUMP offline log analysis (no build or host code)

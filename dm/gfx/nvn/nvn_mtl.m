@@ -18045,17 +18045,24 @@ static void warm_enqueue(WarmItem *item) {
     atomic_store_explicit(&g_warm_ready, 1, memory_order_release);
     os_unfair_lock_unlock(&g_warm_lock);
 }
+// Maximum accepted rows per same-pair grouping window on live launches (!g_pre_tool).
+// Grouping nearby R rows of the same (vs, fs) pair avoids concurrent workers racing on the same
+// Metal 4 base or fn_claim capture, while resetting at file boundaries and every WARM_PAIR_WINDOW
+// rows prevents late community-manifest variants from hoisting ahead of pso_user.tsv or early-game
+// shaders when startup prewarm stops early on memory budget (#3561).
+#define WARM_PAIR_WINDOW 512
 // The lists' lines as tasks; *lines: the lines they hold. max_lines > 0 caps total accepted rows (recording skipped count in *skipped and g_warm_capped).
 // Scans the raw UTF-8 buffer in one pass so large manifests avoid allocating NSString/NSArray copies of every line (especially rows skipped past the cap).
 static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array]; NSMutableDictionary<NSString *, WarmTask *> *pairs = [NSMutableDictionary dictionary];
-    NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
+    NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0, pair_win = 0;
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
     int capped = 0;
     char hex[sizeof(pso_skey) * 2 + 1];
     for (NSString *path in paths) {
         if (capped) break;
+        if (!g_pre_tool) { [pairs removeAllObjects]; pair_win = 0; }
         @autoreleasepool {
             NSData *data = pso_manifest_read_data(path);
             if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
@@ -18124,6 +18131,7 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                     [tasks addObject:t];
                 } else continue;
                 n++;
+                if (!g_pre_tool && ++pair_win >= WARM_PAIR_WINDOW) { [pairs removeAllObjects]; pair_win = 0; }
             }
             MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl);   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
         }

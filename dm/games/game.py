@@ -279,6 +279,9 @@ def header_one(g):
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
     if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
+    su = g.get('screen_union', 'off')   # the screen-shape stubs read the window that holds every shape, so the picture may change shape while the game runs: off / on
+    if su not in ('off', 'on'): sys.exit(f'{g.id}: screen_union must be off or on: {su}')
+    if su == 'on' and g.get('screen_aspect', 'off') != 'on': sys.exit(f'{g.id}: screen_union needs screen_aspect on')
     pm = g.get('perf_mode', 'follow')   # the performance mode reported (hle_oe.c): follow = the operation mode's (Boost docked, Normal handheld), boost = Boost always
     if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')
     dmo = g.get('depth_mode', 'gl')   # the NVN depth mode the game sets, for the pipeline archive made offline (dm/gfx/tools/pso_offline.py; the host follows the game at run time): gl / zero
@@ -317,6 +320,7 @@ def header_one(g):
          f'#define DM_GAME_SNOWDROP_512K {sp_mb[1] << 20:#x}ull',
          f'#define DM_GAME_SNOWDROP_64K {sp_mb[2] << 20:#x}ull',
          f'#define DM_GAME_SCREEN_ASPECT {("off", "on").index(g.get("screen_aspect", "off"))}',   # stubs that follow a screen taller than 16:9 (DM_SCREEN_ASPECT): off / on
+         f'#define DM_GAME_SCREEN_UNION {("off", "on").index(su)}',   # stubs that follow the window holding every shape (DM_SCREEN_ASPECT_UNION): off / on
          f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
          f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
          f'#define DM_GAME_CORE_PREEMPT {int(cp == "on")}',

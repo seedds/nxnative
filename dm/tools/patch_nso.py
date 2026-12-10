@@ -1642,7 +1642,7 @@ RENDER_SCALE = 0   # n = the build has a render-scale stub (state +0x10) that ta
 FS_CAPABILITIES = set()   # capabilities the frame step stubs declare (ctx.capabilities)
 if HAS_FRAME_STEP:
     FS_STATE_OFF = TIMING_PAGE
-    assert FS_STATE_OFF % 0x1000 == 0 and (FAR or FS_STATE_OFF + 0x40 <= PATCH_OFF) and not any(IMG[FS_STATE_OFF:]), 'frame step state page'
+    assert FS_STATE_OFF % 0x1000 == 0 and (FAR or FS_STATE_OFF + 0x280 <= PATCH_OFF) and not any(IMG[FS_STATE_OFF:]), 'frame step state page'
 # What frame step and stub code (STUBS below) may write: a site whose original bytes match and that holds no rewrite site, the cuts list (<name>.cuts.tsv) that names it, and
 # data addresses read from the original text
 def stub_site(off, orig, what):

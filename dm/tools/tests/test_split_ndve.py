@@ -54,6 +54,15 @@ class Ndve(unittest.TestCase):
         ss.scan_blob(d, '/x', found)
         self.assertEqual(len(found), 4)
 
+    def test_two_packs(self):   # Mario Kart 8 Deluxe's Switch 2 vid_seq4: +8 is where the second pack starts, +0xc its length, then the networks
+        first, second = ndsr(), bytearray(ndsr())
+        second[0x300:0x304] = b'cod3'; second[0x500:0x504] = b'cod4'
+        net = ctl(0x100, own=0x770) + b'net1'.ljust(0x100, b'\0')
+        d = b'NDVE' + struct.pack('<IIIII', 0x0ff00005, len(first), len(second), len(net), 2) + struct.pack('<IfIf', 0x1000000, 4 / 3, 0x1000004, 1.0) + first + bytes(second) + net
+        out = ss.ndve_shaders(d, '/x')
+        self.assertEqual([code[:4] for _, _, _, code in out], [b'code', b'cod2', b'cod3', b'cod4', b'net1'])
+        self.assertEqual(len({w for w, _, _, _ in out}), 5)
+
     def test_short_file(self):
         self.assertEqual(ss.ndve_shaders(b'NDVE', '/x'), [])
 

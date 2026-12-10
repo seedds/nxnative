@@ -1,0 +1,36 @@
+# Wreckfest 1.0.2 (update v131072), Bugbear's engine, Wwise, Nintendo SDK 12.3.9.
+title_id	0100DC0012E48000
+program_id	0100DC0012E48000
+name	Wreckfest
+ipa	Wreckfest.ipa
+app_category	public.app-category.racing-games
+
+build	v131072	1.0.2	main=7bcd694b69c98104422bc3950d502248	sdk=e8cdceb1e77a8465fe20f21928e8d296
+package	v131072
+shader_versions	v131072
+
+# main imports nothing the host does not supply from a subsdk.
+modules	main sdk
+romfs_marker	data/art/levels/urban/urban04_1/urban04_base.scne
+zip_store	.bnk:.shsg:.wem:.metallib
+
+# The NPDM declares no system resource. main sets a heap of the pool − 64 MB − its 189 MB of bss: 2.96 GB in a 3 GB heap region.
+mem_reserve	0xf0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game selects near-zero depth at startup. Use the same mode for offline pipelines.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The game asks for present interval 2 (30 fps) and steps by the time that passed: its present interval is its only limit, so display mode's
+# one frame a tick gives 60 (README.md Frame rate).
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/data/=data
+shader_note	Wreckfest shaders

@@ -17,8 +17,8 @@ Press J (A) to join. On a fresh save, use Down to scroll through the privacy not
 ## Found on this game
 
 - **Resolved:** the shader split previously found no stages. All 88 keys submitted during boot came from [the Godot PCK cache](../../../docs/reference/shaders.md#nvn-shader-caches-in-godot-4-resource-packs).
+- **Resolved:** Frame 1 skipped 30 `RGB32F` (`0x22`) buffer-to-texture uploads (22 `256×1`, `912×1` and `5×1` textures plus 8 partial `64×1` updates) because Metal has no native three-component float pixel format. Verified on the Mac (Apple M6, `MTL_DEBUG_LAYER=1`): all 30 uploads complete via GPU 3→4 expansion into `RGBA32Float` with alpha swizzled to 1, with zero `[RED]` lines and 60.0 FPS at the title. [Three-component textures (RGB8 / RGB16 / RGB32)](../../../docs/reference/rendering.md#three-component-textures-rgb8--rgb16--rgb32)
 
 ## Open
 
-- The first-frame pass trace shows skipped uploads to `RGB32F` (`0x22`) textures because Metal has no native three-component float pixel format. The title, lobby and first tutorial scene rendered with no visible defect in the test. The effects of those missing textures elsewhere in the game remain unverified.
 - Later gameplay, multiplayer and the base version were untested. Final Mac app and iOS builds were skipped. The compact alias run was on the Mac.

@@ -941,6 +941,13 @@ t_clear_tex: $(OBJ_DIR)/t/t_clear_tex.m.o $(MTL_T_OBJ)
 .PHONY: check_t_clear_tex
 check_t_clear_tex: t_clear_tex
 	MTL_DEBUG_LAYER=1 ./t_clear_tex
+t_nvn_d24s8_copy: $(OBJ_DIR)/t/t_nvn_d24s8_copy.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_nvn_d24s8_copy
+check_t_nvn_d24s8_copy: t_nvn_d24s8_copy
+	@for enc in 0 1; do \
+	    DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_nvn_d24s8_copy || exit $$?; \
+	done
 t_attachment_capacity: $(OBJ_DIR)/t/t_attachment_capacity.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_attachment_capacity

@@ -57,6 +57,17 @@ class Ndve(unittest.TestCase):
     def test_short_file(self):
         self.assertEqual(ss.ndve_shaders(b'NDVE', '/x'), [])
 
+    def test_rouleau_file(self):   # Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's ROUL file: the NDSR pack's length at +8, the pack at +0xc, then the networks
+        pack = ndsr()
+        net = ctl(0x100, own=0x770) + b'net1'.ljust(0x100, b'\0')
+        d = b'ROUL' + struct.pack('<HHI', 1, 0xff0, len(pack)) + pack + net
+        self.assertEqual([code[:4] for _, _, _, code in ss.rouleau_shaders(d, '/x')], [b'code', b'cod2', b'net1'])
+        self.assertEqual(ss.rouleau_shaders(d[:0xc] + b'XXXX' + d[0x10:], '/x'), [])
+        with tempfile.TemporaryDirectory() as t:   # the per-file prefilter lets it through
+            p = Path(t, 'RouleauForCinematics-Nvn2-vid_seq_2.dat'); p.write_bytes(d)
+            _, keys, _, _ = ss.scan_file((str(p), 'RouleauForCinematics-Nvn2-vid_seq_2.dat'))
+        self.assertEqual(len(keys), 3)
+
     def test_bare_networks_in_sarc(self):
         # Tears of the Kingdom Switch 2 Edition: roulibr's networks without the NDVE wrapper, as roulibr_nvn.dat beside an NDSR pack in a SARC. Its table: count, 1, the table's
         # length, a word, then per shader the control section's offset from the table, its length, the code area's length and 0

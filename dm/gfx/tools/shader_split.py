@@ -414,6 +414,14 @@ def ndve_shaders(d, label):
     pack = 0x18 + 8 * struct.unpack_from('<I', d, 0x14)[0]; nets = pack + struct.unpack_from('<I', d, 0xc)[0]
     return ndsr_shaders(d[pack:nets], label) + roulibr_networks(d, nets, label, 'NDVE')
 
+def rouleau_shaders(d, label):
+    """Rouleau's movie enhancement file (Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's RouleauForCinematics-Nvn2[-Legacy]-vid_seq_2.dat): 'ROUL', u16 version 1, u16, +8 u32 length
+    of the NDSR pack at +0xc, then the roulibr networks, as in an NDVE file without its model records. Without it the cutscenes' 12 shaders were missing from the map"""
+    if len(d) < 0x10: return []
+    nets = 0xc + struct.unpack_from('<I', d, 8)[0]
+    if d[0xc:0x10] != b'NDSR' or nets > len(d): return []
+    return ndsr_shaders(d[0xc:nets], label) + roulibr_networks(d, nets, label, 'ROUL')
+
 def roulibr_networks(d, start, label, tag):
     """roulibr's compute networks from start on: each NVN2 control section names its own length (+0x30) and its code area's (+0x44), the code area right behind it"""
     out = []
@@ -2633,6 +2641,7 @@ def tfxo_streams(d, label):
     return out
 
 RFRM, SNVN = b'RFRM', b'SNVN'
+RFRM_CHUNK = GAME.get('rfrm_chunk', 'SNVN').encode()   # the program chunk the game reads: SNVN, or NVN2 (Metroid Prime 4: Beyond – Nintendo Switch 2 Edition; the same forms hold both)
 SNVN_STREAM = re.compile(b'x|' + re.escape(bytes.fromhex('28b52ffd')))   # where a program record's stream may start: a zlib header, or a zstd frame (snvn_records)
 def rfrm_order(d, o):   # the byte order of the RFRM form or chunk at o, from its u64 length at +4: big-endian in Tropical Freeze (the Wii U engine), little-endian in Metroid Prime
     # Remastered; the reading that is a length is the small one (the other has the length's low bytes at the top)
@@ -2667,6 +2676,11 @@ def snvn_records(d, a, b, label, e='>'):
         stages, k, c = [], 0, ncode
         while c < len(y):
             if y[c:c + 4] != CTL_MAGIC: red(f'{label} SNVN record @{i:#x}: no control section at {c:#x}')
+            if nvn2_ctl(y[c:c + NVN2_KEY_CTL]):   # an NVN2 chunk's record: 0xd8-byte sections naming their own length (+0x30) and their code area's (+0x44)
+                n, nk = struct.unpack_from('<I', y, c + 0x30)[0], struct.unpack_from('<I', y, c + 0x44)[0]
+                if not n: red(f'{label} NVN2 record @{i:#x}: a control section of length 0 at {c:#x}')
+                stages.append((y[c:c + n], y[k:k + nk])); k += nk; c += n
+                continue
             n, nk = struct.unpack_from('<I', y, c + 0x20)[0], struct.unpack_from('<I', y, c + 0x704)[0]
             x, xn = struct.unpack_from('<II', y, c + 0x7e8)   # data GLSLC put after the section, not in its own length: 4 vertex stages of Metroid Prime Remastered's
             if xn and x >= n: n = x + xn                       # MaterialArchive.arc have 16 12-byte entries at +0x880 (+0x7e8 0x880, +0x7ec 0xc0, +0x7f0 16)
@@ -2680,16 +2694,18 @@ def snvn_shaders(d, label):
     """Retro Studios' engine (Donkey Kong Country: Tropical Freeze): NVN programs in SNVN chunks, beside the D3D bytecode (DXBC) of the same materials in an SDX chunk.
     MaterialArchive.arc is one RFRM 'MTRL' form holding both (3,468 stages in 1,374 programs); the .pak archives hold more in their MTRL resources (rfrm_shaders). Each record is one
     program, so its stages pair with each other (var_pairs)"""
-    out, p = [], d.find(SNVN)
+    out, p = [], d.find(RFRM_CHUNK)
     while p >= 0:
         _, a, b, e = rfrm_chunk(d, p)
+        if b > len(d) or a > b:   # the fourcc inside other data (a Switch 2 Edition MTRL form holds the bytes 'SNVN' outside any chunk): no chunk of that length fits here
+            p = d.find(RFRM_CHUNK, p + 4); continue
         for i, stages in snvn_records(d, a, b, label, e):
             for ctl, code in stages:
                 st = glslc_stage(ctl, code)
                 why = check(label, st, ctl, code) if st else 'no stage in the code area'
-                if why: red(f'{label} SNVN record @{i:#x}: {why}')
-                out.append((f'{label}#SNVN@{i:#x}#var', st, ctl, code))
-        p = d.find(SNVN, b)
+                if why: red(f'{label} {RFRM_CHUNK.decode()} record @{i:#x}: {why}')
+                out.append((f'{label}#{RFRM_CHUNK.decode()}@{i:#x}#var', st, ctl, code))
+        p = d.find(RFRM_CHUNK, b)
     return out
 
 def retro_lzss8(s, n):
@@ -5603,6 +5619,7 @@ def scan_blob(d, label, out, depth=0, left=None):
     if d[:4] == RGXD: out.extend(rgxd_shaders(d, label)); return
     if d[:4] == b'NDSR': out.extend(ndsr_shaders(d, label)); return
     if d[:4] == b'NDVE': out.extend(ndve_shaders(d, label)); return
+    if d[:4] == b'ROUL': out.extend(rouleau_shaders(d, label)); return
     if roulibr_table(d): out.extend(roulibr_networks(d, 0, label, 'ROULIBR')); return
     if shaders := sead_prim_shaders(d, label): out.extend(shaders); return
     if d[:len(TFXO)] == TFXO: out.extend(tfxo_shaders(d, label)); return
@@ -6899,7 +6916,7 @@ def scan_file_in(args):
         try: pairs = unity_shaders(asset, '/' + rel, found, trees if not TREES else dict(TREES))
         except unityfs.NoTree: return rel, {}, set(), DeferredUnity(args, trees)
         return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, trees
-    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not roulibr_table(d) and not nvn_loose_spans(d) and not (d[:4] == b'SARC' and (b'Yaz0' in d or ZSTD_MAGIC in d or CTL_MAGIC in d)) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and bytes(d[:8]) not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and d[:12] != ANVIL_CODE and NSGZ not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 or zstd members, or control sections in members no test above names (Tears of the Kingdom Switch 2 Edition's Rouleau archive: an NDSR pack and a bare roulibr network file, the movie's 13 shaders); a NARC packed ones (cra.undo)
+    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and d[:4] != b'ROUL' and not roulibr_table(d) and not nvn_loose_spans(d) and not (d[:4] == b'SARC' and (b'Yaz0' in d or ZSTD_MAGIC in d or CTL_MAGIC in d)) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and bytes(d[:8]) not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and d[:12] != ANVIL_CODE and NSGZ not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 or zstd members, or control sections in members no test above names (Tears of the Kingdom Switch 2 Edition's Rouleau archive: an NDSR pack and a bare roulibr network file, the movie's 13 shaders); a NARC packed ones (cra.undo)
     else:
         scan_blob(d, '/' + rel, found)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside

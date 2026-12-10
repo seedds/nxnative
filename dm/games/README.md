@@ -450,6 +450,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Streets of Rage 4](0100EC9010258000/README.md) | `0100EC9010258000` | 1.0.9 | 9.3.1 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Subnautica](0100429011144000/README.md) | `0100429011144000` | 1.23.83358 | 13.3.5 | Unity 2019.4.36f1 IL2CPP, FMOD | NVN | [60 fps target](0100429011144000/README.md#frame-rate) |
 | [Subnautica: Below Zero](010014C011146000/README.md) | `010014C011146000` | 1.23.55063 | 13.3.5 | Unity 2019.4.36f1 IL2CPP, FMOD | NVN | [60 fps target](010014C011146000/README.md#frame-rate) |
+| [Suika Game](0100800015926000/README.md) | `0100800015926000` | 2.4.3 (Mac tested) | 16.2.6 | Unity 2022.3.13f1 IL2CPP, FMOD | NVN | — |
 | [SUPER BOMBERMAN R 2](0100B87017D94000/README.md) | `0100B87017D94000` | 1.3.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN | — |
 | [Super Mario 3D All-Stars](010049900F546000/README.md) | `010049900F546000` | 1.1.4 | 10.8.1, 9.5.1 | a launcher (sead / agl), [Super Mario 64](010049900F546001/README.md) (Nintendo's N64 layer), [Super Mario Sunshine](010049900F546002/README.md) (NERD's Hagi); Galaxy is 32-bit ARM | NVN, Vulkan | — |
 | [Super Mario 3D World + Bowser's Fury](010028600EBDA000/README.md) | `010028600EBDA000` | 1.2.2 | 10.4.0 | Nintendo EPD (sead / agl, NintendoWare) | NVN | — |

@@ -1,0 +1,30 @@
+# Suika Game 2.4.3 (Switch, v3080192), Unity 2022.3.13f1 IL2CPP, SDK 16.2.6, NVN 55.15.
+# Format: see dm/games/README.md
+
+title_id	0100800015926000
+program_id	0100800015926000
+name	Suika Game
+ipa	SuikaGame.ipa
+app_category	public.app-category.puzzle-games
+
+build	v3080192	2.4.3	main=3ddb681e59e2631e0000000000000000	subsdk0=220d36873cbb6d5dc39a9a37127ea80d	sdk=a5cb2175cad2ca2afdd4c13577dbd079
+package	v3080192
+shader_versions	v3080192
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource. Single player reaches alias +4.76 GiB.
+# Reserve 5 GiB of alias space, preserving the heap, stack and application pool sizes.
+mem_reserve	0x168000000
+mem_alias	0x140000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# The game selects near-zero depth at boot. Prebuild the pipelines for that mode.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Suika Game shaders

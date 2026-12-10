@@ -1,0 +1,36 @@
+# River City: Rival Showdown, Switch update 1.0.4 (v262144).
+# Unity 2020.3.36f1 IL2CPP, FMOD, SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	0100C0401921A000
+program_id	0100C0401921A000
+
+# ---- App ----
+name	River City: Rival Showdown
+ipa	RiverCityRivalShowdown.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=194fa1c61d568bdd1b91d5abb0b5c634	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets2.assets.resS
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity uses virtual address regions.
+# The first encounter reaches past the provisional 4.375 GiB alias region.
+mem_reserve	0x160000000
+mem_alias	0x138000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	River City: Rival Showdown shaders
+# Pipeline prebuild follows the depth mode requested by the game.
+depth_mode	zero

@@ -385,6 +385,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Risk of Rain Returns](0100D1801A0F4000/README.md) | `0100D1801A0F4000` | 1.0.5 | 15.3.2 | GameMaker Studio 2 | OpenGL ES | — |
 | [RIVE: Ultimate Edition](010069C00401A000/README.md) | `010069C00401A000` | 1.22 | 8.2.0 | — | NVN | — |
 | [River City Girls 2](0100026016320000/README.md) | `0100026016320000` | 1.1.2 (Mac opening verified) | 14.3.0 | Unity 2019.4.39f1 IL2CPP, FMOD | NVN | — |
+| [River City: Rival Showdown](0100C0401921A000/README.md) | `0100C0401921A000` | 1.0.4 (Mac opening verified) | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN | — |
 | [Rogue Legacy](010056500AD50000/README.md) | `010056500AD50000` | 1.0.1 (Mac tested) | 5.4.0 | MonoGame, XACT | NVN | — |
 | [Rogue Legacy 2](01007DA0134C0000/README.md) | `01007DA0134C0000` | 1.2.2 (Mac opening verified) | 16.2.0 | Unity 2020.3.47f1 IL2CPP, FMOD | NVN | — |
 | [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](0100C2A01A730000/README.md) | `0100C2A01A730000` | 1.1.3 | 17.5.3 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](0100C2A01A730000/README.md#frame-rate) |

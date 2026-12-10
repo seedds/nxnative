@@ -8,6 +8,9 @@ int g_nmod;
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
 int gate_obs_present(int id) { (void)id; return 0; }
 void gate_obs_set(int id, void (*callback)(uint64_t *, int)) { (void)id; (void)callback; }
+// The thread-local allocator hook looks the SDK's setter up by name; no SDK is loaded here
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
+void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
 
 // A game can read a small block it has just freed: TMap::Add(Key, *Found) copies from its own storage after growing it (#2345). Unreal's binned allocator leaves such a block intact.
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)

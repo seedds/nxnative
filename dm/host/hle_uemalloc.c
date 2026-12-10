@@ -258,11 +258,9 @@ HLE_FORCE("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE", "with U
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
     void *(*set)(void *(*)(size_t, size_t), void (*)(void *)) = NULL;
     for (int i = 0; i < nms && !set; i++) set = (void *(*)(void *(*)(size_t, size_t), void (*)(void *)))module_sym(ms[i], "_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE");
-    if (!g_zone || ue_tls_installed || !alloc_fn || !free_fn) {
-        if (!set) die("nn::os::SetMemoryAllocatorForThreadLocal not found in the SDK");
-        set(alloc_fn, free_fn); return;
-    }
+    if (!set) die("nn::os::SetMemoryAllocatorForThreadLocal not found in the SDK");
+    if (!g_zone || ue_tls_installed || !alloc_fn || !free_fn) { set(alloc_fn, free_fn); return; }
     ue_tls_installed = 1;
     LOG("%s: Unreal's thread-local allocator callbacks (alloc %p, free %p) are code on the cut FMallocBinned3: the SDK's thread-local allocator takes the host's", g_what, alloc_fn, free_fn);
-    set(tls_alloc, tls_free);
+    set(tls_alloc, tls_free);   // NOLINT(clang-analyzer-core.CallAndMessage): set is found above or the hook dies; die is a macro, so the analyzer does not know it does not return
 }

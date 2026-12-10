@@ -2,7 +2,7 @@
 // game's, ab alternates with DM_AB). Included by nvn_mtl.m; shaders.md, "The NDVE movie network by the host". Bound to the library's models, not to a game: nn::ndve (a
 // Nintendo library linked into main, nn::ndve::RouleauArchiveIO) reads a Rouleau archive whose network is the U-Net below: its compute shaders (the keys here are their
 // contents' hashes) and its weights. Any game that ships a model runs these keys with these weights; the archive holds no layer graph (the library's code does), so the graph
-// is written here, and each model's weights' offsets follow from it. Two models (k_ndve_m), the same graph over a 1920x1080 picture packed 2x2 at 960x540 (16 / 32 / 64
+// is written here, and each model's weights' offsets follow from it. Three models (k_ndve_m), the same graph over a 1920x1080 picture packed 2x2 at 960x540 (16 / 32 / 64
 // channels, HMMA.16816.F16 convolutions):
 // - vid_seq5 (Ocarina of Time, Movie/Ndve/Ndve-Nvn2-vid_seq5.dat, 0x3c320 bytes of weights): 14 compute dispatches a frame, the colour conversion 49dff010 (NV12 -> RGBA8,
 //   from the archive's NDSR pack), eleven of the U-Net, 5a7d69b0 (the last convolution, added to the picture, into an RGB10A2 image) and the resampler 4f41ccf2 (the model's
@@ -12,17 +12,22 @@
 //   same U-Net, other weights and shaders, 12 network dispatches a frame over a picture the game converts to RGBA16F (c3e513ca, its own); the last (f7811189) adds its
 //   convolution to the picture into an RGBA16F image, which the game's own 2x resampler (c34b4c9f) and dither (56bb8fc9) then take to 3840x2160. The host skips the eleven,
 //   computes the whole network at f7811189 into the image it writes; the three other dispatches stay the game's.
+// - RouleauForCinematics vid_seq_2 (Metroid Prime 4: Beyond - Nintendo Switch 2 Edition, RouleauForCinematics-Nvn2[-Legacy]-vid_seq_2.dat, 0x3c320 bytes of weights in
+//   vid_seq5's layout): vid_seq5's eleven layers in its order, other shaders, over an RGBA8 picture into an RGBA16F image; no resampler. The host computes the network at
+//   the last layer (5913d8ee) as for rouleau_resource-legacy; the game's NDSR shaders stay its own.
 // The kernels do the translated shaders' arithmetic in their order (each HMMA as dmsh_rewrite.py's HMMA_BODY does it), so the output bits are theirs
 // (dm/gfx/tests/test_ndve_engine.py). Recognition: the model's keys in order, the weights and biases each dispatch binds at the offsets the graph gives, the picture and
 // image sizes and formats, the resampler's constants. Anything else (another model, other bindings or sizes, a dispatch out of order, no library) leaves the game's
 // dispatches running, logged once; a deviation after some dispatches were skipped turns the host's network off for the rest of the run, and that frame's movie picture is
 // not updated. The intermediate tensors the skipped dispatches would have written stay unwritten: the network reads them only within the frame's sequence
 
-enum { NDVE_N = 14, NDVE_RN = 12, NDVE_L = 12, NDVE_NM = 2 };   // the most dispatches a model looks at, the network's dispatches with weights, the models
+enum { NDVE_N = 14, NDVE_RN = 12, NDVE_L = 12, NDVE_NM = 3 };   // the most dispatches a model looks at, the network's dispatches with weights, the models
 static const char k_ndve_keys[NDVE_N][17] = {"49dff010b9832251", "ba079f68ae288dba", "a8b4fb48fee0ccf8", "e2eebd7ba18fe35f", "e6be82d835fbe4d3", "9442573ee4ace011",
     "0a56002cdc7e1fce", "0a56002cdc7e1fce", "d15370a382630d4e", "e6be82d835fbe4d3", "7f7ff0f36b54d90f", "a8b4fb48fee0ccf8", "5a7d69b067a7f011", "4f41ccf24f163e0d"};
 static const char k_rl_keys[NDVE_RN][17] = {"95ac1573b9fb3057", "c6c355bcbd668eca", "d0a866bd59c019d5", "79a15d277c2f6dfc", "39915262f34c8754", "869a78e5762955a9",
     "869a78e5762955a9", "016450f887ebdd25", "79a15d277c2f6dfc", "847d15735810a0e9", "c6c355bcbd668eca", "f781118901f49a85"};
+static const char k_mp4_keys[NDVE_RN][17] = {"d72795860d69aac4", "73b0df53afa506db", "ee9289699d770cf7", "22f55b9701139687", "7399b2d81e56a443", "91431af7235d0d56",
+    "91431af7235d0d56", "0974ba2f5be53c82", "22f55b9701139687", "e0acaa7a99c6066d", "73b0df53afa506db", "5913d8ee1926d54d"};
 typedef struct {
     const char *name;
     int n;                          // the dispatches of a movie frame the engine looks at: their keys, in order
@@ -37,7 +42,8 @@ typedef struct {
 } ndve_model;
 static const ndve_model k_ndve_m[NDVE_NM] = {
     {"vid_seq5", NDVE_N, k_ndve_keys, 1, 0, 13, 0x3c320, 0, {0}, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGB10A2Unorm},
-    {"rouleau_resource-legacy", NDVE_RN, k_rl_keys, 0, -1, -1, 0x3bb20, 1, {3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2}, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float}};
+    {"rouleau_resource-legacy", NDVE_RN, k_rl_keys, 0, -1, -1, 0x3bb20, 1, {3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2}, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float},
+    {"RouleauForCinematics vid_seq_2", NDVE_RN, k_mp4_keys, 0, -1, -1, 0x3c320, 0, {0}, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float}};
 
 // The host's network: its kernels (ndve_engine.metal), its tensors (f16 NHWC with a zero border), one layer table
 typedef struct { uint32_t W, H, tiles_x, tiles_y; } ndve_args;
@@ -124,7 +130,7 @@ static void ndve_build(void) {
         g_nd.at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         if (!g_nd.at) { MLOG("[RED] NDVE engine: no argument table; the game's network runs"); g_nd.state = -1; return; }
         g_nd.state = 2;
-        MLOG("NDVE engine ready: nn::ndve's movie networks (vid_seq5, rouleau_resource-legacy) run as the host's kernels (DM_NDVE_ENGINE=0 runs the game's)");
+        MLOG("NDVE engine ready: nn::ndve's movie networks (vid_seq5, rouleau_resource-legacy, RouleauForCinematics vid_seq_2) run as the host's kernels (DM_NDVE_ENGINE=0 runs the game's)");
     } });
 }
 static int ndve_fail(NvShader *cs, const char *why) {
@@ -293,8 +299,11 @@ static int ndve_engine_dispatch(NvShader *cs, int mi) {
     id<MTLTexture> rgba = ndve_tex_id(cs, NVN_RB_TEX, 4, &rgba_id), out = ndve_tex(cs, NVN_RB_IMG, 0);
     void *wb = NULL; uint64_t wo = 0, wgpu = 0;
     if (!rgba || !out || rgba.width != 1920 || rgba.height != 1080 || out.width != 1920 || out.height != 1080 || rgba.pixelFormat != M->pic_fmt ||
-        out.pixelFormat != M->out_fmt || rgba.textureType != MTLTextureType2D || out.textureType != MTLTextureType2D)
+        out.pixelFormat != M->out_fmt || rgba.textureType != MTLTextureType2D || out.textureType != MTLTextureType2D) {
+        MLOG("NDVE engine: %s: picture %lux%lu format %lu, image %lux%lu format %lu", M->name, rgba ? (unsigned long)rgba.width : 0, rgba ? (unsigned long)rgba.height : 0,
+             rgba ? (unsigned long)rgba.pixelFormat : 0, out ? (unsigned long)out.width : 0, out ? (unsigned long)out.height : 0, out ? (unsigned long)out.pixelFormat : 0);
         return ndve_fail(cs, "the picture or the image is not the model's 1920x1080 pair");
+    }
     if (rgba_id != g_nd.pic) return ndve_fail(cs, "the picture added to the network's output is not the one its first layer read");
     if (!mtl_gpu_addr(g_nd.w0, M->wbytes, &wb, &wo, &wgpu)) return ndve_fail(cs, "the weight table is in no memory pool");
     if (chk && !g_nd.shadow) g_nd.shadow = ndve_shadow(out);

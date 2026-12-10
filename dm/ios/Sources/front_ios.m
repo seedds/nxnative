@@ -18,6 +18,7 @@
 #import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
+#include "game_profile.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
 #include "account_users.h"
@@ -106,6 +107,9 @@ static void tv_attach(void);
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
+@property (nonatomic) BOOL shapeAuto;   // Picture shape "auto" resolved the area's shape: the phone may turn, so the picture follows it (dm_screen_shape)
+@property (nonatomic) float lastShape;   // the shape last given to the game (0: 16:9)
+@property (nonatomic) uint32_t lastPixelW, lastPixelH;   // the view's pixels last given to the game (the picture's output is capped to them)
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
 #if __has_include(<UIKit/UIHingeInteraction.h>)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1));
@@ -191,13 +195,48 @@ static void launcher_done(void) { [g_root startGame]; }
     if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
     {   // Picture shape "auto" (the launcher's Match screen): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
         // takes 1.3 to 1.77), else 16:9. The window's, not the screen's: on an iPad under Stage Manager or Split View the app does not fill the screen. Resolved here, before the
-        // host writes the state page (main.c dm_fps_state_apply)
+        // host writes the state page (main.c dm_fps_state_apply). A build whose stubs read the union window (`screen_union`) instead asks for the shape of the area the
+        // picture fills, so its background covers it uncropped: lying down the screen's own wide shape (a 19.5:9 phone at 2.17:1), standing up the upper half's shape
+        // (0.92), so the picture fills that half and the panel takes the lower half. The console mode is not part of it: it changes the game's resolution, not the
+        // picture's shape. Physical rotation changes nothing: a phone standing up has no stubs to draw its half, so every other build keeps the window's shape.
         const char *a = getenv("DM_SCREEN_ASPECT");
+#if !DM_GAME_SCREEN_UNION
+        // Main's answer, unchanged, for every build whose window does not hold more than one shape (screen_union off, the default): the window's
+        // own shape when it is taller than 16:9 and within loader.c's range, else 16:9.
         if (a && !strcmp(a, "auto")) {
             CGSize sz = self.view.window ? self.view.window.bounds.size : UIScreen.mainScreen.bounds.size; double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
             char v[16]; if (r >= 1.3 && r < 1.77) snprintf(v, sizeof v, "%.3f", r); else strcpy(v, "0");
             setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%.3f:1) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, r, v);
         }
+#else
+        if (a && !strcmp(a, "auto")) {
+            // The window's bounds are still the other shape on a cold start (the scene turns after this call). Put its edges in the order the scene's
+            // orientation says, so a phone launched lying down resolves to its wide shape, not to the standing one.
+            CGSize sz = self.view.window ? self.view.window.bounds.size : UIScreen.mainScreen.bounds.size;
+            UIWindowScene *scene = self.view.window.windowScene;
+            BOOL portrait = scene ? UIInterfaceOrientationIsPortrait(scene.interfaceOrientation) : sz.height > sz.width;
+            if (!portrait && sz.width < sz.height) sz = CGSizeMake(sz.height, sz.width);
+            if (portrait && sz.width > sz.height) sz = CGSizeMake(sz.height, sz.width);
+            float r = dm_picture_shape_auto(sz);
+            char v[16]; if (r > 0) snprintf(v, sizeof v, "%.3f", r); else strcpy(v, "0");
+            setenv("DM_SCREEN_ASPECT", v, 1); LOG("front end: picture shape auto: window %.0fx%.0f points (%s) → DM_SCREEN_ASPECT=%s", sz.width, sz.height, portrait ? "standing" : "lying down", v);
+            // Only the 19.5:9 phone's two shapes are followed: its window textures are made large enough for both (the union), so the picture follows the
+            // phone turning (dm_screen_shape, followShape below), and its output is capped to the view's pixels (loader.c shape_output_capped). Every
+            // other device keeps main's answer above and no union.
+            self.shapeAuto = dm_picture_shape_follows(sz); self.lastShape = self.shapeAuto ? r : 0;
+            if (self.shapeAuto) {
+                // The pixels the picture is shown in (the game view is the window's width both ways): the host caps the picture's output to them, so the game
+                // draws at the screen's resolution instead of the shape's 1920-wide space -- a standing phone drew 1880x2040 into a 1206x1311 view, 2.4 times
+                // the pixels, and a turn's frames were 2.2 times the lying-down ones
+                CGFloat sc = self.view.window ? self.view.window.screen.nativeScale : UIScreen.mainScreen.nativeScale;
+                char px[32]; snprintf(px, sizeof px, "%ux%u", (unsigned)(sz.width * sc), (unsigned)(sz.height * sc));
+                setenv("DM_SCREEN_ASPECT_PX", px, 1); LOG("front end: picture shape auto: the picture's output is capped to the window's %s pixels", px);
+                self.lastPixelW = (uint32_t)(sz.width * sc); self.lastPixelH = (uint32_t)(sz.height * sc);   // the layout's first pass then has nothing to send: the host applies the boot shape with these pixels
+                setenv("DM_SCREEN_ASPECT_UNION", "1", 1); g_picture_aspect = r;
+                LOG("front end: picture shape auto: the game's window holds every shape (DM_SCREEN_ASPECT_UNION), so the picture follows the phone turning");
+            }
+        }
+#endif
     }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
@@ -223,9 +262,27 @@ static void launcher_done(void) { [g_root startGame]; }
     tv_attach();   // a TV connected while the launcher showed
     front_ios_boot();
 }
+static UIWindow *g_tv;   // the TV scene's window while one shows the picture (tv_attach)
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; if (!self.game) return;
+    // While the picture is on the TV (g_tv) the phone's turn does not shape the game: the TV keeps the picture the phone had when it attached,
+    // and the phone's next layout pass after tv_detach sends the shape it has then. A request from here would reshape the TV's picture and cap the
+    // game's output to the phone's pixels.
+    if (self.shapeAuto && !g_tv) {   // the picture takes the area's shape now (a phone that turned); the game's window holds every shape (DM_SCREEN_ASPECT_UNION)
+        float a = dm_picture_shape_auto(b.size);
+        CGFloat sc = self.view.window ? self.view.window.screen.nativeScale : UIScreen.mainScreen.nativeScale;
+        uint32_t pw = (uint32_t)(b.size.width * sc), ph = (uint32_t)(b.size.height * sc);   // the game view's pixels: the window's width both ways
+        BOOL turned = a > self.lastShape * 1.01f || a < self.lastShape * 0.99f;
+        if (turned || pw != self.lastPixelW || ph != self.lastPixelH) {
+            self.lastShape = a; self.lastPixelW = pw; self.lastPixelH = ph;
+            dm_screen_shape_px(a, pw, ph);
+            LOG("front end: shape auto follows the view: %.4f, %ux%u pixels%s", a, pw, ph, turned ? " (the phone turned)" : "");
+            // This pass lays the views out with the new shape: letting the present report it first sizes the first pass's game view by the shape of the
+            // area the phone just left, and the next pass snaps it back
+            g_picture_aspect = a > 0 ? a : DM_PICTURE_16_9;
+        }
+    }
     CGRect division = CGRectNull;   // an iPhone Duo's fold, as UIKit reports it (iOS 27.1)
     NSMutableArray<NSString *> *regionLog = [NSMutableArray array];
 #if __has_include(<UIKit/UIHingeInteraction.h>)
@@ -250,10 +307,17 @@ static void launcher_done(void) { [g_root startGame]; }
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
     dm_gamepad_arrange(self.pad, layout);
-    if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
+    if (self.fps) {
+#if DM_GAME_PORTRAIT_PAD
+        // This profile's pad keeps the top row to the shoulders and − / +: the counter sits under the menu gear, centred on it.
+        CGRect gear = dm_gamepad_menu_rect(self.pad);
+        self.fps.frame = CGRectMake(floor(CGRectGetMidX(gear) - 32), floor(CGRectGetMaxY(gear) + 6), 64, 22);
+#else
+        // The top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down).
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
         self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
+#endif
     }
 }
 - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
@@ -320,7 +384,7 @@ void dm_rotation_set(const char *value) {
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = UIColor.blackColor; }
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; for (UIView *v in self.view.subviews) v.frame = dm_aspect_fit(self.view.bounds, g_picture_aspect); }
 @end
-static UIWindow *g_tv; static int g_tv_mode_was = -1;
+static int g_tv_mode_was = -1;   // the console mode to go back to when the TV is unplugged
 static void tv_attach(void) {
     DmGameView *v = g_root.game; if (!g_tv || !v || v.superview == g_tv.rootViewController.view) return;
     // at most 1080p: the game renders 1080p docked, and a 4K drawable only adds an upscale and a 4K stream (an AirPlay TV showed black, the GPU went from 15 to 60 ms a frame).

@@ -852,6 +852,13 @@ class Sured64(Translated):
         self.assertIn('Metal 64-bit image atomics', self.refused(b''.join((mov(0, 5), mov(1, 2), inst(*SURED_ADD_U64), inst(*EXIT)))))
 
 
+class Al2p(Translated):
+    AL2P = (0x000e300000000000, 0x0000bc0007107920)   # AL2P R16, R7, 0xbc as Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders encode it (44,958 of them failed on it)
+
+    def test_translates(self):   # was "Ampere instruction 920 ... is not implemented"
+        self.translate(inst(*self.AL2P) + inst(*EXIT))
+
+
 class WideAtomics(unittest.TestCase):
     """dmsh_atomic.wide_atomics on the shape SPIRV-Cross writes, and its refusals (no translator needed)"""
     DECL = 'struct spvDescriptorSetBuffer0\n{\n    texture2d<uint, access::read_write> cp_i_tcb_4A_rg32ui [[id(0)]];\n};\n'

@@ -533,6 +533,122 @@ int main(void) {
             mtl_tex_release(&cubeA); mtl_tex_release(&cubeB);
             teardown(&f);
         }
+
+        // WriteTexels direct sub-region staging (mtl_tex_write_subregion): 2D uncompressed + multi-mip, overlapping tile ordering,
+        // 2DArray compressed BC7, 3D sub-slices, un-submitted and submitted ReadTexels, mid-submission own-thread write,
+        // direct CPU store fallback, and pool drop with pending patches.
+        {
+            setup(&f, 7090, CACHED, NVN_FORMAT_RG8, 0);
+            tex_t t2d = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7091, .pool = &f.pool, .off = 0, .mem = f.mem};
+            t2d.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RG8, .width = 128, .height = 128, .depth = 1, .levels = 2, .samples = 1};
+            nvn_tex_layout(&t2d.d, &t2d.L);
+            uint8_t *lin0 = malloc(128 * 128 * 2), *lin1 = malloc(64 * 64 * 2);
+            memset(lin0, 0x33, 128 * 128 * 2); memset(lin1, 0x44, 64 * 64 * 2);
+            CHECK("wt 2D mip0 swizzle", !nvn_swizzle(&t2d.d, 0, 0, lin0, 128 * 2, t2d.mem));
+            CHECK("wt 2D mip1 swizzle", !nvn_swizzle(&t2d.d, 1, 0, lin1, 64 * 2, t2d.mem));
+            mtl_tex_init(&t2d); mtl_tex_cpu_written(&t2d);
+            id<MTLTexture> mt = resolve(&t2d);
+            CHECK("wt 2D initial upload succeeds", mt != nil);
+            uint64_t reup0 = g_pkg_reuploads, wtb0 = 0, wtn0 = 0; mtl_wt_stats(&wtb0, &wtn0);
+
+            // Overlapping patches inside the same 64x64 tile: first writes 0x11, second overwrites sub-rect with 0x22.
+            uint8_t p1[8 * 4 * 2], p2[4 * 2 * 2], pm1[4 * 4 * 2];
+            memset(p1, 0x11, sizeof p1); memset(p2, 0x22, sizeof p2); memset(pm1, 0x77, sizeof pm1);
+            NVNcopyRegion r1 = {8, 8, 0, 8, 4, 1}, r2 = {10, 9, 0, 4, 2, 1}, rm1 = {4, 4, 0, 4, 4, 1};
+            CHECK("wt 2D first patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r1, p1, 16, sizeof p1, 1, 1, 2) == 1);
+            CHECK("wt 2D overlapping second patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r2, p2, 8, sizeof p2, 1, 1, 2) == 1);
+            CHECK("wt 2D mip1 patch staged", mtl_tex_write_subregion(&t2d, 1, 0, &rm1, pm1, 8, sizeof pm1, 1, 1, 2) == 1);
+
+            // ReadTexels BEFORE any submission must flush pending patches and return the exact patched pixels.
+            uint8_t rb0[16 * 8 * 2] = {0}, rb1[8 * 8 * 2] = {0};
+            NVNcopyRegion rr0 = {6, 6, 0, 16, 8, 1}, rr1 = {2, 2, 0, 8, 8, 1};
+            mtl_read_texels(&t2d, 0, 0, &rr0, rb0, 32, sizeof rb0);
+            mtl_read_texels(&t2d, 1, 0, &rr1, rb1, 16, sizeof rb1);
+            int ok2d = 1;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 16; x++) {
+                int gx = 6 + x, gy = 6 + y;
+                uint8_t want = (gx >= 10 && gx < 14 && gy >= 9 && gy < 11) ? 0x22 : (gx >= 8 && gx < 16 && gy >= 8 && gy < 12) ? 0x11 : 0x33;
+                if (rb0[(y * 16 + x) * 2] != want || rb0[(y * 16 + x) * 2 + 1] != want) ok2d = 0;
+            }
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                int gx = 2 + x, gy = 2 + y;
+                uint8_t want = (gx >= 4 && gx < 8 && gy >= 4 && gy < 8) ? 0x77 : 0x44;
+                if (rb1[(y * 8 + x) * 2] != want || rb1[(y * 8 + x) * 2 + 1] != want) ok2d = 0;
+            }
+            CHECK("wt 2D un-submitted ReadTexels sees overlapping mip0 and mip1 patches in order", ok2d);
+
+            // Stage another patch, resolve through normal submission (mtl_sub_begin flush), and verify zero full re-uploads.
+            uint8_t p3[2] = {0x99, 0xAA}; NVNcopyRegion r3 = {1, 1, 0, 1, 1, 1};
+            CHECK("wt 2D 1x1 patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p3, 2, 2, 1, 1, 2) == 1);
+            resolve(&t2d);
+            uint64_t wtb1 = 0, wtn1 = 0; mtl_wt_stats(&wtb1, &wtn1);
+            CHECK("wt 2D caused zero full re-uploads", g_pkg_reuploads == reup0);
+            CHECK("wt 2D recorded sub-region blits", wtb1 == wtb0 + 4 && wtn1 > wtn0);
+            uint8_t px1[2] = {0}; mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            CHECK("wt 2D submitted 1x1 patch readback matches", px1[0] == 0x99 && px1[1] == 0xAA);
+
+            // Same-thread mid-submission write flushes when resolved within the open submission.
+            mtl_sub_begin();
+            CHECK("wt 2D resolves before mid-submission write", tex_mtl(&t2d) != nil);
+            uint8_t p4[2] = {0xBC, 0xDE};
+            CHECK("wt 2D mid-submission write staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p4, 2, 2, 1, 1, 2) == 1);
+            CHECK("wt 2D re-resolves after mid-submission write", tex_mtl(&t2d) != nil);
+            finish();
+            memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            CHECK("wt 2D mid-submission own-thread patch landed", px1[0] == 0xBC && px1[1] == 0xDE);
+
+            // Direct CPU store into guest storage triggers a full re-upload and replaces prior GPU-only state.
+            memset(lin0, 0x55, 128 * 128 * 2);
+            dm_guest_write_prepare(t2d.mem, t2d.L.size);
+            CHECK("wt 2D direct CPU overwrite swizzle", !nvn_swizzle(&t2d.d, 0, 0, lin0, 128 * 2, t2d.mem));
+            resolve(&t2d);
+            CHECK("wt 2D direct CPU write triggered full re-upload", g_pkg_reuploads == reup0 + 1);
+            memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            CHECK("wt 2D direct CPU write value visible after re-upload", px1[0] == 0x55 && px1[1] == 0x55);
+
+            // 2DArray BC7 compressed 16x16 sub-region on slice 1 (like id Tech 6 MegaTexture cache).
+            tex_t tbc = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7092, .pool = &f.pool, .off = 0x40000, .mem = (uint8_t *)f.mem + 0x40000};
+            tbc.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_BPTC_UNORM, .width = 32, .height = 32, .depth = 3, .levels = 1, .samples = 1};
+            nvn_tex_layout(&tbc.d, &tbc.L);
+            mtl_tex_init(&tbc); mtl_tex_cpu_written(&tbc);
+            CHECK("wt BC7 2DArray initial upload succeeds", resolve(&tbc) != nil);
+            uint64_t reup_bc = g_pkg_reuploads;
+            uint8_t bc_pat[4 * 4 * 16];
+            for (size_t i = 0; i < sizeof bc_pat; i++) bc_pat[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+            NVNcopyRegion rbc = {16, 0, 1, 16, 16, 1};
+            CHECK("wt BC7 2DArray 16x16 slice-1 patch staged", mtl_tex_write_subregion(&tbc, 0, 0, &rbc, bc_pat, 64, sizeof bc_pat, 4, 4, 16) == 1);
+            resolve(&tbc);
+            CHECK("wt BC7 2DArray caused zero full re-uploads", g_pkg_reuploads == reup_bc);
+            uint8_t bc_out[4 * 4 * 16] = {0}, bc_z0[4 * 4 * 16]; memset(bc_z0, 0xFF, sizeof bc_z0);
+            NVNcopyRegion rbc0 = {16, 0, 0, 16, 16, 1};
+            mtl_read_texels(&tbc, 0, 0, &rbc, bc_out, 64, sizeof bc_out);
+            mtl_read_texels(&tbc, 0, 0, &rbc0, bc_z0, 64, sizeof bc_z0);
+            int bc_zero = 1; for (size_t i = 0; i < sizeof bc_z0; i++) if (bc_z0[i]) bc_zero = 0;
+            CHECK("wt BC7 2DArray slice-1 blocks match byte-for-byte", memcmp(bc_out, bc_pat, sizeof bc_pat) == 0);
+            CHECK("wt BC7 2DArray untouched slice-0 remains zero", bc_zero);
+
+            // 3D RGBA8 sub-slices.
+            tex_t t3d = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7093, .pool = &f.pool, .off = 0x80000, .mem = (uint8_t *)f.mem + 0x80000};
+            t3d.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_3D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 8, .levels = 1, .samples = 1};
+            nvn_tex_layout(&t3d.d, &t3d.L);
+            mtl_tex_init(&t3d); mtl_tex_cpu_written(&t3d);
+            CHECK("wt 3D initial upload succeeds", resolve(&t3d) != nil);
+            uint8_t p3d[4 * 4 * 4 * 2]; memset(p3d, 0x6A, sizeof p3d);
+            NVNcopyRegion r3d = {4, 4, 2, 4, 4, 2};
+            CHECK("wt 3D 2-slice patch staged", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
+            resolve(&t3d);
+            uint8_t o3d[4 * 4 * 4 * 2] = {0};
+            mtl_read_texels(&t3d, 0, 0, &r3d, o3d, 16, 64);
+            CHECK("wt 3D 2-slice patch readback matches", memcmp(o3d, p3d, sizeof p3d) == 0);
+
+            // Pending patches dropped cleanly on pool finalization (wt_drop_pool).
+            CHECK("wt pending patch staged before pool drop", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
+            mtl_tex_release(&t2d); mtl_tex_release(&tbc); mtl_tex_release(&t3d);
+            free(lin0); free(lin1);
+            teardown(&f);
+            mtl_sub_begin(); finish();
+            CHECK("wt pool drop left queue clean", !atomic_load_explicit(&g_wt_pending, memory_order_acquire));
+        }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);
     return failed != 0;

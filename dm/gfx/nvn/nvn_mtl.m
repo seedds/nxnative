@@ -2469,6 +2469,10 @@ static void pkg_sweep(void);
 static uint64_t spare_trim(int all, unsigned *n_out);
 static void movie_kept_flush(void);
 static void movie_trim(int all);
+static void wt_flush_pending(void);
+static void wt_trim(int all);
+static void wt_drop_pool(const void *pool);
+static _Atomic int g_wt_pending;
 static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
 void mtl_sub_begin(void) {
@@ -2485,6 +2489,7 @@ void mtl_sub_begin(void) {
     tu_tick();   // the render targets drawn over since their last use go, once a second
     spare_trim(0, NULL);   // packaged textures' spares no re-upload took
     movie_trim(0);   // idle direct-upload movie staging buffers
+    wt_trim(0);      // idle WriteTexels sub-region staging slabs
     mem_trim();   // memory pressure asked for one (mem_pressure_event)
     pkg_sweep();   // small devices, or while OS memory pressure stays elevated: uploaded textures idle for PKG_IDLE_DS
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
@@ -2526,6 +2531,7 @@ void mtl_sub_begin(void) {
     g_b2b_n = 0; g_b2b_over = 0;   // copies made outside mtl_exec (tests) keep only their completion stamp
     g_vis_ring_i = -1;   // its visibility buffer is taken by its first pass that counts samples (vis_take)
     void arena_begin(void); arena_begin();
+    if (atomic_load_explicit(&g_wt_pending, memory_order_acquire)) wt_flush_pending();
 }
 
 static void rp_end_at(const char *fn, int line);
@@ -4882,7 +4888,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
 // used_tu: g_tu_now at its last resolution outside a pool walk (tex_mtl_); mem / size: its storage (pkg_evict_idle). spare_t: when the spare became one (spare_trim)
 typedef struct vc_set vc_set;
 static void vc_set_free(void *p);
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok, wt_newer; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
@@ -4904,7 +4910,7 @@ static void pkg_edge_heap_sub(size_t n) {
     atomic_fetch_sub_explicit(&g_pkg_edge_bytes, (uint64_t)n, memory_order_relaxed);
 }
 @implementation NvPkg
-- (void)dealloc { vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); }
+- (void)dealloc { vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
 @end
 // Uploaded backing changes on the replay thread. Drop the old views before publishing a replacement.
 static void pkg_replace_texture(NvPkg *pk, id<MTLTexture> texture) {
@@ -4996,6 +5002,7 @@ void mtl_alias_drop_pool(const void *pool) {
     } });
     cpu_tex_drop_pool(pool);
     movie_tex_drop_pool(pool);
+    wt_drop_pool(pool);
     gws_drop_pool(pool);
     ua_drop_pool(pool);
 }
@@ -5726,6 +5733,7 @@ static void mem_trim(void) {
     unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);
     unsigned sn = 0; uint64_t sb = spare_trim(1, &sn);   // every packaged texture's spare (NvPkg)
     movie_trim(1);   // idle direct-upload movie staging buffers
+    wt_trim(1);      // idle WriteTexels sub-region staging slabs
     uint32_t idle_ds = lv >= 2 ? PKG_IDLE_CRIT_DS : PKG_IDLE_DS;
     unsigned en = 0; uint64_t eb = pkg_evict_idle(idle_ds, &en);   // uploaded textures idle for 30 s (5 s on critical pressure)
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
@@ -7398,6 +7406,7 @@ void mtl_tex_linear_cpu_written(const tex_t *t) {
 }
 // The GPU writes storage an uncompressed texture was taken from: what the storage holds is no longer the whole truth, so the texture becomes a GPU texture with the content it has, and
 // CPU writes to it are no longer uploaded. Submit thread, as tex_cpu_content is, so a texture it has just taken is seen here if its storage was written meanwhile
+static void wt_flush_one_pkg(NvPkg *target);
 static void cpu_unc_drop(void) {
     if (!atomic_load_explicit(&g_gws_new, memory_order_relaxed) || !atomic_exchange(&g_gws_new, 0)) return;
     uint64_t *ser = NULL; uint32_t n = 0, cap = 0;
@@ -7423,7 +7432,12 @@ static void cpu_unc_drop(void) {
     pthread_mutex_unlock(&g_cpu_tex_mu);
     for (uint32_t i = 0; i < n; i++) {
         __unsafe_unretained id o = tex_get(ser[i]);
-        if ([o isKindOfClass:[NvPkg class]]) { NvPkg *pk = o; id<MTLTexture> mt = pk->view ? pk->view : pk->tex; if (mt) tex_put(ser[i], mt); }
+        if ([o isKindOfClass:[NvPkg class]]) {
+            NvPkg *pk = o;
+            if (atomic_load_explicit(&pk->wt_gen, memory_order_acquire) != pk->wt_flushed) wt_flush_one_pkg(pk);
+            atomic_store_explicit(&pk->wt_ok, 0, memory_order_release);
+            id<MTLTexture> mt = pk->view ? pk->view : pk->tex; if (mt) tex_put(ser[i], mt);
+        }
         own_note(ser[i]);
     }
     if (n) { static int nl; if (nl++ < 8) MLOG("storage the GPU writes: %u uncompressed textures taken from it are GPU textures from now on", n); }
@@ -7828,7 +7842,7 @@ static int movie_tex_resolve(const tex_t *t, int off, id<MTLTexture> __strong *o
         if (v) {
             if (pk) {
                 id<MTLTexture> old = pk->tex;
-                pkg_replace_texture(pk, v); pk->stored = 0; pk->part = 0; pk->span = NULL; pkg_edges_drop(pk); pk->movie_gen = cur_gen; pk->sub = g_sub_serial;
+                pkg_replace_texture(pk, v); pk->stored = 0; pk->part = 0; pk->span = NULL; pkg_edges_drop(pk); pk->movie_gen = cur_gen; pk->sub = g_sub_serial; atomic_store_explicit(&pk->wt_ok, 0, memory_order_release); atomic_store_explicit(&pk->wt_newer, 0, memory_order_release);
                 if (old && old != v) {
                     if (old.parentTexture) defer_obj_unref(old);
                     else {
@@ -7860,7 +7874,7 @@ static int movie_tex_resolve(const tex_t *t, int off, id<MTLTexture> __strong *o
     if (!nt) { *out = pk ? tex_mtl_result(pk->tex, owned) : NULL; return 1; }
     if (pk) {
         id<MTLTexture> old = pk->tex;
-        pkg_replace_texture(pk, nt); pk->stored = 0; pk->part = 0; pk->span = NULL; pkg_edges_drop(pk); pk->movie_gen = up_gen; pk->sub = g_sub_serial;
+        pkg_replace_texture(pk, nt); pk->stored = 0; pk->part = 0; pk->span = NULL; pkg_edges_drop(pk); pk->movie_gen = up_gen; pk->sub = g_sub_serial; atomic_store_explicit(&pk->wt_ok, 0, memory_order_release); atomic_store_explicit(&pk->wt_newer, 0, memory_order_release);
         if (old.parentTexture) {
             defer_obj_unref(old);
         } else {
@@ -7908,6 +7922,392 @@ static int movie_read_texels(const tex_t *t, unsigned level, unsigned layer0, co
     const uint8_t *src = s->buf.contents;
     for (size_t y = 0; y < hb; y++) memcpy(dst + y * drow, src + (y0 + y) * s->row + x0, wb);
     return 1;
+}
+// Direct linear sub-region staging for WriteTexels onto already-uploaded packaged textures.
+// Virtual-texturing / MegaTexture engines (id Tech 6) update huge 10-48 MB page caches and page tables via hundreds of tiny WriteTexels calls per frame
+// (16x16 BC7 = 256 bytes, 8x1 RG8 = 16 bytes). Writing those into write-protected pool memory forced full 10-48 MB GPU deswizzle re-uploads, 48 MB temporary
+// staging allocations, repeated residency commits, and thousands of mprotect calls per frame. Instead, stage the linear sub-region in a reusable shared MTLBuffer
+// slab ring and blit only the updated rectangles into pk->tex on g_q4 at submission start (before g_cb runs, after all prior submissions).
+// DM_NVN_WT_SUBREGION=0 disables this path for A/B testing.
+enum { WT_SLAB_SIZE = 4u << 20, WT_SLAB_MAX = 8, WT_PATCH_MAX = 1u << 20, WT_WAVE_MAX = 256 };
+@interface NvWtSlab : NSObject {
+@public
+    id<MTLBuffer> buf;
+    size_t cap, used;
+    uint64_t last_ns;
+    _Atomic int in_flight;
+}
+@end
+@implementation NvWtSlab
+- (void)dealloc { if (buf) res_remove(buf); }
+@end
+@interface NvWtLease : NSObject { @public NvWtSlab *slab; } @end
+@implementation NvWtLease
+- (void)dealloc { if (slab) atomic_fetch_sub_explicit(&slab->in_flight, 1, memory_order_release); }
+@end
+typedef struct {
+    void *slab;     // CFBridgingRetain'ed NvWtSlab*
+    void *pkg;      // CFBridgingRetain'ed NvPkg*
+    size_t off, row, img;
+    uint64_t gen, own_gen;
+    uint32_t x, y, z, w, h, d;
+    uint16_t level, slice;
+    uint8_t flight; // 1 on the patch that owns the reservation's in_flight increment
+} wt_patch_t;
+static pthread_mutex_t g_wt_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_wt_slabs[WT_SLAB_MAX]; static int g_nwt_slabs;
+static void *g_wt_cur;   // non-owning pointer into g_wt_slabs (currently open slab)
+static wt_patch_t *g_wt_patches; static size_t g_nwt_patches, g_cwt_patches;
+static uint64_t g_wt_trim_last;
+static _Atomic uint64_t g_wt_blits_total, g_wt_bytes_total;
+void mtl_wt_stats(uint64_t *blits, uint64_t *bytes) {
+    if (blits) *blits = atomic_load_explicit(&g_wt_blits_total, memory_order_relaxed);
+    if (bytes) *bytes = atomic_load_explicit(&g_wt_bytes_total, memory_order_relaxed);
+}
+static int wt_subregion_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_WT_SUBREGION"); on = !e || atoi(e) != 0; } return on; }
+static int wt_pkg_eligible(const NvPkg *pk, const tex_t *t) {
+    return pk && pk->tex && !pk->tex.parentTexture && !pk->sparse && !pk->ps && !pk->view && !pk->movie_gen
+        && !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))
+        && t->d.samples <= 1 && !rb_packed_shift(t->d.format) && !fmt_depth(t->d.format)
+        && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ||
+            t->d.target == NVN_TEXTURE_TARGET_3D || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ||
+            t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY);
+}
+static void wt_patch_release(wt_patch_t *p) {
+    if (p->flight && p->slab) atomic_fetch_sub_explicit(&((__bridge NvWtSlab *)p->slab)->in_flight, 1, memory_order_release);
+    if (p->slab) CFRelease(p->slab);
+    if (p->pkg) CFRelease(p->pkg);
+}
+static void wt_drop_pool(const void *pool) {
+    if (!pool) return;
+    wt_patch_t *drop = NULL; size_t nd = 0, cd = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    size_t w = 0;
+    for (size_t i = 0; i < g_nwt_patches; i++) {
+        NvPkg *pk = (__bridge NvPkg *)g_wt_patches[i].pkg;
+        if (pk && pk->pool == pool) {
+            atomic_store_explicit(&pk->wt_ok, 0, memory_order_release);
+            if (nd == cd) { cd = cd ? cd * 2 : 32; drop = realloc_or_die(drop, cd * sizeof *drop, "wt_drop_pool"); }
+            drop[nd++] = g_wt_patches[i];
+        } else {
+            g_wt_patches[w++] = g_wt_patches[i];
+        }
+    }
+    g_nwt_patches = w;
+    if (!w) atomic_store_explicit(&g_wt_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    if (nd) @autoreleasepool { for (size_t i = 0; i < nd; i++) wt_patch_release(&drop[i]); }
+    free(drop);
+}
+static void wt_trim(int all) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (!all && now - g_wt_trim_last < 250000000ull) return;
+    g_wt_trim_last = now;
+    void *drops[WT_SLAB_MAX]; int nd = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    int w = 0;
+    for (int i = 0; i < g_nwt_slabs; i++) {
+        NvWtSlab *s = (__bridge NvWtSlab *)g_wt_slabs[i];
+        if (atomic_load_explicit(&s->in_flight, memory_order_acquire) == 0 &&
+            (all || (g_wt_slabs[i] != g_wt_cur && now - s->last_ns >= g_spare_idle_ns))) {
+            if (g_wt_slabs[i] == g_wt_cur) g_wt_cur = NULL;
+            drops[nd++] = g_wt_slabs[i];
+        } else {
+            g_wt_slabs[w++] = g_wt_slabs[i];
+        }
+    }
+    g_nwt_slabs = w;
+    pthread_mutex_unlock(&g_wt_mu);
+    if (nd) @autoreleasepool { for (int i = 0; i < nd; i++) CFRelease(drops[i]); }
+}
+int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) {
+    if (!wt_subregion_on() || !g_dev || !t || !src || !t->mem || !t->serial || !bpb || dirtycheck()) return 0;
+    if (t->pool && nvn_sparse_pool(t->pool)) return 0;
+    if ((t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || t->d.samples > 1 || rb_packed_shift(t->d.format) || fmt_depth(t->d.format)) return 0;
+    if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY &&
+        t->d.target != NVN_TEXTURE_TARGET_3D && t->d.target != NVN_TEXTURE_TARGET_CUBEMAP &&
+        t->d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) return 0;
+    if (r->xoffset % bw != 0 || r->yoffset % bh != 0) return 0;
+    uint32_t lw = MAX(t->d.width >> level, 1u), lh = MAX(t->d.height >> level, 1u);
+    if ((bw > 1 && (r->width % bw != 0) && (uint32_t)(r->xoffset + r->width) != lw) ||
+        (bh > 1 && (r->height % bh != 0) && (uint32_t)(r->yoffset + r->height) != lh)) return 0;
+    int nz = r->depth ? r->depth : 1;
+    size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb;
+    size_t hb = (size_t)((r->height + bh - 1) / bh);
+    if (!wb || !hb || nz <= 0) return 0;
+    size_t align = (bpb & (bpb - 1)) == 0 ? MAX((size_t)bpb, (size_t)16u) : (size_t)bpb;
+    size_t dst_row = (bpb & (bpb - 1)) == 0 ? ((wb + 15u) & ~(size_t)15u) : wb;
+    size_t dst_img = dst_row * hb;
+    size_t total = dst_img * (size_t)nz;
+    if (!total) return 0;
+    @autoreleasepool {
+    NvPkg *pk = pkg_shared(t);
+    if (!pk || !atomic_load_explicit(&pk->wt_ok, memory_order_acquire)) return 0;
+    if (gws_owned(pk->mem, pk->mem + pk->size)) return 0;
+    int newer = atomic_load_explicit(&pk->wt_newer, memory_order_acquire);
+    if (!newer && atomic_load_explicit(&pk->wt_gen, memory_order_acquire) == 0) {
+        uint64_t st = atomic_load_explicit(&pk->wt_stamp, memory_order_acquire);
+        if (!pk->span || (nvn_dirty_now() != st && nvn_dirty_since_span(pk->span, t->mem, t->L.size, st))) return 0;
+    }
+    if (total > WT_PATCH_MAX && !newer) return 0;
+    size_t need = (total + align - 1) / align * align;
+    NvWtSlab *slab = nil; size_t off = 0;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&g_wt_mu);
+    if (g_wt_cur) {
+        NvWtSlab *cur = (__bridge NvWtSlab *)g_wt_cur;
+        size_t aoff = (cur->used + align - 1) / align * align;
+        if (aoff <= cur->cap && need <= cur->cap - aoff) {
+            slab = cur; off = aoff; cur->used = aoff + need; cur->last_ns = now;
+            atomic_fetch_add_explicit(&cur->in_flight, 1, memory_order_acq_rel);
+        }
+    }
+    if (!slab) {
+        for (int i = 0; i < g_nwt_slabs; i++) {
+            NvWtSlab *cand = (__bridge NvWtSlab *)g_wt_slabs[i];
+            if (cand->cap >= need && atomic_load_explicit(&cand->in_flight, memory_order_acquire) == 0) {
+                slab = cand; off = 0; cand->used = need; cand->last_ns = now;
+                g_wt_cur = g_wt_slabs[i];
+                atomic_fetch_add_explicit(&cand->in_flight, 1, memory_order_acq_rel);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_wt_mu);
+    if (!slab) {
+        size_t cap = MAX((size_t)WT_SLAB_SIZE, need);
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:cap options:MTLResourceStorageModeShared];
+        if (!buf) return 0;
+        res_add(buf);
+        slab = [NvWtSlab new];
+        slab->buf = buf; slab->cap = cap; slab->used = need; slab->last_ns = now;
+        atomic_store_explicit(&slab->in_flight, 1, memory_order_release);
+        if (cap == WT_SLAB_SIZE) {
+            pthread_mutex_lock(&g_wt_mu);
+            if (g_nwt_slabs < WT_SLAB_MAX) {
+                void *ret = (void *)CFBridgingRetain(slab);
+                g_wt_slabs[g_nwt_slabs++] = ret;
+                g_wt_cur = ret;
+            }
+            pthread_mutex_unlock(&g_wt_mu);
+        }
+    }
+    uint8_t *dst = (uint8_t *)slab->buf.contents + off;
+    for (int z = 0; z < nz; z++) {
+        const uint8_t *sz = src + (size_t)z * img;
+        uint8_t *dz = dst + (size_t)z * dst_img;
+        if (row == dst_row && wb == dst_row) memcpy(dz, sz, dst_img);
+        else for (size_t y = 0; y < hb; y++) memcpy(dz + y * dst_row, sz + y * row, wb);
+    }
+    int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+    size_t add = is3d ? 1 : (size_t)nz;
+    pthread_mutex_lock(&g_wt_mu);
+    if (!atomic_load_explicit(&pk->wt_ok, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_wt_mu);
+        atomic_fetch_sub_explicit(&slab->in_flight, 1, memory_order_release);
+        return 0;
+    }
+    if (!pk->wt_t) { pk->wt_t = malloc(sizeof(tex_t)); if (pk->wt_t) *pk->wt_t = *t; }
+    if (g_nwt_patches + add > g_cwt_patches) {
+        size_t nc = g_cwt_patches ? g_cwt_patches * 2 : 256;
+        while (nc < g_nwt_patches + add) nc *= 2;
+        wt_patch_t *grown = realloc(g_wt_patches, nc * sizeof *grown);
+        if (!grown) MDIE("WriteTexels patch queue: out of memory");
+        g_wt_patches = grown; g_cwt_patches = nc;
+    }
+    uint64_t gen = atomic_fetch_add_explicit(&pk->wt_gen, 1, memory_order_acq_rel) + 1;
+    uint64_t own_gen = on_sub_thread() ? atomic_fetch_add_explicit(&pk->wt_own_gen, 1, memory_order_acq_rel) + 1 : 0;
+    if (is3d) {
+        g_wt_patches[g_nwt_patches++] = (wt_patch_t){
+            .slab = (void *)CFBridgingRetain(slab), .pkg = (void *)CFBridgingRetain(pk),
+            .off = off, .row = dst_row, .img = dst_img, .gen = gen, .own_gen = own_gen,
+            .x = (uint32_t)r->xoffset, .y = (uint32_t)r->yoffset, .z = (uint32_t)r->zoffset,
+            .w = (uint32_t)r->width, .h = (uint32_t)r->height, .d = (uint32_t)nz,
+            .level = (uint16_t)level, .slice = 0, .flight = 1,
+        };
+    } else {
+        for (int z = 0; z < nz; z++) {
+            g_wt_patches[g_nwt_patches++] = (wt_patch_t){
+                .slab = (void *)CFBridgingRetain(slab), .pkg = (void *)CFBridgingRetain(pk),
+                .off = off + (size_t)z * dst_img, .row = dst_row, .img = dst_img, .gen = gen, .own_gen = own_gen,
+                .x = (uint32_t)r->xoffset, .y = (uint32_t)r->yoffset, .z = 0,
+                .w = (uint32_t)r->width, .h = (uint32_t)r->height, .d = 1,
+                .level = (uint16_t)level, .slice = (uint16_t)(layer0 + (unsigned)(r->zoffset + z)),
+                .flight = (uint8_t)(z == 0),
+            };
+        }
+    }
+    atomic_store_explicit(&g_wt_pending, 1, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    atomic_fetch_add_explicit(&g_wt_blits_total, add, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_wt_bytes_total, total, memory_order_relaxed);
+    return 1;
+    }
+}
+static void wt_flush_list(wt_patch_t *list, size_t n) {
+    if (!n) { free(list); return; }
+    typedef struct { const void *tex; uint16_t lv, sl, tx0, ty0, tx1, ty1, z0, z1; } wt_box;
+    wt_box wave[WT_WAVE_MAX]; int nwave = 0;
+    const void *leased[32]; int nleased = 0;
+    NvPkg *checked[32]; int nchecked = 0;
+    NvPkg *flushed[32]; int nflushed = 0;
+    int did_up = 0;
+    for (size_t i = 0; i < n; i++) {
+        wt_patch_t *p = &list[i];
+        NvPkg *pk = (__bridge NvPkg *)p->pkg;
+        NvWtSlab *slab = (__bridge NvWtSlab *)p->slab;
+        if (!pk || !slab || !atomic_load_explicit(&pk->wt_ok, memory_order_acquire) || !pk->tex) continue;
+        // Check once per package in this batch whether external direct CPU writes or a dropped batch require refreshing pk->tex from guest memory first.
+        int already_checked = 0;
+        for (int k = 0; k < nchecked; k++) if (checked[k] == pk) { already_checked = 1; break; }
+        if (!already_checked) {
+            if (nchecked < 32) checked[nchecked++] = pk;
+            int dropped = atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex);
+            uint64_t now = nvn_dirty_now();
+            int ext = !pk->span || (now != pk->seen && nvn_dirty_since_span(pk->span, (const void *)pk->mem, pk->size, pk->stamp));
+            if (ext && !dropped && pk->wt_t && pkg_edges_clean(pk, pk->wt_t)) ext = 0;
+            if ((dropped || ext) && pk->wt_t) {
+                id<MTLTexture> reuse = nil;
+                if (pk->spare) { uint64_t done = atomic_load(&g_done); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage && own_object_free(pk->spare)) reuse = pk->spare; }
+                uint64_t st, lg = atomic_load(&g_up_lost_gen); unsigned taken = 0;
+                id<MTLTexture> nt = pkg_upload(pk->wt_t, &st, reuse, pk->tex.usage, dropped ? nil : pk->tex, pk->span, pk->stamp, &taken);
+                if (nt) {
+                    id<MTLTexture> old = pk->tex; pkg_replace_texture(pk, nt); pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) pk->lost_gen = lg;
+                    if (old.parentTexture) defer_obj_unref(old);
+                    else { if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare); pk->spare = old; pk->spare_fence = g_fence + 1; spare_note(pk); }
+                    own_note(pk->wt_t->serial); pk->stamp = st; atomic_store_explicit(&pk->wt_stamp, st, memory_order_release); pk->span = nvn_dirty_span((const void *)pk->mem, pk->size); pk->seen = st; g_pkg_reuploads++; pkg_edges_take(pk, pk->wt_t);
+                    did_up = 1;
+                }
+            } else if (!ext) {
+                pk->seen = now;
+            }
+        }
+        id<MTLTexture> mt = pk->tex;
+        if (!mt || p->level >= mt.mipmapLevelCount) continue;
+        NSUInteger max_sl = (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray) ? mt.arrayLength * 6 : mt.arrayLength;
+        if (p->slice >= max_sl) continue;
+        up_begin(); did_up = 1;
+        // Retain one lease per unique slab used in this upload batch so the slab is not recycled before GPU completion.
+        const void *sp = (__bridge const void *)slab;
+        int sl_seen = 0;
+        for (int k = 0; k < nleased; k++) if (leased[k] == sp) { sl_seen = 1; break; }
+        if (!sl_seen) {
+            if (nleased < 32) leased[nleased++] = sp;
+            atomic_fetch_add_explicit(&slab->in_flight, 1, memory_order_acq_rel);
+            NvWtLease *lease = [NvWtLease new]; lease->slab = slab;
+            if (!g_up_views) g_up_views = [NSMutableArray array];
+            [g_up_views addObject:lease];
+        }
+        // Serialize concurrent Metal 4 blits that touch the same 64x64 pixel tile on the same subresource.
+        wt_box bx = {(__bridge const void *)mt, p->level, p->slice,
+                     (uint16_t)(p->x >> 6), (uint16_t)(p->y >> 6),
+                     (uint16_t)((p->x + p->w - 1) >> 6), (uint16_t)((p->y + p->h - 1) >> 6),
+                     (uint16_t)p->z, (uint16_t)(p->z + p->d - 1)};
+        int hit = 0;
+        for (int k = 0; k < nwave; k++) {
+            if (wave[k].tex == bx.tex && wave[k].lv == bx.lv && wave[k].sl == bx.sl &&
+                wave[k].tx0 <= bx.tx1 && bx.tx0 <= wave[k].tx1 &&
+                wave[k].ty0 <= bx.ty1 && bx.ty0 <= wave[k].ty1 &&
+                wave[k].z0 <= bx.z1 && bx.z0 <= wave[k].z1) { hit = 1; break; }
+        }
+        up_blit_add_at(slab->buf, p->off, p->row, p->img, MTLSizeMake(p->w, p->h, p->d), mt, p->slice, p->level, MTLOriginMake(p->x, p->y, p->z));
+        if (hit || nwave == WT_WAVE_MAX) { g_up_blits[g_nup_blits - 1].bar = 1; nwave = 0; }
+        wave[nwave++] = bx;
+        atomic_store_explicit(&pk->wt_newer, 1, memory_order_release);
+        pk->wt_flushed = p->gen;
+        if (p->own_gen > pk->wt_own_flushed) pk->wt_own_flushed = p->own_gen;
+        pk->used_tu = g_tu_now;
+        int fseen = 0;
+        for (int k = 0; k < nflushed; k++) if (flushed[k] == pk) { fseen = 1; break; }
+        if (!fseen && nflushed < 32) flushed[nflushed++] = pk;
+    }
+    for (int k = 0; k < nflushed; k++) {
+        NvPkg *pk = flushed[k];
+        if (pk->wt_t && pk->tex) { bcp_up_follow(pk->wt_t, pk->tex); ua_note_cpu_write(pk->wt_t, pk->tex); }
+    }
+    if (did_up && !g_cb) up_flush();
+    for (size_t i = 0; i < n; i++) wt_patch_release(&list[i]);
+    free(list);
+}
+static void wt_flush_pending(void) {
+    wt_patch_t *list = NULL; size_t n = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    list = g_wt_patches; n = g_nwt_patches;
+    g_wt_patches = NULL; g_nwt_patches = g_cwt_patches = 0;
+    g_wt_cur = NULL;   // rotate away from the slab just handed to the GPU
+    atomic_store_explicit(&g_wt_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    wt_flush_list(list, n);
+}
+static void wt_flush_one_pkg(NvPkg *target) {
+    wt_patch_t *list = NULL; size_t n = 0, cap = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    size_t w = 0;
+    for (size_t i = 0; i < g_nwt_patches; i++) {
+        if ((__bridge NvPkg *)g_wt_patches[i].pkg == target) {
+            if (n == cap) { cap = cap ? cap * 2 : 32; list = realloc_or_die(list, cap * sizeof *list, "wt_flush_one_pkg"); }
+            list[n++] = g_wt_patches[i];
+        } else {
+            g_wt_patches[w++] = g_wt_patches[i];
+        }
+    }
+    g_nwt_patches = w;
+    uint64_t g_now = atomic_load_explicit(&target->wt_gen, memory_order_acquire);
+    uint64_t og_now = atomic_load_explicit(&target->wt_own_gen, memory_order_acquire);
+    if (n) g_wt_cur = NULL;
+    if (!w) atomic_store_explicit(&g_wt_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    if (!n) { target->wt_flushed = g_now; target->wt_own_flushed = og_now; return; }
+    wt_flush_list(list, n);
+}
+static NvPkg *wt_pkg_is_newer(const tex_t *t) {
+    if (!t || !t->mem || (t->pool && nvn_sparse_pool(t->pool))) return nil;
+    NvPkg *pk = pkg_shared(t);
+    if (!pk || !pk->tex) return nil;
+    if (atomic_load_explicit(&pk->wt_newer, memory_order_acquire) || atomic_load_explicit(&pk->wt_gen, memory_order_acquire) != 0) return pk;
+    return nil;
+}
+// For ReadTexels off the submit thread: flush any un-submitted patches for pk directly onto the readback blit encoder before copyFromTexture.
+static void wt_flush_pkg_on_blit(NvPkg *target, id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> b, id<MTLTexture> mt) {
+    wt_patch_t *list = NULL; size_t n = 0, cap = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    size_t w = 0;
+    for (size_t i = 0; i < g_nwt_patches; i++) {
+        if ((__bridge NvPkg *)g_wt_patches[i].pkg == target) {
+            if (n == cap) { cap = cap ? cap * 2 : 32; list = realloc_or_die(list, cap * sizeof *list, "wt_flush_pkg_on_blit"); }
+            list[n++] = g_wt_patches[i];
+        } else {
+            g_wt_patches[w++] = g_wt_patches[i];
+        }
+    }
+    g_nwt_patches = w;
+    if (n) g_wt_cur = NULL;
+    if (!w) atomic_store_explicit(&g_wt_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    if (!n) return;
+    NSMutableArray *leases = [NSMutableArray array];
+    const void *leased[32]; int nleased = 0;
+    for (size_t i = 0; i < n; i++) {
+        wt_patch_t *p = &list[i];
+        NvWtSlab *slab = (__bridge NvWtSlab *)p->slab;
+        if (!slab || p->level >= mt.mipmapLevelCount) continue;
+        const void *sp = (__bridge const void *)slab;
+        int sl_seen = 0;
+        for (int k = 0; k < nleased; k++) if (leased[k] == sp) { sl_seen = 1; break; }
+        if (!sl_seen) {
+            if (nleased < 32) leased[nleased++] = sp;
+            atomic_fetch_add_explicit(&slab->in_flight, 1, memory_order_acq_rel);
+            NvWtLease *lease = [NvWtLease new]; lease->slab = slab;
+            [leases addObject:lease];
+        }
+        [b copyFromBuffer:slab->buf sourceOffset:p->off sourceBytesPerRow:p->row sourceBytesPerImage:p->img
+               sourceSize:MTLSizeMake(p->w, p->h, p->d) toTexture:mt destinationSlice:p->slice destinationLevel:p->level
+        destinationOrigin:MTLOriginMake(p->x, p->y, p->z)];
+        atomic_store_explicit(&target->wt_newer, 1, memory_order_release);
+    }
+    if (leases.count) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; @autoreleasepool { [leases removeAllObjects]; } }];
+    for (size_t i = 0; i < n; i++) wt_patch_release(&list[i]);
+    free(list);
 }
 // Diagnostic DM_NVN_REUPLOADS=1: a line for each re-upload of a texture taken from its storage (the first 400): its shape and size, how much of it was read from guest memory
 // (pkg_written), the time it took on the submit thread, the frame and the submission (a frame's replay is many, and each looks at the pages once), the pages written since its upload and where the first of them lies,
@@ -8496,6 +8896,9 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
             if (ps) { pk = [NvPkg new]; pk->pool = t->pool; pk->ps = ps; pk->tex = made; pk->sparse = 1; sparse_sync(ps, t, 1); tex_put(t->serial, pk); return tex_mtl_result(pk->tex, owned); } }
         if (pk) {   // Already uploaded: check the covered pages only if there has been a guest write since the last check
             if (!g_pool_walk) pk->used_tu = g_tu_now;   // a walk's lookup is not a use (pkg_evict_idle)
+            if (atomic_load_explicit(&pk->wt_gen, memory_order_acquire) != pk->wt_flushed &&
+                (!atomic_load_explicit(&g_sub_open, memory_order_relaxed) || pk->sub != g_sub_serial || !g_cb ||
+                 atomic_load_explicit(&pk->wt_own_gen, memory_order_acquire) != pk->wt_own_flushed)) wt_flush_one_pkg(pk);
             if (gsb_held(t->mem, t->L.size)) return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);   // its storage lacks a GPU write this command buffer stores through any texture over those bytes (gsb_store): uploaded at its next use if the CPU wrote it
             uint64_t now = nvn_dirty_now(), own = nvn_dirty_own_writes();
             int tracked = pk->span != NULL;   // kept from the upload: a texture's pool stays registered while the texture lives
@@ -8536,7 +8939,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
             uint64_t st, vg = nvn_sparse_gen(), b0 = g_bp_up_bytes, lg = atomic_load(&g_up_lost_gen), c0 = g_up_cpu_count, t0 = bp_now(); unsigned taken = 0;
             id<MTLTexture> nt = pkg_upload(t, &st, reuse, pk->tex.usage, whole ? nil : pk->tex, pk->span, pk->stamp, &taken);
             reup_note(pk, t, taken, g_bp_up_bytes - b0, bp_now() - t0, g_up_cpu_count != c0);
-            if (nt) { id<MTLTexture> old = pk->tex; pkg_replace_texture(pk, nt); pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) pk->lost_gen = lg;
+            if (nt) { id<MTLTexture> old = pk->tex; pkg_replace_texture(pk, nt); pk->stored = 0; pk->movie_gen = 0; atomic_store_explicit(&pk->wt_newer, 0, memory_order_release); pk->part = taken != 0; if (!taken) pk->lost_gen = lg;
                 if (old.parentTexture) defer_obj_unref(old);
                 else {
                     if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);   // still in use, or of another shape: retired as before
@@ -8544,7 +8947,8 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
                 }
                 if (pk->sparse) sparse_view(pk, t);
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
-                own_note(t->serial); pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; pkg_hash_take(pk, t); pkg_edges_take(pk, t); }
+                own_note(t->serial); pk->stamp = st; atomic_store_explicit(&pk->wt_stamp, st, memory_order_release); pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; pkg_hash_take(pk, t); pkg_edges_take(pk, t);
+                atomic_store_explicit(&pk->wt_ok, wt_pkg_eligible(pk, t), memory_order_release); }
             if (nt && !pk->sparse) { bcp_up_follow(t, nt); ua_note_cpu_write(t, nt); }   // the CPU's bytes reach the other side of a compressed-alias pair too
             return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);
         }
@@ -8555,12 +8959,13 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         pk->tex = pkg_upload(t, &pk->stamp, nil, 0, nil, NULL, 0, NULL);
         if (!pk->tex) return NULL;
         pk->span = nvn_dirty_span(t->mem, t->L.size);
+        atomic_store_explicit(&pk->wt_stamp, pk->stamp, memory_order_release);
         pk->seen = pk->stamp; g_pkg_uploads++; pkg_hash_take(pk, t);   // "nothing written since" starts at the stamp: a write that faulted during the upload moved "now" past it
         pkg_edges_take(pk, t);
         if (pk->sparse) sparse_view(pk, t);
         zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "upload");
         tex_put(t->serial, pk);
-        if (!pk->sparse) { pkg_share_put(t, pk); bcp_up_follow(t, pk->tex); ua_note_cpu_write(t, pk->tex); }   // the CPU's bytes reach the other side of a compressed-alias pair too
+        if (!pk->sparse) { pkg_share_put(t, pk); atomic_store_explicit(&pk->wt_ok, wt_pkg_eligible(pk, t), memory_order_release); bcp_up_follow(t, pk->tex); ua_note_cpu_write(t, pk->tex); }   // the CPU's bytes reach the other side of a compressed-alias pair too
         return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);
     }
     if ([have isKindOfClass:[NvPkg class]]) have = nil;   // a movie texture dropped back to non-packaged (e.g. buffer-backed linear): rebuild as an MTLTexture below
@@ -19290,7 +19695,7 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
         uint32_t last_use = u ? (uint32_t)(u - 1) : 0;
         if (!u || now < last_use || now - last_use < idle_ds) { g_evict_why[1]++; continue; }
         if (pk->sparse || pk->ps || pk->view || !pk->tex || pk->tex.heap || !pk->mem || !pk->size) { g_evict_why[2]++; continue; }
-        if (pk->stored || pk->movie_gen || gws_owned(pk->mem, pk->mem + pk->size)) { g_evict_why[3]++; continue; }
+        if (pk->stored || pk->movie_gen || atomic_load_explicit(&pk->wt_newer, memory_order_relaxed) || gws_owned(pk->mem, pk->mem + pk->size)) { g_evict_why[3]++; continue; }
         [victims addObject:pk]; }
     free(last.keys); free(last.vals);
     if (!victims.count) return 0;
@@ -23661,8 +24066,8 @@ static int g_fbd_mode = -1, g_fbd_any;
 static uint64_t g_fbd_snaps, g_fbd_whole, g_fbd_rects, g_fbd_none, g_fbd_bytes, g_fbd_bytes_whole;
 static int fbd_on(void) {
     if (g_fbd_mode < 0) {
-        g_fbd_mode = sw_mode("DM_NVN_FB_DEPTH_RECT", 0);
-        if (g_fbd_mode == 1) MLOG("depth snapshots by rectangle (DM_NVN_FB_DEPTH_RECT=1): only the parts written since the last snapshot are copied");
+        g_fbd_mode = sw_mode("DM_NVN_FB_DEPTH_RECT", 1);
+        if (g_fbd_mode == 0) MLOG("depth snapshots by rectangle off (DM_NVN_FB_DEPTH_RECT=0): whole depth level copied on each barrier");
     }
     return sw_on(g_fbd_mode);
 }
@@ -27371,19 +27776,21 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         for (size_t y = 0; y < hb; y++) linear_copy_row(dst + y * row, t->mem, t->L.size, (y0 + y) * srow + x0, wb);
         return;
     }
-    if (!mr && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    NvPkg *wt_pk = !mr ? wt_pkg_is_newer(t) : nil;
+    if (!mr && !wt_pk && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     // A guest thread can live indefinitely without draining its outer pool: release readback temporaries here, after the GPU and CPU copies finish.
     // Finding: docs/reference/memory.md, GPU readback without an autorelease pool.
     @autoreleasepool {
     // Off the submit thread, tex_mtl_ itself says when the content is the storage: the look above can be overtaken (the submit thread marks the texture CPU-written meanwhile), and a
     // texture no thread has resolved is read there rather than made here (GitHub issue #1814)
     int in_storage = 0; AP_B;
-    id<MTLTexture> mt = tex_mtl_(t, &in_storage); AP_E(4);
+    id<MTLTexture> mt = wt_pk ? wt_pk->tex : tex_mtl_(t, &in_storage); AP_E(4);
     if (in_storage) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { memset(dst, 0, img * nz); return; }
     mtl_finish_gpu_at(WS_READTEX);
     id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+    if (wt_pk) wt_flush_pkg_on_blit(wt_pk, cb, b, mt);
     for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
                 sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * wb * hb destinationBytesPerRow:wb destinationBytesPerImage:wb * hb];

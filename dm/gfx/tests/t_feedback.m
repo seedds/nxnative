@@ -1259,6 +1259,7 @@ static void depth_snap_case(NvProg *pr) {
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;   // the pass that draw opens
     fb_prepare(pr);
     CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == first && g_fb_dsnaps == copies + 1, "the next such draw reuses the copy without ending the pass");
+    fbd_written(dtex);   // simulate that draw writing depth before the barrier (real draws call fbd_note_draw)
     g_fb_bar++;
     fb_prepare(pr);
     CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 2, "a game barrier makes the next one take a fresh copy");
@@ -1279,7 +1280,7 @@ static void depth_snap_case(NvProg *pr) {
 // draw; a cache-invalidating barrier (0x10) or an unbarriered depth clear invalidates the snapshot so a read-only draw ends the pass and sees the newly written depth.
 static void depth_readonly_reuse_case(NvProg *pr) {
     int before = failed; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
-    tex_t output, depth; target(&output, 99924); target(&depth, 99925); mtl_reg_tex(653, &depth, NULL);
+    tex_t output, depth; target(&output, 99924); id<MTLTexture> dtex = target(&depth, 99925); mtl_reg_tex(653, &depth, NULL);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &output; S.tex[1][0] = 653; S.chmask.mask = 0xffffffffu; S.ds.dt = 1; S.ds.dw = 1;
     clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
@@ -1311,7 +1312,7 @@ static void depth_readonly_reuse_case(NvProg *pr) {
     CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 1,
           "after a cache-invalidating barrier, a read-only depth reader ends the pass instead of reusing the stale snapshot");
     // An unbarriered depth clear invalidates the live snapshot so a later read-only draw splits rather than reading pre-clear data.
-    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1;
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; fbd_written(dtex);
     fb_prepare(pr);
     CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 2, "fresh depth writer takes a new live snapshot");
     { uint8_t clr_ops[64] = {0}; op_hdr h = {OP_CLEAR_DS, 8 + sizeof(p_clear_ds)}; p_clear_ds cd = {.depth = 1.0f, .depth_mask = 1};
@@ -1323,14 +1324,14 @@ static void depth_readonly_reuse_case(NvProg *pr) {
     // Repeated read-after-write ping-pong at the same barrier (with non-sampling depth writers in between) promotes on the second split to a live snapshot so later draws stay in one pass.
     g_fb_bar++; g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
-    fb_prepare(pr);   // non-sampling depth writer
+    fb_prepare(pr); fbd_written(dtex);   // non-sampling depth writer
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
     fb_prepare(pr);   // split #1 at this barrier: no live snapshot yet, reads directly
     CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 3 && g_fb_dsnaps == copies + 2,
           "first read-after-write split at a barrier still reads directly without copying");
     g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
-    fb_prepare(pr);   // non-sampling depth writer in next pass (same barrier, no 0x10)
+    fb_prepare(pr); fbd_written(dtex);   // non-sampling depth writer in next pass (same barrier, no 0x10)
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
     fb_prepare(pr);   // split #2 at same barrier: promotes to a live snapshot
     CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsnaps == copies + 3,

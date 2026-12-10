@@ -490,6 +490,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [The Legend of Heroes: Trails from Zero](01001920156C2000/README.md) | `01001920156C2000` | 1.5.8 (Mac opening verified) | 22.2.8 | Yamaneko, DXVK 1.9.1 | Vulkan | — |
 | [The Legend of Heroes: Trails into Reverie](01008CB0156BC000/README.md) | `01008CB0156BC000` | 1.0.4 | 14.3.0 | PhyreEngine (PH3 Switch port) | NVN | <!-- frame-rate-note --> [60 fps target](01008CB0156BC000/README.md#frame-rate) |
 | [The Legend of Zelda: Breath of the Wild](01007EF00011E000/README.md) | `01007EF00011E000` | 1.9.0 | 20.5.22 | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN | [60 fps target](01007EF00011E000/README.md#frame-rate) |
+| [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](04007EF00011E001/README.md) | `04007EF00011E001` | 1.9.0 (Switch 2, Mac opening tested) | 20.5.22 (Ounce) | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN2 | — |
 | [The Legend of Zelda: Echoes of Wisdom](01008CF01BAAC000/README.md) | `01008CF01BAAC000` | 1.1.0 | 20.5.1 | NintendoWare (G3d / Ui2d / Vfx) | NVN | — |
 | [The Legend of Zelda: Link's Awakening](01006BB00C6F0000/README.md) | `01006BB00C6F0000` | 1.1.0 | 8.2.0 | Grezzo's engine on NintendoWare | NVN | — |
 | [The Legend of Zelda: Ocarina of Time](0400486024DEC000/README.md) | `0400486024DEC000` | 1.1.1 (Switch 2) | 22.2.8 (Ounce) | Nintendo EPD's sead, agl, gsys, Havok, CRIWARE | NVN2 | [60 fps target](0400486024DEC000/README.md#frame-rate) |

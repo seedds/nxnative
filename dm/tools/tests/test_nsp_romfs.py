@@ -444,5 +444,66 @@ class UE3Defaults(unittest.TestCase):
                 self.assertFalse((root / 'RomFS.defaults.img').exists())
 
 
+class UpgradeSplit(unittest.TestCase):
+    title = 0x04007EF00011E001
+
+    @staticmethod
+    def _pack_tree(root, dst, files):
+        src = root / f'_src_{dst.stem}'
+        for rel, data in files.items():
+            p = src / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        romfs_image.pack(src, dst)
+        return dst
+
+    def test_splits_flattened_upgrade_nup_and_reuses_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            game = root / 'v0'
+            game.mkdir()
+            self._pack_tree(root, game / 'RomFS.img', {
+                'System/Version.txt': b'1.9.0',
+                '.nrr/AllDll.Nin_Ounce_NVN2.nrr': b'NRR0' + bytes(60),
+                'Pack/Bootup.pack': b'base',
+            })
+            aoc3 = self._pack_tree(root, root / '3.img', {
+                'System/AoCUpgradeVersion.txt': b'17',
+                'Model/TexH.sbyml': b'texh',
+            })
+            with mock.patch.object(nsp, 'say'):
+                stub = nsp.stage_upgrade_split(game, self.title, [aoc3])
+            self.assertIsNotNone(stub)
+            self.assertEqual(Path(stub), game / 'RomFS.upgrade_stub.img')
+            self.assertTrue((stub / '.nrr/AllDll.Nin_Ounce_NVN2.nrr').is_file())
+            self.assertFalse((stub / 'System/Version.txt').exists())
+            prog0 = game / nsp.pack_nup.PROGRAMS / '0.img'
+            self.assertTrue(prog0.is_file())
+            self.assertTrue((nsp.rfs.Path(prog0) / 'System/Version.txt').is_file())
+            self.assertTrue((nsp.rfs.source(game) / 'System/Version.txt').is_file())
+            # Repeat call (including on an existing build folder) reuses both outputs without re-cloning.
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('should reuse')), \
+                 mock.patch.object(nsp, 'say'):
+                self.assertEqual(nsp.stage_upgrade_split(game, self.title, [aoc3]), stub)
+
+    def test_skips_native_two_program_and_game_card_layouts(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            aoc3 = self._pack_tree(root, root / '3.img', {'System/AoCUpgradeVersion.txt': b'17'})
+            # Native 2-program layout: native romfs_programs/0.img without .staged marker.
+            g2 = root / 'two_prog'
+            (g2 / nsp.pack_nup.PROGRAMS).mkdir(parents=True)
+            self._pack_tree(root, g2 / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0'})
+            (g2 / nsp.pack_nup.PROGRAMS / '0.img').write_bytes(b'native')
+            self.assertIsNone(nsp.stage_upgrade_split(g2, self.title, [aoc3]))
+            # Game Card merged layout: Model/TexH.sbyml already present in RomFS.img.
+            gc = root / 'card'
+            gc.mkdir()
+            self._pack_tree(root, gc / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0', 'Model/TexH.sbyml': b'card'})
+            self.assertIsNone(nsp.stage_upgrade_split(gc, self.title, [aoc3]))
+            # Program 0 title ID: never split.
+            self.assertIsNone(nsp.stage_upgrade_split(gc, 0x01007EF00011E000, [aoc3]))
+
+
 if __name__ == '__main__':
     unittest.main()

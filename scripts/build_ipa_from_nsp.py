@@ -1810,8 +1810,61 @@ def trinity_refresh_matched(patched):
     return False
 
 
-def packed_romfs(repo, game, app, *, trinity_overlay=None):
+def stage_upgrade_split(game, app, dlc_roms):
+    """Switch 2 Edition upgrade packs (Breath of the Wild 04007EF00011E001) ship program 0's Switch 1 RomFS separately from program 1's .nrr stub and mount the upgrade add-on (aoc/3.img,
+    System/AoCUpgradeVersion.txt) only when content:/System/Version.txt is absent. Single-program NUPs that flatten program 0 into program 1's RomFS.img while leaving the upgrade add-on in
+    aoc/ break that check. Reconstruct the native split without touching RomFS.img: clone RomFS.img to romfs_programs/0.img (APFS copy-on-write) and build a .nrr-only RomFS.upgrade_stub.img."""
+    if not (app & 0xfff) or not dlc_roms:
+        return None
     source = rfs.source(game)
+    if not rfs.is_image(source):
+        return None
+    prog0 = game / pack_nup.PROGRAMS / '0.img'
+    staged_mark = prog0.with_name('0.img.staged')
+    if prog0.exists() and not staged_mark.is_file():
+        return None
+    if not (source / 'System/Version.txt').is_file():
+        return None
+    if (source / 'System/AoCUpgradeVersion.txt').is_file() or (source / 'Model/TexH.sbyml').is_file():
+        return None
+    nrr_dir = source / '.nrr'
+    if not nrr_dir.is_dir():
+        return None
+    nrrs = sorted(p for p in nrr_dir.iterdir() if p.is_file() and p.name.endswith('.nrr'))
+    if not nrrs:
+        return None
+    if not any((rfs.Path(d) / 'System/AoCUpgradeVersion.txt').is_file() for d in dlc_roms):
+        return None
+
+    source_id = romfs_image.file_identity(source)
+    prog0.parent.mkdir(parents=True, exist_ok=True)
+    if not (prog0.is_file() and reused(staged_mark, fingerprint(source_id, romfs_image.file_identity(prog0))) is not None):
+        part = prog0.with_name('0.img.part')
+        part.unlink(missing_ok=True)
+        pack_dump.clone(Path(source), part)
+        os.replace(part, prog0)
+        staged_mark.write_text(f'{fingerprint(source_id, romfs_image.file_identity(prog0))}\n')
+
+    stub = game / 'RomFS.upgrade_stub.img'
+    stub_key = stub.with_suffix('.key')
+    nrr_data = [(p.name, p.read_bytes()) for p in nrrs]
+    key_in = fingerprint('upgrade-stub-v1', source_id, [(n, hashlib.sha256(b).hexdigest()) for n, b in nrr_data])
+    if not (stub.is_file() and reused(stub_key, fingerprint(key_in, romfs_image.file_identity(stub))) is not None):
+        with tempfile.TemporaryDirectory(prefix='upgrade-stub-', dir=game) as tmp:
+            root = Path(tmp) / 'romfs'
+            (root / '.nrr').mkdir(parents=True)
+            for name, data in nrr_data:
+                (root / '.nrr' / name).write_bytes(data)
+            part = Path(tmp) / stub.name
+            romfs_image.pack(root, part)
+            os.replace(part, stub)
+        stub_key.write_text(f'{fingerprint(key_in, romfs_image.file_identity(stub))}\n')
+    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and .nrr-only program {app & 0xfff} stub ({stub.name})')
+    return rfs.Path(stub)
+
+
+def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
+    source = rfs.source(game) if source is None else source
     profile = repo / 'dm/games' / f'{app:016X}'
     defaults = profile / 'romfs_defaults'
     files = sorted(p for p in defaults.rglob('*') if p.is_file())
@@ -2103,21 +2156,24 @@ def resolve_romfs_overlays(cli_dirs):
     return ':'.join(resolved)
 
 
-def collect_nros(py, repo, romfs, dst, env, logs):
-    """The NROs a game registers in NRR files (RomFS *.nrr) and loads at run time with nn::ro, found by their SHA-256 as loose files or inside the RomFS's archives (dm/tools/nro_collect.py):
+def collect_nros(py, repo, romfs, dst, env, logs, dlc_roms=()):
+    """The NROs a game registers in NRR files (RomFS *.nrr) and loads at run time with nn::ro, found by their SHA-256 as loose files or inside the RomFS's or DLC's archives (dm/tools/nro_collect.py):
     {module name: NRO path}, {} for a game without NRRs. The host maps their rewritten copies at start and loads one when the game asks (loader.c "NRO modules"; Super Smash Bros. Ultimate:
-    98 in data.arc). Reused while the NRRs, RomFS tree and collection tools are unchanged"""
-    nrrs = _nrr_files(romfs)   # Super Smash Bros. Ultimate keeps them in a folder named .nrr
+    98 in data.arc). Reused while the NRRs, RomFS/DLC trees and collection tools are unchanged"""
+    nrrs = _nrr_files(romfs) + [p for d in dlc_roms for p in _nrr_files(rfs.Path(d))]   # Super Smash Bros. Ultimate keeps them in a folder named .nrr
     kf = dst.with_name(dst.name + '.key')
     if not nrrs:
         rmtree(dst); rmtree(kf)   # an update can remove its NRRs: do not carry the previous manifest into the rewrite
         return {}
     key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py',
-                                                           'dm/tools/hovercraft.py')]), ('tree', romfs))
+                                                           'dm/tools/hovercraft.py')]), ('tree', romfs), *dlc_inputs(dlc_roms))
     if not ((dst / 'nro.tsv').is_file() and reused(kf, key) is not None):
         tmp = dst.with_name(dst.name + '.partial'); rmtree(tmp)
         PROG.set(step=f'finding the NROs {len(nrrs)} NRR files register')
-        run([py, repo / 'dm/tools/nro_collect.py', romfs, tmp, '--missing-ok'], logs / 'nro_collect.log', env=env)
+        cmd = [py, repo / 'dm/tools/nro_collect.py', romfs, tmp, '--missing-ok']
+        for d in dlc_roms:
+            cmd += ['--extra', d]
+        run(cmd, logs / 'nro_collect.log', env=env)
         rmtree(kf); swap_in(tmp, dst); kf.write_text(f'{key}\n')
     # rows named 'refused' are online SDKs the host never loads (Epic Online Services): listed for the host's log, not rewritten
     return {l.split('\t')[0]: dst / (l.split('\t')[0] + '.nro') for l in (dst / 'nro.tsv').read_text().splitlines() if l and not l.startswith('#') and not l.startswith('refused\t')}
@@ -2148,7 +2204,7 @@ def provisional_modules(g, exe_dir, nros):
     return set_keys(g, {'modules': (' '.join(mods), f'the NROs the game loads at run time import from {why}, which main does not')} if add else {}, 'After the NRO collection', edit=row)
 
 
-def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
+def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=None, dlc_roms=()):
     """patch_nso.py on every code module (each writes its own <module>.* files, all the same build_src.sha256 line), each with its log, as many at once as the Mac has cores.
     The modules are the profile's and the NROs the game registers (collect_nros; nro.tsv beside them lists those); a provisional profile first gets the subsdks those NROs import from, and its build row every module it lists (provisional_modules).
     Reused when the modules, patch_nso.py (with jump_solver.py, nso.py, nso_code.py, nso_asm.py and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
@@ -2159,7 +2215,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     if workers is not None and workers < 1: raise BuildError('DM_REWRITE_J must be a positive integer')
     PROG.stage('rewrite', step='checking the inputs')
     nro_dir = out.with_name('nro_' + out.name.removeprefix('patched_'))
-    nros = collect_nros(py, repo, rfs.source(exe_dir.parent), nro_dir, env, logs)
+    nros = collect_nros(py, repo, romfs if romfs is not None else rfs.source(exe_dir.parent), nro_dir, env, logs, dlc_roms=dlc_roms)
     if provisional: g = provisional_modules(g, exe_dir, nros)
     mods = g.modules_in(exe_dir)   # a version may lack a module of the profile another version has (game.py build_modules)
     manifest = nro_dir / 'nro.tsv'
@@ -2216,7 +2272,7 @@ def capture_shmap(g, rd):   # a readable shader map for a build-time Mac host bo
     return p
 
 
-def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
+def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, *, romfs=None, aoc=None, dlc_roms=()):
     """An NRO its NRR registers and no file holds (nro_collect.py's missing.tsv): the game decodes it at run time, so boot the rewritten modules with DM_NRO_CAPTURE (dm/host/hle_ro.c), which writes the image
     of the first LoadModule the host has no rewritten copy of, by its SHA-256, and ends the run. That image joins the collected NROs, kept for the next build as they are, and the rewrite runs again with it.
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
@@ -2239,7 +2295,8 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
         for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
         PROG.set(step='booting the game')
         say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
-        henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_NRO_CAPTURE=str(cap))
+        henv = dict(env, DM_ROMFS=str(romfs if romfs is not None else rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_NRO_CAPTURE=str(cap))
+        if aoc: henv['DM_AOC_DIR'] = str(aoc)
         boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: bool(files_with_suffix(cap, '.nro')))
         got = files_with_suffix(cap, '.nro')   # not cap.glob: on an exFAT drive the AppleDouble `._<sha>.nro` beside the capture sorts first
         if not got or got[0].stem not in missing_hashes:
@@ -2255,7 +2312,7 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
         missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
         rmtree(cap); rmtree(rd)
         PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
-        g = rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+        g = rewrite(py, repo, exe_dir, out, env, logs, g, provisional, romfs=romfs, dlc_roms=dlc_roms)
 
 
 def captured_nros(patched):   # the folder of the NROs of a build that captured some (capture_nro): the shader split reads them, as it reads main, and the file table of Camelot's archive is in one
@@ -4548,6 +4605,10 @@ def _main(args, cleanup):
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if not p.name.startswith('._') and (p.is_dir() or p.suffix.lower() == '.img')) if aoc else []
+    upgrade_stub = stage_upgrade_split(game, app, dlc_roms)
+    game_romfs = upgrade_stub or rfs.source(game)
+    if provisional and upgrade_stub is not None:
+        g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name comes from the packed version's control data, else the base's, and the bundle ID from the title ID; a setting / the command line overrides them
     app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '')   # a dump, NUP or existing build may have no NACP
@@ -4577,7 +4638,7 @@ def _main(args, cleanup):
         + (f'; the game\'s languages: {" ".join(have)}' if have else '; the control data lists no languages (not checked)') + (' (DM_LANG=<code> in the run command changes it)' if mac else ' (DM_LANG=<code> in the app\'s Documents/env.txt changes it)'))
 
     patched = work / f'patched_{pkg_ver}'
-    g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
+    g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional, romfs=game_romfs, dlc_roms=dlc_roms)
     chain_header(py, repo, env, logs)   # before any host is built
     if provisional or derived:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
         provisional_prep(py, repo, env, logs, g)
@@ -4585,7 +4646,7 @@ def _main(args, cleanup):
             if apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
     nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
-    g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional)
+    g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional, romfs=game_romfs, aoc=aoc, dlc_roms=dlc_roms)
     ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
@@ -4653,7 +4714,7 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
+        pkey = split_shaders(py, repo, [game_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
@@ -4671,7 +4732,7 @@ def _main(args, cleanup):
         if run([py, repo / 'dm/gfx/tools/trinity_steps.py', source, overlay], log, env=dict(env, **oodle()), fatal=False):
             raise ValueError(f'could not prepare the Trinity movement script (see {log})')
     trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
-    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay)
+    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay, source=game_romfs)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):

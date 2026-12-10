@@ -1,0 +1,41 @@
+# art of rally 1.1.9, Unity 2019.4.40f1 IL2CPP, Nintendo SDK 13.3.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A88012504000
+program_id	0100A88012504000
+
+# ---- App ----
+name	art of rally
+ipa	ArtOfRally.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.1.9	main=bcaa04faf88eea4a97bbf102cf4878ae	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.mp4:.png:.psd:.resource:.ress:.zip:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Finland reaches more than 5 GiB of alias space with the 3.14 GiB allocator reservation.
+# Limit its address range so Unity can allocate the render targets in a 4.375 GiB alias region.
+stdalloc_cap	0x80000000
+
+# ---- Graphics ----
+# The game selects near-zero depth. Prebuild pipelines for the same mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	art of rally shaders

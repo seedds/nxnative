@@ -15,6 +15,8 @@ A separate 31-second Mac run with `DM_ALIAS_SIZE=0x50000000` reached Professor O
 
 On the Mac keyboard, Return is Start, J is A and K is B. Press Start at the title, then A to start a new game and advance the opening text.
 
+After `8f33ecac`, a Mac build hung with a black window and silence because the game creates its sole texture pool at the device's `2^20` maximum size ([PR #3703](https://github.com/seedds/nxnative/pull/3703)): [A texture pool of the device's maximum size](../../../docs/reference/nvn-objects.md#a-texture-pool-of-the-devices-maximum-size).
+
 ## Open
 
 Later gameplay, save and reload, and link features remain untested. The final Mac app and iOS IPA were skipped. iOS gameplay remains untested.

@@ -1,10 +1,11 @@
-// Mac presentation policies (front_mac.m): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen (below).
+// Mac presentation and window policies (front_mac.m): layer opacity (GitHub issue #1821), fullscreen refresh matching, DM_WINDOW_TOP/DM_FULLSCREEN interaction, and DM_SCREEN selection.
 // On M4 Pro / M5 Pro Macs, macOS Direct-to-Display scanout of an opaque fullscreen CAMetalLayer on a mirrored HDMI
 // display flickers a purple/pink horizontal band across the top of the picture. Setting CAMetalLayer.opaque = NO opts
 // the layer out of Direct-to-Display into WindowServer compositing while keeping native fullscreen.
 // Auto mode scopes the workaround to native fullscreen on a mirrored display; DM_MAC_COMPOSITED=1 forces non-opaque
 // (for non-mirrored setups that hit the same compositor bug or A/B measurement) and =0 forces opaque.
 #pragma once
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,7 +36,7 @@ static inline const char *front_mac_layer_opaque_why(int mode, int fullscreen, i
 }
 
 // The screen's mode in fullscreen (front_mac.m screen_match_once, DM_SCREEN_MATCH): 0 keeps every screen's mode; 1 switches a variable-refresh screen to a fixed-rate mode
-// at a multiple of the game's rate wherever it has one; unset (or any other value) the same, except that a variable-refresh screen the 120 Hz display link paces in fullscreen
+// at a multiple of the game's rate wherever it has one; unset (or any other value) the same, except that a multiple-of-120 Hz variable-refresh screen (mtl_link_vrr_120_hz)
 // keeps its mode when switching would drop it below 120 Hz (e.g. 120 Hz ProMotion -> fixed 60 Hz; a 240 Hz VRR screen with a fixed 120 Hz mode still switches to fixed 120 Hz).
 // Keeping the variable mode avoids both the fixed-60 Hz link's extra refresh of latency and mid-gameplay mode switches across 60/30 fps changes (docs/reference/frame-rate.md)
 enum {
@@ -55,4 +56,78 @@ static inline int front_mac_screen_match_mode(const char *env) {
 // link: the display link automatically runs its 120 Hz VRR path at this screen's rate (nvn_mtl.m mtl_link_vrr_120_hz)
 static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, int link) {
     return mode == FRONT_MAC_MATCH_AUTO && vrr && want > 0 && want <= 60 && pick_hz < 120 && link;
+}
+
+// Floating top-window mode (DM_WINDOW_TOP=1, front_mac.m): keeps a background-launched Mac game window above other apps'
+// windows and on every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps its display link running at full rate.
+// AppKit forbids combining CanJoinAllSpaces with FullScreenPrimary, so DM_WINDOW_TOP suppresses startup DM_FULLSCREEN.
+static inline int front_mac_window_top(const char *env) {
+    return env && atoi(env) != 0;
+}
+
+static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
+    return !window_top && fs_env && strcmp(fs_env, "0") != 0;
+}
+
+// Startup screen selection (DM_SCREEN, front_mac.m):
+// - All-ASCII digits: CGDirectDisplayID (NSScreenNumber, compatible with external front ends such as NX2Apple); no fallback to name matching.
+// - "#<digits>": 0-based index into NSScreen.screens; no fallback to name matching.
+// - Anything else (non-empty): first screen whose localizedName contains the string (ASCII case-insensitive substring match).
+// Returns the matched index in screens[0..count-1], or -1 when unset, malformed, or unmatched.
+typedef struct {
+    uint32_t display_id;
+    const char *name;
+} front_mac_screen_info;
+
+// Returns 1 on a valid ASCII uint32_t, -1 on all-ASCII-digits overflow, 0 otherwise.
+static inline int front_mac_parse_u32_ascii(const char *s, uint32_t *out) {
+    if (!s || !*s) return 0;
+    uint64_t v = 0;
+    int overflow = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        if (!overflow) {
+            v = v * 10 + (uint64_t)(*p - '0');
+            if (v > UINT32_MAX) overflow = 1;
+        }
+    }
+    if (overflow) return -1;
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static inline int front_mac_ascii_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const unsigned char *h = (const unsigned char *)hay; *h; h++) {
+        size_t j = 0;
+        while (j < nlen && h[j]) {
+            unsigned char a = h[j], b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+            if (a != b) break;
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static inline int front_mac_pick_screen(const char *env, const front_mac_screen_info *screens, int count) {
+    if (!env || !*env || !screens || count <= 0) return -1;
+    uint32_t val = 0;
+    int num = front_mac_parse_u32_ascii(env, &val);
+    if (num != 0) {
+        if (num < 0 || val == 0) return -1;   // overflow or kCGNullDirectDisplay
+        for (int i = 0; i < count; i++)
+            if (screens[i].display_id == val) return i;
+        return -1;
+    }
+    if (env[0] == '#') {
+        int idx_num = front_mac_parse_u32_ascii(env + 1, &val);
+        if (idx_num != 0) return idx_num > 0 && val < (uint32_t)count ? (int)val : -1;
+    }
+    for (int i = 0; i < count; i++)
+        if (front_mac_ascii_contains_ci(screens[i].name, env)) return i;
+    return -1;
 }

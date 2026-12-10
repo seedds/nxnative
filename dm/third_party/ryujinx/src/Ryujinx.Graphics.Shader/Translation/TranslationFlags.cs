@@ -27,5 +27,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // such an address reads the GPU's page table as far as the shader indexes, and an unmapped page reads 0; on Metal a read past the bound buffer reached
         // whatever lay after it in the GPU's address space
         MetalStorageBounds = 1 << 7,
+        // Offline Metal: hoist constant storage-buffer stores made only by a compute dispatch's first invocation out of the shader IR so the host writes them
+        // before the dispatch (Apple GPUs start workgroups in arbitrary order). Runs on StructuredIr before SPIR-V emission and storage-bounds lowering
+        MetalFirstStore = 1 << 8,
     }
 }

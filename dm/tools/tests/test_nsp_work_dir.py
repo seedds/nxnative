@@ -37,7 +37,7 @@ class WorkDir(unittest.TestCase):
         env = mock.patch.dict(os.environ, {}, clear=False); env.start(); self.addCleanup(env.stop)
         os.environ.pop('WORK', None)
 
-    def plan(self, *opts, setting=''):
+    def plan(self, *opts, setting='', root=''):
         """What main decides before it extracts anything: DM_ROOT (the build folder) and the IPA path the console reports; self.nsz_work is the build folder
         the NSZ conversions were given (None: the default); self.seen holds the env handed to check_prereqs"""
         fam = {'base': self.nsps / 'base.nsp', 'updates': [], 'dlc': []}
@@ -45,8 +45,9 @@ class WorkDir(unittest.TestCase):
         said, seen = [], {}
         def stop(env, *a): seen.update(env); raise Stop()
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
+             mock.patch.object(nsp, 'package_reader'), \
              mock.patch.object(nsp, 'decompress_nsz', return_value=fam) as nsz, mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
-             mock.patch.object(nsp, 'WORK_DIR', setting), mock.patch.object(nsp, 'check_prereqs', side_effect=stop), \
+             mock.patch.object(nsp, 'WORK_DIR', setting), mock.patch.object(nsp, 'BUILD_ROOT', root), mock.patch.object(nsp, 'check_prereqs', side_effect=stop), \
              mock.patch.object(nsp, 'say', side_effect=said.append):
             with self.assertRaises(Stop): nsp.main(args)
         self.nsz_work = nsz.call_args.args[5]
@@ -75,6 +76,48 @@ class WorkDir(unittest.TestCase):
     def test_out_names_the_ipa_whatever_the_build_folder(self):
         out, ipa = self.plan('--work-dir', str(self.tmp / 'w'), '-o', str(self.tmp / 'x.ipa'))
         self.assertEqual((out, ipa), (self.tmp / 'w', self.tmp / 'x.ipa'))
+
+    def test_build_root_puts_each_game_under_its_title_id(self):
+        ipa, root = profile_ipa(), self.tmp / 'Games'; root.mkdir()
+        self.assertEqual(self.plan('--build-root', str(root)), (root / f'{TID:016X}_build', root / ipa))
+        self.assertEqual(self.nsz_work, root / f'{TID:016X}_build')
+        self.assertEqual(self.plan(root=str(root)), (root / f'{TID:016X}_build', root / ipa))   # the setting does the same
+        self.assertEqual(nsp.NSP_FOLDER, root)   # the developer's <id>-work folders are tidied there
+        # --work-dir overrides --build-root completely (even if --build-root points at a missing folder)
+        gone = self.tmp / 'Volumes' / 'Offline'
+        self.assertEqual(self.plan('--build-root', str(gone), '--work-dir', str(self.tmp / 'w')), (self.tmp / 'w', self.tmp / ipa))
+
+    def test_build_root_helper(self):
+        root = self.tmp / 'Games'; root.mkdir()
+        nup = self.nsps / 'Some Game.nup'; nup.write_bytes(b'')
+        self.assertEqual(nsp.build_root(nsp.parse_args([str(nup), '--build-root', str(root)])), root)
+        self.assertIsNone(nsp.build_root(nsp.parse_args([str(nup), '--build-root', str(root), '--work-dir', str(self.tmp / 'w')])))
+        self.assertIsNone(nsp.build_root(nsp.parse_args([str(nup)])))
+
+    def test_a_missing_folder_stops_the_build(self):
+        # a drive that is not connected: stops before scanning/decompression and nothing is made on the startup disk in its place
+        gone = self.tmp / 'Volumes' / 'Drive 2'
+        with mock.patch.object(nsp, 'scan_nsps', side_effect=AssertionError('scanned before checking folders')):
+            with self.assertRaisesRegex(nsp.BuildError, r'--build-root.*drive connected'): self.plan('--build-root', str(gone))
+            with self.assertRaisesRegex(nsp.BuildError, r'-o / OUT_IPA.*drive connected'): self.plan('-o', str(gone) + '/')
+        self.assertFalse(gone.exists())
+
+    def test_out_folder_keeps_the_default_name(self):
+        ipa, apps = profile_ipa(), self.tmp / 'Apps'; apps.mkdir()
+        self.assertEqual(self.plan('-o', str(apps)), (self.nsps / f'{TID:016X}_build', apps / ipa))
+        root = self.tmp / 'Games'; root.mkdir()
+        self.assertEqual(self.plan('--build-root', str(root), '-o', str(apps)), (root / f'{TID:016X}_build', apps / ipa))
+
+    def test_out_target(self):
+        args = lambda o: nsp.parse_args([str(self.nsps), '-o', o])
+        app = self.tmp / 'Game.app'; app.mkdir()   # a Mac app built before: rebuilt in place, not filled (even with a trailing / from shell completion)
+        self.assertEqual(nsp.out_target(args(str(app))), (app, None))
+        self.assertEqual(nsp.out_target(args(str(app) + '/')), (app, None))
+        self.assertEqual(nsp.out_target(args(str(self.tmp / 'New.app') + '/')), (self.tmp / 'New.app', None))
+        self.assertEqual(nsp.out_target(args(str(self.tmp))), (None, self.tmp))
+        self.assertEqual(nsp.out_target(args(str(self.tmp / 'new.ipa'))), (self.tmp / 'new.ipa', None))
+        with mock.patch.object(nsp, 'OUT_IPA', ''):
+            self.assertEqual(nsp.out_target(nsp.parse_args([str(self.nsps)])), (None, None))
 
     def test_profile_folder(self):
         args = lambda *o: nsp.parse_args([str(self.nsps), *o])
@@ -135,6 +178,7 @@ class ScratchWork(unittest.TestCase):
         args = nsp.parse_args([str(self.nsps), '-k', str(self.tmp / 'prod.keys')])
         said = []
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
+             mock.patch.object(nsp, 'package_reader'), \
              mock.patch.object(nsp, 'decompress_nsz', return_value=fam), mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
              mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'check_prereqs', side_effect=on_prereqs), \
              mock.patch.object(nsp, 'say', side_effect=said.append):

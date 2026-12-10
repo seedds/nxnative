@@ -154,6 +154,19 @@ def setup_image(words, setups=1):
 
 
 class KeyFromSetup(unittest.TestCase):
+    def test_key_words_constructed_by_switch_2_setup(self):
+        words = struct.unpack('>8I', KEY)
+        code = []
+        for i, word in enumerate(words, 8):
+            code += [0x52800000 | (word & 0xffff) << 5 | i,
+                     0x72a00000 | (word >> 16) << 5 | i]
+        for i in reversed(range(0, 8, 2)):
+            offset = 8 + i * 8
+            code.append(0xa9000000 | (offset // 8) << 15 | (i + 9) << 10 | (i + 8))
+        img = rpf6.SETUP_OUNCE + struct.pack(f'<{len(code)}I', *code)
+        self.assertEqual(list(rpf6.key_from_immediates(img, (0, len(img)))), [KEY])
+        self.assertEqual(list(rpf6.key_from_immediates(img, (0, len(img) - 1))), [])
+
     def test_eight_big_endian_words(self):
         words = [0x11223344 + i * 0x01010101 for i in range(8)]
         img, text = setup_image(words)

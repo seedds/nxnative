@@ -1,4 +1,4 @@
-"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, PRAGMATA's (block table, 0x110-byte SDF entries) and Resident Evil 4's (0x60-byte stage record headers)."""
+"""RE Engine PAKs (KPKA) and SDF shader definitions, without game data: Monster Hunter Rise's layouts, Kunitsu-Gami's (0x110-byte entries at +0x10), PRAGMATA's (block table, 0x110-byte entries at +0x18) and Resident Evil 4's (0x60-byte stage record headers)."""
 from pathlib import Path
 import re
 import struct
@@ -20,7 +20,7 @@ def nvn2(stage_byte, sph_type):
 
 
 def sdf(layout, stages):
-    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (PRAGMATA) or 2 (Resident Evil 4)"""
+    """One SDF entry with stages {slot: (ctl, code)} in layout 0 (Monster Hunter Rise), 1 (Kunitsu-Gami), 2 (PRAGMATA) or 3 (Resident Evil 4)"""
     base, size, lens, at = kpka.SDF_LAYOUTS[layout]
     head = b'SDF\0' + struct.pack('<HH', 1, 1) + bytes(base - 8)
     body, offs, o = b'', [0] * 6, base + size
@@ -33,20 +33,21 @@ def sdf(layout, stages):
 
 class SdfTests(unittest.TestCase):
     def test_every_layout(self):
-        vs, ps = nvn2(0, 1), nvn2(0, 5)
+        vs, ps, cs = nvn2(0, 1), nvn2(0, 5), nvn2(5, 0)
         for layout in range(len(kpka.SDF_LAYOUTS)):
             with self.subTest(layout=layout):
                 got = kpka.sdf_shaders(sdf(layout, {0: vs, 4: ps}), 'x')
                 self.assertEqual([(st, c, k) for _, st, c, k in got], [('vs', *vs), ('ps', *ps)])
                 self.assertEqual(kpka.sdf_layout(sdf(layout, {0: vs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
+                self.assertEqual(kpka.sdf_layout(sdf(layout, {5: cs}), 1, 'x'), kpka.SDF_LAYOUTS[layout])
 
     def test_mesh_shader_in_the_hull_slot(self):   # PRAGMATA keeps mesh shaders in the hull slot
-        got = kpka.sdf_shaders(sdf(1, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')
+        got = kpka.sdf_shaders(sdf(2, {1: nvn2(7, 3), 4: nvn2(0, 5)}), 'x')
         self.assertEqual([st for _, st, _, _ in got], ['ms', 'ps'])
 
     def test_wrong_slot_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, r'the stage \(ps\) does not match'):
-            kpka.sdf_shaders(sdf(1, {0: nvn2(0, 5)}), 'x')
+            kpka.sdf_shaders(sdf(2, {5: nvn2(0, 5)}), 'x')
 
 
 class OcioTests(unittest.TestCase):
@@ -128,6 +129,25 @@ class KpkaTests(unittest.TestCase):
             self.assertEqual(kpka.entry_data(pak, es[0], blocks=bt), plain)
             self.assertEqual(kpka.entry_data(pak, es[1], blocks=bt), big)
             self.assertEqual(kpka.entry_data(pak, es[1], 4, bt), big[:4])
+
+    def test_block_table_after_hash_table(self):   # Resident Evil Requiem patch PAKs: feature 0x40 sits before feature 0x20's block table
+        zstd = zstd_mod()
+        bl = 0x100
+        big = bytes(range(256)) + b'tail' * 16
+        b0, b1 = big[:bl], zstd.compress(big[bl:].ljust(bl, b'\0'))
+        n = 1; hash_table = struct.pack('<II', 2, 0) + struct.pack('<QQ', 0xaaa, 0xaaa) * 2
+        table_end = 16 + 0x30 * n
+        blocks_at = table_end + len(hash_table) + 8; data_at = blocks_at + 16
+        b0_off = data_at; b1_off = b0_off + len(b0)
+        ents = struct.pack('<Qqqqqq', 0x2222, 0, len(b0) + len(b1), len(big), kpka.KPKA_IN_BLOCKS, 0)
+        blocks = struct.pack('<II', bl, 2) + struct.pack('<QQ', b0_off | len(b0) << 42, b1_off | len(b1) << 42)
+        pak = b'KPKA' + bytes([4, 2]) + struct.pack('<HII', kpka.KPKA_BLOCKS | kpka.KPKA_HASH_TABLE, n, 0) + ents + hash_table + blocks + b0 + b1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 're_chunk_000.pak.patch_002.pak'; path.write_bytes(pak)
+            es = kpka.read_entries(str(path)); bt = kpka.read_blocks(str(path))
+            self.assertEqual([e[0] for e in es], [0x2222])
+            self.assertEqual(bt, (bl, [(b0_off, len(b0)), (b1_off, len(b1))]))
+            self.assertEqual(kpka.entry_data(pak, es[0], blocks=bt), big)
 
     def test_unknown_feature_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

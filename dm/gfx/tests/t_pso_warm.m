@@ -416,7 +416,7 @@ static void budget_stop_case(NSString *dir) {
     tasks = warm_parse_cap(@[manifest], 0, &lines, &skipped);
     EXPECT("uncapped budget manifest has 2 rows", 2, lines);
     warm_budget_begin(1);
-    atomic_fetch_add(&g_mp_n[1], 1);
+    atomic_fetch_add(&g_mp_n[2], 1);
     g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
     warm_prepare(tasks, lines);
     warm_finish();

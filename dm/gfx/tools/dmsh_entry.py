@@ -169,7 +169,7 @@ def vs_viewport_mask(src):
     unconditional write of a proven draw-uniform value, never an arbitrary
     per-vertex mask; do not let the cull reach the next stage's capture.
     """
-    builtin, local = 'gl_BuiltIn_5253', 'dm_vertex_viewport_mask'
+    builtin, local = 'gl_ViewportMask', 'dm_vertex_viewport_mask'
     if builtin not in src: return src, src
     # Ignore annotations from earlier MSL rewrites without moving source offsets.
     code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',

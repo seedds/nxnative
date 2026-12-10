@@ -1,0 +1,39 @@
+# Borderlands 2: Game of the Year Edition, Switch update 1.0.2 (v131072).
+# Gearbox's Unreal Engine 3 (package version 884, licensee 46), Wwise, SDK 9.3.0, NVN.
+# Format: see dm/games/README.md; bring-up and measurements in README.md beside this file.
+
+# ---- Identity ----
+title_id	010096F00FF22000
+program_id	010096F00FF22000
+
+# ---- App ----
+name	Borderlands 2: Game of the Year Edition
+ipa	Borderlands2GameOfTheYearEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=f7c233469f20ee3f2383f3cd5bcf775a	sdk=230994acc1eb0f13878dd155361beff3
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	WillowGame/CookedSwitch/Audio_Banks.pck
+zip_store	.bik:.bin:.pck:.tfc:.upk:.xxx:.metallib
+
+# ---- Memory ----
+# The Mac boot accepted the game's initial heap with this 4 GiB layout.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource (IsVirtualAddressMemoryEnabled is false).
+sys_resource	0x0
+
+# ---- Graphics ----
+# NVN selects near-zero depth at boot. Pipeline bases use the main0_z vertex entry.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/WillowGame/=willowgame
+shader_note	Borderlands 2: Game of the Year Edition shaders

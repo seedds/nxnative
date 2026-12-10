@@ -3,7 +3,7 @@
 // Report (0x00, length 0x14): byte 2 holds D-pad (bits 0..3: up, down, left, right), Start (4), Back (5) and stick clicks (6, 7); byte 3 holds
 // LB (0), RB (1), Guide (2), A (4), B (5), X (6), Y (7); bytes 4..5 are LT and RT (0..255); bytes 6..13 are LX, LY, RX, RY (int16 LE, up positive).
 // State messages at connect (0x01 0x03 ...) are skipped. Guide is not mapped yet.
-// Buttons by position, as front_mac.m maps GameController and pad_gip.h maps Xbox One: Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X.
+// Buttons by position, as front_mac.m maps GameController and pad_gip.h maps Xbox One: Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X (or by Xbox letters with DM_PAD_LETTERS, dm_input.h).
 // Triggers actuate past 25% (>= 64 of 255), matching front_mac.m (PR #2504) and pad_gip.h. Sticks take pad_hid.h's round dead zone.
 #pragma once
 #include <stddef.h>
@@ -48,11 +48,12 @@ static int pad_xusb_decode(pad_xusb *x, const uint8_t *r, size_t n) {
     };
     uint64_t m = 0;
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (r[map[i].byte] >> map[i].bit & 1) m |= map[i].to;
+    if (dm_pad_letters()) m = dm_face_by_letter(m);   // Xbox letters: A bottom, B right, X left, Y top
     if (r[4] >= XUSB_TRIGGER_PRESS) m |= DM_BTN_ZL;
     if (r[5] >= XUSB_TRIGGER_PRESS) m |= DM_BTN_ZR;
     int32_t s[4];
-    pad_hid_stick(pad_xusb_axis(r + 6), pad_xusb_axis(r + 8), &s[0], &s[1]);
-    pad_hid_stick(pad_xusb_axis(r + 10), pad_xusb_axis(r + 12), &s[2], &s[3]);
+    pad_hid_stick_dz(pad_xusb_axis(r + 6), pad_xusb_axis(r + 8), stick_deadzone_for(0, PAD_HID_DEAD), &s[0], &s[1]);
+    pad_hid_stick_dz(pad_xusb_axis(r + 10), pad_xusb_axis(r + 12), stick_deadzone_for(1, PAD_HID_DEAD), &s[2], &s[3]);
     int changed = !x->heard || m != x->buttons || memcmp(s, x->s, sizeof s);
     x->buttons = m; memcpy(x->s, s, sizeof s); x->heard = 1;
     return changed;

@@ -1,0 +1,31 @@
+# Little Nightmares III 1.2.2, Unreal Engine 4.27.2, Nintendo SDK 20.5.27.
+title_id	010066101A55A000
+program_id	010066101A55A000
+name	Little Nightmares III
+ipa	LittleNightmaresIII.ipa
+app_category	public.app-category.games
+
+build	v589824	1.2.2	main=080d6d10e92b33ab25787848ba51214c	subsdk0=6f60c52c0088abef05adc16d71cc1103	sdk=c3c9bfaa757a1a23dc892ea38ab032b5
+package	v589824
+shader_versions	v589824
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	SMG031MP/Content/Paks/SMG031MP-Switch.ucas
+zip_store	.bnk:.json:.pak:.ttf:.txt:.ucas:.utoc:.xml:.metallib
+
+# The NPDM declares 80 MiB of system resource. The startup heap fits in 128 MiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# Match the game's near=0 depth mode during pipeline prebuild.
+depth_mode	zero
+
+# Use the shared Unreal timing controls to present every refresh.
+fps_target	60
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Little Nightmares III shaders

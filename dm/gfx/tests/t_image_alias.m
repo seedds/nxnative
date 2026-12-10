@@ -421,6 +421,113 @@ static void reentrant_pool_upgrade(void) {
     mtl_tex_release(&fam_s); mtl_tex_release(&fam_b); mtl_tex_release(&upg);
     mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
 }
+// Bindless writable image pool (NVN_RB_IMGP) over a compressed resolution family:
+// the GPU selects which sibling to write at runtime, so preparing the pool migrates the family
+// once to an uncompressed heap while preserving the valid sibling's pixels and exposes every sibling.
+static void bindless_image_pool_decompress(void) {
+    if (fam_nocomp()) return;
+    void *mem=NULL; posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ID_S=260, ID_B=261 };
+    tex_t ts=image(&pool,999200,64,64), tb=image(&pool,999201,128,128), tm=image(&pool,999202,96,96);
+    mtl_tex_init(&ts); mtl_tex_init(&tb); mtl_tex_init(&tm);
+    id<MTLTexture> ms=tex_mtl(&ts), mb=tex_mtl(&tb);
+    NvImageHeap *o0=fam_owner(ms,NULL);
+    CHECK(o0 && o0->compressed && fam_owner(mb,NULL)==o0,"bindless image family starts compressed");
+    uint32_t seed=0x2468ace0u; pixels(ms,seed);
+    mtl_reg_tex(ID_S,&ts,NULL); mtl_reg_tex(ID_B,&tb,NULL);
+    nvn_rbind rb={.kind=NVN_RB_IMGP, .dtt=(uint8_t)MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .rw=1};
+    // Before decompression, the inactive resolution sibling is hidden from the pool.
+    uint64_t r_s0=0, r_b0=0; int fl=0, dead=0;
+    os_unfair_lock_lock(&g_rmu);
+    int ok_s0=img_pool_elem(ID_S,&rb,&r_s0,NULL,&fl,&dead);
+    int ok_b0=img_pool_elem(ID_B,&rb,&r_b0,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(ok_s0 && r_s0!=0 && !ok_b0 && r_b0==0,"before bindless prepare, only the valid compressed sibling is exposed");
+    // Preparing the bindless image pool migrates the family once to uncompressed without clobbering ms.
+    image_prepare_one(ID_B,&rb,1);
+    id<MTLTexture> ms1=tex_mtl(&ts), mb1=tex_mtl(&tb);
+    NvImageHeap *o1=fam_owner(ms1,NULL);
+    CHECK(o1 && !o1->compressed && fam_owner(mb1,NULL)==o1,"bindless prepare migrates the family to uncompressed");
+    CHECK(!ms1.allowGPUOptimizedContents && !mb1.allowGPUOptimizedContents,"migrated family textures are uncompressed");
+    id<MTLBuffer> out=read_image(ms1); uint32_t *p=out.contents; int intact=1;
+    for (NSUInteger i=0;i<out.length/4;i++) intact &= p[i]==(seed^(uint32_t)i);
+    CHECK(intact,"decompressing the family preserves the valid sibling's pixels");
+    uint64_t r_s1=0, r_b1=0;
+    os_unfair_lock_lock(&g_rmu);
+    int ok_s1=img_pool_elem(ID_S,&rb,&r_s1,NULL,&fl,&dead);
+    int ok_b1=img_pool_elem(ID_B,&rb,&r_b1,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(ok_s1 && r_s1!=0 && ok_b1 && r_b1!=0,"after decompression, every resolution sibling is exposed in the bindless image pool");
+    // A sibling materialized later joins the uncompressed heap cleanly.
+    id<MTLTexture> mm1=tex_mtl(&tm);
+    CHECK(fam_owner(mm1,NULL)==o1 && !mm1.allowGPUOptimizedContents,"a later sibling joins the uncompressed family heap");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    mtl_reg_tex(ID_S,NULL,NULL); mtl_reg_tex(ID_B,NULL,NULL);
+    mtl_tex_release(&ts); mtl_tex_release(&tb); mtl_tex_release(&tm);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+}
+static int g_test_ounce;
+int dm_sdk_ounce(void) { return g_test_ounce; }
+// Switch 2 (Ounce): writable bindless image pools admit ordinary RegisterTexture targets without NVN_TEXTURE_FLAGS_IMAGE.
+// image_prepare_shader must decompress already-materialized compressed families they match, and img_pool_gpu must create
+// newly-materialized families uncompressed directly.
+static void bindless_image_pool_decompress_ounce(void) {
+    if (fam_nocomp()) return;
+    int prev_ounce = g_test_ounce;
+    g_test_ounce = 1;
+    void *mem=NULL; posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ID_S=264, ID_B=265, ID_N1=266, ID_N2=267 };
+    tex_t ts=image(&pool,999210,64,64), tb=image(&pool,999211,128,128);
+    ts.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE; tb.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    mtl_tex_init(&ts); mtl_tex_init(&tb);
+    // Materialize only ts as a compressed family (simulating a render target from the prior DRS frame).
+    id<MTLTexture> ms=tex_mtl(&ts);
+    NvImageHeap *o0=fam_owner(ms,NULL);
+    CHECK(o0 && o0->compressed,"ounce implicit family starts compressed");
+    uint32_t seed=0x13579bdfu; pixels(ms,seed);
+    mtl_reg_tex(ID_S,&ts,NULL); mtl_reg_tex(ID_B,&tb,NULL);
+    // Second family at a different offset, registered but NOT yet materialized before img_pool_gpu.
+    tex_t tn1=image(&pool,999212,64,64), tn2=image(&pool,999213,128,128);
+    tn1.off = 4<<20; tn1.mem = (uint8_t *)pool.mem + tn1.off; tn1.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    tn2.off = 4<<20; tn2.mem = (uint8_t *)pool.mem + tn2.off; tn2.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    mtl_tex_init(&tn1); mtl_tex_init(&tn2);
+    mtl_reg_tex(ID_N1,&tn1,NULL); mtl_reg_tex(ID_N2,&tn2,NULL);
+    nvn_rbind rb={.kind=NVN_RB_IMGP, .dtt=(uint8_t)MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .rw=1};
+    NvShader *sh=[NvShader new]; sh->rf.nb=1; sh->rf.b[0]=rb;
+    image_prepare_shader(sh, 5);
+    id<MTLTexture> ms1=tex_mtl(&ts), mb1=tex_mtl(&tb);
+    NvImageHeap *o1=fam_owner(ms1,NULL);
+    CHECK(o1 && !o1->compressed && fam_owner(mb1,NULL)==o1,"ounce image_prepare_shader decompresses implicit compressed family");
+    CHECK(!ms1.allowGPUOptimizedContents && !mb1.allowGPUOptimizedContents,"ounce migrated family textures are uncompressed");
+    CHECK(!tex_made(&tn1) && !tex_made(&tn2),"ounce image_prepare_shader does not materialize unused implicit textures");
+    id<MTLBuffer> out=read_image(ms1); uint32_t *p=out.contents; int intact=1;
+    for (NSUInteger i=0;i<out.length/4;i++) intact &= p[i]==(seed^(uint32_t)i);
+    CHECK(intact,"ounce family decompression preserves valid sibling pixels");
+    // Now img_pool_gpu materializes tn1/tn2 directly under g_ipool_rw_walk -> they start uncompressed and visible.
+    __unsafe_unretained id<MTLBuffer> tbl=nil;
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t gpu=img_pool_gpu(&rb, 0, &tbl);
+    uint64_t r_s=0, r_b=0, r_n1=0, r_n2=0; int fl=0, dead=0;
+    int ok_s=img_pool_elem(ID_S,&rb,&r_s,NULL,&fl,&dead);
+    int ok_b=img_pool_elem(ID_B,&rb,&r_b,NULL,&fl,&dead);
+    int ok_n1=img_pool_elem(ID_N1,&rb,&r_n1,NULL,&fl,&dead);
+    int ok_n2=img_pool_elem(ID_N2,&rb,&r_n2,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(gpu!=0 && ok_s && r_s && ok_b && r_b,"ounce decompressed family siblings are both visible in img_pool");
+    CHECK(ok_n1 && r_n1 && ok_n2 && r_n2,"family first materialized inside writable img_pool_gpu starts uncompressed and visible");
+    id<MTLTexture> mn1=tex_mtl(&tn1); NvImageHeap *on=fam_owner(mn1,NULL);
+    CHECK(on && !on->compressed && !mn1.allowGPUOptimizedContents,"writable img_pool_gpu creates new family uncompressed");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    mtl_reg_tex(ID_S,NULL,NULL); mtl_reg_tex(ID_B,NULL,NULL);
+    mtl_reg_tex(ID_N1,NULL,NULL); mtl_reg_tex(ID_N2,NULL,NULL);
+    mtl_tex_release(&ts); mtl_tex_release(&tb); mtl_tex_release(&tn1); mtl_tex_release(&tn2);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+    g_test_ounce = prev_ounce;
+}
 int main(void) { @autoreleasepool {
     mtl_init(); __weak id<MTLHeap> weak_heap; void *mem=NULL;
     posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
@@ -463,6 +570,8 @@ int main(void) { @autoreleasepool {
     cross_size_read();
     pool_serials();
     reentrant_pool_upgrade();
+    bindless_image_pool_decompress();
+    bindless_image_pool_decompress_ounce();
     CHECK([g_res_objects containsObject:small.heap],"the parent heap is resident for indirect access");
     CHECK([g_res_objects containsObject:small],"the view parent descriptor is resident alongside its heap");
     // Different offsets, formats, CPU-visible and sparse flags cannot join this family.

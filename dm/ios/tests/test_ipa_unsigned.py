@@ -73,6 +73,37 @@ class UnsignedIpaTests(unittest.TestCase):
     def test_slim_ipa_of_a_folder_has_no_identity(self):
         self.assertNotIn('Payload/DmIOS.app/romfs.id', self.pack(DM_COPY_ROMFS='NO'))
 
+    def test_packed_mods_preserve_order_literal_glob_chars_and_skip_stale_app_mods(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            self.stand_in(root)
+            (root / 'DmIOS.app/executable').write_text('app')
+            (root / 'DmIOS.app/mods/stale').mkdir(parents=True)
+            (root / 'DmIOS.app/mods/stale/old.txt').write_text('stale')
+            # Keep a sibling matching the glob pattern "mod [1]" to ensure mod_maps does not expand it.
+            decoy = root / 'mod 1'; decoy.mkdir(); (decoy / 'file.txt').write_text('wrong-glob')
+            mod0 = root / 'mod [1]'; mod0.mkdir(); (mod0 / 'file.txt').write_text('first')
+            mod1 = root / 'mod two'; mod1.mkdir(); (mod1 / 'sub').mkdir(); (mod1 / 'sub/file.txt').write_text('second')
+            overlay = f'{mod0}:{mod1}'
+            for copy_romfs in ('YES', 'NO'):
+                with self.subTest(DM_COPY_ROMFS=copy_romfs):
+                    out = root / f'mods_{copy_romfs}.ipa'
+                    result = run_step(PACKING, root, GAME, APP=str(root / 'DmIOS.app'), MSL_IOS=str(root / 'shaders'), MSLDIR='b-fixture',
+                                      ROMFS=str(root / 'romfs'), AOC=str(root / 'aoc'), OUT_IPA=str(out), O=str(root / 'pkg'),
+                                      DM_APP_VERSION='1.2.1', PKG='v327680', DM_COPY_ROMFS=copy_romfs, DM_IOS_ROMFS_OVERLAY=overlay)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stderr, '')
+                    with zipfile.ZipFile(out) as archive:
+                        names = set(archive.namelist())
+                        self.assertNotIn('Payload/DmIOS.app/mods/stale/old.txt', names)
+                        self.assertEqual(archive.read('Payload/DmIOS.app/mods/000/file.txt'), b'first')
+                        self.assertEqual(archive.read('Payload/DmIOS.app/mods/001/sub/file.txt'), b'second')
+            bad = run_step(PACKING, root, GAME, APP=str(root / 'DmIOS.app'), MSL_IOS=str(root / 'shaders'), MSLDIR='b-fixture',
+                           ROMFS=str(root / 'romfs'), AOC=str(root / 'aoc'), OUT_IPA=str(root / 'missing.ipa'), O=str(root / 'pkg'),
+                           DM_APP_VERSION='1.2.1', PKG='v327680', DM_IOS_ROMFS_OVERLAY=str(root / 'missing'))
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('no mod folder', bad.stderr)
+
     def test_supplemental_gl_library_is_packed_only_for_nvn_profile_with_gl_capture(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

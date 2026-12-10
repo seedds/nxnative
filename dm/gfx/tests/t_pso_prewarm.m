@@ -20,23 +20,38 @@ static int checks, failed;
 static void put(NSString *path, NSString *text) { [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]; [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
 static int fixtures(NSString *msl, NSString *tables) {
     NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant bool dm_border_off [[function_constant(216)]];\n"
         "struct VIn { float4 p [[attribute(0)]]; };\n"
+        "struct MOut { float4 p [[position]]; };\n"
+        "struct MPay { uint n; uint pad[3]; };\n"
+        "using MM = metal::mesh<MOut, void, 3, 1, topology::triangle>;\n"
         "vertex float4 vs(VIn in [[stage_in]]) { return in.p; }\n"
-        "fragment float4 fs() { return float4(0.5, 0.25, 1, 0.5); }\n"
-        "kernel void cs(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i; }\n";
+        "fragment float4 fs() { return float4(0.5, 0.25, is_function_constant_defined(dm_border_off) && dm_border_off ? 1.0 : 0.75, 0.5); }\n"
+        "kernel void cs(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i; }\n"
+        "[[object]] void ts(object_data MPay &pay [[payload]], mesh_grid_properties mgp) { pay.n = 1; mgp.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+        "[[mesh]] void ms(MM out, const object_data MPay &pay [[payload]], uint t [[thread_index_in_threadgroup]]) {\n"
+        "    if (t == 0) { out.set_primitive_count(pay.n); for (uint i = 0; i < 3; i++) { MOut v; v.p = float4(float(i), 0, 0, 1); out.set_vertex(i, v); out.set_index(i, i); } }\n"
+        "}\n";
     put([msl stringByAppendingPathComponent:@"warm-vs.metal"], src);
     NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; t.currentDirectoryURL = [NSURL fileURLWithPath:msl];
-    t.arguments = @[@"-sdk", @"macosx", @"metal", @"warm-vs.metal", @"-o", @"warm-vs.metallib"]; t.standardOutput = NSFileHandle.fileHandleWithNullDevice; t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    t.arguments = @[@"-sdk", @"macosx", @"metal", @"-c", @"warm-vs.metal", @"-o", @"warm-vs.air"]; t.standardOutput = NSFileHandle.fileHandleWithNullDevice; t.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![t launchAndReturnError:nil]) return 0;
     [t waitUntilExit]; if (t.terminationStatus) return 0;
+    NSTask *tl = [NSTask new]; tl.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; tl.currentDirectoryURL = [NSURL fileURLWithPath:msl];
+    tl.arguments = @[@"-sdk", @"macosx", @"metallib", @"warm-vs.air", @"-o", @"warm-vs.metallib"]; tl.standardOutput = NSFileHandle.fileHandleWithNullDevice; tl.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![tl launchAndReturnError:nil]) return 0;
+    [tl waitUntilExit]; if (tl.terminationStatus) return 0;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm copyItemAtPath:[msl stringByAppendingPathComponent:@"warm-vs.metallib"] toPath:[msl stringByAppendingPathComponent:@"warm-fs.metallib"] error:nil]) return 0;
-    if (![fm copyItemAtPath:[msl stringByAppendingPathComponent:@"warm-vs.metallib"] toPath:[msl stringByAppendingPathComponent:@"warm-cs.metallib"] error:nil]) return 0;
+    [fm removeItemAtPath:[msl stringByAppendingPathComponent:@"warm-vs.air"] error:nil];
+    for (NSString *dst in @[@"warm-fs.metallib", @"warm-cs.metallib", @"warm-ts.metallib", @"warm-ms.metallib"])
+        if (![fm copyItemAtPath:[msl stringByAppendingPathComponent:@"warm-vs.metallib"] toPath:[msl stringByAppendingPathComponent:dst] error:nil]) return 0;
     [fm removeItemAtPath:[msl stringByAppendingPathComponent:@"warm-vs.metal"] error:nil];
     put([msl stringByAppendingPathComponent:@"warm-vs.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"vs\", \"entry_z\": \"vs\", \"bindings\": [], \"vertex_inputs\": [{\"location\": 0, \"msl_type\": \"float4\"}]}", DMSH_CHAIN]);
     put([msl stringByAppendingPathComponent:@"warm-fs.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"fs\", \"bindings\": [], \"vertex_inputs\": []}", DMSH_CHAIN]);
     put([msl stringByAppendingPathComponent:@"warm-cs.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"cs\", \"bindings\": []}", DMSH_CHAIN]);
-    put([tables stringByAppendingPathComponent:@"shader_map.tsv"], @"package\tindex\tstage\tdm_ctl_sha16\tsource\np.bin\t0\tvertex\twarm-vs\tx\np.bin\t1\tpixel\twarm-fs\tx\np.bin\t2\tcompute\twarm-cs\tx\n");
+    put([msl stringByAppendingPathComponent:@"warm-ts.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"ts\", \"bindings\": [], \"mesh_stage\": {\"kind\": \"ts\", \"threads\": 32, \"payload\": 16}}", DMSH_CHAIN]);
+    put([msl stringByAppendingPathComponent:@"warm-ms.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"ms\", \"bindings\": [], \"mesh_stage\": {\"kind\": \"ms\", \"threads\": 32, \"task\": true}}", DMSH_CHAIN]);
+    put([tables stringByAppendingPathComponent:@"shader_map.tsv"], @"package\tindex\tstage\tdm_ctl_sha16\tsource\np.bin\t0\tvertex\twarm-vs\tx\np.bin\t1\tpixel\twarm-fs\tx\np.bin\t2\tcompute\twarm-cs\tx\np.bin\t3\ttask\twarm-ts\tx\np.bin\t4\tmesh\twarm-ms\tx\n");
     return 1;
 }
 static int float4_fmt(void) { for (int f = 1; f < 256; f++) if (vfmt(f) == MTLVertexFormatFloat4) return f; return 0; }
@@ -67,7 +82,7 @@ static int open_run(NSString *root) {
     EXPECT("open: shaders loaded", 1, vs && fs);
     if (!vs || !fs) return 1;
     pso4_init();
-    EXPECT("open: no pairs bundle for this GPU, so none", 1, g_arch_bundle == nil);
+    EXPECT("open: no pairs bundle for this GPU, so none", 1, g_arch_bundles.count == 0);
     EXPECT("open: the 3 prewarm files opened, the junk file left out", 3, g_prewarm_files);
     EXPECT("open: the file with no index first among the files of bases with a vertex layout, then the device's file", 2, g_arch4.count);
     EXPECT("open: the 3 prewarm files kept open", 3, g_prewarm_open.count);
@@ -101,6 +116,21 @@ static int open_run(NSString *root) {
     return failed != 0;
 }
 
+static int open_mesh_run(void) {
+    NvShader *ts = shader_load(@"warm-ts", 3, 0), *ms = shader_load(@"warm-ms", 4, 0), *fs = shader_load(@"warm-fs", 1, 0);
+    EXPECT("open-mesh: shaders loaded", 1, ts && ms && fs);
+    if (!ts || !ms || !fs) return 1;
+    pso4_init();
+    EXPECT("open-mesh: 1 prewarm file opened with 1 indexed key", 1, g_prewarm_files == 1 && g_arch_ix.n == 1);
+    state_reset(); pso_key mk; memset(&mk, 0, sizeof mk); mk.cfmt[0] = MTLPixelFormatRGBA8Unorm; mk.samples = 1; mk.chmask = 0xf;
+    uint64_t a0 = g_mtk_arch, b0 = g_mtk_built; NSError *err = nil; int arch = 0;
+    id<MTLRenderPipelineState> ps = mtk_build(&mk, ts, ms, fs, &err, &arch);
+    EXPECT("open-mesh: mtk_build succeeded", 1, ps != nil);
+    EXPECT("open-mesh: served from archive without compiling", 1, arch == 1 && g_mtk_arch - a0 == 1 && g_mtk_built - b0 == 0);
+    printf("t_pso_prewarm open-mesh: %d checks, %d failed\n", checks, failed);
+    return failed != 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(240);
     unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE"); setenv("DM_NVN_PREDICT", "0", 1);
@@ -111,6 +141,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         return mtl_pso_prebuild_tool() == 1 ? 0 : 1;
     }
     if (argc >= 3 && !strcmp(argv[1], "--open")) { mtl_init(); shmap_load(); return open_run(@(argv[2])); }
+    if (argc >= 2 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(); }
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s/t_pso_prewarm.XXXXXX", getenv("TMPDIR") ?: "/tmp"); if (!mkdtemp(tmp)) abort();
     NSString *root = @(tmp), *msl = [root stringByAppendingFormat:@"/msl/b-%s", DMSH_CHAIN], *tables = [root stringByAppendingPathComponent:@"tables"];
     if (!fixtures(msl, tables)) { printf("t_pso_prewarm: no Metal compiler (xcrun metal), not run\n"); [NSFileManager.defaultManager removeItemAtPath:root error:nil]; return 0; }
@@ -217,6 +248,81 @@ int main(int argc, char **argv) { @autoreleasepool {
     EXPECT("open: exit 0", 0, r);
     if (r) fprintf(stderr, "%s\n", olog.UTF8String);
     EXPECT("open: log, prewarm files", 1, [olog containsString:@"prewarm archive bundled with the app: 3 of 4 files, 2 with an index of 4 bases"] && [olog containsString:@"[RED] prewarm archive bundled with the app"]);
+    // DM_PSO_PREBUILD=export: direct descriptor export (no MTL4Compiler compiles) -> metal-tt -> open_run finds every base via its exported arch_key
+    NSString *expdir = [root stringByAppendingPathComponent:@"export"], *explogp = [root stringByAppendingPathComponent:@"export.log"];
+    NSDictionary *expenv = @{@"DM_PSO_PREBUILD": @"export", @"DM_PSO_PREBUILD_OUT": expdir, @"DM_PSO_MANIFEST": @""};
+    EXPECT("export: exit 0", 0, run_self(@[@"--tool", root], expenv, explogp));
+    NSString *explog = slurp(explogp);
+    EXPECT("export: log names exported pipelines", 1, [explog containsString:@"exported 5 unique pipelines from 5 prewarm lines"]);
+    NSData *expdata = [NSData dataWithContentsOfFile:[expdir stringByAppendingPathComponent:@"prewarm_export.json"]];
+    NSDictionary *expdoc = expdata ? [NSJSONSerialization JSONObjectWithData:expdata options:0 error:nil] : nil;
+    NSArray *exppipes = [expdoc[@"pipelines"] isKindOfClass:NSArray.class] ? expdoc[@"pipelines"] : nil;
+    EXPECT("export: valid json with 5 pipelines", 5, exppipes.count);
+    EXPECT("export: stamp has pipelines 5", 1, [slurp([expdir stringByAppendingPathComponent:@"prewarm.tsv"]) containsString:@"pipelines\t5\n"]);
+    // Compile the exported descriptors with real metal-tt via pso_offline.prewarm_compile, then open and look up every base with Metal 4
+    NSString *exp_bundle = [root stringByAppendingPathComponent:@"exp_bundle"], *exp_work = [root stringByAppendingPathComponent:@"exp_work"];
+    NSString *dev2 = [root stringByAppendingPathComponent:@"dev2"];
+    [NSFileManager.defaultManager createDirectoryAtPath:exp_bundle withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:dev2 withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL copied2 = [NSFileManager.defaultManager copyItemAtPath:[devout stringByAppendingFormat:@"/%@-prewarm-00.mtl4a", gpu] toPath:[dev2 stringByAppendingPathComponent:@"00000.mtl4a"] error:nil];
+    EXPECT("export device file copied", 1, copied2);
+    NSString *pycode = @"import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.argv[6])), '../tools')); import pso_offline as po; "
+                       "osmin = po.os_min_default('macos'); tv = po.tool_version('macos'); "
+                       "po.prewarm_compile(sys.argv[1], sys.argv[2], [sys.argv[3]], 'macos', osmin, tv, sys.argv[4], sys.argv[5], 2)";
+    NSTask *pt = [NSTask new]; pt.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+    pt.arguments = @[@"python3", @"-c", pycode, expdir, exp_bundle, gpu, exp_work, msl, NSProcessInfo.processInfo.arguments[0]];
+    NSString *ptlogp = [root stringByAppendingPathComponent:@"exp_tt.log"];
+    [NSFileManager.defaultManager createFileAtPath:ptlogp contents:nil attributes:nil];
+    NSFileHandle *pth = [NSFileHandle fileHandleForWritingAtPath:ptlogp]; pt.standardOutput = pth; pt.standardError = pth;
+    if ([pt launchAndReturnError:nil]) {
+        [pt waitUntilExit];
+        if (pt.terminationStatus == 0) {
+            EXPECT("export -> metal-tt: 3 archive files", 3, mtl4a(exp_bundle).count);
+            EXPECT("export -> metal-tt: drop last index for open_run parity", 1, unlink([exp_bundle stringByAppendingFormat:@"/%@-prewarm-02.keys", gpu].fileSystemRepresentation) == 0);
+            put([exp_bundle stringByAppendingFormat:@"/%@-prewarm-09.mtl4a", gpu], @"not an archive");
+            NSDictionary *exp_app = @{@"DM_PSO_BUNDLE": exp_bundle, @"DM_PSO_ARCHIVE": dev2, @"DM_PSO_MANIFEST": @"off", @"DM_PSO_PREBUILD": @"0", @"MTL_DEBUG_LAYER": @"1"};
+            int er = run_self(@[@"--open", root], exp_app, [root stringByAppendingPathComponent:@"exp_open.log"]);
+            NSString *eolog = slurp([root stringByAppendingPathComponent:@"exp_open.log"]);
+            EXPECT("export -> metal-tt -> open: exit 0", 0, er);
+            if (er) fprintf(stderr, "%s\n", eolog.UTF8String);
+            EXPECT("export -> metal-tt -> open: all 5 bases served", 1, [eolog containsString:@"prewarm archive bundled with the app: 3 of 4 files, 2 with an index of 4 bases"]);
+        } else {
+            fprintf(stderr, "export -> metal-tt failed (%d): %s\n", pt.terminationStatus, slurp(ptlogp).UTF8String);
+            EXPECT("export -> metal-tt: exit 0", 0, pt.terminationStatus);
+        }
+    }
+    // Also verify exporting a mesh pipeline (M row) + specialized fragment function -> real metal-tt -> mtk_build archive hit
+    NSString *m_list = [root stringByAppendingPathComponent:@"mesh.tsv"], *m_exp = [root stringByAppendingPathComponent:@"mesh_export"], *m_bundle = [root stringByAppendingPathComponent:@"mesh_bundle"], *m_work = [root stringByAppendingPathComponent:@"mesh_work"];
+    {
+        NvShader *ms_sh = [NvShader new], *fs_sh = [NvShader new]; strcpy(ms_sh->key, "warm-ms"); ms_sh->stage = 4; strcpy(fs_sh->key, "warm-fs"); fs_sh->stage = 1;
+        state_reset(); uint32_t cfmt[8] = {MTLPixelFormatRGBA8Unorm}; pso_key mk; memset(&mk, 0, sizeof mk); mk.cfmt[0] = cfmt[0]; mk.samples = 1; mk.chmask = 0xf;
+        pso_skey msk; char mhex[sizeof msk * 2 + 1]; pso_skey_from(&mk, ms_sh, fs_sh, 0, NULL, &msk); pso_skey_hex(&msk, mhex);
+        put(m_list, [NSString stringWithFormat:@"M\twarm-ts\t%s\n", mhex]);
+    }
+    EXPECT("export mesh: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"export", @"DM_PSO_PREBUILD_OUT": m_exp, @"DM_PSO_MANIFEST": m_list}, [root stringByAppendingPathComponent:@"mesh_export.log"]));
+    NSData *mdata = [NSData dataWithContentsOfFile:[m_exp stringByAppendingPathComponent:@"prewarm_export.json"]];
+    NSDictionary *mdoc = mdata ? [NSJSONSerialization JSONObjectWithData:mdata options:0 error:nil] : nil;
+    NSArray *mpipes = [mdoc[@"pipelines"] isKindOfClass:NSArray.class] ? mdoc[@"pipelines"] : nil;
+    NSDictionary *mfds = [mdoc[@"function_descriptors"] isKindOfClass:NSDictionary.class] ? mdoc[@"function_descriptors"] : nil;
+    NSArray *mspecs = [mfds[@"specialized_function_descriptors"] isKindOfClass:NSArray.class] ? mfds[@"specialized_function_descriptors"] : nil;
+    EXPECT("export mesh: 1 pipeline with specialized fragment", 1, mpipes.count == 1 && mspecs.count == 1);
+    [NSFileManager.defaultManager createDirectoryAtPath:m_bundle withIntermediateDirectories:YES attributes:nil error:nil];
+    NSTask *mpt = [NSTask new]; mpt.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+    mpt.arguments = @[@"python3", @"-c", pycode, m_exp, m_bundle, gpu, m_work, msl, NSProcessInfo.processInfo.arguments[0]];
+    NSString *mptlogp = [root stringByAppendingPathComponent:@"mesh_tt.log"];
+    [NSFileManager.defaultManager createFileAtPath:mptlogp contents:nil attributes:nil];
+    NSFileHandle *mpth = [NSFileHandle fileHandleForWritingAtPath:mptlogp]; mpt.standardOutput = mpth; mpt.standardError = mpth;
+    if ([mpt launchAndReturnError:nil]) {
+        [mpt waitUntilExit];
+        EXPECT("export mesh -> metal-tt: exit 0", 0, mpt.terminationStatus);
+        if (mpt.terminationStatus) fprintf(stderr, "export mesh -> metal-tt failed: %s\n", slurp(mptlogp).UTF8String);
+        NSString *mkeys = [m_bundle stringByAppendingFormat:@"/%@-prewarm-00.keys", gpu];
+        EXPECT("export mesh -> metal-tt: 1 archive and 1 keys file", 1, mtl4a(m_bundle).count == 1 && [NSFileManager.defaultManager fileExistsAtPath:mkeys]);
+        NSDictionary *m_app = @{@"DM_PSO_BUNDLE": m_bundle, @"DM_PSO_ARCHIVE": @"off", @"DM_PSO_MANIFEST": @"off", @"DM_PSO_PREBUILD": @"0", @"MTL_DEBUG_LAYER": @"1"};
+        int mr = run_self(@[@"--open-mesh"], m_app, [root stringByAppendingPathComponent:@"mesh_open.log"]);
+        EXPECT("export mesh -> metal-tt -> open: exit 0", 0, mr);
+        if (mr) fprintf(stderr, "%s\n", slurp([root stringByAppendingPathComponent:@"mesh_open.log"]).UTF8String);
+    }
     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
     printf("t_pso_prewarm: %d checks, %d failed\n", checks, failed);
     return failed != 0;

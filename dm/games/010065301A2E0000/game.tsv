@@ -32,6 +32,12 @@ stdalloc_cap	0x60000000
 # the NPDM declares 16 MB of system resource
 sys_resource	0x1000000
 
+# ---- Frame rate ----
+# This title advances gameplay by elapsed time. Present at 60 fps instead of
+# holding each frame for the two vblanks requested by the game.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	STAR OCEAN THE SECOND STORY R shaders

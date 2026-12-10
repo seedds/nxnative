@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -88,6 +89,42 @@ class UcfbShaders(unittest.TestCase):
             (root / 'd.lvl').write_bytes(chunk(b'ucfb', chunk(b'tex_', shader(b'VS__', vertex))))
             self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
             self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
+
+
+@unittest.skipUnless(shutil.which('xcrun'), 'GRO shader decoding uses the Xcode C++ compiler')
+class GroShaders(unittest.TestCase):
+    def test_cache_members_decode_in_romfs_image_and_deduplicate(self):
+        import romfs_image
+
+        def record(bound, footer):
+            # SMOL-V v0 encoding of OpCapability Shader, followed by the engine footer.
+            return struct.pack('<4s5I', b'LOMS', 0x10000, 0, bound, 0, 28) + b'\x91\x02\x01' + bytes([footer, 0, 0, 0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            cache = root / 'shaders.gro'
+            with zipfile.ZipFile(cache, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('ShaderCache/VLK-SPV/first.shc', record(1, 1))
+                archive.writestr('ShaderCache/VLK-SPV/same.shc', record(1, 2))
+                archive.writestr('ShaderCache/VLK-SPV/second.shc', record(2, 3))
+                archive.writestr('ShaderCache/VLK-SPV/ignored.shc', b'ZIPO' + bytes(30))
+                archive.writestr('assets/ignored.shc', record(3, 4))
+            with zipfile.ZipFile(root / 'pipelines.gro', 'w') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/pc.shc', b'ZIPO' + bytes(30))
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            self.assertEqual([Path(path).name for path in vs.spirv_files(str(image))], ['shaders.gro'])
+            expected = []
+            for name, bound in (('first', 1), ('second', 2)):
+                data = struct.pack('<7I', vs.MAGIC, 0x10000, 0, bound, 0, 0x20011, 1)
+                expected.append((hashlib.sha256(data).hexdigest()[:16], f'/shaders.gro!ShaderCache/VLK-SPV/{name}.shc', data))
+            self.assertEqual(list(vs.spirv_sources([str(image)])), expected)
+
+            with zipfile.ZipFile(cache, 'a') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/bad.shc', b'LOMS' + bytes(30))
+            with self.assertRaisesRegex(ValueError, r'bad\.shc: SMOL-V decoder rejected the shader'):
+                list(vs.spirv_sources([str(root)]))
 
 
 def translate_file(path, tmp):
@@ -427,6 +464,16 @@ OpFunctionEnd
 
 
 class ShaderTable(unittest.TestCase):
+    def test_tessellation_interface_checks_locations_and_metal_alignment(self):
+        producer = 'struct hull {\n    float2 uv;\n    spvUnsafeArray<float4, 2> lighting;\n};'
+        consumer = 'struct domain {\n    float2 texcoord;\n    spvUnsafeArray<float4, 2> inputs;\n};'
+        out = vs.tess_layout(producer, 'hull', [{'name': 'uv', 'location': 0}, {'name': 'lighting', 'location': 1}])
+        assert out is not None
+        self.assertEqual(out[0], 48)
+        self.assertEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 1}]))
+        self.assertNotEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 2}]))
+        self.assertIsNone(vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}]))
+
     # T20: losing array kinds or offset rows breaks bindless lookup; a wrong stage or local size breaks compute dispatch.
     def test_argument_arrays_dynamic_offsets_and_discrete_sets(self):
         reflection = {

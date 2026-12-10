@@ -75,6 +75,19 @@ class Json(unittest.TestCase):
         steps = [e['step'] for e in es if e['ev'] == 'step']
         self.assertEqual(steps, ['applegpu_g16g: compiling', 'applegpu_g16g: merging 3 batches (metal-pack)', 'prewarm: 2 R and M rows'])
 
+    def test_prewarm_batches_are_a_bar(self):
+        self.prog.stage('Pipeline archive', step='applegpu_g16g (metal-tt)')
+        lines = nsp.PsoLines()
+        for line in ('pso_offline: prewarm: applegpu_g16g: batch 1/3: 1000 pipelines, compiling ...',
+                     'pso_offline: prewarm: applegpu_g16g: batch 1/3: ready (compiled, 20 MB in 5 s)',
+                     'pso_offline: prewarm: applegpu_g16g: batch 2/3: ready (reused)',
+                     'pso_offline: prewarm: applegpu_g16g: batch 3/3: ready (compiled, 10 MB in 2 s)'):
+            self.assertTrue(lines(line)); self.now += 1
+        es = [e for e in self.events() if e['ev'] in ('step', 'progress')]
+        self.assertEqual([e['step'] for e in es if e['ev'] == 'step'], ['prewarm (applegpu_g16g)'])
+        self.assertEqual([(e['done'], e['total'], e['unit']) for e in es if e['ev'] == 'progress' and e['done'] is not None],
+                         [(0, 3, 'batches'), (1, 3, 'batches'), (2, 3, 'batches'), (3, 3, 'batches')])
+
     def test_ipa_watch_forwards_pso_progress(self):   # build_ipa.sh pipes pso_offline.py through t "$ln" into IpaWatch.line
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -161,14 +174,16 @@ class Json(unittest.TestCase):
 
     def test_game(self):   # which game the app is (issue #1627): the event, then the message for people
         app, icon = Path('/b/Zelda.app'), Path('/b/x/extract/v131072/icon.jpg')
-        nsp.say_game(0x0400486024DEC000, 'The Legend of Zelda', '1.0', 'org.nxnative.0400486024dec000', app, icon)
+        build = Path('/b/0400486024DEC000_build')
+        nsp.say_game(0x0400486024DEC000, 'The Legend of Zelda', '1.0', 'org.nxnative.0400486024dec000', app, icon, build)
         nsp.say_game(0x0400486024DEC000, 'Zelda', '1.0', 'b', None, None)   # an Xcode project, a game without an icon
         es = self.events()
         self.assertEqual([e['ev'] for e in es], ['game', 'say', 'game', 'say'])
         self.assertEqual({k: v for k, v in es[0].items() if k != 't'}, {'ev': 'game', 'title_id': '0400486024DEC000', 'name': 'The Legend of Zelda', 'version': '1.0',
-                                                                   'bundle_id': 'org.nxnative.0400486024dec000', 'out': str(app), 'icon': str(icon)})
+                                                                   'bundle_id': 'org.nxnative.0400486024dec000', 'out': str(app), 'icon': str(icon),
+                                                                   'build': str(build)})
         self.assertIn(f'; app: {app}', es[1]['msg'])
-        self.assertEqual((es[2]['out'], es[2]['icon']), (None, None))
+        self.assertEqual((es[2]['out'], es[2]['icon'], es[2]['build']), (None, None, None))
         self.assertNotIn('; app:', es[3]['msg'])
         self.prog.mode = 'lines'; nsp.say_game(1, 'Zelda', '1.0', 'b', Path('/b/z.ipa'), None)   # the human modes get only the message
         self.assertNotIn('"ev"', self.out.getvalue().splitlines()[-1])

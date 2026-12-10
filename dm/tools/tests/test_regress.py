@@ -1146,7 +1146,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 self.assertNotEqual(key5, key4)
                 self.assertEqual((dst5 / 'nro0.patched.bin').read_bytes(), b'patched:nro0-v2')
 
-                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
+                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=bbb\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
 
@@ -1709,6 +1709,10 @@ class HostAndGL(unittest.TestCase):
         g('init')
         g('config', 'user.name', 'test')
         g('config', 'user.email', 'test@example.com')
+        # A developer's global core.excludesFile (one that ignores *.bin, say) hides the untracked payloads the
+        # Tree tests copy, and the copy then never runs; the disposable repo ignores only what it says it does.
+        (Path(td) / 'no-excludes').touch()
+        g('config', 'core.excludesFile', str(Path(td) / 'no-excludes'))
         (repo / 'tracked.txt').write_text('base\n')
         g('add', 'tracked.txt')
         g('commit', '-m', 'init')

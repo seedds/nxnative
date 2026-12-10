@@ -72,6 +72,20 @@ int main(void) { @autoreleasepool {
     CHECK("pool with a texture sparse", vc.vmode == 2 && vc.mem + 0x1000 == tmem);
     CHECK("texture storage reads the physical pages", !memcmp(tmem, g_phys_mem + 0x1000, 32 * 32 * 4));
 
+    // Ordinary render targets at the same virtual offset share storage across resolutions.
+    NVNtexture targets[2] = {0};
+    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&vc, 0x8000);
+    h_nvnTextureBuilderSetDepth(&tb, 1);
+    for (unsigned i = 0; i < 2; i++) {
+        h_nvnTextureBuilderSetWidth(&tb, 32 << i);
+        CHECK("render target initialize", h_nvnTextureInitialize(&targets[i], &tb));
+    }
+    id<MTLTexture> small = tex_mtl((const tex_t *)&targets[0]);
+    id<MTLTexture> large = tex_mtl((const tex_t *)&targets[1]);
+    CHECK("ordinary virtual targets share a family heap", small.heap && small.heap == large.heap);
+    for (unsigned i = 0; i < 2; i++) h_nvnTextureFinalize(&targets[i]);
+
     // A buffer made first (BufferInitialize notes it through pool_mark_addressed)
     pool_t vd; vpool_init(&vd);
     NVNbufferBuilder bb; h_nvnBufferBuilderSetDefaults(&bb); h_nvnBufferBuilderSetStorage(&bb, (NVNmemoryPool *)&vd, 0x2000, 256);

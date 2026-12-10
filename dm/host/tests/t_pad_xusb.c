@@ -59,6 +59,21 @@ static void test_buttons(void) {
     CHECK(pad_xusb_decode(&s, r, sizeof r) == 1 && s.buttons == DM_BTN_ZL);
     make_report(r, 0, 0, 0, XUSB_TRIGGER_PRESS, 0, 0, 0, 0);
     CHECK(pad_xusb_decode(&s, r, sizeof r) == 1 && s.buttons == DM_BTN_ZR);
+
+    // DM_PAD_LETTERS: Xbox 360 face buttons map by printed letter; other buttons unchanged
+    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
+    static const struct { int b1, b2; uint64_t want; } letters[] = {
+        {0, 0x10, DM_BTN_A}, {0, 0x20, DM_BTN_B}, {0, 0x40, DM_BTN_X}, {0, 0x80, DM_BTN_Y},
+        {0x11, 0x01, DM_BTN_UP | DM_BTN_PLUS | DM_BTN_L},
+    };
+    for (size_t i = 0; i < sizeof letters / sizeof *letters; i++) {
+        pad_xusb_reset(&s);
+        make_report(r, letters[i].b1, letters[i].b2, 0, 0, 0, 0, 0, 0);
+        CHECK(pad_xusb_decode(&s, r, sizeof r) == 1 && s.buttons == letters[i].want);
+    }
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
+    pad_xusb_reset(&s); make_report(r, 0, 0x10, 0, 0, 0, 0, 0, 0);
+    CHECK(pad_xusb_decode(&s, r, sizeof r) == 1 && s.buttons == DM_BTN_B);
 }
 
 static void test_sticks(void) {
@@ -86,6 +101,7 @@ static void test_filters(void) {
 }
 
 int main(void) {
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     test_parse_and_dedup();
     test_buttons();
     test_sticks();

@@ -40,3 +40,7 @@ mem_used	0x4c00000
 # system_resource/shader, two BNSH in main, and YEBIS's post effects, 3,155 shaders of a .tfxo file in a zlib stream in main (tfxo_streams)
 shader_groups	/bin/=bin /system_resource/=systemresource
 shader_note	Pokémon Sword shaders
+
+# ---- Frame rate ----
+# The matched scheduler patch selects 60 Hz when DM_FPS_TARGET=60 (default) and keeps the original 30 Hz code at 30.
+fps_target	60

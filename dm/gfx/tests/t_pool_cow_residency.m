@@ -225,14 +225,16 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     id<MTLTexture> mt30 = tex_mtl_(&snap30, NULL);
     CHECK(mt30 != nil && tex_get(s30) != nil, "finalized t30 materialized into ghost table");
-    // Evict t30 from g_alias via an overlapping texture past ALIAS_IDLE so only g_ghost (and g_treg[30]) knows about it
+    // Evict t30 from g_alias via an overlapping texture past ALIAS_IDLE frames: takeover drops finalized ghost s30 immediately;
+    // then materialize an unshared ghost entry on slot 30 via own_alias_del_locked so pool D finalize's ghost cleanup is still exercised
     NVNtextureBuilder rtb16 = rtb;
     h_nvnTextureBuilderSetFormat(&rtb16, NVN_FORMAT_RGBA16F);
     h_nvnTextureBuilderSetStorage(&rtb16, (NVNmemoryPool *)&pd_pool, 0);
     CHECK(h_nvnTextureInitialize(&t30b, &rtb16), "overlapping t30b initialized on pool D");
-    g_sub_serial += ALIAS_IDLE + 2;
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
     id<MTLTexture> mt30b = tex_mtl_((const tex_t *)&t30b, NULL);
-    CHECK(mt30b != nil && mt30b != mt30 && tex_get(s30) != nil, "alias takeover replaced g_alias while finalized t30 stayed in g_ghost");
+    CHECK(mt30b != nil && mt30b != mt30 && tex_get(s30) == nil, "alias takeover replaced g_alias and dropped finalized ghost s30");
+    tex_put(s30, mt30);   // put back as a standalone ghost not in g_alias to verify pool D finalize evicts registered ghosts too
     // Unregistered packaged texture finalized before pool finalize and dropped from g_pkg_share: only g_ghost holds its NvPkg
     h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pd_pool, 262144);
     CHECK(h_nvnTextureInitialize(&t31, &tb), "packaged t31 initialized on pool D");

@@ -7,10 +7,10 @@ Monolith's engine, NVN. Modules: `main`, `subsdk0` (NintendoSDK_movie), `sdk`.
 
 Mac gameplay tested (2026-10-28, Apple M6): title, opening movies and real-time
 events, the Sword Valley battle through its boss, targeting, movement, Monado
-arts and Shulk / Reyn's first Colony 9 combat, with real audio. Frames during
-the opening battle take about 33 ms. The unsigned 1.1.2 IPA builds successfully
-(13.2 GiB), with all 15,129 shader libraries and a complete CRC check. Further
-story progression, saving / reloading and iPhone validation remain open.
+arts and Shulk / Reyn's first Colony 9 combat, with real audio. The original
+unsigned 1.1.2 IPA built successfully (13.2 GiB), with all 15,129 shader
+libraries and a complete CRC check. Further story progression, saving /
+reloading and iPhone validation remain open.
 
 ## Memory
 
@@ -47,6 +47,31 @@ All 199 shader keys absent during the first title run match this inventory.
 ## Rendering
 
 - **Resolved: scenery darkened during the first Colony 9 bridge reply by Shulk** ([PR #365](https://github.com/seedds/nxnative/pull/365)). In version 1.1.2 on the Mac, the depth-of-field initialization draw takes a Float3 position through a uint4 shader declaration. Its missing `w` caused the draw to be clipped, leaving a black depth-of-field buffer that a later composite blended over textured scenery. The general fix and synthetic regression are linked below.
+
+## Frame rate
+
+Monolith's frame-end waiter and nominal-duration getter share the interval from
+`ml::DevGraph::setVSync`. The [engine recognizer](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
+checks the same functions, vtable period and wait margin in the 1.0.0 base and
+1.1.2 update. The relocated interval is `main+0x13d0df0` in 1.0.0 and
+`main+0x13bfda0` in 1.1.2. The host uses the same native interval setting as the
+other reviewed Monolith games.
+
+The profile targets 60 fps. Set `DM_FPS_TARGET=30` to select two vblanks or
+`DM_FPS_TARGET=0` to let the game choose its own interval. The applet measures
+elapsed time for its variable update. A probe on 1.1.2 read a median 16.62 ms
+per update at 60 fps, or 0.499 of its 30 Hz reference step.
+
+On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), the title screen went from
+33.24 ms at the stock rate to 16.63–16.66 ms at 60 fps (median frame time).
+The opening movie delivered 20.00 seconds of 30 fps footage in 19.56–19.59
+seconds at 60 fps and 20.00 seconds at the stock rate. Both completed 60 fps
+runs reached the first Sword Valley tutorial with the full shader library and
+no red diagnostics. The base release has only offline verification.
+
+**Resolved, `DevFileThread` startup and cloud-shader crashes ([issue #796](https://github.com/seedds/nxnative/issues/796)):**
+an earlier 60 fps launch crashed in `DevFileThread`'s allocator at `main+0x6f248c`, and 2.0.0 runs hit the same crash at `main+0x5f209c` or a delayed null dereference at `CLD_MDL_CALC` (`addr=0x548`) when a corrupted `shd_cloud.wishp` left `CloudShaderHolder`'s shader array null. Both `CloudData` and `LayerData` were created through `Region::create`'s wrapper with `isThreadSafe = false` despite concurrent async `DevFileThread` loads (9/25 unpatched 1.1.2 headless boots crashed: 2/25 in `CloudData` at `main+0x6f248c`, 7/25 in `LayerData` `FlushDataCache` at `sdk+0xc9e24`); fixed by the engine-wide [Monolith `ml::Memory::Region` mutex rule](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread) (0/30 crashes).
+The timing logs are in `0100FF500E34A000-work/fps-check/` in the NSP folder.
 
 ## Running on the Mac
 
@@ -86,6 +111,7 @@ the user's request.
 - [Float32 vertex padding through integer inputs](../../../docs/reference/rendering.md#float32-vertex-padding-through-integer-inputs).
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers): loose programs, effects and model/map streams.
 - [Finalized textures kept by registered descriptor views](../../../docs/reference/nvn-objects.md#finalized-textures-kept-by-registered-descriptor-views).
+- [Monolith's unlocked `ml::Memory::Region` heaps raced by DevFileThread](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread).
 
 ## Open
 

@@ -1,0 +1,41 @@
+# MIO: Memories in Orbit 1.2.0.0, Tonic, Nintendo SDK 20.5.17.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01000A001E978000
+program_id	01000A001E978000
+
+# ---- App ----
+name	MIO: Memories in Orbit
+ipa	MioMemoriesInOrbit.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.2.0.0	main=43c1e124c31956f898a631a19723d0a8	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	flamby/assets.gin
+zip_store	.bank:.gin:.metallib
+
+# ---- Memory ----
+# The 5 GiB reservation gives the measured 3.14 GiB heap a 3.25 GiB region.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 32 MiB of system resource.
+sys_resource	0x2000000
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects at startup.
+depth_mode	zero
+# The game requests two refreshes per frame. The shared display pacing selects one for 60 FPS.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/flamby/=flamby /tonic/=tonic
+shader_note	MIO: Memories in Orbit shaders

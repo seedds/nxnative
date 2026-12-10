@@ -93,5 +93,80 @@ class Collect(unittest.TestCase):
             self.assertIn(f'nro0\t{digest.hex()}\t{len(eos)}\tgame.nrr\tloose EOSSDK-Switch-Shipping.nro', manifest)
             self.assertNotIn('refused\t', manifest)
 
+    def _zstd_and_sarc(self):
+        try: from compression import zstd
+        except ImportError:
+            try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
+            except ImportError: self.skipTest('zstd module unavailable')
+        samples = [nro(i) for i in range(1, 20)]
+        zdict = zstd.train_dict(samples, 4096)
+        raw_dict = zdict.dict_content
+        sfnt = b'SFNT' + struct.pack('<HH', 8, 0) + b'zs.zsdic\0\0\0\0'
+        data_off = (0x14 + 12 + 16 + len(sfnt) + 7) & ~7
+        sarc = bytearray(data_off + len(raw_dict))
+        sarc[:4] = b'SARC'
+        struct.pack_into('<HHIII', sarc, 4, 0x14, 0xfeff, len(sarc), data_off, 0x100)
+        sarc[0x14:0x18] = b'SFAT'
+        struct.pack_into('<HHI', sarc, 0x18, 12, 1, 0x65)
+        struct.pack_into('<IIII', sarc, 0x20, 0, 0x01000000, 0, len(raw_dict))
+        sarc[0x30:0x30 + len(sfnt)] = sfnt
+        sarc[data_off:data_off + len(raw_dict)] = raw_dict
+        return zstd, zdict, zstd.compress(bytes(sarc))
+
+    def test_zstd_dict_nro_is_collected(self):
+        zstd, zdict, pack = self._zstd_and_sarc()
+        wanted = nro(7)
+        digest = hashlib.sha256(wanted).digest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rom/.nrr').mkdir(parents=True)
+            (root / 'rom/.nro').mkdir(parents=True)
+            (root / 'rom/Pack').mkdir(parents=True)
+            (root / 'rom/.nrr/AllDll.nrr').write_bytes(nrr([digest], 1))
+            (root / 'rom/Pack/ZsDic.pack.zs').write_bytes(pack)
+            (root / 'rom/.nro/lib.nro.zs').write_bytes(zstd.compress(wanted, zstd_dict=zdict))
+            out = root / 'out'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(out)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((out / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tzstd .nro/lib.nro.zs', (out / 'nro.tsv').read_text())
+
+    def test_zstd_dict_nro_in_archive_scan_is_collected(self):
+        zstd, zdict, pack = self._zstd_and_sarc()
+        wanted = nro(9)
+        digest = hashlib.sha256(wanted).digest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rom/.nrr').mkdir(parents=True)
+            (root / 'rom/Pack').mkdir(parents=True)
+            (root / 'rom/.nrr/AllDll.nrr').write_bytes(nrr([digest], 1))
+            (root / 'rom/Pack/ZsDic.pack.zs').write_bytes(pack)
+            # Embedded inside a non-.nro.zs container so collection exercises the Pool scan() worker path.
+            (root / 'rom/data.bin').write_bytes(b'HEAD' + bytes(0x3c) + zstd.compress(wanted, zstd_dict=zdict))
+            out = root / 'out'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(out)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((out / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tzstd data.bin+0x40', (out / 'nro.tsv').read_text())
+
+    def test_malformed_zsdic_falls_back_cleanly(self):
+        zstd, _, _ = self._zstd_and_sarc()
+        wanted = nro(11)
+        digest = hashlib.sha256(wanted).digest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rom/.nrr').mkdir(parents=True)
+            (root / 'rom/.nro').mkdir(parents=True)
+            (root / 'rom/Pack').mkdir(parents=True)
+            (root / 'rom/.nrr/AllDll.nrr').write_bytes(nrr([digest], 1))
+            (root / 'rom/Pack/ZsDic.pack.zs').write_bytes(b'corrupt')
+            # Plain zstd .nro.zst still collects even when Pack/ZsDic.pack.zs is unreadable.
+            (root / 'rom/.nro/plain.nro.zst').write_bytes(zstd.compress(wanted))
+            out = root / 'out'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(out)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((out / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tzstd .nro/plain.nro.zst', (out / 'nro.tsv').read_text())
+
 
 if __name__ == '__main__': unittest.main()

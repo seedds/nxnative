@@ -14,6 +14,7 @@
 #include <string.h>
 #include <math.h>
 #include "dm_input.h"
+#include "stick_deadzone.h"
 
 #define S2_COMPANY_ID 0x0553
 #define S2_VENDOR_ID  0x057E
@@ -24,8 +25,8 @@ enum { S2_PID_JOYCON_R = 0x2066, S2_PID_JOYCON_L = 0x2067, S2_PID_PRO = 0x2069 }
 #define S2_UUID_CMD_WR  "649D4AC9-8EB7-4E6C-AF44-1EA54FE5F005"   // commands
 #define S2_UUID_CMD_RSP "C765A961-D9D8-4D36-A20A-5315B111836A"   // command replies (notifications)
 
-enum { S2_CMD_MEMORY = 0x02, S2_CMD_LEDS = 0x09, S2_CMD_FEATURE = 0x0C, S2_CMD_PAIR = 0x15 };
-enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0x02, S2_SUB_FEATURE_ENABLE = 0x04,
+enum { S2_CMD_MEMORY = 0x02, S2_CMD_INIT_07 = 0x07, S2_CMD_LEDS = 0x09, S2_CMD_FEATURE = 0x0C, S2_CMD_PAIR = 0x15, S2_CMD_INIT_16 = 0x16 };
+enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_INIT = 0x01, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0x02, S2_SUB_FEATURE_ENABLE = 0x04,
        S2_SUB_PAIR_HOST = 0x01, S2_SUB_PAIR_KEY1 = 0x04, S2_SUB_PAIR_KEY2 = 0x02, S2_SUB_PAIR_DONE = 0x03 };
 // Features to switch on: buttons, sticks, motion, battery current and the magnetometer (the mask the console uses; all bits makes a Joy-Con 2 report phantom ZL / ZR)
 #define S2_FEATURES (0x01 | 0x02 | 0x04 | 0x20 | 0x80)
@@ -33,7 +34,7 @@ enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0
 // 0x12 are int16 position counters that wrap (x right, y toward the player), 0x14 and 0x16 jump from about 1,600 and 150 on a surface to about 4,600 and 3,200 when lifted
 #define S2_FEATURE_MOUSE 0x10
 #define S2_MOUSE_SURFACE_MAX 1000   // 0x16 below this: on a surface
-enum { S2_ADDR_INFO = 0x00013000u, S2_ADDR_STICK1 = 0x00013080u, S2_ADDR_STICK2 = 0x000130C0u, S2_ADDR_USER_STICK1 = 0x001FC042u, S2_ADDR_USER_STICK2 = 0x001FC062u };
+enum { S2_ADDR_INFO = 0x00013000u, S2_ADDR_STICK1 = 0x00013080u, S2_ADDR_STICK2 = 0x000130C0u, S2_ADDR_USER_STICK1 = 0x001FC042u, S2_ADDR_USER_STICK2 = 0x001FC062u, S2_ADDR_SHIPMENT = 0x001FD000u };
 // Each stick's factory block (S2_ADDR_STICK1 / 2): its stick parameters (S2_STICK_PARAMS bytes), then its calibration (9 bytes: 0x130A8, 0x130E8)
 enum { S2_STICK_PARAMS = 0x28, S2_STICK_BLOCK = S2_STICK_PARAMS + 9 };
 
@@ -114,6 +115,20 @@ static inline int s2_advert_use(const s2_advert *a, const uint8_t *host) {
 static inline void s2_pair_host_payload(uint8_t out[S2_PAIR_HOST_LEN], const uint8_t host[6]) { out[0] = 0x00; out[1] = 0x02; memcpy(out + 2, host, 6); memcpy(out + 8, host, 6); }
 static inline void s2_pair_key_payload(uint8_t out[S2_PAIR_KEY_LEN], const uint8_t key[16]) { out[0] = 0x00; memcpy(out + 1, key, 16); }
 
+// Factory shipping mode (ndeadly/switch2_controller_research memory_layout.md, BlueRetro #1249): a new controller that has never paired with a Switch 2 console ships
+// with 00 00 00 00 at S2_ADDR_SHIPMENT (the rest of its 0x1000-byte sector is 0xFF) and ignores button presses while asleep, waking only on Sync or USB-C power even
+// after bonding with 0x15. The console's BLE init sends 0x07/0x01 and 0x16/0x01 (bluetooth_interface.md). Checking both the zero marker and the 0xFF filler across
+// S2_SHIPMENT_CHECK bytes avoids mistaking unimplemented all-zero flash or unrelated data for shipping mode.
+#define S2_SHIPMENT_CHECK 0x40
+static inline int s2_shipment_active(const uint8_t *d, size_t n) {
+    if (!d || n < 0x20 || d[0] || d[1] || d[2] || d[3]) return 0;
+    for (size_t i = 4; i < n; i++) if (d[i] != 0xFF) return 0;
+    return 1;
+}
+static inline int s2_shipment_cleared(const uint8_t *d, size_t n) {
+    return d && n >= 4 && d[0] == 0xFF && d[1] == 0xFF && d[2] == 0xFF && d[3] == 0xFF;
+}
+
 // The controller info block (0x40 bytes at S2_ADDR_INFO): serial at 2 (14 characters), vendor id at 18, product id at 20
 static inline int s2_info_parse(const uint8_t *d, size_t n, uint16_t *vid, uint16_t *pid, char serial[15]) {
     if (!d || n < 0x16) return 0;
@@ -177,19 +192,24 @@ static inline float s2_cal_dead_own(const s2_cal *c) {
     return share >= S2_DEAD_MIN && share <= S2_DEAD_MAX ? share : 0;
 }
 static inline float s2_cal_dead_share(const s2_cal *c) { float own = s2_cal_dead_own(c); return own > 0 ? own : S2_DEAD_SHARE; }
-// A stick in -1..1 (x right, y up): each axis over its travel on that side of the centre, then a round dead zone (the stick's own, s2_cal_dead_share), and past it the deflection
-// scaled back to start at 0, as pad_hid_stick does. A stick that comes to rest a little off its centre reads 0, and the output grows from 0 at the dead zone's edge instead of
-// jumping to it, and a small movement keeps both axes (a dead zone per axis would zero the smaller one). Each axis is clamped after the scale.
+static inline float s2_cal_default_dead(const s2_cal *c) {
+    s2_cal d; if (!c || !c->valid) { s2_cal_default(&d); if (c) d.dead = c->dead; c = &d; }
+    return s2_cal_dead_share(c);
+}
+// A stick in -1..1 (x right, y up): each axis over its travel on that side of the centre, then a round dead zone (the stick's own, s2_cal_dead_share, or DM_STICK_DEADZONE_L / _R),
+// and past it the deflection scaled back to start at 0, as pad_hid_stick does. A stick that comes to rest a little off its centre reads 0, and the output grows from 0 at the dead zone's
+// edge instead of jumping to it, and a small movement keeps both axes (a dead zone per axis would zero the smaller one). Each axis is clamped after the scale.
 // Before (2026-11), each axis had its own dead zone of 40 raw counts with no scale: a Pro Controller 2's right stick comes to rest 0 to 60 counts off its centre, so it read 0 or
 // a constant 3 to 5 % after a release, and Breath of the Wild, which decides at the start of an aim whether the right stick is in use, left motion aiming off about half the time.
-static inline void s2_cal_apply(const s2_cal *c, uint16_t rawx, uint16_t rawy, float *x, float *y) {
+static inline void s2_cal_apply_dead(const s2_cal *c, uint16_t rawx, uint16_t rawy, float dead, float *x, float *y) {
     s2_cal d; if (!c || !c->valid) { s2_cal_default(&d); if (c) d.dead = c->dead; c = &d; }
     float sx = (float)rawx - c->cx, sy = (float)rawy - c->cy;
     float tx = sx >= 0 ? c->maxx : c->minx, ty = sy >= 0 ? c->maxy : c->miny;
-    float nx = tx > 0 ? sx / tx : 0, ny = ty > 0 ? sy / ty : 0, r = sqrtf(nx * nx + ny * ny), dead = s2_cal_dead_share(c);
-    if (r <= dead) { *x = *y = 0; return; }
-    float k = (r - dead) / (1 - dead) / r; nx *= k; ny *= k;
-    *x = fminf(fmaxf(nx, -1.f), 1.f); *y = fminf(fmaxf(ny, -1.f), 1.f);
+    float nx = tx > 0 ? sx / tx : 0, ny = ty > 0 ? sy / ty : 0;
+    stick_deadzone_apply_f(nx, ny, dead, x, y);
+}
+static inline void s2_cal_apply(const s2_cal *c, uint16_t rawx, uint16_t rawy, float *x, float *y) {
+    s2_cal_apply_dead(c, rawx, rawy, s2_cal_default_dead(c), x, y);
 }
 
 // Player LED patterns of the console for players 1..8
@@ -207,6 +227,7 @@ static inline uint64_t s2_buttons(uint32_t b, int joycon, int alone) {
     if (b & S2_L) m |= DM_BTN_L; if (b & S2_R) m |= DM_BTN_R; if (b & S2_ZL) m |= DM_BTN_ZL; if (b & S2_ZR) m |= DM_BTN_ZR;
     if (b & S2_PLUS) m |= DM_BTN_PLUS; if (b & S2_MINUS) m |= DM_BTN_MINUS; if (b & S2_LSTICK) m |= DM_BTN_LS; if (b & S2_RSTICK) m |= DM_BTN_RS;
     if (b & S2_LEFT) m |= DM_BTN_LEFT; if (b & S2_UP) m |= DM_BTN_UP; if (b & S2_RIGHT) m |= DM_BTN_RIGHT; if (b & S2_DOWN) m |= DM_BTN_DOWN;
+    if (b & S2_GL) m |= DM_BTN_GL; if (b & S2_GR) m |= DM_BTN_GR;
     if (joycon && alone) {
         if (b & (S2_SL_L | S2_SL_R)) m |= DM_BTN_L;
         if (b & (S2_SR_L | S2_SR_R)) m |= DM_BTN_R;
@@ -218,17 +239,21 @@ static inline uint64_t s2_buttons(uint32_t b, int joycon, int alone) {
 // right's the right stick); one Joy-Con alone is used sideways. Returns 0 when the pad holds no controller.
 static inline int s2_pad_input(const s2_pad_state *p, uint64_t *buttons, int32_t st[4]) {
     float x, y; uint64_t m = 0; st[0] = st[1] = st[2] = st[3] = 0;
-#define STICK(i, dev, c, rx_, ry_) do { s2_cal_apply(&(dev)->cal[c], rx_, ry_, &x, &y); st[i] = (int32_t)lrintf(x * DM_STICK_MAX); st[(i) + 1] = (int32_t)lrintf(y * DM_STICK_MAX); } while (0)
+#define STICK(i, side, dev, c, rx_, ry_) do { \
+    const s2_cal *cal_ = &(dev)->cal[c]; \
+    s2_cal_apply_dead(cal_, rx_, ry_, stick_deadzone_for(side, s2_cal_default_dead(cal_)), &x, &y); \
+    st[i] = (int32_t)lrintf(x * DM_STICK_MAX); st[(i) + 1] = (int32_t)lrintf(y * DM_STICK_MAX); \
+} while (0)
     if (p->pro.have) {
         m = s2_buttons(p->pro.r.buttons, 0, 0);
-        STICK(0, &p->pro, 0, p->pro.r.lx, p->pro.r.ly); STICK(2, &p->pro, 1, p->pro.r.rx, p->pro.r.ry);
+        STICK(0, 0, &p->pro, 0, p->pro.r.lx, p->pro.r.ly); STICK(2, 1, &p->pro, 1, p->pro.r.rx, p->pro.r.ry);
     } else if (p->left.have && p->right.have) {
         m = s2_buttons(p->left.r.buttons, 1, 0) | s2_buttons(p->right.r.buttons, 1, 0);
-        STICK(0, &p->left, 0, p->left.r.lx, p->left.r.ly); STICK(2, &p->right, 0, p->right.r.rx, p->right.r.ry);
+        STICK(0, 0, &p->left, 0, p->left.r.lx, p->left.r.ly); STICK(2, 1, &p->right, 0, p->right.r.rx, p->right.r.ry);
     } else if (p->left.have) {
-        m = s2_buttons(p->left.r.buttons, 1, 1); STICK(0, &p->left, 0, p->left.r.lx, p->left.r.ly);
+        m = s2_buttons(p->left.r.buttons, 1, 1); STICK(0, 0, &p->left, 0, p->left.r.lx, p->left.r.ly);
     } else if (p->right.have) {
-        m = s2_buttons(p->right.r.buttons, 1, 1); STICK(0, &p->right, 0, p->right.r.rx, p->right.r.ry);   // sideways, its stick is the left stick
+        m = s2_buttons(p->right.r.buttons, 1, 1); STICK(0, 1, &p->right, 0, p->right.r.rx, p->right.r.ry);   // sideways, its stick is the left stick
     } else return 0;
 #undef STICK
     *buttons = m;
@@ -416,16 +441,18 @@ static inline uint64_t s2_joy_buttons(uint32_t b, int right) {
     if (!right) {
         if (b & S2_LEFT) m |= DM_BTN_LEFT; if (b & S2_UP) m |= DM_BTN_UP; if (b & S2_RIGHT) m |= DM_BTN_RIGHT; if (b & S2_DOWN) m |= DM_BTN_DOWN;
         if (b & S2_L) m |= DM_BTN_L; if (b & S2_ZL) m |= DM_BTN_ZL; if (b & S2_MINUS) m |= DM_BTN_MINUS; if (b & S2_LSTICK) m |= DM_BTN_LS;
-        if (b & S2_SL_L) m |= DM_BTN_LSL; if (b & S2_SR_L) m |= DM_BTN_LSR;
+        if (b & S2_SL_L) m |= DM_BTN_LSL; if (b & S2_SR_L) m |= DM_BTN_LSR; if (b & S2_GL) m |= DM_BTN_GL;
     } else {
         if (b & S2_A) m |= DM_BTN_A; if (b & S2_B) m |= DM_BTN_B; if (b & S2_X) m |= DM_BTN_X; if (b & S2_Y) m |= DM_BTN_Y;
         if (b & S2_R) m |= DM_BTN_R; if (b & S2_ZR) m |= DM_BTN_ZR; if (b & S2_PLUS) m |= DM_BTN_PLUS; if (b & S2_RSTICK) m |= DM_BTN_RS;
-        if (b & S2_SL_R) m |= DM_BTN_RSL; if (b & S2_SR_R) m |= DM_BTN_RSR;
+        if (b & S2_SL_R) m |= DM_BTN_RSL; if (b & S2_SR_R) m |= DM_BTN_RSR; if (b & S2_GR) m |= DM_BTN_GR;
     }
     return m;
 }
 static inline void s2_joy_stick(const s2_dev *d, int right, int32_t out[2]) {
-    float x, y; s2_cal_apply(&d->cal[0], right ? d->r.rx : d->r.lx, right ? d->r.ry : d->r.ly, &x, &y);
+    float x, y;
+    s2_cal_apply_dead(&d->cal[0], right ? d->r.rx : d->r.lx, right ? d->r.ry : d->r.ly,
+                      stick_deadzone_for(right, s2_cal_default_dead(&d->cal[0])), &x, &y);
     out[0] = (int32_t)lrintf(x * DM_STICK_MAX); out[1] = (int32_t)lrintf(y * DM_STICK_MAX);
 }
 

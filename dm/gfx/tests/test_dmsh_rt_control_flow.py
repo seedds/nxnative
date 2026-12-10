@@ -22,6 +22,7 @@ class RayTracingControlFlow(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='dm-rt-control-flow-') as tmp:
             work = Path(tmp)
             command = [dotnet, 'build', str(HERE / 'rt_control_flow/ControlFlow.csproj'), '-c', 'Release',
+                       '--disable-build-servers', '-p:UseSharedCompilation=false',
                        '--artifacts-path', str(work / 'artifacts'), '-o', str(work / 'bin')]
             if os.environ.get('DMSH_TEST_RYU_SRC'):
                 command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))

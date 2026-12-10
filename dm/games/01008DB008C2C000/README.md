@@ -1,12 +1,14 @@
 # Pokémon Shield (`01008DB008C2C000`)
 
-Update 1.3.2 (`v458752`) over the base game, SDK 7.3.2. Pokémon Sword's twin ([0100ABF008968000](../0100ABF008968000/README.md)): the same engine, and the same `sdk`, `subsdk0` (movie) and `subsdk1` (GLSLC) builds; only `main` is a build of its own (`a1680262…`, Sword's is `a3b75bcd…`). Everything in Sword's note about the engine, its services, files, shaders and rendering holds here; this note gives only what differs or was checked again. The profile is Sword's with Shield's title, name, IPA name, build row and shader tables. Plays on the iPhone (IPA 12.4 GB, user, 2026-10-26) and on the Mac at 30 fps, as on the Switch.
+Update 1.3.2 (`v458752`) over the base game, SDK 7.3.2. Pokémon Sword's twin ([0100ABF008968000](../0100ABF008968000/README.md)): the same engine, and the same `sdk`, `subsdk0` (movie) and `subsdk1` (GLSLC) builds; only `main` is a build of its own (`a1680262…`, Sword's is `a3b75bcd…`). Everything in Sword's note about the engine, its services, files, shaders and rendering holds here; this note gives only what differs or was checked again. The profile is Sword's with Shield's title, name, IPA name, build row and shader tables. The original 30 fps build plays on the iPhone (IPA 12.4 GB, user, 2026-10-26).
 
 ## What it needs
 
 The same keys as Sword's profile, for the same reasons ([Sword, What it needs](../0100ABF008968000/README.md#what-it-needs)): the 4 GB layout with a 3.13 GB heap (`main.npdm` declares no system resource either), `mem_used 0x4c00000`, `pad_layout full`. The node area cut and the alignment of large regions come with the `sdk` build (`fcf93a41…`, `dm/tools/sdk_patches.py`). No host code is keyed to either game's `main`.
 
-No `patches.py`.
+## Frame rate
+
+[Shield's profile](patches.py) opts in to [the scheduler patch it shares with Sword](../0100ABF008968000/README.md#frame-rate) (`fps_target 60`, switchable to 30 fps in the launcher via `DM_FPS_TARGET`). At 60 fps it selects the native 60 Hz periods for presentation and updates together; at 30 fps it executes the original 30 Hz instructions. Shield 1.0.0 and 1.3.2 both match the constructor, the two app selectors and the period table.
 
 ## Files and shaders
 
@@ -16,7 +18,9 @@ No `patches.py`.
 
 ## Performance
 
-- On the Mac: 30 fps as on the Switch (frame time p50 33.3 ms, p95 34–35 ms in the house and outside in Postwick), no red line in 10 minutes from a fresh save.
+- On an Apple M6 Mac mini (macOS 27.2.1, 1920×1080), 1.3.2 rendered 240 stock frames and 480 patched frames over the same eight seconds at startup. Median frame time went from 33.34 to 16.67 ms and p95 from 33.76 to 17.03 ms. The game requested a two-refresh interval stock and one refresh with the patch.
+- The Mac launcher reached free movement in Postwick from a fresh save, moved the player and saved. It rendered 899 frames over 15 seconds in the living room (59.9 fps, p50 16.66 ms, p95 17.28 ms). Both builds reloaded copies of that save and a half-second stick input brought the player to nearly the same spot by the rug. In the two seconds after movement, stock rendered 60 frames (p50 33.35 ms) and the patch rendered 120 (p50 16.65 ms). None of the runs logged a red line.
+- An earlier 30 fps run covered the house and outdoors in Postwick (p95 34–35 ms over ten minutes from a fresh save). Battles and iPhone play at 60 fps are unchecked.
 
 ## Mac routes
 

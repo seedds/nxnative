@@ -1,0 +1,26 @@
+# Rogue Legacy 1.0.1 (Switch update v65536).
+title_id	010056500AD50000
+program_id	010056500AD50000
+name	Rogue Legacy
+ipa	RogueLegacy.ipa
+app_category	public.app-category.games
+
+build	v65536	1.0.1	main=c4b40301fb00e35959a01f92fe742d0d	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v65536
+shader_versions	v65536
+
+modules	main sdk
+romfs_marker	Content/Audio/MusicWaveBank.xwb
+zip_store	.raw:.xnb:.xwb:.metallib
+
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match MonoGame's near-zero depth mode when building offline pipeline bases.
+depth_mode	zero
+shader_groups	/Content/=content /Resources/=resources
+shader_note	Rogue Legacy shaders

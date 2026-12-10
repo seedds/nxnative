@@ -1,0 +1,32 @@
+# Risk of Rain 2 1.4.1 (Switch v1376256). Unity 2021.3.33f1 IL2CPP, Wwise, SDK 16.2.6, NVN.
+title_id	010076D00E4BA000
+program_id	010076D00E4BA000
+name	Risk of Rain 2
+ipa	RiskOfRain2.ipa
+app_category	public.app-category.games
+
+build	v1376256	1.4.1	main=49dcbd66ec1a16afc98873a6e20725a5	subsdk0=220d36873cbb6d5dc39a9a37127ea80d	sdk=a5cb2175cad2ca2afdd4c13577dbd079
+package	v1376256
+shader_versions	v1376256
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/boot.config
+zip_store	.bundle:.dat:.png:.ress:.xml:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity's later regions within the iOS alias window.
+stdalloc_cap	0x40000000
+
+# Match the game's NVN depth mode when building pipeline bases offline.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Risk of Rain 2 shaders
+
+# The right stick aims.
+pad_layout	full

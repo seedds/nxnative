@@ -34,12 +34,16 @@ The work folder is `<NSP folder>/010019A01E2F2000-work`: `host.sh` copies the wo
 
 ## Found on this game
 
+- Stationary Scan Visor targeting could jump between scannable objects when their stencil tags were lost in [packed D24S8 texture-to-buffer copies](../../../docs/reference/rendering.md#packed-d24s8-texture-to-buffer-copies). Gameplay on a patched pinned host confirmed the observed jumping stopped. The upstream port was checked with the standalone Metal regression.
+
 General tool changes first needed here; each applies to every game:
 
 - **60-byte pack entries, zstd program records and `MTRL` forms, and program records whose control length is not a multiple of 0x40**, which the reader had skipped without a word in Metroid Prime Remastered too (28,479 of its shaders) (`rfrm_shaders`, `snvn_records`): [shaders.md](../../../docs/reference/shaders.md#snvn-program-records-in-retro-studios-rfrm-forms).
 - **JoyDual vibration handles routed to FullKey and Handheld controllers** (`vib_valid`, `hle_hid.c`; `main+0xaab6f8` requests only `STYLE_JOYDUAL` handles at boot): [services.md](../../../docs/reference/services.md#joydual-vibration-handles-on-a-whole-controller).
 - **Indexed fragment inputs lost per-location interpolation qualifiers** (`Declarations.TryDeclareSplitIndexedFragmentInputs`, `SpirvGenerator.cs`, `Instructions.cs`; 44,121 indexed fragment shaders here, where interpolating a flat lighting-record selector caused flicker on MacKenzie and spherical decorations, diagnosed in [PR #3408](https://github.com/seedds/nxnative/pull/3408)): [shaders.md](../../../docs/reference/shaders.md#indexed-fragment-inputs-lose-per-location-interpolation).
 - **Large sparse 3D textures backed by Metal 16 KB placement sparse textures** (`nvn_deswizzle_tile_3d`, `sparse_make`, `sp_tile_3d`; Volt Forge's six 1664×448×1344 BC1/BC6H lighting volumes took 4,032 MB whole / 8,064 MB with spares on remaps and hit GPU OOM on a 16 GB Mac, [issue #3456](https://github.com/seedds/nxnative/issues/3456)): [nvn-objects.md](../../../docs/reference/nvn-objects.md#large-sparse-textures-as-metal-placement-sparse-textures).
+- **The Mac app's pipeline archive in more than one file.** Its 129,972 bases merged into one 16.7 GB file whose 32-bit `AIR_OBJECT` / `section_64` offsets wrapped past 4 GiB, so Metal opened it but found no base and the app built them all at first start, crashing the GPU driver on a 16 GB M1 Pro after about 4,000 (`AGX::FragmentProgramVariantESLState`): `pso_offline.py` now splits archives past 3 GiB of pre-`__metallib` data, 7 GiB of batches, or 64,000 pipelines into uniformly numbered parts (`<arch>-part-01-of-<MM>.mtl4a`..), and the host opens them in parallel and detects any missing part: [shaders.md](../../../docs/reference/shaders.md#a-merged-pipeline-archive-metal-cannot-look-up).
+- **The shader steps' small files on an exFAT drive** (`vol_space.fs_type`, `scratch_environ`, `dmsh_build.py` `STAGE_DIR`; about 1,200 shaders a minute on an M1 Pro with `fskitd` and the kernel busy; `WORK` now leaves exFAT/FAT for the system's temporary folder and `dmsh_build.py` stages in-flight shader outputs inside `WORK`): [packing.md](../../../docs/reference/packing.md#the-shader-steps-spend-their-time-in-the-file-system-on-an-exfat-drive).
 
 ## Open
 

@@ -1,0 +1,32 @@
+# Castlevania Dominus Collection, Switch update 1.3.1. M2, SDK 17.5.4, NVN.
+
+# ---- Identity ----
+title_id	0100FA501AF90000
+program_id	0100FA501AF90000
+
+# ---- App ----
+name	Castlevania Dominus Collection
+ipa	CastlevaniaDominusCollection.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.3.1	main=10789680e8793e3edb740dfbd1ca1a26	subsdk0=d0c48eef6dc2f1e7ac8b8dd5b5b03a60	sdk=1ea0b9fe6cd6867b18e374a5d53d7950
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	alldata.bin
+zip_store	.bin:.m4a:.nro:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The 3.25 GiB heap region holds the game's 3.05 GiB request.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/023/=023 /097/=097 /095/=095 /096/=096 /nro/=nro /system/=system /.nrr/=nrr
+shader_note	Castlevania Dominus Collection shaders

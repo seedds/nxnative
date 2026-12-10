@@ -1,0 +1,39 @@
+# Tony Hawk's Pro Skater 1 + 2, Switch update 1.0.3 (v196608).
+# Unreal Engine 4.24, Nintendo SDK 11.4.0, NVN 55.15, Wwise and Bink.
+
+# ---- Identity ----
+title_id	0100CC00102B4000
+program_id	0100CC00102B4000
+
+# ---- App ----
+name	Tony Hawk’s™ Pro Skater™ 1 + 2
+ipa	TonyHawksProSkater12.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=8afcbe6a930cd42eaaf3504c40033fd7	subsdk0=535249a546887cac875a099e9c8ef367	sdk=b39add63421be525d352e576dab438d3
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Base/Content/Paks/pakchunk0-Switch.pak
+zip_store	.bk2:.mp4:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resources. The shared Unreal rule sizes the engine region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0.
+depth_mode	zero
+# Use the Unreal frame-rate and present-interval variables found by name.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	GlobalShaderCache=global #Engine/=engine #Base/=game
+shader_note	Tony Hawk’s™ Pro Skater™ 1 + 2 shaders

@@ -1,0 +1,33 @@
+# Darkest Dungeon II 1.1.0 (Switch v655360). Unity 2022.3.62f2 IL2CPP, FMOD, SDK 19.3.14, NVN.
+title_id	0100E5E01C098000
+program_id	0100E5E01C098000
+name	Darkest Dungeon II
+ipa	DarkestDungeonII.ipa
+app_category	public.app-category.games
+
+build	v655360	1.1.0	main=fc04d5f903b31d4ce629587766aa3d4d	subsdk0=b94b22a35b112945c8a43e9c40a93821	sdk=871fb219c95d507fd5b45f667d51f9c1
+package	v655360
+shader_versions	v655360
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/biome_farm_assets_all.bundle
+zip_store	.bank:.bundle:.csv:.dat:.json:.mo:.po:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity's later regions without lowering the reported application pool.
+stdalloc_cap	0x40000000
+
+# Match the game's NVN depth mode when building pipeline bases ahead of launch.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Darkest Dungeon II shaders
+
+# The game asks for two vblanks in play and advances by elapsed time.
+present_interval	display
+fps_target	60

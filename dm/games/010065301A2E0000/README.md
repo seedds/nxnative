@@ -22,6 +22,14 @@ Modules: `main`, `subsdk0` and `sdk`. Other versions are not validated.
 - The game selects NVN near = 0 (`main0_z`). The default near = −w made the Mac reject the bundled Metal pipeline archive and rebuild the bases at first launch. `depth_mode zero` lets the packer bake the matching bases. It does not change the live depth mode or shader translation. See [offline archive depth mismatches](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree).
 - Mac and iPhone logs report two unimplemented NVN calls, `nvnCommandBufferSetSubpixelPrecisionBias` and `nvnCommandBufferSetConservativeRasterDilate`. No visible problem was observed on the tested route; later effects are unverified.
 
+## Frame rate
+
+The game requests two vblanks per frame (30 fps). The profile uses the host's existing `present_interval display` mode with `fps_target 60`, presenting once per vblank at 60 Hz. The Unity limiter detector emits no frame-rate entries for 1.1.0. Display pacing alone is sufficient on this build. The target is a game profile choice.
+
+On an Apple M6 Mac mini (macOS 27.2.1), two runs from the same Milokeenia Gate autosave measured 30.0 and 60.0 fps over about 10 seconds each. Frame time went from 33.33 to 16.67 ms at p50 and from 33.55 to 17.17 ms at p95. The same 0.75-second stick input moved Claude about 23 minimap pixels at both rates.
+
+Use `DM_FPS_TARGET=0 DM_PRESENT_INTERVAL=game` to compare with the original pacing on the Mac. Combat and iOS at 60 fps remain untested.
+
 ## Tested routes
 
 - M5 Max, macOS 27.2 (profile with the depth fix): the bundled archive opened from a clean local cache, found 16 of 16 probed pair bases and skipped the full first-launch rebuild. The packed host loaded the copied Sacred Forest save. It still builds individual pipelines for states absent from the offline archive.

@@ -74,6 +74,7 @@ General host changes first needed here; each applies to every game:
 - **Racy crashes under CPU load and observation gates**: [05, Racy crashes](../../../docs/agents/05-debugging.md#racy-crashes-load-trace-gates).
 - **Rumble of an Amazon Luna controller on the Mac** (`erm_hid_route`, HID output report `0x03`, per-output off-queue writer): [Amazon Luna controller rumble through its output report](../../../docs/reference/services.md#amazon-luna-controller-rumble-through-its-output-report).
 - **Saves from before backslash paths** (it names its files `save:\savedata0.bin`): [Saves named before backslash paths](../../../docs/reference/services.md#saves-named-before-backslash-paths).
+- **2D-array views of depth feedback snapshots** (`fb_depth_snap`, `fb_depth_view`): [Depth sampled in the pass that writes it](../../../docs/reference/rendering.md#depth-sampled-in-the-pass-that-writes-it) (cut-grass particle shadow caster `c84eaa287598c61e_b` samples the 2048×2048 `Depth32Float_Stencil8` shadow map through `texture2d_array<float>` at `reg15`, GitHub issue #3755; Mac Mini M4 reporter retest pending).
 
 ## Open
 

@@ -10,8 +10,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int NvnTextureBufferIndex = 2;   // nxnative: as BindlessToArray, see TryTableHandle
         private const int NvnSlotArrayLength = 32;      // nxnative: the arrays of GenerateBindlessAccess that are not indexed in the pools
+        private const int NvnHandleStride = 8;          // nxnative: c[2] handle stride (dmsh_abi.h DMSH_C2_ROW)
+        private const int NvnCombinedTexBase = 0x20;    // nxnative: c[2] combined texture table (dmsh_abi.h DMSH_C2_TEX)
+        private const int NvnSeparateTexBase = 0x168;   // nxnative: c[2] separate texture table (dmsh_abi.h DMSH_C2_SEPTEX)
         private const int NvnSeparateSamplerBase = 0x568;   // nxnative: c[2]'s separate sampler table (dmsh_abi.h DMSH_C2_SAMP), 128 slots of 8 bytes; a word there is a sampler handle, never a texture's
-        private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + 8 * 128;
+        private const int NvnSeparateSamplerEnd = NvnSeparateSamplerBase + NvnHandleStride * 128;
 
         // nxnative: deferSeveral leaves the reads whose handle merges several constant buffer handles to a second sweep (see TryTableHandle)
         public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, bool deferSeveral = false)
@@ -392,6 +395,133 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return leaves;
         }
 
+        // nxnative: prove whether a non-pooled fallback handle can only come from c[2]'s texture/sampler tables within slots 0..31.
+        // Only then may the host fill c[2] with slot indices and bind slot k at array element k (NVN_RB_TEXD / NVN_RB_SAMPD).
+        private static bool IsC2SlotOffset(Operand operand, int tableBase)
+        {
+            if (operand.Type != OperandType.ConstantBuffer || operand.GetCbufSlot() != NvnTextureBufferIndex) return false;
+            int offset = operand.GetCbufOffset() * 4;
+            return offset >= tableBase &&
+                   offset < tableBase + NvnHandleStride * NvnSlotArrayLength &&
+                   (offset - tableBase) % NvnHandleStride == 0;
+        }
+
+        private static bool IsC2SlotCombinedTextureWord(Operand operand) => IsC2SlotOffset(operand, NvnCombinedTexBase);
+        private static bool IsC2SlotSeparateTextureWord(Operand operand) => IsC2SlotOffset(operand, NvnSeparateTexBase);
+        private static bool IsC2SlotSeparateSamplerWord(Operand operand) => IsC2SlotOffset(operand, NvnSeparateSamplerBase);
+
+        private static Operand UnwrapCopyAndMask(Operand operand, uint mask)
+        {
+            HashSet<INode> visited = null;
+            while (operand.AsgOp is Operation op)
+            {
+                if (op.Inst == Instruction.Copy && op.StorageKind == StorageKind.None)
+                {
+                    visited ??= new();
+                    if (!visited.Add(op)) break;
+                    operand = op.GetSource(0);
+                    continue;
+                }
+
+                if (mask != 0 && op.Inst == Instruction.BitwiseAnd)
+                {
+                    Operand s0 = op.GetSource(0), s1 = op.GetSource(1);
+                    if (s0.Type == OperandType.Constant && (uint)s0.Value == mask)
+                    {
+                        visited ??= new();
+                        if (!visited.Add(op)) break;
+                        operand = s1;
+                        continue;
+                    }
+                    if (s1.Type == OperandType.Constant && (uint)s1.Value == mask)
+                    {
+                        visited ??= new();
+                        if (!visited.Add(op)) break;
+                        operand = s0;
+                        continue;
+                    }
+                }
+
+                break;
+            }
+
+            return operand;
+        }
+
+        private static List<Operand> C2SlotLeaves(Operand operand, uint mask = 0)
+        {
+            List<Operand> leaves = new();
+            HashSet<INode> visited = new();
+            Stack<Operand> pending = new();
+            pending.Push(operand);
+
+            while (pending.Count > 0)
+            {
+                Operand current = UnwrapCopyAndMask(pending.Pop(), mask);
+
+                if (current.AsgOp is PhiNode phi)
+                {
+                    if (visited.Add(phi))
+                    {
+                        for (int index = 0; index < phi.SourcesCount; index++)
+                        {
+                            pending.Push(phi.GetSource(index));
+                        }
+                    }
+                }
+                else
+                {
+                    leaves.Add(current);
+                }
+            }
+
+            return leaves;
+        }
+
+        private static bool AllC2LeavesMatch(Operand operand, Func<Operand, bool> predicate, uint mask)
+        {
+            bool any = false;
+            foreach (Operand leaf in C2SlotLeaves(operand, mask))
+            {
+                if (leaf.Type == OperandType.Undefined) continue;
+                if (!predicate(leaf)) return false;
+                any = true;
+            }
+            return any;
+        }
+
+        private static bool IsC2SlotHandle(Operand handle)
+        {
+            bool any = false;
+            foreach (Operand leaf in C2SlotLeaves(handle))
+            {
+                if (leaf.Type == OperandType.Undefined) continue;
+
+                Operand bare = UnwrapCopyAndMask(leaf, 0xfffff);
+                if (IsC2SlotCombinedTextureWord(bare) || IsC2SlotSeparateTextureWord(bare))
+                {
+                    any = true;
+                    continue;
+                }
+
+                if (leaf.AsgOp is Operation { Inst: Instruction.BitwiseOr } orOp)
+                {
+                    Operand s0 = orOp.GetSource(0), s1 = orOp.GetSource(1);
+                    bool matched = (AllC2LeavesMatch(s0, IsC2SlotSeparateTextureWord, 0xfffff) && AllC2LeavesMatch(s1, IsC2SlotSeparateSamplerWord, 0xfff00000)) ||
+                                   (AllC2LeavesMatch(s1, IsC2SlotSeparateTextureWord, 0xfffff) && AllC2LeavesMatch(s0, IsC2SlotSeparateSamplerWord, 0xfff00000));
+                    if (matched)
+                    {
+                        any = true;
+                        continue;
+                    }
+                }
+
+                return false;
+            }
+
+            return any;
+        }
+
         private static bool GenerateBindlessAccess(
             BasicBlock block,
             ResourceManager resourceManager,
@@ -410,16 +540,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // nxnative: a sampled texture other than a buffer texture indexes the game's whole texture and sampler pools (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_gpu), and any
             // non-atomic image (2D, 3D, array, cube, 1D or buffer image, whether its handle comes from c2, a uniform buffer, memory or arithmetic) indexes the image pool by ID
-            // (nvn_mtl.m img_pool_gpu). Only sampled buffer textures keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
+            // (nvn_mtl.m img_pool_gpu). Only sampled buffer textures keep arrays of NvnSlotArrayLength, which the replay binds slot by slot when proven to come only from c[2] slots < 32
             bool pooled = IsPooled(texOp);
 
             // nxnative: a pooled access takes its handle from any source. Its texture / image ID indexes the pool as the GPU's does, so where the handle comes from does not matter;
             // a handle the shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) or loads from memory
-            // (The Duskbloods' GXFogVolume_* fog volume) was deleted or clamped to 31 before. Sampled buffer-texture slot arrays keep Ryujinx's limit: the replay binds them only for c2's tables
+            // (The Duskbloods' GXFogVolume_* fog volume) was deleted or clamped to 31 before. Sampled buffer-texture slot arrays keep Ryujinx's limit: the replay binds them only when proven c[2]-only
             if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
             }
+
+            bool c2Slots = !pooled && IsC2SlotHandle(bindlessHandle);
 
             if (pooled && gpuAccessor.QueryTextureArrayLengthFromPool() > NvnSlotArrayLength &&
                 texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
@@ -457,6 +589,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 texturePoolLength,
                 hasSampler);
 
+            if (!pooled)
+            {
+                resourceManager.NoteDynamicSlotArray(textureSetAndBinding, c2Slots);
+            }
+
             if (hasSampler)
             {
                 Operand samplerIndex = OperandHelper.Local();
@@ -475,6 +612,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     0,
                     TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
                     samplerPoolLength);
+
+                if (!pooled)
+                {
+                    resourceManager.NoteDynamicSlotArray(samplerSetAndBinding, c2Slots);
+                }
 
                 texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding);
             }
@@ -545,22 +687,29 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool IsBindlessHandleAllowed(Operand bindlessHandle)
         {
-            if (bindlessHandle.AsgOp is PhiNode phi)
+            // nxnative: inspect all leaves across nested phis rather than blindly accepting nested PhiNodes, so a phi carrying non-handle register values
+            // on an untaken path falls through to TryTableHandle instead of reaching GenerateBindlessAccess as an unproven cb0_40000000 array.
+            if (IsC2SlotHandle(bindlessHandle))
             {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    if (phiSource.AsgOp is not PhiNode && !IsBindlessAccessAllowed(phiSource))
-                    {
-                        return false;
-                    }
-                }
-
                 return true;
             }
 
-            return IsBindlessAccessAllowed(bindlessHandle);
+            List<Operand> leaves = PhiLeaves(bindlessHandle);
+
+            if (leaves.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (Operand leaf in leaves)
+            {
+                if (!IsBindlessAccessAllowed(leaf))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static bool IsBindlessAccessAllowed(Operand bindlessHandle)

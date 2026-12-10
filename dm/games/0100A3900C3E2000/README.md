@@ -1,6 +1,6 @@
 # Paper Mario: The Origami King (`0100A3900C3E2000`)
 
-Update 1.0.1 (v65536), SDK 8.3.1. Intelligent Systems' engine on NintendoWare (G3d, Vfx, Atk) on NVN, as [Paper Mario: The Thousand-Year Door](../0100ECD018EBE000/README.md) later. Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. No game code is cut and no host rule is added. On the Mac (Apple M6): the title, a new game, the opening drive into Toad Town and up to Peach's castle, with Mario under control and walking there, at 30 fps (as on the Switch) with sound and no red line beyond the known unbound-slot one. A short check only; the battles (the ring puzzle), the first world, saves and the iPhone are not tested.
+Update 1.0.1 (v65536), SDK 8.3.1. Intelligent Systems' engine on NintendoWare (G3d, Vfx, Atk) on NVN, as [Paper Mario: The Thousand-Year Door](../0100ECD018EBE000/README.md) later. Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. The profile targets 60 fps through the game's [frame clock](#frame-rate).
 
 ## What it needs
 
@@ -10,6 +10,7 @@ Update 1.0.1 (v65536), SDK 8.3.1. Intelligent Systems' engine on NintendoWare (G
 | 5 GB block: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | Engage's block, as the provisional profile guessed: 256 MB in front + 4.375 GB alias region + 256 MB stack region + 128 MB heap region (never used) |
 | `sys_resource 0x800000` | `game.tsv` | the NPDM declares 8 MB of system resource |
 | `depth_mode zero` | `game.tsv` | the game selects near-zero NVN depth (the NSP script's region check on the registered build); offline pipeline bases must use the matching vertex entry |
+| `fps_target 60` | `game.tsv`, [`patches.py`](patches.py) | the host paces presents and supplies the step the game clock uses |
 
 Everything else is the provisional profile's guess, unchanged.
 
@@ -27,11 +28,14 @@ Everything else is the provisional profile's guess, unchanged.
 
 ## Frame rate
 
-- 30 fps, as on the Switch: the frame time is 33.3 ms at p50 on the Mac with a GPU time of 5–7 ms. No frame step: a 60 fps upgrade would need the engine's clock found, as The Thousand-Year Door's (open).
+- The game requests a two-vsync present interval. Its clock update (`main+0x43ea30`) measures elapsed active time, converts it to ticks of 1/59.94 s, and floors the result at two. Presenting every vsync alone would still advance the clock by two ticks. The store at `main+0x43eb04` supplies the base clock's step before it updates three dependent clocks.
+- The [function-matched stub](../../../docs/reference/rewriter.md#frame-step-stubs-placed-by-their-function) supplies the host's step at that store, including extra ticks when frames take longer. The game's clock still applies its own scaling and pause rules. With the host step off (`DM_FPS_TARGET=0`) or before the first step is ready, the clock uses the game's measured step and original floor. The same fingerprint matches 1.0.0 and 1.0.1. The Thousand-Year Door has a different implementation of the clock.
+- Checked 1.0.1 on an Apple M6 Mac mini (macOS 27.2.1, 60 Hz display). At the title, the original cap held 30.0 fps at a median 33.34 ms per frame. The new cap held 60.0 fps at 16.67 ms there and averaged 60.0 fps over 25 seconds of the opening drive into Toad Town. The 30 fps startup movie lowered the cap to 30 during playback and the title returned to 60. The clock logged 1.000 s of game time per second of real time in the last 1,800 frames of the opening run.
+- At the title, an injected 33 ms delay over 80 consecutive presents forced two-vsync holds. The game returned to one-vsync holds after the delay and stepped 32.20 seconds in 32.25 seconds of real time over the window containing the burst.
 
 ## Mac routes
 
-- A fresh save reaches Peach's castle with Mario under control with `DM_KEYS="25:A~0.3,32:A*80/2.5"` (the title, which starts a new game on an empty save; A every 2.5 s through the opening; control at about 210 s, frame 6,300). With 60 presses the route stops on Luigi's "park the kart" line before the castle. Presses of 0.15 s at the title were sometimes missed; 0.3 s holds took.
+- On the original 30 fps cap, a fresh save reached Peach's castle with Mario under control with `DM_KEYS="25:A~0.3,32:A*80/2.5"` (A at the title and every 2.5 s through the opening, control at about 210 s). With 60 presses the route stops on Luigi's "park the kart" line before the castle. Use a 0.3 s hold at the title. On the current Mac host, select the local user in the native dialog to start a new game. Scripted presses only reach the game after the dialog closes.
 
 ## Found on this game
 
@@ -40,5 +44,4 @@ Nothing new: every mechanism it needed was there. It is listed under [Same-pass 
 
 ## Open
 
-- Not tested: battles, the first world past the castle, saves and loading, the movies, the iPhone (no IPA built).
-- 60 fps.
+- At 60 fps, testing reached the opening dialogue in Toad Town. Battle action prompts, saves and loading, later movies and iPhone gameplay remain open.

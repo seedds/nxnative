@@ -196,6 +196,50 @@ int main(void) { @autoreleasepool {
     CHECK(r0[0]!=7 && r1[0]-r0[0]==W*H+W*H/2,"with no reset, end - begin of two reports counts the samples between them, across submissions");
     CHECK(r2[0]==W*H+W*H/2,"after a reset, the total counts the samples of every submission up to the report");
 
+    // Lockless timestamp polling (Unreal Engine 4.27 RHIEndRenderQuery / RHIGetRenderQueryResult):
+    // zero only timestamp (+8) while counter (+0) still holds the prior query's value, submit without nvnSyncWait,
+    // and spin on timestamp != 0 before reading counter. Counter must already reflect the new report when timestamp lands.
+    _Atomic uint64_t *poll=(_Atomic uint64_t *)(memory+EVENT+576);
+    int poll_ok=1;
+    atomic_store_explicit(&poll[0], 0, memory_order_relaxed);
+    for (int k=0;k<64;k++) {
+        uint64_t want = (k & 1) ? (uint64_t)(W*H) : 0;
+        atomic_store_explicit(&poll[1], 0, memory_order_relaxed);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetRenderTargets)(&command,1,colors,NULL,NULL,NULL);
+        P(nvnCommandBufferSetViewports)(&command,0,1,viewport); P(nvnCommandBufferSetScissor)(&command,0,0,W,H);
+        P(nvnCommandBufferResetCounter)(&command,NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        if (k & 1) {
+            P(nvnCommandBufferBindProgram)(&command,&stable_red,3);
+            P(nvnCommandBufferDrawArrays)(&command,NVN_DRAW_PRIMITIVE_TRIANGLES,0,3);
+        }
+        P(nvnCommandBufferReportCounter)(&command,NVN_COUNTER_TYPE_SAMPLES_PASSED,(NVNbufferAddress)(uintptr_t)poll);
+        NVNcommandHandle h = P(nvnCommandBufferEndRecording)(&command);
+        P(nvnQueueSubmitCommands)(&queues[0],1,&h);
+        uint64_t t0 = now_ns(), ts = 0;
+        while (!(ts = atomic_load_explicit(&poll[1], memory_order_acquire))) {
+            if (now_ns() - t0 > 5000000000ull) { poll_ok = 0; break; }
+        }
+        uint64_t got = atomic_load_explicit(&poll[0], memory_order_relaxed);
+        if (!ts || got != want) { poll_ok = 0; break; }
+    }
+    CHECK(poll_ok,"direct timestamp polling sees updated samples-passed counter without nvnSyncWait");
+    atomic_store_explicit(&poll[0], 99, memory_order_relaxed);
+    atomic_store_explicit(&poll[1], 0, memory_order_relaxed);
+    P(nvnCommandBufferBeginRecording)(&command);
+    P(nvnCommandBufferReportCounter)(&command,NVN_COUNTER_TYPE_TIMESTAMP,(NVNbufferAddress)(uintptr_t)poll);
+    {
+        NVNcommandHandle h = P(nvnCommandBufferEndRecording)(&command);
+        P(nvnQueueSubmitCommands)(&queues[0],1,&h);
+        uint64_t t0 = now_ns(), ts = 0;
+        while (!(ts = atomic_load_explicit(&poll[1], memory_order_acquire))) {
+            if (now_ns() - t0 > 5000000000ull) break;
+        }
+        uint64_t got = atomic_load_explicit(&poll[0], memory_order_relaxed);
+        CHECK(ts != 0 && got == 0,"direct timestamp polling sees zeroed counter field on timestamp report");
+    }
+    P(nvnQueueFinish)(&queues[0]);
+
     // Occlusion conditions: a samples-passed report that has landed decides the
     // block as the GPU would; one still in flight keeps the block drawing.
     uint64_t *empty=(uint64_t *)(memory+EVENT+256),*seen=(uint64_t *)(memory+EVENT+320);

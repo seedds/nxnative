@@ -14,31 +14,40 @@ from shader_binary import CTL_MAGIC, check, field, nvn2_ctl, nvn2_stage, red, sp
 
 KPKA = b'KPKA'
 KPKA_BLOCKS = 0x20         # header feature: a block table follows the entries
+KPKA_HASH_TABLE = 0x40     # header feature: {u32 count, u32 pad} + count * 16-byte hash pairs between the entries and the block table (Resident Evil Requiem patch PAKs)
+KPKA_KNOWN_FEATURES = KPKA_BLOCKS | KPKA_HASH_TABLE
 KPKA_IN_BLOCKS = 0x1000000   # entry attribute: the entry's data is in the block table's blocks
 SDF_STAGES = ['vs', 'hs', 'ds', 'gs', 'ps', 'cs']   # an SDF entry's stage offsets, in BNSH order
 def read_entries(path):
     """Capcom's RE Engine PAK (Monster Hunter Rise: re_chunk_000.pak plus 16 .patch_NNN.pak, 19.6 GB): 'KPKA', u8 version 4, u8 minor version, u16 features, u32 count, u32 fingerprint,
     then count 0x30-byte entries {u64 path hash, u64 offset, u64 stored length, u64 length, u64 attributes, u64 checksum}. Monster Hunter Rise's PAKs are minor version 0 with no feature
-    (its path hash is two u32 murmur hashes, lower- then upper-case path); PRAGMATA's (Switch 2) are minor version 2 with feature KPKA_BLOCKS (read_blocks).
+    (its path hash is two u32 murmur hashes, lower- then upper-case path); PRAGMATA's (Switch 2) are minor version 2 with feature KPKA_BLOCKS (read_blocks); Resident Evil Requiem's patch
+    PAKs also set KPKA_HASH_TABLE (0x40), placing a {u32 count, u32 pad, count * 16 bytes} table between the entries and the block table.
     Attribute bits 0-3: 0 stored, 1 raw deflate, 2 zstd. → [(path hash, offset, stored length, length, attributes)]"""
     with open(path, 'rb') as f:
         h = f.read(16)
         if h[:4] != KPKA: return None
         ver, feat, n = h[4], struct.unpack_from('<H', h, 6)[0], struct.unpack_from('<I', h, 8)[0]
-        if ver != 4 or feat & ~KPKA_BLOCKS: red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20), is known')
+        if ver != 4 or feat & ~KPKA_KNOWN_FEATURES: red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, a block table (0x20), or a 0x40 hash table is known')
         t = f.read(0x30 * n)
     return [e[:5] for e in struct.iter_unpack('<Qqqqqq', t)]
 
 @functools.lru_cache(maxsize=8)
 def read_blocks(path):
-    """The block table of a PAK with feature KPKA_BLOCKS (PRAGMATA's re_chunk_000.pak: 51,006 blocks, 3,288 of its 88,582 entries, the Wwise packs and movies), right after the entries:
+    """The block table of a PAK with feature KPKA_BLOCKS (PRAGMATA's re_chunk_000.pak: 51,006 blocks, 3,288 of its 88,582 entries, the Wwise packs and movies), right after the entries
+    (and after the feature 0x40 table when KPKA_HASH_TABLE is set):
     u32 block length (0x80000), u32 block count, then one u64 per block, its stored length in bits 42-63 and its offset in the file in bits 0-41. A block whose stored length is the block length
     is stored, any other is one zstd frame of a whole block (the last block of an entry is padded). An entry with attribute KPKA_IN_BLOCKS starts at the block its offset field names, and its
     stored length is the sum of its blocks' stored lengths. → (block length, [(offset, stored length)]), or None"""
     with open(path, 'rb') as f:
         h = f.read(16)
-        if h[:4] != KPKA or not struct.unpack_from('<H', h, 6)[0] & KPKA_BLOCKS: return None
-        f.seek(16 + 0x30 * struct.unpack_from('<I', h, 8)[0])
+        if h[:4] != KPKA: return None
+        feat, n = struct.unpack_from('<HI', h, 6)
+        if not feat & KPKA_BLOCKS: return None
+        f.seek(16 + 0x30 * n)
+        if feat & KPKA_HASH_TABLE:
+            cnt, _ = struct.unpack('<II', f.read(8))
+            f.seek(cnt * 16, 1)
         bl, nb = struct.unpack('<II', f.read(8))
         return bl, [(b & (1 << 42) - 1, b >> 42) for b in struct.unpack(f'<{nb}Q', f.read(8 * nb))]
 
@@ -86,22 +95,45 @@ def jobs(files, parts=64):
     jobs += [(p_, r_, tuple(es)) for (p_, r_), es in cur.items()]
     return jobs, paks
 
-SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
+SDF_LAYOUTS = ((0x10, 0x108, 0, 8), (0x10, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x58), (0x18, 0x110, 8, 0x60))   # (first entry, entry length, the stage record's lengths at, its control section at), sdf_shaders
+def _stage_matches(st, ctl, code):
+    if nvn2_ctl(ctl):
+        got = nvn2_stage(ctl, code)
+        return got == st or (st, got) == ('hs', 'ms')
+    return st == 'cs' or sph_stage(code) == st
+
 def sdf_layout(d, n, label):
     """The one SDF_LAYOUTS entry under which every stage offset of every entry leads to a control section; every layout is SDF version 1"""
-    def fits(lay):
+    def fits(lay, check_stage=False):
         base, size, lens, at = lay
-        if base + size * n > len(d): return False
-        offs = [o for i in range(n) for o in struct.unpack_from('<6Q', d, base + size * i + 0x10) if o]
-        return bool(offs) and all(o + at + 4 <= len(d) and d[o + at:o + at + 4] == CTL_MAGIC for o in offs)
+        end = base + size * n
+        if end > len(d): return False
+        any_off = False
+        for i in range(n):
+            offs = struct.unpack_from('<6Q', d, base + size * i + 0x10)
+            for st, o in zip(SDF_STAGES, offs):
+                if not o: continue
+                any_off = True
+                if o < end or o + at + 4 > len(d) or d[o + at:o + at + 4] != CTL_MAGIC: return False
+                if check_stage:
+                    if o + lens + 8 > len(d): return False
+                    nctl, ncode = struct.unpack_from('<II', d, o + lens)
+                    if o + at + nctl + ncode > len(d): return False
+                    ctl, code = d[o + at:o + at + nctl], d[o + at + nctl:o + at + nctl + ncode]
+                    if not _stage_matches(st, ctl, code): return False
+        return any_off
     lay = [x for x in SDF_LAYOUTS if fits(x)]
+    if len(lay) > 1:
+        narrowed = [x for x in lay if fits(x, check_stage=True)]
+        if len(narrowed) == 1: return narrowed[0]
     if len(lay) != 1: red(f'{label}: the SDF entries fit {len(lay)} of the {len(SDF_LAYOUTS)} known layouts')
     return lay[0]
 
 def sdf_shaders(d, label):
-    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of three layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
+    """RE Engine shader definition ('SDF\\0'): u16 version 1, u16 entry count, then one of four layouts (sdf_layout picks the one the file's offsets fit). Each entry has six u64 offsets at +0x10
     (vertex, hull, domain, geometry, pixel, compute; 0 = no stage), each to a stage record of {u32 control length, u32 code length} followed by the control section and the code area. Compute code has no header.
     · Monster Hunter Rise (2,685 SDF files in its PAKs, SDK 11) and Ghost Trick: a u64, then 0x108-byte entries from +0x10; the record is the two lengths, then the control section.
+    · Kunitsu-Gami: Path of the Goddess (1,022 non-empty of 1,067 files, Switch 2, NVN2): a u64, then PRAGMATA's 0x110-byte entries from +0x10 with 0x58-byte stage record headers.
     · PRAGMATA (759 files, Switch 2, NVN2): two u64s, then 0x110-byte entries from +0x18 (entry +0: the offset of its name); the record is a 0x58-byte header, the lengths at +8 after a u64 hash,
       then the control section.
     · Resident Evil 4 (Switch 2, NVN2; 23 of its 821 SDF files hold entries, 20,311 stage records): PRAGMATA's entries, with a 0x60-byte record header (the control section at +0x60).

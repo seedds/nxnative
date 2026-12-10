@@ -19,7 +19,7 @@ from test_dmsh_ampere_alu import STORE, waiting, s2r_tid   # noqa: E402
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
 from dmsh_chain import MAC_METAL   # noqa: E402  (the build's Mac compile)
-from dmsh_rewrite import raw_noinline   # noqa: E402
+from dmsh_rewrite import raw_cache_by_value, raw_noinline   # noqa: E402
 
 LDG = (0x000ea200081e890f, 0x0000000405067981)   # LDG.E R6, [R5.64 + UR4]: R5 the thread index, an address the translator traces to no storage buffer
 ATOMG_INC = (0x000fe200019ee100, 0x00000009050673a8)   # ATOMG.E.INC.STRONG.GPU PT, R6, [R5.64], R9: global atomic write through untraced address R5.64
@@ -102,9 +102,16 @@ class RawLast(Translated):
         self.assertTrue(find_sig and 'thread uint&' not in find_sig.group(1), msl[:1500])
         find = msl[msl.index('dmsh_raw_find('):msl.index(name + '(')]
         self.assertIn('>> uint(21)', find)
-        # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written
+        # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written.
+        # Slot B (cw[0..4]) is allocated before Slot A (cw[5..9]) so LLVM SROA emits Slot B PHIs first,
+        # avoiding a write-before-read parallel-copy hazard on Apple's G13/G14 backend (#3524).
+        miss = helper[helper.index('dmsh_raw_find('):]
         for w in cw:
-            self.assertRegex(helper, re.escape(w) + r' = ')
+            self.assertRegex(miss, re.escape(w) + r' = ')
+        self.assertRegex(miss, re.escape(cw[5]) + r' = as_type<uint>\(_\d+\);')
+        self.assertLess(miss.index(f'{cw[0]} = '), miss.index(f'{cw[5]} = '), miss)
+        self.assertIn(f'as_type<float>({cw[5]})', fast)   # fast path checks Slot A (cw[5..7]) before Slot B (cw[0..2])
+        self.assertLess(fast.index(f'as_type<float>({cw[5]})'), fast.index(f'as_type<float>({cw[0]})'), fast)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_reads_on_gpu(self):
@@ -116,7 +123,10 @@ class RawLast(Translated):
                   f'        out[id * 26 + s] = {m.group(1)}(lo, hi, map, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9);\n    }}\n}}\n')
         noinline = raw_noinline(kernel)
         self.assertIn('static __attribute__((noinline))\nint dmsh_raw_find(', noinline)
-        for form, kernel in (('inline', kernel), ('noinline', noinline)):   # as spirv-cross writes it, and with the search built once (dmsh_rewrite.raw_noinline)
+        by_val = raw_cache_by_value(noinline)
+        self.assertIn('thread uint& p_', by_val)
+        self.assertEqual(raw_cache_by_value(by_val), by_val)
+        for form, kernel in (('inline', kernel), ('noinline', noinline), ('by_value', by_val)):   # as spirv-cross writes it, with search outlined, and with 2-entry cache copied to locals
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(kernel)
@@ -193,7 +203,7 @@ int main(int ac, char **av) { @autoreleasepool {
     return ok ? 0 : 1;
 } }
 '''
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -281,7 +291,6 @@ class RawVector(Translated):
                 subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
-
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -381,6 +390,18 @@ class RawCoalesced(Translated):
         self.assertNotIn('dmsh_raw_find(', body)
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
 
+    def test_ampere_task_mesh_stage_skips_coalescing(self):
+        # Native Ampere task/mesh stages carry stage_memory (QueryAmpereStageMemory() != null) and skip
+        # BuildRawCoalesceGroups to avoid Apple's G13/G14 mesh backend miscompilation of dmsh_raw_base (#3524).
+        def ldg_off(rd, off):
+            return (LDG_PT[0], (LDG_PT[1] & ~(0xff << 16) & ~(0xffffff << 40)) | rd << 16 | off << 40)
+        code = (s2r_tid(9), s2r_tid(5),
+                ldg_off(6, 0), ldg_off(7, 4), ldg_off(8, 16), ldg_off(10, 32),
+                sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12))
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000, stage_memory=[0, 0, 0, 0, 0])
+        self.assertNotIn('dmsh_raw_base(', msl)
+        self.assertTrue(HELPER2.search(msl), msl[:3000])
+
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_coalesced_reads_and_boundary_straddles_on_gpu(self):
         msl = self.msl()
@@ -399,7 +420,7 @@ class RawCoalesced(Translated):
                   '        for (int j = 0; j < 4; j++)\n'
                   f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
                   '    }\n}\n')
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -444,7 +465,7 @@ class RawCoalesced(Translated):
                   '        for (int j = 0; j < 4; j++)\n'
                   f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
                   '    }\n}\n')
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -456,6 +477,274 @@ class RawCoalesced(Translated):
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
                 self.assertIn('bad 0 of 32', out.stdout, form + ': ' + out.stdout)
+
+
+class BindlessCbCoalesced(Translated):
+    """Ampere bindless constant-buffer loads (InstEmitAmpere.ABindlessConstant) emit fresh SSA (lo << 4, ((hi << 4) | (lo >> 28)) & 0x1ffff)
+    per instruction. GlobalToStorage canonicalizes RawBaseKey to the unshifted (handleLo, handleHi) while passing the anchor's shifted 49-bit
+    address to RawCoalesceGroup, so repeated loads sharing a handle coalesce onto one dmsh_raw_base + full-width LoadRawOff helpers."""
+    @staticmethod
+    def s2ur(urd, sr=0x21):
+        # S2UR URd, SR (0x9c3; 0x21 = SR_TID.X, 0x22 = SR_TID.Y)
+        return (0x000e260000000000 | (sr << 8), 0x79c3 | (urd << 16))
+
+    @staticmethod
+    def umov_zero(urd):
+        # UMOV URd, URZ (0xc82, form 6, URb = 63 = URZ -> Const(0))
+        return (0x000fe20000000000, 0x0000003f00007c82 | (urd << 16))
+
+    @staticmethod
+    def mov_from_ur(rd, urb):
+        # MOV Rd, URb (0xc02, form 6)
+        return (0x000fe20000000000, 0x7c02 | (rd << 16) | (urb << 32))
+
+    @staticmethod
+    def lea_shl4(rd, ra, rb=255, rc=255, high=False):
+        # LEA[.HI] Rd, Ra, Rb, [Rc,] 0x4 (0x211, form 1; pdest = PT)
+        hi = 0x000fe200000e0000 | ((1 if high else 0) << 16) | (4 << 11) | (rc & 0xff)
+        lo = 0x7211 | (rd << 16) | (ra << 24) | ((rb & 0xff) << 32)
+        return (hi, lo)
+
+    @staticmethod
+    def ldc_bindless(rd, ura, rb=255, off=0, size=4, pred=7):
+        # LDC Rd, cx[URa][Rb + off] (0x582, bit 91 = bindless; rb=255 = RZ, size 4 = 32-bit, size 5 = 64-bit)
+        hi = 0x000e260000000000 | (1 << 27) | (size << 9) | (rb & 0xff)
+        lo = 0x0582 | (pred << 12) | (rd << 16) | (ura << 24) | ((off & 0xffff) << 38)
+        return (hi, lo)
+
+    def test_shared_handle_const_offsets_coalesce_to_one_base(self):
+        # Four bindless-CB loads at +0, +4, +8, +16 sharing (UR4, UR5) coalesce to 1 dmsh_raw_base + 4 LoadRawOff.
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            self.ldc_bindless(10, 4, rb=255, off=16),
+            sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        self.assertTrue(off_fn, msl[:4000])
+        self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
+        # No uncoalesced scalar raw load helper remains.
+        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(HELPER2.search(msl))
+
+    def test_size_two_bindless_dynamic_pair_does_not_coalesce(self):
+        # A standalone dynamic-index LDC.64 (2 loads: word and word+4) stays uncoalesced because dmsh_raw_base + 2 LoadRawOff
+        # is larger than 2 scalar lookups; minimum group size for bindless-CB handles is 3.
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(9),
+            self.ldc_bindless(6, 4, rb=9, off=0, size=5),
+            sts(6, 0), sts(7, 4),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertNotIn('dmsh_raw_base(', msl)
+
+    def test_size_three_bindless_group_coalesces(self):
+        # Three bindless-CB loads sharing (UR4, UR5) meet the >= 3 threshold and coalesce to 1 dmsh_raw_base + 3 LoadRawOff.
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            sts(6, 0), sts(7, 4), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        self.assertTrue(off_fn, msl[:4000])
+        self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
+
+    def test_folded_zero_handle_hi_coalesces(self):
+        # When UR5 is Const(0) (UMOV UR5, URZ), baseHi folds to (UR4 >> 28) & 0x1ffff without BitwiseOr; still coalesces.
+        code = (
+            self.s2ur(4, 0x21), self.umov_zero(5),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=16),
+            sts(6, 0), sts(7, 4), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        off_fn = re.search(r'(?m)^int (_\d+)\([^)]+\)\n\{\n    int _\d+ = _\d+ \+ 4;\n    bool ', msl)
+        self.assertTrue(off_fn, msl[:4000])
+        self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 3, main)
+
+    def test_dynamic_aligned_and_unaligned_bindless_loads_coalesce(self):
+        # Dynamic-index LDC / LDC.64 (ALdcBindless emits ((Rb + off) & -4) + 4*k): both aligned (tid << 4, eliding
+        # redundant & -4) and unaligned (tid, keeping DynMask = -4) coalesce onto one dmsh_raw_base + LoadRawOff.
+        # Unaligned dynamic index Rb = R12 (tid.x) with +0 (zero-off Pattern 3), +4 (LDC.64 -> +4, +8), +16
+        code_unaligned = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(12),
+            self.ldc_bindless(6, 4, rb=12, off=0, size=4),
+            self.ldc_bindless(8, 4, rb=12, off=4, size=5),
+            self.ldc_bindless(10, 4, rb=12, off=16, size=4),
+            sts(6, 0), sts(8, 4), sts(9, 8), sts(10, 12),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code_unaligned) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        self.assertIn('& (-4)', main)   # unaligned Rb keeps the 4-byte alignment mask once before dmsh_raw_base
+        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(HELPER2.search(msl))
+
+        # Aligned dynamic index Rb = R12 << 4 (via LEA R12, R12, RZ, 4): KnownAlign >= 4 elides the redundant & -4
+        code_aligned = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(12),
+            self.lea_shl4(12, 12, rb=255, rc=255, high=False),
+            self.ldc_bindless(6, 4, rb=12, off=8, size=5),
+            self.ldc_bindless(8, 4, rb=12, off=16, size=5),
+            sts(6, 0), sts(7, 4), sts(8, 8), sts(9, 12),
+        )
+        msl_a = self.translate(b''.join(inst(*waiting(i)) for i in code_aligned) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl_a)
+        main_a = msl_a[msl_a.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main_a)), 1, main_a)
+        self.assertNotIn('& (-4)', main_a)   # redundant mask elided when Rb is already 16-byte aligned
+        self.assertIsNone(HELPER.search(msl_a))
+        self.assertIsNone(HELPER2.search(msl_a))
+
+    def test_sibling_guarded_blocks_hoist_to_lca(self):
+        # Four predicated bindless-CB loads across 4 sibling blocks sharing a dominating handle (UR4, UR5)
+        # hoist one dmsh_raw_base to their lowest common dominator block (reconstructing the 49-bit base once),
+        # eliminating all uncoalesced helpers.
+        isetp_p0 = (0x000fe20003f06070, 0x000000200200780c)   # ISETP.GE P0, R2, 0x20
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(2), isetp_p0,
+            self.ldc_bindless(6, 4, rb=255, off=0, pred=0),
+            self.ldc_bindless(7, 4, rb=255, off=4, pred=0),
+            self.ldc_bindless(8, 4, rb=255, off=8, pred=8),
+            self.ldc_bindless(10, 4, rb=255, off=12, pred=8),
+            sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertIn('int dmsh_raw_base(', msl)
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(len(re.findall(r'\bdmsh_raw_base\(', main)), 1, main)
+        # Hoisted dmsh_raw_base precedes the first guarded branch
+        self.assertLess(main.index('dmsh_raw_base('), main.index('if ('), main)
+        self.assertIsNone(HELPER.search(msl))
+        self.assertIsNone(HELPER2.search(msl))
+        # Generated Metal must compile cleanly (proves SSA dominance of all hoisted operands)
+        if shutil.which('xcrun') and sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as w:
+                w = Path(w)
+                (w / 'k.metal').write_text(raw_cache_by_value(raw_noinline(msl)))
+                r = subprocess.run(MAC_METAL + [str(w / 'k.metal'), '-o', str(w / 'k.air')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+
+    def test_two_sibling_blocks_do_not_speculatively_hoist(self):
+        # Two sibling guarded loads (only 2 distinct blocks, < 3 threshold) stay unhoisted.
+        isetp_p0 = (0x000fe20003f06070, 0x000000200200780c)   # ISETP.GE P0, R2, 0x20
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(2), isetp_p0,
+            self.ldc_bindless(6, 4, rb=255, off=0, pred=0),
+            self.ldc_bindless(8, 4, rb=255, off=8, pred=8),
+            sts(6, 0), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertNotIn('dmsh_raw_base(', msl)
+
+    def test_unmasked_64bit_shift_does_not_alias_bindless_handle(self):
+        # Two bindless-CB loads (49-bit & 0x1ffff) plus an unmasked 64-bit shift-by-4 LDG sharing (UR4, UR5) must not coalesce together:
+        # TryMatchBindlessHandleBase requires & 0x1ffff so upper bits of an unmasked 64-bit pointer are never dropped (or bindless size bits kept).
+        ldg_r10 = (LDG_PT[0], (LDG_PT[1] & ~(0xff << 16) & ~(0xff << 24) & ~(0xffffff << 40)) | (12 << 16) | (10 << 24))
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            self.mov_from_ur(4, 4), self.mov_from_ur(5, 5),
+            self.lea_shl4(10, 4, rb=255, rc=255, high=False),
+            self.lea_shl4(11, 4, rb=255, rc=5, high=True),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            ldg_r10,
+            sts(6, 0), sts(7, 4), sts(12, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        self.assertNotIn('dmsh_raw_base(', msl)
+
+    def test_rw_shader_preserves_two_slot_pool_tracking(self):
+        # Mixing coalesced bindless-CB loads with an untraced raw atomic write preserves the 12-word (2-entry RW) cache in dmsh_raw_base.
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            s2r_tid(9), s2r_tid(5),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            ATOMG_INC,
+            sts(6, 0), sts(7, 4), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000)
+        bm = re.search(r'(?m)^int dmsh_raw_base\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+' + CACHE12 + r',', msl)
+        self.assertTrue(bm, msl[:4000])
+        self.assertTrue(RW_ATOM_HELPER2.search(msl), msl[:4000])
+
+    def test_mesh_stage_guard_skips_bindless_coalescing(self):
+        # Native Ampere task/mesh stages (stage_memory != null) skip raw load coalescing (#3524).
+        code = (
+            self.s2ur(4, 0x21), self.s2ur(5, 0x22),
+            self.ldc_bindless(6, 4, rb=255, off=0),
+            self.ldc_bindless(7, 4, rb=255, off=4),
+            self.ldc_bindless(8, 4, rb=255, off=8),
+            sts(6, 0), sts(7, 4), sts(8, 8),
+        )
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000, stage_memory=[0, 0, 0, 0, 0])
+        self.assertNotIn('dmsh_raw_base(', msl)
+
+
+class RawCacheByValue(unittest.TestCase):
+    """raw_cache_by_value copies 10/12-word 2-entry raw cache refs to locals on helper entry and writes them back before every return/exit (#3524)."""
+    def test_rewrites_load_atomic_vector_void_and_skips_base_and_single_entry(self):
+        c10 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(10))
+        c12 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(12))
+        c5 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(5))
+        src = (
+            'static inline __attribute__((always_inline))\n'
+            'int dmsh_raw_find(thread const int& _1, thread const int& _2, const device _15& cp_s0)\n{\n    return 0;\n}\n'
+            f'static inline __attribute__((always_inline))\nint _10(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c10})\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    if (_3 != 0)\n    {\n        return 1;\n    }\n    return 0;\n}\n'
+            f'static inline __attribute__((always_inline))\nint _11(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c10}, thread spvUnsafeArray<uint, 3>& _90)\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    _90[0] = 0u;\n    return _3;\n}\n'
+            f'static inline __attribute__((always_inline))\nvoid _12(thread const int& _1, thread const int& _2, thread const int& _3, device _15& cp_s0, device _15& cp_s1, {c12})\n{{\n'
+            '    int _4 = dmsh_raw_find(_1, _2, cp_s0);\n    if (_4 == 0)\n    {\n        return;\n    }\n    cp_s1._m0[0] = uint(_3);\n}\n'
+            f'static inline __attribute__((always_inline))\nint _13(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c5})\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    return _3;\n}\n'
+            f'static inline __attribute__((always_inline))\nint dmsh_raw_base(thread const int& _1, thread const int& _2, thread const int& _3, const device _15& cp_s0, {c10}, thread uint& _70, thread uint& _71)\n{{\n'
+            '    int _4 = dmsh_raw_find(_1, _2, cp_s0);\n    return _4;\n}\n'
+        )
+        out = raw_cache_by_value(src)
+        self.assertEqual(raw_cache_by_value(out), out)   # idempotent
+        # 10-word scalar load: params renamed, locals initialized, writeback before both returns
+        b10 = out[out.index('int _10('):out.index('int _11(')]
+        self.assertIn('thread uint& p_20', b10)
+        self.assertIn('    uint _20 = p_20;\n', b10)
+        self.assertEqual(b10.count('p_20 = _20;'), 2)
+        # 10-word vector load: spvUnsafeArray ref untouched
+        b11 = out[out.index('int _11('):out.index('void _12(')]
+        self.assertIn('thread uint& p_38, thread spvUnsafeArray<uint, 3>& _90)', b11)
+        self.assertEqual(b11.count('p_20 = _20;'), 1)
+        # 12-word void store with 2 device buffers: writeback on both early return and fall-through exit
+        b12_start = out.index('void _12(')
+        b12 = out[b12_start:out.index('\n}\n', b12_start) + 2]
+        self.assertIn('thread uint& p_42)', b12)
+        self.assertEqual(b12.count('p_42 = _42;'), 2)
+        self.assertTrue(b12.endswith('p_42 = _42;\n}'))
+        # 5-word 1-entry helper and dmsh_raw_base stay untouched
+        self.assertIn('int _13(thread const int& _1, thread const int& _2, const device _15& cp_s0, thread uint& _20', out)
+        self.assertIn('int dmsh_raw_base(thread const int& _1, thread const int& _2, thread const int& _3, const device _15& cp_s0, thread uint& _20', out)
 
 
 if __name__ == '__main__':

@@ -5,11 +5,15 @@
 // Also nn::vi::QueryDisplayHdrStatus, QueryDisplayHdrPaperWhite, QueryDisplayBufferMaxResolution and ListDisplays (including DM_DISPLAY_RES)
 #define DM_TEST_VI_FRONT
 int front_display_pixels(int *w, int *h);
+int nvn_vrr_available(void);
+void nvn_vrr_set(int fps);
 #include "../../gfx/hle_vi.c"
 #include <assert.h>
 
 static uint64_t g_count, g_in, g_done, g_gns = 5000000000ull, g_hns = 9000000000ull;
-static int g_vsync_hz = 60, g_ounce = 0, g_opmode = 0, g_disp_w = 0, g_disp_h = 0;
+static int g_vsync_hz = 60, g_ounce = 0, g_opmode = 0, g_disp_w = 0, g_disp_h = 0, g_vrr_avail = 0, g_vrr_rate = -1;
+int nvn_vrr_available(void) { return g_vrr_avail; }
+void nvn_vrr_set(int fps) { g_vrr_rate = fps; }
 static double g_pt[64];   // presented time per ticket (seconds on the now_ns clock), 0 not yet, -1 dropped
 static int g_gd[64]; static uint64_t g_gde[64];   // mtl_gpu_done per GPU frame: state (-1 no record, 0 running, 1 done) and end time
 uint64_t dm_nvn_frame_count(void) { return g_count; }
@@ -205,7 +209,36 @@ int main(void) {
         assert(lim[1] == 2560 && lim[2] == 1440);
     }
     assert(h_vi_BufMaxRes(NULL, display) == RES_OK);
+    // dm_vi_docked_res (oe::GetDefaultDisplayResolution's TV, hle_oe.c): the same tier docked, none handheld
+    int rw = 0, rh = 0;
+    setenv("DM_DISPLAY_RES", "1440", 1); g_disp_w = 3840; g_disp_h = 2160;
+    assert(dm_vi_docked_res(&rw, &rh) && rw == 2560 && rh == 1440);
+    setenv("DM_DISPLAY_RES", "1080", 1); assert(dm_vi_docked_res(&rw, &rh) && rw == 1920 && rh == 1080);
+    unsetenv("DM_DISPLAY_RES"); assert(dm_vi_docked_res(&rw, &rh) && rw == 3840 && rh == 2160);
+    g_disp_w = g_disp_h = 0; assert(dm_vi_docked_res(&rw, &rh) && rw == 1920 && rh == 1080);
+    g_opmode = 0; rw = rh = 7; assert(!dm_vi_docked_res(&rw, &rh) && rw == 7 && rh == 7);
+    g_opmode = 1;
     unsetenv("DM_DISPLAY_RES");
-    puts("vi display resolution: handheld 1080p, docked auto tiers, DM_DISPLAY_RES override shared with Switch 2 ListDisplays, strict token check");
+    puts("vi display resolution: handheld 1080p, docked auto tiers, DM_DISPLAY_RES override shared with Switch 2 ListDisplays and oe::GetDefaultDisplayResolution, strict token check");
+
+    // --- VRR capability and extended swap interval ---
+    uint8_t vrr_on = 9;
+    g_vrr_avail = 0; g_vrr_rate = -1;
+    assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 0);
+    assert(h_vi_ExtSwap(NULL, 1, 50) == RES_OK && g_vrr_rate == 0);   // unavailable: cleared/ignored
+    g_vrr_avail = 1;
+    assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 1);
+    assert(h_vi_VrrSupported(NULL, display) == RES_OK);
+    assert(h_vi_ExtSwap(NULL, 1, 52) == RES_OK && g_vrr_rate == 52);
+    assert(h_vi_ExtSwap(NULL, 2, 52) == RES_OK && g_vrr_rate == 0);   // unknown first argument
+    assert(h_vi_ExtSwap(NULL, 1, 0) == RES_OK && g_vrr_rate == 0);    // out-of-range rate
+    assert(h_vi_ExtSwap(NULL, 1, 121) == RES_OK && g_vrr_rate == 0);  // above 120
+    assert(h_vi_ExtSwap(NULL, 1, 48) == RES_OK && g_vrr_rate == 48);
+    assert(h_vi_SetVrr(display, 1) == RES_OK && g_vrr_rate == 48);    // capability on keeps active rate
+    assert(h_vi_SetVrr(display, 0) == RES_OK && g_vrr_rate == 0);     // capability off clears rate
+    assert(h_vi_ExtSwap(NULL, 1, 44) == RES_OK && g_vrr_rate == 44);
+    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0);     // explicit clear
+    g_vrr_avail = 0;
+    puts("vi VRR: QueryDisplayVrrSupported, SetDisplayVrrCapability, SetLayerExtendedSwapInterval and ClearLayerExtendedSwapInterval");
     return 0;
 }

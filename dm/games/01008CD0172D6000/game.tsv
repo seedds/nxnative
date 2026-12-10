@@ -1,0 +1,43 @@
+# DREDGE 1.5.3 (Switch), Unity 2021.3.5f1 IL2CPP, SDK 14.3.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01008CD0172D6000
+program_id	01008CD0172D6000
+
+# ---- App ----
+name	DREDGE
+ipa	Dredge.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v786432	1.5.3	main=f716d367a6d7f5ba674ac0fa4f7194f5	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v786432
+shader_versions	v786432
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/gameaudio_assets_all_51233b22c16aa5f18b2909e1b2b301c8.bundle
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity takes its memory through address regions.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The compact iPhone address space needs room for Unity's later regions. Its SDK allocator
+# reserved 3.14 GiB and the opening crashed while allocating scene data on that layout.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	DREDGE shaders
+# Unity sets the NVN near plane to 0. The offline pipeline bases use the same depth mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The Unity internal-call matcher supplies targetFrameRate and vSyncCount to the host.
+fps_target	60

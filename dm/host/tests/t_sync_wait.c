@@ -328,6 +328,23 @@ static void clock_freeze_wait(void) {
     assert(!pthread_join(th, NULL));   // the applet gate reopens even while background keeps the clock frozen
     assert(atomic_load(&applet.done));
     guest_clock_freeze_for(1, 0);
+
+    // DM_CLOCK_MAC_FOCUS parks non-host-work clock reads and SVC/spin-wait gates alike, while host work still drains.
+    guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 1);
+    dm_host_work++;
+    guest_clock_read_wait();
+    guest_applet_wait();
+    dm_host_work--;
+    cw_arg_t focus_clock = {0}, focus_svc = {.applet = 1};
+    pthread_t th_clock, th_svc;
+    assert(!pthread_create(&th_clock, NULL, cw_reader, &focus_clock));
+    assert(!pthread_create(&th_svc, NULL, cw_reader, &focus_svc));
+    while (!atomic_load(&focus_clock.entered) || !atomic_load(&focus_svc.entered)) sched_yield();
+    usleep(15000);
+    assert(!atomic_load(&focus_clock.done) && !atomic_load(&focus_svc.done));
+    guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 0);
+    assert(!pthread_join(th_clock, NULL) && !pthread_join(th_svc, NULL));
+    assert(atomic_load(&focus_clock.done) && atomic_load(&focus_svc.done));
 }
 int main(int argc, char **argv) {
     alarm(10);

@@ -199,18 +199,29 @@ class Compute2021Tests(unittest.TestCase):
                 self.assertEqual(reader.p, size)
 
 
-def compute_6000_3():
+def compute_6000_3(*, nvn2=False):
     # Wire fixture written from the 6000.3 release dumps: 2022.3's unique variants and variant indices,
     # each resource with a resource type after its texture dimension.
-    code = shader_split.CS_MAGIC + bytes(60)
-    control = bytearray(0x880)
-    control[:4] = shader_split.CTL_MAGIC
-    struct.pack_into('<I', control, 0x20, len(control))
-    struct.pack_into('<I', control, 0x704, len(code))
-    struct.pack_into('<III', control, 0x748, 8, 8, 1)
-    header = [0] * 6 + [-1] * 6 + [0] * 12
-    header[11], header[17], header[23] = 0, len(control), len(code)
-    program = struct.pack('<24i', *header) + control + code
+    if nvn2:
+        code = bytes(0x100)
+        control = bytearray(0xe0)
+        struct.pack_into('<4sI', control, 0, shader_split.CTL_MAGIC, 0xc9)
+        struct.pack_into('<I', control, 0x30, len(control))
+        struct.pack_into('<I', control, 0x44, len(code))
+        control[0x56] = 5
+        header = [-1] * 36 + [0]
+        header[5], header[14], header[23], header[32] = 0, 0, len(control), len(code)
+        program = struct.pack('<37i', *header) + control + code
+    else:
+        code = shader_split.CS_MAGIC + bytes(60)
+        control = bytearray(0x880)
+        control[:4] = shader_split.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        struct.pack_into('<I', control, 0x704, len(code))
+        struct.pack_into('<III', control, 0x748, 8, 8, 1)
+        header = [0] * 6 + [-1] * 6 + [0] * 12
+        header[11], header[17], header[23] = 0, len(control), len(code)
+        program = struct.pack('<24i', *header) + control + code
     resource = string('_Source') + string('_Source') + struct.pack('<iiii', 0, -1, 2, 5)
     kernel = (struct.pack('<iI', 1, 0)                       # cbVariantIndices
               + struct.pack('<i', 0)                         # cbs
@@ -234,6 +245,13 @@ def compute_6000_3():
 
 
 class Unity6000_3Tests(unittest.TestCase):
+    def test_switch2_compute_program_reaches_shader_split(self):
+        data, type_hash, control, code = compute_6000_3(nvn2=True)
+        trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            shaders = shader_split.unity_compute(data, 'fixture', trees)
+        self.assertEqual(shaders, [('fixture#VrsTexture#TextureCopy.0', 'cs', control, code)])
+
     def test_stripped_compute_resource_type_reaches_shader_split(self):
         data, type_hash, control, code = compute_6000_3()
         trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}

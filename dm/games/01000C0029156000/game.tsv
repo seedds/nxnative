@@ -1,0 +1,39 @@
+# Dicevaders 1.0.1, Unity 6000.3.10f1 IL2CPP, Nintendo SDK 21.4.0, NVN.
+
+# ---- Identity ----
+title_id	01000C0029156000
+program_id	01000C0029156000
+
+# ---- App ----
+name	Dicevaders
+ipa	Dicevaders.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=5cda94cff0c280cbef10077f2c832cf5	subsdk0=d1770b1cd0a7973d003e8db801800d79	sdk=cff2680fe74cb7d8d13b525730d1a7fd
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bank:.bundle:.dat:.ress:.usym:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. Unity maps its memory through SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Dicevaders shaders
+
+# Offline pipeline bases use the near-zero depth mode chosen by the game at NVN initialization.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher finds the engine's frame settings and NVN vblank wait.
+fps_target	60

@@ -1,0 +1,39 @@
+# Dispatch 1.0.19657, Unreal Engine 4.27, Nintendo SDK 20.5.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01008BA02525A000
+program_id	01008BA02525A000
+
+# ---- App ----
+name	Dispatch
+ipa	Dispatch.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v720896	1.0.19657	main=ddf60d47bee8a51be9cf615b658196c3	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Dispatch/Content/Paks/pakchunk17-Switch.pak
+zip_store	.bank:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The existing Unreal allocator and region matchers fit startup within this alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 80 MiB of system resource.
+sys_resource	0x5000000
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Dispatch shaders
+
+# ---- Graphics ----
+# The game sets near zero at startup. Prebuild pipelines with the same mode.
+depth_mode	zero

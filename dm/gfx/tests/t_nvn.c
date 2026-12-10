@@ -1,9 +1,16 @@
 // NVN null device unit tests: look up addresses from nvnBootstrapLoader the way the game does and go all the way to present; all expected values are hand-calculated, without calling the implementation under test.
 // For build and run see dm/gfx/tests/Makefile (make -C dm/gfx/tests).
+#include "game_profile.h"   // the profile's macros first: as t_link_ticks.m, the tests decide whether the game was checked at 120
+#undef DM_GAME_FPS_MAX
+static int test_fps_max = 120;
+#define DM_GAME_FPS_MAX test_fps_max
 #include "../nvn/hle_nvn.c"
 #include "../tex/nvn_deswizzle.h"
 #include <time.h>
 void *front_metal_layer(void) { return NULL; }   // no window in unit tests: present only counts
+static int g_test_screen_hz, g_test_screen_vrr;
+int front_screen_max_fps(void) { return g_test_screen_hz; }
+int front_screen_variable_refresh(void) { return g_test_screen_vrr; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // no guest modules in unit tests
 module_t *g_mod; int g_nmod;                            // host symbols that crash.c depends on
 void svc_thread_dump(void) {}
@@ -392,6 +399,73 @@ int main(void) {
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
+    // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
+    // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
+    // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.
+    { win_t w={.interval=2};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      unsetenv("DM_VRR");unsetenv("DM_PRESENT_LINK");g_test_screen_hz=120;g_test_screen_vrr=1;
+      EXPECT("VRR default off even on 120 Hz VRR screen",0,nvn_vrr_available());
+      setenv("DM_VRR","0",1);
+      EXPECT("DM_VRR=0: off",0,nvn_vrr_available());
+      setenv("DM_VRR","off",1);
+      EXPECT("DM_VRR=off: off",0,nvn_vrr_available());
+      setenv("DM_VRR","1",1);
+      EXPECT("DM_VRR=1 on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_vrr=0;
+      EXPECT("DM_VRR=1 on fixed 120 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=144;
+      EXPECT("DM_VRR=1 on fixed 144 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_vrr=1;g_test_screen_hz=60;
+      EXPECT("DM_VRR=1 on 60 Hz VRR screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=120;setenv("DM_PRESENT_LINK","1",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=1: not available",0,nvn_vrr_available());
+      setenv("DM_PRESENT_LINK","2",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=2: available",1,nvn_vrr_available());
+      unsetenv("DM_PRESENT_LINK");setenv("DM_VRR","auto",1);
+      EXPECT("DM_VRR=auto on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_hz=60;g_test_screen_vrr=0;setenv("DM_VRR","force",1);
+      EXPECT("DM_VRR=force without VRR screen: available",1,nvn_vrr_available());
+      present_period(&w);g_itv2_since=(now_ns()-2000000000ull)|1;
+      EXPECT("interval 2 held a second before VRR: 30 Hz link",30,nvn_game_fps());
+      nvn_vrr_set(45);
+      EXPECT("VRR 45: active rate",45,nvn_vrr_fps());
+      EXPECT("VRR 45: period ns",22222222,present_period(&w));
+      EXPECT("VRR 45: one vsync, interval 2 not held",1,present_itv(&w));
+      EXPECT("VRR 45: no 30 Hz link",60,nvn_game_fps());
+      EXPECT("VRR 45: link target Hz for ready/wait",45,link_target_hz());
+      w.interval=0;
+      EXPECT("VRR 45 with interval 0: still paced",0,present_unpaced(&w));
+      w.interval=2;
+      nvn_vrr_set(40);
+      EXPECT("VRR 40: period ns",25000000,present_period(&w));
+      g_hold_ring[3]=1;g_hold_ring[4]=1;g_vrr_ms_ring[3]=25.0;g_vrr_ms_ring[4]=25.0;
+      EXPECT("VRR 40: pres_expect_ms is 25 ms",25,(int)(pres_expect_ms(4)+0.5));
+      g_vrr_ms_ring[3]=0;g_vrr_ms_ring[4]=0;
+      nvn_vrr_set(60);
+      EXPECT("VRR 60: period ns",16666666,present_period(&w));
+      nvn_vrr_set(500);
+      EXPECT("VRR above 120 clamped to 120",8333333,present_period(&w));
+      setenv("DM_VRR","1",1);g_test_screen_vrr=0;g_test_screen_hz=120;
+      EXPECT("losing VRR screen deactivates active rate",0,nvn_vrr_fps());
+      EXPECT("losing VRR screen restores interval 2",2,present_itv(&w));
+      setenv("DM_VRR","force",1);nvn_vrr_set(0);
+      EXPECT("VRR cleared: interval 2 again",2,present_itv(&w));
+      EXPECT("VRR cleared: interval 2 period",33333333,present_period(&w));
+      EXPECT("VRR cleared: link_target_hz is 0",0,link_target_hz());
+      // Precedence: frame step page, engine present cap, and elapsed-time pacing suppress VRR
+      nvn_vrr_set(45);
+      _Alignas(8) uint8_t state[64]={0};float cap=60;memcpy(state,&cap,4);dm_fps_state=state;
+      EXPECT("frame step page: no VRR",0,nvn_vrr_available());
+      EXPECT("frame step page: own period, not VRR rate",16666666,present_period(&w));
+      dm_fps_state=NULL;setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
+      EXPECT("engine 30 cap: no VRR",0,nvn_vrr_available());
+      EXPECT("engine 30 cap: 30 fps period, not VRR rate",33333333,present_period(&w));
+      setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;atomic_store(&g_variable_due,1);
+      EXPECT("elapsed-time pacing: no VRR",0,nvn_vrr_available());
+      atomic_store(&g_variable_due,0);nvn_vrr_set(0);
+      unsetenv("DM_VRR");unsetenv("DM_FPS_TARGET");unsetenv("DM_PRESENT_LINK");
+      g_test_screen_hz=0;g_test_screen_vrr=0;g_present_cap=-1;nvn_present_config(0,0);
+    }
     // No frame step page and no engine limiter the host writes (a main the profile's
     // stubs or limiter rows do not know): nothing makes the game follow the cap, so
     // presentation keeps the game's own interval (Tears of the Kingdom 1.4.2 at 2x).
@@ -401,6 +475,9 @@ int main(void) {
       EXPECT("no limiter: the game's present interval stays",2,present_itv(&w));
       setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;w.interval=1;
       EXPECT("no limiter: the 30 cap is not applied",1,present_itv(&w));
+      setenv("DM_FPS_TARGET","120",1);g_present_cap=-1;g_fps_high=-1;
+      EXPECT("no limiter, game mode: a target of 120 is not this game's",0,fps_high());
+      EXPECT("no limiter, game mode: 120 applies no cap",0,fps_present_cap());
       _Alignas(8) uint8_t state[64]={0};float cap=60;memcpy(state,&cap,4);dm_fps_state=state;
       EXPECT("a frame step page needs no limiter",60,fps_present_cap());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;g_engine_stub=1;nvn_present_config(0,0);
@@ -417,6 +494,23 @@ int main(void) {
       EXPECT("display mode, no limiter: 30 Hz display-link target",30,nvn_game_fps());
       setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
       EXPECT("display mode, no limiter, no cap: one frame per tick",1,present_itv(&w));
+      // A game checked at 120 whose present interval is its only limit (TowerFall): the 120 fps mode needs no limiter to write, its holds are the frame step's ticks of 1/120 s
+      setenv("DM_FPS_TARGET","120",1);g_present_cap=-1;g_fps_high=-1;nvn_present_config(120,1);
+      EXPECT("display mode, no limiter: a target of 120 takes the 120 fps mode",1,fps_high());
+      atomic_store(&g_high_cap,120);atomic_store(&g_fs_k,1);
+      EXPECT("display mode, no limiter: the 120 cap is the screen's",120,fps_present_cap());
+      EXPECT("display mode, no limiter: hold 1 is one tick of 1/120 s",1,present_itv(&w));
+      EXPECT("display mode, no limiter: period ns",8333333,present_period(&w));
+      EXPECT("display mode, no limiter: 120 Hz display-link target",120,nvn_game_fps());
+      EXPECT("display mode, no limiter, at 120: the game reads back 1",1,window_interval(&w));
+      atomic_store(&g_fs_k,2);
+      EXPECT("display mode, no limiter: hold 2 is two ticks",2,present_itv(&w));
+      EXPECT("display mode, no limiter, hold 2 (60 fps): the game reads back 1 vsync",1,window_interval(&w));
+      atomic_store(&g_high_cap,60);
+      EXPECT("display mode, no limiter: a screen below 120 Hz caps at 60",60,fps_present_cap());
+      EXPECT("display mode, no limiter: 60 Hz display-link target",60,nvn_game_fps());
+      EXPECT("display mode, no limiter, capped to 60: the game reads back 1 vsync",1,window_interval(&w));
+      atomic_store(&g_fs_k,0);g_fps_high=-1;
       nvn_present_config(-1,0);setenv("DM_PRESENT_INTERVAL","display",1);setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
       EXPECT("the cap asked for before the window's first interval: display mode from the environment",30,fps_present_cap());
       unsetenv("DM_PRESENT_INTERVAL");unsetenv("DM_FPS_TARGET");g_present_cap=-1;g_engine_stub=1;nvn_present_config(0,0);
@@ -456,6 +550,46 @@ int main(void) {
       EXPECT("fstep settle: event after acquire lands on frame 6", 3, g_fs.stalls);
       dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       atomic_store(&g_test_focus_in, 0); g_fs_start = g_fs_wait = 0;
+    }
+    {
+        _Alignas(8) uint8_t state[FSTEP_LATCHED_OFF + sizeof(float)] = {0};
+        win_t w = {.interval = 2};
+        uint64_t start = now_ns();
+        nvn_fstep_target_put(state, 60);
+        dm_fps_state = state; dm_fps_variable = 1;
+        g_fs_start = start;
+        fstep_tick(&w, 60);
+        EXPECT("variable: first ratio is one nominal frame", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        unsigned ticks = 0;
+        for (int i = 1; i <= 40; ++i) {
+            g_fs_start = start + i * 18700000ull;
+            fstep_tick(&w, 60);
+            uint64_t pair = __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE);
+            ticks += (unsigned)(pair >> 32);
+        }
+        EXPECT("variable: packed steps conserve 44.88 vsyncs over 40 frames", 45, ticks);
+        EXPECT("variable: 18.7 ms frames retain their fractional step", 561, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        EXPECT("variable: no integer 30 fps hold", 16666666, present_period(&w));
+        uint64_t due = atomic_load(&g_variable_due);
+        EXPECT("variable: deadline uses the frame start", start + 40 * 18700000ull + 16666666ull, due);
+        EXPECT("variable: early acquire poll is not ready", 0, acq_pace_ready(&w, 0));
+        int waited = 0;
+        EXPECT("variable: timeout retains outstanding acquire", 0, acq_pace_do(&w, 0, 0, now_ns(), &waited));
+        EXPECT("variable: polling does not advance the deadline", due, atomic_load(&g_variable_due));
+        g_fs_start = due + 2000000; g_fs_timer_slip = 2000000; fstep_tick(&w, 60);
+        EXPECT("variable: a 2 ms timer overshoot does not shift the following deadline", due + 16666666, atomic_load(&g_variable_due));
+        g_fs_start = due + 36000000; g_fs_timer_slip = 19000000; fstep_tick(&w, 60);
+        EXPECT("variable: missing a period starts a fresh timer", due + 36000000 + 16666666, atomic_load(&g_variable_due));
+        state[0x24] = 2; fstep_tick(&w, 60);
+        EXPECT("variable: game override takes the integer path", 0, atomic_load(&g_variable_due));
+        EXPECT("variable: fixed step clears both published clocks", 0, __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE));
+        state[0x24] = 0; state[4] = 1; fstep_tick(&w, 60);
+        EXPECT("variable: a 60-picture movie keeps its own clock", 0, atomic_load(&g_variable_due));
+        state[4] = 0; fstep_tick(&w, 60);
+        EXPECT("variable: normal play resumes without catch-up", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        fstep_tick(&w, 30);
+        EXPECT("variable: a thermal or movie cap keeps integer pacing", 0, atomic_load(&g_variable_due));
+        dm_fps_state = NULL; dm_fps_variable = 0; atomic_store(&g_fs_k, 0);
     }
     crash_install();   // the same SIGSEGV / SIGBUS handling as production (the page-fault hook is dispatched from within it)
     // 1. Bootstrap address lookup: bootstrap gets GetProcAddress, then uses it to get all the names
@@ -2105,10 +2239,16 @@ int main(void) {
         P(nvnMemoryPoolFinalize)(&mp);
     }
 
-    {   // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting.
-        enum { LEVEL0_BYTES = 2048, LEVEL1_BYTES = 512, UPLOAD_BYTES = LEVEL0_BYTES + LEVEL1_BYTES };
-        static uint8_t storage[16384] __attribute__((aligned(16384)));
-        static uint8_t transfer[16384] __attribute__((aligned(16384)));
+    // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting. STORM 4 does the same with its uncompressed BGR565 character maps.
+    for (int fi = 0; fi < 2; fi++) {
+        static const struct { NVNformat format; size_t level0, level1; const char *what; } F[] = {
+            {NVN_FORMAT_RGBA_DXT1, 2048, 512, "a truncated BC1 texture retains the uploads to its first two mips"},
+            {NVN_FORMAT_BGR565, 8192, 2048, "a truncated BGR565 texture retains the uploads to its first two mips"},
+        };
+        const size_t LEVEL0_BYTES = F[fi].level0, UPLOAD_BYTES = F[fi].level0 + F[fi].level1;
+        static uint8_t storage[32768] __attribute__((aligned(16384)));
+        static uint8_t transfer[32768] __attribute__((aligned(16384)));
+        memset(transfer, 0, sizeof transfer);
         NVNmemoryPoolBuilder pb;
         NVNmemoryPool texture_pool, transfer_pool;
         P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
@@ -2120,20 +2260,20 @@ int main(void) {
         NVNtextureBuilder tb;
         NVNtexture t = {0};
         P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
-        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA_DXT1);
+        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, F[fi].format);
         P(nvnTextureBuilderSetStorage)(&tb, &texture_pool, 0); P(nvnTextureBuilderSetLevels)(&tb, 4);
         P(nvnTextureInitialize)(&t, &tb);
         NVNtextureView mip;
         NVNcopyRegion region0 = {0, 0, 0, 64, 64, 1}, region1 = {0, 0, 0, 32, 32, 1};
         P(nvnTextureViewSetDefaults)(&mip); P(nvnTextureViewSetLevels)(&mip, 1, 1);
-        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 8192;
+        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 16384;
         STORE_RUN(P(nvnCommandBufferCopyBufferToTexture)(&cb, src, &t, NULL, &region0, 0);
                   P(nvnCommandBufferCopyBufferToTexture)(&cb, src + LEVEL0_BYTES, &t, &mip, &region1, 0);
                   P(nvnTextureBuilderSetLevels)(&tb, 2);
                   P(nvnTextureInitialize)(&t, &tb));
         STORE_RUN(P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, NULL, &region0, dst, 0);
                   P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, &mip, &region1, dst + LEVEL0_BYTES, 0));
-        EXPECT("a truncated BC1 texture retains the uploads to its first two mips", 0, memcmp(transfer, transfer + 8192, UPLOAD_BYTES) != 0);
+        EXPECT(F[fi].what, 0, memcmp(transfer, transfer + 16384, UPLOAD_BYTES) != 0);
         P(nvnTextureFinalize)(&t);
         P(nvnMemoryPoolFinalize)(&texture_pool);
         P(nvnMemoryPoolFinalize)(&transfer_pool);
@@ -2330,6 +2470,20 @@ int main(void) {
         EXPECT("1,048,576 R32 elements: 64 rows", 1, nvn_tbuf_rows(1048576, 4, 64, &w, &h, &row) && w == 16384 && h == 64 && row == 65536);
         EXPECT("no elements: no rows", 0, nvn_tbuf_rows(0, 4, 64, &w, &h, &row));
         EXPECT("several rows whose alignment would break the wrapped address: refused", 0, nvn_tbuf_rows(20000, 4, 3, &w, &h, &row));
+    }
+
+    // 9. DM_SLOWFRAME parsing (slow_on): unset, empty, 0 and off keep it disabled; 1 and on enable it
+    {
+        const char *prev = getenv("DM_SLOWFRAME");
+        char saved[64]; int had = prev != NULL; if (had) strlcpy(saved, prev, sizeof saved);
+        unsetenv("DM_SLOWFRAME"); g_slow = -1; EXPECT("DM_SLOWFRAME unset is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "", 1); g_slow = -1; EXPECT("DM_SLOWFRAME empty is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "0", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=0 is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "off", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=off is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "1", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=1 is on", 1, slow_on());
+        setenv("DM_SLOWFRAME", "on", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=on is on", 1, slow_on());
+        if (had) setenv("DM_SLOWFRAME", saved, 1); else unsetenv("DM_SLOWFRAME");
+        g_slow = -1;
     }
 
     printf("== %d checks, %d failed ==\n", g_n, g_fail);

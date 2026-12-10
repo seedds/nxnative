@@ -24,8 +24,37 @@ static void plane_io(id<MTLTexture> t, int stencil, int to_tex, void *bytes) {
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
     if (!to_tex) memcpy(bytes, b.contents, W * H * bpp);
 }
+static int stencil_reads(id<MTLComputePipelineState> pso, id<MTLTexture> view,
+                         const uint8_t stencil[W * H], int swizzled) {
+    if (!view || view.pixelFormat != MTLPixelFormatX32_Stencil8) return 0;
+    id<MTLBuffer> out = [g_dev newBufferWithLength:W * H * 4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso];
+    [e setTexture:view atIndex:0];
+    [e setBuffer:out offset:0 atIndex:0];
+    [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(W, H, 1)];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+    const uint32_t *pixels = out.contents;
+    for (int i = 0; i < W * H; i++) {
+        const uint32_t expected[] = {stencil[i], swizzled ? 0 : stencil[i], stencil[i], swizzled ? 1 : stencil[i]};
+        if (memcmp(pixels + 4 * i, expected, sizeof expected)) return 0;
+    }
+    return 1;
+}
 int main(void) { @autoreleasepool {
     mtl_init();
+    // Match the format's integer type for Metal API validation.
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void read_stencil(texture2d<uint, access::read> stencil [[texture(0)]], "
+        "device uint4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {"
+        "out[p.y * stencil.get_width() + p.x] = stencil.read(p); }";
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLFunction> function = [lib newFunctionWithName:@"read_stencil"];
+    id<MTLComputePipelineState> pso = function ? [g_dev newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pso) { fprintf(stderr, "stencil read shader: %s\n", error ? error.localizedDescription.UTF8String : "missing read_stencil function"); return 1; }
     const int formats[] = {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F_STENCIL8};
     for (int i = 0; i < 2; i++) {
         tex_t s = {.magic=MAGIC('T','E','X',0), .serial=99501u + 4 * i};
@@ -52,11 +81,21 @@ int main(void) { @autoreleasepool {
 
         // A stencil-mode view, and the texture built in stencil mode, are X32_Stencil8 views of the depth-stencil storage itself (no upgraded copy)
         view_t v = {.set_dsmode=1, .dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL};
-        mtl_reg_tex(800 + 2 * i, &s, &v); mtl_reg_tex(801 + 2 * i, &sb, NULL);
-        os_unfair_lock_lock(&g_rmu); id<MTLTexture> sv = tex_by_id(800 + 2 * i), bv = tex_by_id(801 + 2 * i); os_unfair_lock_unlock(&g_rmu);
+        int tid = 800 + 3 * i;
+        mtl_reg_tex(tid, &s, &v); mtl_reg_tex(tid + 1, &sb, NULL);
+        v.set_swizzle = 1;
+        v.swz[0] = MTLTextureSwizzleBlue; v.swz[1] = MTLTextureSwizzleZero;
+        v.swz[2] = MTLTextureSwizzleAlpha; v.swz[3] = MTLTextureSwizzleOne;
+        mtl_reg_tex(tid + 2, &s, &v);
+        os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> sv = tex_by_id(tid), bv = tex_by_id(tid + 1), cv = tex_by_id(tid + 2);
+        os_unfair_lock_unlock(&g_rmu);
         CHECK(sv.pixelFormat == MTLPixelFormatX32_Stencil8 && sv.parentTexture == base, "a stencil-mode view reads the stencil of the texture's own storage");
         CHECK(bv.pixelFormat == MTLPixelFormatX32_Stencil8 && bv.parentTexture == base, "a texture built in stencil mode reads the stencil of the same storage");
         CHECK(tex_get(s.serial) == base, "the depth-stencil texture is not replaced");
+        CHECK(stencil_reads(pso, sv, st, 0), "a stencil-mode view reads stencil on all four channels");
+        CHECK(stencil_reads(pso, bv, st, 0), "a texture built in stencil mode reads stencil on all four channels");
+        CHECK(stencil_reads(pso, cv, st, 1), "the stencil swizzle keeps explicit zero and one");
 
         // The depth-stencil copy draw reads the source's stencil through its own X32_Stencil8 view and writes it with the depth
         // A registered source can already be a view, including nonzero mip and

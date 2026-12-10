@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, B, LDRX, MOVX, NOP, STRX
+from nso_asm import ADRP, ADDI, B, BR, LDRX, MOVX, NOP, STRX
 import ue_malloc
 
 RET = 0xd65f03c0
@@ -122,6 +122,41 @@ class FindTest(unittest.TestCase):
         self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA)[3])   # without the BSS the destination is out of bounds
         put(img, CTOR + 32, ADDI(8, 8, (allocator & 0xfff) + 8))
         self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3])
+
+    def test_devirtualized_tls_callbacks_are_detected(self):
+        img = image(slot=26, relocated=True)
+        obj, got_tls = 0xb100, 0xb200
+        plt_tls, cb_alloc, cb_free = 0x3000, 0x2200, 0x2240
+        malloc_ext, free_ext = 0x4000, 0x4100
+        # Populate MOD0 DT_SYMTAB / DT_STRTAB / DT_JMPREL / DT_PLTRELSZ for SetMemoryAllocatorForThreadLocal
+        strtab, symtab, jmprel = 0x8400, 0x8600, 0x8800
+        name = ue_malloc.TLS_SET_ALLOC.encode('ascii') + b'\0'
+        img[strtab + 1:strtab + 1 + len(name)] = name
+        struct.pack_into('<I', img, symtab + 24, 1)   # sym 1 -> st_name = 1
+        struct.pack_into('<QQq', img, jmprel, got_tls, (1 << 32) | 1026, 0)
+        dyn = 0xb800
+        # Append tags after existing DT_RELA (0, 1) before terminator
+        for k, (tag, v) in enumerate(((5, strtab), (6, symtab), (23, jmprel), (2, 24), (0, 0)), start=2):
+            struct.pack_into('<qQ', img, dyn + 16 * k, tag, v)
+        # PLT stub at plt_tls: adrp x16, got_tls; ldr x17, [x16, #lo]; add x16, x16, #lo; br x17
+        put(img, plt_tls, ADRP(16, plt_tls, got_tls), LDRX(17, 16, (got_tls & 0xfff) // 8),
+            ADDI(16, 16, got_tls & 0xfff), BR(17))
+        # Caller: load static obj into x0, bl CTOR, load cb_alloc/cb_free with adr, b plt_tls
+        def adr(rd, pc, to):
+            imm = to - pc
+            return 0x10000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        put(img, CALLER - 8, ADRP(0, CALLER - 8, obj), ADDI(0, 0, obj & 0xfff),
+            NOP, bl(CALLER + 4, CTOR),
+            adr(0, CALLER + 8, cb_alloc), adr(1, CALLER + 12, cb_free), B(CALLER + 16, plt_tls))
+        # Devirtualized callbacks tail-calling malloc_ext / free_ext on obj
+        put(img, cb_alloc, ADRP(0, cb_alloc, obj), ADDI(0, 0, obj & 0xfff), B(cb_alloc + 8, malloc_ext))
+        put(img, cb_free, ADRP(0, cb_free, obj), ADDI(0, 0, obj & 0xfff), B(cb_free + 8, free_ext))
+        tls = ue_malloc.tls_virtual_calls(bytes(img), TEXT, (CALLER + 4,), 26)
+        self.assertEqual(tls, ((cb_alloc + 8, 6), (cb_free + 8, 10)))
+        # Virtual dispatch (br x8) needs no rewrite
+        put(img, cb_alloc + 8, BR(8))
+        tls2 = ue_malloc.tls_virtual_calls(bytes(img), TEXT, (CALLER + 4,), 26)
+        self.assertEqual(tls2, ((cb_free + 8, 10),))
 
 
 if __name__ == '__main__':

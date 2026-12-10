@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Application>
+  <params>
+    <param name="fps">60</param>
+  </params>
+</Application>

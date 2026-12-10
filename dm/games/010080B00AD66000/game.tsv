@@ -1,0 +1,30 @@
+# Undertale 1.11 (Switch), GameMaker, Nintendo SDK 4.5.0, OpenGL ES through EGL.
+# Format: see dm/games/README.md
+
+title_id	010080B00AD66000
+program_id	010080B00AD66000
+name	Undertale
+ipa	Undertale.ipa
+app_category	public.app-category.games
+
+build	v131072	1.11	main=24db41fcd513d080b4a3bfe4a0e46cf3	subsdk1=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v131072
+shader_versions	v131072
+
+# The 60 fps mode also doubles the speed of frame-based game logic. Choose 30 for original timing.
+fps_target	60
+
+# The host supplies EGL and OpenGL ES. subsdk1 is NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.ogg:.win:.metallib
+
+# The NPDM declares no system resource. Startup uses 3.14 GiB of the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	Runtime GLSL captured on the Mac and translated by gl_shaders.py

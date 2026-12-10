@@ -38,19 +38,55 @@ static void expect_user(const char *path, const char *s) {
     assert(h_fs_ReadFile(&got, h, 0, out, sizeof out - 1) == RES_OK); h_fs_CloseFile(h);
     assert(got == strlen(s) && !strcmp(out, s));
 }
-static void child(const char *exe, const char *mode, const char *save) {
+static void child_user(const char *exe, const char *mode, const char *save, const char *dm_user) {
     pid_t pid = fork(); assert(pid >= 0);
-    if (!pid) { execl(exe, exe, mode, save, NULL); _exit(127); }
+    if (!pid) {
+        if (dm_user) setenv("DM_USER", dm_user, 1); else unsetenv("DM_USER");
+        execl(exe, exe, mode, save, NULL); _exit(127);
+    }
     int status; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+static void child(const char *exe, const char *mode, const char *save) { child_user(exe, mode, save, NULL); }
 int main(int argc, char **argv) {
     if (argc != 3) {
-        char root[] = "/private/tmp/t_account_save.XXXXXX", save[1024]; assert(mkdtemp(root));
+        char root[] = "/private/tmp/t_account_save.XXXXXX", save[1024], alt[1024]; assert(mkdtemp(root));
         snprintf(save, sizeof save, "%s/save", root);
+        snprintf(alt, sizeof alt, "%s/override_save", root);
         child(argv[0], "--seed", save); child(argv[0], "--restart", save); child(argv[0], "--restart", save);
-        assert(!rm_tree(root)); puts("t_account_save: OK (independent commits, failure isolation, two fresh boots)"); return 0;
+        child_user(argv[0], "--preselect2", save, "2");
+        child_user(argv[0], "--verify-isolation", save, NULL);
+        child_user(argv[0], "--override-store", alt, NULL);
+        child_user(argv[0], "--verify-isolation", save, NULL);
+        assert(!rm_tree(root)); puts("t_account_save: OK (independent commits, preselected DM_USER, DM_SAVE override isolation, two fresh boots)"); return 0;
     }
     setenv("DM_SAVE", argv[2], 1); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+    if (!strcmp(argv[1], "--preselect2")) {
+        UserHandle h; Uid uid;
+        assert(h_acc_OpenPre(&h) == RES_OK && h_acc_GetUserId(&uid, &h) == RES_OK && dm_uid_user(&uid) == 1);
+        assert(h_fs_MountSave("save", &uid) == RES_OK);
+        expect_user("save:/hero", "good-B");
+        assert(write_user("save:/hero", "preselect-B") == RES_OK && h_fs_Commit("save") == RES_OK);
+        h_acc_CloseUser(&h);
+        return 0;
+    }
+    if (!strcmp(argv[1], "--verify-isolation")) {
+        Uid u2 = user_uid(1);
+        assert(h_fs_MountSave("p1", &k_uid) == RES_OK && h_fs_MountSave("p2", &u2) == RES_OK);
+        expect_user("p1:/hero", "good-A");
+        expect_user("p2:/hero", "preselect-B");
+        return 0;
+    }
+    if (!strcmp(argv[1], "--override-store")) {
+        // An independent DM_SAVE override has its own .users registry and save_user2 directory
+        assert(dm_account_add_user("Override") == 1);
+        setenv("DM_USER", "2", 1);
+        UserHandle h; Uid uid;
+        assert(h_acc_OpenPre(&h) == RES_OK && h_acc_GetUserId(&uid, &h) == RES_OK && dm_uid_user(&uid) == 1);
+        assert(h_fs_MountSave("save", &uid) == RES_OK);
+        assert(h_fs_CreateFile("save:/hero", 0) == RES_OK && write_user("save:/hero", "alt-B") == RES_OK && h_fs_Commit("save") == RES_OK);
+        h_acc_CloseUser(&h);
+        return 0;
+    }
     Uid u2 = user_uid(1), picked, list[8]; uint8_t settings[0x88] = {0}, exists; int n;
     if (!strcmp(argv[1], "--seed")) {
         selected = FRONT_USER_CREATE;
@@ -65,8 +101,8 @@ int main(int argc, char **argv) {
     assert(h_acc_OpenPre(&h1) == RES_OK && h_acc_OpenUser(&h2, &u2) == RES_OK);
     assert(h_fs_MountSave("p1", &k_uid) == RES_OK && h_fs_MountSave("p2", &u2) == RES_OK);
     assert(h_fs_MountSave("alias2", &u2) == RES_OK);
-    assert(h_fs_MountSave("p1", &u2) != RES_OK); // no success while pointing at another user's save
-    assert(h_fs_MountSave("p1", &k_uid) == RES_OK);
+    assert(h_fs_MountSave("p1", &u2) == RES_MOUNT_NAME_EXISTS); // no success while pointing at another user's save
+    assert(h_fs_MountSave("p1", &k_uid) == RES_MOUNT_NAME_EXISTS); // duplicate writable mount name is refused
     assert(g_mnt[0].txn_root != g_mnt[1].txn_root && g_mnt[1].txn_root == g_mnt[2].txn_root);
     Uid unknown = user_uid(7);
     assert(!h_fs_SaveExisting(DM_GAME_PROGRAM_ID, &unknown) && !h_fs_SaveExisting(0, &unknown) && !h_fs_SaveExists(&unknown));

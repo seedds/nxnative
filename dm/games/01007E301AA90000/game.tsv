@@ -1,0 +1,40 @@
+# Professor Layton and the New World of Steam, 1.0.1 (v65536), Nintendo SDK 21.4.2, Unreal Engine 5 on NVN
+
+# ---- Identity ----
+title_id	01007E301AA90000
+program_id	01007E301AA90000
+
+# ---- App ----
+name	Professor Layton and the New World of Steam
+ipa	ProfessorLaytonAndTheNewWorldOfSteam.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	subsdk0=070207ee2e345e1d67a6dcb30aacd4d9	sdk=a54aeb48bc09ad696a3eca7e7da37105
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie imports; 5 registered NROs load from the RomFS.
+modules	main subsdk0 sdk
+romfs_marker	L5LT_UE/Content/Paks/L5LT_UE-Switch.ucas
+zip_store	.nro:.pak:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 20 MiB of system resources. The shared Unreal rules cap the
+# 62 GiB engine reservation and replace FMallocBinned3 with the host allocator.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1400000
+
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Professor Layton and the New World of Steam shaders

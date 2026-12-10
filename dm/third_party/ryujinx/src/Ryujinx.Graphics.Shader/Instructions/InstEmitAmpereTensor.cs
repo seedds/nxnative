@@ -7,10 +7,10 @@ using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
 namespace Ryujinx.Graphics.Shader.Instructions
 {
-    // Ampere warp-cooperative matrix instructions (HMMA, LDSM, MOVM) and packed-half compares, translated per thread. A matrix fragment is spread over the warp's 32
-    // lanes in NVIDIA's documented layouts (PTX mma.m16n8k16 / ldmatrix / movmatrix): lane L holds rows L / 4 (and L / 4 + 8) at columns 2 (L % 4) and + 1. Each lane
+    // Ampere warp-cooperative matrix instructions (HMMA, IMMA, LDSM, MOVM) and packed-half compares, translated per thread. A matrix fragment is spread over the warp's 32
+    // lanes in NVIDIA's documented layouts (PTX mma.m16n8k16 / mma.m16n8k32 / ldmatrix / movmatrix): lane L holds rows L / 4 (and L / 4 + 8) at columns 2 (L % 4) and + 1. Each lane
     // gathers what it needs from the lanes that hold it with subgroup shuffles (Metal SIMD-groups are 32 wide, as the warp), and computes its own part. Field
-    // positions: Mesa NAK sm70_encode.rs (OpHmma, OpLdsm, OpMovm, OpHSetP2, OpHSet2, OpHMnMx2).
+    // positions: Mesa NAK sm70_encode.rs (OpHmma, OpImma, OpLdsm, OpMovm, OpHSetP2, OpHSet2, OpHMnMx2).
     static partial class InstEmit
     {
         public static void RegisterAmpereTensor(AmpereRegistrar x)
@@ -18,6 +18,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             const InstProps N = InstProps.None;
 
             x(0x23c, InstName.Hfma2, AHmma, N);
+            x(0x237, InstName.Imad, AImma, N);
             x(0x83b, InstName.Lds, ALdsm, N);
             x(0x23a, InstName.Mov, AMovm, N);
             x(0x3a1, InstName.Vote, AMatch, N);
@@ -248,6 +249,128 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
+        // nxnative: IMMA.16832 / .16816 / .8816 Rd, Ra.ROW, Rb.COL, Rc (opcode 0x237, PTX mma.sync with 8-bit integer sources and 32-bit accumulator):
+        // D = A * B + C in 32-bit integers, wrapping or saturating (.SAT).
+        // Encoding (Mesa NAK sm70_encode.rs OpImma and CuAssembler sm_75/sm_80/sm_86):
+        //   size = bit 75 | (bits 85..86 << 1): 0 = m8n8k16, 4 = m16n8k16, 5 = m16n8k32 (2 m8n8k32 and 6 m16n8k64 are 4-bit only);
+        //   bit 72 = sparse (.SP, metadata in 40..63), bit 73 = A.COL, bit 74 = B.COL (must be 1), bit 76 = A signed, bit 78 = B signed,
+        //   bit 82 = .SAT, bits 83..84 = 4-bit A / B sources. Fail closed on sparse, 4-bit, non-ROW/COL layouts, and nonzero reserved fields.
+        // Fragment layout (lane L, g = L / 4, t = L % 4): each A register packs 4 bytes along k (4t..4t+3, + 16 in chunk 1; odd registers hold row g + 8
+        // for m16); each B register packs 4 bytes of column g along k; C / D hold (row g, then g + 8 for m16) x (col 2t, 2t + 1). The dot product of at
+        // most 32 products of 8-bit integers lies in [-1,044,480, +2,080,800], so it never overflows int32; only adding C can wrap (or clamp with .SAT).
+        public static void AImma(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            int size = x.Bits(75, 76) | (x.Bits(85, 87) << 1);
+
+            if ((size != 0 && size != 4 && size != 5) || x.Bit(83) || x.Bit(84))
+            {
+                throw AFail(context, $"IMMA size {size} 4-bit sources {x.Bits(83, 85)}");
+            }
+
+            if (x.Bits(40, 64) != 0 || x.Bit(72) || x.Bit(73) || !x.Bit(74) || x.Bit(77) || x.Bits(79, 82) != 0 || x.Bits(87, 92) != 0)
+            {
+                throw AFail(context, $"IMMA with fields 40..63 = 0x{x.Bits(40, 64):x}, 72..74 = {x.Bits(72, 75)}, 77 = {(x.Bit(77) ? 1 : 0)}, 79..81 = {x.Bits(79, 82)}, 87..91 = 0x{x.Bits(87, 92):x}");
+            }
+
+            if (x.Rd >= RegisterConsts.RegisterZeroIndex)
+            {
+                return;
+            }
+
+            bool aSigned = x.Bit(76), bSigned = x.Bit(78), sat = x.Bit(82);
+            int rows = size == 0 ? 1 : 2;
+            int chunks = size == 5 ? 2 : 1;
+            int k = chunks * 16;
+
+            Operand lane = ALaneId(context);
+            Operand gBase = context.BitwiseAnd(lane, Const(~3));
+            Operand colBase = context.ShiftLeft(context.BitwiseAnd(lane, Const(3)), Const(3));   // 4 * (2 * t) = 8 * t
+
+            Operand Byte(Operand word, int i, bool signed) => signed ? context.BitfieldExtractS32(word, Const(8 * i), Const(8))
+                                                                     : context.BitfieldExtractU32(word, Const(8 * i), Const(8));
+
+            // A rows g (and g + 8), k = 0..k-1: lanes 4g + j hold k = 4j..4j+3 (+ 16 for chunk 1).
+            Operand[,] a = new Operand[rows, k];
+
+            for (int j = 0; j < 4; j++)
+            {
+                Operand src = context.BitwiseOr(gBase, Const(j));
+
+                for (int chunk = 0; chunk < chunks; chunk++)
+                {
+                    for (int row = 0; row < rows; row++)
+                    {
+                        Operand v = context.Shuffle(AGpr(x.Ra + chunk * rows + row), src);
+
+                        for (int i = 0; i < 4; i++)
+                        {
+                            a[row, chunk * 16 + 4 * j + i] = Byte(v, i, aSigned);
+                        }
+                    }
+                }
+            }
+
+            // B columns 2t and 2t + 1, k = 0..k-1: lanes 4*(2t + c) + j = 8t + 4c + j hold k = 4j..4j+3 (+ 16 for chunk 1).
+            Operand[,] b = new Operand[2, k];
+
+            for (int c = 0; c < 2; c++)
+            {
+                for (int j = 0; j < 4; j++)
+                {
+                    Operand src = context.BitwiseOr(colBase, Const(4 * c + j));
+
+                    for (int chunk = 0; chunk < chunks; chunk++)
+                    {
+                        Operand v = context.Shuffle(AGpr(x.Rb + chunk), src);
+
+                        for (int i = 0; i < 4; i++)
+                        {
+                            b[c, chunk * 16 + 4 * j + i] = Byte(v, i, bSigned);
+                        }
+                    }
+                }
+            }
+
+            Operand[] res = new Operand[rows * 2];
+
+            for (int i = 0; i < res.Length; i++)
+            {
+                int row = i >> 1, c = i & 1;
+                Operand sum = context.IMultiply(a[row, 0], b[c, 0]);
+
+                for (int kk = 1; kk < k; kk++)
+                {
+                    sum = context.IAdd(sum, context.IMultiply(a[row, kk], b[c, kk]));
+                }
+
+                if (x.Rc + i >= RegisterConsts.RegisterZeroIndex)
+                {
+                    res[i] = sum;
+                }
+                else
+                {
+                    Operand acc = Register(x.Rc + i, RegisterType.Gpr);
+                    Operand d = context.IAdd(acc, sum);
+
+                    if (sat)
+                    {
+                        // Signed 32-bit overflow occurs iff acc and sum share a sign that differs from d's.
+                        Operand over = context.ICompareLess(context.BitwiseAnd(context.BitwiseNot(context.BitwiseExclusiveOr(acc, sum)), context.BitwiseExclusiveOr(acc, d)), Const(0));
+                        Operand clamp = context.ConditionalSelect(context.ICompareLess(acc, Const(0)), Const(int.MinValue), Const(int.MaxValue));
+                        d = context.ConditionalSelect(over, clamp, d);
+                    }
+
+                    res[i] = d;
+                }
+            }
+
+            for (int i = 0; i < res.Length && x.Rd + i < RegisterConsts.RegisterZeroIndex; i++)
+            {
+                context.Copy(Register(x.Rd + i, RegisterType.Gpr), res[i]);
+            }
+        }
+
         // LDSM.16.M88.n / .MT88.n Rd, [Ra + UR + offset]: n (72..74: 1, 2, 4) 8 x 8 matrices of halves from shared memory; lanes 8i .. 8i + 7 give the addresses of
         // matrix i's rows. Lane L receives, of each matrix, row L / 4 at columns 2 (L % 4), + 1 (one register); transposed (78..80 = 1), column L / 4 at rows 2 (L % 4), + 1.
         public static void ALdsm(EmitterContext context)
@@ -395,18 +518,38 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
-        // HMNMX2 Rd, a, b, P: each half's minimum where P (87..90) holds, else maximum
+        // HMNMX2 Rd, a, b, P: each half's minimum where P (87..90) holds, else maximum.
+        // .NAN (81): a NaN in a lane gives canonical NaN (0x7fff) there, not the other operand.
+        // .BF16_V2 (85): bf16 lanes, compared as ordered integers (ABf16MinMax) so Metal cannot flush subnormals or reorder -0 / +0.
         public static void AHmnmx2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            bool nan = x.Bit(81);
+            bool bf16 = x.Bit(85);
 
-            if (x.Bit(78) || x.Bit(81) || x.Bit(82) || x.Bit(85))
+            if (x.Bit(78) || x.Bit(82))
             {
-                throw AFail(context, "HMNMX2 .F32 / .NAN / .XORSIGN / .BF16");
+                throw AFail(context, "HMNMX2 .F32 / .XORSIGN");
+            }
+
+            if (bf16 && x.Bit(80))
+            {
+                throw AFail(context, "HMNMX2 .BF16 .FTZ");
+            }
+
+            Operand p = APred(context, x, 87, 90);
+
+            if (bf16)
+            {
+                (Operand[] fa, Operand[] fb) = AHalfSecond(context, x, bf16: true);
+                Operand lo = ABf16MinMax(context, fa[0], fb[0], p, nan);
+                Operand hi = ABf16MinMax(context, fa[1], fb[1], p, nan);
+
+                ASet(context, x, context.BitwiseOr(context.ShiftRightU32(lo, Const(16)), context.BitwiseAnd(hi, Const(unchecked((int)0xffff0000)))));
+                return;
             }
 
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
-            Operand p = APred(context, x, 87, 90);
             Operand[] r = new Operand[2];
 
             for (int i = 0; i < 2; i++)
@@ -414,7 +557,48 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 r[i] = FPMinMax(context, p, a[i], b[i]);
             }
 
-            ASet(context, x, context.PackHalf2x16(r[0], r[1]));
+            Operand res = context.PackHalf2x16(r[0], r[1]);
+
+            if (nan)
+            {
+                // isnan survives Metal's relaxed math; set the lane's bits as integers so PackHalf2x16 does not rewrite 0x7fff to Metal's 0x7e00.
+                for (int i = 0; i < 2; i++)
+                {
+                    Operand any = context.BitwiseOr(context.IsNan(a[i]), context.IsNan(b[i]));
+                    Operand keep = Const(i == 0 ? unchecked((int)0xffff0000) : 0xffff);
+                    res = context.ConditionalSelect(any, context.BitwiseOr(context.BitwiseAnd(res, keep), Const(0x7fff << (16 * i))), res);
+                }
+            }
+
+            ASet(context, x, res);
+        }
+
+        // Minimum (P) or maximum of two bf16 lanes held as f32 bits (low half zero), in integer arithmetic so Metal cannot flush subnormals or reorder signed zeros:
+        // flipping the magnitude bits of negative values orders all non-NaN floats as signed 32-bit integers, with -0 below +0 as on Orin.
+        // Without .NAN a NaN operand gives the other operand and two give 0x7fff; with .NAN any NaN gives 0x7fff.
+        private static Operand ABf16MinMax(EmitterContext context, Operand a, Operand b, Operand p, bool nanWins)
+        {
+            Operand Key(Operand v) => context.BitwiseExclusiveOr(v, context.ShiftRightU32(context.ShiftRightS32(v, Const(31)), Const(1)));
+            Operand IsNan(Operand v) => context.ICompareGreaterUnsigned(context.BitwiseAnd(v, Const(0x7fffffff)), Const(0x7f800000));
+
+            Operand ka = Key(a);
+            Operand kb = Key(b);
+            Operand pickA = p.Type == OperandType.Constant
+                ? (p.Value != 0 ? context.ICompareLess(ka, kb) : context.ICompareGreater(ka, kb))
+                : context.BitwiseExclusiveOr(context.ICompareLess(ka, kb), context.BitwiseNot(p));
+            Operand r = context.ConditionalSelect(pickA, a, b);
+            Operand aNan = IsNan(a);
+            Operand bNan = IsNan(b);
+            Operand canon = Const(0x7fff0000);
+
+            if (nanWins)
+            {
+                return context.ConditionalSelect(context.BitwiseOr(aNan, bNan), canon, r);
+            }
+
+            r = context.ConditionalSelect(aNan, b, context.ConditionalSelect(bNan, a, r));
+
+            return context.ConditionalSelect(context.BitwiseAnd(aNan, bNan), canon, r);
         }
     }
 }

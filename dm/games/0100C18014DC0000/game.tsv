@@ -1,0 +1,24 @@
+# Unavowed 1.1.0 (Switch), Adventure Game Studio with bgfx Vulkan, SDK 10.4.1.
+# Format: see dm/games/README.md
+
+title_id	0100C18014DC0000
+program_id	0100C18014DC0000
+name	Unavowed
+ipa	Unavowed.ipa
+app_category	public.app-category.adventure-games
+
+build	v65536	1.1.0	main=aa1f1000e2ff5a5dc781f4c54abf2e7b	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v65536
+shader_versions	v65536
+
+# The host answers the Vulkan loader. The two Switch graphics drivers stay unloaded.
+modules	main sdk
+romfs_marker	acsetup.cfg
+zip_store	.dta:.ogg:.png:.zip:.metallib
+
+# The NPDM declares no system resource. The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

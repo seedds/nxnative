@@ -19,7 +19,7 @@ static tex_t target(pool_t *pool, uint64_t serial, int64_t off, NVNformat format
 static int shared(id o) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(o); pthread_mutex_unlock(&g_smu); return r; }
 static int covered(id o) { own_use u; return tu_use_of(o, &u); }
 static void at(uint32_t now) { g_tu_now = now; }
-static void submissions(void) { for (int k = 0; k <= ALIAS_IDLE; k++) { CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); } }   // past ALIAS_IDLE: no lookup found them lately
+static void submissions(void) { atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); }   // past ALIAS_IDLE frames: no lookup found them lately
 static void pass(uint32_t now) { submissions(); at(now); g_tu_last = now - 10; tu_pass(); }
 static void drawn(id<MTLTexture> t) { tu_wrote(t); }
 
@@ -68,6 +68,24 @@ int main(void) { @autoreleasepool {
     CHECK(!shared(tf) && shared(tg), "unpinned, the target drawn over goes");
     pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
     CHECK(ok, why);
+    {   // An overwrite within a resolution family reuses the same heap. An independent writer can still replace its backing.
+        const int64_t off = 5 << 20;
+        at(180);
+        tex_t big = target(&pool, 97010, off, NVN_FORMAT_RGBA8, 512), small = target(&pool, 97011, off, NVN_FORMAT_RGBA8, 128);
+        id<MTLTexture> large_view = tex_mtl(&big); drawn(large_view);
+        at(195);
+        id<MTLTexture> small_view = tex_mtl(&small); drawn(small_view);
+        CHECK(large_view != small_view && large_view.heap && large_view.heap == small_view.heap, "both descriptions share a resolution heap");
+        pass(235);
+        CHECK(shared(large_view) && tex_get(big.serial) == large_view, "a write to the same allocation keeps the inactive descriptor");
+        at(240);
+        tex_t other = target(&pool, 97012, off + (256 << 10), NVN_FORMAT_R32F, 128);
+        id<MTLTexture> writer = tex_mtl(&other); drawn(writer);
+        CHECK(writer.heap != large_view.heap, "the writer has independently allocated overlapping storage");
+        pass(270);
+        CHECK(!shared(large_view) && shared(small_view), "an independent write in a later cell reclaims only the overlapping descriptor");
+        mtl_tex_release(&big); mtl_tex_release(&small); mtl_tex_release(&other);
+    }
     {   // The cost: 4,000 covered targets in 2,000 overlapping pairs, half of them released
         enum { N = 2000 }; static tex_t ts[2 * N];
         at(300);

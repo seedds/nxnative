@@ -1,0 +1,35 @@
+# Red Dead Redemption: Nintendo Switch 2 Edition (SDK 20.5.17, RAGE, NVN2).
+
+# ---- Identity ----
+title_id	040000B0196AA000
+program_id	040000B0196AA000
+
+# ---- App ----
+name	Red Dead Redemption: Nintendo Switch 2 Edition
+ipa	RedDeadRedemptionSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The extracted dump has no Control metadata; the update number identifies the version.
+build	v458752	v458752	main=4a2199b2b4bbb54b0d64d8be83b27d78	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# The host supplies the imports main would otherwise take from subsdk0 and subsdk1.
+modules	main sdk
+romfs_marker	audio_ounce.rpf
+zip_store	.bk2:.pat:.pkdounce:.rpf:.metallib
+
+# ---- Memory ----
+# main's 7.76 GiB heap request fits in the 8 GiB region, within the 9 GiB Switch 2 application pool.
+mem_reserve	0x230000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+# main.npdm declares no system resource, so IsVirtualAddressMemoryEnabled is false.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/redemption/=redemption /cero/=cero /d11extra/=d11extra
+shader_note	Red Dead Redemption Switch 2 Edition shaders

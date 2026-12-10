@@ -1,0 +1,39 @@
+# Resident Evil Requiem (Switch 2), Capcom's RE Engine on NVN2.
+
+# ---- Identity ----
+title_id	0400A58024718000
+program_id	0400A58024718000
+
+# ---- App ----
+name	Resident Evil Requiem
+ipa	ResidentEvilRequiem.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The tested NUP stores its complete build as v0 with no display version metadata and one DLC (0400A58024719002).
+build	v0	?	main=3501ac0981188ceabf2dcc48cf02e4ca	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The loaded modules supply main's imports with the host's hooks; subsdk0 and subsdk1 (C / libc) are unused.
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 39.02 GiB into the alias region (32.00 GiB at main+0x38a67fc and 6.88 GiB at main+0x3c0eefc).
+# Keep 640 MiB outside the 40 GiB alias region for stack and heap (heap check measured 0.12 GiB).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+# Keep the survey's shader-map note so the translated shader cache can be reused.
+shader_note	0400A58024718000 shaders
+
+# ---- Graphics ----
+depth_mode	zero

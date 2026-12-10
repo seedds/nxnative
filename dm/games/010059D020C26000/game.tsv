@@ -1,0 +1,33 @@
+# MARVEL Cosmic Invasion 1.10, SDK 20.5.29, ParisEngine / FNA on .NET NativeAOT, Vulkan and FMOD.
+
+# ---- Identity ----
+title_id	010059D020C26000
+program_id	010059D020C26000
+
+# ---- App ----
+name	MARVEL Cosmic Invasion
+ipa	MarvelCosmicInvasion.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v589824	1.10	main=4b8064a4a57b1ec333220daf331d31de	sdk=a5813da32d12ef17099152ca79c9b24d
+package	v589824
+shader_versions	v589824
+
+# ---- Files ----
+# The host answers the Vulkan loader. The Switch Vulkan and unused EGL/OpenGL drivers stay unloaded.
+modules	main sdk
+romfs_marker	Content/Videos/MCI_IntroAnimation.ogv
+zip_store	.bank:.dat:.nro:.ogv:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. The game reserves heap space in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave space for both NativeAOT reservations on the compact alias layout.
+# StandardAllocator requests 40 GiB and the .NET GC defaults to a 20 GiB region.
+stdalloc_cap	0xa0000000
+game_env	DOTNET_GCRegionRange=60000000

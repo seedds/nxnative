@@ -2,8 +2,9 @@
 """Unity's frame-rate settings, found from the engine's internal calls and NVN device methods. patch_nso.py records their locations in main's fixups, and hle_fpslock.c
 applies the profile's selected fps_target.
 IL2CPP registers the engine's internal calls from two parallel tables in main's data: one of name strings ("UnityEngine.Application::set_targetFrameRate"), and right after it one of
-the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 2019.4 and 2017.4 register them from code instead,
-one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
+the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 2022.3 registers each module's internal calls in a loop
+over a rodata table of 32-bit signed offsets from the table base to each name string and a parallel data table of relocated function pointers (icall_offset_table). Unity 2019.4 and
+2017.4 register them from code instead, one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
 - Application.set_targetFrameRate stores its argument into a global int32 (adrp xN; str w0, [xN, #lo]), possibly behind a branch: UNITY_TARGET_FPS, that global's offset.
 - QualitySettings.get_vSyncCount reads the current quality level's count: the QualitySettings object from a global (adrp; ldr xQ, [xP, #lo]) or from the engine's managers array
   (bl to mov w0, #K; b to adrp; add; ldr x0, [x8, w0, sxtw #3]: GetManagerFromContext(K)), the level index (ldrsw xI, [xQ, #IDX]), the levels (ldr xA, [xQ, #ARR]), the level
@@ -14,8 +15,9 @@ Found on The Rogue Prince of Persia 1.1.0 (Unity 6000.0.64f1): targetFrameRate a
 which the game sets to 2 (present interval 2) and leaves targetFrameRate at -1. Checked on the Unity mains on the drives (2026-11-08): Donkey Kong Country Returns HD (6000.0.28f1)
 has the same layout; Super Mario RPG (2021.3.15f1) reaches QualitySettings through GetManagerFromContext(11) and has levels of 0xa8 bytes with the count at +0x68, its
 targetFrameRate setter behind a branch; Fire Emblem Engage (2020.3.18f1) the same as Super Mario RPG. Pokémon Brilliant Diamond (2019.4) registers from code and keeps a frame in
-the manager getter; Return of the Obra Dinn (2017.4) registers from code (get_vSyncCount only), its managers-array lookup adding the index before an offset load. Unity 2022.3 (SUPER
-ROBOT WARS Y, Super Monkey Ball Banana Rumble, Monster Train 2) keeps no table and registers no name from code that this reads: nothing is found there.
+the manager getter; Return of the Obra Dinn (2017.4) registers from code (get_vSyncCount only), its managers-array lookup adding the index before an offset load. Unity 2022.3
+(Dungeons 4, 2022.3.31f1) registers each module from a relative int32 offset table in rodata and a relocated function table in data: targetFrameRate at main+0xf368668, vSyncCount at
+[[main+0xf63f2e0]+0x30] + [[main+0xf63f2e0]+0x74] * 0xf8 + 0x88.
 Usage on its own: unity_fps.py <module>... (what it finds in each)"""
 import os, re, struct, sys
 
@@ -36,23 +38,95 @@ def relocated(img):
     from loader_census import got_values
     return got_values(img)
 
+def _name_at(img, ro_off, data_off, v):
+    if not ro_off <= v < data_off: return None
+    e = img.find(b'\0', v, v + 256)
+    s = img[v:e] if e > v else b''
+    return s.decode() if b'::' in s and s.isascii() else None
+
+
 def icall_table(img, rel, ro_off, data_off):
     """{internal call name: native function offset} from the name table and the function table right after it, or {} when main has neither (not Unity, or another layout)"""
-    def name_at(v):
-        if not ro_off <= v < data_off: return None
-        e = img.find(b'\0', v, v + 256)
-        s = img[v:e] if e > v else b''
-        return s.decode() if b'::' in s and s.isascii() else None
     key = img.find(b'\0' + TFR.encode() + b'\0')
     if key < 0: return {}
     slot = next((a for a, v in rel.items() if v == key + 1), None)
     if slot is None: return {}
     start = end = slot
-    while name_at(rel.get(start - 8, -1)): start -= 8
-    while name_at(rel.get(end, -1)): end += 8
+    while _name_at(img, ro_off, data_off, rel.get(start - 8, -1)): start -= 8
+    while _name_at(img, ro_off, data_off, rel.get(end, -1)): end += 8
     n = (end - start) // 8
     if not all(0 < rel.get(end + 8 * i, 0) < ro_off for i in range(n)): return {}   # the functions right after the names, one per name
-    return {name_at(rel[start + 8 * i]): rel[end + 8 * i] for i in range(n)}
+    return {_name_at(img, ro_off, data_off, rel[start + 8 * i]): rel[end + 8 * i] for i in range(n)}
+
+
+_LDRSW_LSL2 = re.compile(b'.[\x78-\x7b][\xa0-\xbf]\xb8', re.DOTALL)
+
+
+def icall_offset_table(img, rel, text_end, ro_off, data_off, names):
+    """{internal call name: native function offset} from Unity 2022.3's per-module registration loops: a rodata table of int32 offsets from the table base to each name string and a
+    parallel relocated function table (ldrsw xO,[xT,xI,lsl #2]; add x0,xT,xO; ldr x1,[xF,xI,lsl #3]; bl reg; add xI,xI,#1; cmp xI,#N|xC; b.ne loop). Any name mapped to two distinct
+    functions is rejected."""
+    if not any(img.find(b'\0' + nm.encode() + b'\0', ro_off, data_off) >= 0 for nm in names):
+        return {}
+    seen: dict[str, set[int]] = {}
+    for m in _LDRSW_LSL2.finditer(img, 0, text_end):
+        a = m.start()
+        if a % 4 or a + 28 > text_end: continue
+        u0, u1, u2, u3, u4, u5, u6 = struct.unpack_from('<7I', img, a)
+        o, t, idx = u0 & 31, (u0 >> 5) & 31, (u0 >> 16) & 31
+        if 31 in (o, t, idx): continue
+        # Allow add x0 / ldr x1 in either order before bl.
+        if (u1 & 0xFFE0FC1F) == 0x8B000000 and {(u1 >> 5) & 31, (u1 >> 16) & 31} == {t, o} and (u2 & 0xFFE0FC1F) == 0xF8607801 and ((u2 >> 16) & 31) == idx:
+            f = (u2 >> 5) & 31
+        elif (u2 & 0xFFE0FC1F) == 0x8B000000 and {(u2 >> 5) & 31, (u2 >> 16) & 31} == {t, o} and (u1 & 0xFFE0FC1F) == 0xF8607801 and ((u1 >> 16) & 31) == idx:
+            f = (u1 >> 5) & 31
+        else: continue
+        if f == 31 or (u3 & 0xFC000000) != 0x94000000 or u4 != (0x91000400 | idx << 5 | idx): continue
+        if (u6 & 0xFF00001F) != 0x54000001: continue
+        off = (u6 >> 5) & 0x7FFFF
+        if off - ((off & 0x40000) << 1) != -6: continue
+        # Resolve loop prologue (index = 0, table bases T and F, optional register bound C).
+        pages: dict[int, int] = {}; addrs: dict[int, int] = {}; imms: dict[int, int] = {}
+        for pc in range(max(0, a - 64), a, 4):
+            u = struct.unpack_from('<I', img, pc)[0]
+            if u == RET or (u & 0x7C000000) == 0x14000000:
+                pages.clear(); addrs.clear(); imms.clear(); continue
+            d = u & 31
+            if is_adrp(u): pages[d] = adrp_page(u, pc); addrs[d] = pages[d]; imms.pop(d, None)
+            elif (u & 0xFFC00000) == 0x91000000:
+                rn = (u >> 5) & 31
+                if rn in pages: addrs[d] = pages[rn] + ((u >> 10) & 0xFFF)
+                else: addrs.pop(d, None)
+                pages.pop(d, None); imms.pop(d, None)
+            elif u in (0xAA1F03E0 | d, 0x2A1F03E0 | d):
+                imms[d] = 0; pages.pop(d, None); addrs.pop(d, None)
+            elif (u & 0x7F800000) == 0x52800000:   # movz wD/xD, #imm{, lsl #s}
+                imms[d] = ((u >> 5) & 0xFFFF) << (((u >> 21) & 3) * 16); pages.pop(d, None); addrs.pop(d, None)
+            elif (u & 0x7F800000) == 0x72800000 and d in imms:   # movk
+                sh = ((u >> 21) & 3) * 16; imms[d] = (imms[d] & ~(0xFFFF << sh)) | (((u >> 5) & 0xFFFF) << sh)
+            elif (u & 0x0A000000) != 0x08000000 or (u >> 22) & 1:
+                pages.pop(d, None); addrs.pop(d, None); imms.pop(d, None)
+        if imms.get(idx) != 0: continue
+        if (u5 & 0xFF8003FF) == (0xF100001F | idx << 5):
+            n = ((u5 >> 10) & 0xFFF) << (12 if (u5 >> 22) & 1 else 0)
+        elif (u5 & 0xFFE0FFFF) == (0xEB00001F | idx << 5):
+            n = imms.get((u5 >> 16) & 31, 0)
+        else: continue
+        T, F = addrs.get(t), addrs.get(f)
+        if not n or T is None or F is None or T % 4 or F % 8: continue
+        if not (ro_off <= T and T + 4 * n <= data_off and data_off <= F and F + 8 * n <= len(img)): continue
+        entries = []
+        for i in range(n):
+            sa = T + struct.unpack_from('<i', img, T + 4 * i)[0]
+            nm = _name_at(img, ro_off, data_off, sa)
+            fn = rel.get(F + 8 * i, 0)
+            if not nm or not 0 < fn < text_end:
+                entries = None; break
+            entries.append((nm, fn))
+        if entries is None: continue
+        for nm, fn in entries:
+            seen.setdefault(nm, set()).add(fn)
+    return {nm: next(iter(fns)) for nm, fns in seen.items() if len(fns) == 1}
 
 def icall_code(img, rel, text_end, ro_off, data_off, names):
     """{internal call name: native function offset} for those of names that main registers from code (Unity 2019.4, Pokémon Brilliant Diamond: adrp x1; ldr x1, [x1, #slot], the
@@ -165,10 +239,7 @@ _NVN_SET_STORE = re.compile(re.escape(struct.pack('<4I', 0x1e220020, 0x52a84e09,
 _NVN_WAIT_READ = struct.pack('<4I', 0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101)
 _NVN_WAIT_COMPARE = struct.pack('<3I', 0x1e623821, 0x1e690800, 0x1e602020)  # subtract timestamps, multiply period by 0.9, compare
 _NVN_ADJACENT_SET_SCALE = re.compile(re.escape(struct.pack('<3I', 0x1e220020, 0x52a84e08, 0x1e270101)))
-_NVN_ADJACENT_WAIT_COMPARE = re.compile(re.escape(struct.pack('<8I', 0x1e22c000, 0xc8dffe88, 0x9e670101, 0xfd400a82,
-                                                            0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185)))
-_NVN_FRESH_STAMP = (0xc8dffe88, 0xfd400a81, 0x9e670100, 0x1e602020, 0x54fffe24,
-                    0xc8dffe88, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+_NVN_ADJACENT_WAIT_COMPARE = re.compile(re.escape(struct.pack('<4I', 0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185)))
 
 
 def _adrp_add(page, add, at, reg):
@@ -180,39 +251,77 @@ def _adrp_add(page, add, at, reg):
 def _nvn_wait_reads(img, wait, text_end, period):
     # The wait loads the period through x22 and the vblank stamp through x21.
     # The intervening instructions build the 0.9 literal and the SDK wait's arguments.
+    # Returns None if not matched, False if matched without a verified fresh-stamp wait,
+    # or True if the waiter also independently waits for and consumes a newer nonzero stamp.
     if not 0 < wait < text_end or wait % 4:
-        return False
+        return None
     at = img.find(_NVN_WAIT_READ, wait, min(wait + 0x140, text_end))
     if at < wait + 48 or at % 4 or at + 32 > text_end:
-        return False
+        return None
     p = struct.unpack_from('<12I', img, at - 48)
-    return (_adrp_add(p[1], p[2], at - 44, 22) == period and
+    consumed_load = struct.unpack_from('<I', img, at + 16)[0]
+    if not (_adrp_add(p[1], p[2], at - 44, 22) == period and
             _adrp_add(p[4], p[5], at - 32, 21) is not None and
             _adrp_add(p[9], p[10], at - 12, 19) is not None and
             p[8] & 0x9f00001f == 0x90000014 and
             (p[0], p[3], p[6], p[7], p[11]) == (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e670109, 0x1400000c) and
-            struct.unpack_from('<I', img, at + 16)[0] & 0xffc003ff == 0xfd400282 and
-            img[at + 20:at + 32] == _NVN_WAIT_COMPARE)
+            consumed_load & 0xffc003ff == 0xfd400282 and
+            img[at + 20:at + 32] == _NVN_WAIT_COMPARE):
+        return None
+    if at + 88 <= text_end:
+        consumed_imm = consumed_load & 0x003ffc00
+        tail = struct.unpack_from('<14I', img, at + 32)
+        fresh = (0xc8dffea8, 0xfd400281 | consumed_imm, 0x9e670100, 0x1e602020, 0x54fffe24,
+                 0xc8dffea8, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+        if tail[:2] == (0x54000185, 0xaa1303e0) and tail[2] & 0xfc000000 == 0x94000000 and tail[3:12] == fresh:
+            saved = tail[12] & 31
+            write_consumed = (struct.unpack_from('<I', img, at + 88)[0]
+                              if tail[13] == 0x1e693900 and at + 92 <= text_end else tail[13])
+            if (saved not in (20, 21, 31) and tail[12] == (0xc8dffea0 | saved) and
+                    write_consumed == (0xf9000280 | consumed_imm | saved)):
+                return True
+    return False
 
 
 def _nvn_adjacent_wait_reads(img, wait, text_end, period):
     # This layout loads the period directly from an ADRP page and keeps the
-    # 0.9 threshold in d10. The compare uses stamps at x20 and x20 + 0x10.
-    for match in _NVN_ADJACENT_WAIT_COMPARE.finditer(img, wait + 44, min(wait + 0x140, text_end)):
-        at = match.start() - 4
+    # 0.9 threshold in d10. The current and consumed stamps share a base register.
+    for match in _NVN_ADJACENT_WAIT_COMPARE.finditer(img, wait + 60, min(wait + 0x140, text_end)):
+        at = match.start() - 20
         if at % 4 or at + 92 > text_end:
             continue
-        w = struct.unpack_from('<11I', img, at - 40)
-        if (w[0], w[3], w[7], w[8], w[9]) != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a, 0x1400000c):
+        load, convert, current, to_float, consumed = struct.unpack_from('<5I', img, at)
+        period_reg, stamp_reg = (load >> 5) & 31, (current >> 5) & 31
+        # Both bases survive the wait call. x19 holds the event object.
+        if not (20 <= stamp_reg <= 28 and 20 <= period_reg <= 28 and stamp_reg != period_reg):
             continue
-        # Check the separate wait for a fresh stamp and its consumption on exit.
+        stamp_base = stamp_reg << 5
+        read_current = 0xc8dffc08 | stamp_base   # ldar x8, [stamp]
+        if (load & 0xffc0001f != 0xbd400000 or (convert, current, to_float, consumed) !=
+                (0x1e22c000, read_current, 0x9e670101, 0xfd400802 | stamp_base)):
+            continue
+        # The entry jump must reach the fresh-stamp check before testing the period.
+        padding = 4 if struct.unpack_from('<I', img, at - 4)[0] == 0xd503201f else 0
+        prefix = at - 40 - padding
+        if prefix < wait:
+            continue
+        w = struct.unpack_from('<10I', img, prefix)
+        if ((w[0], w[3], w[7], w[8]) != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a) or
+                w[9] & 0xfc000000 != 0x14000000 or branch(w[9], prefix + 36) != at + 44 or
+                _adrp_add(w[1], w[2], prefix + 4, stamp_reg) is None or _adrp_add(w[5], w[6], prefix + 20, 19) is None or
+                w[4] & 0x9f00001f != 0x90000000 | period_reg or
+                adrp_page(w[4], prefix + 16) + ((load >> 10) & 0xfff) * 4 != period):
+            continue
+        # Check the wait for a newer, nonzero stamp and its consumption on exit.
         loop = struct.unpack_from('<14I', img, at + 36)
-        if (loop[0] != 0xaa1303e0 or loop[1] & 0xfc000000 != 0x94000000 or loop[2:11] != _NVN_FRESH_STAMP or
-                loop[11] != 0xc8dffe88 or loop[13] != 0xf9000a88):
+        fresh = (read_current, 0xfd400801 | stamp_base, 0x9e670100, 0x1e602020, 0x54fffe24,
+                 read_current, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+        if loop[0] != 0xaa1303e0 or loop[1] & 0xfc000000 != 0x94000000 or loop[2:11] != fresh:
             continue
-        if (_adrp_add(w[1], w[2], at - 36, 20) is not None and _adrp_add(w[5], w[6], at - 20, 19) is not None and
-                w[4] & 0x9f00001f == 0x90000015 and w[10] & 0xffc003ff == 0xbd4002a0 and
-                adrp_page(w[4], at - 24) + ((w[10] >> 10) & 0xfff) * 4 == period):
+        saved = loop[11] & 31
+        write_consumed = loop[13] if loop[12] == 0x1e693900 else loop[12]
+        if (saved not in (stamp_reg, 31) and loop[11] == (0xc8dffc00 | stamp_base | saved) and
+                write_consumed == (0xf9000800 | stamp_base | saved)):
             return True
     return False
 
@@ -266,15 +375,17 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
             if 0 < wait < text_end and wait % 4 == 0:
                 if _nvn_adjacent_wait_reads(img, wait, text_end, period):
                     matches.add((count, period, True))
-                elif _nvn_wait_reads(img, wait, text_end, period):
-                    matches.add((count, period, False))
+                else:
+                    single = _nvn_wait_reads(img, wait, text_end, period)
+                    if single is not None:
+                        matches.add((count, period, single))
     return matches.pop() if len(matches) == 1 else None
 
 
 def find(img, text_end, ro_off, data_off):
     """Return the recognized frame-rate settings and a reason. A known internal call with an unread setter or getter gives a red reason."""
     rel = relocated(img)
-    calls = icall_table(img, rel, ro_off, data_off) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
+    calls = icall_table(img, rel, ro_off, data_off) or icall_offset_table(img, rel, text_end, ro_off, data_off, (TFR, VSYNC)) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
     out, why = {}, []
     if TFR in calls:
         g = target_fps(img, calls[TFR], text_end)

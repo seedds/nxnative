@@ -2033,6 +2033,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_transform_feedback.py` decodes `2021b3d03e66db7e`'s table (strides 12/12/4/4) and refuses it with a wrong count. All 28 skinning shaders of the game decode to one layout each, and `2021b3d03e66db7e`'s buffer sizes match a pass dump's feedback binds (2808/2808/936/936 bytes for 234 vertices). Rebuilt into the library, the world and characters draw correctly.
 - **Found on:** Pokémon Legends: Z-A – Nintendo Switch 2 Edition (`0400F43008C44001`), 2.0.2.
 
+### NVN2 feedback tables by location
+
+- **Symptom:** after [NVN2 feedback tables with several buffers](#nvn2-feedback-tables-with-several-buffers), the character on Pokémon Scarlet's Switch 2 setup screen still draws as flat slabs. The build logs `unsupported transform feedback layout (3 buffers, buffer 0 stream 0, stride 12, 1 scalar outputs)` for 57 skinning shaders, and 7 more (`187c1ea785e8ce56`: 485 feedback draws a frame) decoded wrongly with no red line, leaving one mesh as a grey slab that comes and goes.
+- **Cause:** a buffer's varying entries are three arrays, a varying, a first component and a number of components. Z-A's tables (control byte `+0x55` 0) give one component address each, `0x20 + 4 location + component`, with a count of 1. Scarlet's (`+0x55` 1) give one entry per buffer, `0x20 + location` and a run from the first component: `20 00 03` is location 0's xyz. The shaders write exactly those locations (`6c5db5a5b4d67680`: locations 0 and 1 xyz at stride 12, 2 and 3 x at stride 4). Read as component addresses, `0x21` is location 0's y.
+- **Fix:** `dmsh_ampere.transform_feedback` reads each entry by `+0x55`: a location and a run, or a component address of one; the components must add up to the stride, and any other `+0x55` is refused.
+- **Check:** `test_transform_feedback.py` decodes `6c5db5a5b4d67680`'s table, and refuses it read as component addresses or with another form. All 64 of the game's tables decode to the locations their shaders write; Z-A's 28 decode exactly as before. On the game, the setup screen's character and the world draw right.
+- **Found on:** Pokémon Scarlet's Switch 2 program (`0400A3D008C5C000`), 4.0.0.
+
 ### A passthrough geometry shader that writes the layer
 
 - **Symptom:** a pale blue wash over every 3D scene with atmosphere; the HUD is clean, and the albedo and normal targets are right. A 3D table (`texraw`) has data in plane 0 only, and the pass that fills it has no `L … layered pass` line and draws with `gs=-`.

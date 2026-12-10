@@ -107,6 +107,21 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unsupported transform feedback layout'):
             dmsh_ampere.transform_feedback(control)
 
+    def test_nvn2_feedback_reads_location_runs(self):   # Pokémon Scarlet's Switch 2 program, skinning shader 6c5db5a5b4d67680: +0x55 1, an entry per location and a run of components
+        control = bytearray(0xf8)
+        control[0x54], control[0x55] = 4, 1
+        struct.pack_into('<II', control, 0xc4, 0xd8, 0xf8)
+        control[0xd8:0xf8] = bytes.fromhex('01000000 0c000c0004000400 00000000 01010101 200003 210003 220001 230001')
+        self.assertEqual(dmsh_ampere.transform_feedback(control), [
+            {'stride': 12, 'outputs': [[0, 0, 1], [0, 1, 1], [0, 2, 1]]}, {'stride': 12, 'outputs': [[1, 0, 1], [1, 1, 1], [1, 2, 1]]},
+            {'stride': 4, 'outputs': [[2, 0, 1]]}, {'stride': 4, 'outputs': [[3, 0, 1]]}])
+        control[0x55] = 0   # read as component addresses, 0x21 would be location 0's y in a run of 3: refused
+        with self.assertRaisesRegex(ValueError, 'unsupported transform feedback'):
+            dmsh_ampere.transform_feedback(control)
+        control[0x55] = 2
+        with self.assertRaisesRegex(ValueError, 'varying form 2'):
+            dmsh_ampere.transform_feedback(control)
+
     @unittest.skipUnless(shutil.which('xcrun'), 'requires Metal compilers')
     def test_vertex_and_geometry_entries_compile_for_both_platforms(self):
         with tempfile.TemporaryDirectory() as directory:

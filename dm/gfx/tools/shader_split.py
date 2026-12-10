@@ -52,6 +52,7 @@
 #   · bnd2 (Criterion's Bundle 2: Need for Speed: Hot Pursuit Remastered's SHADERS.BNDL, Burnout Paradise Remastered's bundles): whole GLSLC outputs in its zlib resources, see bnd2_resources and bnd2_shaders
 #   · Heaps (Dead Cells): whole GLSLC outputs in base64 after the GLSL of the engine's shader cache (shaders.cache.nx), inside its PAK archive, see heaps_pak_files and heaps_shaders
 #   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
+#   · W4 Games' Godot 4 port: Zstandard-wrapped GLSLC outputs in the PCK's .nvn.cache members, see godot_pck_shaders
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
@@ -5912,6 +5913,75 @@ def hvp_shaders(path, label):
     return found
 
 
+GODOT_PCK3 = b'GDPC\x03\0\0\0'
+GODOT_NVN_VARIANT = b'GRSC\x02\0\0\0NVNC\x02\0\0\0'
+
+
+def godot_cache_shaders(data, label):
+    """Read GDSC v4 variants and pair NVN stages by their specialization key inside each variant."""
+    if data[:8] != b'GDSC\x04\0\0\0':
+        red(f'{label}: expected a GDSC v4 shader cache')
+    count, = field(data, '<I', 8, label)
+    at = 12
+    for variant in range(count):
+        size, = field(data, '<I', at, label)
+        body = span(data, at + 4, size, label)
+        at += 4 + size
+        if not body:   # disabled variant
+            continue
+        if not body.startswith(GODOT_NVN_VARIANT):
+            red(f'{label}: variant {variant} has an unsupported shader binary')
+        end = len(GODOT_NVN_VARIANT)
+        for match in re.finditer(re.escape(ZSTD_MAGIC), body):
+            offset = match.start()
+            if offset & 3 or offset < end + 16:
+                continue
+            key, stored, compression, raw = struct.unpack_from('<4I', body, offset - 16)
+            if compression != 1 or not 0 < stored <= len(body) - offset or not 0 < raw <= 16 << 20:
+                continue
+            end = offset + stored
+            shader = zstd_block(body[offset:end], raw)
+            if shader.startswith(GLSLC_MAGIC):   # the cache also stores the intermediate SPIR-V
+                where = f'{label}#GLSLC@{variant}.{key:08x}#var'
+                for _, stage, ctl, code in glslc_shaders(shader, where):
+                    yield where, stage, ctl, code
+    if at != len(data):
+        red(f'{label}: unexpected data after the last shader variant')
+
+
+def godot_pck_shaders(path, label):
+    """Read only shader cache members from a standalone Godot PCK v3 with an unencrypted index."""
+    found = []
+    with open(path, 'rb') as f:
+        end = f.seek(0, os.SEEK_END)
+        f.seek(0)
+        head = f.read(40)
+        flags, base, index = field(head, '<IQQ', 20, label)
+        if flags != 2:
+            red(f'{label}: unsupported Godot PCK v3 flags {flags:#x}')
+        if not len(head) <= base <= index <= end - 4:
+            red(f'{label}: invalid Godot PCK index or data offset')
+        f.seek(index)
+        count, = field(f.read(4), '<I', 0, label)
+        if count > (end - f.tell()) // 40:
+            red(f'{label}: Godot PCK directory count exceeds file bounds')
+        caches = []
+        for _ in range(count):
+            length, = field(f.read(4), '<I', 0, label)
+            if not 0 < length <= end - f.tell() - 36:
+                red(f'{label}: invalid Godot PCK path length')
+            name = f.read(length).rstrip(b'\0')
+            offset, size, entry_flags = field(f.read(36), '<QQ16xI', 0, label)
+            if name.endswith(b'.nvn.cache') and name.startswith((b'.godot/shader_cache/', b'res://.godot/shader_cache/')):
+                if entry_flags or not 0 < size <= index - base - offset:
+                    red(f'{label}: invalid Godot PCK shader cache member {name!r}')
+                caches.append((name.removeprefix(b'res://').decode('utf-8'), offset, size))
+        for name, offset, size in caches:
+            f.seek(base + offset)
+            found.extend(godot_cache_shaders(f.read(size), f'{label}/{name}'))
+    return found
+
+
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
 UE_RT_TAG = {b'S3': 6, b'S2': 7, b'S1': 8}   # ray generation, miss, and hit group
 def main_imports(img):   # the names main imports (its dynamic symbols)
@@ -6753,6 +6823,9 @@ def scan_file_in(args):
     if ext.lower() == '.hvp' and head[:8] == HVP6:
         found = hvp_shaders(path, '/' + rel)
         return rel, uniq_keys(found), set(), trees
+    if head[:8] == GODOT_PCK3:
+        found = godot_pck_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if head[:3] == b'PAK':   # a Heaps PAK archive (Dead Cells): only its shader cache is read, not its 2 GB of other files (heaps_pak_files, heaps_shaders)
         with open(path, 'rb') as f:
             members = heaps_pak_files(f)

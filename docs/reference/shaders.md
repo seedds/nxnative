@@ -565,6 +565,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the shader split reads the indexed `.zfx` members, uses the existing LZO1X decoder for compressed entries, and takes only stages with validated NVN code and control sections. Other files stay compressed in the archive.
 - **Found on:** [Brotato](../../dm/games/01002EF01A316000/README.md), where `boot.hvp` supplied 29 additional unique stages, including all four a boot had requested outside the original map.
 
+### NVN shader caches in Godot 4 resource packs
+
+- **Symptom:** `the shader split found no shaders in main or the RomFS` after a GLSLC capture produces no output. The boot log names missing NVN shader keys.
+- **Cause:** the Godot 4 console renderer ships `.nvn.cache` members in a Godot PCK v3 resource pack. The `GDSC` v4 caches hold size-prefixed `GRSC` / `NVNC` variants. Zstandard frames carry both the intermediate SPIR-V and the compiled GLSLC stages. The latter carry specialization keys that match vertex and pixel stages within a variant. [Godot's PCK directory reader](https://github.com/godotengine/godot/blob/4.6-stable/core/io/file_access_pack.cpp)
+- **Fix:** the split follows the unencrypted PCK index to the shader cache members, checks variant and compressed payload bounds, validates the GLSLC stages with the existing reader and pairs them by specialization key. It does not read unrelated assets. A synthetic pack checks pairing with reversed pixel order and rejection of a member that overlaps the directory.
+- **Found on:** [Unrailed 2: Back on Track](../../dm/games/01006D00241E6000/README.md#found-on-this-game), where 216 caches supplied 5,527 unique stages and 7,110 pairs. The split covered all 88 stages from the capture boot.
+
 ### GLSLC outputs in base64 in Heaps' shader cache
 
 - **Symptom:** the NSP script stops at `the shader split found no shaders in main or the RomFS` on a game whose `main` imports `glslcCompile` and whose RomFS is one or two `.pak` files.

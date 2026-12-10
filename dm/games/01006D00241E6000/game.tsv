@@ -1,0 +1,36 @@
+# Unrailed 2: Back on Track v1032.4e57e661, SDK 20.5.28, W4 Games' Godot 4.6.2, NVN.
+
+# ---- Identity ----
+title_id	01006D00241E6000
+program_id	01006D00241E6000
+
+# ---- App ----
+name	Unrailed 2: Back on Track
+ipa	Unrailed2BackOnTrack.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	v1032.4e57e661	main=61650c1ba1f3c5bd772807591f1163b0	subsdk0=7e5b952013e907d36f2dda62210eabb2	subsdk1=78a16124d05e8a03d3bbda9d4eb29f41	sdk=5f92c62d545bd33edcc4fc1353350873
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 supplies GLSLC and subsdk1 the Nintendo movie SDK. The game renders through NVN.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	nx.pck
+zip_store	.dat:.mp4:.nro:.pck:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x4000000
+# The game's .NET runtime reserves 20 GiB by default. Its own option fits alongside the 3.11 GiB SDK allocator in the compact alias layout.
+game_env	DOTNET_GCRegionRange=40000000
+# The console engine's worker pool grows until allocating another 64 MiB worker stack fails. Use its own limit to keep room in the SDK allocator.
+game_args	--nn_thread_pool_max_size=16
+
+# ---- Shaders ----
+depth_mode	zero
+shader_note	Unrailed 2: Back on Track shaders

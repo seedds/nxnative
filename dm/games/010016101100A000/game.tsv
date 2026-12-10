@@ -1,0 +1,38 @@
+# The House in Fata Morgana - Dreams of the Revenants Edition, Switch base game 1.0.0 (v0).
+# Unity 2017.4.33f1 IL2CPP with FMOD and NintendoSDK_movie, SDK 9.3.1, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010016101100A000
+program_id	010016101100A000
+
+# ---- App ----
+name	The House in Fata Morgana - Dreams of the Revenants Edition
+ipa	TheHouseInFataMorganaDreamsOfTheRevenantsEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=f7652f2e8082cf4fb0d2fc366802912e	subsdk0=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/AssetBundles/Switch/bgimage
+zip_store	.assets:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# Unity requests a 3.14 GiB heap. The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game sets near depth to zero before its first draw.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	The House in Fata Morgana - Dreams of the Revenants Edition shaders

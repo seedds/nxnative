@@ -483,6 +483,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [The Game of Life 2](0100B620139D8000/README.md) | `0100B620139D8000` | 1.0.2 (Mac tested) | 18.3.2 | Unity 2022.3.43f1 IL2CPP, FMOD | NVN | — |
 | [The Game of Life for Nintendo Switch](010012B020FDA000/README.md) | `010012B020FDA000` | 1.1.1 (Mac tested) | 14.3.1 | Unity 2021.3.16f1 IL2CPP, FMOD | NVN | [60 fps target](010012B020FDA000/README.md#frame-rate) |
 | [The Great Ace Attorney Chronicles](010036E00FB20000/README.md) | `010036E00FB20000` | 1.0.0 (base) | 10.4.1 | Capcom's MT Framework | NVN | <!-- frame-rate-note --> [60 fps patch](010036E00FB20000/README.md#frame-rate) |
+| [The House in Fata Morgana - Dreams of the Revenants Edition](010016101100A000/README.md) | `010016101100A000` | 1.0.0 (base, Mac opening verified) | 9.3.1 | Unity 2017.4.33f1 IL2CPP, FMOD | NVN | — |
 | [The Legend of Heroes: Trails from Zero](01001920156C2000/README.md) | `01001920156C2000` | 1.5.8 (Mac opening verified) | 22.2.8 | Yamaneko, DXVK 1.9.1 | Vulkan | — |
 | [The Legend of Heroes: Trails into Reverie](01008CB0156BC000/README.md) | `01008CB0156BC000` | 1.0.4 | 14.3.0 | PhyreEngine (PH3 Switch port) | NVN | <!-- frame-rate-note --> [60 fps target](01008CB0156BC000/README.md#frame-rate) |
 | [The Legend of Zelda: Breath of the Wild](01007EF00011E000/README.md) | `01007EF00011E000` | 1.9.0 | 20.5.22 | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN | [60 fps target](01007EF00011E000/README.md#frame-rate) |

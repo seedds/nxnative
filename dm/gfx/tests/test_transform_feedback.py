@@ -95,6 +95,18 @@ class FeedbackTests(unittest.TestCase):
         struct.pack_into('<I', control, 0xc8, 0xd8)
         self.assertIsNone(dmsh_ampere.transform_feedback(control))
 
+    def test_nvn2_feedback_reads_several_buffers(self):   # Pokémon Legends: Z-A – Nintendo Switch 2 Edition's skinning shader 2021b3d03e66db7e
+        control = bytearray(0x108)
+        control[0x54] = 4
+        struct.pack_into('<II', control, 0xc4, 0xd8, 0x108)
+        control[0xd8:0x104] = bytes.fromhex('01000000 0c000c0004000400 00000000 03030101 242526 000000 010101 28292a 000000 010101 20 00 01 2c 00 01')
+        self.assertEqual(dmsh_ampere.transform_feedback(control), [
+            {'stride': 12, 'outputs': [[1, 0, 1], [1, 1, 1], [1, 2, 1]]}, {'stride': 12, 'outputs': [[2, 0, 1], [2, 1, 1], [2, 2, 1]]},
+            {'stride': 4, 'outputs': [[0, 0, 1]]}, {'stride': 4, 'outputs': [[3, 0, 1]]}])
+        control[0x54] = 3   # a count that disagrees with the table: the fourth stride is read as a stream
+        with self.assertRaisesRegex(ValueError, 'unsupported transform feedback layout'):
+            dmsh_ampere.transform_feedback(control)
+
     @unittest.skipUnless(shutil.which('xcrun'), 'requires Metal compilers')
     def test_vertex_and_geometry_entries_compile_for_both_platforms(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -228,8 +228,14 @@ ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
 if [ -f "$ICON" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
-  # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked
-  sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
+  # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked.
+  # Cut a non-square image (such as box art passed as a fallback icon for a dump) to its centre square before scaling: sips -z alone stretches it, and sips applies -z before -c in one call.
+  SIDE=$(sips -g pixelWidth -g pixelHeight "$ICON" 2> /dev/null | awk '/pixelWidth:/ && $2 ~ /^[0-9]+$/ {w=$2+0} /pixelHeight:/ && $2 ~ /^[0-9]+$/ {h=$2+0} END {if (w>0 && h>0 && w!=h) print (w<h ? w : h)}')
+  if [ -n "$SIDE" ]; then
+    sips -s format png -c "$SIDE" "$SIDE" "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] && sips -z 1024 1024 "$AI/icon.png" > /dev/null
+  else
+    sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ]
+  fi || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
   printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"

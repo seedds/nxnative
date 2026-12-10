@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import signal
 import struct
@@ -25,6 +26,7 @@ import types
 import unittest
 import uuid
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / 'scripts/build_ipa_from_nsp.py'
@@ -160,6 +162,39 @@ class Icon(unittest.TestCase):
         with mock.patch.object(pack_app.subprocess, 'run', side_effect=empty_out):
             self.refused(bad, 'Warning: wrote empty file')
 
+    def test_non_square_is_centre_cropped(self):   # portrait and landscape covers: margins are cropped away, not stretched into the icon
+        def make_png(w, h, color):
+            def chunk(kind, data): return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+            rows = b''.join(b'\0' + b''.join(bytes(color(x, y)) for x in range(w)) for y in range(h))
+            return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
+        cases = (
+            ('portrait', 80, 120, lambda x, y: (0, 255, 0) if 20 <= y < 100 else (255, 0, 0)),
+            ('landscape', 120, 80, lambda x, y: (0, 255, 0) if 20 <= x < 100 else (255, 0, 0)),
+        )
+        points = ((8, 8), (512, 512), (1015, 1015), (8, 1015), (1015, 8))
+        for label, w, h, color in cases:
+            with self.subTest(label=label):
+                icon = self.tmp / f'{label}.png'
+                icon.write_bytes(make_png(w, h, color))
+                out = self.tmp / f'{label}.icns'
+                pack_app.make_icns(str(icon), out)
+                iconset = self.tmp / f'{label}.iconset'
+                subprocess.run(['iconutil', '-c', 'iconset', out, '-o', iconset], check=True, capture_output=True)
+                member = iconset / 'icon_512x512@2x.png'
+                said = subprocess.run(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', member], check=True, capture_output=True, text=True).stdout
+                self.assertEqual(re.findall(r'pixel(?:Width|Height): (\d+)', said), ['1024', '1024'])
+                bmp = self.tmp / f'{label}.bmp'
+                subprocess.run(['sips', '-s', 'format', 'bmp', member, '--out', bmp], check=True, capture_output=True)
+                data = bmp.read_bytes()
+                off = struct.unpack_from('<I', data, 10)[0]
+                bw, bh = struct.unpack_from('<ii', data, 18)
+                ch = struct.unpack_from('<H', data, 28)[0] // 8
+                stride = ((bw * ch + 3) // 4) * 4
+                pixels = [(data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch + 2],
+                           data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch + 1],
+                           data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch]) for x, y in points]
+                self.assertEqual(pixels, [(0, 255, 0)] * len(points))
+
     def test_image(self):
         icon = self.tmp / 'icon.jpg'
         subprocess.run(['sips', '-s', 'format', 'jpeg', '-z', '256', '256', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns',
@@ -207,6 +242,7 @@ class PackReuse(unittest.TestCase):
         self.clang, self.swiftc, self.sdk = t / 'bin/clang', t / 'bin/swiftc', t / 'sdk'
         self.codesign = t / 'bin/codesign'
         self.failed_tool = None
+        self.icon_dims = (256, 256)
         real_run, real_which = pack_app.run, shutil.which
         def fake_run(cmd):
             cmd = [str(c) for c in cmd]; self.commands.append(cmd)
@@ -222,11 +258,13 @@ class PackReuse(unittest.TestCase):
                 if '--version' in cmd: return (self.clang_version if name == 'clang' else self.swiftc_version) + '\n'
                 out = Path(cmd[cmd.index('-o') + 1]); out.write_bytes(b'fake ' + name.encode()); out.chmod(0o755); return ''
             if name in ('codesign', 'other-codesign'): return ''
-            if name == 'sips': Path(cmd[cmd.index('--out') + 1]).write_bytes(b'png'); return ''
+            if name == 'sips':
+                if '-g' in cmd: return f'{cmd[-1]}\n  pixelWidth: {self.icon_dims[0]}\n  pixelHeight: {self.icon_dims[1]}\n'
+                Path(cmd[cmd.index('--out') + 1]).write_bytes(b'png'); return ''
             if name == 'iconutil': Path(cmd[cmd.index('-o') + 1]).write_bytes(b'icns'); return ''
             return real_run(cmd)
         def which(name): return str(self.codesign) if name == 'codesign' else real_which(name)
-        def icon_png(jpg, size, png): fake_run(['sips', '-s', 'format', 'png', '-z', size, size, jpg, '--out', png])
+        def icon_png(jpg, png, *ops, src=None): fake_run(['sips', '-s', 'format', 'png', *map(str, ops), src or jpg, '--out', png])
         for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'icon_png', icon_png), mock.patch.object(pack_app, 'HERE', t / 'source'),
                       mock.patch.object(pack_app, 'can_clone', return_value=False), mock.patch.object(shutil, 'which', which)):
             patch.start(); self.addCleanup(patch.stop)
@@ -277,6 +315,25 @@ class PackReuse(unittest.TestCase):
         self.args.settings = None
         self.assertEqual(pack_app.info_plist(self.args, '26.6', False)['DMLauncherCommands'], ['update-prewarm'])
         self.assertIn('"--update-prewarm"', (REPO / 'dm/mac/launcher.c').read_text())   # the command the key promises
+
+    def test_icon_is_cut_to_its_centre_square_not_stretched(self):   # a front end's cover for a dump may be box art (302x372); square icons skip the crop
+        self.icon_dims = (302, 372)
+        self.pack()
+        sips = [c for c in self.commands if Path(c[0]).name == 'sips' and '-g' not in c]
+        crop = next(c for c in sips if '-c' in c)
+        self.assertEqual(crop[crop.index('-c') + 1:crop.index('-c') + 3], ['302', '302'])
+        sizes = [c for c in sips if '-z' in c]
+        self.assertEqual(len(sizes), 2 * len(pack_app.ICON_SIZES))
+        self.assertTrue(all(c[c.index('--out') - 1].endswith('square.png') for c in sizes))   # every size comes from the square
+        # Square icon: skip -c and scale every size straight from full.png
+        self.icon_dims = (256, 256)
+        (self.tmp / 'icon.jpg').write_bytes(b'square icon')
+        self.pack()
+        sips = [c for c in self.commands if Path(c[0]).name == 'sips' and '-g' not in c]
+        self.assertFalse(any('-c' in c for c in sips))
+        sizes = [c for c in sips if '-z' in c]
+        self.assertEqual(len(sizes), 2 * len(pack_app.ICON_SIZES))
+        self.assertTrue(all(c[c.index('--out') - 1].endswith('full.png') for c in sizes))
 
     def test_retargeted_input_symlink_repacks(self):
         msl = self.tmp / 'msl'

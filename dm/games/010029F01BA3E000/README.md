@@ -14,16 +14,20 @@ The NPDM declares 80 MiB of system resources. The shared SDK rules match the 62 
 
 ## Mac verification
 
-On 2026-12-10, a fresh save booted through the H.264 opening video, brightness setup, title menu and prologue to the first playable room. The windowed run took about four minutes with audio and the Metal HUD enabled. It recorded zero runtime `[RED]` lines, crashes or audio underruns. Process footprint fell from 3,831 MiB to about 3,600 MiB during the first minute of gameplay, with about 1,900 MiB of Metal allocations. Later gameplay, save reload and iOS remain unverified. The final Mac app and iOS IPA builds were skipped.
+On 2026-12-10, a fresh save booted through the H.264 opening video, brightness setup, title menu and prologue to the first playable room. The windowed run took about four minutes with audio and the Metal HUD enabled. It recorded zero runtime `[RED]` lines, crashes or audio underruns. Process footprint fell from 3,831 MiB to about 3,600 MiB during the first minute of gameplay, with about 1,900 MiB of Metal allocations. Later gameplay and iOS remain unverified. The final Mac app and iOS IPA builds were skipped.
 
 ## Frame rate
 
-Measured at 1920 × 1080 output on an Apple M6 Mac mini (16 GB, macOS 27.2.1, Xcode 27.2), using the game's stock frame pacing. Displayed FPS uses actual presentation timestamps, including time lost to discarded frames.
+The profile targets 60 fps with `fps_target 60`. The shared Unreal matcher finds `t.MaxFPS` and `rhi.SyncInterval` by their registered names. In the opening, the host lowered `rhi.SyncInterval` from two refreshes to one on both Unreal threads. `DM_FPS_TARGET=0` restores stock timing. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
 
-| Scene | Sample | Displayed FPS | Display interval p50 / p95 | Discarded frames |
+Measured at 1920 × 1080 game output on an Apple M6 Mac mini (16 GB, macOS 27.2.1, Xcode 27.2) with audio and the Metal HUD enabled. Displayed FPS uses actual presentation timestamps, including time lost to discarded frames. **Continue** loaded the same opening autosave at both rates. A 0.75-second forward input ended at the same spot by the doorway in both runs, within visual comparison. The runs recorded no runtime `[RED]` lines, crashes or audio underruns.
+
+| Scene | Sample per mode | Stock FPS | 60 fps default | Display interval p95, stock / 60 fps |
 |---|---:|---:|---:|---:|
-| Title menu | 14.5 s | 30.43 | 33.33 / 45.10 ms | 0 of 442 |
-| Unwelcome Guest, inside the house | 56 s | 30.05 | 33.33 / 46.95 ms | 13 of 1,697 |
+| Title menu | 11 s | 29.73 | 60.00 | 33.33 / 16.67 ms |
+| Unwelcome Guest, inside the house | 20 s | 29.61 | 60.02 | 41.67 / 16.67 ms |
+
+The 60 fps samples discarded zero frames. The stock samples discarded one in the title menu and five inside the house.
 
 ## Driving it on the Mac
 

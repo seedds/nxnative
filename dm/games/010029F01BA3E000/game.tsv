@@ -29,6 +29,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x5000000
 
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+
 # ---- Graphics ----
 # The game sets the NVN near plane to zero during startup.
 depth_mode	zero

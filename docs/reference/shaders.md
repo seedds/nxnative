@@ -2025,6 +2025,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_transform_feedback.py` exercises reordered scalar components, an empty table, and a truncated table. All four shaders carrying this layout compiled on the Mac. With the rebuilt readers overlaid for the opening battle, `3bbe5e30a4eb784a` (the 172-byte blade effect reader) drew without the warning, and the host counted up to eight feedback captures per frame. The `t_geometry_feedback` GPU readback passed all 110 checks. A scan of 11 other local Switch 2 shader packages found no nonempty feedback tables in the vertex and geometry records.
 - **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0.
 
+### NVN2 feedback tables with several buffers
+
+- **Symptom:** the 3D world draws as a few huge flat untextured polygons while 2D layouts are right. The shader build logs `unsupported transform feedback layout (2 buffers …)` (or 3, 4) for the skinning shaders, which get no capture entry; the meshes then read feedback buffers nothing wrote.
+- **Cause:** the reader took only the single-buffer table. A table for n buffers is u32 1, n u16 strides, n u8 streams, n u8 scalar counts, then each buffer's varying components (with their zero and one bytes) in turn. Control byte `+0x54` holds n; the single-buffer records leave it 0.
+- **Fix:** `dmsh_ampere.transform_feedback` reads n from `+0x54` (0 as 1, at most 4) and each buffer's layout in order; a table that does not fit exactly is still refused.
+- **Check:** `test_transform_feedback.py` decodes `2021b3d03e66db7e`'s table (strides 12/12/4/4) and refuses it with a wrong count. All 28 skinning shaders of the game decode to one layout each, and `2021b3d03e66db7e`'s buffer sizes match a pass dump's feedback binds (2808/2808/936/936 bytes for 234 vertices). Rebuilt into the library, the world and characters draw correctly.
+- **Found on:** [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](../../dm/games/0400F43008C44001/README.md), 2.0.2.
+
 ### A passthrough geometry shader that writes the layer
 
 - **Symptom:** a pale blue wash over every 3D scene with atmosphere; the HUD is clean, and the albedo and normal targets are right. A 3D table (`texraw`) has data in plane 0 only, and the pass that fills it has no `L … layered pass` line and draws with `gs=-`.

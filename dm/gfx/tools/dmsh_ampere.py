@@ -40,8 +40,12 @@ def early_fragment_tests(ctl):
     return len(ctl) > EARLY_FRAGMENT_TESTS and ctl[EARLY_FRAGMENT_TESTS] != 0
 
 
+TF_BUFFERS = 0x54   # the number of feedback buffers (Pokémon Legends: Z-A – Nintendo Switch 2 Edition's skinning shaders: 2, 3 or 4)
+
+
 def transform_feedback(ctl):
-    """Read the single-buffer NVN2 layout whose entries name scalar varying components."""
+    """Read the NVN2 feedback table: u32 1, a u16 stride per buffer, a u8 stream per buffer, a u8 scalar count per buffer, then for each buffer its scalars'
+    varying components, a zero byte each and a 1 each. The buffer count is control byte +0x54; 0 there reads as one buffer."""
     if len(ctl) < 0xcc:
         return None
     start, end = struct.unpack_from('<II', ctl, 0xc4)
@@ -49,12 +53,20 @@ def transform_feedback(ctl):
         return None
     if not 0xcc <= start <= end - 8 or end > len(ctl):
         raise ValueError('transform feedback table extends outside its control section')
-    buffers, stride, stream, count = struct.unpack_from('<IHBB', ctl, start)
-    if buffers != 1 or stream != 0 or not count or stride != count * 4 or start + 8 + count * 3 > end:
-        raise ValueError(f'unsupported transform feedback layout ({buffers} buffers, stream {stream}, stride {stride}, {count} scalar outputs)')
-    table = start + 8
-    attributes = ctl[table:table + count]
-    if any(not 0x20 <= a < 0xa0 for a in attributes) or any(ctl[table + count:table + 2 * count]) or ctl[table + 2 * count:table + 3 * count] != b'\x01' * count:
-        raise ValueError('unsupported transform feedback varying table')
-    outputs = [[(a - 0x20) // 4, a % 4, 1] for a in attributes]
-    return [{'stride': stride, 'outputs': outputs}, [], [], []]
+    n = ctl[TF_BUFFERS] or 1
+    head = start + 4 + 4 * n
+    if n > 4 or head > end:
+        raise ValueError(f'unsupported transform feedback layout ({n} buffers)')
+    first = struct.unpack_from('<I', ctl, start)[0]
+    strides = struct.unpack_from(f'<{n}H', ctl, start + 4)
+    streams, counts = ctl[start + 4 + 2 * n:start + 4 + 3 * n], ctl[start + 4 + 3 * n:head]
+    out, table = [], head
+    for b, (stride, stream, count) in enumerate(zip(strides, streams, counts)):
+        if first != 1 or stream != 0 or not count or stride != count * 4 or table + count * 3 > end:
+            raise ValueError(f'unsupported transform feedback layout ({n} buffers, buffer {b} stream {stream}, stride {stride}, {count} scalar outputs)')
+        attributes = ctl[table:table + count]
+        if any(not 0x20 <= a < 0xa0 for a in attributes) or any(ctl[table + count:table + 2 * count]) or ctl[table + 2 * count:table + 3 * count] != b'\x01' * count:
+            raise ValueError('unsupported transform feedback varying table')
+        out.append({'stride': stride, 'outputs': [[(a - 0x20) // 4, a % 4, 1] for a in attributes]})
+        table += count * 3
+    return out + [[]] * (4 - n)

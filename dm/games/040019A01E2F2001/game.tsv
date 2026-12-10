@@ -1,0 +1,39 @@
+# Metroid Prime 4: Beyond – Nintendo Switch 2 Edition 1.1.0 (SDK 19 built for the Switch 2 (Ounce), Retro Studios' engine, NVN2).
+# Program 1 of a two-program application (010019A01E2F2000): MaterialArchive.arc and the .pak archives are in program 0's RomFS (040019A01E2F2000), which the split and the host read.
+# The upgrade add-on is index 1 (010019A01E2F3001). See README.md.
+
+# ---- Identity ----
+title_id	040019A01E2F2001
+program_id	040019A01E2F2001
+
+# ---- App ----
+name	Metroid Prime 4: Beyond – Nintendo Switch 2 Edition
+ipa	MetroidPrime4BeyondNintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.1.0	main=b4d29f87732cae04b9613d4f863975ae	subsdk0=a586963a561337718f0a90db7739ff1e	sdk=e47cc88bd502d0d9e6bcab0b1ae3ec14
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Patch/OunceMaterialOverrides.pak.patch
+zip_store	.arc:.dat:.ndsr:.pak:.patch:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Worlds/=worlds /Patch/=patch /Preload/=preload /UI/=ui
+shader_note	Metroid Prime 4: Beyond – Nintendo Switch 2 Edition shaders
+# Switch 2 Edition: the NVN2 chunks of the MTRL forms, not the Switch 1 SNVN ones
+rfrm_chunk	NVN2

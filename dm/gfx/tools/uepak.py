@@ -933,16 +933,37 @@ def lslg_rt_records(s):
         pos += ncode
     return records
 
+CTL_BASE_LEN = 0x878   # control +0x14: the words every Switch control section has; +0x20 (its own length) is this plus the extension (+0x18) and a few bytes
+CTL_STD_LEN = 0x880   # the length of a control section without an extension
+
+def _extended_control(s, k):
+    """A Switch control section whose header declares an extension after the standard 0x880 bytes: +0x14 is the base length 0x878, +0x18 the extension's length and +0x20 the section's own
+    length, which the length word before the magic repeats (Professor Layton and the New World of Steam's four large compute shaders: 0x8188 to 0xe4ba8 bytes, with 4 to 7 bytes
+    between the extension's end and the section's). The standard part holds the stage, thread group and resources the host reads at fixed offsets; the extension is not read.
+    → the standard part with +0x20 set to 0x880, as a control section without an extension, or None when the header does not describe this layout."""
+    if k + CTL_STD_LEN + 4 > len(s): return None
+    base, ext, total = struct.unpack_from('<I', s, k + 0x14)[0], struct.unpack_from('<I', s, k + 0x18)[0], struct.unpack_from('<I', s, k + 0x20)[0]
+    nctl = struct.unpack_from('<I', s, k - 4)[0]
+    if base != CTL_BASE_LEN or not ext or total <= base + ext or nctl != total or nctl & 3: return None
+    ctl = bytearray(s[k:k + CTL_STD_LEN]); struct.pack_into('<I', ctl, 0x20, CTL_STD_LEN)
+    return bytes(ctl)
+
 def raw_record(s):
-    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.
-    The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
+    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail
+    (or more, when the header declares an extension after them: _extended_control). The stage comes from the archive's frequency.
+    → (control section, code area), or None without a unique valid layout."""
     if s[:4] == b'LSLG': return None
     found = None
     for marker in re.finditer(CTL_MAGIC, s):
         k = marker.start()
         if s[k:k + 8] == CTL_NVN2: continue
         sections = _maxwell_sections(s, k, control_size=0x880)
-        if sections is None: continue
+        if sections is None:
+            extended = _extended_control(s, k)
+            if extended is None: continue
+            code = _maxwell_sections(s, k)
+            if code is None: continue
+            sections = (extended, code[1])
         if found is not None: return None
         found = sections
     return found

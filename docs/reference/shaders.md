@@ -1014,6 +1014,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` `ue_shaders` takes such a record when it is not `LSLG`, its stage from the record itself (`nvn2_stage`: the control section's stage byte, else the SPH), and checks the stage against the frequency in that numbering. Covered by `dm/tools/tests/test_uepak_iostore.py` (a synthetic decoded archive).
 - **Found on:** [Orbitals](../../dm/games/040032B023CA4000/README.md) (Unreal Engine 5.6.1): 40,995 shaders in the two libraries (4,515 + 36,480), 23,432 unique (3,556 vertex, 16,459 pixel, 3,415 compute, 2 geometry), split in 57 s.
 
+### Extended control sections in a raw Unreal shader archive
+
+- **Symptom:** the NSP script's shader split stops with `[RED] /ue_shaders/ShaderArchive-IoStore-….ushaderbytecode: shader 102 has no recognized Unreal shader record layout` (then 1765, 2058, 2218), on an archive whose other 3,275 records read as raw ones (`uepak.raw_record`, Godzilla's untagged layout): `uepak.raw_record` asks for a control section of exactly 0x880 bytes and these have 0x8188 to 0xe4ba8.
+- **Cause:** the control section's header declares an extension after the standard part: +0x14 the base length 0x878, +0x18 the extension's length, +0x20 the section's own length, which the length word before the magic repeats. A control section without an extension has 0x878 + 0 + 8 = 0x880 (the 8 bytes between the extension's end and the section's end are 4 to 7 in the four met); the extended ones carry 0x7908 to 0xe432c more. All four are compute shaders of thread group 1×1×1 with 40 KB to 1.2 MB of code, and the extension is not read by the host, which takes the stage, thread group and resources from fixed offsets of the standard part.
+- **Fix:** `uepak._extended_control` accepts a record whose header describes this layout (base 0x878, an extension, a total the preceding length word repeats, all multiple of 4) and hands out the standard 0x880 bytes with +0x20 set to 0x880, as a control section without an extension; `raw_record` takes it when the 0x880 layout does not fit. Covered by `dm/tools/tests/test_uepak.py` (a synthetic extended record and one whose header does not agree).
+- **Found on:** [Professor Layton and the New World of Steam](../../dm/games/01007E301AA90000/README.md) (Unreal Engine 5.5 / 5.6): 12,298 shaders in its two archives, these four in `ShaderArchive-IoStore-a1b6036ed3d34cc5`.
+
 ### IoStore patch containers keep their shader groups in the base container
 
 - **Symptom:** `ValueError: …/Glow-Switch_0_P.utoc: shader group 0 has no chunk` from `uepak.py io_archive` while the NSP script decodes the shaders (`decode_ue_shaders`, after `[4/8] UE shader decode`).

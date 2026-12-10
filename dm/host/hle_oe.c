@@ -377,10 +377,12 @@ HLE_FORCE("_ZN2nn2gs3sdk26SetGraphicsFrameLengthModeENS1_23GraphicsFrameLengthMo
           void, h_gs_FrameLength, int mode) {
     static int last = -1; if (mode != last) { LOG("gs: graphics frame length mode %d (0 auto, 1 30 fps, 2 60 fps, 3 120 fps)", mode); last = mode; }
 }
+__attribute__((weak)) int dm_display_target(int *w, int *h) { (void)w; (void)h; return 0; }   // hle_display.c; host unit tests have none
 // A Switch 2 game docked reads the TV's resolution here, as the console reports it: the tier QueryDisplayBufferMaxResolution and ListDisplays give (hle_vi.c: DM_DISPLAY_RES, else the
 // largest the host display holds). Hogwarts Legacy (Switch 2) sizes its DLSS output from it: with 1920x1080 it rendered 960x540, with 2560x1440 1280x720, as Digital Foundry measured
-// on a 1440p TV. Handheld, and every Switch 1 game, keeps 1280x720 and 1920x1080.
-HLE_FORCE("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", "default display resolution: docked 1920x1080 (a Switch 2 game: the TV tier, hle_vi.c), handheld 1280x720", void, h_oe_DefRes, int *w, int *h) {
+// on a 1440p TV. Handheld, and every Switch 1 game, keeps 1280x720 and 1920x1080. With Native resolution on (hle_display.c), every game is told the display's size, in either console mode.
+HLE_FORCE("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", "default display resolution: docked 1920x1080 (a Switch 2 game: the TV tier, hle_vi.c), handheld 1280x720; the display's size with Native resolution on", void, h_oe_DefRes, int *w, int *h) {
+    int nw = 0, nh = 0; if (dm_display_target(&nw, &nh)) { if (w) *w = nw; if (h) *h = nh; return; }
     int con = opmode() == 1, tw = 1920, th = 1080;
     if (con && dm_sdk_ounce() && dm_vi_docked_res(&tw, &th)) {
         static atomic_int once;

@@ -34,6 +34,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_audio_spsc
 	$(B)/t_audio_stats
 	$(B)/t_fpslock
+	$(B)/t_display
 	$(B)/t_uecvar
 	$(B)/t_oodle
 	$(B)/t_ue_heap_span
@@ -275,6 +276,9 @@ $(B)/t_audio_in: t_audio_in.c ../hle_audio.c ../audio_input.c ../audio_input.h .
 audio-in: $(B)/t_audio_in
 	$(B)/t_audio_in
 run: audio-in
+run: $(B)/t_display
+$(B)/t_display: t_display.c ../hle_display.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_display.c ../hle_display.c
 $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_dualsense_mic.c ../dualsense_mic_mac.c
 .PHONY: dualsense-mic

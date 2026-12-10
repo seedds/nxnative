@@ -146,6 +146,7 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
 HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE", "built-in panel identity; the host has no panel: all zero", Result, h_vi_PanelId, void *out) {
     memset(out, 0, 0x18); return RES_OK;
 }
+__attribute__((weak)) int dm_display_target(int *w, int *h) { (void)w; (void)h; return 0; }   // hle_display.c; graphics unit tests have none
 // Switch 2 BufferMaxResolution tiers. Handheld reports 1080p; docked takes DM_DISPLAY_RES (720, 1080, 1440 or 2160), else the largest tier the host display holds (1080p when unknown).
 #ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
@@ -187,9 +188,11 @@ HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default disp
     int w, h, fixed = 0;
     uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h, &fixed) : 1;
     uint8_t *p = out; memset(p, 0, 0x60); strcpy((char *)p, "Default");
-    p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]}; memcpy(p + 0x48, lim, sizeof lim);
-    static atomic_int once;
-    if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", k_buf_max_res[r][0], k_buf_max_res[r][1], fixed ? " (DM_DISPLAY_RES)" : "");
+    uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]};
+    int tw = 0, th = 0;   // the display size the host tells games with Native resolution on (hle_display.c; its patches.py and hle_nro.c give FC 27's swapchain the same): the layer holds that much
+    if (dm_display_target(&tw, &th)) { lim[1] = (uint64_t)tw; lim[2] = (uint64_t)th; static atomic_int once_native; if (!atomic_exchange(&once_native, 1)) LOG("vi::ListDisplays %dx%d (the size Native resolution tells games)", tw, th); }
+    else { static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", k_buf_max_res[r][0], k_buf_max_res[r][1], fixed ? " (DM_DISPLAY_RES)" : ""); }
+    p[0x40] = 1; memcpy(p + 0x48, lim, sizeof lim);
     return 1;
 }
 HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }

@@ -2413,6 +2413,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `hle_vi.c` writes the currently configured guest vsync rate in Hz for the display returned by the host's `OpenDefaultDisplay`. An unrecognized display still gets `0x272` with the output untouched. `t_vi_history` verifies the 60 and 120 Hz replies and the invalid-display case.
 - **Found on:** Cyberpunk 2077 (v262144). Reporting 60 Hz in the original Mac test reduced about 5,600 window initializations in 180 seconds to three and let the game proceed to its loading screen. [PR #3293](https://github.com/seedds/nxnative/pull/3293)
 
+### The display's size, with Native resolution
+
+- **Symptom:** text, HUD and 2D look soft on a large screen: the game draws at 1080p (or 720p) and the host enlarges the picture to the window.
+- **Cause:** the game sizes its picture from what it is told about the display, `nn::oe::GetDefaultDisplayResolution` (1920x1080 docked, 1280x720 handheld) or `nn::vi::ListDisplays`' largest layer, or from a table of its own that the host cannot see; the host answered the Switch's sizes every time.
+- **Fix:** with Native resolution on (`DM_NATIVE_RESOLUTION=1`, the launcher's setting, or the profile's `native_res 1`) `hle_display.c` decides one size for the run, the 16:9 picture that fits the screen's pixels (`front_display_pixels`, at most 3840x2160, at least 1280x720), and both calls answer it in either console mode; `DM_DISPLAY_SIZE=WxH` sets another size and `off` none. A build whose renderer takes the size from elsewhere has cuts in its `patches.py` that load the size from words of the module's key page, which `hle_nro.c` fills before the page is sealed (code cannot be written on iOS), keyed by the NRO's build ID. A game that does neither keeps its size.
+- **Check:** the log's `main: native resolution: games are told the display is WxH`; `make -C dm/host/tests GAME=<id> run` (`t_display`).
+- **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (SDK 22.2.0): 1920x1080.
+
 ### A game that decodes its code at run time
 
 - **Symptom:** `registered NROs not found` from `nro_collect.py` in a game whose RomFS has an NRR, or `[RED] ro::LoadModule: no rewritten NRO with SHA-256 …`. `main` is small (about 600 KB of code) beside a data segment of random-looking bytes.

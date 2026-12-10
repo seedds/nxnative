@@ -43,7 +43,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
-BGFX_SHADER = re.compile(rb'[VF]SH\x05|CSH\x03')
+BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 OP_DECORATE, OP_MEMBER_DECORATE, OP_TYPE_ARRAY, OP_TYPE_RTARRAY, OP_TYPE_STRUCT = 71, 72, 28, 29, 30
 DEC_ARRAY_STRIDE, DEC_BINDING, DEC_SET = 6, 33, 34
 DEC_BUILTIN, DEC_LOCATION = 11, 30
@@ -72,14 +72,16 @@ def whole_module(data, start, end):
 
 
 def bgfx_modules(data):
-    """Read the size-delimited SPIR-V payload of a bgfx v5 graphics or v3 compute shader."""
+    """Read size-delimited SPIR-V from bgfx v5/v6/v8 graphics and v3 compute shaders."""
     for match in BGFX_SHADER.finditer(data):
-        pos = match.end() + 4   # shader I/O hash
+        version = data[match.end() - 1]
+        pos = match.end() + (8 if version >= 6 else 4)   # separate input and output hashes from v6
         if pos + 2 > len(data): break
+        uniform_size = 9 if version >= 8 else 7   # includes the name length byte; v8 adds texture component and dimension
         uniforms = struct.unpack_from('<H', data, pos)[0]; pos += 2
         for _ in range(uniforms):
             if pos >= len(data): break
-            pos += 7 + data[pos]   # name length, name, type, element count, register index and count
+            pos += uniform_size + data[pos]
         if pos + 4 > len(data): continue
         size = struct.unpack_from('<I', data, pos)[0]
         start, end = pos + 4, pos + 4 + size

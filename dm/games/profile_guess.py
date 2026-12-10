@@ -523,15 +523,17 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False):
     if 'glslcCompile' in nro_imp:   # an NRO compiles (Portal's materialsystem.nro): the GLSLC module is one nro_modules adds to a provisional profile, so any of the ExeFS's counts
         glslc_mods = sorted({*glslc_mods, *(p.name for p in exefs.iterdir() if p.name.startswith('subsdk') and defines(p.name))}, key=load_order)
     spirv, vk_gro_cache, vk_named = 0, False, named_vulkan(main, imports)
+    vk_imports = _vk_imports(imports)
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
     import uepak
-    if 'nvnBootstrapLoader' not in imports and (vk_named or _vk_imports(imports)):
+    if 'nvnBootstrapLoader' not in imports and (vk_named or vk_imports):
         import vk_shaders
         kinds = collections.Counter(kind for _, kind in vk_shaders.spirv_inputs(str(romfs)))
         spirv = sum(kinds.values())
         vk_gro_cache = bool(kinds['gro'])
-        if not spirv and vk_named: spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
+        if not spirv and (vk_named or vk_imports - {'vkGetInstanceProcAddr'}):
+            spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
     gl_files = 0
     if gl_names or fixed_calls:
         from gl_shaders import is_standalone_glsl, paired_sources, text_of

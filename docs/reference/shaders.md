@@ -105,6 +105,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `vk_shaders.py` checks the material and bgfx headers, bounds-checks the uniform records and shader length, and requires the SPIR-V instruction stream to occupy that length exactly. It deduplicates by the same hash of the payload that the runtime uses. Compute rows include their workgroup size. Fragment shaders with three or more color outputs keep their normal MRT layout, which Metal cannot compile as dual-source blending.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 1,784 unique graphics and 44 compute modules, including 11 built-in modules in `main`.
 
+### Vulkan shaders in bgfx v6 and v8 records
+
+- **Symptom:** The packer starts a Vulkan boot capture even though `main` embeds SPIR-V. The capture can miss shaders first used after boot.
+- **Cause:** The bgfx shader reader expected the v5 graphics header. The v6 and v8 records have separate input and output hashes, and v8 also stores two texture metadata bytes per uniform. The packer checked the executable for these modules only on its name-based Vulkan detection path. [bgfx Vulkan shader reader](https://github.com/bkaradzic/bgfx/blob/master/src/renderer_vk.cpp)
+- **Fix:** Read the hashes and uniform table according to the record version, then check the declared payload size and SPIR-V instruction boundaries before hashing the module. The packer inspects `main` for games with either named Vulkan commands or direct Vulkan imports beyond `vkGetInstanceProcAddr` and translates the modules without a capture boot.
+- **Found on:** [Unavowed 1.1.0](../../dm/games/0100C18014DC0000/README.md#found-on-this-game).
+
 ### RenderDragon NVN material shaders
 
 - **Symptom:** the split finds the built-in shaders in `main` and misses the vertex and fragment stages in RenderDragon's NVN materials. The boot log reports missing shader keys as the game starts drawing.

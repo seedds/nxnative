@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); import profile_guess as pg
@@ -65,6 +66,24 @@ class RenderDragon(unittest.TestCase):
         bad = bgfx(good + b'\0' * 4)
         stray = struct.pack('<I', len(good)) + good
         self.assertEqual([code for _, code in vk.bgfx_modules(stray + bad + bgfx(good))], [good])
+
+    def test_v6_and_v8_graphics_payloads_follow_their_uniform_tables(self):
+        uniform = b'\x04test' + struct.pack('<BBHH', 0, 1, 0, 1)
+        hashes_and_count = struct.pack('<IIH', 1, 2, 1)
+        vertex, fragment = spirv(1), spirv(2)
+        v6 = b'VSH\x06' + hashes_and_count + uniform + struct.pack('<I', len(vertex)) + vertex
+        v8 = b'FSH\x08' + hashes_and_count + uniform + b'\x01\x02' + struct.pack('<I', len(fragment)) + fragment
+        self.assertEqual([code for _, code in vk.bgfx_modules(v6 + v8)], [vertex, fragment])
+        self.assertEqual(list(vk.bgfx_modules(v8[:-4])), [])
+
+    def test_direct_vulkan_imports_see_embedded_shaders_before_capture(self):
+        imports = [('vkGetDeviceProcAddr', False, 0), ('vkGetInstanceProcAddr', False, 0)]
+        with (tempfile.TemporaryDirectory() as d,
+              mock.patch.object(pg, 'nso', return_value=(bgfx(spirv(1)), '', [0, 0, 0], 0)),
+              mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports)):
+            sources = pg.build_sources(d, d, ['main'])
+        self.assertEqual(sources['graphics'][0], 'vulkan')
+        self.assertFalse(sources['vk_capture'][0])
 
     def test_material_sources_and_deduplication(self):
         with tempfile.TemporaryDirectory() as d:

@@ -20,6 +20,8 @@
 #include <os/proc.h>   // os_proc_available_memory
 #endif
 __attribute__((weak)) void dm_session_events_end_crash_exit(int exit_code) { (void)exit_code; }   // session_events.c provides the strong definition (standalone tests include hle_svc.c alone)
+// hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
+__attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
 
 #define SWITCH_ALIAS  DM_SWITCH_ALIAS    // a Switch's alias region: 64 GB
 #define SWITCH2_ALIAS DM_SWITCH2_ALIAS   // a Switch 2's alias region on Mac: 128 GB
@@ -1665,6 +1667,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint32_t h = hle_new_transfer_memory(memory);
         if (!h) { regs[0] = 0xce01u; return 0; }
         regs[0] = 0; regs[1] = h; return 0;
+    }
+    case 0x07: {  // ExitProcess(): no arguments; the SDK's exit/_exit path ends with this call
+        // Returning success let nro6's Sys_Error → Plat_ExitProcess → _exit fall through into nn::diag::Abort and crash the host; a guest exit ends the process cleanly
+        LOG("svcExitProcess: the guest ended the process");
+        dm_host_shutdown("svcExitProcess");
+        for (;;) pause();   // dm_host_shutdown does not return
     }
     case 0x26: {  // Break(reason, ptr, size): SDK fatal abort
         uint32_t res = (regs[1] && regs[2] >= 4) ? *(uint32_t *)regs[1] : 0;

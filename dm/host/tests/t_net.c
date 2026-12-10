@@ -131,6 +131,10 @@ int main(int argc, char **argv) {
     uint8_t zero_len[16]; memcpy(zero_len, b, 16); zero_len[0] = 0;
     CHECK(h_nsk_SendTo(u, "z", 1, 0, zero_len, 16) == 1, "sin_len 0 is accepted, as hand-written game code leaves it");
     CHECK(h_sk_Recv(v, data, sizeof data, 0) == 1, "and arrives");
+    uint8_t junk_len[16]; address(junk_len, 0x7f000001, 0); junk_len[0] = 0x80;   // Portal 2's engine binds with an uninitialized sin_len (0x80 in its LAN crash log)
+    int j = h_sk_Socket(2, 2, 0);
+    CHECK(j >= 0 && h_sk_Bind(j, junk_len, 16) == 0, "a nonzero sin_len is ignored, as FreeBSD's bind ignores sa_len");
+    h_sk_Close(j);
 
     // RecvMsg / SendMsg (gRPC's reads and writes): Horizon's 0x30-byte msghdr, gathered and scattered through one host buffer
     sk_iovec out_iov[3] = {{NULL, 0}, {(void *)"abc", 3}, {(void *)"defg", 4}}; sk_msghdr out = {b, 16, 0, out_iov, 3, 0, NULL, 0, 0};

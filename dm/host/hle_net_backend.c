@@ -319,7 +319,8 @@ static int net_addr_in(const void *p, unsigned n, struct sockaddr_in *out) {
     if (n < sizeof(nx_addr)) return net_error(22);
     nx_addr a; memcpy(&a, p, sizeof a);
     if (a.family != 2) return net_error(97);   // EAFNOSUPPORT
-    if (a.len && a.len != sizeof a) return net_error(22);   // hand-written game code may leave sin_len zero
+    // The length byte inside the sockaddr is not validated, as Horizon's bsd service (FreeBSD's bind/connect) takes the caller's length argument and ignores sa_len:
+    // Portal 2's engine binds a sockaddr_in whose sin_len is an uninitialized stack byte (0x80 on the run that crashed), which real hardware accepts
     memset(out, 0, sizeof *out); out->sin_len = sizeof *out; out->sin_family = AF_INET;
     out->sin_port = a.port; out->sin_addr.s_addr = a.address; return 0;
 }

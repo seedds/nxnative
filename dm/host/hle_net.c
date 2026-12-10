@@ -193,11 +193,12 @@ static int efd_write(int fd, uint64_t v) {
     if (ok) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
     pthread_mutex_unlock(&g_efd_m); return ok ? 0 : sk_error(SK_EBADF);
 }
-// sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order. sin_len may be zero in hand-written game code.
+// sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order.
+// The internal sin_len byte is ignored, matching Horizon's bsd service (FreeBSD's getsockaddr takes the caller's length argument) and hle_net_backend.c.
 static int sk_addr_read(const void *a, unsigned n, uint32_t *addr, uint16_t *port) {
     if (!a || n < 16) return sk_error(SK_EINVAL);
     const uint8_t *b = a;
-    if (b[1] != 2 || (b[0] && b[0] != 16)) return sk_error(SK_EINVAL);
+    if (b[1] != 2) return sk_error(SK_EINVAL);
     *port = (uint16_t)((unsigned)b[2] << 8 | b[3]);
     *addr = (uint32_t)b[4] << 24 | (uint32_t)b[5] << 16 | (uint32_t)b[6] << 8 | b[7];
     if (*addr && (*addr >> 24) != 127) return sk_fail();

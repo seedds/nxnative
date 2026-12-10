@@ -216,7 +216,9 @@ void *objmap_get(const void *key) { assert(key == object.key); return object.val
 void objmap_put(const void *key, void *value) { assert(!object.key); object.key = key; object.value = value; }
 void *objmap_del(const void *key) { assert(key == object.key); void *value = object.value; object.key = NULL; object.value = NULL; return value; }
 void hle_signal_system_event(void *g) { (void)g; }
+int hle_signal_bound_system_event(void *g) { (void)g; return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }   // hle_svc.c: no guest address space in the unit test, so the big-stack take-overs (Start / Stop / CloseAudioOut, hle_bigstack.c) run on the calling host stack
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
@@ -410,6 +412,7 @@ static void blocked_stop(void) {
     assert(unit.disposals == disp_before);
     dispatch_semaphore_signal(stop_allowed);
     assert(signaled(device_stopped, 2));
+    assert(signaled(device_disposed, 2));
     assert(signaled(start_entered, 2));
     assert(unit.disposals == disp_before + 1);
 
@@ -660,7 +663,36 @@ static void test_sink_route(void) {
             for (int j = 0; j < 6; j++)
                 assert(got[(blk * 257 + i) * 6 + j] == 1000 * j + i);
 }
+static void test_focus_pause(void) {
+    setenv("DM_AUDIO", "0", 1);
+    uint32_t out[16] = {0}; uint8_t prm[16]; h_au_InitParam(prm);
+    assert(h_au_OpenDef0(out, prm) == RES_OK);
+    int16_t pcm[240 * 2] = {0};
+    aout_buf buffer = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
+    dm_audio_pause(1);
+    assert(h_au_Start(out) == RES_OK && h_au_Append(out, &buffer));
+    dm_audio_suspend(1);
+    dm_audio_suspend(0);
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    // Flushing while paused returns queued buffers without restarting the silent sink.
+    assert(h_au_Flush(out));
+    assert(ao(out)->backend == BK_NONE && h_au_Released(out) == &buffer);
+    assert(h_au_Append(out, &buffer));
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    dm_audio_pause(0);
+    aout_buf *released;
+    uint64_t until = now_ns() + NSEC_PER_SEC;
+    while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
+    assert(released == &buffer);
+    dm_audio_pause(1);
+    assert(ao(out)->backend == BK_NONE);
+    h_au_Close(out);
+    dm_audio_pause(0);
+}
 int main(void) {
+    test_focus_pause();
     setenv("DM_AUDIO", "1", 1); unsetenv("DM_DBG_AU_FRAMES");
     test_route_without_output();
     test_same_channel_route();

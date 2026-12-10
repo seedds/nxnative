@@ -147,11 +147,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             Declarations.DeclareAll(context, info);
 
-            if (context.Properties.SparseStorageBuffers.Count != 0)
-            {
-                context.SparseStorageLookup = Instructions.GenerateSparseStorageLookup(context);
-            }
-
             for (int funcIndex = 0; funcIndex < info.Functions.Count; funcIndex++)
             {
                 StructuredFunction function = info.Functions[funcIndex];
@@ -182,6 +177,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 Generate(context, info, funcIndex);
             }
+
+            Instructions.EmitSparseStorageHelpers(context);
 
             byte[] result = context.Generate();
 

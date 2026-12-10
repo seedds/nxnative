@@ -390,10 +390,77 @@ static void check_pktinfo_send(void) {
     close(tx);
 }
 
+static void check_nacp_lcid(void) {
+    char nacp_path[128];
+    snprintf(nacp_path, sizeof nacp_path, "/tmp/t_ldn_nacp_%d.nacp", (int)getpid());
+    const uint64_t shared_lcid = (DM_GAME_PROGRAM_ID ^ 0x0000123400002000ull) | 0x0100000000000000ull;
+
+    // 1. Valid control.nacp with non-zero LocalCommunicationId[0] at +0x30B0 overrides DM_GAME_PROGRAM_ID
+    uint8_t nacp[0x4000];
+    memset(nacp, 0, sizeof nacp);
+    memcpy(nacp + NACP_LOCAL_COMM_ID, &shared_lcid, sizeof shared_lcid);
+    FILE *f = fopen(nacp_path, "wb");
+    CHECK(f != NULL && fwrite(nacp, 1, sizeof nacp, f) == sizeof nacp, "write synthetic control.nacp");
+    if (f) fclose(f);
+    setenv("DM_CONTROL_NACP", nacp_path, 1);
+
+    ldn_ctx ctx = {0};
+    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == shared_lcid, "AutoLocalCommunicationId resolves to control.nacp LocalCommunicationId[0]");
+    CHECK(ldn_resolve_lcid(&ctx, 0x0100deadbeef0000ull) == 0x0100deadbeef0000ull, "explicit LocalCommunicationId passes through unchanged");
+
+    // Loopback AP + Station both using AutoLocalCommunicationId resolve through control.nacp (shared cross-version ID)
+    ldn_ctx ap, sta;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK, "NACP AP init");
+    ldn_netcfg cfg = {0};
+    cfg.intent.lcid = UINT64_MAX;
+    cfg.intent.scene_id = 4;
+    cfg.node_count_max = 2;
+    ldn_seccfg sec = {.security_mode = 1};
+    ldn_usercfg u = {.user_name = "Scarlet"};
+    CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &u) == RES_OK && ap.bound_port != 0, "NACP AP CreateNetwork succeeds");
+    ldn_netcfg got_cfg = {0};
+    CHECK(ldn_get_netcfg(&ap, &got_cfg) == RES_OK && got_cfg.intent.lcid == shared_lcid,
+          "NACP AP advertises control.nacp LocalCommunicationId[0]");
+
+    init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
+    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK, "NACP Station init");
+    ldn_filter flt = {0};
+    flt.id.intent.lcid = UINT64_MAX;
+    flt.id.intent.scene_id = 4;
+    flt.network_type = 2;
+    flt.flag = LDN_FILTER_LCID | LDN_FILTER_NETTYPE | LDN_FILTER_SCENE;
+    ldn_netinfo scanned[4];
+    int nscan = -1;
+    CHECK(ldn_scan(&sta, scanned, &nscan, 4, &flt, 0) == RES_OK && nscan == 1 && scanned[0].id.intent.lcid == shared_lcid,
+          "NACP Station Scan with AutoLocalCommunicationId matches shared LocalCommunicationId[0]");
+    destroy_ctx(&sta);
+    destroy_ctx(&ap);
+
+    // 2. Zero LocalCommunicationId[0] (even with non-zero [1]) falls back to DM_GAME_PROGRAM_ID
+    memset(nacp, 0, sizeof nacp);
+    memcpy(nacp + NACP_LOCAL_COMM_ID + 8, &shared_lcid, sizeof shared_lcid);
+    f = fopen(nacp_path, "wb");
+    if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
+    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
+
+    // 3. Truncated control.nacp falls back to DM_GAME_PROGRAM_ID
+    f = fopen(nacp_path, "wb");
+    if (f) { fwrite(nacp, 1, NACP_LOCAL_COMM_ID + 4, f); fclose(f); }
+    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "short control.nacp falls back to DM_GAME_PROGRAM_ID");
+
+    // 4. Missing control.nacp falls back to DM_GAME_PROGRAM_ID
+    unlink(nacp_path);
+    setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
+    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "missing control.nacp falls back to DM_GAME_PROGRAM_ID");
+    unsetenv("DM_CONTROL_NACP");
+}
+
 int main(void) {
     check_offline_hooks();
     check_wire_codec();
     check_pktinfo_send();
+    check_nacp_lcid();
     check_loopback_room();
     printf("t_ldn: %d checks, %d failed\n", checks, fails);
     return fails != 0;

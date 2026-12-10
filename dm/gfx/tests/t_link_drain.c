@@ -185,6 +185,18 @@ int main(void) {
     nvn_link_drain_next(&d, now += T60, A, T60, B, 1, L, -1, 0);
     CHECK(!d.back && !d.in, "the latch stopping for the frames (room 0) ends the watch without a verdict");
 
+    // Screen slower than the requested 60 Hz link (e.g. 48 Hz / 47.95 Hz): using nvn_link_tick_period prevents false drains on normal single-tick frames
+    const double T48 = nvn_link_tick_period(60, 0, 48, 0), T4795 = 1.0 / 47.95;
+    CHECK(nvn_link_drain_spare(T4795 - W, T60) == 1, "buggy 1/60 tick falsely flags a normal 47.95 Hz single-tick frame as standing");
+    CHECK(nvn_link_drain_spare(T4795 - W, T48) == 0, "actual 1/48 tick leaves a normal 47.95 Hz single-tick frame alone");
+    CHECK(nvn_link_drain_spare(2 * T4795 - W, T48) == 1, "a genuinely standing 47.95 Hz frame still spares one tick");
+    CHECK(nvn_link_latch_spare(2 * T4795 - W, W, 0.010, T4795, T48) == 2, "latch drain on 47.95 Hz counts two ticks for a standing frame, not three");
+    d = (nvn_link_drain){0};
+    CHECK(feed(&d, &now, 300, T4795, T4795 - W, T48, T4795 - 0.004, 1, NULL) == 0 && d.drains == 0, "47.95 Hz on time with actual tick period: no false drain");
+    d = (nvn_link_drain){0};
+    k = feed(&d, &now, 300, T4795, 2 * T4795 - W, T48, T4795 - 0.004, 1, &at);
+    CHECK(k == 1 && at >= 95 && at <= 97, "47.95 Hz with a real standing frame: drains one tick after 2 s");
+
     printf("t_link_drain: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

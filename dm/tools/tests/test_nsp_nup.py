@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import lz4.block
+
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -44,7 +46,7 @@ def tlv(recs):
     return b''.join(struct.pack('<HHI', t, 0, len(v)) + v for t, v in recs)
 
 
-def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
+def write_nup(path, packages, *, update_flags=0, raw_romfs=False, program_exefs=None):
     """packages: [(kind, title ID, version, {'exefs': {name: bytes}, 'romfs': {path: bytes}}, meta bytes)] → a NUP file, every file of 200 bytes or more zstd-compressed"""
     dirs, files, slots, pool = [], [], [], bytearray()
     def walk(name, tree):   # tree: {name: bytes or dict}; dirs pre-order, children contiguous and sorted
@@ -68,6 +70,12 @@ def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
         t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
+        if program_exefs is not None and 'program' in sub:
+            directory = sub['program']
+            for component in (str(program_exefs), 'exefs'):
+                _, first, count = dirs[directory]
+                directory = next(i for kind, i in slots[first:first + count] if kind == 'd' and dirs[i][0] == component)
+            sub['exefs'] = directory
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
     def name(s):
         b = s.encode(); off = len(pool); pool.extend(b); return off, len(b)
@@ -379,6 +387,62 @@ class Head(Base):
         write_nup(self.path, [(0, TID, 0, {'exefs': version()['exefs'], 'romfs': {'short': b'abc'}}, b'')])
         n = self.open(); k = n.packages[0]
         self.assertEqual(n.head(n.child(k.romfs, b'short')), b'abc')
+
+
+class Lz4b(Base):
+    def setUp(self):
+        super().setUp()
+        self.first = b'A' * 4096
+        self.second = b'raw tail'
+        compressed = lz4.block.compress(self.first, store_size=False)
+        self.raw = self.first + self.second
+        self.payload = (
+            struct.pack('<4sIII3Q', b'LZ4B', 12, 2, 0, 40, 40 + len(compressed), 40 + len(compressed) + len(self.second))
+            + compressed + self.second
+        )
+
+    def archive(self, payload, digest):
+        control = npdm(TID)
+        exefs = {'main': b'code', 'main.npdm': (len(control), hashlib.sha256(control).digest(), control, 0)}
+        tree = {'exefs': exefs, 'romfs': {'lz4b.bin': (len(self.raw), digest, payload, 2)}}
+        write_nup(self.path, [(0, TID, 0, tree, b'')])
+        return pack_nup.Nup(self.path)
+
+    def test_prefix_verify_and_extract_mixed_blocks(self):
+        with self.archive(self.payload, hashlib.sha256(self.raw).digest()) as n:
+            app, base, _, _ = pack_nup.scan(n)
+            idx = n.child(base.romfs, b'lz4b.bin')
+            self.assertEqual(n.head(idx), self.first[:32])
+            self.assertEqual(n.head(idx, len(self.first) + 3), self.first + self.second[:3])
+            self.assertEqual(n.head(idx, len(self.raw) + 1), self.raw)
+            with mock.patch.object(pack_nup, 'zstd', None):
+                self.assertEqual(pack_nup.verify(n, say=lambda _: None), 0)
+            out = self.dir / 'packed'
+            pack_nup.pack_version(n, base, base, app, out, say=lambda _: None)
+            self.assertEqual((romfs.Path(out / 'RomFS.img') / 'lz4b.bin').read_bytes(), self.raw)
+
+    def test_refuses_invalid_lz4b_members(self):
+        digest = hashlib.sha256(self.raw).digest()
+        invalid = [
+            (self.payload[:12], digest, 'truncated LZ4B header'),
+            (self.payload[:32], digest, 'truncated LZ4B offset table'),
+            (self.payload[:-1], digest, 'invalid LZ4B extent bounds'),
+            (self.payload, b'\0' * 32, 'SHA-256'),
+        ]
+        for fmt, offset, value, error in (
+            ('<I', 4, 17, 'invalid LZ4B header'),
+            ('<I', 8, 1, 'invalid LZ4B block count'),
+            ('<Q', 24, 40, 'invalid LZ4B block 0 bounds'),
+            ('<Q', 24, 41, 'LZ4 block'),
+        ):
+            payload = bytearray(self.payload)
+            struct.pack_into(fmt, payload, offset, value)
+            invalid.append((payload, digest, error))
+        for payload, sha, error in invalid:
+            with self.subTest(error=error), self.archive(payload, sha) as n:
+                idx = n.child(n.packages[0].romfs, b'lz4b.bin')
+                with self.assertRaisesRegex(pack_nup.Error, error):
+                    n.read(idx)
 
 
 NEW = 0x0400000000123000   # a title no profile has
@@ -929,6 +993,23 @@ class Programs(Base):
 
     def names(self, img): return set(romfs_image.read_index(img))
 
+    def test_romfs_beside_indexed_program_exefs(self):
+        tree = {'program': {'0': {'exefs': version(tid=S1)['exefs'], 'romfs': {'other.bin': b'other'}},
+                            '1': {'exefs': version(tid=S2)['exefs'], 'romfs': {'dummy.bin': b'own'}}}}
+        write_nup(self.path, [(1, S2, VER, tree, program_nacp()),
+                              (2, S1 + 0x1009, 0, {'romfs': {'upgrade.bin': b'upgrade'}}, b'')],
+                  update_flags=pack_nup.STANDALONE, raw_romfs=True, program_exefs=1)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        update = vers[VER]
+        self.assertEqual((app, base, pack_nup.romfs_bytes(n, update, base)), (S2, None, 3))
+        survey = self.dir / 'survey'
+        self.assertEqual(nsp.survey_nup(n, update, base, survey), 1)
+        self.assertIn('/dummy.bin\t3\t', (survey / 'romfs_manifest.tsv').read_text())
+        pack_nup.pack_version(n, update, base, app, self.out(), say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), {'dummy.bin'})
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'aoc/9.img'), {'upgrade.bin'})
+
     def test_switch_2_program_by_default_with_the_other_beside_it(self):
         write_nup(self.path, edition())
         n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
@@ -974,6 +1055,29 @@ class Programs(Base):
         (self.out() / 'romfs_programs').mkdir(parents=True); (self.out() / 'romfs_programs/0.img').write_bytes(b'stale')
         pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
         self.assertFalse((self.out() / 'romfs_programs').exists())   # a sibling of an earlier pack goes
+
+    def test_switch_2_program_without_nacp_uses_switch_1_addon_base(self):
+        # No NACP (e.g. a Switch 2 Edition standalone update NUP with its Switch 1 upgrade add-on): accept Switch 1 add-ons in the counterpart's range, while still refusing unrelated or mixed add-ons and respecting an explicit NACP.
+        s2_prog = S1 + (3 << 56)
+        tree = {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(s2_prog)}, 'romfs': {'data/main': b'm'}}
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'data/upgrade': b'u'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, base, sorted(vers), n.aoc_base, sorted(dlc)), (s2_prog, None, [VER], S1 + 0x1000, [S1 + 0x1001]))
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertIn('data/upgrade', self.names(self.out() / 'aoc/1.img'))
+        # Native Switch 2 add-ons without a NACP still index from the Switch 2 application's own base.
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'data/s2dlc': b'd'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, _, _, dlc = pack_nup.scan(n)
+        self.assertEqual((n.aoc_base, sorted(dlc)), (s2_prog + 0x1000, [s2_prog + 0x1002]))
+        # Foreign Switch 1 add-ons, mixed Switch 1/Switch 2 add-ons, or an explicit NACP disagreeing with the add-on stay refused.
+        for label, pkgs in (
+            ('foreign s1', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x5001, 0, {'romfs': {'a': b'a'}}, b'')]),
+            ('mixed s1 and s2', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'b': b'b'}}, b'')]),
+            ('explicit nacp', [(1, s2_prog, VER, tree, program_nacp(owner=s2_prog, aoc=s2_prog + 0x1000)), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b'')]),
+        ):
+            with self.subTest(case=label):
+                write_nup(self.path, pkgs, update_flags=pack_nup.STANDALONE)
+                with pack_nup.Nup(self.path) as n, self.assertRaisesRegex(pack_nup.Error, 'is not a DLC of'): pack_nup.scan(n)
 
     def test_sidecar_cleanup_and_sibling_pruning_happen_only_on_success(self):
         write_nup(self.path, edition())
@@ -1133,7 +1237,7 @@ class Programs(Base):
                          get=lambda k, d='': 'Game.ipa' if k == 'ipa' else d,
                          table=lambda n: self.dir / 'missing.tsv')
         gm = mock.Mock(load=lambda tid: prof if tid == f'{S2:016X}' else None, by_title=lambda *a, **k: prof, by_build=lambda *a, **k: None)
-        with mock.patch.dict(sys.modules, {'game': gm}), \
+        with mock.patch.dict(sys.modules, {'game': gm}), mock.patch.object(nsp, 'gamemod', gm), \
              mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
              mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \

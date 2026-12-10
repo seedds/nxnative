@@ -126,6 +126,30 @@ class Rosetta(unittest.TestCase):
         with mock.patch.object(nsp.sys, 'platform', 'linux'), mock.patch.object(nsp.subprocess, 'run', side_effect=AssertionError): nsp.check_native_python()
 
 
+class AppleSilicon(unittest.TestCase):   # the Mac host runs the game's arm64 code natively: --platform mac / mac-app and the heap check need Apple silicon
+    def check(self, rc, out, machine, platform='darwin'):
+        def sysctl(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, rc, out, '' if rc == 0 else 'sysctl: sysctl fmt -1 1024 1: Operation not permitted\n')
+        with mock.patch.object(nsp.sys, 'platform', platform), mock.patch.object(nsp.subprocess, 'run', side_effect=sysctl), \
+                mock.patch.object(nsp.os, 'uname', return_value=types.SimpleNamespace(machine=machine)):
+            return nsp.apple_silicon()
+
+    def test_native_arm64_does_not_ask_sysctl(self):   # avoids Seatbelt sysctl refusal on Apple silicon
+        with mock.patch.object(nsp.sys, 'platform', 'darwin'), mock.patch.object(nsp.os, 'uname', return_value=types.SimpleNamespace(machine='arm64')), \
+                mock.patch.object(nsp.subprocess, 'run', side_effect=AssertionError):
+            self.assertTrue(nsp.apple_silicon())
+
+    def test_x86_64_asks_sysctl_for_rosetta_vs_intel(self):   # 1 under Rosetta on Apple silicon; 0 or refused/missing on an Intel Mac (or Rosetta in a sandbox)
+        self.assertTrue(self.check(0, '1\n', 'x86_64'))
+        self.assertFalse(self.check(0, '0\n', 'x86_64'))
+        self.assertFalse(self.check(1, '', 'x86_64'))
+
+    def test_other_systems_are_not_asked(self):
+        with mock.patch.object(nsp.sys, 'platform', 'linux'), mock.patch.object(nsp.os, 'uname', return_value=types.SimpleNamespace(machine='arm64')), \
+                mock.patch.object(nsp.subprocess, 'run', side_effect=AssertionError):
+            self.assertFalse(nsp.apple_silicon())
+
+
 class ChainCheck(unittest.TestCase):   # dmsh_build.py run directly (tool_lock.check_tools) names the translator that does not run, not an empty `xlate_source`
     def embedded(self, xlate):
         with mock.patch.object(tool_lock.subprocess, 'run', fake_run(xlate=xlate)): return tool_lock.xlate_embedded()
@@ -150,6 +174,15 @@ class ChainCheck(unittest.TestCase):   # dmsh_build.py run directly (tool_lock.c
         self.assertEqual(len(bad), 1, bad); self.assertIn('the translator does not run (Killed: 9)', bad[0]); self.assertIn('native_tools.sh', bad[0])
         bad = self.check('0123456789abcdef')   # a translator that runs but was built from other source: the lock line and the rebuild line
         self.assertEqual(len(bad), 2, bad); self.assertIn('xlate_source: lock', bad[0]); self.assertIn('native_tools.sh dmsh_xlate', bad[1])
+
+    def test_update_lock_refuses_missing_tools(self):
+        with open(dmsh_chain.LOCK) as f: lock = dict(l.rstrip('\n').split('\t', 1) for l in f if '\t' in l and not l.startswith('#'))
+        with tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / 'dmsh_chain.lock'; dst.write_text('keep\n')
+            with mock.patch.object(tool_lock, 'tools_now', lambda: {**lock, 'xlate_source': dmsh_chain.xlate_source_sha(), 'metal_macosx': 'missing', 'metal_iphoneos': 'missing'}):
+                with self.assertRaises(SystemExit) as cm: tool_lock.update_lock(str(dst))
+            self.assertIn('missing tools: metal_macosx, metal_iphoneos', str(cm.exception))
+            self.assertEqual(dst.read_text(), 'keep\n')
 
 
 if __name__ == '__main__': unittest.main()

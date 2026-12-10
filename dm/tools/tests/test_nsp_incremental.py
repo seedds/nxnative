@@ -390,18 +390,44 @@ class DeriveProfile(Base):
         (moved / 'game.tsv').write_text('\n'.join(text) + '\n')
         self.assertEqual(dmsh_chain.inputs(game.Game(moved)), dmsh_chain.inputs(g))
 
+    def test_provisional_prep_seeds_manifest_from_repo_manifest_only_folder(self):
+        F = {'romfs': {'dirs': collections.Counter(), 'extb': {}, 'exts': {}, 'extc': {}, 'biggest': (0, 'big.bin')}, 'sdk': '14', 'program': None, 'mods': {'main': {'bid': BID}}}
+        fake_repo = self.tmp / 'repo'
+        repo_dir = fake_repo / 'dm/games' / f'{TID:016X}'
+        repo_dir.mkdir(parents=True)
+        seed = game.gzip_bytes('# Prewarm\nC\t0000000000000001_b\n')
+        (repo_dir / 'pso_manifest.tsv.gz').write_bytes(seed)
+
+        pdir = self.tmp / 'provisional_seeded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir))
+        self.assertEqual((pdir / 'pso_manifest.tsv.gz').read_bytes(), seed)
+        self.assertFalse((pdir / 'pso_manifest.tsv').exists())
+
+        # Existing non-empty local pso_manifest.tsv is preserved.
+        pdir2 = self.tmp / 'provisional_recorded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir2, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        (pdir2 / 'pso_manifest.tsv').write_text('# Local\nC\t0000000000000002_b\n')
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir2))
+        self.assertFalse((pdir2 / 'pso_manifest.tsv.gz').exists())
+        self.assertIn('0000000000000002_b', (pdir2 / 'pso_manifest.tsv').read_text())
+
     def test_region_stamp_follows_the_rewrite(self):   # a derived build is checked once per rewrite: a new cut checks again, a reused derivation keeps the stamp
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\n')   # every profile has one (the host is built with it)
         self.derive(); patched = self.tmp / 'work/patched_v65536'
         logs = self.tmp / 'logs'; logs.mkdir()
+        aoc = self.tmp / 'aoc'
         def boot(host, patched_dir, henv, *args):
             self.assertNotIn('DM_ALIAS_SIZE', henv)
             self.assertEqual(henv.get('DM_KEEP_ALIAS_CUTS'), '1')
+            self.assertEqual(henv.get('DM_AOC_DIR'), str(aoc))
             (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text('# table\n'); return 0
         def check(key):
             patched.with_name(patched.name + '.key').parent.mkdir(parents=True, exist_ok=True); patched.with_name(patched.name + '.key').write_text(key + '\n')
             with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir))
+                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir), aoc=aoc)
         g = check('a' * 64)
         self.assertTrue(nsp.region_checked(g, patched))
         self.derive(); self.assertTrue(nsp.region_checked(game.Game(self.pdir), patched))   # the derivation's inputs are unchanged: its stamp stays
@@ -468,7 +494,7 @@ class DeriveProfile(Base):
 
     def test_main_tells_the_region_check_the_builds_target(self):   # the stamp and the verdict above depend on it
         text = (Path(REPO) / 'scripts/build_ipa_from_nsp.py').read_text()
-        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac)', text)
+        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)', text)
 
     def test_region_check_sets_stdalloc_cap(self):   # set when the regions need it, worked out again by a later check, never over a value set by hand
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\n')
@@ -1372,6 +1398,24 @@ class CollectNrosDiscovery(Base):
 
 
 class LayerShaders(Base):
+    def test_loose_vulkan_gro_digest_tracks_shader_content(self):
+        import zipfile
+
+        root = self.tmp / 'gro'; root.mkdir()
+        cache = root / 'shaders.gro'
+
+        def write(path, member, data):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(member, data)
+
+        member = 'ShaderCache/VLK-SPV/shader.shc'
+        write(cache, member, b'LOMS' + bytes(30))
+        initial = nsp.layer_shader_content(root, 'vk')
+        write(root / 'pipelines.gro', member, b'ZIPO' + bytes(30))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        write(cache, member, b'LOMS' + bytes(29) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
@@ -1644,6 +1688,8 @@ class LayerShaders(Base):
         gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
         self.assertIn('dm/mac/min_os.mk', vk_rels)
         self.assertIn('dm/mac/min_os.mk', gl_rels)
+        for name in ('decode.cpp', 'smolv.cpp', 'smolv.h'):
+            self.assertIn(f'dm/gfx/tools/smolv/{name}', vk_rels)
         self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
         self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
         for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):
@@ -1764,6 +1810,18 @@ class GlslcCapture(Base):
         self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
         self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
         self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
+
+    def test_interactive_capture_uses_the_profile_route_and_requires_an_output(self):
+        with (self.src / 'game.tsv').open('a') as f:
+            f.write('glslc_capture_route\t75\t18:L+R,21:A\tRacer\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, env, rd, log, secs, done):
+            self.assertEqual((secs, env['DM_KEYS'], env['DM_KBD']), (75, '18:L+R,21:A', 'Racer'))
+            log.write_text('[RED] shader 0123456789abcdef is not in the shader map\n')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
 
 
 class GlslcCacheCoverage(Base):

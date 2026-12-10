@@ -15,3 +15,5 @@ __attribute__((weak)) int dm_guest_file_active(void) { return 1; }   // no SVC l
 __attribute__((weak)) void dm_vi_frame_queued(uint64_t frame, uint64_t at, uint64_t grid, uint64_t tick) { (void)frame; (void)at; (void)grid; (void)tick; }   // no vi layer frame history (hle_vi.c), told of each present by hle_nvn
 __attribute__((weak)) void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) { (void)frame; (void)ticket; }   // no vi layer frame history (hle_vi.c), told of each physical ticket by nvn_queue.inc
 __attribute__((weak)) int dm_native_window_offscreen(const void *native) { (void)native; return 0; }   // no off-screen native window (hle_misc.c), read by hle_nvn WindowInitialize
+__attribute__((weak)) int vk_spirv_translate(const void *code, unsigned long code_size, const char *key, void *out) { (void)code; (void)code_size; (void)key; (void)out; return 0; }   // no C++ SPIRV-Cross runtime fallback in standalone C tests
+__attribute__((weak)) void vk_spirv_free(void *out) { (void)out; }

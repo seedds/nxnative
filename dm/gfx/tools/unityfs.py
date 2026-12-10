@@ -12,14 +12,15 @@
 #   · TextAsset (class 49): name and bytes (text_assets), for games that keep whole GLSLC outputs of their own in one (FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition, Unity 2018.4)
 #   The pre-2019.3 layouts were found by armyja on Cuphead (Unity 2017.4.9f1, serialized format 17), GitHub pull request #2
 # Only depends on lz4 (the same package shader_split uses for NSOs)
-import lzma, struct
+import lzma, os, struct, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import lz4_block
 
 CLASS_SHADER = 48
 UNITYFS = b'UnityFS\0'
 
 def _lz4(raw, size):
-    import lz4.block
-    return lz4.block.decompress(raw, uncompressed_size=size)
+    return lz4_block(raw, size)
 
 def _decomp(raw, size, kind):
     if kind == 0: return raw
@@ -296,6 +297,9 @@ ComputeShaderCB: string name; int byteSize; vector<data:ComputeShaderParam> para
 ComputeShaderVariant: int targetRenderer; int targetLevel; vector<data:ComputeShaderKernel> kernels; vector<data:ComputeShaderCB> constantBuffers; bool! resourcesResolved
 ComputeShader: string m_Name; vector<data:ComputeShaderVariant> variants
 '''
+# Unity 2018.1.3f1's class 72 release tree (AssetRipper TypeTreeDumps): resources carry only a bind point.
+# All 108 nodes and alignment flags match the dump. LANGRISSER I & II's 13 stripped objects read to their exact ends.
+COMPUTE_2018_1 = COMPUTE_2019_4.replace('; int samplerBindPoint; int texDimension', '')
 # Unity 2017.4.28f1's release tree (AssetRipper TypeTreeDumps, StructsDump/release/2017.4.28f1.dump, class 72):
 # resources hold a ComputeBufferCounter instead of the later sampler / dimension fields; kernels already hold code directly.
 # Return of the Obra Dinn's stripped built-ins use this hash; its internalskinning object (12 kernels) reads to its exact end.
@@ -368,6 +372,7 @@ KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751'))
                (CLASS_COMPUTE_SHADER, bytes.fromhex('d0171b849bb064b2424893e7d4809be5')): ('ComputeShader', COMPUTE_2020_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('3560e48193e55f4b8f8a36657cb38b7f')): ('ComputeShader', COMPUTE_2020_1),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('1a95529ac2eb1a97cd9d2a4356bd722f')): ('ComputeShader', COMPUTE_2019_4),
+               (CLASS_COMPUTE_SHADER, bytes.fromhex('b2324bdca4e0f8f72db4287f5798e319')): ('ComputeShader', COMPUTE_2018_1),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('20291e020d10074c35d8286f5191593f')): ('ComputeShader', COMPUTE_2017_4),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('781bfaa64a7e305b5de35905f0292fca')): ('ComputeShader', COMPUTE_5_5)}
 

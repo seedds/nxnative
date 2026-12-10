@@ -1,0 +1,31 @@
+# Gloomhaven 1.0.7.0, Unity 2021.3.5f1 IL2CPP and Nintendo SDK 14.3.0.
+title_id	010035E0184E2000
+program_id	010035E0184E2000
+name	Gloomhaven
+ipa	Gloomhaven.ipa
+app_category	public.app-category.games
+
+build	v458752	1.0.7.0	main=70d1df3be68e4c8669d23b13c69e5432	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v458752
+shader_versions	v458752
+
+# subsdk0 supplies NintendoSDK_movie. The shared NRO collector handles ApparanceEngine.nro.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.bundle:.dat:.mp4:.nro:.png:.resource:.ress:.ruleset:.metallib
+
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Keep space for Unity's address regions in the smaller alias layout.
+stdalloc_cap	0x60000000
+
+# NVN sets near depth to zero at startup.
+depth_mode	zero
+# Use the Unity frame-rate controls found by the shared rewriter.
+fps_target	60
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Gloomhaven shaders

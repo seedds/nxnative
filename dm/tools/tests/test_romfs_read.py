@@ -112,17 +112,17 @@ class ReadImage(unittest.TestCase):
     def test_unbuffered_read_clamps_and_avoids_overreading(self):
         sizes = []
         if hasattr(romfs._os, 'pread'):
-            real_read = romfs._os.pread
-            def spy(fd, n, off):
+            real_pread = romfs._os.pread
+            def spy_pread(fd, n, off):
                 sizes.append(n)
-                return real_read(fd, n, off)
-            spy_attr = 'pread'
+                return real_pread(fd, n, off)
+            spy_attr, spy = 'pread', spy_pread
         else:
             real_read = romfs._os.read
-            def spy(fd, n):
+            def spy_read(fd, n):
                 sizes.append(n)
                 return real_read(fd, n)
-            spy_attr = 'read'
+            spy_attr, spy = 'read', spy_read
         with patch.object(romfs._os, spy_attr, side_effect=spy):
             with romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as f:
                 self.assertEqual(f.read(32), self.data[:32])
@@ -202,7 +202,7 @@ class ReadImage(unittest.TestCase):
     def test_resolve_normalizes_windows_separators(self):
         real_stat = os.stat(self.image)
         real_img = romfs.Image(self.image)
-        for prefix in (r'C:\game\RomFS.img', r'\\?\C:\game\RomFS.img'):
+        def check_prefix(prefix):
             seen_stat, seen_img = [], []
             class _WinPath:
                 @staticmethod
@@ -225,6 +225,9 @@ class ReadImage(unittest.TestCase):
             self.assertEqual(resolved, (real_img, 'data/archive'))
             self.assertEqual(seen_stat, [prefix])
             self.assertEqual(seen_img, [prefix])
+        for prefix in (r'C:\game\RomFS.img', r'\\?\C:\game\RomFS.img'):
+            with self.subTest(prefix=prefix):
+                check_prefix(prefix)
 
     def test_shader_sources_use_portable_labels_for_images_and_dlc(self):
         # Profile shader_groups and output tables use '/' even on Windows.

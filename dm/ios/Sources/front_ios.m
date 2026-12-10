@@ -20,6 +20,7 @@
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
+#include "account_users.h"
 #include "dm_lan_peers.h"
 #import "CloudSaves.h"
 
@@ -28,6 +29,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "ios_audio_channels.h"
 
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -100,6 +102,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
+@property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
+@property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
@@ -110,6 +114,12 @@ static void tv_attach(void);
 - (void)showFPS:(BOOL)on;
 @end
 static DmRootVC *g_root;
+static CGFloat picture_number(const char *value, CGFloat fallback) {
+    if (!value || !*value) return fallback;
+    char *end;
+    double n = strtod(value, &end);
+    return end != value && !*end && isfinite(n) ? n : fallback;
+}
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
@@ -167,6 +177,15 @@ static void launcher_done(void) { [g_root startGame]; }
         dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
     }
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
+    if (!getenv("DM_USER")) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"account.user"];
+        unsigned mask = dm_account_users_reload();
+        int slot = saved ? dm_account_parse_user_env(saved.UTF8String) : -1;
+        if (slot > 0 && (mask & (1u << slot))) {
+            char num[4]; snprintf(num, sizeof num, "%d", slot + 1);
+            setenv("DM_USER", num, 0);
+        }
+    }
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
     const char *dev = front_ios_device_check();
     if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
@@ -181,6 +200,11 @@ static void launcher_done(void) { [g_root startGame]; }
         }
     }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
+    const char *custom = getenv("DM_VIEWPORT_CUSTOM");
+    self.customPicture = custom && atoi(custom) != 0;
+    self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
+    self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
+    self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
@@ -217,9 +241,11 @@ static void launcher_done(void) { [g_root startGame]; }
     UIEdgeInsets gameInsets = dm_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
     BOOL onTV = self.game.superview != self.view;   // the TV's view lays the picture out; the phone is all pad
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
+    if (!onTV && self.customPicture)
+        layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
-    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : @"overlay",
+    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
@@ -327,6 +353,22 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
+    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
+        if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_SCALE")) {
+        if (value) { g_root.pictureScale = picture_number(value, 1); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_X")) {
+        if (value) { g_root.pictureX = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_Y")) {
+        if (value) { g_root.pictureY = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
     if (!strcmp(env, "DM_OPMODE")) {
         if (!value) return true;
         int m = atoi(value) ? 1 : 0;
@@ -599,6 +641,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
         if (!vc) { dispatch_semaphore_signal(done); return; }
+        dm_gamepad_reset();
         [vc presentViewController:ac animated:YES completion:nil];
     });
     // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c): a freeze here as well stopped Octopath Traveler 0's frame loop for as long as the box was up and made its sound stutter
@@ -607,6 +650,30 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+// Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
+// player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs like front_user_select and guards vc.isBeingDismissed so a refused presentation never deadlocks.
+int front_message(const char *title, const char *text) {
+    if (!g_layer) return -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
+    NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
+    __block int shown = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
+            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
+        dm_gamepad_reset();
+        shown = 1;
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return shown ? 1 : -1;
 }
 
 // Screenshots: the in-game menu's Take Screenshot, or a controller's Capture / Share button, captures the next presented frame asynchronously at the game's cropped presented
@@ -776,11 +843,21 @@ void front_save_failed(int err) {
 // the category is Playback, as a game's or media app's: the ring / silent switch does not mute it (the default SoloAmbient follows the switch, which silenced the game whenever the phone was on silent) and it still interrupts other apps' audio.
 // Set once at boot and again on return to the foreground (the system may reset it after an interruption)
 static int g_session_off;   // the last activation failed (another app or a call still held the session): tried again when the app becomes active
-// Six channels when the route takes them (HDMI, a multichannel interface or dock): the session's maximum is the route's, and it stays 2 on headphones, AirPods included.
-// Asked at activation and again on each route change (front_ios_audio_watch), since a preference does not carry from one route to the next
+// Default to stereo (2 channels, clamped to the route's maximum on mono routes): unlike macOS, iOS has no HDMI speaker-layout setting or API
+// (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
+// Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
+// including an explicit 2-channel request when an HDMI route opens at 6 channels on its own (GitHub issue #3826)
 static void front_ios_audio_channels(AVAudioSession *s) {
-    NSError *e = nil; NSInteger most = s.maximumOutputNumberOfChannels, want = most >= 6 ? 6 : 2;
-    if (want > 2 && ![s setPreferredOutputNumberOfChannels:want error:&e]) LOG("[RED] audio session: %ld output channels could not be set: %s", (long)want, e.localizedDescription.UTF8String);
+    NSError *e = nil;
+    NSInteger most = s.maximumOutputNumberOfChannels;
+    const char *env = getenv("DM_AUDIO_CHANNELS");
+    dm_ios_audio_channel_plan plan = dm_ios_audio_channel_plan_for(most, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, env);
+    if (plan.invalid_env)
+        LOG("audio session: ignoring invalid DM_AUDIO_CHANNELS=\"%s\"; using stereo (expected 2, 6, 0, or auto)", env);
+    if (plan.capped)
+        LOG("audio session: output channels capped to 2 (%s)", plan.from_env ? "DM_AUDIO_CHANNELS" : "iOS default; set DM_AUDIO_CHANNELS=6 for 5.1");
+    if (plan.set_preferred && ![s setPreferredOutputNumberOfChannels:plan.want error:&e])
+        LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
 void front_ios_audio_session(void) {

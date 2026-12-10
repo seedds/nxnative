@@ -26,11 +26,13 @@ def dynsyms(img):
         if s: out.append((s, shndx != 0, info >> 4))
     return out
 
-# Supported audio input opens: SDK 21 polling InputStream and legacy AudioIn (all four overloads).
-# Event-based InputStream has a separate ABI and stays unsupported; ListAudioIns alone does not open capture.
+# Supported audio input opens: SDK 20+/21/22 InputStream (polling and event-based) and legacy AudioIn (all four overloads).
+# ListAudioIns alone does not open capture.
 _INPUT_STREAM_OPEN = '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'
+_INPUT_STREAM_OPEN_EVENT = '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii'
 _AUDIO_INPUT_OPENS = frozenset((
     _INPUT_STREAM_OPEN,
+    _INPUT_STREAM_OPEN_EVENT,
     '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE',
     '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE',
     '_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE',

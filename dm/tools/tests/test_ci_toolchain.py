@@ -36,6 +36,13 @@ class Toolchain(unittest.TestCase):
         self.assertTrue(named, 'scripts/build_ipa_from_nsp.py names no Xcode version')
         self.assertEqual(set(named), {self.xcode}, f'scripts/build_ipa_from_nsp.py: the tested Xcode is not CI\'s {self.xcode}')
 
+    def test_chain_lock_has_no_missing_tools(self):   # tool_lock.py --update-lock without MetalToolchain must not commit 'missing' into dmsh_chain.lock
+        lock = dict(l.split('\t', 1) for l in (REPO / 'dm/gfx/tools/dmsh_chain.lock').read_text().splitlines() if '\t' in l and not l.startswith('#'))
+        for key in ('dmsh_xlate', 'xlate_source', 'spirv-cross', 'metal_macosx', 'metal_iphoneos'):
+            self.assertIn(key, lock)
+            self.assertNotEqual(lock[key], 'missing', f'dm/gfx/tools/dmsh_chain.lock: {key} is missing')
+            if key.startswith('metal_'): self.assertIn('metal version', lock[key], f'dm/gfx/tools/dmsh_chain.lock: {key} is not a Metal compiler version')
+
 
 if __name__ == '__main__':
     unittest.main()

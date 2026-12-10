@@ -531,6 +531,173 @@ def level5_startup_interval(img, text_end, ro_off, data_off, image_end):
     return load, interval
 
 
+def fromsoft_flipper_table(img, text_end, ro_off, data_off):
+    """Find FromSoftware's CSFlipper target frame-time table in rodata without a build ID.
+
+    CSFlipper::Execute reads table[mode - 4] (10 floats: 1/30, 1/60, 1/40x6, 1/120, 1/40)
+    and spin-waits on nn::os::GetSystemTick until elapsed >= target_dt while stepping
+    simulation by real elapsed time (Game.IsVFRMode = 1). Returns (table_off, count, why)
+    or (None, 0, why). Fails closed on missing verification or multiple candidates.
+    """
+    if (b'CSFlipper\0' not in img
+            or 'Game.FlipMode\0'.encode('utf-16le') not in img
+            or 'Game.IsVFRMode\0'.encode('utf-16le') not in img):
+        return None, 0, ''
+
+    count = 10
+    span = count * 4
+    dt30, dt60, dt120 = 0x3d088889, 0x3c888889, 0x3c088889
+    head = struct.pack('<2I', dt30, dt60)
+    cands = []
+    pos = ro_off
+    while pos + span <= data_off:
+        at = img.find(head, pos, data_off - span + len(head))
+        if at < 0:
+            break
+        pos = at + 1
+        if at & 3:
+            continue
+        words = struct.unpack_from(f'<{count}I', img, at)
+        floats = struct.unpack_from(f'<{count}f', img, at)
+        if words[8] == dt120 and all(0.008 <= f <= 0.05 for f in floats):
+            cands.append(at)
+    if not cands:
+        return None, 0, ''
+
+    import bisect
+    import nso_code
+    import nso_match
+
+    cand_set = set(cands)
+    cand_pages = {c & ~0xfff for c in cands}
+    insns = struct.unpack_from(f'<{text_end // 4}I', img, 0)
+    word = lambda pc: insns[pc >> 2]
+
+    def resolve_adrp_add(start_pc, end_pc, reg):
+        for k in range(end_pc - 4, max(start_pc - 4, -4), -4):
+            u = word(k)
+            if (u & 0xffc00000) == 0x91000000 and (u & 31) == reg:
+                rn = (u >> 5) & 31
+                lo = (u >> 10) & 0xfff
+                for k2 in range(k - 4, max(start_pc - 4, -4), -4):
+                    v = word(k2)
+                    if is_adrp(v) and (v & 31) == rn:
+                        return adrp_page(v, k2) + lo
+                    if writes(v) == rn:
+                        return None
+                return None
+            if writes(u) == reg:
+                return None
+        return None
+
+    refs = {c: [] for c in cands}
+    for idx, u in enumerate(insns):
+        if not is_adrp(u):
+            continue
+        pc = idx * 4
+        page = adrp_page(u, pc)
+        if page not in cand_pages:
+            continue
+        rd = u & 31
+        for j in range(1, 8):
+            if idx + j >= len(insns):
+                break
+            v = insns[idx + j]
+            if (v & 0xffc00000) == 0x91000000 and ((v >> 5) & 31) == rd:
+                tgt = page + ((v >> 10) & 0xfff)
+                if tgt in cand_set:
+                    refs[tgt].append((pc + j * 4, v & 31))
+                    break
+            if writes(v) == rd:
+                break
+
+    ranges = nso_code.fde_ranges(img)
+    starts = [s for s, _ in ranges]
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, 0, ''
+
+    verified = []
+    for tbl in cands:
+        sites = refs[tbl]
+        if not sites:
+            continue
+        ok_sites = []
+        bad = False
+        for add_pc, reg_a in sites:
+            ldr_s = None
+            for pc in range(add_pc + 4, min(text_end, add_pc + 36), 4):
+                u = word(pc)
+                # ldr sD, [xA, wM, uxtw/sxtw #2]
+                if (u & 0xffe0cc00) == 0xbc604800 and ((u >> 5) & 31) == reg_a and ((u >> 12) & 1):
+                    ldr_s = (pc, u & 31, (u >> 16) & 31)
+                    break
+                if writes(u) == reg_a:
+                    break
+            if ldr_s is None:
+                bad = True
+                break
+            ldr_pc, sreg, mreg = ldr_s
+            # Store loaded target_dt into CSFlipper object: str sD, [xObj, #off]
+            has_store = any(
+                (word(pc) & 0xffc0001f) == (0xbd000000 | sreg)
+                for pc in range(ldr_pc + 4, min(text_end, ldr_pc + 36), 4)
+            )
+            # Paired present-interval table load: ldr wI, [xB, wM, uxtw/sxtw #2]
+            has_itv = False
+            for pc in range(max(0, ldr_pc - 24), min(text_end, ldr_pc + 28), 4):
+                u = word(pc)
+                if (u & 0xffe0cc00) == 0xb8604800 and ((u >> 16) & 31) == mreg and ((u >> 12) & 1):
+                    reg_b = (u >> 5) & 31
+                    itv_tbl = resolve_adrp_add(max(0, pc - 40), pc, reg_b)
+                    if itv_tbl is not None and ro_off <= itv_tbl and itv_tbl + span <= data_off and (itv_tbl & 3) == 0:
+                        itvs = struct.unpack_from(f'<{count}I', img, itv_tbl)
+                        if all(v <= 4 for v in itvs) and itvs[0] >= 1 and itvs[8] == 0:
+                            has_itv = True
+                            break
+            if not (has_store and has_itv):
+                bad = True
+                break
+            # Verify enclosing function calls nn::os::GetSystemTick
+            fi = bisect.bisect_right(starts, ldr_pc) - 1
+            if fi < 0:
+                bad = True
+                break
+            fstart, fend = ranges[fi]
+            if not (fstart <= ldr_pc < fend):
+                bad = True
+                break
+            has_tick = False
+            for pc in range(fstart, fend, 4):
+                u = word(pc)
+                if (u & 0xfc000000) == 0x94000000:
+                    imm = u & 0x03ffffff
+                    if imm & 0x02000000:
+                        imm -= 0x04000000
+                    tgt = pc + imm * 4
+                    try:
+                        if module._plt_import(tgt) == '_ZN2nn2os13GetSystemTickEv':
+                            has_tick = True
+                            break
+                    except nso_match.MatchError:
+                        pass
+            if not has_tick:
+                bad = True
+                break
+            ok_sites.append(ldr_pc)
+        if not bad and ok_sites:
+            verified.append((tbl, ok_sites[0]))
+
+    if not verified:
+        return None, 0, ''
+    if len(verified) > 1:
+        desc = ', '.join(f'main+{t:#x}' for t, _ in verified)
+        return None, 0, f'[RED] FromSoftware CSFlipper frame-time tables {desc} qualify'
+    tbl, site = verified[0]
+    return tbl, count, f'FromSoftware CSFlipper frame-time table at main+{tbl:#x} ({count} slots, reader at main+{site:#x})'
+
+
 def _sites(img, pattern, end):
     at = img.find(pattern, 0, end)
     while at >= 0:

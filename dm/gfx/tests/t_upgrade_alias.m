@@ -239,7 +239,7 @@ int main(void) { @autoreleasepool {
         CHECK(r1_tex != nil, "initial non-compressible pool texture created");
         mtl_reg_tex(966, &r1, NULL); mtl_reg_tex(967, &r2, NULL);
         mtl_tex_release(&r1); mtl_tex_release(&r2);
-        g_fence += ALIAS_IDLE + 2;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         tex_t rep = r1; rep.serial = 99813; rep.d.width = 8; rep.d.height = 8; nvn_tex_layout(&rep.d, &rep.L);
         mtl_tex_init(&rep);
         id<MTLTexture> rep_tex = tex_mtl(&rep);
@@ -259,7 +259,7 @@ int main(void) { @autoreleasepool {
 
         // If an exact-matching description later reclaims the storage in g_alias, the retired ID can resolve to it again (not permanently marked gone).
         mtl_tex_release(&rep);
-        g_fence += ALIAS_IDLE + 2;
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
         tex_t r2_new = r2; r2_new.serial = 99814; mtl_tex_init(&r2_new);
         id<MTLTexture> r2_new_tex = tex_mtl(&r2_new);
         os_unfair_lock_lock(&g_rmu);

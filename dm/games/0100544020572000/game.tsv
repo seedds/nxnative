@@ -1,0 +1,30 @@
+# Atelier Yumia 1.2.1, Koei Tecmo KTGL, Nintendo SDK 18.3.2 and NVN.
+title_id	0100544020572000
+program_id	0100544020572000
+
+name	Atelier Yumia: The Alchemist of Memories & the Envisioned Land
+ipa	AtelierYumia.ipa
+app_category	public.app-category.role-playing-games
+
+build	v327680	1.2.1	main=3b2cb1c8865e7b1e03f15b17c7326372	subsdk1=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v327680
+shader_versions	v327680
+
+# subsdk1 is NintendoSDK_movie. The host and the listed modules resolve the game's imports.
+modules	main subsdk1 sdk
+romfs_marker	Motor/ReleasePackage/KIDS_PLATFORM_NX/release/0x80a0777c.fdata
+zip_store	.fdata:.file:.kbm:.pak:.rdb:.webm:.metallib
+
+# The game reserves 60 GiB through nn::os::AllocateAddressRegion at startup.
+# Keep the Switch alias layout and the measured 128 MiB heap region.
+mem_reserve	0x1028000000
+mem_alias	0x1000000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+fps_target	60
+
+shader_groups	/MASTER/=master /Motor/=motor
+shader_note	Atelier Yumia: The Alchemist of Memories & the Envisioned Land shaders
+depth_mode	zero

@@ -1,0 +1,42 @@
+# The Game of Life for Nintendo Switch 1.1.1 (cartridge v0), Unity 2021.3.16f1 IL2CPP, SDK 14.3.1, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010012B020FDA000
+program_id	010012B020FDA000
+
+# ---- App ----
+name	the Game Of Life for Nintendo Switch
+ipa	TheGameOfLifeForNintendoSwitch.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.1.1	main=f484ca8a2396e7a281d0f6252c7ef932	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie, imported by main.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/AssetBundles/Switch/sound/bgm
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions in the alias space.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The opening board needs alias space for Unity's pools after the SDK allocator reserves its region.
+stdalloc_cap	0x80000000
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Build the offline pipeline bases for that depth mode.
+depth_mode	zero
+# The shared rewriter discovers Unity's frame-rate controls from the build's internal calls.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	the Game Of Life for Nintendo Switch shaders

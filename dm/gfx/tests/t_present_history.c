@@ -45,6 +45,24 @@ static void *reader(void *unused) {
 }
 
 int main(void) {
+    static nvn_present_history screen = NVN_PRESENT_HISTORY_INIT;
+    double current, previous;
+    nvn_present_history_put(&screen, 12, NVN_PRESENT_UNTIMED);
+    nvn_present_history_pacing(&screen, 12, 1, &current, &previous);
+    CHECK(current == 0 && nvn_present_history_get(&screen, 12) == -1, "a display with no timestamps keeps its raw callback without forcing a hold");
+    nvn_present_history_put(&screen, 13, -1);
+    nvn_present_history_pacing(&screen, 13, 1, &current, &previous);
+    CHECK(current < 0, "a queue merge is a known drop even on an untimed display");
+    nvn_present_history_put(&screen, 14, 10.0);
+    nvn_present_history_put(&screen, 15, NVN_PRESENT_UNTIMED);
+    nvn_present_history_pacing(&screen, 15, 1, &current, &previous);
+    CHECK(current < 0 && previous == 10.0, "a timestamped display still reports a missed drawable");
+    nvn_present_history_pacing(&screen, 15, 15, &current, &previous);
+    CHECK(current == 0 && previous == 0, "a timestamp from the preceding screen does not validate this one");
+    nvn_present_history_put(&screen, 16, 11.0);
+    nvn_present_history_put(&screen, 17, 11.05);
+    nvn_present_history_pacing(&screen, 17, 15, &current, &previous);
+    CHECK(current == 11.05 && previous == 11.0, "slow measured intervals stay visible to the hold controller");
     CHECK(nvn_present_history_get(&history, 1) == 0, "unpublished present stays unknown");
     nvn_present_history_put(&history, 0, -1);
     CHECK(nvn_present_history_get(&history, 0) == 0, "ticket 0 is ignored in present history");

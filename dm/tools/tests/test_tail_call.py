@@ -106,6 +106,23 @@ class TailCall(unittest.TestCase):
                     self.assertTrue(self.check(words + padding, 3))
             self.assertEqual(self.check([load, BR(18)], 1), load == LDRX(18, 0, 3))
 
+    def test_padded_tail_allows_narrow_and_unscaled_stack_moves(self):
+        # Byte/halfword and unscaled stack-argument copies in an unframed IL2CPP thunk
+        # (Dungeons 4 main+0x9e84f10..0x9e84f60 uses ldrb/strb with NOP padding).
+        for move in (
+            [0x3940a3ec, 0x3900a3ec],   # ldrb w12, [sp, #0x28]; strb w12, [sp, #0x28]
+            [0x794053ec, 0x790053ec],   # ldrh w12, [sp, #0x28]; strh w12, [sp, #0x28]
+            [0xf84103ec, 0xf80103ec],   # ldur x12, [sp, #0x10]; stur x12, [sp, #0x10]
+            [0x384103ec, 0x380103ec],   # ldurb w12, [sp, #0x10]; sturb w12, [sp, #0x10]
+            [0x784103ec, 0x780103ec],   # ldurh w12, [sp, #0x10]; sturh w12, [sp, #0x10]
+        ):
+            words = [LDRX(18, 0, 3), *move, BR(18), NOP, NOP]
+            with self.subTest(move=[hex(w) for w in move]):
+                self.assertTrue(self.check(words, 3))
+        # Narrow loads into x18/w18 still cannot satisfy the pointer-load check.
+        self.assertFalse(self.check([0x3940a3f2, BR(18), NOP], 1))   # ldrb w18, [sp, #0x28]
+        self.assertFalse(self.check([0xf84103f2, BR(18), NOP], 1))   # ldur x18, [sp, #0x10]
+
     def test_nop_suffix_must_be_only_padding(self):
         # A NOP before live code or a nonzero trap does not make the whole suffix padding.
         for word in (0xaa0003e0, 0x94000400, BR(0), 0xd65f03c0, 1):

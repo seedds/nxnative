@@ -1,0 +1,40 @@
+# Xuan Yuan Sword 7, 1.0.0 (v0), Nintendo SDK 17.5.3, Unreal Engine 4.25 Plus on NVN
+
+# ---- Identity ----
+title_id	010029F01BA3E000
+program_id	010029F01BA3E000
+
+# ---- App ----
+name	Xuan Yuan Sword 7
+ipa	XuanYuanSword7.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=f8ea898027152437f56d39a18d51b42e	subsdk0=2f9e7f4ec017bb00e214af7c2fd70f4b	sdk=311deab1f062b504f3d646a49ddcd4e8
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie imports.
+modules	main subsdk0 sdk
+romfs_marker	SWD7/Content/Paks/pakchunk1-Switch.pak
+zip_store	.awb:.pak:.ttf:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resources. The shared Unreal rules handle
+# the 62 GiB engine reservation and replace FMallocBinned3 with the host allocator.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+
+# ---- Graphics ----
+# The game sets the NVN near plane to zero during startup.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Xuan Yuan Sword 7 shaders

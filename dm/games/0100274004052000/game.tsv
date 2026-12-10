@@ -1,0 +1,39 @@
+# PAYDAY 2 for Switch, update 1.1.0. See dm/games/README.md for the profile format.
+
+# ---- Identity ----
+title_id	0100274004052000
+program_id	0100274004052000
+
+# ---- App ----
+name	PAYDAY 2
+ipa	Payday2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.1.0	main=aea19bda16e7a34fe8a2592fcdef5964	subsdk0=80d47ec27d36e0fe5b5643c07d706513	sdk=8bb65519bc6399ab432e0ba7cdb16e2b
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	assets/stream_init_0.bundle
+zip_store	.bfs:.blb:.bmp:.bundle:.idstring_lookup:.mp4:.zip:.metallib
+
+# ---- Memory ----
+# The startup heap check measured 64 MiB. The Mac's 64 GiB alias region
+# fits Diesel's 16 GiB address reservation. See the game note for iOS status.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Frame rate ----
+# Diesel keeps time separately from NVN's two-refresh presentation interval.
+# Use the shared display pacing mode for the player's 30 or 60 fps target.
+fps_target	60
+present_interval	display
+
+# ---- Shader split ----
+shader_groups	/assets/=assets
+shader_note	PAYDAY 2 shaders

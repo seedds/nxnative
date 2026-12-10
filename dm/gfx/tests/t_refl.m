@@ -18,6 +18,19 @@ static void check(const char *what, long want, long got) {
 
 int main(void) { @autoreleasepool {
     nvn_refl r; char err[160] = "";
+    {
+        NSMutableArray *bindings = [NSMutableArray array];
+        [bindings addObject:@{@"kind": @"samp", @"reg": @0, @"arg_id": @0, @"msl_name": @"lateTexSmplr", @"msl_type": @"sampler"}];
+        for (int i = 1; i < NVN_REFL_MAXB - 1; i++)
+            [bindings addObject:@{@"kind": @"support", @"arg_id": @(i)}];
+        [bindings addObject:@{@"kind": @"tex", @"reg": @0, @"arg_id": @(NVN_REFL_MAXB - 1), @"msl_name": @"lateTex", @"msl_type": @"texture2d<float>"}];
+        NSDictionary *j = @{@"route": @"B", @"bindings": bindings};
+        check("binding capacity: conversion", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("binding capacity: count", 255, r.nb);
+        check("binding capacity: one-based texture index", 255, r.b[0].ptex);
+        [bindings addObject:@{@"kind": @"support", @"arg_id": @(NVN_REFL_MAXB)}];
+        check("binding capacity: excess rejected", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
+    }
     {   // Pointer discovery is metadata on the existing pool-table binding; there is no new GPU argument.
         NSMutableDictionary *b = [@{@"kind": @"gmem_map", @"arg_id": @0, @"msl_name": @"cp_s0", @"pointers": @[@[@1, @8], @[@0, @0]]} mutableCopy];
         NSDictionary *j = @{@"route": @"B", @"bindings": @[b]};
@@ -49,7 +62,7 @@ int main(void) { @autoreleasepool {
             @{@"kind": @"tex", @"reg": @0, @"msl_name": @"cp_t_tcb_8", @"msl_type": @"texture2d<uint>"},
             @{@"kind": @"tex_ubo", @"reg": @0, @"msl_name": @"cp_t_cb3_A", @"msl_type": @"texture2d<uint>"},
             @{@"kind": @"tex_ubo", @"reg": @0, @"msl_name": @"cp_t_cb3_A", @"msl_type": @"array<texture2d<uint>, 2>"},
-            @{@"kind": @"tex", @"msl_name": @"cp_t_cb0_40000000", @"msl_type": @"array<texture2d<uint>, 2>"},
+            @{@"kind": @DMSH_KIND_TEX_C2D, @"msl_name": @"cp_t_cb0_40000000", @"msl_type": @"array<texture2d<uint>, 2>"},
             @{@"kind": @"tex_c2a", @"off": @0, @"soff": @0, @"msl_name": @"cp_t_cb2_0", @"msl_type": @"array<texture2d<uint>, 2>"}];
         for (NSDictionary *form in forms) {
             NSMutableDictionary *binding = [form mutableCopy]; binding[@"fetch1d"] = @YES; binding[@"tbx"] = @0;
@@ -65,6 +78,39 @@ int main(void) { @autoreleasepool {
             binding[@"tbx"] = @0; [binding removeObjectForKey:@"fetch1d"];
             check("ordinary 2D offset metadata rejected", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
         }
+    }
+    {   // proven dynamic c2 slot arrays (tex_c2d / samp_c2d): accepted without profile key; unproven cb0_40000000 and pool-conflicting shaders rejected
+        NSDictionary *ok = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TBIAS, @"n": @32, @"arg_id": @0, @"msl_name": @"vp_c26"},
+            @{@"kind": @DMSH_KIND_TEX_C2D, @"arg_id": @1, @"msl_name": @"vp_tb_cb0_40000000", @"msl_type": @"array<texture_buffer<float>, 32>", @"tbx": @0},
+            @{@"kind": @DMSH_KIND_SAMP_C2D, @"arg_id": @33, @"msl_name": @"vp_s_cb0_40000000", @"msl_type": @"array<sampler, 32>"}]};
+        check("c2d slot array: conversion succeeds", 0, nvn_refl_from_json(ok, &r, err, sizeof err));
+        check("c2d slot array: dyn flag set", 1, r.dyn);
+        check("c2d slot array: texture kind", NVN_RB_TEXD, r.b[1].kind);
+        check("c2d slot array: texture type", MTLTextureTypeTextureBuffer, r.b[1].dtt);
+        check("c2d slot array: texture len", 32, r.b[1].n);
+        check("c2d slot array: texture tbx", 1, r.b[1].tbx);
+        check("c2d slot array: sampler kind", NVN_RB_SAMPD, r.b[2].kind);
+        check("c2d slot array: sampler len", 32, r.b[2].n);
+
+        NSDictionary *unproven = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TBUF, @"arg_id": @0, @"msl_name": @"vp_tb_cb0_40000000", @"msl_type": @"array<texture_buffer<float>, 32>"}]};
+        check("unproven cb0_40000000 rejected", 1, nvn_refl_from_json(unproven, &r, err, sizeof err) != 0);
+
+        NSDictionary *conflict_tex = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TEX_C2D, @"arg_id": @0, @"msl_name": @"vp_tb_cb0_40000000", @"msl_type": @"array<texture_buffer<float>, 32>"},
+            @{@"kind": @DMSH_KIND_TEX_POOL, @"arg_id": @32, @"msl_name": @"vp_t2d_cb0_40000000", @"msl_type": @"constant spvPool_vp_t2d_cb0_40000000*", @"elem": @"texture2d<float>"}]};
+        check("c2d + tex_pool rejected", 1, nvn_refl_from_json(conflict_tex, &r, err, sizeof err) != 0);
+
+        NSDictionary *conflict_samp = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TEX_C2D, @"arg_id": @0, @"msl_name": @"vp_tb_cb0_40000000", @"msl_type": @"array<texture_buffer<float>, 32>"},
+            @{@"kind": @DMSH_KIND_SAMP_POOL, @"arg_id": @32, @"msl_name": @"vp_s_cb0_40000000", @"msl_type": @"constant spvPool_vp_s_cb0_40000000*", @"elem": @"sampler"}]};
+        check("c2d + samp_pool rejected", 1, nvn_refl_from_json(conflict_samp, &r, err, sizeof err) != 0);
+
+        NSDictionary *img_ok = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @DMSH_KIND_TEX_C2D, @"arg_id": @0, @"msl_name": @"cp_tb_cb0_40000000", @"msl_type": @"array<texture_buffer<float>, 32>"},
+            @{@"kind": @DMSH_KIND_IMG_POOL, @"arg_id": @32, @"msl_name": @"cp_i3d_cb0_40000000_", @"msl_type": @"constant spvPool_cp_i3d_cb0_40000000_*", @"elem": @"texture3d<float, access::write>"}]};
+        check("c2d + img_pool accepted", 0, nvn_refl_from_json(img_ok, &r, err, sizeof err));
     }
     {   // native image atomics (dmsh_atomic.py): one read_write image, marked atomic by the build; an image the shader only stores to is not
         NSDictionary *j = @{@"route": @"B", @"bindings": @[
@@ -235,12 +281,27 @@ int main(void) { @autoreleasepool {
             @{@"kind": @"img_pool", @"arg_id": @2, @"msl_name": @"cp_ib_cb0_40000000_", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_*", @"elem": @"texture_buffer<int, access::write>"},
             @{@"kind": @"img_pool", @"arg_id": @3, @"msl_name": @"cp_ib_cb0_40000000_r32ui", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_r32ui*", @"elem": @"texture_buffer<uint, access::read_write>", @"atomic": @YES}]};
         check("B image pool: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
-        check("B image pool: pool flag", 1, r.pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
+        check("B image pool: pool flag", 1, r.pool); check("B image pool: tex_pool stays 0", 0, r.tex_pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
         check("B image pool[0]: kind", NVN_RB_IMGP, r.b[0].kind); check("B image pool[0]: 3D", MTLTextureType3D, r.b[0].dtt); check("B image pool[0]: float", NVN_DPF_FLOAT, r.b[0].dpf); check("B image pool[0]: rw", 1, r.b[0].rw);
         check("B image pool[1]: kind", NVN_RB_IMGP, r.b[1].kind); check("B image pool[1]: 2D", MTLTextureType2D, r.b[1].dtt); check("B image pool[1]: uint", NVN_DPF_UINT, r.b[1].dpf); check("B image pool[1]: read-only", 0, r.b[1].rw);
         check("B image pool[2]: kind", NVN_RB_IMGP, r.b[2].kind); check("B image pool[2]: buffer", MTLTextureTypeTextureBuffer, r.b[2].dtt); check("B image pool[2]: sint", NVN_DPF_SINT, r.b[2].dpf); check("B image pool[2]: rw", 1, r.b[2].rw);
         check("B image pool[2]: plain write", 0, r.b[2].atom); check("B image pool[3]: atomic", 1, r.b[3].atom); check("B image pool[3]: rw", 1, r.b[3].rw);
         printf("%-60s %s\n", "B image pools: 3D rw, 2D read-only, buffer writes and atomics", fail == f1 ? "✓" : "✗");
+    }
+    {   int f1 = fail;   // tex_pool vs samp_pool, plus raster early_z / writes_depth flags
+        NSDictionary *tp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"tex_pool", @"arg_id": @0, @"msl_name": @"fp_t2d_cb0_40000000", @"msl_type": @"constant spvPool_fp_t2d_cb0_40000000*", @"elem": @"texture2d<float>"}],
+            @"raster": @{@"early_z": @1, @"writes_depth": @0}};
+        check("tex_pool + early_z: conversion succeeds", 0, nvn_refl_from_json(tp, &r, err, sizeof err));
+        check("tex_pool + early_z: pool flag", 1, r.pool); check("tex_pool + early_z: tex_pool flag", 1, r.tex_pool);
+        check("tex_pool + early_z: early_z flag", 1, r.early_z); check("tex_pool + early_z: writes_depth 0", 0, r.writes_depth);
+        NSDictionary *sp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"samp_pool", @"arg_id": @0, @"msl_name": @"fp_s_cb0_40000000", @"msl_type": @"constant spvPool_fp_s_cb0_40000000*", @"elem": @"sampler"}],
+            @"raster": @{@"early_z": @0, @"writes_depth": @1}};
+        check("samp_pool + writes_depth: conversion succeeds", 0, nvn_refl_from_json(sp, &r, err, sizeof err));
+        check("samp_pool + writes_depth: pool flag", 1, r.pool); check("samp_pool + writes_depth: tex_pool stays 0", 0, r.tex_pool);
+        check("samp_pool + writes_depth: early_z 0", 0, r.early_z); check("samp_pool + writes_depth: writes_depth 1", 1, r.writes_depth);
+        printf("%-60s %s\n", "B tex_pool / samp_pool and raster early_z / writes_depth", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;
         NSDictionary *b1 = @{@"route": @"B", @"bindings": @[@{@"kind": @"foo", @"arg_id": @0, @"msl_name": @"x", @"msl_type": @"constant _16*"}]};

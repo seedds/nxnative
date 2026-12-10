@@ -1,0 +1,44 @@
+# The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition (1.4.3, SDK 20.5.22 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	0400F2C0115B6001
+program_id	0400F2C0115B6001
+
+# ---- App ----
+name	The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition
+ipa	ZeldaTearsOfTheKingdomSwitch2Edition.ipa
+app_category	public.app-category.adventure-games
+# the 3D gamepad layout, as the Switch 1 profile: the right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+# The supplied NUP puts 1.4.3 in its base package.
+build	v0	1.4.3	main=6fc84352f8ff29908d3e708f11be183a	subsdk0=588265372f2c3e7ca5d069cf073590f2	sdk=559b60868949ff0dbc304f0cc57f361c
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from; subsdk0 is the movie library. main also loads one NRO at boot (.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs), which the NSP script collects and rewrites.
+modules	main subsdk0 sdk
+romfs_marker	Event/Movie/Dm_ZN_0033_PreRender.webm
+zip_store	.bwav:.png:.webm:.zs:.metallib
+
+# ---- Graphics ----
+# as the Switch 1 profile (0100F2C0115B6000): the game streams textures written by the CPU and published with a flush, and fills ASTC terrain arrays with no flush at all.
+# Not tested without them on this program.
+tex_flush_upload	on
+tex_dirty_upload	on
+
+# ---- Memory ----
+# The NPDM declares 72 MB of system resource (virtual address memory), and nninitStartup asks for a 7.88 GB heap (0x1f8a00000).
+# The heap check sized the heap region for it; in its first 15 s in nnMain the game's address regions reach alias +1.09 GB of the 4.38 GB alias region.
+mem_reserve	0x338000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the Switch 2's 9 GB application pool
+app_pool	0x240000000
+sys_resource	0x4800000
+
+# ---- Shader split ----
+shader_groups	/Banc/=banc /TexToGo/=textogo /Sound/=sound /UI/=ui /Pack/=pack /Model/=model /Voice/=voice /Phive/=phive /Bake/=bake /TerrainArc/=terrainarc /Cave/=cave /Effect/=effect /Logic/=logic /GrassStats/=grassstats /Event/=event /VolumeStats/=volumestats /AS/=as /Component/=component /AnimationEvent/=animationevent /Cull/=cull /Game/=game /CaveBounding/=cavebounding /Sequence/=sequence /CameraAnimation/=cameraanimation
+shader_note	The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition shaders

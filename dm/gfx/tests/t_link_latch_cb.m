@@ -13,6 +13,7 @@
 @implementation FakeLinkUpdate
 @end
 static CAMetalLayer *g_test_layer;
+int test_screen_hz, test_capable_hz, test_low_power;   // t_link_ticks_screen.c: screen refresh rate override (0 = unknown)
 void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -63,10 +64,10 @@ static int next_wakes(void) { pthread_mutex_lock(&g_link_mu); int r = g_link_wai
 static void frame_start(int ticks, int delay_us) { g_ticks = ticks; g_delay_us = delay_us; dispatch_semaphore_signal(t_go); }
 static int frame_done(void) { return dispatch_semaphore_wait(t_done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0; }
 static uint64_t queued(void) { pthread_mutex_lock(&g_pq_mu); uint64_t n = g_pq_in - g_pq_read; pthread_mutex_unlock(&g_pq_mu); return n; }
-static void hold_case(int mode, int screen_hz, int fps, int callbacks, const char *name) {
+static void hold_case_step(int mode, int screen_hz, int fps, double step, int callbacks, const char *name) {
     g_link_mode = mode;
-    g_link_hold_until = 0;
-    double step = 1. / screen_hz, target = CACurrentMediaTime() + 0.050;
+    g_link_hold_until = 0; g_link_hold_tick = 0;
+    double target = CACurrentMediaTime() + 0.050;
     const int rate = mtl_link_rate();
     g_link_vperiod = screen_hz == rate ? 0 : 1. / rate;
     g_link_vhalf = g_link_vperiod > 0 ? step / 2 : 0;
@@ -87,6 +88,9 @@ static void hold_case(int mode, int screen_hz, int fps, int callbacks, const cha
     }
     tick_at(target + callbacks * step);
     CHECK(name, waited && g_pq_read == second && queued() == 0 && g_link_dropped == 0);
+}
+static void hold_case(int mode, int screen_hz, int fps, int callbacks, const char *name) {
+    hold_case_step(mode, screen_hz, fps, 1. / screen_hz, callbacks, name);
 }
 // One frame of a 1-tick acquire: the game blocks, the callback wakes it, the game presents delay_us later. Returns 0 when the game never blocked
 static int frame1(int delay_us) { frame_start(1, delay_us); int w = waiting(0); tick(); return frame_done() && w; }
@@ -231,6 +235,9 @@ int main(void) { @autoreleasepool {
     hold_case(2, 120, 120, 1, "120 fps on a 120 Hz link can take a frame on the next tick");
     hold_case(2, 120, 75, 1, "75 fps on a 120 Hz link can take a frame on the next tick");
     hold_case(1, 60, 30, 2, "30 fps on a 60 Hz link takes the queued frame on the second tick");
+    hold_case_step(1, 60, 30, 0.015, 2, "30 fps on a 60 Hz link releases on tick 2 even when two ticks span 30 ms");
+    hold_case_step(2, 120, 30, 0.0075, 4, "30 fps on a 120 Hz link releases on tick 4 even when four ticks span 30 ms");
+    hold_case_step(1, 60, 30, 1. / 30, 1, "30 fps on a 60 Hz link still releases after a skipped callback (33.3 ms)");
     hold_case(3, 30, 30, 1, "30 fps on a 30 Hz link can take a frame on the next tick");
     // 9. mtl_gpu_done: frame 0 is distinct from an untouched zero-initialized slot, stays 0 while any CB is pending, and reports the latest GPUEndTime once all finish
     { uint64_t end = 123;
@@ -241,5 +248,24 @@ int main(void) { @autoreleasepool {
       CHECK("frame 0 with one CB left still reports running", mtl_gpu_done(0, &end) == 0);
       gpu_tag_done(0, 10.002, 10.009);
       CHECK("frame 0 reports done with the latest GPUEndTime", mtl_gpu_done(0, &end) == 1 && end == (uint64_t)(10.009 * 1e9)); }
+
+    // 10. 48 Hz display under a 60 Hz link: normal single-tick frames (~19.8 ms queue age) must not trigger false plain drains when the latch is off/backed off
+    { g_link_mode = 1; g_link_vperiod = 0; g_link_vhalf = 0; g_link_hold_until = 0;
+      test_screen_hz = 48; g_gap = 1. / 48;
+      g_link_drain = (nvn_link_drain){0}; g_link_drain.back = 2;   // latch re-entry needs 8 s; a buggy 1/60 tick would fire a false plain drain at 2 s
+      g_link_latch_health = (nvn_link_latch_health){0}; atomic_store(&g_link_drain_req, 0);
+      g_link_latch_misses = LINK_LATCH_GIVE_UP;   // latch in give-up so frames stand one normal 48 Hz tick in the queue
+      while (queued()) tick();
+      pthread_mutex_lock(&g_link_mu); g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu);
+      present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);   // seed one normal single-tick frame
+      uint64_t drains0 = g_link_drain.drains, empty0 = g_link_empty;
+      const int frames48 = (int)(LINK_DRAIN_SECS * 48) + 20;   // > 2.4 s at 48 Hz
+      int ok48 = 1;
+      for (int i = 0; i < frames48; i++) ok48 &= frame1(500);
+      CHECK("48 Hz display under 60 Hz link: >2 s of normal single-tick frames trigger no false plain drain",
+            ok48 && g_link_drain.drains == drains0 && !atomic_load(&g_link_drain_req) && g_link_empty == empty0 && queued() == 1);
+      while (queued()) tick();
+      test_screen_hz = 0; g_gap = 1. / 60; }
+
     printf("t_link_latch_cb: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

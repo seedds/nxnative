@@ -46,6 +46,18 @@ int main(void) {
     h.prev = 0;
     CHECK(!nvn_link_latch_check(&h, T60, T60, 0, 0) && h.skips == 0 && h.clean == 0, "leaving the latch clears prior skip state");
 
+    // Actual display-link tick period across screen rates (nvn_link_tick_period)
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 0, 0), T60), "unknown screen rate uses 1/rate");
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 60, 0), T60) && NEAR(nvn_link_tick_period(60, 0, 120, 1), T60), "60 Hz and 120 Hz ProMotion at 60 Hz link use 1/60 s");
+    CHECK(NEAR(nvn_link_tick_period(60, T60, 144, 0), T60), "virtual ticks keep vperiod");
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 48, 0), 1.0 / 48) && NEAR(nvn_link_tick_period(60, 0, 48, 1), 1.0 / 48), "48 Hz screen under 60 Hz link uses 1/48 s");
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 50, 0), 1.0 / 50) && NEAR(nvn_link_tick_period(60, 0, 24, 0), 1.0 / 24), "50 Hz and 24 Hz screens under 60 Hz link use 1/screen_hz");
+    CHECK(NEAR(nvn_link_tick_period(120, 0, 60, 0), T60), "60 Hz screen under 120 Hz link uses 1/60 s");
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 75, 0), 2.0 / 75) && NEAR(nvn_link_tick_period(60, 0, 144, 0), 3.0 / 144) && NEAR(nvn_link_tick_period(60, 0, 165, 0), 3.0 / 165),
+          "fixed non-multiple screens without virtual ticks use ceil(screen_hz/rate)/screen_hz");
+    CHECK(NEAR(nvn_link_tick_period(60, 0, 144, 1), T60), "VRR non-multiple screen without virtual ticks keeps 1/rate");
+    CHECK(nvn_link_tick_period(0, 0, 60, 0) == 0, "zero rate returns 0");
+
     printf("t_link_latch: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

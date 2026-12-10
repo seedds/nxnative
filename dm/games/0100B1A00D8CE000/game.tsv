@@ -1,0 +1,32 @@
+# DOOM Eternal 1.15, id Tech 7, Nintendo SDK 12.3.1, NVN.
+
+title_id	0100B1A00D8CE000
+program_id	0100B1A00D8CE000
+name	DOOM: Eternal
+ipa	DoomEternal.ipa
+app_category	public.app-category.games
+
+build	v983040	1.15	main=3aaa4d3e5a1a0f88aebdb473568ed36d	sdk=2217a4a3c1f3c883278de72f8b008224
+package	v983040
+shader_versions	v983040
+
+modules	main sdk
+romfs_marker	base/gameresources_0_1.streamdb
+zip_store	.bik:.bk2:.events:.lightdb:.nro:.pck:.resources:.snd:.streamdb:.wad:.metallib
+
+# One refresh per frame, with headroom for the engine's adaptive game tick.
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
+
+# The NPDM declares 8 MiB of system resource. Startup reserves beyond this alias fallback.
+# The Mac uses the console-sized alias region. iOS needs the host's larger reservation.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x800000
+
+shader_groups	/base/=base /virtualtextures/=virtualtextures /.nrr/=nrr /nro/=nro
+shader_note	DOOM: Eternal shaders
+
+# Match the game's near-zero depth mode when prebuilding pipelines.
+depth_mode	zero

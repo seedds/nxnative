@@ -3,6 +3,7 @@
 #include "../audio_input.h"
 
 #if TARGET_OS_OSX
+void dm_audio_input_platform_listen(void) { }
 int dm_audio_input_platform_device_available(void) { return 0; }
 int dm_audio_input_platform_prepare(void) { return -1; }
 int dm_audio_input_platform_start(void) { return -1; }
@@ -15,3 +16,4 @@ void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sam
 #else
 typedef int dm_audio_input_platform_stub_unused; // the header already inlines these hooks
 #endif
+void dm_audio_input_device_changed(void) { }

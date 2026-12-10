@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
 
     // ---- no cheats file: nothing is mapped and no thread is started ----
     fresh("none", NULL); load_all();
-    CHECK(!g_tick_started && !g_alias && !atomic_load(&g_active), "without a cheats file no alias is mapped and no idle thread runs");
+    CHECK(!g_tick_started && !g_watch_started && !g_alias && !atomic_load(&g_active), "without a cheats file no alias is mapped and no idle thread or watcher runs");
 
     // ---- A: store register, its six offset types and the increment ----
     char t[2048];
@@ -191,6 +191,9 @@ int main(int argc, char **argv) {
              "A4030500 00000004\n",                                  // O=5: [main + r3 + 4] = r0 (+0x44)
              (unsigned)(abs20 >> 32), (unsigned)abs20);
     fresh("a", t); load_all(); on_and_pass(at("A", 0));
+    CHECK(g_watch_started && atomic_load(&g_watch) != NULL, "a loaded file starts the live file watcher");
+    // Drive watch_tick() deterministically below: stop the wall-clock timer before fresh() mutates g_dir unlocked
+    dispatch_source_cancel(atomic_load(&g_watch)); dispatch_sync(g_watch_q, ^{});
     CHECK(rd32(0x4010) == 0x63 && rd32(0x4020) == 0x63 && rd32(0x4024) == 0x63, "A: region + address, and register with increment");
     CHECK(rd32(0x402C) == 0x63 && rd32(0x4038) == 0x63, "A: register + register, register + address");
     CHECK(rd32(0x4040) == 0x63 && rd32(0x4044) == 0x63, "A: region + register, region + register + address");
@@ -285,6 +288,42 @@ int main(int argc, char **argv) {
     CHECK(!dm_cheat_on_at(yoff) && rd32(0x100) == 0xD503201F && !strcmp(get("1111111111111111.enabled"), ""), "the restore runs one pass, then turns itself off");
     put("1111111111111111.enabled", "Y - off\n"); load_all();
     CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "a saved state is kept as it is (a hand-made file's off entry the player left on)");
+
+    // ---- an external front end rewrites <build>.enabled and the master flag while the game runs ----
+    files_drain(); watch_tick();
+    CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "the watcher leaves a file the host read itself alone");
+    { char tmp[1400], dst[1400];
+      snprintf(tmp, sizeof tmp, "%s/1111111111111111.enabled.ext", g_dir);
+      snprintf(dst, sizeof dst, "%s/1111111111111111.enabled", g_dir);
+      FILE *o = fopen(tmp, "w"); if (o) { fputs("Y - on\n", o); fclose(o); }
+      rename(tmp, dst); }
+    watch_tick(); cheats_pass();
+    CHECK(dm_cheat_on_at(yon) && !dm_cheat_on_at(yoff) && rd32(0x100) == 0x52800020, "a cheat turned on outside the game runs at the next pass");
+    put("1111111111111111.enabled", ""); watch_tick();
+    CHECK(!dm_cheat_on_at(yon) && dm_cheat_on_at(yoff), "a pair turned off outside the game runs its restore, as the menu's click does");
+    cheats_pass();
+    CHECK(!dm_cheat_on_at(yoff) && rd32(0x100) == 0xD503201F, "the restore ran one pass");
+    dm_cheat_toggle(yon); files_drain();
+    { char p[1400]; snprintf(p, sizeof p, "%s/1111111111111111.enabled", g_dir); stamp_t s; stamp_of(p, &s);
+      CHECK(stamp_seen(&s), "the host's own fstat stamp matches the renamed file on disk"); }
+    watch_tick();
+    CHECK(dm_cheat_on_at(yon) && !strcmp(get("1111111111111111.enabled"), "Y - on\n"), "the host's own save is not taken for an outside change");
+    rm("1111111111111111.enabled"); watch_tick();
+    CHECK(!dm_cheat_on_at(yon) && dm_cheat_on_at(yoff), "removing .enabled outside the game turns enabled cheats off");
+    cheats_pass();
+    { char f[1100]; flag_file(f, sizeof f, "off"); FILE *o = fopen(f, "w"); if (o) fclose(o);
+      watch_tick(); CHECK(!dm_cheats_master(), "the master flag written outside the game stops every cheat");
+      unlink(f); watch_tick(); CHECK(dm_cheats_master(), "and its removal starts them again"); }
+    // On half before off half in file order: turning on half off must not clobber the restore half
+    fresh("pair_on_first", "[Z - on]\n04000000 00000104 52800020\n[Z - off]\n04000000 00000104 D503201F\n");
+    load_all();
+    int zon = at("Z - on", 0), zoff = at("Z - off", 0);
+    put("1111111111111111.enabled", "Z - on\n"); watch_tick(); cheats_pass();
+    CHECK(dm_cheat_on_at(zon) && !dm_cheat_on_at(zoff) && rd32(0x104) == 0x52800020, "on-before-off pair turned on outside the game runs");
+    put("1111111111111111.enabled", ""); watch_tick();
+    CHECK(!dm_cheat_on_at(zon) && dm_cheat_on_at(zoff), "on-before-off pair turned off outside the game keeps its restore enabled");
+    cheats_pass();
+    CHECK(!dm_cheat_on_at(zoff) && rd32(0x104) == 0xD503201F, "on-before-off pair restore ran one pass");
     CHECK(g_tick_started && g_changed_state == 1 && g_nchanged == 2, "a loaded file starts the idle thread and reads the rewriter's list");
 
     // ---- code writes the rewriter's sites forbid, and the host's pages past the image ----
@@ -369,6 +408,13 @@ int main(int argc, char **argv) {
     folder_flags(); memset(img + 0x4000, 0, 0x100); load_all(); cheats_pass();   // the next launch, after a crash
     CHECK(dm_cheats_safe() && !dm_cheat_on_at(at("S", 0)) && rd32(0x40C0) == 0 && rd32(0x40C4) == 0, "after a crash every cheat starts off, masters too");
     CHECK(!strcmp(get("1111111111111111.enabled"), "S\n"), "and the saved toggles are kept");
+    watch_tick(); cheats_pass();
+    CHECK(dm_cheats_safe() && !dm_cheat_on_at(at("S", 0)) && rd32(0x40C0) == 0 && rd32(0x40C4) == 0, "the watcher leaves safe mode alone for the pre-existing .enabled file");
+    put("1111111111111111.enabled", ""); watch_tick(); cheats_pass();
+    CHECK(dm_cheats_safe() && rd32(0x40C0) == 0, "clearing .enabled outside the game in safe mode keeps safe mode intact");
+    put("1111111111111111.enabled", "S\n"); watch_tick(); cheats_pass();
+    CHECK(!dm_cheats_safe() && dm_cheat_on_at(at("S", 0)) && rd32(0x40C0) == 1 && rd32(0x40C4) == 2 && !strstr(dm_cheats_report(), "Safe mode") && exists(".cheats-running-0100000000000000"),
+          "turning a cheat on outside the game in safe mode ends safe mode and updates report and running flag");
     put("1111111111111111.txt", "{Master}\n04000000 000040C0 00000001\n[S]\n04000000 000040C4 00000002\n[T]\n04000000 000040C8 00000003\n");
     put("1111111111111111.enabled", "S\n"); g_safe = 1; load_all();
     dm_cheat_toggle(at("T", 0));

@@ -244,7 +244,7 @@ class Apf(unittest.TestCase):
             ('entry_overlaps_dir_end', patch_entry_off(amended, amended_dir_at + amended_dir_len - 2), 'lie outside the APF data'),
             ('entry_past_eof', patch_entry_off(amended, len(amended) - 2), 'lie outside the APF data'),
             ('entry_in_hdr', patch_entry_off(good, 0x10), 'lie outside the APF data'),
-            ('bad_lz4', apf([('VuShaderAsset/X', bytes(0x100), 5, b'\xff' * 0x40)]), 'not an LZ4 block'),
+            ('bad_lz4', apf([('VuShaderAsset/X', bytes(0x100), 5, b'\xff' * 0x40)]), 'invalid LZ4 block'),
             ('bad_zlib', apf([('VuShaderAsset/X', bytes(0x100), 1, b'not zlib')]), 'invalid zlib stream'),
             ('bad_stored_len', apf([('VuShaderAsset/X', bytes(0x10), 0, b'1234')]), 'stored bytes, the entry says 0x10'),
             ('zero_usz_nonzero_csz', apf([('VuShaderAsset/X', b'', 0, b'1234')]), 'stored bytes, the entry says 0x0'),

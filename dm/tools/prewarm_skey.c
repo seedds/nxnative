@@ -24,7 +24,7 @@ int main(void) {
             !library_name(key.vs, line[0] == 'R' && key.vs_stage == 0) ||
             (key.fs[0] && !library_name(key.fs, 0)) ||
             key.k.vs || key.k.fs || key.k.fsfn ||
-            !pso_formats_valid(key.k.cfmt, key.k.dfmt, key.k.sfmt)) {
+            !pso_formats_valid(key.k.cfmt, key.k.dfmt, key.k.sfmt) || !pso_fz_valid(&key)) {
             puts("-");
             continue;
         }

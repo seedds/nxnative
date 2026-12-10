@@ -1,0 +1,40 @@
+# Sayonara Wild Hearts (Switch, update 1.3.3 = v458752)
+# Unity 2018.2.17f1 IL2CPP with FMOD, Nintendo SDK 6.4.0 and NVN 53.310.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010010A00A95E000
+program_id	010010A00A95E000
+
+# ---- App ----
+name	Sayonara Wild Hearts
+ipa	SayonaraWildHearts.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.3.3	main=623fbc879bf27443be6570312d1218ae	subsdk0=b2bfdeddd143de2d821031fe668d097b	sdk=e29be8ad6778527aa248310d0c71a8a5
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# Load order from the imports. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Unity sets a 3.14 GB heap, which fits the 3.25 GB heap region.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+# Unity shader objects in Data/ plus the embedded GLSLC outputs that the splitter finds in main.
+shader_groups	/Data/=data
+shader_note	Sayonara Wild Hearts shaders
+
+# ---- Graphics ----
+# The game sets near=0 when it initializes NVN. Offline pipeline prebuild uses the same depth convention.
+depth_mode	zero

@@ -6,14 +6,21 @@
 #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
 #include "../hle_sf.c"
 #include "../hle_irs.c"
+#include "../hle_hid_sv.c"
 
-static int checks, fails, events;
+static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 uint32_t hle_new_event(uint32_t *write_end) { events++; if (write_end) *write_end = 0x2000 + events; return 0x1000 + events; }
 static const hle_readonly_shmem *shared;
 uint32_t hle_new_readonly_shmem(const hle_readonly_shmem *memory) { shared = memory; return 0x2001; }
 static uint8_t irs_work[2][0x13000];
+static uint8_t jcms_work[0x4000];
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; write_preps++; }
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm) {
+    if (handle == 0x2004 && size == sizeof jcms_work && owner_perm == 1) {
+        *mapping = (hle_transfer_mapping){ .address = (uintptr_t)jcms_work, .size = size };
+        return 1;
+    }
     if (handle < 0x2002 || handle > 0x2003 || size != sizeof irs_work[0] || owner_perm) return 0;
     *mapping = (hle_transfer_mapping){ .address = (uintptr_t)irs_work[handle - 0x2002], .size = size };
     return 1;
@@ -213,6 +220,73 @@ static void irs_control_checks(uint32_t h, uint32_t *m) {
           "deactivation releases remaining mappings");
     CHECK(irs_run_request(h, 314, m, player, sizeof player, 0) == 0xdecdu, "deactivation clears pending firmware checks");
 }
+
+static void hid_service_checks(uint32_t *m) {
+    uint32_t hid = 0, unserved = 0;
+    CHECK(h_sf_Connect(&hid, "hid") == RES_OK && hid, "hid has a direct service session");
+    CHECK(h_sf_Connect(&unserved, "hid:sys") == 0xe15u && h_sf_Connect(&unserved, "hid:dbg") == 0xe15u,
+          "other hid service names remain unserved");
+    if (!hid) return;
+
+    // CreateAppletResource (cmd 0) -> moved IAppletResource session -> GetSharedMemoryHandle (cmd 0)
+    uint32_t aruid_body[2] = { DM_APPLET_RESOURCE_USER_ID, 0 };
+    CHECK(irs_run_request(hid, 0, m, aruid_body, 4, 0) == 0x1ce0au, "hid CreateAppletResource rejects short body");
+    aruid_body[0] = DM_APPLET_RESOURCE_USER_ID + 1;
+    CHECK(irs_run_request(hid, 0, m, aruid_body, sizeof aruid_body, 0) == 0x60au, "hid CreateAppletResource rejects other applet");
+    aruid_body[0] = DM_APPLET_RESOURCE_USER_ID;
+    CHECK(irs_run_request(hid, 0, m, aruid_body, sizeof aruid_body, 0) == RES_OK, "hid CreateAppletResource succeeds");
+    CHECK((m[1] >> 31) && m[2] == (1u << 5) && m[3] >= SF_H0, "hid CreateAppletResource returns one moved session");
+    uint32_t ar = m[3];
+    shared = NULL;
+    CHECK(request(ar, m, 0) == RES_OK && m[6] == RES_OK && (m[1] >> 31) && m[2] == 2 && m[3] == 0x2001,
+          "hid:ar GetSharedMemoryHandle returns one copied shared memory handle");
+    CHECK(shared && shared->size == 0x40000, "hid shared memory has 0x40000-byte ABI size");
+    if (shared) {
+        const uint8_t *p = shared->bytes;
+        int nonzero = 0;
+        for (size_t i = 0; i < shared->size; ++i) nonzero |= p[i];
+        CHECK(!nonzero, "hid shared memory is zeroed");
+    }
+    CHECK(request(ar, m, 99) == RES_OK && m[6] == 0xf601u, "hid:ar rejects unimplemented commands");
+    h_sf_Close(ar);
+
+    // InitializeJcms (0xc26), StartJcms (0xc28), StopJcms (0xc29), FinalizeJcms (0xc27)
+    memset(jcms_work, 0xa5, sizeof jcms_work);
+    uint32_t init_body[4] = { DM_APPLET_RESOURCE_USER_ID, 0, sizeof jcms_work, 0 };
+    CHECK(irs_run_request(hid, 0xc26, m, init_body, 8, 0x2004) == 0x1ce0au, "hid InitializeJcms rejects short body");
+    CHECK(irs_run_request(hid, 0xc26, m, init_body, sizeof init_body, 0) == 0x1ce0au, "hid InitializeJcms requires copied transfer handle");
+    init_body[0] = DM_APPLET_RESOURCE_USER_ID + 1;
+    CHECK(irs_run_request(hid, 0xc26, m, init_body, sizeof init_body, 0x2004) == 0x60au, "hid InitializeJcms rejects other applet");
+    init_body[0] = DM_APPLET_RESOURCE_USER_ID;
+    CHECK(irs_run_request(hid, 0xc26, m, init_body, sizeof init_body, 0x2002) == 0xe401u,
+          "hid InitializeJcms rejects transfer handle with wrong permission or size");
+    int preps_before = write_preps;
+    CHECK(irs_run_request(hid, 0xc26, m, init_body, sizeof init_body, 0x2004) == RES_OK, "hid InitializeJcms maps ReadOnly transfer memory");
+    CHECK(hid_jcms_transfer.address == (uintptr_t)jcms_work && hid_jcms_transfer.size == sizeof jcms_work,
+          "hid InitializeJcms records transfer mapping");
+    CHECK(write_preps == preps_before + 1, "hid InitializeJcms prepares guest write before zeroing");
+    int nonzero = 0;
+    for (size_t i = 0; i < sizeof jcms_work; ++i) nonzero |= jcms_work[i];
+    CHECK(!nonzero, "hid InitializeJcms zeroes the transfer ring so GetJcmsStates reads count 0");
+
+    uint32_t ctl_body[4] = { 0x0100, 0, DM_APPLET_RESOURCE_USER_ID, 0 };
+    CHECK(irs_run_request(hid, 0xc28, m, ctl_body, 8, 0) == 0x1ce0au, "hid StartJcms rejects short body");
+    ctl_body[2] = DM_APPLET_RESOURCE_USER_ID + 1;
+    CHECK(irs_run_request(hid, 0xc28, m, ctl_body, sizeof ctl_body, 0) == 0x60au, "hid StartJcms rejects other applet");
+    ctl_body[2] = DM_APPLET_RESOURCE_USER_ID;
+    CHECK(irs_run_request(hid, 0xc28, m, ctl_body, sizeof ctl_body, 0) == RES_OK, "hid StartJcms succeeds");
+    CHECK(irs_run_request(hid, 0xc29, m, ctl_body, sizeof ctl_body, 0) == RES_OK, "hid StopJcms succeeds");
+
+    CHECK(irs_run_request(hid, 0xc27, m, aruid_body, 4, 0) == 0x1ce0au, "hid FinalizeJcms rejects short body");
+    aruid_body[0] = DM_APPLET_RESOURCE_USER_ID + 1;
+    CHECK(irs_run_request(hid, 0xc27, m, aruid_body, sizeof aruid_body, 0) == 0x60au, "hid FinalizeJcms rejects other applet");
+    aruid_body[0] = 0;
+    CHECK(irs_run_request(hid, 0xc27, m, aruid_body, sizeof aruid_body, 0) == RES_OK && !hid_jcms_transfer.size,
+          "hid FinalizeJcms accepts ARUID zero and releases transfer mapping");
+
+    CHECK(request(hid, m, 100) == RES_OK && m[6] == 0xf601u, "hid rejects unimplemented commands");
+    h_sf_Close(hid);
+}
 // The same on a domain session as the SDK's notif:a client sends it: the process ID in a special header when pid, one B descriptor (the buffer buf) when buf, the domain header for
 // object 1 at the first 16-byte boundary after them, then "SFCI"
 static Result domain_request(uint32_t h, uint32_t *m, unsigned cmd, int pid, void *buf, uint32_t size) {
@@ -264,6 +338,7 @@ int main(void) {
         CHECK(request(irs, m, 307) == RES_OK && m[6] == 0x1ce0au, "IRS rejects a truncated clustering configuration");
         h_sf_Close(irs);
     }
+    hid_service_checks(m);
 
     uint32_t mn = 0, unserved = 0;
     CHECK(h_sf_Connect(&mn, "mnpp:app") == RES_OK && mn && mn != h, "mnpp:app is served");

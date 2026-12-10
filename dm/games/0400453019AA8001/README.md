@@ -36,10 +36,11 @@ The NPDM declares 96 MiB of system resource and the SDK identifies the 9 GiB
 Switch 2 application pool. The existing SDK rewriter matches the address
 region node-area implementation. There are no game executable cuts.
 
-The version's 60 GiB request exceeds the current 4.375 GiB iPhone and iPad
-layout. A Mac run forced to that layout stopped in `nninitStartup` before
-`nnMain`, at `memset` (`sdk+0x6d6448`, called from `main+0xae38d0`) with a
-null destination. Device bring-up is open.
+The version's 60 GiB request exceeds the current 4.375 GiB unentitled iPhone and
+iPad layout. On entitled iOS (`increased-memory-limit`, 16 GiB probed alias), the
+engine-wide `OBS_MONOLITH_REGION` gate (`dm/tools/monolith_region.py`, matched at
+`main+0xadbb84`, 1 call site) sizes the reservation to `alias_room()` (15.69 GiB)
+while keeping 60 GiB on Mac. Device bring-up remains open.
 
 ## Files and shaders
 
@@ -59,6 +60,10 @@ null destination. Device bring-up is open.
 - [Indexed RomFS mounts](../../../docs/reference/services.md#mounting-the-current-programs-romfs-by-index)
   use the running program's own image for `romo:` (index 1).
 - [The Mac's console-sized alias region](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb)
-  holds Monolith's startup reservation.
+  holds Monolith's startup reservation, and [Monolith's 60 GB allocator on iOS](../../../docs/reference/memory.md#monoliths-60-gb-allocator-on-ios)
+  sizes it at run time on entitled iOS.
 - [Monolith's shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers)
   cover both archive indexes.
+- [Vertex-stage writes after earlier draws without a barrier](../../../docs/reference/rendering.md#vertex-stage-writes-after-earlier-draws-without-a-barrier)
+  were the foliage flicker (resolved): each batch's instance writer overwrote
+  the slots the previous batch still read.

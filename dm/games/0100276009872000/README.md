@@ -1,6 +1,6 @@
 # ŌKAMI HD (`0100276009872000`)
 
-Base game 1.0.0 (v0), SDK 4.5.0, NVN (126 shaders, BNSH files). Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. Capcom's 2017 remaster of the PS2 game, with CRIWARE sound (ADX2 `.acf` / `.afs2`) and CRI USM movies. The standard host and rewriter run this build with no game-specific fix: no shader overrides, rewriter cuts or host changes. The profile is the NSP script's provisional one, unchanged apart from its names and `pad_layout` ([What it needs](#what-it-needs)). Only the base game is registered.
+Base game 1.0.0 (v0), SDK 4.5.0, NVN (126 shaders, BNSH files). Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. Capcom's 2017 remaster of the PS2 game, with CRIWARE sound (ADX2 `.acf` / `.afs2`) and CRI USM movies. The game uses the standard host and shaders, with a rewriter patch to select its [60 Hz mode](#frame-rate). Only the base game is registered.
 
 On the Mac (2026-11-06, M4 Pro): the logos, the Joy-Con notice, the intro movie, the attract demo, the title, save creation, New Game, the whole prologue scroll and its in-engine cutscenes (Kamiki, Nagi and Orochi, Sakuya and Issun), then first control of Amaterasu at the Konohana shrine, with movement, the camera and sound. It ran at the game's own 30 fps (frame time p50 33.33 ms, GPU p50 7 ms at 1080p) with no `[RED]` line, no missing shader and a footprint of about 1.7 GB. A 10-minute and a 21-minute run ended at their time limit or when the window closed, with no crash. The IPA is not built.
 
@@ -13,6 +13,12 @@ On the Mac (2026-11-06, M4 Pro): the logos, the Joy-Con notice, the intro movie,
 | `modules main subsdk0 sdk` | `game.tsv` | `subsdk0` is the SDK's movie library: the USM movies' H.264 goes through `movie::Decoder` (1920x1088), which the host decodes |
 | `shader_groups /data/=data /shader/=shader` | `game.tsv` | 35 shaders are `.bnsh` files in RomFS, 91 are in `main` |
 | `pad_layout full` | `game.tsv` | a third-person 3D game: the right stick turns the camera |
+
+## Frame rate
+
+- **Current:** [`patches.py`](patches.py) selects the game's native 60 Hz mode at startup/reset and during scene setup. The NVN window already asks to present once per refresh. The game's limiter (`main+0x15a390`) waits for 60 Hz divided by the mode byte, and the frame loop (`main+0x15acfc`) selects a half animation step for mode 1. Frame-counted durations also use the mode, including the getters at `main+0x3adb28` and `main+0x3adb54`, which double their counts at 60 Hz.
+- The startup and scene setup functions both wrote 2 (`main+0x15bc10` and `main+0x139d30` in v0). Changing the startup selector alone fell back to 30 fps after the first scene loaded. The rewriter changes both to 1 as a single rule, using their complete function fingerprints. This is a game binding and can carry to an update that retains both implementations.
+- **Check (2026-12-03):** Apple M6, macOS 27.2.1, 1920×1080 game output and a 60 Hz display link. Stable startup and title frames went from 30.0 fps to 60.0 fps (frame interval p99 33.34 to 16.67 ms). The run reached first control of Amaterasu at the Konohana shrine through the save dialog, story scroll and in-engine cutscenes, with 60.0 fps in steady sections and no `[RED]` lines. The packed Mac app also reached its frame loop.
 
 ## Files and shaders
 
@@ -41,4 +47,4 @@ It runs on mechanisms found on other games, SDK 4.5.0's NVN, movie library and s
 - iPhone: no IPA built yet.
 - The prologue skip ([Input](#input)).
 - The empty prewarm list ([Files and shaders](#files-and-shaders)).
-- Only the start was played: combat, the Celestial Brush (touch and motion controls), later areas and the other languages are untested. The game runs at 30 fps, as on the Switch; no 60 fps cut has been looked for.
+- Combat, the Celestial Brush (touch and motion controls), later areas and the other languages are untested.

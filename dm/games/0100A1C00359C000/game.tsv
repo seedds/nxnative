@@ -1,0 +1,42 @@
+# TowerFall for Switch, update 1.4.1.6 (v262144), Nintendo SDK 7.3.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A1C00359C000
+program_id	0100A1C00359C000
+
+# ---- App ----
+name	TowerFall
+ipa	TowerFall.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.4.1.6	main=c2618bd8319b87b2877478a0850ba8d5	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Content/Music/Win/MusicWaveBank.xwb
+zip_store	.png:.xwb:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game uses a 3.14 GB heap within the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+# The game turns MonoGame's fixed time step off (main+0x92c900) and steps each frame by the time that passed: its present interval is its only limit, so display mode's one frame
+# a tick is right for it. The player's Frame rate picks 30 or 60, and 120 on a 120 Hz screen (fps_max: its speed checked against 60 on the trial's own timer, README.md Frame rate).
+# fps_hold off: no game step has to keep the screen's rate, so a late frame is shown as soon as it is ready instead of stepping down to 60
+present_interval	display
+fps_target	60
+fps_max	120
+fps_hold	off
+
+# ---- Shader split ----
+shader_groups	/Content/=content /DarkWorldContent/=darkworldcontent
+shader_note	TowerFall shaders

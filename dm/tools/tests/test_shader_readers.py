@@ -242,5 +242,97 @@ class RenderDragonNVNReaders(unittest.TestCase):
         self.assertEqual(ss.renderdragon_nvn_material(material, 'vulkan.material.bin'), [])
 
 
+class FromSoftwareCgsbReaders(unittest.TestCase):
+    @staticmethod
+    def nvn2_shader(stage_sph=1):
+        code = struct.pack('<I', (stage_sph << 10) | 0x3) + bytes(0x80 - 4) + bytes(0x20)
+        ctl = bytearray(0x68)
+        ctl[0:4] = ss.CTL_MAGIC
+        ctl[4:8] = b'\xc9\0\0\0'
+        struct.pack_into('<I', ctl, 0x30, len(ctl))
+        struct.pack_into('<I', ctl, 0x44, len(code))
+        return bytes(ctl), code
+
+    @classmethod
+    def cgsb(cls, ctl, code):
+        nvn_off = 0x18
+        code_off = 0x68
+        ctl_off = code_off + len(code)
+        hdr = struct.pack('<4sIHHIQ', b'CGSB', 0x00112233, 1, 0, 0, nvn_off)
+        blk = struct.pack('<4sIQ4Q', b'NVN ', 1, 0, code_off, len(code), ctl_off, len(ctl)) + bytes(0x20)
+        return hdr + blk + code + ctl
+
+    @staticmethod
+    def bnd4(members, fmt=0x74, uni=1):
+        hdr_sz = 0x40
+        ent_sz = 0x24
+        names = bytearray()
+        name_offs = []
+        base_nm = hdr_sz + ent_sz * len(members)
+        for nm, _ in members:
+            name_offs.append(base_nm + len(names))
+            names += nm.encode('utf-16-le') + b'\0\0' if uni else nm.encode('shift-jis') + b'\0'
+        data_off = base_nm + len(names)
+        ents = bytearray()
+        blobs = bytearray()
+        for i, (_, blob) in enumerate(members):
+            off = data_off + len(blobs)
+            ents += struct.pack('<IIQQIII', 0x40, 0xffffffff, len(blob), len(blob), off, i, name_offs[i])
+            blobs += blob
+        hdr = bytearray(hdr_sz)
+        hdr[0:4] = b'BND4'
+        struct.pack_into('<IQ8sQQ', hdr, 0x0c, len(members), hdr_sz, b'07D7R6\0\0', ent_sz, data_off)
+        hdr[0x30] = uni
+        hdr[0x31] = fmt
+        return bytes(hdr) + bytes(ents) + bytes(names) + bytes(blobs)
+
+    @staticmethod
+    def dcx(raw, method=b'DFLT'):
+        body = zlib.compress(raw) if method == b'DFLT' else raw
+        hdr = bytearray(0x4c)
+        hdr[0:4] = b'DCX\0'
+        hdr[0x18:0x1c] = b'DCS\0'
+        struct.pack_into('>II', hdr, 0x1c, len(raw), len(body))
+        hdr[0x24:0x28] = b'DCP\0'
+        hdr[0x28:0x2c] = method
+        hdr[0x44:0x48] = b'DCA\0'
+        struct.pack_into('>I', hdr, 0x48, 8)
+        return bytes(hdr) + body
+
+    def test_cgsb_nested_bnd4_in_dflt_and_krak_dcx(self):
+        from unittest import mock
+        vs = self.nvn2_shader(stage_sph=1)
+        ps = self.nvn2_shader(stage_sph=5)
+        inner = self.bnd4([('main_ps.cgsb', self.cgsb(*ps))], fmt=0x54, uni=0)
+        outer = self.bnd4([('a_vs.cgsb', self.cgsb(*vs)), ('sub.shaderbdle', inner)], fmt=0x74, uni=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            p_dflt = Path(tmp) / 'all.shaderbdlebnd.dcx'
+            p_dflt.write_bytes(self.dcx(outer, b'DFLT'))
+            _, shaders, _, extra = ss.scan_file((str(p_dflt), 'shader/all.shaderbdlebnd.dcx'))
+            self.assertEqual({row[1] for row in shaders.values()}, {'vs', 'ps'})
+            self.assertEqual(extra, {})
+
+            p_krak = Path(tmp) / 'grass.shaderbnd.dcx'
+            p_krak.write_bytes(self.dcx(outer, b'KRAK'))
+            with mock.patch.object(ss, 'oodle', side_effect=lambda body, n: body):
+                _, shaders_k, _, extra_k = ss.scan_file((str(p_krak), 'shader/grass.shaderbnd.dcx'))
+            self.assertEqual(set(shaders_k), set(shaders))
+            self.assertEqual(extra_k, {})
+
+            # Non-shader .dcx assets are skipped without decoding.
+            p_other = Path(tmp) / 'm10.mapbnd.dcx'
+            p_other.write_bytes(b'DCX\0' + bytes(0x60))
+            _, shaders_o, _, extra_o = ss.scan_file((str(p_other), 'map/m10.mapbnd.dcx'))
+            self.assertEqual((shaders_o, extra_o), ({}, {}))
+
+    def test_embedded_cgsb_scan_in_module(self):
+        vs = self.nvn2_shader(stage_sph=1)
+        blob = b'\x00' * 16 + self.cgsb(*vs) + b'\x00' * 16
+        rows = ss.cgsb_scan(blob, 'main')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], 'vs')
+        self.assertEqual(rows[0][2:], vs)
+
+
 if __name__ == '__main__':
     unittest.main()

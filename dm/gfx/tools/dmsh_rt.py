@@ -102,6 +102,7 @@ class Module:
     module_fields: tuple[int, int, int]
     metadata: bytes
     code: bytes
+    outer_flag: int = 0
 
 
 @dataclass(frozen=True)
@@ -251,8 +252,10 @@ def _resource(r: _Reader) -> Resource:
                     r.data[start:r.pos])
 
 
-def _inner(metadata: bytes, start: int, size: int):
+def _inner(metadata: bytes, start: int, size: int, *, versioned: bool = False):
     r = _Reader(metadata, start, size)
+    if versioned:
+        _require(r.u32() == 2, 'unknown inner metadata version')
     fingerprint = r.take(16)
     r.vector(1)
     r.align(8)
@@ -319,7 +322,19 @@ def parse_module(metadata: bytes, code: bytes, *,
     h = struct.unpack('<14I', _span(metadata, 0, 56, 'outer header'))
     _require(h[3] >= 56 and h[3] % 8 == 0, 'misaligned inner metadata')
     _require(h[4] > 0, 'invalid outer region count')
-    _require(0 < h[11] <= h[4], 'invalid outer entry count')
+    has_selectors = 0 < h[11] <= h[4] and h[8] >= h[3] and h[12] >= h[3]
+    if has_selectors:
+        reloc_count, reloc_offset = h[9], h[10]
+        entry_count, entry_counts_offset = h[11], h[12]
+        outer_flag = h[13]
+    else:
+        # Older RTCore outer headers (Switch 2 SDK 19, Persona 3 Reload) omit the
+        # region-selector offset table at h[8], shifting the remaining fields down
+        # by one word and leaving h[13] as zero alignment padding.
+        _require(0 < h[10] <= h[4] and h[11] >= h[3] and h[13] == 0, 'invalid outer entry count')
+        reloc_count, reloc_offset = h[8], h[9]
+        entry_count, entry_counts_offset = h[10], h[11]
+        outer_flag = h[12]
 
     def words(offset, count, label):
         _require(offset % 4 == 0, f'misaligned {label}')
@@ -328,8 +343,9 @@ def parse_module(metadata: bytes, code: bytes, *,
         return struct.unpack('<' + 'I' * count, _span(metadata, offset, count * 4, label))
 
     starts, sizes = words(h[5], h[4], 'region starts'), words(h[6], h[4], 'region sizes')
-    names, selectors = words(h[7], h[4], 'region names'), words(h[8], h[4], 'region selectors')
-    entry_counts = words(h[12], h[11], 'entry region counts')
+    names = words(h[7], h[4], 'region names')
+    selectors = words(h[8], h[4], 'region selectors') if has_selectors else (0xffffffff,) * h[4]
+    entry_counts = words(entry_counts_offset, entry_count, 'entry region counts')
     _require(all(entry_counts) and sum(entry_counts) == h[4], 'entry regions do not cover region table')
     regions = []
     for offset, size, name_offset, selector in zip(starts, sizes, names, selectors):
@@ -343,18 +359,24 @@ def parse_module(metadata: bytes, code: bytes, *,
         except UnicodeDecodeError as exc:
             raise InvalidModule('invalid UTF-8 region name') from exc
         regions.append(Region(offset, size, name, selector if selector < (1 << 31) else selector - (1 << 32)))
-    fingerprint, entries, resources, module160, module_fields = _inner(metadata, h[3], h[2])
+    try:
+        inner = _inner(metadata, h[3], h[2])
+    except InvalidModule:
+        # Some RTCore serializers prefix the same 16-byte fingerprint with a u32 tag.
+        if metadata[h[3]:h[3] + 4] != b'\x02\0\0\0': raise
+        inner = _inner(metadata, h[3], h[2], versioned=True)
+    fingerprint, entries, resources, module160, module_fields = inner
     if expected_fingerprint is not None:
         _require(len(expected_fingerprint) == 16, 'expected fingerprint must contain 16 bytes')
         _require(fingerprint == bytes(expected_fingerprint), 'inner fingerprint mismatch')
-    _require(len(entries) == h[11], 'inner/outer entry count mismatch')
+    _require(len(entries) == entry_count, 'inner/outer entry count mismatch')
     _require(tuple(len(e.regions) for e in entries) == entry_counts, 'inner/outer region count mismatch')
     _require(tuple(s.name for e in entries for s in e.regions) == tuple(r.name for r in regions),
              'inner/outer region names disagree')
-    raw = _span(metadata, h[10], h[9] * 40, 'relocation table')
-    _require(h[10] % 8 == 0, 'misaligned relocation table')
+    raw = _span(metadata, reloc_offset, reloc_count * 40, 'relocation table')
+    _require(reloc_offset % 8 == 0, 'misaligned relocation table')
     relocs = []
-    for i in range(h[9]):
+    for i in range(reloc_count):
         values = struct.unpack_from('<QQQiIII', raw, 40 * i)
         relocation = Relocation(*values)
         sources = [r for r in regions if r.offset == relocation.region_base]
@@ -369,7 +391,7 @@ def parse_module(metadata: bytes, code: bytes, *,
             _require(relocation.target < len(code), 'code relocation target outside module')
         relocs.append(relocation)
     return Module(h, fingerprint, tuple(regions), entry_counts, entries, resources,
-                  tuple(relocs), module160, module_fields, metadata, code)
+                  tuple(relocs), module160, module_fields, metadata, code, outer_flag)
 
 
 def make_link_plan(module: Module, logical_ids: Sequence[int], *,
@@ -388,7 +410,7 @@ def make_link_plan(module: Module, logical_ids: Sequence[int], *,
     if expected_fingerprint is not None:
         _require(len(expected_fingerprint) == 16 and bytes(expected_fingerprint) == module.fingerprint,
                  'link fingerprint mismatch')
-    _require(module.header[13] in (0, 1), 'unsupported outer metadata flag')
+    _require(module.outer_flag in (0, 1), 'unsupported outer metadata flag')
     # The external machine-code variant has no inline byte extent, memory kind3
     # and subtype7. The separately constructed external data variant is3/6;
     # it must not be treated as callable machine code.

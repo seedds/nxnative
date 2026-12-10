@@ -48,6 +48,11 @@ struct spvUnsafeArray
 '''
         base = NS['pool_arrays'](accessor + MSL)
         self.assertNotIn('early_fragment_tests', base)
+        self.assertEqual(NS['raster_facts']('ps', base)['early_z'], 0)
+        self.assertEqual(NS['raster_facts']('ps', base)['writes_depth'], 0)
+        self.assertEqual(NS['raster_facts']('ps', NS['pool_arrays'](MSL))['early_z'], 1)
+        self.assertEqual(NS['raster_facts']('ps', '[[ early_fragment_tests ]] fragment float4 main0() { return float4(0); }')['early_z'], 1)
+        self.assertEqual(NS['raster_facts']('ps', 'struct main0_out { float4 c [[color(0)]]; float z [[depth(any)]]; };\nfragment main0_out main0() { return {}; }')['writes_depth'], 1)
         self.assertEqual(NS['pool_early_variant'](base), 'standard')
         self.assertEqual(NS['pool_early_variant'](base + '\n    const device uint* input [[id(15)]];'), 'standard')
         self.assertEqual(NS['pool_early_variant'](base + '\n    discard_fragment();'), 'read_only')

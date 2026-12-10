@@ -26,13 +26,14 @@ from nacp import bundle_version
 
 FILENAME = re.compile(r'([A-F0-9]{16})--([A-Za-z0-9][A-Za-z0-9 ._+()-]{0,63})--([a-f0-9]{64})\.tsv')
 TITLE_ID = re.compile(r'[A-F0-9]{16}')
+APP_TITLE_ID = re.compile(r'0[14]00[A-F0-9]{12}')
 HASH = r'[a-f0-9]{16}'
 LIBRARY = HASH + r'_b'
 ROW = re.compile(rf'S\t{LIBRARY}\t[0-7]|C\t{LIBRARY}|G\t{HASH}\t{HASH}|(?:R\t|M\t(?:-|{LIBRARY})\t)[a-f0-9]+')
 STAGES = {'vertex': '0', 'pixel': '1', 'geometry': '2', 'hull': '3', 'domain': '4',
           'compute': '5', 'task': '36', 'mesh': '47'}  # NVN2 task and mesh can use guest or host stage numbers.
 HEADER = '# Prewarm seed list (shipped in the app, next to shader_map.tsv). See docs/development.md#prewarm-lists.\n'
-FILTERED_HEADER = '# prewarm-filtered-v1'
+FILTERED_HEADERS = ('# prewarm-filtered-v1', '# prewarm-filtered-v2')
 IDENTITY = ('-c', 'user.name=seedds', '-c', 'user.email=seedds@gmail.com')
 GEOMETRY_TABLES = ('geo_pairs.tsv', 'geo_mesh.tsv')
 
@@ -78,8 +79,8 @@ def load_capture(path: Path) -> Capture:
     if not data.endswith(b'\n'):
         raise ValueError('expected LF-terminated rows')
     lines = data.decode('ascii')[:-1].split('\n')
-    if not lines or lines[0] != FILTERED_HEADER:
-        raise ValueError(f'expected filtered inbox header ({FILTERED_HEADER})')
+    if not lines or lines[0] not in FILTERED_HEADERS:
+        raise ValueError(f'expected filtered inbox header ({" or ".join(FILTERED_HEADERS)})')
     rows = lines[1:]
     if not rows:
         raise ValueError('empty filtered inbox capture')
@@ -232,19 +233,34 @@ def discover_local_profiles(games_dirs: Sequence[Path] = ()) -> dict[str, list[P
     return found
 
 
-def validation_tables(profile: Game, versions: set[str], local_profiles: dict[str, list[Path]] | None = None):
-    repository_shaders = read_shader_map(profile)
-    registered = profile.builds()
+def valid_app_title(title: str) -> bool:
+    """Whether title is a Switch 1 (0100...) or Switch 2 (0400...) application/program title ID (not update +0x800 or DLC +0x1000)."""
+    return bool(APP_TITLE_ID.fullmatch(title)) and (int(title, 16) & 0x1800) == 0
+
+
+def load_repo_profile(directory: Path) -> Game | None:
+    return Game(directory) if (directory / 'game.tsv').is_file() else None
+
+
+def display_label(name: str, title: str) -> str:
+    return f'{name} ({title})' if name != title else title
+
+
+def validation_tables(title: str, profile: Game | None, versions: set[str],
+                      local_profiles: dict[str, list[Path]] | None = None):
+    repository_shaders = read_shader_map(profile) if profile is not None else {}
+    registered = profile.builds() if profile is not None else {}
     tables: dict[str, tuple[dict[str, str], set[tuple[str, ...]]]] = {}
     fallback_shaders: dict[str, str] = dict(repository_shaders)
-    sources = [profile]
-    local_dirs = (local_profiles.get(profile.id, ()) if local_profiles is not None
-                  else [root / profile.id for root in extra_dirs()])
+    sources: list[Game] = [profile] if profile is not None else []
+    profile_dir = profile.dir if profile is not None else None
+    local_dirs = (local_profiles.get(title, ()) if local_profiles is not None
+                  else [root / title for root in extra_dirs()])
     for folder in local_dirs:
-        if (folder / 'game.tsv').is_file() and folder.resolve() != profile.dir:
+        if (folder / 'game.tsv').is_file() and folder.resolve() != profile_dir:
             sources.append(Game(folder))
     for source in sources:
-        if source.get('title_id', '').upper() != profile.id:
+        if source.get('title_id', '').upper() != title:
             continue
         covered = covered_versions(source, registered)
         if not covered:
@@ -261,9 +277,9 @@ def validation_tables(profile: Game, versions: set[str], local_profiles: dict[st
     return fallback_shaders, tables
 
 
-def load_manifest(profile: Game) -> tuple[Path, bytes | None, str, Path | None, bytes | None]:
-    path = profile.table('pso_manifest.tsv.gz')
-    legacy_path = profile.table('pso_manifest.tsv')
+def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, Path | None, bytes | None]:
+    path = directory / 'pso_manifest.tsv.gz'
+    legacy_path = directory / 'pso_manifest.tsv'
     original = optional_bytes(path)
     remove: Path | None = None
     remove_original: bytes | None = None
@@ -281,14 +297,16 @@ def load_manifest(profile: Game) -> tuple[Path, bytes | None, str, Path | None, 
     return path, original, seed, remove, remove_original
 
 
-def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: ImportPlan,
+def plan_profile(parser: Path, directory: Path, captures: list[Capture], result: ImportPlan,
                  local_profiles: dict[str, list[Path]] | None = None) -> None:
-    fallback_shaders, tables = validation_tables(profile, {capture.version for capture in captures}, local_profiles)
-    path, original, seed, remove, remove_original = load_manifest(profile)
+    title = directory.name
+    profile = load_repo_profile(directory)
+    fallback_shaders, tables = validation_tables(title, profile, {capture.version for capture in captures}, local_profiles)
+    path, original, seed, remove, remove_original = load_manifest(directory)
     existing = [row for row in seed.splitlines() if ROW.fullmatch(row)]
     parsed = parse_pipelines(parser, existing)
     seen = {row_key(row, parsed) for row in existing}
-    seen.update(('G', *pair) for pair in table_pairs(profile.table('geo_mesh.tsv')))
+    seen.update(('G', *pair) for pair in table_pairs(directory / 'geo_mesh.tsv'))
     additions = []
     kinds: Counter[str] = Counter()
     versions: dict[str, None] = {}
@@ -308,7 +326,7 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
                 counts['duplicate'] += 1
             elif shaders and (reason := check_stages(row, parsed, shaders)):
                 counts[reason] += 1
-            elif not shaders and row.startswith('M\t') and not profile.id.startswith('04'):
+            elif not shaders and row.startswith('M\t') and not title.startswith('04'):
                 counts['stage mismatch'] += 1
             else:
                 seen.add(key)
@@ -332,9 +350,9 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
     if seed and not seed.endswith('\n'):
         seed += '\n'
     content = seed + f'# Inbox captures from {", ".join(versions)}.\n' + ''.join(additions)
-    name = profile.get('name', profile.id)
+    name = profile.get('name', title) if profile is not None else title
     breakdown = ', '.join(f'{n:,} {kind}' for kind, n in sorted(kinds.items()))
-    print(f'{name} ({profile.id}): {len(additions):,} new rows ({breakdown})')
+    print(f'{display_label(name, title)}: {len(additions):,} new rows ({breakdown})')
     for row in additions:
         if row.startswith('G\t'):
             _, vertex, geometry = row.rstrip('\n').split('\t')
@@ -343,16 +361,18 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
     result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
 
 
-def prune_profile(parser: Path, profile: Game, local_profiles: dict[str, list[Path]],
+def prune_profile(parser: Path, directory: Path, local_profiles: dict[str, list[Path]],
                   result: ImportPlan) -> tuple[str, int, int]:
-    path = profile.table('pso_manifest.tsv.gz')
-    legacy_path = profile.table('pso_manifest.tsv')
+    title = directory.name
+    profile = load_repo_profile(directory)
+    path = directory / 'pso_manifest.tsv.gz'
+    legacy_path = directory / 'pso_manifest.tsv'
     if not path.is_file() and not legacy_path.is_file():
         return 'no manifest', 0, 0
-    shaders, _ = validation_tables(profile, set(), local_profiles)
+    shaders, _ = validation_tables(title, profile, set(), local_profiles)
     if not shaders:
         return 'no shader map', 0, 0
-    path, original, seed, remove, remove_original = load_manifest(profile)
+    path, original, seed, remove, remove_original = load_manifest(directory)
     lines = seed.splitlines()
     raw_rows = [line for line in lines if line and not line.startswith('#') and ROW.fullmatch(line)]
     parsed = parse_pipelines(parser, raw_rows)
@@ -399,10 +419,10 @@ def prune_profile(parser: Path, profile: Game, local_profiles: dict[str, list[Pa
     content = ('\n'.join(kept_lines) + '\n') if kept_lines else HEADER
     if content == seed and remove is None:
         return 'clean', kept_count, 0
-    name = profile.get('name', profile.id)
+    name = profile.get('name', title) if profile is not None else title
     breakdown = ', '.join(f'{count:,} {kind}' for kind, count in sorted(removed.items()))
     detail = f' ({breakdown})' if breakdown else ''
-    print(f'{name} ({profile.id}): kept {kept_count:,}, removed {removed_total:,}{detail}')
+    print(f'{display_label(name, title)}: kept {kept_count:,}, removed {removed_total:,}{detail}')
     message = f'Prune {removed_total:,} rows{detail} against shader maps ({kept_count:,} kept).'
     result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
     return 'pruned', kept_count, removed_total
@@ -426,25 +446,29 @@ def plan(folder: Path, games_dirs: Sequence[Path] = ()) -> ImportPlan:
         except (OSError, ValueError) as error:
             print(f'{path.name}: skipped file ({error})')
             continue
-        if (GAMES / capture.title / 'game.tsv').is_file():
+        if (GAMES / capture.title / 'game.tsv').is_file() or valid_app_title(capture.title):
             captures[capture.title].append(capture)
         else:
-            print(f'{path.name}: skipped {len(capture.rows):,} rows (no repository profile)')
+            print(f'{path.name}: skipped {len(capture.rows):,} rows (invalid application title ID)')
     result = ImportPlan()
     if captures:
         local_profiles = discover_local_profiles(games_dirs)
         with TemporaryDirectory(prefix='nxnative-prewarm-') as work:
             parser = compile_parser(Path(work))
             for title, sources in captures.items():
-                plan_profile(parser, Game(GAMES / title), sources, result, local_profiles)
+                plan_profile(parser, GAMES / title, sources, result, local_profiles)
     return result
 
 
 def plan_prune(games_dirs: Sequence[Path] = (), only_games: set[str] | None = None) -> ImportPlan:
-    profiles = sorted(d for d in GAMES.iterdir() if d.is_dir() and (d / 'game.tsv').is_file()
-                      and (only_games is None or d.name.upper() in only_games))
+    directories = sorted(
+        d for d in GAMES.iterdir()
+        if d.is_dir() and TITLE_ID.fullmatch(d.name)
+        and ((d / 'game.tsv').is_file() or (d / 'pso_manifest.tsv.gz').is_file() or (d / 'pso_manifest.tsv').is_file())
+        and (only_games is None or d.name.upper() in only_games)
+    )
     if only_games:
-        missing = sorted(only_games - {d.name.upper() for d in profiles})
+        missing = sorted(only_games - {d.name.upper() for d in directories})
         if missing:
             raise ValueError(f'unknown game profile(s): {", ".join(missing)}')
     local_profiles = discover_local_profiles(games_dirs)
@@ -452,8 +476,8 @@ def plan_prune(games_dirs: Sequence[Path] = (), only_games: set[str] | None = No
     checked = clean = skipped_no_map = total_kept = total_removed = 0
     with TemporaryDirectory(prefix='nxnative-prewarm-') as work:
         parser = compile_parser(Path(work))
-        for directory in profiles:
-            status, kept, removed = prune_profile(parser, Game(directory), local_profiles, result)
+        for directory in directories:
+            status, kept, removed = prune_profile(parser, directory, local_profiles, result)
             if status == 'no manifest':
                 continue
             if status == 'no shader map':
@@ -471,11 +495,14 @@ def plan_prune(games_dirs: Sequence[Path] = (), only_games: set[str] | None = No
 
 def apply(updates: list[Update]) -> None:
     for update in updates:
-        if update.path.is_symlink() or optional_bytes(update.path) != update.original:
+        parent = update.path.parent
+        if (parent.is_symlink() or (parent.exists() and not parent.is_dir())
+                or update.path.is_symlink() or optional_bytes(update.path) != update.original):
             raise ValueError(f'{update.path}: changed during the audit, run the import again')
         if update.remove is not None and (update.remove.is_symlink() or optional_bytes(update.remove) != update.remove_original):
             raise ValueError(f'{update.remove}: changed during the audit, run the import again')
     for update in updates:
+        update.path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=update.path.parent, delete=False) as out:
             temporary = Path(out.name)
             try:
@@ -531,13 +558,16 @@ def push(plan: ImportPlan, base: str, prune: bool = False) -> None:
     if len(plan.updates) == 1:
         update = plan.updates[0]
         verb, infinitive = ('prunes', 'prune') if prune else ('adds', 'add')
-        subject = f'game: {update.name} {verb} prewarm seeds'
-        if len(subject) > 72:
-            subject = f'game/{update.path.parent.name}: {infinitive} prewarm seeds'
+        title = update.path.parent.name
+        subject = f'game/{title}: {infinitive} prewarm seeds'
+        if update.name != title:
+            named = f'game: {update.name} {verb} prewarm seeds'
+            if len(named) <= 72:
+                subject = named
         message = update.message
     else:
         subject = 'tools/prewarm: prune prewarm seed lists' if prune else 'tools/prewarm: import inbox seed lists'
-        message = '\n\n'.join(f'{update.name} ({update.path.parent.name})\n{update.message}' for update in plan.updates)
+        message = '\n\n'.join(f'{display_label(update.name, update.path.parent.name)}\n{update.message}' for update in plan.updates)
     git('add', '-A', '--', *paths)
     git('diff', '--cached', '--check', '--', *paths)
     git(*IDENTITY, 'commit', '--only', '-m', subject, '-m', message, '--', *paths)

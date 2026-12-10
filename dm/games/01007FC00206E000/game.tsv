@@ -1,0 +1,32 @@
+# The LEGO NINJAGO Movie Video Game for Switch, update 1.0.2 (v131072), Nintendo SDK 1.3.1.
+
+title_id	01007FC00206E000
+program_id	01007FC00206E000
+name	The LEGO® NINJAGO® Movie Video Game
+ipa	TheLegoNinjagoMovieVideoGame.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.2	main=030d35a8e5e9954da8831d10f72946e9	subsdk0=3612d66d30dbd18d6cce211138c88eec	subsdk1=45e9265eeb138d2b4428df0c5f8ff88d	subsdk2=8a052b6dfd9b1515a85882ad8699869d	subsdk3=fb6cf575030b172de196a929241cac7f	subsdk4=ad84f543dad22836a94c58daae35ea3a	sdk=9f841a6521ca02a184ce694c3e242519
+package	v131072
+shader_versions	v131072
+
+# subsdk0 through subsdk4 provide NVN, GLSLC, nn::sf, libcurl and NintendoSDK_movie.
+modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+romfs_marker	GAME.DAT
+zip_store	.dat:.metallib
+
+# The NPDM declares zero system resource. The 3.14 GiB boot heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game selects NVN near = 0 during device setup.
+depth_mode	zero
+shader_groups	/=romfs
+shader_note	The LEGO® NINJAGO® Movie Video Game shaders
+
+# The framework steps by elapsed time. Use one display tick per frame at 60 Hz.
+fps_target	60
+present_interval	display

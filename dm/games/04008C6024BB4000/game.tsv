@@ -1,0 +1,27 @@
+# The Elder Scrolls V: Skyrim Anniversary Edition 1.7.86.0 (Switch 2), Creation Engine, SDK 20.5.17, NVN2.
+title_id	04008C6024BB4000
+program_id	04008C6024BB4000
+name	The Elder Scrolls V: Skyrim Anniversary Edition
+ipa	TheElderScrollsVSkyrimAnniversaryEdition.ipa
+app_category	public.app-category.role-playing-games
+
+build	v0	1.7.86.0	main=1b3aece1a93abed7f78592a6b9595652	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
+package	v0
+shader_versions	v0
+
+# The host supplies the C and C++ imports provided by subsdk0 and subsdk1.
+modules	main sdk
+romfs_marker	Data/Skyrim.esm
+zip_store	.bik:.bsa:.esm:.wav:.metallib
+
+# Boot reserves through alias +9.67 GiB. Keep a 12 GiB alias and the surveyed stack and heap regions.
+mem_reserve	0x328000000
+mem_alias	0x300000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x800000
+
+# The game selects near zero through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Elder Scrolls V: Skyrim Anniversary Edition shaders

@@ -41,11 +41,13 @@ of its own on the Mac.
 **iPhone and iPad (contributor bring-up, [issue #3506](https://github.com/seedds/nxnative/issues/3506)):**
 With `DM_ALIAS_SIZE=0x118000000` on the Mac, the first 60 GB reservation fails
 and `nninitStartup` reaches `memset` with a null destination (`main+0xb7a64c` →
-`sdk+0x798ce8`). Function-matching `main+0xbddb40` from 60 GB to 16 GB per container
-([patches.py](patches.py), `alias_only` `MATCH_CUTS` so updates survive and the Mac restores 60 GB)
-with `mem_alias 0x880000000` / `mem_reserve 0x8a8000000` (34 / 34.625 GiB)
-keeps the 4 GB first arena intact and fits both the 8.75 GB startup probe and
-the second container's >6 GB live working set (`alias +32.13 GB`). On
+`sdk+0x798ce8`). The engine-wide `OBS_MONOLITH_REGION` gate (`dm/tools/monolith_region.py`,
+matching `main+0xbddb40` with 2 call sites; replacing the former game-specific
+`patches.py` cut) keeps 60 GB × 2 on Mac's 128 GB alias and sizes each container
+from `alias_room()` (~16.84 GiB each) inside `mem_alias 0x880000000` /
+`mem_reserve 0x8a8000000` (34 / 34.625 GiB), keeping the 4 GB first arena intact
+and fitting both the 8.75 GB startup probe and the second container's >6 GB live
+working set. On
 iOS/iPadOS 27.2.1 with nxnative's default `increased-memory-limit` entitlement
 (which grants 64 GiB VA on both tested devices), an iPad Pro 13-inch (M4, 1 TB,
 15.06 GiB RAM, footprint ~4 GiB) and an iPhone 16 Pro Max (7.44 GiB RAM,
@@ -75,7 +77,8 @@ or older OS versions that may not grant 34 GiB VA under `increased-memory-limit`
 ## Found on this game
 
 - [The Mac's console-sized alias region](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb)
-  holds both Monolith reservations.
+  holds both Monolith reservations, and [Monolith's 60 GB allocator on iOS](../../../docs/reference/memory.md#monoliths-60-gb-allocator-on-ios)
+  sizes both containers at run time on entitled iOS.
 - [Monolith's shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers)
   include the NDSR pack inside `bf2.ard`.
 - [The Switch 2's order inside a GOB](../../../docs/reference/nvn-objects.md#the-switch-2s-order-inside-a-gob)

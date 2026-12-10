@@ -44,6 +44,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private readonly Dictionary<TextureInfo, TextureMeta> _usedTextures;
         private readonly Dictionary<TextureInfo, TextureMeta> _usedImages;
+        private readonly Dictionary<SetBindingPair, bool> _c2SlotArrays;   // nxnative: true iff every access through this non-pooled fallback array uses only c[2] slots < 32
 
         public int LocalMemoryId { get; private set; }
         public int SharedMemoryId { get; private set; }
@@ -92,6 +93,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             _usedTextures = new();
             _usedImages = new();
+            _c2SlotArrays = new();
 
             Properties.AddOrUpdateConstantBuffer(new(BufferLayout.Std140, 0, SupportBuffer.Binding, "support_buffer", SupportBuffer.GetStructureType()));
 
@@ -952,10 +954,20 @@ namespace Ryujinx.Graphics.Shader.Translation
             return descriptors;
         }
 
+        // nxnative: every access sharing a non-pooled fallback array must be proven c[2]-slot-only for the array to stay proven
+        public void NoteDynamicSlotArray(SetBindingPair binding, bool isC2Slots)
+        {
+            _c2SlotArrays[binding] = _c2SlotArrays.TryGetValue(binding, out bool prev) ? prev && isC2Slots : isC2Slots;
+        }
+
         public TextureDescriptor[] GetTextureDescriptors(bool includeArrays = true)
         {
-            // nxnative: with each buffer texture's index in the offset table (NoteBufferResource)
-            return GetDescriptors(_usedTextures, includeArrays, meta => Properties.BufferTextureBiases.TryGetValue(new(meta.Set, meta.Binding), out int index) ? index : -1);
+            // nxnative: with each buffer texture's index in the offset table (NoteBufferResource) and c[2] slot-array proof
+            return GetDescriptors(
+                _usedTextures,
+                includeArrays,
+                meta => Properties.BufferTextureBiases.TryGetValue(new(meta.Set, meta.Binding), out int index) ? index : -1,
+                meta => _c2SlotArrays.TryGetValue(new(meta.Set, meta.Binding), out bool c2) && c2);
         }
 
         public TextureDescriptor[] GetImageDescriptors(bool includeArrays = true)
@@ -964,7 +976,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             return GetDescriptors(_usedImages, includeArrays, meta => Properties.BufferImageBiases.TryGetValue(new(meta.Set, meta.Binding), out int index) ? index : -1);
         }
 
-        private static TextureDescriptor[] GetDescriptors(IReadOnlyDictionary<TextureInfo, TextureMeta> usedResources, bool includeArrays, Func<TextureMeta, int> bufferBias = null)
+        private static TextureDescriptor[] GetDescriptors(
+            IReadOnlyDictionary<TextureInfo, TextureMeta> usedResources,
+            bool includeArrays,
+            Func<TextureMeta, int> bufferBias = null,
+            Func<TextureMeta, bool> c2SlotArray = null)
         {
             List<TextureDescriptor> descriptors = new();
 
@@ -1010,7 +1026,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                         info.ArrayLength,
                         info.Separate,
                         meta.UsageFlags,
-                        bufferBias?.Invoke(meta) ?? -1));   // nxnative: an array of buffer textures' first entry in the offset table
+                        bufferBias?.Invoke(meta) ?? -1,   // nxnative: an array of buffer textures' first entry in the offset table
+                        c2SlotArray?.Invoke(meta) ?? false));
                 }
             }
 

@@ -85,9 +85,11 @@ class Writer:
         self.put('QI', 22, 33)
 
 
-def fixture(*, entries=((('start', 'resume'), 0, 96),), resource_name='parameters'):
+def fixture(*, entries=((('start', 'resume'), 0, 96),), resource_name='parameters', versioned=False, legacy_outer=False):
     """Hand-built small serializer input with deliberately non-title values."""
     w = Writer()
+    if versioned:
+        w.put('I', 2)
     w.data.extend(bytes(range(16)))
     w.blob()
     w.align(8)
@@ -129,21 +131,37 @@ def fixture(*, entries=((('start', 'resume'), 0, 96),), resource_name='parameter
     out.data.extend(bytes(56))
     out.data.extend(inner)
     count = len(names)
-    h = [0x123, 0x456, len(inner), 56, count, 0, 0, 0, 0, 1, 0, len(entries), 0, 0]
-    for index, values in [(5, [32 * i for i in range(count)]), (6, [32] * count),
-                          (7, [0] * count), (8, [0xffffffff] * count)]:
+    if legacy_outer:
+        h = [0x123, 0x456, len(inner), 56, count, 0, 0, 0, 1, 0, len(entries), 0, 0, 0]
+        for index, values in [(5, [32 * i for i in range(count)]), (6, [32] * count), (7, [0] * count)]:
+            out.align(4)
+            h[index] = out.put('I' * count, *values)
+        positions = []
+        for name in names:
+            positions.append(len(out.data))
+            out.data.extend(name.encode() + b'\0')
+        struct.pack_into('<' + 'I' * count, out.data, h[7], *positions)
+        out.align(8)
+        h[9] = out.put('QQQiIII', 16, 0, 0x27802, -56, 0, count - 1, 0)
         out.align(4)
-        h[index] = out.put('I' * count, *values)
-    positions = []
-    for name in names:
-        positions.append(len(out.data))
-        out.data.extend(name.encode() + b'\0')
-    struct.pack_into('<' + 'I' * count, out.data, h[7], *positions)
-    out.align(8)
-    h[10] = out.put('QQQiIII', 16, 0, 0x27802, -56, 0, count - 1, 0)
-    out.align(4)
-    h[12] = out.put('I' * len(entries), *(len(e[0]) for e in entries))
-    struct.pack_into('<14I', out.data, 0, *h)
+        h[11] = out.put('I' * len(entries), *(len(e[0]) for e in entries))
+        struct.pack_into('<14I', out.data, 0, *h)
+    else:
+        h = [0x123, 0x456, len(inner), 56, count, 0, 0, 0, 0, 1, 0, len(entries), 0, 0]
+        for index, values in [(5, [32 * i for i in range(count)]), (6, [32] * count),
+                              (7, [0] * count), (8, [0xffffffff] * count)]:
+            out.align(4)
+            h[index] = out.put('I' * count, *values)
+        positions = []
+        for name in names:
+            positions.append(len(out.data))
+            out.data.extend(name.encode() + b'\0')
+        struct.pack_into('<' + 'I' * count, out.data, h[7], *positions)
+        out.align(8)
+        h[10] = out.put('QQQiIII', 16, 0, 0x27802, -56, 0, count - 1, 0)
+        out.align(4)
+        h[12] = out.put('I' * len(entries), *(len(e[0]) for e in entries))
+        struct.pack_into('<14I', out.data, 0, *h)
     code = bytearray(count * 32)
     struct.pack_into('<QQ', code, 16, 0x27802, 0x000fe40000000f00)
     return bytes(out.data), bytes(code), {k: v + 56 for k, v in w.marks.items()}
@@ -156,6 +174,12 @@ def replace(data, offset, fmt, *values):
 
 
 class RtMetadata(unittest.TestCase):
+    def test_version_tag_precedes_the_same_fingerprint(self):
+        meta, code, marks = fixture(versioned=True)
+        module = parse_module(meta, code, expected_fingerprint=bytes(range(16)))
+        self.assertEqual(module.entries[0].fields_offset, marks['entry0'])
+        self.assertEqual(tuple(region.name for region in module.regions), ('start', 'resume'))
+
     def test_numeric_requirements_resources_and_opaque_fields(self):
         meta, code, marks = fixture()
         module = parse_module(meta, code, expected_fingerprint=bytes(range(16)))
@@ -318,6 +342,19 @@ class RtMetadata(unittest.TestCase):
         meta, code, _ = fixture()
         with self.assertRaisesRegex(InvalidModule, 'template'):
             make_link_plan(parse_module(meta, replace(code, 20, 'I', 99)), (1, 2))
+
+    def test_sdk19_outer_header_without_region_selectors(self):
+        meta, code, marks = fixture(legacy_outer=True)
+        module = parse_module(meta, code, expected_fingerprint=bytes(range(16)))
+        self.assertEqual(module.entries[0].fields_offset, marks['entry0'])
+        self.assertEqual(tuple(r.name for r in module.regions), ('start', 'resume'))
+        self.assertEqual(tuple(r.selector for r in module.regions), (-1, -1))
+        self.assertEqual(module.outer_flag, 0)
+        plan = make_link_plan(module, (71, 72))
+        self.assertEqual([r.logical_id for r in plan.regions], [71, 72])
+        self.assertEqual(plan.relocations[0].target_logical_id, 72)
+        with self.assertRaisesRegex(InvalidModule, 'outer metadata flag'):
+            make_link_plan(parse_module(replace(meta, 48, 'I', 9), code), (71, 72))
 
     def test_namespace_rejects_aliases_gaps_overflow_and_reserved_ids(self):
         meta, code, _ = fixture()

@@ -1,7 +1,5 @@
 // Import resolution (implemented ones go to the host, the rest go to named stubs) and host gate dispatch.
 #include "hle.h"
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include <dlfcn.h>
 #include <time.h>
 
@@ -29,10 +27,10 @@ uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
 // that phase at 77-86 ms of the ① load before it)
 static uint32_t name_h(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static unsigned *g_hle_idx, g_hle_mask; static const hle_ent *g_hle_sec;
-static const hle_ent *hle_find(const char *name) {
+static const hle_ent *hle_find_exact(const char *name) {
     if (!g_hle_mask) {
         unsigned long secsz;
-        g_hle_sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &secsz);
+        g_hle_sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &secsz);
         unsigned n = g_hle_sec ? (unsigned)(secsz / sizeof *g_hle_sec) : 0;
         unsigned cap = 16; while (cap < n * 2) cap <<= 1;
         g_hle_idx = calloc(cap, sizeof *g_hle_idx); g_hle_mask = cap - 1;
@@ -46,6 +44,14 @@ static const hle_ent *hle_find(const char *name) {
     for (unsigned j = name_h(name) & g_hle_mask; g_hle_idx[j]; j = (j + 1) & g_hle_mask)
         if (!strcmp(g_hle_sec[g_hle_idx[j] - 1].name, name)) return &g_hle_sec[g_hle_idx[j] - 1];
     return NULL;
+}
+
+static const hle_ent *hle_find(const char *name) {
+    const hle_ent *entry = hle_find_exact(name);
+    // NintendoSDK_OpenGL exports direct GL imports with a leading underscore, e.g. _glGetString.
+    if (!entry && !strncmp(name, "_gl", 3) && name[3] >= 'A' && name[3] <= 'Z')
+        entry = hle_find_exact(name + 1);
+    return entry;
 }
 
 uint64_t resolve_import(module_t *m, const char *name) {

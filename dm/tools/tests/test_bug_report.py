@@ -2,6 +2,7 @@
 import importlib.util
 import os
 import plistlib
+import shutil
 import tempfile
 import time
 import unittest
@@ -213,22 +214,28 @@ class BugReport(unittest.TestCase):
         self.assertIn('## nxnative commit\nunknown (not recorded by the iPhone log)', report)
         self.assertIn('## Shader chain version\nunknown (not recorded by the iPhone log)', report)
 
-    def test_data_bundle_msl_symlink_and_img_chain_fallback(self):
+    def test_data_bundle_msl_and_img_chain_fallback(self):
         app = self.root / 'Bundled.app'
         bundle_msl = app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl'
         bundle_msl.mkdir(parents=True)
         (bundle_msl / 'b-0123456789ab.img').write_bytes(b'img')
         res = app / 'Contents/Resources'; res.mkdir(parents=True)
-        (res / 'msl').symlink_to('../PlugIns/ShaderLibraries.bundle/Contents/Resources/msl')
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'DMTitleID': TID, 'CFBundleDisplayName': 'Bundled Game', 'CFBundleExecutable': 'nxnative'}))
         code, out = self.run_main(str(app))
         self.assertEqual(code, 0)
         report = zipfile.ZipFile(out).read('report.md').decode()
         self.assertIn('## Shader chain version\n0123456789ab\n', report)
-        self.assertIn('Contents/Resources/msl/b-0123456789ab.img', report)
-        # A symlink pointing outside the .app bundle is still ignored.
+        self.assertIn('Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/b-0123456789ab.img', report)
+        # An XSym placeholder at Contents/Resources/msl (older app on SMB) still finds ShaderLibraries.bundle.
+        (res / 'msl').write_bytes(b'XSym\n' + b'0' * 1062)
+        self.assertEqual(br.shader_dirs(app, None), ['Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/b-0123456789ab.img'])
+        # A symlink pointing outside the .app bundle is still ignored (both in Resources and PlugIns).
         outside = self.root / 'outside_msl'; (outside / 'b-fedcba987654').mkdir(parents=True)
+        shutil.rmtree(app / 'Contents/PlugIns')
         (res / 'msl').unlink(); (res / 'msl').symlink_to(outside)
+        self.assertEqual(br.shader_dirs(app, None), [])
+        (app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources').mkdir(parents=True)
+        (app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl').symlink_to(outside)
         self.assertEqual(br.shader_dirs(app, None), [])
 
     def test_home_redacted(self):

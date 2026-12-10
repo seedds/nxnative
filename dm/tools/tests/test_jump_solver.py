@@ -786,6 +786,18 @@ class FoundOnTheCorpus(Solver):
         w = [ADRP(11, 0, self.TABLE), ADDI(11, 11, 0), ldr_x(9), ldr_w(10), ldrb_reg(10, 9, 10), cmp_w(10, 10), bcond(HI, 24, 96), ldrsw(10, 11, 10), ADDR(18, 10, 11), BR(18)] + [RET] * 16
         self.assertEqual(self.site(w), t)
 
+    def test_index_from_the_high_nibble_of_a_byte_load(self):
+        # STAR OCEAN First Departure R main+0x30e4c0: ldrb w2,[x12,#1]; lsr w18,w2,#4; cmp w18,#0xf; b.eq default.
+        targets = [36 + 4 * i for i in range(15)]
+        self.table(targets)
+        load_byte = 0x39400582  # ldrb w2, [x12, #1]
+        shift_nibble = 0x53047c52  # lsr w18, w2, #4
+        words = [ADRP(17, 0, self.TABLE), ADDI(17, 17, 0), load_byte, shift_nibble, cmp_w(18, 15), bcond(EQ, 20, 96),
+                 ldrsw(18, 17, 18), ADDR(18, 18, 17), BR(18)] + [RET] * 16
+        self.assertEqual(self.site(words), targets)
+        words[2] = 0x39c00582  # ldrsb w2, [x12, #1]: the sign-extended byte can index past the table
+        self.assertIsNone(self.site(words))
+
     def test_pointer_authenticated_returns(self):
         # the Switch 2 SDK's sdk module ends functions with retab: a return, not unknown control flow
         t = [36 + 4 * i for i in range(3)]; self.table(t)

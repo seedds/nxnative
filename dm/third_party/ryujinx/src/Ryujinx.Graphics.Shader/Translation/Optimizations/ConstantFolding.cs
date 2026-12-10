@@ -149,6 +149,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     break;
 
                 case Instruction.IsNan:
+                case Instruction.FP32 | Instruction.IsNan:
                     EvaluateFPUnary(operation, (x) => float.IsNaN(x));
                     break;
 

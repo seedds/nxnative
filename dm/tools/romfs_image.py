@@ -131,6 +131,62 @@ def replace_file(image, key, data):
         out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count))
 
 
+def add_file(image, parent, name, data):
+    """Insert a new file in an existing directory of a private RomFS image copy."""
+    _add_entry(image, parent, name, data)
+
+
+def add_directory(image, parent, name):
+    """Insert an empty directory in a private RomFS image copy."""
+    _add_entry(image, parent, name, None)
+
+
+def _add_entry(image, parent, name, data):
+    name = os.fsencode(name)
+    if not name or len(name) > 0x300 or b'/' in name or b'\0' in name or name in (b'.', b'..'):
+        raise ValueError('invalid name for a RomFS entry')
+    first, count, _, _, kind, _ = image.entry(parent)
+    if kind:
+        raise NotADirectoryError(image.path)
+    position = first
+    while position < first + count and image.name(position) < name:
+        position += 1
+    if position < first + count and image.name(position) == name:
+        raise FileExistsError(os.fsdecode(name))
+
+    end = image.stat.st_size - len(image.index)
+    pool = image.index[image.pool:]
+    index = bytearray(image.index[:image.pool])
+    # Child ranges follow their parents' breadth-first order. Later directories
+    # start one entry later, even when their original child range was empty.
+    for key in range(image.count):
+        a, b, offset, size, kind, flags = image.entry(key)
+        if not kind and key >= parent:
+            if key == parent:
+                b += 1
+            else:
+                a += 1
+            ENT.pack_into(index, key * ENT.size, a, b, offset, size, kind, flags)
+    if data is None:
+        # An empty directory points to the next sibling or later directory's
+        # first child, or just past the index when there is no later directory.
+        child = image.count + 1
+        for key in range(position, image.count):
+            first, _, _, _, kind, _ = ENT.unpack_from(index, key * ENT.size)
+            if not kind:
+                child = first
+                break
+        entry = ENT.pack(child, 0, len(pool), len(name), 0, 0)
+        data = b''
+    else:
+        entry = ENT.pack(end, len(data), len(pool), len(name), 1, 0)
+    index[position * ENT.size:position * ENT.size] = entry
+    index += pool + name
+    with open(image.path, 'r+b') as out:
+        out.seek(end); out.write(data); out.write(index)
+        out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count + 1))
+
+
 def pack(src, dst, reuse=False):
     src, dst = os.fspath(src), os.fspath(dst)
     ents = entries(src)

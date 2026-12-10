@@ -1,0 +1,38 @@
+# Resident Evil 7 Biohazard Gold Edition (Switch 2), Capcom's RE Engine on NVN2.
+
+# ---- Identity ----
+title_id	0400101024F7A000
+program_id	0400101024F7A000
+
+# ---- App ----
+name	Resident Evil 7 Biohazard Gold Edition
+ipa	ResidentEvil7BiohazardGoldEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The tested NUP is named v131072 and stores its complete build as a base record with no display version.
+build	v0	?	main=3747ed49ea50556f849cb73c56660387	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The loaded modules supply main's imports with the host's hooks.
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 38.79 GiB into the alias region. Keep 640 MiB outside it for the original layout.
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+# Keep the survey's shader-map note so the translated shader cache can be reused.
+shader_note	0400101024F7A000 shaders
+
+# ---- Graphics ----
+depth_mode	zero

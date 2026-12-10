@@ -6,8 +6,9 @@
 // Then again with samples-passed counting on (a counter reset before the draws, a report after them; Donkey Kong Bananza draws its depth prepass so): the draws still join runs,
 // and the report holds every sample the draws passed (the draws cover separate columns, so the count is the same in any order).
 // Then with a fragment shader that reads a uniform buffer and discards when its x is set, bound for draw 2 alone: draws with the same fragment bindings share a run, a change
-// of them draws the waiting run first (geo_mesh_ft_change), so draw 2's columns stay clear and the others keep their depth: four runs (0-1, 2, 3, and 4-5 after the scissor).
+// of them draws the waiting run first (geo_mesh_ft_change), so draw 2's columns stay clear and the others keep their depth. Draw 3 goes directly before the scissor.
 // Finally, inline updates aliasing the geometry stage's storage counter (updates=1) or an indexed mesh draw's index buffer (updates=2) must precede the draw rather than landing at pass end.
+// A depth-only mesh pipeline also draws a restart-enabled list whose indices contain no markers.
 #define main geometry_fixture_main
 #include "t_geometry.m"
 #undef main
@@ -16,6 +17,7 @@ static const unsigned mr_first[MR_DRAWS] = {0, 5, 60, 37, 41, 61}, mr_count[MR_D
 static int mr_bit(unsigned v) { return v % 5 != 2; }
 static int mr_discard(unsigned k) { return k == 2; }   // the fragment case: draws whose fragment uniform discards   // the kernel keeps triangle t of a draw when vertex (first + t)'s bit is set
 static NvProg *mr_nolib;   // the test pair's kernel after another vertex shader, which has no mesh library
+enum { MR_DEPTH_RESTART = 3 };
 static int dbnd_sent;
 static void dbnd_take(float lo, float hi) { (void)lo; (void)hi; dbnd_sent++; }
 // bounds: 0 none, 1 on a GPU taken as having the depth bounds test, 2 on one without; updates: 0 none, 1 stage-2 SSBO counter, 2 indexed draw index buffer
@@ -24,7 +26,7 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     id<MTLLibrary> vl = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"vertex.metallib"]] error:&error];
     id<MTLLibrary> ll = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"lean.metallib"]] error:&error];
     if (!vl || !ll) { fprintf(stderr, "fixture missing: %s\n", error.description.UTF8String); return 1; }
-    static NvProg *pr, *pk; static prog_t cp, ck;
+    static NvProg *pr, *pk, *pd; static prog_t cp, ck, cd;
     if (!pr) {
         g_msl_dir = directory; g_shcache = [NSMutableDictionary dictionary];
         pr = [NvProg new];
@@ -52,6 +54,8 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         v2->rf.nb = 1; v2->rf.b[0] = vs->rf.b[0]; v2->ae = vs->ae; v2->arg_len = vs->arg_len; v2->has_pull = 1; v2->rf.nv = 1; v2->rf.v[0] = vs->rf.v[0];
         mr_nolib = [NvProg new]; mr_nolib->sh[0] = v2; mr_nolib->sh[1] = fs; mr_nolib->sh[2] = gs; [keep addObjectsFromArray:@[mr_nolib, v2]];
         ck.serial = 8951; serial_put(ck.serial, pk);
+        pd = [NvProg new]; pd->sh[0] = vs; pd->sh[2] = gs;
+        cd.serial = 8952; serial_put(cd.serial, pd); [keep addObject:pd];
     }
     tex_t depth = {.magic = MAGIC('T','E','X',0), .serial = 8960 + (uint64_t)pass};
     depth.d.width = MR_W; depth.d.height = MR_H; depth.d.depth = depth.d.samples = depth.d.levels = 1; depth.d.target = NVN_TEXTURE_TARGET_2D; depth.d.format = NVN_FORMAT_DEPTH32F;
@@ -71,14 +75,19 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     p_viewports vp = {.n = 1}; vp.v[0][2] = MR_W; vp.v[0][3] = MR_H; EMIT(OP_VIEWPORTS, vp);
     p_scissor all = {0, 0, MR_W, MR_H}; EMIT(OP_SCISSOR, all);
     p_clear_ds cl = {.depth = 1, .depth_mask = 1}; EMIT(OP_CLEAR_DS, cl);
-    p_bind_program bp = {frag ? &ck : &cp, 7}; EMIT(OP_BIND_PROGRAM, bp);
+    int depth_restart = updates == MR_DEPTH_RESTART;
+    p_bind_program bp = {depth_restart ? &cd : frag ? &ck : &cp, 7}; EMIT(OP_BIND_PROGRAM, bp);
+    if (depth_restart) { p_prim_restart rst = {1, UINT32_MAX}; EMIT(OP_PRIM_RESTART, rst); }
     if (bounds) { p_depth_bounds db = {1, 0.5f, 1}; EMIT(OP_DEPTH_BOUNDS, db); }
-    p_bind_vattr va = {.n = 1}; va_st attribute = {.fmt = NVN_FORMAT_RGBA32F}; memcpy(va.st, &attribute, 4); EMIT(OP_BIND_VATTR, va);
+    // The attribute stays 4-byte aligned even when the stream base is not.
+    unsigned offset = depth_restart ? 2 : 0;
+    p_bind_vattr va = {.n = 1}; va_st attribute = {.fmt = NVN_FORMAT_RGBA32F, .offset = offset}; memcpy(va.st, &attribute, 4); EMIT(OP_BIND_VATTR, va);
     p_bind_vstream stream = {.n = 1}; stream.st[0].stride = 16; EMIT(OP_BIND_VSTREAM, stream);
-    p_bind_vbuf vb = {.n = 1}; vb.r[0] = (NVNbufferRange){(uint64_t)vtx, MR_TRIS * 3 * 16}; EMIT(OP_BIND_VBUF, vb);
+    p_bind_vbuf vb = {.n = 1}; vb.r[0] = (NVNbufferRange){(uint64_t)vtx - offset, MR_TRIS * 3 * 16 + offset}; EMIT(OP_BIND_VBUF, vb);
     uint64_t *rep = (uint64_t *)(mem + 106496); rep[0] = UINT64_MAX;   // the samples-passed report (counter, time)
     float *fu = (float *)(mem + 110592); fu[64] = 1;   // the fragment uniforms: keep (x 0), discard (x 1)
     uint32_t *idx = (uint32_t *)(mem + 114688);   // zero-initialized; updates == 2 fills each draw's indices inline right before its indexed draw
+    if (depth_restart) for (unsigned v = 0; v < 3 * MR_TRIS; v++) idx[v] = v;
     if (counting) { uint64_t t = NVN_COUNTER_TYPE_SAMPLES_PASSED; EMIT(OP_RESET_COUNTER, t); }
     for (unsigned k = 0; k < MR_DRAWS; k++) {
         if (k == mr_scissored) { p_scissor cut = {0, 0, 120, MR_H}; EMIT(OP_SCISSOR, cut); }   // ends the run: columns 120 on keep the earlier draws, not the later ones
@@ -98,7 +107,7 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         p_bind_buf u = {.stage = 0, .index = 0, .addr = (uint64_t)(uni + 64 * k), .size = 16}; EMIT(OP_BIND_UBO, u);
         p_bind_buf c = {.stage = 2, .index = 0, .addr = (uint64_t)(ctr + 4 * k), .size = 16}; EMIT(OP_BIND_SSBO, c);
         if (frag && (!k || mr_discard(k) != mr_discard(k - 1))) { p_bind_buf f = {.stage = 1, .index = 0, .addr = (uint64_t)(fu + 64 * mr_discard(k)), .size = 16}; EMIT(OP_BIND_UBO, f); }
-        if (updates == 2) {
+        if (updates == 2 || depth_restart) {
             p_draw_idx d = {.prim = 4, .itype = 2, .count = (int32_t)(3 * mr_count[k]), .instances = 1, .ibuf = (uint64_t)(idx + 3 * mr_first[k])}; EMIT(OP_DRAW_IDX, d);
         } else {
             p_draw d = {.prim = 4, .first = (int32_t)(3 * mr_first[k]), .count = (int32_t)(3 * mr_count[k]), .instances = 1}; EMIT(OP_DRAW, d);
@@ -108,17 +117,19 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     op_hdr end = {OP_END, 8}; memcpy(mem + used, &end, 8);
     #undef EMIT
     state_reset(); memset(&R, 0, sizeof R); S.ds.dt = 1; S.ds.dw = 1; S.ds.df = 2;   // LESS, written
-    uint64_t runs0 = g_mrun_runs, rdraws0 = g_mrun_draws, mesh0 = g_geo_mesh_n, za0 = g_za_total;
+    uint64_t runs0 = g_mrun_runs, rdraws0 = g_mrun_draws, mesh0 = g_geo_mesh_n, za0 = g_za_total, copies0 = g_vbuf_copies;
     g_dbnd_hw = bounds ? bounds == 1 : -1; g_dbnd_test_enc = bounds ? dbnd_take : NULL; dbnd_sent = 0;
     mtl_sub_begin(); mtl_exec(mem);
     id<MTLBuffer> b = [g_dev newBufferWithLength:MR_W * MR_H * 4 options:MTLResourceStorageModeShared]; res_add(b);
     [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(MR_W, MR_H, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:MR_W * 4 destinationBytesPerImage:MR_W * MR_H * 4];
     finish(); if (counting) mtl_drain();   // the report is written when the command buffer's completion work runs
     g_dbnd_hw = -1; g_dbnd_test_enc = NULL;
-    int ready = g_geo_mesh_n - mesh0 == MR_DRAWS && (!geo_mesh_run_on() || bounds == 1 || g_mrun_draws - rdraws0 == MR_DRAWS);   // the pipelines are built in the background: earlier passes draw some other way
+    unsigned batched = !geo_mesh_run_on() || bounds == 1 || updates == 1 || updates == 2 ? 0 : frag ? MR_DRAWS - 1 : MR_DRAWS;
+    int ready = g_geo_mesh_n - mesh0 == MR_DRAWS && g_mrun_draws - rdraws0 >= batched;   // the pipelines are built in the background: earlier passes draw some other way
     int bad = 0;
     if (ready) {
         EXPECT("mesh-local geometry scratch is not a missing GPU binding", 0, g_za_total - za0);
+        if (depth_restart) EXPECT("mesh pulling uses an unaligned stream base without a copy", 0, g_vbuf_copies - copies0);
         const float *px = b.contents; unsigned drawn = 0;
         for (unsigned g = 0; g < MR_TRIS; g++) {
             float want = 1;
@@ -131,10 +142,11 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         for (unsigned k = 0; k < MR_DRAWS; k++) EXPECT("each draw's kernel ran once per triangle with its own counter", mr_count[k] + (updates == 1 ? 100 : 0), ctr[4 * k]);
         if (bounds) EXPECT(bounds == 1 ? "depth bounds on a GPU with the test: the bounds sent" : "depth bounds on a GPU without the test: no call", bounds == 1, dbnd_sent > 0);
         if (bounds == 1) EXPECT("depth bounds that can reject, with depth written: every draw drawn alone, no run", 0, g_mrun_runs - runs0);
-        else if (geo_mesh_run_on() && updates) EXPECT("each conflicting inline update separates the mesh draws", MR_DRAWS, g_mrun_runs - runs0);
-        else if (geo_mesh_run_on() && frag) EXPECT("a change of the fragment bindings and the scissor split the draws into four runs", 4, g_mrun_runs - runs0);
+        else if (geo_mesh_run_on() && (updates == 1 || updates == 2)) EXPECT("each draw goes directly before an update or the list end", 0, g_mrun_runs - runs0);
+        else if (geo_mesh_run_on() && frag) EXPECT("fragment bindings split the draws into three runs, with a direct draw before the scissor", 3, g_mrun_runs - runs0);
         else if (geo_mesh_run_on()) EXPECT(counting ? "with counting on, the scissor and the report split the draws into two runs" : "the scissor and the end split the draws into two runs", 2, g_mrun_runs - runs0);
         else EXPECT("no runs with DM_NVN_GEO_MESH_RUN=0", 0, g_mrun_runs - runs0);
+        EXPECT("mesh draws in the runs", batched, g_mrun_draws - rdraws0);
     }
     res_remove(b); mtl_tex_release(&depth); mtl_pool_del(mem); mtl_drain(); free(mem);
     return bad ? -1 : ready;
@@ -155,6 +167,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         if ((r = run_case(@(argv[1]), 81 + bounds, 0, 0, bounds, 0)) <= 0 || failed) { if (!r) fprintf(stderr, "with depth bounds %s, the draws did not draw as expected\n", bounds == 1 ? "applied" : "not applied"); return 1; }
     for (int updates = 1; updates <= 2; updates++)
         if ((r = run_case(@(argv[1]), 83 + updates, 0, 0, 0, updates)) <= 0 || failed) { if (!r) fprintf(stderr, "the deferred-update case %d did not use mesh draws\n", updates); return 1; }
+    r = 0; for (int pass = 100; pass < 140 && !(r = run_case(@(argv[1]), pass, 1, 0, 0, MR_DEPTH_RESTART)); pass++) usleep(100000);
+    if (r <= 0 || failed) { if (!r) fprintf(stderr, "depth-only restart-enabled draws did not use the mesh pipeline\n"); return 1; }
     {   // the log's compute-path line (mtl_geocomp_stats): the first passes drew while the mesh pipelines were built, the test pair's vertex and geometry keys among the most
         char gc[768]; uint64_t n = mtl_geocomp_stats(gc, sizeof gc); printf("geometry compute path: %s\n", gc);
         EXPECT("the compute path's draws are counted", 1, n > 0);

@@ -6,10 +6,13 @@
 #include <stdint.h>
 
 #define NVN_PRESENT_HISTORY_CAP 1024
+// Negative receipt from the drawable callback. A queue merge/discard is a known drop (-1).
+#define NVN_PRESENT_UNTIMED (-2.0)
 typedef struct { uint64_t n; double t; } nvn_present_time;
 typedef struct { uint64_t n; double target, lead_ms, gap_ms; int ticks; } nvn_link_time;
 typedef struct {
     pthread_mutex_t mutex;
+    uint64_t last_timed;   // most recent ticket with a positive drawable presentation timestamp
     nvn_present_time presented[NVN_PRESENT_HISTORY_CAP];
     nvn_link_time link[NVN_PRESENT_HISTORY_CAP];
     nvn_present_time queued[NVN_PRESENT_HISTORY_CAP];   // t: ms from the present command buffer's commit to its GPU start
@@ -21,7 +24,10 @@ static inline void nvn_present_history_put(nvn_present_history *h, uint64_t n, d
     pthread_mutex_lock(&h->mutex);
     nvn_present_time *e = &h->presented[n % NVN_PRESENT_HISTORY_CAP];
     // A delayed callback for an old wrap must not evict a newer generation.
-    if (n >= e->n) *e = (nvn_present_time){n, t};
+    if (n >= e->n) {
+        *e = (nvn_present_time){n, t};
+        if (t > 0 && n > h->last_timed) h->last_timed = n;
+    }
     pthread_mutex_unlock(&h->mutex);
 }
 
@@ -30,7 +36,21 @@ static inline double nvn_present_history_get(nvn_present_history *h, uint64_t n)
     pthread_mutex_lock(&h->mutex);
     nvn_present_time e = h->presented[n % NVN_PRESENT_HISTORY_CAP];
     pthread_mutex_unlock(&h->mutex);
-    return e.n == n ? e.t : 0;
+    return e.n == n ? (e.t < 0 ? -1 : e.t) : 0;
+}
+
+// The hold controller needs evidence that a particular frame missed the screen.
+// Some virtual displays compose visible windows but return zero for every drawable.
+// A callback without a timestamp can establish a miss once this display has supplied
+// a positive timestamp. Explicit queue drops remain evidence on any display.
+static inline void nvn_present_history_pacing(nvn_present_history *h, uint64_t n, uint64_t since, double *current, double *previous) {
+    pthread_mutex_lock(&h->mutex);
+    nvn_present_time a = h->presented[n % NVN_PRESENT_HISTORY_CAP];
+    nvn_present_time b = h->presented[(n - 1) % NVN_PRESENT_HISTORY_CAP];
+    *current = a.n == n && n >= since ? a.t : 0;
+    if (*current == NVN_PRESENT_UNTIMED) *current = h->last_timed && h->last_timed >= since ? -1 : 0;
+    *previous = n > since && b.n == n - 1 && b.t > 0 ? b.t : 0;
+    pthread_mutex_unlock(&h->mutex);
 }
 
 static inline void nvn_link_history_put(nvn_present_history *h, nvn_link_time value) {

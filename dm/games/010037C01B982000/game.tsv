@@ -1,0 +1,30 @@
+# Xuan Yuan Sword: Mists Beyond the Mountains 4.0.5, Nintendo SDK 15.3.2.
+# SWD3engine uses SDL's OpenGL ES 2.0 renderer and compiles NVN shaders for the opening movie.
+title_id	010037C01B982000
+program_id	010037C01B982000
+name	Xuan Yuan Sword: Mists Beyond the Mountains
+ipa	XuanYuanSwordMistsBeyondTheMountains.ipa
+app_category	public.app-category.role-playing-games
+
+build	v0	4.0.5	main=cc2e6d5b25117458fb8a058b3acab752	subsdk3=368f01d5cb42f06cd125dc739d036719	subsdk4=1e3f59ac437a9dd4725b5107916ada7e	sdk=8618895246b420329b77746b960a66ab
+package	v0
+shader_versions	v0
+
+# The host supplies EGL and GL. subsdk2 is a byte-identical copy of sdk.
+# subsdk3 is NintendoSDK_movie, and subsdk4 supplies GLSLC.
+modules	main subsdk3 subsdk4 sdk
+romfs_marker	Mods/tsw_2x.ssmod
+zip_store	.ani:.mp3:.mp4:.otf:.png:.ssmod:.ttf:.metallib
+
+# The engine allocates its own arena in main's bss. The NPDM declares no system resource.
+mem_reserve	0x40000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Select A New Beginning to capture the movie's GLSLC stages and GLSL colour conversion.
+glslc_capture_route	36	24:Down,25:A
+gl_capture_route	24:Down,25:A
+shader_groups	/glslc_capture/=runtime
+shader_note	Xuan Yuan Sword: Mists Beyond the Mountains shaders

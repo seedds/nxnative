@@ -1,0 +1,31 @@
+# Two Point Hospital 1.0.14. Unity 2018.4.16f1 IL2CPP, FMOD, SDK 9.4.1, NVN.
+
+title_id	010031200E044000
+program_id	010031200E044000
+name	Two Point Hospital
+ipa	TwoPointHospital.ipa
+app_category	public.app-category.games
+
+build	v917504	1.0.14	main=2e9e54a353a61742973f8afd06d6b20f	subsdk0=fbb0b46fb4fdbf4be47b76f2285f53ed	sdk=290c9a04234847a176aa1c375c16af99
+package	v917504
+shader_versions	v917504
+
+# The shared Unity frame limiter finds Application.targetFrameRate from its registered internal call.
+fps_target	60
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Videos~/LogoAndIntro/V_GameIntro_h264_English.mp4
+zip_store	.bundle:.dat:.json:.loc:.mp4:.unity3d:.metallib
+
+# The startup allocator reaches 3.20 GiB into the alias region. The NPDM declares 16 MiB of system resources.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# The game selects near-zero depth. Offline pipelines use the same mode.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Two Point Hospital shaders

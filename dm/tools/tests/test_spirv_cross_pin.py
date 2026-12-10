@@ -25,11 +25,16 @@ class Pin(unittest.TestCase):
         self.assertEqual(lock['spirv-cross'], tool_lock.sha16(BIN / 'spirv-cross'))
 
     def test_pinned_release_and_licences(self):
-        m = re.search(r'^TAG=(\S+)', (BIN / 'build.sh').read_text(), re.M)
-        assert m, 'build.sh pins no TAG'
-        tag = m[1]
+        text = (BIN / 'build.sh').read_text()
+        tag = re.search(r'^TAG=(\S+)', text, re.M)
+        commit = re.search(r'^COMMIT=([0-9a-f]{7,40})', text, re.M)
+        if tag:
+            want = tag[1]
+        else:
+            assert commit, 'build.sh pins neither TAG nor COMMIT'
+            want = commit[1][:7]
         r = subprocess.run([str(BIN / 'spirv-cross'), '--revision'], capture_output=True, text=True)
-        self.assertIn(f'Git commit: {tag}+ ', r.stdout + r.stderr)   # ordered-ne.patch modifies the pinned upstream source
+        self.assertIn(f'Git commit: {want} ', r.stdout + r.stderr)
         self.assertTrue(os.access(BIN / 'spirv-cross', os.X_OK))
         for f in ('LICENSE', 'LICENSES/Apache-2.0.txt', 'LICENSES/MIT.txt'): self.assertTrue((BIN / f).is_file(), f)
 

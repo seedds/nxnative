@@ -21,6 +21,8 @@ import re, struct, sys, os
 
 LAYOUTS = {17: 'Unreal Engine 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5',
            23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
+ALLOC_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   # getter slot → (Malloc, Free) vtable slots in hle_uemalloc.c
+TLS_SET_ALLOC = '_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE'
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
 
@@ -59,6 +61,114 @@ def publication(word, ctor, text_end, data_off, data_end, rel):
         if data_off <= global_addr <= data_end - 8 and data_off <= pointer_addr <= data_end - 8:
             matches.append((global_addr, got_slot))
     return matches[0] if len(matches) == 1 else None
+
+def _adr(w, pc):
+    if (w & 0x9F000000) != 0x10000000: return None
+    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+    if imm & (1 << 20): imm -= 1 << 21
+    return w & 31, pc + imm
+
+def _b_target(w, pc):
+    if (w & 0x7C000000) != 0x14000000: return None
+    imm = w & 0x03FFFFFF
+    if imm & 0x02000000: imm -= 0x04000000
+    return bool(w >> 31), pc + imm * 4
+
+def _plt_symbol(img, text_end, target):
+    """If target is an AArch64 PLT stub (adrp x16; ldr x17, [x16, #off]; add x16, x16, #off; br x17), return its imported symbol name from DT_JMPREL."""
+    if target < 0 or target + 16 > text_end or target % 4: return None
+    from loader_census import adrp, ldr64
+    w0, w1, w2, w3 = struct.unpack_from('<4I', img, target)
+    r0, l1 = adrp(w0, target), ldr64(w1)
+    if r0 is None or r0[0] != 16 or l1 is None or l1[:2] != (17, 16) or w3 != 0xD61F0220: return None
+    got = r0[1] + l1[2]
+    mod0 = struct.unpack_from('<I', img, 4)[0]
+    if mod0 + 8 > len(img) or img[mod0:mod0 + 4] != b'MOD0': return None
+    dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
+    tags = {}
+    for k in range(4096):
+        if dyn + k * 16 + 16 > len(img): break
+        t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
+        if t == 0: break
+        tags.setdefault(t, v)
+    symtab, strtab, jmprel, pltrelsz = tags.get(6), tags.get(5), tags.get(23), tags.get(2, 0)
+    if symtab is None or strtab is None or jmprel is None: return None
+    for off in range(jmprel, jmprel + pltrelsz, 24):
+        if off + 24 > len(img): break
+        r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
+        if r_off != got: continue
+        sym_off = symtab + (r_info >> 32) * 24
+        if sym_off + 4 > len(img): continue
+        st_name = struct.unpack_from('<I', img, sym_off)[0]
+        if strtab + st_name >= len(img): continue
+        end = img.find(b'\0', strtab + st_name)
+        return img[strtab + st_name:end].decode('ascii', errors='replace') if end > strtab + st_name else None
+    return None
+
+def _track_addr(w, pc, state):
+    """Update a small register->address map across adrp/add/adr and invalidate other writes to tracked registers."""
+    from loader_census import addimm, adrp
+    if (r := adrp(w, pc)) is not None: state[r[0]] = r[1]; return
+    if (r := _adr(w, pc)) is not None: state[r[0]] = r[1]; return
+    if (a := addimm(w)) is not None:
+        if a[1] in state: state[a[0]] = state[a[1]] + a[2]
+        else: state.pop(a[0], None)
+        return
+    if (w & 0x1C000000) == 0x14000000 and (w & 0xFFF00000) != 0xD5300000: return   # branches / compares / system (except mrs)
+    if (w & 0x0A000000) == 0x08000000:   # loads/stores
+        if (w & 0x3A000000) == 0x28000000:   # pair
+            if (w >> 22) & 1: state.pop(w & 31, None); state.pop((w >> 10) & 31, None)
+            if (w >> 23) & 1 or not (w >> 24) & 1: state.pop((w >> 5) & 31, None)
+        else:
+            load = (w >> 22) & 3 != 0 if (w & 0x3B000000) == 0x39000000 else ((w >> 22) & 3 != 0 or (w & 0x3F000000) in (0x08000000, 0x18000000, 0x58000000, 0x98000000))
+            if load: state.pop(w & 31, None)
+        return
+    state.pop(w & 31, None)
+
+def tls_virtual_calls(img, text_end, calls, slot):
+    """Devirtualized tail calls in nn::os::SetMemoryAllocatorForThreadLocal callbacks right after a static FMallocBinned3 constructor call:
+    some UE 5.5/5.6 builds emit direct `b FMallocBinned3::MallocExternal` / `FreeExternal` on the static object, bypassing the host vtable installed at OBS_UE_MALLOC.
+    Returns [(branch_pc, vtable_slot), ...] to redirect through [x0]->vtable[vtable_slot]."""
+    if not calls or slot not in ALLOC_SLOTS: return ()
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    malloc_slot, free_slot = ALLOC_SLOTS[slot]
+    out = []
+    for c in calls:
+        pre = {}
+        for p in range(max(0, c - 32), c, 4):
+            w = word(p)
+            if _b_target(w, p) is not None or (w & 0xFFFFFC1F) == 0xD63F0000: pre.clear(); continue
+            _track_addr(w, p, pre)
+        obj = pre.get(0)
+        if obj is None: continue
+        post = {}
+        cbs = None
+        for p in range(c + 4, min(text_end, c + 0x60), 4):
+            w = word(p)
+            bt = _b_target(w, p)
+            if bt is not None:
+                _, dst = bt
+                if _plt_symbol(img, text_end, dst) == TLS_SET_ALLOC and 0 in post and 1 in post:
+                    cbs = (post[0], post[1])
+                break
+            if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000: break
+            _track_addr(w, p, post)
+        if cbs is None: continue
+        for cb, vslot in ((cbs[0], malloc_slot), (cbs[1], free_slot)):
+            if not (0 <= cb < text_end and cb % 4 == 0): continue
+            st = {}
+            for p in range(cb, min(text_end, cb + 0x80), 4):
+                w = word(p)
+                bt = _b_target(w, p)
+                if bt is not None and not bt[0]:   # unconditional tail branch b <dst>
+                    dst = bt[1]
+                    if 0 <= dst < text_end and not (cb <= dst < cb + 0x80) and st.get(0) == obj:
+                        out.append((p, vslot))
+                    break
+                if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
+                _track_addr(w, p, st)
+    return tuple(out)
+
 
 def find(img, text_end, ro_off, data_off, data_end=None):
     """(call sites, vtable, the getter's slot, optional publication, reason) when the chain holds; with why starting '[RED] ' when the allocator is there but cannot

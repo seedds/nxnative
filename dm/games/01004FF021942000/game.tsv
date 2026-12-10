@@ -1,0 +1,35 @@
+# EA SPORTS FC 26, Frostbite 2024.1.2, Nintendo SDK 19.3.3.
+
+title_id	01004FF021942000
+program_id	01004FF021942000
+
+name	EA SPORTS FC 26
+ipa	EaSportsFc26.ipa
+app_category	public.app-category.games
+
+build	v1835008	1.8b.4f9e	main=f0d2662bd9069e5dd75aa1c02fa13a96	sdk=a65883c2863f42f93e0f43f2d7aba0e8
+package	v1835008
+shader_versions	v1835008
+
+# The NVN renderer is an NRO collected from the RomFS at rewrite time.
+modules	main sdk
+romfs_marker	Data/NX/superbundlelayout/installpackage_06/cas_04.cas
+zip_store	.cas:.nrs:.metallib
+
+# Frostbite reached alias +4.01 GiB during the Mac match. Reserve 4.5 GiB of alias space,
+# 256 MiB each for the prefix and stacks, and the measured 1.25 GiB heap region.
+mem_reserve	0x190000000
+mem_alias	0x120000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x600000
+
+# The game sets near-zero NVN depth. Prebuild uses the corresponding vertex entry.
+depth_mode	zero
+shader_groups	/Data/=data /Patch/=patch
+shader_note	EA SPORTS FC 26 shaders: Frostbite CompiledBytecode resources
+# The renderer shares control sections that differ only in these GLSLC compile bytes.
+shader_key_skip	0x7d0+0x18
+
+# The shared Frostbite locator finds the simulation settings and frame regulator at runtime.
+fps_target	60

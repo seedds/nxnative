@@ -20,13 +20,12 @@
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_dbnd.h"
 #import "../nvn/host_msl.h"
+#include "vk_spirv.h"
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_vi.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -202,8 +201,16 @@ static id<MTLSamplerState> ab_sampler_fail(void) {
 // p is the push-constant block; U / B / T / S are members of a set's argument buffer at buffer slot `slot`, with a separate Metal ID (+ element);
 // o is a dynamic offset's index in q, and q is the slot of that offset buffer
 typedef struct { char kind; uint8_t set, slot; uint16_t count, binding, arg_id; } shres;
-typedef struct { char key[17], entry[17], metal[52]; int frag, comp, nres, geom_vp; uint16_t wg[3]; shres *res; } shinfo;   // res: owned for the loaded table's lifetime; geom_vp: location + 1
-enum { ST_VERT, ST_FRAG, ST_COMP };
+typedef struct { unsigned stride; char signature[17]; } tess_layout;
+typedef struct {
+    char key[17], entry[17], metal[52];
+    int frag, comp, nres, geom_vp;   // geom_vp: location + 1
+    uint16_t wg[3]; shres *res;     // res: owned for the loaded table's lifetime
+    unsigned tess_domain, tess_points, tess_partition, tess_winding;
+    tess_layout tess_input, tess_control, tess_patch;
+} shinfo;
+enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_COUNT };
+static int compute_encoder_stage(int st) { return st == ST_COMP || st == ST_TESS_VERT || st == ST_TESS_CTRL; }
 static int is_arg(char k) { return k && strchr("UBTS", k); }
 static shinfo *g_sh; static int g_nsh;
 static id<MTLLibrary> g_lib;
@@ -213,6 +220,17 @@ static int sh_number(const char **p, unsigned *out) {
     char *end; unsigned long value = strtoul(*p, &end, 10);
     if (value > UINT16_MAX) return 0;   // every numeric table field fits in the metadata's uint16_t
     *p = end; *out = (unsigned)value; return 1;
+}
+static int sh_tess_layout(const char **p, tess_layout *layout) {
+    if (!sh_number(p, &layout->stride) || **p != ',') return 0;
+    (*p)++;
+    if (strspn(*p, "0123456789abcdef") != 16) return 0;
+    memcpy(layout->signature, *p, 16);
+    *p += 16;
+    return !**p || *(*p)++ == ',';
+}
+static int sh_tess_mode(const char **p, unsigned *value, unsigned max) {
+    return sh_number(p, value) && *value && *value <= max && *(*p)++ == ',';
 }
 static int sh_read_resources(shinfo *s, char *res) {
     size_t count = 0;
@@ -268,6 +286,17 @@ static void sh_read_table(FILE *f) {
             const char *p = stage + 7; unsigned loc;
             if (!sh_number(&p, &loc) || *p || loc >= 32) goto invalid_stage;
             s.geom_vp = (int)loc + 1;
+        } else if (!strncmp(stage, "vert:", 5)) {
+            const char *p = stage + 5;
+            if (!sh_tess_layout(&p, &s.tess_input) || *p || !s.tess_input.stride) goto invalid_stage;
+        } else if (!strncmp(stage, "tesc:", 5) || !strncmp(stage, "tese:", 5)) {
+            const char *p = stage + 5;
+            int control = stage[3] == 'c';
+            if (control && !sh_tess_mode(&p, &s.tess_points, 32)) goto invalid_stage;
+            if (!sh_tess_mode(&p, &s.tess_domain, 4) || s.tess_domain < 3) goto invalid_stage;
+            if (control && (!sh_tess_mode(&p, &s.tess_partition, 3) || !sh_tess_mode(&p, &s.tess_winding, 2) ||
+                            !sh_tess_layout(&p, &s.tess_input) || !s.tess_input.stride)) goto invalid_stage;
+            if (!sh_tess_layout(&p, &s.tess_control) || !sh_tess_layout(&p, &s.tess_patch) || *p) goto invalid_stage;
         } else if (strcmp(stage, "vert") && !s.frag) goto invalid_stage;
         if (!sh_read_resources(&s, res)) continue;
         if (g_nsh == cap) { cap = cap ? cap * 2 : 128; shinfo *q = realloc(g_sh, cap * sizeof *g_sh); if (!q) die("[vk] out of memory for the shader table"); g_sh = q; }
@@ -348,7 +377,142 @@ struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; Vk
                   int swap; };   // one of a swap chain's images: the swap chain owns it
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
-struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
+typedef struct {
+    shinfo info;
+    __strong id<MTLLibrary> lib;        // compiled Metal library for this entry
+    __strong id<MTLLibrary> dual_lib;   // lazily compiled dual-source variant library
+    char *msl_dual;                     // dual-source MSL source (NULL if not applicable)
+    int tried_dual;
+} rt_sh_entry;
+typedef struct vk_rt_mod {
+    char key[17];
+    int nentries;
+    rt_sh_entry *entries;
+    struct vk_rt_mod *next;
+} vk_rt_mod;
+static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static vk_rt_mod *g_rt_head;
+
+static MTLCompileOptions *rt_compile_options(void) {
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion2_3;
+    opts.preserveInvariance = YES;
+    if (@available(macOS 15.0, iOS 18.0, *)) opts.mathMode = MTLMathModeRelaxed;
+    else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
+static vk_rt_mod *rt_mod_find_locked(const char *key) {
+    for (vk_rt_mod *r = g_rt_head; r; r = r->next) if (!memcmp(r->key, key, 16)) return r;
+    return NULL;
+}
+static void rt_mod_free(vk_rt_mod *r) {
+    if (!r) return;
+    for (int i = 0; i < r->nentries; i++) {
+        r->entries[i].lib = nil;
+        r->entries[i].dual_lib = nil;
+        free(r->entries[i].info.res);
+        free(r->entries[i].msl_dual);
+    }
+    free(r->entries);
+    free(r);
+}
+static rt_sh_entry *rt_entry_of(vk_rt_mod *rt, const shinfo *s) {
+    if (!rt || !s) return NULL;
+    for (int i = 0; i < rt->nentries; i++) if (&rt->entries[i].info == s) return &rt->entries[i];
+    return NULL;
+}
+static vk_rt_mod *rt_shader_get(const char *key, const void *code, size_t code_size, char errbuf[256]) {
+    pthread_mutex_lock(&g_rt_mu);
+    vk_rt_mod *hit = rt_mod_find_locked(key);
+    pthread_mutex_unlock(&g_rt_mu);
+    if (hit) return hit;
+
+    vk_spirv_result res;
+    if (!vk_spirv_translate(code, code_size, key, &res)) {
+        strlcpy(errbuf, res.error[0] ? res.error : "runtime SPIR-V translator unavailable", 256);
+        return NULL;
+    }
+
+    vk_rt_mod *mod = calloc(1, sizeof *mod);
+    if (!mod) { vk_spirv_free(&res); strlcpy(errbuf, "out of memory", 256); return NULL; }
+    memcpy(mod->key, key, 17);
+    mod->entries = calloc((size_t)res.count, sizeof *mod->entries);
+    if (!mod->entries) { vk_spirv_free(&res); free(mod); strlcpy(errbuf, "out of memory", 256); return NULL; }
+
+    @autoreleasepool {
+        MTLCompileOptions *opts = rt_compile_options();
+        for (int i = 0; i < res.count; i++) {
+            const vk_spirv_entry *src = &res.entries[i];
+            NSError *err = nil;
+            NSString *msl_src = [NSString stringWithUTF8String:src->msl];
+            id<MTLLibrary> lib = msl_src ? [g_dev newLibraryWithSource:msl_src options:opts error:&err] : nil;
+            if (!lib) {
+                strlcpy(errbuf, err ? err.localizedDescription.UTF8String : "Metal compile failed", 256);
+                vk_spirv_free(&res);
+                rt_mod_free(mod);
+                return NULL;
+            }
+            rt_sh_entry *dst = &mod->entries[mod->nentries++];
+            memcpy(dst->info.key, key, 17);
+            strlcpy(dst->info.entry, src->entry_key, sizeof dst->info.entry);
+            strlcpy(dst->info.metal, src->metal_key, sizeof dst->info.metal);
+            dst->info.frag = src->stage == 1;
+            dst->info.comp = src->stage == 2;
+            memcpy(dst->info.wg, src->wg, sizeof dst->info.wg);
+            dst->info.nres = src->nres;
+            if (src->nres > 0) {
+                dst->info.res = calloc((size_t)src->nres, sizeof *dst->info.res);
+                if (!dst->info.res) { vk_spirv_free(&res); rt_mod_free(mod); strlcpy(errbuf, "out of memory", 256); return NULL; }
+                for (int j = 0; j < src->nres; j++) {
+                    dst->info.res[j] = (shres){src->res[j].kind, src->res[j].set, src->res[j].slot,
+                                               src->res[j].count, src->res[j].binding, src->res[j].arg_id};
+                }
+            }
+            dst->lib = lib;
+            if (src->msl_dual) dst->msl_dual = strdup(src->msl_dual);
+        }
+    }
+    vk_spirv_free(&res);
+
+    pthread_mutex_lock(&g_rt_mu);
+    hit = rt_mod_find_locked(key);
+    if (hit) {
+        pthread_mutex_unlock(&g_rt_mu);
+        rt_mod_free(mod);
+        return hit;
+    }
+    mod->next = g_rt_head;
+    g_rt_head = mod;
+    pthread_mutex_unlock(&g_rt_mu);
+    VLOG("runtime shader %s (%zu bytes of SPIR-V, %d %s)", key, code_size, mod->nentries, mod->nentries == 1 ? "entry" : "entries");
+    return mod;
+}
+static id<MTLFunction> rt_dual_function(vk_rt_mod *rt, const shinfo *s, id<MTLLibrary> *out_lib) {
+    rt_sh_entry *e = rt_entry_of(rt, s);
+    if (!e || !e->msl_dual) return nil;
+    pthread_mutex_lock(&g_rt_mu);
+    if (!e->tried_dual) {
+        e->tried_dual = 1;
+        @autoreleasepool {
+            NSError *err = nil;
+            NSString *dual_src = [NSString stringWithUTF8String:e->msl_dual];
+            e->dual_lib = dual_src ? [g_dev newLibraryWithSource:dual_src options:rt_compile_options() error:&err] : nil;
+            if (!e->dual_lib) LOG("[vk] [RED] runtime dual-source shader %s failed to compile: %s", rt->key, err ? err.localizedDescription.UTF8String : "unknown");
+        }
+    }
+    id<MTLLibrary> dlib = e->dual_lib;
+    pthread_mutex_unlock(&g_rt_mu);
+    if (!dlib) return nil;
+    if (out_lib) *out_lib = dlib;
+    return [dlib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", s->entry[0] ? s->metal : rt->key]];
+}
+
+struct VkShaderModule_T { const shinfo *si; vk_rt_mod *rt; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
 static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageCreateInfo *stage) {
     const shinfo *s = m->si;
     if (!s || !s->entry[0]) return s;   // single-entry libraries, and in-memory test shaders
@@ -356,10 +520,20 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
     uint8_t hash[CC_SHA256_DIGEST_LENGTH]; char key[17];
     CC_SHA256(stage->pName, (CC_LONG)strlen(stage->pName), hash);
     for (int i = 0; i < 8; i++) snprintf(key + 2 * i, 3, "%02x", hash[i]);
+    if (m->rt) {
+        for (int i = 0; i < m->rt->nentries; i++) {
+            const shinfo *e = &m->rt->entries[i].info;
+            VkShaderStageFlagBits kind = e->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : e->comp ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            if (kind == stage->stage && !strcmp(e->entry, key)) return e;
+        }
+        LOG("[vk] [RED] shader %s has no entry %s for stage %#x", m->key, stage->pName, stage->stage);
+        return NULL;
+    }
     while (s > g_sh && !memcmp(s[-1].key, m->key, 16)) s--;
     for (; s < g_sh + g_nsh && !memcmp(s->key, m->key, 16); s++) {
         VkShaderStageFlagBits kind = s->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : s->comp ? VK_SHADER_STAGE_COMPUTE_BIT :
-            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : s->tess_points ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT :
+            s->tess_domain ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         if (kind == stage->stage && !strcmp(s->entry, key)) return s;
     }
     LOG("[vk] [RED] shader %s has no entry %s for stage %#x", m->key, stage->pName, stage->stage);
@@ -368,8 +542,15 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
 static const char *shader_metal_key(VkShaderModule m, const shinfo *s) {
     return s && s->entry[0] ? s->metal : m->key;
 }
+static id<MTLLibrary> shader_lib(VkShaderModule m, const shinfo *s) {
+    if (m->rt) {
+        rt_sh_entry *e = rt_entry_of(m->rt, s);
+        return e ? e->lib : nil;
+    }
+    return g_lib;
+}
 static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
-    if (s && s->entry[0]) return [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
+    if (s && s->entry[0]) return [shader_lib(m, s) newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
     return m->fn;
 }
 struct VkPipelineCache_T { int unused; };
@@ -431,6 +612,8 @@ struct VkPipeline_T {
     __strong id<MTLRenderPipelineState> pso; __strong id<MTLDepthStencilState> dss;
     const shinfo *vs, *fs; uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
     __strong id<MTLComputePipelineState> cpso; const shinfo *cs; MTLSize wg;
+    __strong id<MTLComputePipelineState> tess_vertex[3], tess_control;
+    const shinfo *tc, *te; uint32_t input_points;
     uint32_t pc_size, nset; VkDescriptorSetLayout set[8]; uint64_t compat[8];   // copied from its pipeline layout, which may be destroyed first
     MTLPrimitiveType prim; MTLCullMode cull; int cull_both; MTLWinding wind; MTLTriangleFillMode fill; MTLDepthClipMode clip;
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
@@ -439,7 +622,7 @@ struct VkPipeline_T {
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     uint32_t nviewport, eds;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
-    abuf_t ab[3][2]; int nab[3];   // at most two argument buffers per stage (ST_*)
+    abuf_t ab[ST_COUNT][2]; int nab[ST_COUNT];   // at most two argument buffers per stage
     // Dynamic depth/stencil state: reference is the encoder's; depth/stencil test, write, compare, ops and masks resolve a cached MTLDepthStencilState
     VkLogicOp logic;   // not implemented (0 = none: VK_LOGIC_OP_CLEAR is not met)
     int has_depth, has_stencil, dtest, dwrite; MTLCompareFunction dcmp;
@@ -460,7 +643,7 @@ static int ab_init(VkPipeline p, int st, id<MTLFunction> fn, const shinfo *si) {
     return 1;
 }
 static void ab_free(VkPipeline p) {
-    for (int st = 0; st < 3; st++)
+    for (int st = 0; st < ST_COUNT; st++)
         for (int k = 0; k < 2; k++) { abuf_t *a = &p->ab[st][k]; a->enc = nil; a->buf = nil; a->keep = nil; free(a->ro); free(a->rw); a->ro = a->rw = NULL; }
 }
 static int argbuf_ok(const shinfo *si) {
@@ -497,7 +680,7 @@ static VkResult fill_names(const char *const *names, uint32_t n, uint32_t *count
 static const char *const g_inst_ext[] = {"VK_KHR_surface", "VK_NN_vi_surface", "VK_KHR_get_physical_device_properties2", "VK_KHR_get_surface_capabilities2"};
 static const char *const g_dev_ext[] = {"VK_KHR_swapchain", "VK_KHR_descriptor_update_template", "VK_KHR_maintenance1", "VK_KHR_get_memory_requirements2",
                                         "VK_KHR_dedicated_allocation", "VK_KHR_bind_memory2", "VK_EXT_extended_dynamic_state", "VK_EXT_4444_formats",
-                                        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+                                        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
 static void join_names(char *out, size_t n, const char *const *names, uint32_t count) {
     out[0] = 0; size_t o = 0;
     for (uint32_t i = 0; i < count && o + 2 < n; i++) o += snprintf(out + o, n - o, "%s%s", i ? " " : "", names[i]);
@@ -570,7 +753,7 @@ static void pdev_props(VkPhysicalDeviceProperties *p) {
 static void pdev_feats(VkPhysicalDeviceFeatures *f) {
     memset(f, 0, sizeof *f);
     f->robustBufferAccess = f->fullDrawIndexUint32 = f->imageCubeArray = f->independentBlend = f->sampleRateShading = f->dualSrcBlend = 1;
-    f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
+    f->multiDrawIndirect = f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
     f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
     f->shaderImageGatherExtended = f->shaderClipDistance = f->shaderResourceMinLod = 1;
     f->multiViewport = max_viewports() > 1;
@@ -661,8 +844,21 @@ VK(vkGetPhysicalDeviceImageFormatProperties, VkResult, VkPhysicalDevice pd, VkFo
     p->maxResourceSize = 1ull << 32;
     return VK_SUCCESS;
 }
+// An image format list restricts the possible views. Mutable images already request Metal's pixel format view usage.
+// A supported base format is insufficient when a format in the list cannot be represented by a texture view.
+static int image_view_formats_supported(const void *next) {
+    for (const VkBaseInStructure *s = next; s; s = s->pNext) if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+        const VkImageFormatListCreateInfo *list = (const VkImageFormatListCreateInfo *)(const void *)s;
+        for (uint32_t i = 0; i < list->viewFormatCount; i++) {
+            const fmt_t *f = fmt_of(list->pViewFormats[i]);
+            if (!f || f->pf == MTLPixelFormatInvalid) return 0;
+        }
+    }
+    return 1;
+}
 VK(vkGetPhysicalDeviceImageFormatProperties2, VkResult, VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *i, VkImageFormatProperties2 *p) {
     memset(&p->imageFormatProperties, 0, sizeof p->imageFormatProperties);
+    if (!image_view_formats_supported(i->pNext)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     for (const VkBaseInStructure *x = i->pNext; x; x = x->pNext)
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO && ((const VkPhysicalDeviceExternalImageFormatInfo *)x)->handleType)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -870,6 +1066,7 @@ static void conv_sync(void) {
 }
 VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     (void)d; (void)a; dev_init();
+    if (!image_view_formats_supported(ci->pNext)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const fmt_t *f = fmt_of(ci->format);
     if (!f || f->pf == MTLPixelFormatInvalid) { LOG("[vk] [RED] image format %d not mapped", ci->format); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     // Linear 2D images with one level and layer alias their memory, as on the Switch: the texture is made over the bound buffer at vkBindImageMemory, with rows at
@@ -1265,31 +1462,46 @@ VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer fb, const VkAllocationC
 // ---------- Shaders and pipelines ----------
 // DM_VK_CAPTURE=<dir> (Mac): every SPIR-V module the game creates is written to <dir>/<key>.spv. Super Mario Galaxy generates its GX shaders as SPIR-V at run time
 // (over 3,000 at boot, from the pipeline database), so no game file holds them; vk_shaders.py translates a capture folder like a RomFS
-static void sh_capture(const char *key, const void *code, size_t n) {
+static int sh_capture(const char *key, const void *code, size_t n) {
     static const char *dir; static int init;
     if (!init) { init = 1; dir = getenv("DM_VK_CAPTURE"); if (dir) VLOG("shader capture → %s", dir); }
-    if (!dir) return;
+    if (!dir) return 0;
     char p[1024]; snprintf(p, sizeof p, "%s/%s.spv", dir, key);
-    if (access(p, F_OK) == 0) return;
+    if (access(p, F_OK) == 0) return 1;
     char t[1100]; snprintf(t, sizeof t, "%s.%d.tmp", p, getpid());
-    FILE *f = fopen(t, "wb"); if (!f) { RED1("shader capture cannot write to %s", dir); return; }
+    FILE *f = fopen(t, "wb"); if (!f) { RED1("shader capture cannot write to %s", dir); return 1; }
     int ok = fwrite(code, 1, n, f) == n; ok &= fclose(f) == 0;
     if (ok) rename(t, p); else unlink(t);   // whole files only: a capture run may be killed at any time
+    return 1;
 }
 VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     (void)d; (void)a; dev_init();
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(ci->pCode, (CC_LONG)ci->codeSize, h);
     VkShaderModule m = zalloc(sizeof *m);
     for (int i = 0; i < 8; i++) snprintf(m->key + 2 * i, 3, "%02x", h[i]);
-    sh_capture(m->key, ci->pCode, ci->codeSize);
+    int capturing = sh_capture(m->key, ci->pCode, ci->codeSize);
     m->si = sh_find(m->key);
     @autoreleasepool {
-        if (m->si && !m->si->entry[0] && !m->si->geom_vp && g_lib) {
+        if (m->si && !m->si->entry[0] && !m->si->geom_vp && (!m->si->tess_domain || m->si->tess_points) && g_lib) {
             m->fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
         }
     }
-    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0]))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
-    else OLOG("CreateShaderModule %s", m->key);
+    char rterr[256] = "";
+    // Pure offline capture runs (DM_VK_CAPTURE without a prebuilt library) only collect SPIR-V to disk, avoiding
+    // compiling thousands of boot-captured modules twice (e.g., Super Mario Galaxy's 3,089 GX shaders).
+    if (!m->si && !(capturing && !g_lib)) {
+        m->rt = rt_shader_get(m->key, ci->pCode, ci->codeSize, rterr);
+        if (m->rt) {
+            m->si = &m->rt->entries[0].info;
+            @autoreleasepool {
+                if (!m->si->entry[0]) m->fn = [m->rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
+            }
+        }
+    }
+    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) {
+        if (rterr[0]) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library (runtime compile failed: %s)", m->key, ci->codeSize, rterr);
+        else LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
+    } else OLOG("CreateShaderModule %s", m->key);
     *out = m; return VK_SUCCESS;
 }
 VKB(vkDestroyShaderModule, void, VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)a; if (m) { m->fn = m->fn_d = nil; free(m); } }
@@ -1330,8 +1542,9 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
 }
 // Specialization constants: SPIRV-Cross keeps each SpecId as a Metal function constant of the same index, and Metal builds no pipeline from a function that has constants
 // until they are given (Super Mario 3D All-Stars' Super Mario 64). The values the pipeline gives are set; the others keep the defaults the translation wrote
-static id<MTLFunction> spec_fn(id<MTLFunction> fn, const VkSpecializationInfo *si) {
+static id<MTLFunction> spec_fn(id<MTLLibrary> lib, id<MTLFunction> fn, const VkSpecializationInfo *si) {
     if (!fn || !fn.functionConstantsDictionary.count) return fn;
+    if (!lib) lib = g_lib;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     for (MTLFunctionConstant *c in fn.functionConstantsDictionary.allValues)
         for (uint32_t i = 0; si && i < si->mapEntryCount; i++) {
@@ -1343,7 +1556,7 @@ static id<MTLFunction> spec_fn(id<MTLFunction> fn, const VkSpecializationInfo *s
             else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
         }
     NSError *err = nil;
-    id<MTLFunction> f = [g_lib newFunctionWithName:fn.name constantValues:cv error:&err];
+    id<MTLFunction> f = [lib newFunctionWithName:fn.name constantValues:cv error:&err];
     if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
     return f;
 }
@@ -1389,6 +1602,75 @@ static id<MTLDepthStencilState> dss_get(const dss_key_t *k) {
     g_dss_cache[slot].used = 1; g_dss_cache[slot].k = *k; g_dss_cache[slot].dss = dss;
     return dss;
 }
+static int tess_layout_matches(const tess_layout *a, const tess_layout *b) {
+    return a->stride == b->stride && !strcmp(a->signature, b->signature);
+}
+static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDescriptor *vd,
+                      const VkPipelineShaderStageCreateInfo *vs, const VkPipelineShaderStageCreateInfo *cs,
+                      const VkPipelineShaderStageCreateInfo *es, uint32_t points) {
+    if (!vs || !cs || !es || !points || points > 32 || (p->eds & EDS_PRIM)) return 0;
+    p->tc = shader_entry(cs->module, cs); p->te = shader_entry(es->module, es);
+    if (!p->vs || !p->tc || !p->te || !p->vs->tess_input.stride || !p->tc->tess_points || p->te->tess_points ||
+        p->tc->tess_domain != p->te->tess_domain || !tess_layout_matches(&p->vs->tess_input, &p->tc->tess_input) ||
+        !tess_layout_matches(&p->tc->tess_control, &p->te->tess_control) || !tess_layout_matches(&p->tc->tess_patch, &p->te->tess_patch)) return 0;
+    id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
+    id<MTLFunction> control = shader_function(cs->module, p->tc);
+    id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
+    vertex = spec_fn(shader_lib(vs->module, p->vs), vertex, vs->pSpecializationInfo);
+    control = spec_fn(shader_lib(cs->module, p->tc), control, cs->pSpecializationInfo);
+    eval = spec_fn(shader_lib(es->module, p->te), eval, es->pSpecializationInfo);
+    if (!vertex || !control || !eval || !argbuf_ok(p->tc) || !argbuf_ok(p->te)) return 0;
+    NSError *err = nil;
+    p->tess_control = [g_dev newComputePipelineStateWithFunction:control error:&err];
+    if (!p->tess_control) {
+        LOG("[vk] [RED] tessellation control pipeline %s: %s", p->tc->key, err.localizedDescription.UTF8String);
+        return 0;
+    }
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = vertex;
+    MTLStageInputOutputDescriptor *input = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+    input.indexBufferIndex = 30;
+    for (uint32_t i = 0; i < 31; i++) {
+        MTLVertexAttributeDescriptor *a = vd.attributes[i];
+        if (a.format == MTLVertexFormatInvalid) continue;
+        // Metal uses the same format numbers for vertex attributes and compute stage inputs, except for formats exclusive to one encoder.
+        if (a.format > MTLVertexFormatFloatRGB9E5) return 0;
+        input.attributes[i].format = (MTLAttributeFormat)a.format;
+        input.attributes[i].offset = a.offset;
+        input.attributes[i].bufferIndex = a.bufferIndex;
+    }
+    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
+        unsigned slot = p->vb_slot[i];
+        MTLVertexBufferLayoutDescriptor *old = vd.layouts[slot];
+        input.layouts[slot].stride = old.stride;
+        input.layouts[slot].stepRate = old.stepRate;
+        input.layouts[slot].stepFunction = old.stepFunction == MTLVertexStepFunctionConstant ? MTLStepFunctionConstant :
+                                           old.stepFunction == MTLVertexStepFunctionPerInstance ? MTLStepFunctionThreadPositionInGridY : MTLStepFunctionThreadPositionInGridX;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (i) {
+            input.indexType = i == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+            for (unsigned j = 0; j < 14; j++) if (p->vb_mask >> j & 1) {
+                MTLBufferLayoutDescriptor *layout = input.layouts[p->vb_slot[j]];
+                if (layout.stepFunction == MTLStepFunctionThreadPositionInGridX) layout.stepFunction = MTLStepFunctionThreadPositionInGridXIndexed;
+            }
+        }
+        cd.stageInputDescriptor = input;
+        p->tess_vertex[i] = [g_dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&err];
+        if (!p->tess_vertex[i]) {
+            LOG("[vk] [RED] tessellation vertex pipeline %s: %s", p->vs->key, err.localizedDescription.UTF8String);
+            return 0;
+        }
+    }
+    pd.vertexFunction = eval;
+    pd.tessellationPartitionMode = (MTLTessellationPartitionMode)p->tc->tess_partition;
+    // The evaluation shader flips clip-space Y. Reverse the generated patch order so normal Vulkan culling still applies.
+    pd.tessellationOutputWindingOrder = p->tc->tess_winding == 1 ? MTLWindingCounterClockwise : MTLWindingClockwise;
+    pd.maxTessellationFactor = 64;
+    pd.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+    p->input_points = points;
+    return ab_init(p, ST_TESS_VERT, vertex, p->vs) && ab_init(p, ST_TESS_CTRL, control, p->tc) && ab_init(p, ST_TESS_EVAL, eval, p->te);
+}
 static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     VkPipeline p = zalloc(sizeof *p);
     pipe_layout_hold(p, ci->layout);
@@ -1396,6 +1678,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         char keys[64] = ""; int dual = dual_source(ci->pColorBlendState), lacking = 0;   // lacking: the pipeline requests a fragment stage whose Metal function is missing from the library
         int geom_vp = 0;
+        const VkPipelineShaderStageCreateInfo *vs_stage = NULL, *tc_stage = NULL, *te_stage = NULL;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s];
             if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
@@ -1404,9 +1687,11 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             }
         }
         VkPrimitiveTopology topology = ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        int tess = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
+                vs_stage = st;
                 const shinfo *si = shader_entry(m, st);
                 id<MTLFunction> fn = shader_function(m, si);
                 if (geom_vp) {
@@ -1414,12 +1699,17 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                         ? [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_vp%d", shader_metal_key(m, si), geom_vp - 1]] : nil;
                     if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                 }
-                pd.vertexFunction = spec_fn(fn, st->pSpecializationInfo); p->vs = si;
+                pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
             }
             else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 const shinfo *si = shader_entry(m, st);
                 id<MTLFunction> fn = shader_function(m, si), variant = nil;
-                if (dual && si && si->entry[0])
+                id<MTLLibrary> flib = shader_lib(m, si);
+                if (dual && m->rt) {
+                    id<MTLLibrary> dlib = nil;
+                    variant = rt_dual_function(m->rt, si, &dlib);
+                    if (variant && dlib) flib = dlib;
+                } else if (dual && si && si->entry[0])
                     variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
                 else if (dual && fn) {   // pipelines may be built on several threads
                     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
@@ -1427,10 +1717,15 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                     variant = m->fn_d;
                     pthread_mutex_unlock(&mu);
                 }
-                pd.fragmentFunction = spec_fn(variant ?: fn, st->pSpecializationInfo); p->fs = si;
+                pd.fragmentFunction = spec_fn(flib, variant ?: fn, st->pSpecializationInfo); p->fs = si;
                 lacking |= !pd.fragmentFunction;
             }
-            else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) RED1("shader stage %#x not implemented", st->stage);
+            else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) tc_stage = st;
+            else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) te_stage = st;
+            else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) {
+                RED1("shader stage %#x not implemented", st->stage);
+                if (tess) lacking = 1;
+            }
             strlcat(keys, s ? " " : "", sizeof keys); strlcat(keys, m->key, sizeof keys);
         }
         strlcpy(p->keys, keys, sizeof p->keys);
@@ -1467,7 +1762,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         }
         const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-        uint32_t buffer_used = 0, used = 0;   // descriptor/push buffers are allocated first; vertex inputs take free slots below 31
+        uint32_t buffer_used = tess ? (1u << 28) | (1u << 30) : 0, used = 0;   // tessellation captures output at 28 and indexes at 30
         if (p->vs) for (int i = 0; i < p->vs->nres; i++) {
             const shres *r = &p->vs->res[i];
             if (r->slot >= 31) continue;
@@ -1500,8 +1795,17 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             const VkVertexInputAttributeDescription *at = &vi->pVertexAttributeDescriptions[i];
             if (at->location < 31 && at->binding < 14) vd.attributes[at->location].bufferIndex = p->vb_slot[at->binding];
         }
-        pd.vertexDescriptor = vd;
-        p->prim = prim_of(topology, &p->fan);
+        if (tess) {
+            uint32_t points = ci->pTessellationState ? ci->pTessellationState->patchControlPoints : 0;
+            if (!tess_build(p, pd, vd, vs_stage, tc_stage, te_stage, points)) {
+                LOG("[vk] [RED] tessellation pipeline %s: stages or patch layouts not supported", keys);
+                return p;
+            }
+            p->prim = MTLPrimitiveTypeTriangle;
+        } else {
+            pd.vertexDescriptor = vd;
+            p->prim = prim_of(topology, &p->fan);
+        }
         if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
         else if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassLine;
         p->restart = ci->pInputAssemblyState ? ci->pInputAssemblyState->primitiveRestartEnable != 0 : 0;
@@ -1577,7 +1881,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         NSError *err = nil;
         p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
-        else if (!ab_init(p, ST_VERT, pd.vertexFunction, p->vs) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
+        else if ((!tess && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
             p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
         } else {
             g_n_pso++;
@@ -1607,7 +1911,7 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
             g_ab_tier == MTLArgumentBuffersTier2 ? "Tier2" : "Tier1"); return p;
     }
     @autoreleasepool {
-        id<MTLFunction> fn = spec_fn(stage_fn, st->pSpecializationInfo); NSError *err = nil;
+        id<MTLFunction> fn = spec_fn(shader_lib(m, si), stage_fn, st->pSpecializationInfo); NSError *err = nil;
         if (fn) p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
         if (!p->cpso) { LOG("[vk] [RED] cannot build the compute pipeline (%s): %s", m->key, err ? err.localizedDescription.UTF8String : "no function"); return p; }
         NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;
@@ -1630,6 +1934,8 @@ VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbac
     (void)d; (void)a;
     if (!p) return;
     p->pso = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
+    p->tess_control = nil;
+    for (int i = 0; i < 3; i++) p->tess_vertex[i] = nil;
     for (uint32_t i = 0; i < p->nset; i++) dsl_put(p->set[i]);
     if (p->nviewport > 1) { free(p->vp); free(p->sc); }
     free(p);
@@ -1992,7 +2298,7 @@ typedef struct {
     VkBuffer vb[14]; VkDeviceSize vbo[14]; VkDeviceSize vbs[14]; uint32_t vb_smask;
     VkBuffer ib; VkDeviceSize ibo; MTLIndexType it; uint32_t isz;
     VkViewport vp[MAX_VIEWPORTS]; VkRect2D sc[MAX_VIEWPORTS]; uint32_t have_vp, have_sc, vp_n, sc_n; int vp_dirty, sc_dirty;
-    uint8_t pc[3][256];   // push writes can address the same bytes independently by shader stage
+    uint8_t pc[ST_COUNT][256];   // push writes can address the same bytes independently by shader stage
     subq_t *sq;
     // The current render pass: its descriptor (attachments created with deferred store actions) and the store actions it ends with; cut = its encoder was ended
     // for a copy or dispatch in the middle of the pass and is resumed (loading the attachments) at the next draw
@@ -2197,13 +2503,13 @@ static void begin_rp(rs_t *s, const c_brp *c) {
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
 static void put_buf(rs_t *s, int st, id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setBuffer:b offset:off atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i]; else [s->re setVertexBuffer:b offset:off atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setBuffer:b offset:off atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i]; else [s->re setVertexBuffer:b offset:off atIndex:i];
 }
 static void put_tex(rs_t *s, int st, id<MTLTexture> t, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setTexture:t atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i]; else [s->re setVertexTexture:t atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setTexture:t atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i]; else [s->re setVertexTexture:t atIndex:i];
 }
 static void put_smp(rs_t *s, int st, id<MTLSamplerState> m, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
 }
 typedef __typeof__(((rs_t *)0)->set[0]) replay_set;
 static VkDescriptorSet shader_set(const replay_set *sets, VkPipeline p, uint32_t i) {
@@ -2257,7 +2563,7 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
     for (int i = 0; i < si->nres; i++) {
         if (si->res[i].kind != 'p') continue;
         uint32_t n = (umax(p->pc_size, 16) + 15) & ~15u; NSUInteger slot = si->res[i].slot;
-        if (st == ST_COMP) [s->ce setBytes:s->pc[st] length:n atIndex:slot];
+        if (compute_encoder_stage(st)) [s->ce setBytes:s->pc[st] length:n atIndex:slot];
         else if (st == ST_FRAG) [s->re setFragmentBytes:s->pc[st] length:n atIndex:slot];
         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
     }
@@ -2310,7 +2616,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
         put_buf(s, st, a->buf, 0, a->slot);
         if (a->enc_id == s->enc_id) continue;
         a->enc_id = s->enc_id;
-        if (st == ST_COMP) {
+        if (compute_encoder_stage(st)) {
             if (a->nro) [s->ce useResources:a->ro count:a->nro usage:MTLResourceUsageRead];
             if (a->nrw) [s->ce useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         } else {
@@ -2330,7 +2636,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
     }
     if (q >= 0) {
         NSUInteger len = ((NSUInteger)umax(4, n * 4) + 15) & ~(NSUInteger)15;
-        if (st == ST_COMP) [s->ce setBytes:off length:len atIndex:q]; else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q]; else [s->re setVertexBytes:off length:len atIndex:q];
+        if (compute_encoder_stage(st)) [s->ce setBytes:off length:len atIndex:q]; else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q]; else [s->re setVertexBytes:off length:len atIndex:q];
     }
     return 1;
 }
@@ -2459,8 +2765,11 @@ static int pre_draw(rs_t *s) {
         s->s_dirty = 0;
     }
     if (s->vp_dirty || s->sc_dirty) apply_viewports(s, p);
-    bind_res(s, p, p->vs, ST_VERT); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, p->vs, ST_VERT); bind_push(s, p, p->fs, ST_FRAG);
-    if (!bind_args(s, p, p->vs, ST_VERT) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
+    const shinfo *vert = p->input_points ? p->te : p->vs;
+    int vert_stage = p->input_points ? ST_TESS_EVAL : ST_VERT;
+    bind_res(s, p, vert, vert_stage); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, vert, vert_stage); bind_push(s, p, p->fs, ST_FRAG);
+    if (!bind_args(s, p, vert, vert_stage) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
+    if (p->input_points) return 1;
     for (uint32_t i = 0; i < 14; i++)
         if (p->vb_mask >> i & 1) {
             VkBuffer b = s->vb[i]; if (!b || !b->mem) { RED1("vertex buffer %u not bound", i); return 0; }
@@ -2472,6 +2781,72 @@ static int pre_draw(rs_t *s) {
             }
         }
     return 1;
+}
+// Native Metal tessellation consumes three kinds of records produced by the control kernel: output vertices,
+// per-patch varyings, and the half-precision factors used by the hardware tessellator. Each draw may reuse
+// the same private buffer after the previous render encoder ends; Metal orders tracked resources on g_q.
+static id<MTLBuffer> g_tess_scratch;
+static NSUInteger tess_align(NSUInteger bytes) { return (bytes + 255) & ~(NSUInteger)255; }
+static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t first_instance, int indexed) {
+    VkPipeline p = s->pipe;
+    if (!count || !instances || !p->pso) return;
+    if (!s->rpd || (indexed && (!s->ib || !s->ib->mem || (s->isz != 2 && s->isz != 4)))) {
+        RED1("tessellation draw has no render pass or supported index buffer"); return;
+    }
+    uint32_t per_instance = count / p->input_points;
+    if (!per_instance) return;
+    count = per_instance * p->input_points;
+    uint64_t patches = (uint64_t)per_instance * instances;
+    if (patches > UINT32_MAX / 32) { RED1("tessellation patch count exceeds supported draw size"); return; }
+    NSUInteger capture = tess_align(patches * p->input_points * p->vs->tess_input.stride);
+    NSUInteger varyings = tess_align(patches * p->tc->tess_points * p->tc->tess_control.stride);
+    NSUInteger per_patch = tess_align(patches * p->tc->tess_patch.stride);
+    NSUInteger factors = tess_align(patches * (p->tc->tess_domain == 3 ? sizeof(MTLTriangleTessellationFactorsHalf) : sizeof(MTLQuadTessellationFactorsHalf)));
+    NSUInteger total = capture + varyings + per_patch + factors;
+    if (total > g_dev.maxBufferLength) { RED1("tessellation scratch exceeds Metal buffer limits"); return; }
+    if (g_tess_scratch.length < total) g_tess_scratch = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+    if (!g_tess_scratch) { RED1("cannot allocate tessellation scratch"); return; }
+    for (uint32_t i = 0; i < 14; i++) if ((p->vb_mask >> i & 1) && (!s->vb[i] || !s->vb[i]->mem)) {
+        RED1("tessellation vertex buffer %u not bound", i); return;
+    }
+    if (s->re) { end_rp(s, 0); s->cut = 1; }
+    end_blit(s); end_comp(s);
+    s->ce = [s->cb computeCommandEncoder]; s->enc_id = ++g_enc_id;
+    if (!s->ce) { RED1("cannot create tessellation compute encoder"); return; }
+    id<MTLComputePipelineState> vp = p->tess_vertex[indexed ? s->isz / 2 : 0];
+    [s->ce setComputePipelineState:vp];
+    bind_res(s, p, p->vs, ST_TESS_VERT); bind_push(s, p, p->vs, ST_TESS_VERT);
+    if (!bind_args(s, p, p->vs, ST_TESS_VERT)) { end_comp(s); return; }
+    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:28];
+    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
+        VkBuffer b = s->vb[i];
+        if (p->eds & EDS_STRIDE) {
+            NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
+            [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+        } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
+    }
+    if (indexed) [s->ce setBuffer:mem_buf(s->ib->mem) offset:s->ib->off + s->ibo + (VkDeviceSize)first * s->isz atIndex:30];
+    [s->ce setStageInRegion:MTLRegionMake2D(indexed ? (NSUInteger)base : first, first_instance, count, instances)];
+    [s->ce dispatchThreads:MTLSizeMake(count, instances, 1) threadsPerThreadgroup:MTLSizeMake(vp.threadExecutionWidth, 1, 1)];
+    [s->ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [s->ce setComputePipelineState:p->tess_control];
+    bind_res(s, p, p->tc, ST_TESS_CTRL); bind_push(s, p, p->tc, ST_TESS_CTRL);
+    if (!bind_args(s, p, p->tc, ST_TESS_CTRL)) { end_comp(s); return; }
+    uint32_t params[] = {p->input_points, (uint32_t)patches};
+    [s->ce setBytes:params length:sizeof params atIndex:29];
+    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:22];
+    [s->ce setBuffer:g_tess_scratch offset:capture atIndex:28];
+    [s->ce setBuffer:g_tess_scratch offset:capture + varyings atIndex:27];
+    [s->ce setBuffer:g_tess_scratch offset:capture + varyings + per_patch atIndex:26];
+    [s->ce dispatchThreadgroups:MTLSizeMake(patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(p->tc->tess_points, 1, 1)];
+    end_comp(s);
+    if (!pre_draw(s)) return;
+    [s->re setVertexBuffer:g_tess_scratch offset:capture atIndex:22];
+    [s->re setVertexBuffer:g_tess_scratch offset:capture + varyings atIndex:20];
+    [s->re setVertexBuffer:g_tess_scratch offset:capture + varyings + per_patch atIndex:26];
+    [s->re setTessellationFactorBuffer:g_tess_scratch offset:capture + varyings + per_patch instanceStride:0];
+    [s->re drawPatches:p->tc->tess_points patchStart:0 patchCount:patches patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    g_n_draw++;
 }
 // ---------- Triangle fans ----------
 // Metal has no fan topology: a fan draws as a triangle list whose triangle i is (i+1, i+2, 0), Vulkan's order, so the first (provoking) vertex is the rim's; putting the anchor
@@ -3261,6 +3636,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWIND: {
                 const c_drawind *x = c;
+                if (s->pipe && s->pipe->input_points) { RED1("indirect tessellation draw not implemented"); break; }
                 if (!x->count || !pre_draw(s)) break;
                 if (!x->b->mem) { RED1("indirect draw: the buffer has no bound memory"); break; }
                 if (x->indexed && (!s->ib || !s->ib->mem)) { RED1("index buffer not bound"); break; }
@@ -3365,6 +3741,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWI: {
                 const c_drawi *x = c;
+                if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (!s->ib || !s->ib->mem) { RED1("index buffer not bound"); break; }
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
@@ -3404,6 +3781,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAW: {
                 const c_draw *x = c;
+                if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
                 if (fan) { fan_arrays(s, x); g_n_draw++; break; }
@@ -3413,8 +3791,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_PUSH: {
                 const c_push *x = c;
-                const VkShaderStageFlags stages[] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
-                for (int st = 0; st < 3; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
+                const VkShaderStageFlags stages[ST_COUNT] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
+                    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+                for (int st = 0; st < ST_COUNT; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
                 break;
             }
             case C_COPYI: {
@@ -3589,36 +3968,172 @@ static void split_submit(rs_t *s) {
     s->cb = [g_q commandBuffer];
 }
 
+// Empty submissions and small buffer-only transfers need no Metal command buffer when the queue is idle:
+// every VkBuffer is backed by MTLResourceStorageModeShared memory, so executing them under g_qmu preserves
+// exact submission order and visibility to subsequent GPU submissions without a GPU round-trip.
+enum { HOST_TRANSFER_LIMIT = 1024 * 1024 };
+static int host_buf_range(VkBuffer b, VkDeviceSize off, VkDeviceSize sz, uint8_t **ptr_out) {
+    if (!b || !b->mem) return 0;
+    id<MTLBuffer> mb = mem_buf(b->mem);
+    if (!mb) return 0;
+    VkDeviceSize base = b->off + off;
+    if (base < b->off || base > mb.length || sz > mb.length - base) return 0;
+    void *p = mb.contents;
+    if (!p && sz) return 0;
+    if (ptr_out) *ptr_out = (uint8_t *)p + base;
+    return 1;
+}
+static int host_scan_cb(VkCommandBuffer cb, int allow_buf, int *has_buf, uint64_t *bytes, int depth) {
+    if (!cb) return 1;
+    for (size_t o = 0; o < cb->n; o += ((const chdr *)(cb->buf + o))->size) {
+        const chdr *h = (const chdr *)(cb->buf + o);
+        const void *c = h + 1;
+        switch (h->op) {
+            case C_BARRIER: break;
+            case C_EXEC: {
+                if (depth >= 2) return 0;
+                const c_exec *x = c;
+                for (uint32_t i = 0; i < x->n; i++)
+                    if (!host_scan_cb(x->cb[i], allow_buf, has_buf, bytes, depth + 1)) return 0;
+                break;
+            }
+            case C_COPYB: {
+                if (!allow_buf) return 0;
+                const c_copyb *x = c;
+                if (!x->src || !x->src->mem || !x->dst || !x->dst->mem) return 0;
+                for (uint32_t i = 0; i < x->n; i++) {
+                    VkDeviceSize sz = x->r[i].size;
+                    if (sz > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                    if (!host_buf_range(x->src, x->r[i].srcOffset, sz, NULL) ||
+                        !host_buf_range(x->dst, x->r[i].dstOffset, sz, NULL)) return 0;
+                    *bytes += sz;
+                }
+                *has_buf = 1;
+                break;
+            }
+            case C_FILL: {
+                if (!allow_buf) return 0;
+                const c_fill *x = c;
+                if (!x->dst || !x->dst->mem || x->off > x->dst->size) return 0;
+                VkDeviceSize sz = x->size == VK_WHOLE_SIZE ? (x->dst->size - x->off) & ~(VkDeviceSize)3 : x->size;
+                if (((x->dst->off + x->off) & 3) || (sz & 3) || sz > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                if (!host_buf_range(x->dst, x->off, sz, NULL)) return 0;
+                *bytes += sz;
+                *has_buf = 1;
+                break;
+            }
+            case C_UPDATE: {
+                if (!allow_buf) return 0;
+                const c_update *x = c;
+                if (!x->dst || !x->dst->mem || x->size > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                if (!host_buf_range(x->dst, x->off, x->size, NULL)) return 0;
+                *bytes += x->size;
+                *has_buf = 1;
+                break;
+            }
+            default: return 0;
+        }
+    }
+    return 1;
+}
+static void host_exec_cb(VkCommandBuffer cb, int depth) {
+    if (!cb) return;
+    for (size_t o = 0; o < cb->n; o += ((const chdr *)(cb->buf + o))->size) {
+        const chdr *h = (const chdr *)(cb->buf + o);
+        const void *c = h + 1;
+        switch (h->op) {
+            case C_BARRIER: break;
+            case C_EXEC: {
+                if (depth >= 2) break;
+                const c_exec *x = c;
+                for (uint32_t i = 0; i < x->n; i++) host_exec_cb(x->cb[i], depth + 1);
+                break;
+            }
+            case C_COPYB: {
+                const c_copyb *x = c;
+                for (uint32_t i = 0; i < x->n; i++) {
+                    uint8_t *sp = NULL, *dp = NULL;
+                    if (x->r[i].size && host_buf_range(x->src, x->r[i].srcOffset, x->r[i].size, &sp) &&
+                        host_buf_range(x->dst, x->r[i].dstOffset, x->r[i].size, &dp))
+                        memmove(dp, sp, x->r[i].size);
+                }
+                g_n_copy += x->n;
+                break;
+            }
+            case C_FILL: {
+                const c_fill *x = c;
+                VkDeviceSize sz = x->size == VK_WHOLE_SIZE ? (x->dst->size - x->off) & ~(VkDeviceSize)3 : x->size;
+                if (!sz) break;
+                uint8_t *dp = NULL;
+                if (host_buf_range(x->dst, x->off, sz, &dp)) {
+                    uint8_t b0 = x->data & 0xFF;
+                    if (x->data == b0 * 0x01010101u) memset(dp, b0, sz);
+                    else { uint32_t *w = (uint32_t *)dp; for (VkDeviceSize i = 0; i < sz / 4; i++) w[i] = x->data; }
+                }
+                g_n_copy++;
+                break;
+            }
+            case C_UPDATE: {
+                const c_update *x = c;
+                if (!x->size) break;
+                uint8_t *dp = NULL;
+                if (host_buf_range(x->dst, x->off, x->size, &dp)) memcpy(dp, x->data, x->size);
+                g_n_copy++;
+                break;
+            }
+            default: break;
+        }
+    }
+}
+static int try_host_submit(uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    int idle = atomic_load(&g_done) >= g_ev_val;
+    int has_buf = 0;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t j = 0; j < si[i].commandBufferCount; j++)
+            if (!host_scan_cb(si[i].pCommandBuffers[j], idle, &has_buf, &bytes, 0)) return 0;
+    if (has_buf) {
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t j = 0; j < si[i].commandBufferCount; j++)
+                host_exec_cb(si[i].pCommandBuffers[j], 0);
+    }
+    if (f) atomic_store(&f->val, g_ev_val);
+    g_n_submit++;
+    return 1;
+}
+
 VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
     (void)q; dm_gfx_enter();   // blocks while the app is in the background (iOS allows no GPU work there)
     @autoreleasepool {
         conv_sync();
         pthread_mutex_lock(&g_qmu);
-        id<MTLCommandBuffer> cb = [g_q commandBuffer];
-        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
-        for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
-        if (sq->cap) {
-            sq->cap += nsplit;
-            sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
-        }
-        if (nts && g_ts_ok) {
-            MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
-            csd.counterSet = g_ts_set;
-            csd.storageMode = MTLStorageModeShared;
-            csd.sampleCount = nts;
-            NSError *cerr = nil;
-            sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
-            if (sq->ts_buf) sq->ts_cap = nts;
-            else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
-        }
-        for (uint32_t i = 0; i < n; i++)
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
-                rs_t s = {0}; s.cb = cb; s.sq = sq;
-                replay(&s, si[i].pCommandBuffers[j]); cb = s.cb;
+        if (!try_host_submit(n, si, f)) {
+            id<MTLCommandBuffer> cb = [g_q commandBuffer];
+            subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
+            for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
+            if (sq->cap) {
+                sq->cap += nsplit;
+                sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
             }
-        submit_segment(cb, sq, f, 1);
-        g_n_submit++;
+            if (nts && g_ts_ok) {
+                MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
+                csd.counterSet = g_ts_set;
+                csd.storageMode = MTLStorageModeShared;
+                csd.sampleCount = nts;
+                NSError *cerr = nil;
+                sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
+                if (sq->ts_buf) sq->ts_cap = nts;
+                else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
+            }
+            for (uint32_t i = 0; i < n; i++)
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
+                    rs_t s = {0}; s.cb = cb; s.sq = sq;
+                    replay(&s, si[i].pCommandBuffers[j]); cb = s.cb;
+                }
+            submit_segment(cb, sq, f, 1);
+            g_n_submit++;
+        }
         pthread_mutex_unlock(&g_qmu);
     }
     dm_gfx_leave();
@@ -3886,7 +4401,7 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
 static void *vk_lookup(const char *name) {
     static const hle_ent *sec; static unsigned long sz;
     if (!name || strncmp(name, "vk", 2)) return NULL;
-    if (!sec) sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &sz);
+    if (!sec) sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &sz);
     void *fn = NULL; size_t n = strlen(name);
     for (int pass = 0; pass < 2 && !fn; pass++) {
         size_t len = pass ? n - 3 : n;

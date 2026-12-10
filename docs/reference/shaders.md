@@ -1340,6 +1340,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ndsr_shaders` in `shader_split.py` scores up to 16 complete records at each start and takes the start with more pointers to NVN2 control sections. The two starts can leave different numbers of trailing bytes in a short pack; those partial records are excluded from the score, as from the subsequent record walk.
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md).
 
+### An NDVE file with two NDSR packs
+
+- **Symptom:** the menus' movie previews are black while their H.264 decodes at 60 fps; when a preview starts, `[RED] shader 108bc79f84256674 is not in the shader map` and `the dispatched program has no compute shader`.
+- **Cause:** `UI/cmn/rouleau/Ndve-Nvn2-Legacy-vid_seq4.dat` holds two NDSR packs. The `NDVE` header's `+8` is where the second starts, counted from the first (`0x3e000`), and `+0xc` is that second pack's length (`0x109000`); Ocarina of Time's file has one pack and `+8` is 0. `ndve_shaders` took `+0xc` as the length of a single pack, so it read only the first pack's 7 shaders, and the second pack's 2, which point past where it then looked for the networks, were never split. `108bc79f84256674` is the preview's YUV-to-RGB conversion (128×1×1 threads, 5,024 bytes of shared memory).
+- **Fix:** `ndve_shaders` in `shader_split.py` reads the first pack up to `+8` and the second from there for `+0xc` bytes, and walks the networks after it. The file now gives 33 shaders, the 31 split before and the second pack's 2 (`108bc79f84256674`, `c2fc2ddd604c25e7`).
+- **Check:** `dm/tools/tests/test_split_ndve.py` `test_two_packs`. Ocarina of Time's `Ndve-Nvn2-vid_seq5.dat.zs` gives the same 22 shaders, byte for byte, as before the change. On the game, the previews play.
+- **Found on:** Mario Kart 8 Deluxe's Switch 2 program (`0400152000022000`), 4.0.1.
+
 ### RAGE RPF6 archives and `rgxd` effects
 
 - **Symptom:** the NSP script's split finds no shaders in a RomFS made of `.rpf` files; after a first reader, `[RED]` lines name groups of files that could not be read.

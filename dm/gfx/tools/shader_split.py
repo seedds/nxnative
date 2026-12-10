@@ -407,13 +407,16 @@ def ndsr_shaders(d, label):
     return out
 
 def ndve_shaders(d, label):
-    """nn::ndve's movie enhancement file (Ocarina of Time's Movie/Ndve/Ndve-Nvn2-vid_seq5.dat.zs: the roulibr compute networks that upscale its AV1 movies). 'NDVE', +0xc u32 length of the NDSR pack,
+    """nn::ndve's movie enhancement file (Ocarina of Time's Movie/Ndve/Ndve-Nvn2-vid_seq5.dat.zs: the roulibr compute networks that upscale its AV1 movies). 'NDVE', +8 u32 offset of a second NDSR pack from the first (0: one pack), +0xc u32 length of the last NDSR pack,
     +0x14 u32 count, count 8-byte model records (a kind, a float scale), then the NDSR pack, whose offsets count from its own start, then the networks: their tables (u32 count, 1, u32 table
     length, u32, then per shader u32 control offset, control length, code length, 0) give the same shaders as the control sections themselves, each naming its own length (+0x30) and its code
     area's (+0x44), the code area right behind it. Without this file the movies' dispatches had no compute shader"""
     if len(d) < 0x18: return []
-    pack = 0x18 + 8 * struct.unpack_from('<I', d, 0x14)[0]; nets = pack + struct.unpack_from('<I', d, 0xc)[0]
-    return ndsr_shaders(d[pack:nets], label) + roulibr_networks(d, nets, label, 'NDVE')
+    # +8 is where a second NDSR pack starts, counted from the first, and +0xc is then that pack's length: 0 in Ocarina of Time's file, which has one; Mario Kart 8 Deluxe's Switch 2
+    # UI/cmn/rouleau/Ndve-Nvn2-Legacy-vid_seq4.dat has two, and its movie previews' YUV conversion (108bc79f84256674) is in the second. Read from the first alone, the menus' previews stayed black
+    pack = 0x18 + 8 * struct.unpack_from('<I', d, 0x14)[0]; second = pack + struct.unpack_from('<I', d, 8)[0]; nets = second + struct.unpack_from('<I', d, 0xc)[0]
+    out = ndsr_shaders(d[pack:second], label) if second > pack else []
+    return out + ndsr_shaders(d[second:nets], label if second == pack else f'{label}#NDSR{second:#x}') + roulibr_networks(d, nets, label, 'NDVE')
 
 def roulibr_networks(d, start, label, tag):
     """roulibr's compute networks from start on: each NVN2 control section names its own length (+0x30) and its code area's (+0x44), the code area right behind it"""

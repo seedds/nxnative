@@ -1,0 +1,43 @@
+# Game profile of Pokémon Scarlet's Switch 2 program (4.0.0). Plays on the Mac at 60 fps, with the New Uniform Set add-on
+# Format: see dm/games/README.md
+# The Switch 1 game is 0100A3D008C5C000; this program has its own build IDs (SDK 19.3.9 built for the Switch 2, Ounce, NVN2), so none of that profile's patches apply.
+# See README.md
+
+# ---- Identity ----
+title_id	0400A3D008C5C000
+program_id	0400A3D008C5C000
+
+# ---- App ----
+# "(Nintendo Switch 2)" tells it from the Switch 1 profile in profile listings and the Mac window title
+name	Pokémon Scarlet (Nintendo Switch 2)
+ipa	PokMonScarlet.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	4.0.0	main=e91d29b57c7d7cb6407ff46bdf44957f	sdk=dac74593b6e47b63a30113fdb936cea9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (C / libc), subsdk1 (C / libc), subsdk2 (NintendoSDK_movie)
+modules	main sdk
+romfs_marker	arc/data.trpfs
+zip_store	.bk2:.bnk:.pck:.trpfd:.trpfs:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/audio/=audio /arc/=arc /demo/=demo /system/=system /event/=event
+shader_note	Pokémon Scarlet shaders
+
+# ---- Rendering ----
+# the game calls nvnDeviceSetDepthMode with near = 0 at boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero

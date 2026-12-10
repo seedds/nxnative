@@ -3968,36 +3968,172 @@ static void split_submit(rs_t *s) {
     s->cb = [g_q commandBuffer];
 }
 
+// Empty submissions and small buffer-only transfers need no Metal command buffer when the queue is idle:
+// every VkBuffer is backed by MTLResourceStorageModeShared memory, so executing them under g_qmu preserves
+// exact submission order and visibility to subsequent GPU submissions without a GPU round-trip.
+enum { HOST_TRANSFER_LIMIT = 1024 * 1024 };
+static int host_buf_range(VkBuffer b, VkDeviceSize off, VkDeviceSize sz, uint8_t **ptr_out) {
+    if (!b || !b->mem) return 0;
+    id<MTLBuffer> mb = mem_buf(b->mem);
+    if (!mb) return 0;
+    VkDeviceSize base = b->off + off;
+    if (base < b->off || base > mb.length || sz > mb.length - base) return 0;
+    void *p = mb.contents;
+    if (!p && sz) return 0;
+    if (ptr_out) *ptr_out = (uint8_t *)p + base;
+    return 1;
+}
+static int host_scan_cb(VkCommandBuffer cb, int allow_buf, int *has_buf, uint64_t *bytes, int depth) {
+    if (!cb) return 1;
+    for (size_t o = 0; o < cb->n; o += ((const chdr *)(cb->buf + o))->size) {
+        const chdr *h = (const chdr *)(cb->buf + o);
+        const void *c = h + 1;
+        switch (h->op) {
+            case C_BARRIER: break;
+            case C_EXEC: {
+                if (depth >= 2) return 0;
+                const c_exec *x = c;
+                for (uint32_t i = 0; i < x->n; i++)
+                    if (!host_scan_cb(x->cb[i], allow_buf, has_buf, bytes, depth + 1)) return 0;
+                break;
+            }
+            case C_COPYB: {
+                if (!allow_buf) return 0;
+                const c_copyb *x = c;
+                if (!x->src || !x->src->mem || !x->dst || !x->dst->mem) return 0;
+                for (uint32_t i = 0; i < x->n; i++) {
+                    VkDeviceSize sz = x->r[i].size;
+                    if (sz > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                    if (!host_buf_range(x->src, x->r[i].srcOffset, sz, NULL) ||
+                        !host_buf_range(x->dst, x->r[i].dstOffset, sz, NULL)) return 0;
+                    *bytes += sz;
+                }
+                *has_buf = 1;
+                break;
+            }
+            case C_FILL: {
+                if (!allow_buf) return 0;
+                const c_fill *x = c;
+                if (!x->dst || !x->dst->mem || x->off > x->dst->size) return 0;
+                VkDeviceSize sz = x->size == VK_WHOLE_SIZE ? (x->dst->size - x->off) & ~(VkDeviceSize)3 : x->size;
+                if (((x->dst->off + x->off) & 3) || (sz & 3) || sz > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                if (!host_buf_range(x->dst, x->off, sz, NULL)) return 0;
+                *bytes += sz;
+                *has_buf = 1;
+                break;
+            }
+            case C_UPDATE: {
+                if (!allow_buf) return 0;
+                const c_update *x = c;
+                if (!x->dst || !x->dst->mem || x->size > HOST_TRANSFER_LIMIT - *bytes) return 0;
+                if (!host_buf_range(x->dst, x->off, x->size, NULL)) return 0;
+                *bytes += x->size;
+                *has_buf = 1;
+                break;
+            }
+            default: return 0;
+        }
+    }
+    return 1;
+}
+static void host_exec_cb(VkCommandBuffer cb, int depth) {
+    if (!cb) return;
+    for (size_t o = 0; o < cb->n; o += ((const chdr *)(cb->buf + o))->size) {
+        const chdr *h = (const chdr *)(cb->buf + o);
+        const void *c = h + 1;
+        switch (h->op) {
+            case C_BARRIER: break;
+            case C_EXEC: {
+                if (depth >= 2) break;
+                const c_exec *x = c;
+                for (uint32_t i = 0; i < x->n; i++) host_exec_cb(x->cb[i], depth + 1);
+                break;
+            }
+            case C_COPYB: {
+                const c_copyb *x = c;
+                for (uint32_t i = 0; i < x->n; i++) {
+                    uint8_t *sp = NULL, *dp = NULL;
+                    if (x->r[i].size && host_buf_range(x->src, x->r[i].srcOffset, x->r[i].size, &sp) &&
+                        host_buf_range(x->dst, x->r[i].dstOffset, x->r[i].size, &dp))
+                        memmove(dp, sp, x->r[i].size);
+                }
+                g_n_copy += x->n;
+                break;
+            }
+            case C_FILL: {
+                const c_fill *x = c;
+                VkDeviceSize sz = x->size == VK_WHOLE_SIZE ? (x->dst->size - x->off) & ~(VkDeviceSize)3 : x->size;
+                if (!sz) break;
+                uint8_t *dp = NULL;
+                if (host_buf_range(x->dst, x->off, sz, &dp)) {
+                    uint8_t b0 = x->data & 0xFF;
+                    if (x->data == b0 * 0x01010101u) memset(dp, b0, sz);
+                    else { uint32_t *w = (uint32_t *)dp; for (VkDeviceSize i = 0; i < sz / 4; i++) w[i] = x->data; }
+                }
+                g_n_copy++;
+                break;
+            }
+            case C_UPDATE: {
+                const c_update *x = c;
+                if (!x->size) break;
+                uint8_t *dp = NULL;
+                if (host_buf_range(x->dst, x->off, x->size, &dp)) memcpy(dp, x->data, x->size);
+                g_n_copy++;
+                break;
+            }
+            default: break;
+        }
+    }
+}
+static int try_host_submit(uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    int idle = atomic_load(&g_done) >= g_ev_val;
+    int has_buf = 0;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t j = 0; j < si[i].commandBufferCount; j++)
+            if (!host_scan_cb(si[i].pCommandBuffers[j], idle, &has_buf, &bytes, 0)) return 0;
+    if (has_buf) {
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t j = 0; j < si[i].commandBufferCount; j++)
+                host_exec_cb(si[i].pCommandBuffers[j], 0);
+    }
+    if (f) atomic_store(&f->val, g_ev_val);
+    g_n_submit++;
+    return 1;
+}
+
 VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
     (void)q; dm_gfx_enter();   // blocks while the app is in the background (iOS allows no GPU work there)
     @autoreleasepool {
         conv_sync();
         pthread_mutex_lock(&g_qmu);
-        id<MTLCommandBuffer> cb = [g_q commandBuffer];
-        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
-        for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
-        if (sq->cap) {
-            sq->cap += nsplit;
-            sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
-        }
-        if (nts && g_ts_ok) {
-            MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
-            csd.counterSet = g_ts_set;
-            csd.storageMode = MTLStorageModeShared;
-            csd.sampleCount = nts;
-            NSError *cerr = nil;
-            sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
-            if (sq->ts_buf) sq->ts_cap = nts;
-            else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
-        }
-        for (uint32_t i = 0; i < n; i++)
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
-                rs_t s = {0}; s.cb = cb; s.sq = sq;
-                replay(&s, si[i].pCommandBuffers[j]); cb = s.cb;
+        if (!try_host_submit(n, si, f)) {
+            id<MTLCommandBuffer> cb = [g_q commandBuffer];
+            subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
+            for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
+            if (sq->cap) {
+                sq->cap += nsplit;
+                sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
             }
-        submit_segment(cb, sq, f, 1);
-        g_n_submit++;
+            if (nts && g_ts_ok) {
+                MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
+                csd.counterSet = g_ts_set;
+                csd.storageMode = MTLStorageModeShared;
+                csd.sampleCount = nts;
+                NSError *cerr = nil;
+                sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
+                if (sq->ts_buf) sq->ts_cap = nts;
+                else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
+            }
+            for (uint32_t i = 0; i < n; i++)
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
+                    rs_t s = {0}; s.cb = cb; s.sq = sq;
+                    replay(&s, si[i].pCommandBuffers[j]); cb = s.cb;
+                }
+            submit_segment(cb, sq, f, 1);
+            g_n_submit++;
+        }
         pthread_mutex_unlock(&g_qmu);
     }
     dm_gfx_leave();

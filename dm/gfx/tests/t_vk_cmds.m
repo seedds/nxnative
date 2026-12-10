@@ -938,6 +938,133 @@ int main(void) {
               (unsigned long long)rpt[0], (unsigned long long)rpt[1]);
         download(target, 4, 4, px);
         CHECK(all_near(px, 16, 255, 128, 0, 255), "render pass with inner timestamps still draws expected colour (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+
+        // ---- Host-side fast path for empty submits and idle buffer-only transfers ----
+        // 1. Empty submits (n == 0 and barrier-only command buffer) need no Metal command buffer.
+        h_vkQueueWaitIdle(queue);
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence ef = NULL; h_vkCreateFence(dev, &fci, NULL, &ef);
+        uint64_t ev0 = g_ev_val, sub0 = g_n_submit, copy0 = g_n_copy;
+        CHECK(h_vkQueueSubmit(queue, 0, NULL, ef) == VK_SUCCESS, "zero-info submit succeeds");
+        CHECK(g_ev_val == ev0 && g_n_submit == sub0 + 1, "zero-info submit skips Metal command buffer and counts as a submit");
+        CHECK(h_vkGetFenceStatus(dev, ef) == VK_SUCCESS && h_vkWaitForFences(dev, 1, &ef, VK_TRUE, 0) == VK_SUCCESS,
+              "zero-info submit signals its fence immediately when queue is idle");
+
+        h_vkResetFences(dev, 1, &ef);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT};
+        h_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkMemoryBarrier2 mb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT};
+        VkDependencyInfo dep2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb2};
+        h_vkCmdPipelineBarrier2(cb, &dep2);
+        h_vkEndCommandBuffer(cb);
+        VkSubmitInfo esi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        CHECK(h_vkQueueSubmit(queue, 1, &esi, ef) == VK_SUCCESS, "barrier-only submit succeeds");
+        CHECK(g_ev_val == ev0 && g_n_submit == sub0 + 2 && h_vkGetFenceStatus(dev, ef) == VK_SUCCESS,
+              "barrier-only submit skips Metal command buffer and signals its fence immediately when idle");
+
+        // 2. Idle buffer-only transfers (copy, overlapping copy, fill, update, secondary) run on the host and are visible to the next GPU draw.
+        VkBuffer hsrc = new_buf(64, 0), hdst = new_buf(64, 0xCC);
+        for (int i = 0; i < 64; i++) bytes(hsrc)[i] = (uint8_t)(0x40 + i);
+        VkCommandBuffer hsec = new_cb(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+        uint8_t up_bytes[8] = {0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98};
+        h_vkCmdUpdateBuffer(hsec, hdst, 48, sizeof up_bytes, up_bytes);
+        h_vkEndCommandBuffer(hsec);
+
+        h_vkResetFences(dev, 1, &ef);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkBufferCopy regs[3] = {{0, 0, 16}, {16, 16, 0}, {32, 16, 16}};
+        h_vkCmdCopyBuffer(cb, hsrc, hdst, 3, regs);
+        VkBufferCopy overlap = {4, 8, 12};   // overlapping self-copy tests memmove semantics
+        h_vkCmdCopyBuffer(cb, hdst, hdst, 1, &overlap);
+        h_vkCmdFillBuffer(cb, hdst, 32, 16, 0x11223344u);
+        h_vkCmdExecuteCommands(cb, 1, &hsec);
+        h_vkEndCommandBuffer(cb);
+        VkSubmitInfo hsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        ev0 = g_ev_val; copy0 = g_n_copy;
+        CHECK(h_vkQueueSubmit(queue, 1, &hsi, ef) == VK_SUCCESS, "idle buffer-only submit succeeds");
+        CHECK(g_ev_val == ev0 && g_n_copy == copy0 + 6 && h_vkGetFenceStatus(dev, ef) == VK_SUCCESS,
+              "idle buffer-only submit runs without a Metal command buffer and counts every copy (ev %llu==%llu, copies +%llu)",
+              (unsigned long long)g_ev_val, (unsigned long long)ev0, (unsigned long long)(g_n_copy - copy0));
+        uint8_t *hb = bytes(hdst);
+        int hok = 1;
+        for (int i = 0; i < 8; i++) hok &= hb[i] == (uint8_t)(0x40 + i);
+        for (int i = 0; i < 12; i++) hok &= hb[8 + i] == (uint8_t)(0x44 + i);
+        for (int i = 20; i < 32; i++) hok &= hb[i] == (uint8_t)(0x40 + 32 + (i - 16));
+        for (int i = 32; i < 48; i++) hok &= hb[i] == (uint8_t[]){0x44, 0x33, 0x22, 0x11}[i & 3];
+        for (int i = 0; i < 8; i++) hok &= hb[48 + i] == up_bytes[i];
+        for (int i = 56; i < 64; i++) hok &= hb[i] == 0xCC;
+        CHECK(hok, "idle host-side copy, overlapping self-copy, fill and secondary update land exact bytes");
+
+        // GPU visibility: stage indirect draw args through host-side vkCmdCopyBuffer, then draw on the GPU.
+        VkBuffer arg_src = new_buf(16, 0), arg_dst = new_buf(16, 0);
+        VkDrawIndirectCommand idraw = {.vertexCount = 3, .instanceCount = 1, .firstVertex = 0, .firstInstance = 0};
+        memcpy(bytes(arg_src), &idraw, sizeof idraw);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkBufferCopy arg_cp = {0, 0, sizeof idraw};
+        h_vkCmdCopyBuffer(cb, arg_src, arg_dst, 1, &arg_cp);
+        h_vkEndCommandBuffer(cb);
+        VkSubmitInfo asi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        ev0 = g_ev_val;
+        h_vkQueueSubmit(queue, 1, &asi, VK_NULL_HANDLE);
+        CHECK(g_ev_val == ev0, "indirect-arg staging copy took the host fast path");
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        begin_pass(cb, crp, cfb, 4, 4, VK_SUBPASS_CONTENTS_INLINE);
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, good);
+        h_vkCmdDrawIndirect(cb, arg_dst, 0, 1, sizeof idraw);
+        h_vkCmdEndRenderPass(cb);
+        run(cb);
+        download(target, 4, 4, px);
+        CHECK(all_near(px, 16, 255, 128, 0, 255), "GPU indirect draw observes bytes written by the preceding host-side copy");
+
+        // 3. Size-cap fallback: copies above HOST_TRANSFER_LIMIT still execute on the GPU.
+        h_vkQueueWaitIdle(queue);
+        VkDeviceSize over_sz = (VkDeviceSize)HOST_TRANSFER_LIMIT + 256;
+        memset(mem_buf(big_ma).contents, 0x5B, over_sz);
+        memset(mem_buf(big_mb).contents, 0x00, over_sz);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkBufferCopy over_cp = {0, 0, over_sz};
+        h_vkCmdCopyBuffer(cb, big_a, big_b, 1, &over_cp);
+        h_vkEndCommandBuffer(cb);
+        VkSubmitInfo osi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        ev0 = g_ev_val;
+        h_vkQueueSubmit(queue, 1, &osi, VK_NULL_HANDLE);
+        CHECK(g_ev_val == ev0 + 1, "copy above HOST_TRANSFER_LIMIT falls back to Metal GPU blit");
+        h_vkQueueWaitIdle(queue);
+        const uint8_t *mb_ptr = (const uint8_t *)mem_buf(big_mb).contents;
+        CHECK(mb_ptr[0] == 0x5B && mb_ptr[over_sz - 1] == 0x5B, "GPU fallback copy above HOST_TRANSFER_LIMIT copied full range");
+
+        // 4. Busy-queue RAW hazard and empty-submit fence ordering: when GPU work is in flight, small buffer copies
+        // stay on Metal in submission order and an empty submit's fence waits for prior GPU work.
+        VkBuffer out_small = new_buf(16, 0x11);
+        memset(mem_buf(big_mb).contents, 0x22, 64);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        for (int rep = 0; rep < 6; rep++) {
+            h_vkCmdFillBuffer(cb, big_a, 0, big_sz, rep == 5 ? 0xCAFEBABEu : 0x10203040u + (uint32_t)rep);
+            h_vkCmdCopyBuffer(cb, big_a, big_b, 1, &full_big);
+        }
+        h_vkEndCommandBuffer(cb);
+        VkSubmitInfo bsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        h_vkQueueSubmit(queue, 1, &bsi, VK_NULL_HANDLE);
+        int was_busy = atomic_load(&g_done) < g_ev_val;
+        VkCommandBuffer rcb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkBufferCopy tail_cp = {big_sz - 16, 0, 16};
+        h_vkCmdCopyBuffer(rcb, big_b, out_small, 1, &tail_cp);
+        h_vkEndCommandBuffer(rcb);
+        VkSubmitInfo rsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &rcb};
+        ev0 = g_ev_val;
+        h_vkQueueSubmit(queue, 1, &rsi, VK_NULL_HANDLE);
+        if (was_busy) CHECK(g_ev_val == ev0 + 1, "small buffer copy while GPU is in flight falls back to Metal to preserve RAW ordering");
+        h_vkResetFences(dev, 1, &ef);
+        uint64_t ev_before_empty = g_ev_val;
+        CHECK(h_vkQueueSubmit(queue, 0, NULL, ef) == VK_SUCCESS, "empty submit with fence while GPU is busy succeeds");
+        CHECK(g_ev_val == ev_before_empty, "empty submit while GPU is busy still emits no Metal command buffer");
+        CHECK(h_vkWaitForFences(dev, 1, &ef, VK_TRUE, 5000000000ull) == VK_SUCCESS, "empty submit fence completes once prior GPU work finishes");
+        const uint32_t *out_w = (const uint32_t *)bytes(out_small);
+        CHECK(out_w[0] == 0xCAFEBABEu && out_w[3] == 0xCAFEBABEu,
+              "in-flight GPU write followed by small buffer copy preserves exact submission order (got %#x)", out_w[0]);
+
+        h_vkDestroyFence(dev, ef, NULL);
         h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
         h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
     }

@@ -17,6 +17,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md) — opening and training pitch tested with the Mac development build
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps

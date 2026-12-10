@@ -1,0 +1,6 @@
+# Minecraft (Vulkan) on the Apple TV 4K, 1st generation (A10X). tvOS refuses the profile's 5 GB guest reservation: a 4.25 GB alias region fits, 3 GB runs out in a world
+DM_ALIAS_SIZE=0x110000000
+# Less than 2 GB is often free on a 32 GB Apple TV; the guest memory files then stop the game. 256 MB floor (512 MB stopped a world with 1.2 GB free); a truly full disk crashes the game instead
+DM_GUEST_FILE_MIN_FREE=0x10000000
+# LAN play: the game's LAN sockets and peer discovery on Wi-Fi (off by default; tvOS asks for local network access at the first start). On Ethernet, list the other players with --env DM_LAN_PEERS=a.b.c.d
+DM_NETWORK=lan

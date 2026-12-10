@@ -33379,8 +33379,65 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     return g_snap[k].serial;
 }
 // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
+// A GPU without Metal 4 (the A12 of an Apple TV 4K, 2nd generation; A13 and older iPhones): the Metal 4 present path cannot start, but the Vulkan and GL layers draw on classic queues
+// of their own. Each present is drawn here into the window layer's next drawable on the classic queue, after the producer's event, scaled to fit with black bars. The ticket completes
+// when that command buffer does, so the producer reuses its image only after the draw read it. No display link, frame snapshots, HDR or frame generation: nextDrawable paces at the screen's rate
+static id<MTLRenderPipelineState> g_cp_pso[2]; static id<MTLRenderPipelineState> cp_pipeline(int srgb) {
+    if (g_cp_pso[srgb]) return g_cp_pso[srgb];
+    static id<MTLLibrary> lib; NSError *e = nil;
+    if (!lib) lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float2 uv; };\n"
+        "vertex V cp_v(uint i [[vertex_id]], constant float4 &r [[buffer(0)]]) { float2 q = float2((i << 1) & 2, i & 2); V o; o.p = float4(q.x * 2 - 1, 1 - q.y * 2, 0, 1); o.uv = r.xy + q * r.zw; return o; }\n"
+        "fragment float4 cp_f(V i [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::linear, address::clamp_to_edge); return float4(t.sample(s, i.uv).rgb, 1); }\n" options:nil error:&e];
+    if (!lib) { MLOG("[RED] classic present: shader library: %s", e.localizedDescription.UTF8String); return nil; }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"cp_v"]; d.fragmentFunction = [lib newFunctionWithName:@"cp_f"];
+    d.colorAttachments[0].pixelFormat = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+    g_cp_pso[srgb] = [g_dev newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!g_cp_pso[srgb]) MLOG("[RED] classic present: pipeline: %s", e.localizedDescription.UTF8String);
+    return g_cp_pso[srgb];
+}
+static int cp_srgb(MTLPixelFormat f) {
+    switch (f) { case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC7_RGBAUnorm_sRGB: return 1; default: return 0; }
+}
+static uint64_t classic_present(const tex_t *t, const int crop[4], uint64_t ev_val, unsigned flags) { @autoreleasepool {
+    id<MTLTexture> src = tex_made(t);
+    CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+    if (!src || !layer) return 0;
+    int srgb = cp_srgb(src.pixelFormat);
+    id<MTLRenderPipelineState> pso = cp_pipeline(srgb); if (!pso) return 0;
+    static int nlog; if (!nlog++) MLOG("classic present: no Metal 4 on %s, presents drawn on the classic queue (%lux%lu %s)", g_dev.name.UTF8String, (unsigned long)src.width, (unsigned long)src.height, srgb ? "sRGB" : "linear");
+    MTLPixelFormat want = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+    if (layer.device != g_dev) layer.device = g_dev;
+    if (layer.pixelFormat != want) layer.pixelFormat = want;
+    layer.framebufferOnly = YES;
+    CGSize sz = layer.bounds.size; CGFloat sc = layer.contentsScale > 0 ? layer.contentsScale : 1;
+    CGSize ds = CGSizeMake(floor(sz.width * sc), floor(sz.height * sc));
+    if (ds.width < 1 || ds.height < 1) ds = CGSizeMake(src.width, src.height);
+    if (!CGSizeEqualToSize(layer.drawableSize, ds)) layer.drawableSize = ds;
+    id<CAMetalDrawable> dr = [layer nextDrawable]; if (!dr) return 0;
+    float cx = 0, cy = 0, cw = (float)src.width, ch = (float)src.height;
+    if (crop) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
+    float r[4] = {cx / src.width, cy / src.height, cw / src.width, ch / src.height};
+    if (flags & PRESENT_ORIGIN_LL) { r[1] += r[3]; r[3] = -r[3]; }
+    double W = dr.texture.width, H = dr.texture.height, k = fmin(W / cw, H / ch), vw = floor(cw * k), vh = floor(ch * k);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; cb.label = @"classic present";
+    if (g_ext_ev && ev_val) [cb encodeWaitForEvent:g_ext_ev value:ev_val];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dr.texture; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setViewport:(MTLViewport){floor((W - vw) / 2), floor((H - vh) / 2), vw, vh, 0, 1}];
+    [enc setRenderPipelineState:pso]; [enc setVertexBytes:r length:sizeof r atIndex:0]; [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
+    [cb presentDrawable:dr];
+    pthread_mutex_lock(&g_pq_mu); uint64_t tk = ++g_pq_in; pthread_mutex_unlock(&g_pq_mu);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; pthread_mutex_lock(&g_pq_mu); if (g_pq_done < tk) g_pq_done = tk; g_pq_read = g_pq_done; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }];
+    [cb commit];
+    return tk;
+} }
 static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
+    if (g_classic && t && t->serial && !atomic_load(&g_present_discard) && !atomic_load(&g_present_suspended)) return classic_present(t, crop, ev_val, flags);
     if (!t || !t->serial || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;
     // Resolve the concrete Metal texture here rather than lazily on the display thread:
     // - A texture whose content comes from its storage is uploaded on the submit thread (Bastion WriteTexels, unwritten Smash window textures), and flushed before the present reads it.

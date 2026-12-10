@@ -17,7 +17,9 @@
 //   Shaking the phone shakes the controller (DM_BTN_SHAKE: its six-axis sensor, hle_hid.c), whichever controls are in use; see "Shaking the phone" below.
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
+#if !TARGET_OS_TV
 #import <CoreMotion/CoreMotion.h>
+#endif
 #import <CoreText/CoreText.h>
 #include <pthread.h>
 #include "dm.h"
@@ -123,6 +125,10 @@ static void kbd_reset(void) {
     if (had) publish();
 }
 
+#if TARGET_OS_TV   // No accelerometer and no gyro in an Apple TV: motion comes from the physical controller
+static void motion_start(void) {}
+static void phone_motion_start(UIView *body) { (void)body; }
+#else
 // ---- Shaking the phone ----
 // The accelerometer at 60 Hz (no gyroscope, no permission prompt): gravity is followed by a slow low-pass (about 0.8 s), and a sample whose acceleration beyond it exceeds DM_SHAKE_G
 // (1.5 G by default; Documents/env.txt overrides) is a hit. The controller is shaken until 120 ms after the last hit: a flick is one shake (the host finishes it as a whole cycle)
@@ -186,6 +192,7 @@ static void phone_motion_start(UIView *body) {
     }];
 }
 
+#endif
 // ---- Layout constants (in u; x measured from the outer edge, the right half mirrors) ----
 static const CGFloat
     K_ZL_X = 44, K_ZL_Y = 40, K_ZL_R = 26,          // ZL / ZR: centre from the outer edge and the top, radius
@@ -259,7 +266,13 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     NSTimeInterval _menuRevealedAt;                // timestamp of the touch event that revealed an auto-hidden gear: that touch does not open it
     CGPoint _menuPosition;                         // saved fractions [0, 1] of the safe travel area, independent of drag preview
     BOOL _menuMoved;
+    CAShapeLayer *_swap; CATextLayer *_swapLabel; BOOL _swapHeld;
+#if !TARGET_OS_TV
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
+#else
+    CGPoint _tvCursor;
+    BOOL _tvSelectDown;
+#endif
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _tap;                                     // Tap mode (no controls, every touch to the game)
@@ -313,12 +326,17 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
             [(UIView *)environment setNeedsLayout];
         }];
-        self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+#if !TARGET_OS_TV
+        self.multipleTouchEnabled = YES;
+#endif
+        self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+#if !TARGET_OS_TV
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [_touchFeedback prepare];
         }
+#endif
         _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable];
         _textEditing = [NSHashTable weakObjectsHashTable];
         static dispatch_once_t once;
@@ -352,7 +370,9 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [self loadCustomPrefs];
         _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenu:)];
+#if !TARGET_OS_TV
         pan.maximumNumberOfTouches = 1;
+#endif
         [_menu addGestureRecognizer:pan];
         __weak DmGamepad *weakSelf = self;
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf showMenu]; }] forControlEvents:UIControlEventTouchDown];
@@ -543,8 +563,12 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
 - (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
 - (void)setTouchFeedback:(BOOL)on {
+#if !TARGET_OS_TV   // no touch screen on a TV
     if (!on) { _touchFeedback = nil; return; }
     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
+#else
+    (void)on;
+#endif
 }
 
 // ---- Layout (points; computed inside the safe area) ----
@@ -751,7 +775,9 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
     if (pressed || (gripping & ~_hapticSticks)) {
+#if !TARGET_OS_TV
         [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
+#endif
     }
     _hapticSticks = gripping;
     _faceBits = face; _dpadBits = dpad; _btnBits = btn;
@@ -775,10 +801,24 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     dm_touch_set(t, n);
 }
 - (BOOL)gameBegin:(UITouch *)t {
+#if TARGET_OS_TV
+    if (t.type == UITouchTypeIndirect) {
+        CGRect b = _layout.game;
+        if (b.size.width > 0 && b.size.height > 0) _tvCursor = dm_game_touch_point(b, [t locationInView:self]);
+        return NO;
+    }
+#endif
     if (!dm_game_touch_begins(_layout, [t locationInView:self])) return NO;
     for (int i = 0; i < 16; i++) if (!_game[i]) { _game[i] = t; [_owner setObject:@(C_GAME | (uint64_t)i << 8) forKey:t]; return YES; }
     return NO;
 }
+#if TARGET_OS_TV
+- (void)pushTvSelect {
+    dm_touch t = {0, (float)_tvCursor.x, (float)_tvCursor.y};
+    dm_touch_set(&t, 1);
+}
+- (void)tvSelect:(BOOL)down { _tvSelectDown = down; if (down) [self pushTvSelect]; else dm_touch_set(NULL, 0); }
+#endif
 // While an offline HTML page is shown over the picture (web_apple.m front_web_touch), a touch no control would take goes to the page instead of the game's touch screen:
 // the gamepad lets it through. The same tests as touchesBegan
 int front_web_touch(void);
@@ -826,6 +866,14 @@ int front_web_touch(void);
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     BOOL game = NO;
     for (UITouch *t in ts) {
+#if TARGET_OS_TV
+        if (t.type == UITouchTypeIndirect) {
+            CGRect b = _layout.game;
+            if (b.size.width > 0 && b.size.height > 0) _tvCursor = dm_game_touch_point(b, [t locationInView:self]);
+            if (_tvSelectDown) [self pushTvSelect];
+            continue;
+        }
+#endif
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
         else if (c == C_STICK) { _stickNow[v >> 8] = p;
@@ -882,7 +930,9 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+#if !TARGET_OS_TV
     UIWindowScene *ws = self.window.windowScene; if (ws) atomic_store(&g_iface_orient, (int)ws.effectiveGeometry.interfaceOrientation);
+#endif
     CGFloat u = self.u;
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     CGFloat scale = MAX(self.traitCollection.displayScale, 1);
@@ -1429,3 +1479,6 @@ void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
+#if TARGET_OS_TV
+void dm_tv_select(bool down) { [g_view tvSelect:down]; }
+#endif

@@ -1483,6 +1483,12 @@ static Result ldn_reject(ldn_ctx *ctx, uint32_t ipv4_h) {
 HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: offline cut; ldn_mitm LAN protocol under DM_NETWORK=lan", Result, h_ldn_Init, void) {
     return ldn_init(&g_ldn);
 }
+// SDK 20+ games (Minecraft 1.26) call SetProtocol to pick the local-wireless protocol (Switch 1 / Switch 2). Not hooked, the SDK's own code ran with no ldn service
+// session and crashed at a null load (sdk+0x55eaf0 in Minecraft 1.26.62, CRASH sig=11 addr=0, on entering LAN play). The ldn_mitm LAN transport carries one protocol, so any choice is accepted
+HLE_FORCE("_ZN2nn3ldn11SetProtocolENS0_8ProtocolE", "local wireless protocol choice: accepted (the LAN transport has one)", Result, h_ldn_SetProtocol, int protocol) {
+    (void)protocol;
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn3ldn8FinalizeEv", "local wireless: closes active AP/station sessions", void, h_ldn_Fini, void) {
     ldn_fini(&g_ldn);
 }

@@ -23,6 +23,7 @@
 #   program 0's being GAME / PATCHED / ROMFS / MSL_IOS / GFXAPI (the app's name, version, icon and identity are its). Each program's modules go in sections tagged p<N> (gen_embed.py --tag),
 #   its tables and launcher settings in dm/p<N>/, its RomFS and offline HTML pages in p<N>/, its shader libraries in msl/p<N>/, and the host is built over a table of their profiles
 #   (game.py header_multi, the first program's profile lists them); main.m picks the program the last oe::ExecuteProgram recorded (Documents/program.bin). With --prepare-xcode the project's build phase copies them so (stage_resources.sh)
+#   DM_TVOS=1 prepares the Apple TV project (project_tv.yml, with --prepare-xcode): DM_ICON becomes its layered icon and top shelf image (tools/tv_icon.swift). The Metal libraries stay iOS ones, which tvOS 27 loads, so the shader chain is unchanged
 set -u
 # Both output modes change directories before copying the caller's entitlements.
 case ${DM_ENTITLEMENTS-} in
@@ -78,7 +79,8 @@ if [ "$PREPARE_XCODE" = YES ]; then
   [ "$IOS" != "$IOS_SOURCE" ] || die "the per-game Xcode project must be outside dm/ios"
   # Source links follow repository edits; generated files and build products belong to this game only. Linked again each time: a project prepared from another checkout (a removed worktree) follows this one
   for item in Sources tools; do ln -sfn "$IOS_SOURCE/$item" "$IOS/$item" || die "link $item"; done
-  cp "$IOS_SOURCE/project.yml" "$IOS/project.yml" || die "copy project template"
+  if [ "${DM_TVOS:-0}" = 1 ]; then ln -sfn "$IOS_SOURCE/SourcesTV" "$IOS/SourcesTV" || die "link SourcesTV"; cp "$IOS_SOURCE/project_tv.yml" "$IOS/project.yml" || die "copy tvOS project template"
+  else cp "$IOS_SOURCE/project.yml" "$IOS/project.yml" || die "copy project template"; fi
   cd "$IOS" || die "cd $IOS"
   DM_SCHEME_NAME="$(echo "$DM_DISPLAY_NAME" | tr '/:' '__') ($GAME)"   # the scheme file is named after it
 
@@ -135,6 +137,7 @@ t "app: $DM_DISPLAY_NAME $DM_APP_VERSION ($DM_BUNDLE_ID), language $DM_LANG$([ $
 t "generate Gen/ (host sources, embedded modules, tables)"
 rm -rf Gen && mkdir -p Gen/dm || die "mkdir Gen"
 "${DM_PYTHON:-python3}" tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
+if [ "${DM_TVOS:-0}" = 1 ]; then sed -i '' 's/ -framework IOKit//' Gen/dm.xcconfig || die "tvOS frameworks"; fi   # the tvOS SDK has no IOKit
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (the host is built over a table of the programs' profiles: the first program's profile lists them, game.py header_multi)
   F=; : > Gen/embed.S
   while IFS= read -r row; do prog_set "$row"
@@ -226,7 +229,12 @@ mkdir -p Gen/dm/font && "${FONT_PY:-${DM_PYTHON:-python3}}" "$DM/tools/make_shar
 # The catalog is always created (the project always lists it, see project.yml); without an icon it stays empty and DM_APPICON is not set
 ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
-if [ -f "$ICON" ]; then
+if [ -f "$ICON" ] && [ "${DM_TVOS:-0}" = 1 ]; then
+  TV_ICON_ARGS=(); [ -n "${DM_ICON_BG:-}" ] && TV_ICON_ARGS+=(--bg "$DM_ICON_BG"); [ -n "${DM_SHELF:-}" ] && TV_ICON_ARGS+=(--shelf "$DM_SHELF")   # DM_ICON_BG: the icon's back layer (image or #RRGGBB); DM_SHELF: the Top Shelf image
+  xcrun swift "$IOS_SOURCE/tools/tv_icon.swift" "$ICON" Gen/Assets.xcassets ${TV_ICON_ARGS[@]+"${TV_ICON_ARGS[@]}"} || die "tv_icon.swift: cannot make the Apple TV icon from $ICON"
+  echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
+  t "Apple TV icon and top shelf image: $ICON"
+elif [ -f "$ICON" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
   # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked.
   # Cut a non-square image (such as box art passed as a fallback icon for a dump) to its centre square before scaling: sips -z alone stretches it, and sips applies -z before -c in one call.
@@ -244,6 +252,9 @@ else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
 # The unsigned IPA carries the same request in its executable's ad-hoc signature below; the install tool replaces that signature.
 if [ "$PREPARE_XCODE" = YES ] && [ -n "${DM_ENTITLEMENTS-default}" ]; then
   if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" Gen/DmIOS.entitlements || die "copy DM_ENTITLEMENTS"
+  elif [ "${DM_TVOS:-0}" = 1 ]; then   # tvOS: Xcode drops Increased Memory Limit (the limit stays about 2 GB on an Apple TV 4K, 1st generation) but keeps Extended Virtual Addressing when the app ID has it
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/><key>com.apple.developer.kernel.extended-virtual-addressing</key><true/></dict></plist>' > Gen/DmIOS.entitlements || die "entitlements"
   else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
     '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > Gen/DmIOS.entitlements || die "entitlements"; fi
   echo "CODE_SIGN_ENTITLEMENTS = Gen/DmIOS.entitlements" >> Gen/dm.xcconfig
@@ -251,7 +262,11 @@ if [ "$PREPARE_XCODE" = YES ] && [ -n "${DM_ENTITLEMENTS-default}" ]; then
 fi
 # DM_COPY_ROMFS=NO also for the prepared project: its Copy game resources phase (stage_resources.sh) then leaves the game files out and writes the image's identity; Gen/dm.xcconfig is made again by every run
 [ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
-xcodegen generate -q > /dev/null || die "xcodegen"
+# xcodegen 2.46 globs a source's excludes under the project's absolute path without escaping it, so in a folder whose name has [ ] * ? { } (an NSP folder "… [NSP]") they match nothing
+# and the Apple TV project compiles Launcher.swift and SaveSync.m, which tvOS lacks: generate through a link with a plain name (the project's paths are relative, so nothing keeps the link)
+XG=$(mktemp -d "${TMPDIR:-/tmp}/dm_xcodegen.XXXXXX") && ln -s "$IOS" "$XG/p" || die "xcodegen link"
+xcodegen generate -q --spec "$XG/p/project.yml" --project "$XG/p" > /dev/null; XG_RC=$?
+rm -f "$XG/p"; rmdir "$XG"; [ "$XG_RC" = 0 ] || die "xcodegen"
 plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
 PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
 if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then

@@ -35,7 +35,8 @@ class ResidencyNaming(unittest.TestCase):
         self.assertEqual([h for h in found if h not in allowed], [])
 
     def test_classic_command_buffers_come_from_cl_cb(self):
-        found = hits(r'\[\s*g_q\s+commandBuffer\s*\]')
+        # classic_present (GPUs without Metal 4, such as the Apple TV 4K's A10X: docs/tvos.md) draws the frame to the screen with no residency sets to name: such a GPU has none
+        found = [h for h in hits(r'\[\s*g_q\s+commandBuffer\s*\]') if 'cb.label = @"classic present"' not in h[2]]
         self.assertEqual([h[0] for h in found], ['nvn_mtl.m'], found)
         self.assertIn('static id<MTLCommandBuffer> cl_cb(void)', found[0][2])
 

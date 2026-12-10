@@ -1227,6 +1227,7 @@ HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3
     if (save_app_self(app) == DM_GAME_PROGRAM_ID) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
+__attribute__((weak)) void front_save_seed(const char *save_dir) { (void)save_dir; }   // TVSaves.m copies the files bundled for the save (dm/save-files) into it after save sync
 const char *dm_save_title(void) { return DM_GAME_ID; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
 HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each registered account has its own host save transaction", Result, h_fs_MountSave, const char *name, const void *uid) { dm_thread_service_request();
     // NULL is the host's internal primary/device-save route, not a guest UID.
@@ -1241,10 +1242,11 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each regis
     if (lr != SS_LOCK_OK) { LOG("[RED] fs mount save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
     Result sr = save_sync_or_stop(dd, user);   // sync this user's save before cloning its work directory
     if (sr != RES_OK) return sr;
+    front_save_seed(dd);
     return mount_save_ex(name, dd, 0, 1, user);
 }
-// Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
-// has one player, so it is the host save directory with its transaction, as the account save. Its size and extension follow the account save's.
+// Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all), so it is
+// the host save directory with its transaction, as the account save, whoever plays (hle_account.c). Its size and extension follow the account save's.
 // A game that mounts both is given two saves, as on Horizon: the device save is <DM_SAVE>_device, a transaction of its own. Mario Kart 8 Deluxe mounts CommonSave (device) and then
 // UserSave (account, main+0x8b0c84), and at boot its save manager deletes CommonSave:/userdata.dat (main+0x8b1910, through its file device's DeleteFile); in one shared directory that
 // was UserSave's own userdata.dat, so every boot started a new save. Decided by main's imports: of the games on hand only this one imports both, and ACNH's islands stay where they are

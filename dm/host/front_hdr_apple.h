@@ -14,7 +14,9 @@ static inline void front_hdr_layer_apply(CAMetalLayer *layer, int hdr) {
     if (!layer) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+#if !TARGET_OS_TV   // tvOS has no EDR switch on the layer
     layer.wantsExtendedDynamicRangeContent = hdr != 0;
+#endif
     layer.pixelFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(hdr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
     layer.colorspace = cs;

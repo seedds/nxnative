@@ -193,6 +193,11 @@ int dm_sdk_modules(module_t **out, int max) {
 // SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
 // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
+// A game whose only save is the device save: one save for the console, whoever plays (Animal Crossing: New Horizons, its island)
+int dm_console_save_only(void) { return dm_game_imports("_ZN2nn2fs19MountDeviceSaveData") && !dm_game_imports("_ZN2nn2fs13MountSaveData"); }
+
+// SDK major version, from the version string the SDK's libraries keep in the sdk module's read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_).
+// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no sdk module or no version string
 int dm_sdk_major(void) {
     static int major = -1;
     if (major >= 0) return major;

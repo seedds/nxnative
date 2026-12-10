@@ -211,6 +211,7 @@ typedef struct {
 } shinfo;
 enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_COUNT };
 static int compute_encoder_stage(int st) { return st == ST_COMP || st == ST_TESS_VERT || st == ST_TESS_CTRL; }
+static int cube_array_ok(void) { static int ok = -1; if (ok < 0) { ok = [g_dev supportsFamily:MTLGPUFamilyApple4] || [g_dev supportsFamily:MTLGPUFamilyMac2]; if (!ok) LOG("[vk] [RED] the GPU %s has no cube-array textures (Apple3): cube arrays are made as 2D arrays", g_dev.name.UTF8String); } return ok; }
 static int is_arg(char k) { return k && strchr("UBTS", k); }
 static shinfo *g_sh; static int g_nsh;
 static id<MTLLibrary> g_lib;
@@ -1092,6 +1093,7 @@ VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAl
         // Vulkan's 1D image allows (Hades draws into a 512x1 colour target), and vk_shaders.py translates 1D images as texture2d (spirv-cross --msl-texture-1d-as-2d)
         if (ci->imageType == VK_IMAGE_TYPE_3D) td.textureType = MTLTextureType3D;
         else if (samples > 1) td.textureType = layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+        else if (cube && layers > 6 && !cube_array_ok()) { cube = 0; td.textureType = MTLTextureType2DArray; }   // Apple3 (A10X, Apple TV 4K 1st generation): no cube arrays; its faces as a 2D array, cube views of 6 of them still work
         else if (cube) td.textureType = layers > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
         else td.textureType = layers > 1 ? MTLTextureType2DArray : MTLTextureType2D;
         td.arrayLength = cube ? layers / 6 : layers;
@@ -1182,7 +1184,7 @@ VKB(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, co
         case VK_IMAGE_VIEW_TYPE_1D_ARRAY: tt = MTLTextureType2DArray; break;   // a 1D image is a one-row 2D texture (vkCreateImage); a 1D view takes the 2D default below
         case VK_IMAGE_VIEW_TYPE_3D: tt = MTLTextureType3D; break;
         case VK_IMAGE_VIEW_TYPE_CUBE: tt = MTLTextureTypeCube; break;
-        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: tt = MTLTextureTypeCubeArray; break;
+        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: tt = cube_array_ok() ? MTLTextureTypeCubeArray : MTLTextureType2DArray; break;   // see vkCreateImage: a 2D array where the GPU has no cube arrays
         case VK_IMAGE_VIEW_TYPE_2D_ARRAY: tt = im->samples > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray; break;
         default: tt = im->samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D; break;
     }

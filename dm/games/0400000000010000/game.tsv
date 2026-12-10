@@ -1,0 +1,36 @@
+# Super Mario Odyssey (Switch 2, 1.4.1, SDK 20.5.4 Ounce).
+
+# ---- Identity ----
+title_id	0400000000010000
+program_id	0400000000010000
+
+# ---- App ----
+name	SUPER MARIO ODYSSEY
+ipa	SuperMarioOdysseySwitch2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The tested NUP supplies 1.4.1 in the base package.
+build	v0	1.4.1	main=dfc5bb2d13bddab19e37f703dc40dff8	subsdk0=1ce57a8876cd4ca914e029ac1f9a5c99	sdk=cbf9c083bcbd54d99e044f519a6b16a7
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	SoundData/SeResourceStd2nd.aras
+zip_store	.aras:.bfsar:.bfstm:.mp4:.szs:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/ObjectData/=objectdata /StageData/=stagedata /SoundData/=sounddata /LayoutData/=layoutdata /LocalizedData/=localizeddata /EventData/=eventdata /MovieData/=moviedata /SystemData/=systemdata /ShaderData/=shaderdata /EffectData/=effectdata
+shader_note	Super Mario Odyssey (Switch 2) shaders

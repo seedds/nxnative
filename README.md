@@ -73,6 +73,7 @@ Community projects build on nxnative with tools to turn your games into apps for
 - **Mac:** Apple silicon, macOS 26.6 or later. Building games requires Xcode 27.2.
 - **iPhone:** A17 Pro chip or later, with iOS 26 or later.
 - **iPad:** M1 chip or later, with iPadOS 26 or later.
+- **Apple TV:** Apple TV 4K with tvOS 26 or later, built with `--platform tvos` ([Apple TV](docs/tvos.md)). Vulkan and OpenGL games run on the 1st generation (A10X); NVN games need the 3rd generation (A15).
 
 The games' textures are BC-compressed, which older iPhones cannot read. Switch 2 builds are tested on the Mac; check each game's note for device-specific validation.
 

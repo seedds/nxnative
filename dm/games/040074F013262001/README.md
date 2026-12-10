@@ -48,13 +48,19 @@ The NPDM declares 96 MiB of system resource, and Switch 2 gets its 9 GiB
 application pool. The address region probe with add-ons mounted reported a 60 GiB
 Monolith reservation returning to `main+0x1435d44`. The reserved regions reached
 60.13 GiB into the Mac host's 128 GiB alias region. The profile uses shared
-rewriter rules, including the SDK's function-matched `AddressRegionManager` cut.
-The default iOS profile has a 4.375 GiB alias region, with a 16 GiB expansion
-available on some devices. The 60 GiB reservation leaves iOS address-space
-bring-up open.
+rewriter rules, including the SDK's function-matched `AddressRegionManager` cut
+and the engine-wide `OBS_MONOLITH_REGION` gate (`dm/tools/monolith_region.py`,
+matched at `main+0x148b0c0`, 1 call site). On Mac (128 GiB alias), the host keeps
+the untouched 60 GiB reservation. On entitled iOS (`increased-memory-limit`,
+where the host probes and expands the alias region to 16 GiB), `OBS_MONOLITH_REGION`
+sizes the container to `alias_room()` (15.69 GiB), exceeding the 9 GiB Switch 2
+physical probe, keeping the 4 GiB first arena untouched, and leaving 256 MiB
+headroom for the separate 64 MiB region ([issue #3924](https://github.com/seedds/nxnative/issues/3924)).
+iOS device retesting and later-game VA peaks remain open.
 
 ## Found on this game
 
 - [A NUP leaves its indexed program's RomFS unindexed](../../../docs/reference/packing.md#a-nup-leaves-its-indexed-programs-romfs-unindexed).
 - [The address region check starts without the game's add-ons](../../../docs/reference/memory.md#the-address-region-check-starts-without-the-games-add-ons).
 - [An NVN2 geometry reader has no feedback capture entry](../../../docs/reference/shaders.md#an-nvn2-geometry-reader-has-no-feedback-capture-entry).
+- [Monolith's 60 GB allocator on iOS](../../../docs/reference/memory.md#monoliths-60-gb-allocator-on-ios).

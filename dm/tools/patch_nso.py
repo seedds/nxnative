@@ -341,6 +341,14 @@ SD_SITES, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' e
 if SD_SITES is not None: print(f'{NAME}: {sd_why}')
 elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an unentitled iPhone')
 
+# ---- Monolith's 60 GB allocator wrapper (main: dm/tools/monolith_region.py finds its 4-instruction wrapper by its structure, without a build ID) ----
+# Observation gate OBS_MONOLITH_REGION goes on its 60 GB load (below), without replaying it: the host keeps the native 60 GB on Mac (128 GB Switch 2 alias)
+# and adapts to alias_room() on entitled iOS (16 GB probed alias for single-container games, 34 GB alias for XC2 SW2's two containers)
+import monolith_region
+MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, 0, '')
+if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
+elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
+
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
 # (dm/host/hle_svc.c "Unreal's engine region"), where the engine would ask for 62 GB (16 GB in Unreal Engine 4.18)
@@ -1532,7 +1540,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES = 21, 22, 23, 24, 25, 26, 27, 28   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1591,10 +1599,16 @@ if SD_SITES is not None:
         check_exefs_conflict(off, 4, f'Snowdrop pool gate ({why})')
         assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
         region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
+# Monolith's 60 GB allocator wrapper (above): gate replaces mov x0,#0xf00000000 without replaying it; the host keeps 60 GB when alias_room() holds it, else sizes from alias_room()
+if MONOLITH_REGION is not None:
+    why = f'Monolith 60 GB allocator wrapper: size x0 ({MONOLITH_REGION_COUNT} container{"s" if MONOLITH_REGION_COUNT != 1 else ""}, hle_svc.c)'
+    check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
+    assert MONOLITH_REGION not in kinds and not any(lo <= MONOLITH_REGION < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
+    region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES): replay = lambda: None   # callbacks write x0/xB and w5 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs

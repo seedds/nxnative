@@ -157,7 +157,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` |
 | [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](#xenoblade-chronicles-2--nintendo-switch-2-edition) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 2 | 0 | 0 | `build` → `game`, `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
@@ -1193,14 +1192,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
 
 - **function-matched stub** (`main` of builds without STUBS): player camera angular step follows the native interval: a function of 0xa34 bytes, `+0x8b4` in it; native frame targets require the complete correction
-
-### Xenoblade Chronicles 2 – Nintendo Switch 2 Edition
-
-[Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](../../dm/games/0400E95004038001/README.md), `0400E95004038001`, [patches.py](../../dm/games/0400E95004038001/patches.py).
-
-- **`game`**, address space, at goal, checked: 3.0.1 (v0) main 8bef68ed1eebc24bf7278040e63b83f6: unique 16-byte FDE match at 0xbddb40 across 48,532 functions: malloc region 60 GB → 16 GB. Monolith's own allocator calls nn::os directly twice; function-matched (alias_only MATCH_CUTS) so updates survive without build offsets and Mac restores 60 GB. The cause, iOS's 64 GiB virtual address limit, is a platform limit
-
-- **function-matched** (`main` of builds without CUTS): Monolith malloc region 60 GB → 16 GB: 1 function, 1 cut
 
 ### Xenoblade Chronicles 2: Torna - The Golden Country
 

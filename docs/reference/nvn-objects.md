@@ -545,10 +545,10 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 
 ### Queue builder size getters
 
-- **Symptom:** `[RED] NVN unimplemented function called: nvnQueueBuilderGetCommandMemorySize` (or `…GetComputeMemorySize`, `…GetControlMemorySize`, `…GetRayTracingMemorySize`, `nvnQueueBuilderSetRayTracingMemorySize`), once each, as the game makes its queue.
+- **Symptom:** `[RED] NVN unimplemented function called: nvnQueueBuilderGetCommandMemorySize` (or `…GetComputeMemorySize`, `…GetControlMemorySize`, `…GetRayTracingMemorySize`, `nvnQueueBuilderSetRayTracingMemorySize`, `nvnQueueBuilderGetMemorySize`), once each, as the game makes its queue.
 - **Cause:** the calls were not implemented. The driver's getters write the size to `*size` and return whether it was set (`ldr w8, [x0, #0x2c]; str w8, [x1]; ldrb w0, [x0, #0x24]`); the stub returns 0 and writes nothing, so a game that copies the sizes into its own queue description keeps what its fields held.
-- **Fix:** the queue builder keeps each size with a set flag (`qb_set`, `qb_get` in `hle_nvn.c`); the getters answer from them, and `GetQueueMemorySize` takes the device defaults for the sizes not set, as before. The ray tracing size is kept and reported only: the host traces no rays.
-- **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md), which reads all four after `SetDefaults` and its setters.
+- **Fix:** the queue builder keeps each size with a set flag (`qb_set`, `qb_get` in `hle_nvn.c`); the getters answer from them, and `GetQueueMemorySize` takes the device defaults for the sizes not set, as before. The ray tracing size is kept and reported only: the host traces no rays. `GetMemorySize` and `GetMemory` return the size (32 bits) and the pointer given to `SetQueueMemory`, as NVN1's driver reads them back (`ldr w0, [x0, #0x24]`; `ldr x0, [x0, #0x30]`).
+- **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md), which reads all four after `SetDefaults` and its setters; [Wreckfest](../../dm/games/0100DC0012E48000/README.md) 1.0.2, which calls `GetMemorySize` once at start-up.
 
 ### Float blend clamp (`nvnCommandBufferSetFloatBlendClamp`)
 

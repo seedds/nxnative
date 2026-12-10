@@ -15,6 +15,11 @@
 #include "romfs_identity.h"
 #include "player_env.h"
 #include "session_events.h"
+#if TARGET_OS_TV
+#define DM_DATA_DIRECTORY NSCachesDirectory   // tvOS apps have no Documents to keep: Library/Caches holds the game files, the saves and the logs, and the system may purge it
+#else
+#define DM_DATA_DIRECTORY NSDocumentDirectory
+#endif
 #ifndef DM_PLAYER_BUILD
 #define DM_PLAYER_BUILD 0
 #endif
@@ -58,12 +63,25 @@ static NSArray<NSString *> *romfs_document_images(NSString *doc) {
 }
 static NSString *romfs_locate(NSString *prog) {   // prog: a game of several programs, the running program's folder in the app (p<N>); nil otherwise
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString *doc = NSSearchPathForDirectoriesInDomains(DM_DATA_DIRECTORY, NSUserDomainMask, YES)[0];
     if (prog) {   // the program's files are in the app (Documents holds one image, one program's)
         NSString *p = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:prog], *img = [p stringByAppendingPathComponent:@"romfs.img"], *d = [p stringByAppendingPathComponent:@"romfs"];
         if (romfs_image_complete(img)) return img;
         return [fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]] ? d : nil;
     }
+#if TARGET_OS_TV
+    // An Apple TV app that carries the game files uses them: tvOS may purge Library/Caches while the app is closed, never the app itself. A copy sent there by an earlier
+    // build (DM_COPY_ROMFS=NO) would otherwise win, and take as much room again on a small disk: it is deleted
+    NSString *carried = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.img"];
+    if (romfs_image_complete(carried)) {
+        for (NSString *img in romfs_document_images(doc)) {
+            NSError *e = nil;
+            if ([fm removeItemAtPath:img error:&e]) fprintf(stderr, "boot: %s deleted, the app carries the game files\n", img.lastPathComponent.UTF8String);
+            else fprintf(stderr, "[RED] boot: %s could not be deleted: %s\n", img.lastPathComponent.UTF8String, e.localizedDescription.UTF8String);
+        }
+        return carried;
+    }
+#endif
     for (NSString *img in romfs_document_images(doc)) {
         if (!romfs_image_complete(img) || !romfs_identity_accepts(img)) continue;
         // A folder copy from before images is now dead weight of up to many GB (often cut off partway). Deleting its 300,000 files here took longer than iOS allows an app to start
@@ -91,7 +109,7 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
 static void aoc_locate(void) {
     if (getenv("DM_AOC_DIR")) return;
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString *doc = NSSearchPathForDirectoriesInDomains(DM_DATA_DIRECTORY, NSUserDomainMask, YES)[0];
     for (NSString *d in @[[doc stringByAppendingPathComponent:@"aoc"], [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"aoc"]]) {
         BOOL dir = NO;
         if (![fm fileExistsAtPath:d isDirectory:&dir] || !dir) continue;
@@ -116,6 +134,9 @@ const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take (mtl_init repeats this check for the other routes)
+#if TARGET_OS_TV   // Apple TV 4K: no BC formats; the Vulkan games (Minecraft) upload their own textures, and BC ones fail at that texture instead of here
+    if (gpu) return NULL;
+#endif
     if (gpu.supportsBCTextureCompression) return NULL;
     snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
              gpu ? gpu.name.UTF8String : "no Metal device");
@@ -200,7 +221,7 @@ static bool boot_switches(NSString *doc, NSString *res) {
 static NSString *program_env(void);
 static int boot_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString *doc = NSSearchPathForDirectoriesInDomains(DM_DATA_DIRECTORY, NSUserDomainMask, YES)[0];
     NSString *res = NSBundle.mainBundle.resourcePath;
     for (NSString *d in @[@"save", @"temp"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
     // Keep game files, scratch data and local save-backups out of device backups (Documents is backed up by default; a RomFS is many GB and APFS clones inside save-backups upload un-deduplicated). Live saves, logs and the pipeline list stay in the backup
@@ -257,7 +278,7 @@ static int boot_env(void) {
 // Started from the record, the settings screen stays away (DM_LAUNCHER=0): the player is on the way into a game. Returns the program's dm folder (the host's modules folder), nil when its game files are missing
 static NSString *program_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0], *res = NSBundle.mainBundle.resourcePath;
+    NSString *doc = NSSearchPathForDirectoriesInDomains(DM_DATA_DIRECTORY, NSUserDomainMask, YES)[0], *res = NSBundle.mainBundle.resourcePath;
     NSString *dmdir = [res stringByAppendingPathComponent:@"dm"], *msl = [res stringByAppendingPathComponent:@"msl"], *prog = nil;
     NSString *plist = [NSString stringWithContentsOfFile:[dmdir stringByAppendingPathComponent:@"programs.txt"] encoding:NSUTF8StringEncoding error:nil];
     if (plist) {
@@ -316,7 +337,9 @@ static int g_boot_ok;
 
 static void *boot_thread(void *p) {
     (void)p;
+#if !TARGET_OS_TV
     static char alt[65536]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0);   // crash printing must work on the host thread too
+#endif
     int rc = dm_main(g_argc, g_argv);
     fprintf(stderr, "boot: dm_main returned %d\n", rc);
     return NULL;

@@ -7,6 +7,7 @@
 #import <Photos/Photos.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
@@ -85,7 +86,7 @@ static void tv_attach(void);
 @implementation DmRootView
 + (BOOL)requiresConstraintBasedLayout { return YES; }
 - (void)updateConstraints {
-#if __has_include(<UIKit/UIHingeInteraction.h>)
+#if __has_include(<UIKit/UIHingeInteraction.h>) && !TARGET_OS_TV   // no hinge on a TV (@available(iOS ...) is true on tvOS)
     if (@available(iOS 27.1, *)) {
         // Reading here registers UIKit's automatic reserved-region invalidation.
         [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive];
@@ -96,7 +97,11 @@ static void tv_attach(void);
 }
 @end
 
+#if TARGET_OS_TV
+@interface DmRootVC : GCEventViewController   // controllerUserInteractionEnabled off: a controller press reaches the game only, so its B does not also act as the remote's Back and leave for the Home screen
+#else
 @interface DmRootVC : UIViewController
+#endif
 @property (nonatomic, strong) DmGameView *game;
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
@@ -107,7 +112,7 @@ static void tv_attach(void);
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
-#if __has_include(<UIKit/UIHingeInteraction.h>)
+#if __has_include(<UIKit/UIHingeInteraction.h>) && !TARGET_OS_TV   // no hinge on a TV (@available(iOS ...) is true on tvOS)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1));
 #endif
 - (void)startGame;
@@ -121,6 +126,9 @@ static CGFloat picture_number(const char *value, CGFloat fallback) {
     return end != value && !*end && isfinite(n) ? n : fallback;
 }
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
+#if TARGET_OS_TV
+static UITapGestureRecognizer *g_back_press;
+#endif
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
 - (void)loadView { self.view = [DmRootView new]; }
@@ -132,8 +140,11 @@ static void launcher_done(void) { [g_root startGame]; }
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+#if TARGET_OS_TV
+    self.controllerUserInteractionEnabled = NO;
+#endif
     self.view.backgroundColor = UIColor.blackColor;
-#if __has_include(<UIKit/UIHingeInteraction.h>)
+#if __has_include(<UIKit/UIHingeInteraction.h>) && !TARGET_OS_TV   // no hinge on a TV (@available(iOS ...) is true on tvOS)
     if (@available(iOS 27.1, *)) {
         __weak DmRootVC *weakSelf = self;
         [self.view addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
@@ -148,7 +159,7 @@ static void launcher_done(void) { [g_root startGame]; }
         [self showHint:why ? [NSString stringWithFormat:@"Game files unusable.\n%s", why] : @"Game files not found.\nPut the RomFS folder into this App's Documents as \"romfs\" (Files app), then restart."]; return;
     }
     front_ios_audio_watch();
-#if defined(__IPHONE_27_0)   // compiled only with an SDK that has the scene accessory API
+#if defined(__IPHONE_27_0) && !TARGET_OS_TV   // compiled only with an SDK that has the scene accessory API
     if (@available(iOS 27.0, *)) {   // iOS 27 offers a TV scene only to a registered scene accessory, no longer from the Info.plist entry alone (that path stays for iOS 26)
         UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"TV" sessionRole:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
         c.delegateClass = NSClassFromString(@"DmTVSceneDelegate");
@@ -156,7 +167,7 @@ static void launcher_done(void) { [g_root startGame]; }
     }
 #endif
 }
-#if __has_include(<UIKit/UIHingeInteraction.h>)
+#if __has_include(<UIKit/UIHingeInteraction.h>) && !TARGET_OS_TV   // no hinge on a TV (@available(iOS ...) is true on tvOS)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
     NSInteger status = hinge ? hinge.status : UIHingeStatusUnknown;
     if (self.hingeStatus != status) {
@@ -228,7 +239,7 @@ static void launcher_done(void) { [g_root startGame]; }
     CGRect b = self.view.bounds; if (!self.game) return;
     CGRect division = CGRectNull;   // an iPhone Duo's fold, as UIKit reports it (iOS 27.1)
     NSMutableArray<NSString *> *regionLog = [NSMutableArray array];
-#if __has_include(<UIKit/UIHingeInteraction.h>)
+#if __has_include(<UIKit/UIHingeInteraction.h>) && !TARGET_OS_TV   // no hinge on a TV (@available(iOS ...) is true on tvOS)
     if (@available(iOS 27.1, *)) {
         for (UIViewReservedRegion *region in [self.view reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive]) {
             [regionLog addObject:[NSString stringWithFormat:@"%@ active=%d", NSStringFromCGRect(region.frame), region.isActive]];
@@ -262,6 +273,14 @@ static void launcher_done(void) { [g_root startGame]; }
 }
 - (void)viewDidAppear:(BOOL)a {
     [super viewDidAppear:a];
+#if TARGET_OS_TV
+    [self becomeFirstResponder];
+    if (!g_back_press) {
+        g_back_press = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backPressed:)];
+        g_back_press.allowedPressTypes = @[@(UIPressTypeMenu)];
+        [self.view.window addGestureRecognizer:g_back_press];
+    }
+#endif
     if (!front_ios_boot_ok() && front_ios_boot_message() && !self.presentedViewController) {   // a slim build whose game file image is missing or another version (main.m)
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Game files" message:@(front_ios_boot_message()) preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -272,6 +291,34 @@ static void launcher_done(void) { [g_root startGame]; }
     if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
     front_ios_notify_ask();
 }
+#if TARGET_OS_TV
+// tvOS leaves for the Home screen when nothing takes a Back press (the remote's Back, a controller's B), and suspends the app rather than ending it. GCEventViewController only stands in the way from inside the
+// responder chain, and this view holds nothing focusable, so this controller stays first responder and a recognizer on the window takes what arrives there. The TV button still leaves the game
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)backPressed:(UITapGestureRecognizer *)g {
+    (void)g;
+    if (self.presentedViewController) return;
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad.buttonB.isPressed) return;
+    extern void dm_tv_app_menu(void *vc);
+    dm_tv_app_menu((__bridge void *)self);
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    (void)event;
+    extern void dm_tv_select(bool down);
+    for (UIPress *p in presses) if (p.type == UIPressTypeSelect && !self.presentedViewController) dm_tv_select(true);
+}
+- (void)pressesChanged:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { (void)presses; (void)event; }
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    (void)event;
+    extern void dm_tv_select(bool down);
+    for (UIPress *p in presses) if (p.type == UIPressTypeSelect) dm_tv_select(false);
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    (void)event;
+    extern void dm_tv_select(bool down);
+    for (UIPress *p in presses) if (p.type == UIPressTypeSelect) dm_tv_select(false);
+}
+#endif
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }   // Edge gestures need two swipes, to avoid accidental exits
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -306,9 +353,13 @@ void dm_rotation_set(const char *value) {
         UIWindowScene *ws = (UIWindowScene *)sc;
         for (UIWindow *w in ws.windows) for (UIViewController *vc = w.rootViewController; vc; vc = vc.presentedViewController) [vc setNeedsUpdateOfSupportedInterfaceOrientations];
         // UIKit turns a window whose orientation the new mask leaves out only when asked: a lock chosen while upright turns the screen at once
+#if !TARGET_OS_TV   // a TV does not turn
         if (m && !(m & (1u << ws.effectiveGeometry.interfaceOrientation)))
             [ws requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:m] errorHandler:^(NSError *e) {
                 LOG("front end: rotation %s: the window did not turn (%s)", now, e.localizedDescription.UTF8String); }];
+#else
+        (void)ws; (void)now;
+#endif
     }
 }
 
@@ -402,8 +453,10 @@ int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
+#if !TARGET_OS_TV
     g_brightness = UIScreen.mainScreen.brightness;
     [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; }];
+#endif
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
@@ -540,7 +593,10 @@ static void front_ios_notify_setup(void) {   // at each start: the delegate, and
     if (!multi_program()) return;
     UNUserNotificationCenter *c = UNUserNotificationCenter.currentNotificationCenter;
     g_notify_delegate = [DmNotifyDelegate new]; c.delegate = g_notify_delegate;
-    [c removeAllPendingNotificationRequests]; [c removeAllDeliveredNotifications];
+    [c removeAllPendingNotificationRequests];
+#if !TARGET_OS_TV
+    [c removeAllDeliveredNotifications];
+#endif
 }
 static void front_ios_notify_ask(void) {   // iOS asks the player only while the choice is not made, so this shows a prompt at the first start alone
     if (!multi_program()) return;
@@ -551,7 +607,11 @@ static int notify_allowed(void) {
     __block UNAuthorizationStatus st = UNAuthorizationStatusNotDetermined; dispatch_semaphore_t got = dispatch_semaphore_create(0);
     [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *t) { st = t.authorizationStatus; dispatch_semaphore_signal(got); }];
     if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return 0;
+#if TARGET_OS_TV   // tvOS notifications carry only a badge: no hand-off notice to tap
+    (void)st; return 0;
+#else
     return st == UNAuthorizationStatusAuthorized || st == UNAuthorizationStatusProvisional || st == UNAuthorizationStatusEphemeral;
+#endif
 }
 static void handoff_notice(NSString *text) {   // the game is ending: no sound, and a line on a dark screen in its place
     dm_audio_suspend(1);
@@ -579,7 +639,10 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
     }
     handoff_notice([NSString stringWithFormat:@"Starting %@\u2026", nm]);
     usleep(1500 * 1000);
-    UNMutableNotificationContent *c = [UNMutableNotificationContent new]; c.body = [NSString stringWithFormat:@"Tap to start %@", nm];
+    UNMutableNotificationContent *c = [UNMutableNotificationContent new];
+#if !TARGET_OS_TV
+    c.body = [NSString stringWithFormat:@"Tap to start %@", nm];
+#endif
     UNNotificationRequest *r = [UNNotificationRequest requestWithIdentifier:@"dm.program" content:c trigger:[UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1.0 repeats:NO]];
     __block NSError *err = nil; dispatch_semaphore_t added = dispatch_semaphore_create(0);
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:r withCompletionHandler:^(NSError *e) { err = e; dispatch_semaphore_signal(added); }];
@@ -920,7 +983,9 @@ static void front_ios_audio_watch(void) {
 
 // Scene lifecycle (called by SceneDelegate in main.m): 0 resign active, 1 enter background, 2 return to foreground, 3 become active.
 // The screen stays on while the game is active: only touches reset the idle timer, so with a controller (or during a cutscene) the screen dimmed and locked mid-game
-// Cloud saves (save_sync.h): what the game committed goes out before iOS suspends the app, without the sender's quiet wait. iOS gives a background task about half a minute
+// Cloud saves (save_sync.h): what the game committed goes out before iOS suspends the app, without the sender's quiet wait. iOS gives a background task about half a minute.
+// It starts when the app stops being active, before it reaches the background: the app switcher makes it inactive, and a swipe there ends it with no background step (Animal Crossing on an Apple TV:
+// closed 7 s after it saved, its 24 MB island still waiting in the sender)
 static void save_sync_background(void) {
     UIApplication *app = UIApplication.sharedApplication;
     __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;

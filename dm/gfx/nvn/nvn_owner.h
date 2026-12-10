@@ -19,8 +19,9 @@
 //               finalized (ghost) serial entries naming the texture; a takeover spares live entries and pins and drops finalized ghost entries naming the texture.
 //               With it: an index by pool and 64 KB cell (the takeover's candidates, the image families' lookup), the frame and submission of each key's last lookup, and the set of its textures
 //   waiting     retired objects an entry still holds (own_retire_locked), retained until the last entry lets them go
-// Every live entry and every texture pin counts its object, and each parent of a view, in the live held count; every ghost entry in the ghost held count. The sharing table holds its
-// textures apart from those counts. own_check_locked checks the counts against the tables, the sharing table's index, set and last lookups, and the waiting objects.
+// Every live entry and every texture pin counts its object, and each parent of a view, in the live held count; every ghost entry in the ghost held count and in the ghost
+// object index (object → ghost serials naming it or a view of it). The sharing table holds its textures apart from those counts. own_check_locked checks the counts and ghost
+// index against the tables, the sharing table's index, set and last lookups, and the waiting objects.
 //
 // Lifetime of what a lookup returns: borrowed. The owner never releases an object it lets go: it hands it to the replay layer (own_hook_drop), which releases it once the submission in
 // flight has completed (defer_obj_release / defer_obj_unref). So an object looked up while encoding stays valid at least until the submission it is encoded in completes. A caller that

@@ -238,6 +238,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `t_nvn` verifies literal 33,333,333 / 16,666,666 ns periods for 30 / 60, display-link targets, disabled frame-step logic for native engines, target zero and movie/state-page precedence. All 134 NVN checks pass with Metal validation.
 - **Found on:** [NieR:Automata iPhone controls](../../dm/games/010056B015FE8000/README.md#iphone-resolution-and-frame-rate-controls).
 
+### id Tech's two-refresh floor in adaptive gameplay
+
+- **Symptom:** DOOM (2016) still presents at 30 fps when its `r_swapInterval` reads back as 1.
+- **Cause:** the Switch renderer takes the greater of the requested interval and a two-refresh floor on its normal submission path. Fixed-rate scenes use a 30 Hz tick, and live play can use the adaptive clock.
+- **Fix:** a shared function-matched stub honors a one-refresh request when the session is in live play, the fixed-tick and adaptive-tick settings are active, and the game clock allows adaptive timing. The rewriter derives the settings, clock and session slots from the matched clock function and reads the live-play state from the matched getter's original translation table. The stub checks the running session's getter before reading its state.
+- **Check:** the Mac run changed from interval 2 during loading to interval 1 during adaptive play, with the game clock tracking wall time. `test_idtech_fps.py` executes the generated ARM64 and checks fixed-rate scenes, menus, disabled settings and unrecognized sessions. The 1.0 executable did not match and kept its presenter.
+- **Found on:** [DOOM (2016)](../../dm/games/0100416004C00000/README.md#frame-rate).
+
 ### Native frame-rate settings in a loose INI
 
 - **Symptom:** The stock game presents at 30 FPS despite headroom on the Mac. A display-interval override can present at 60 FPS while the engine still uses its stock configuration.

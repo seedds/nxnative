@@ -1113,7 +1113,82 @@ def gsys_model_cmd_pool_round(ctx):
             'gsys::ModelResource::create: round one-shot command pool request to pool size to avoid unused GPUMemMgr free-list metadata')
 
 
+def find_idtech_adaptive_present(fn):
+    module = fn.module
+    clock = module.locate(0xa88, ['23fc73b11f406acc55ed8f4d23e6f6de8301da3a8eeb1ea7fb6b4debc7dc0601'])
+    getter = module.locate(0x30, ['4511499b7c620e17d9ab4427b66705f94cc46cb6b78648ac8f52c9c947dee319'])
+    # The clock uses the session getter's translated state 6 for live play.
+    # Read its table so the renderer can check that same state without a call.
+    page_word, low = struct.unpack_from('<II', module.image, getter + 0xc)
+    page = adrp(page_word, getter + 0xc)
+    if page is None or page[0] != 9 or low & 0xffc003ff != 0x91000129:
+        raise MatchError('id Tech session-state table load does not match')
+    table = page[1] + ((low >> 10) & 0xfff)
+    if not module.text_end <= table <= len(module.image) - 21 * 4:
+        raise MatchError('id Tech session-state table is outside the data segments')
+    states = struct.unpack_from('<21I', module.image, table)
+    if states.count(6) != 1:
+        raise MatchError('id Tech session-state table has no unique live-play state')
+    return states.index(6), {'clock': clock, 'session getter': getter}
+
+
+def idtech_adaptive_present(ctx):
+    clock, getter = ctx.others['clock'], ctx.others['session getter']
+    fixed_tic = ctx.address(clock + 0x11c)
+    adaptive_tick = ctx.address(clock + 0x130)
+    session = ctx.address(clock + 0x140)
+    timing = ctx.address(clock + 0x160)
+    site = ctx.base + 0xf4
+    ctx.site(site, 'e8031f32')  # mov w8, #2, the present floor after tst w20, #1
+    start = ctx.here()
+    words, branches = [], []
+
+    def keep_floor_if(condition):
+        branches.append((len(words), condition))
+        words.append(0)
+
+    def load_got(address):
+        words.append(nso_asm.ADRP(10, start + 4 * len(words), address))
+        words.append(nso_asm.LDRX(10, 10, (address & 0xfff) // 8))
+
+    words.append(0x52800048)  # mov w8, #2, the original floor
+    keep_floor_if(0)  # EQ from the original tst: the floor is already off
+    words.append(0x7100053f)  # cmp w9, #1, the requested r_swapInterval
+    keep_floor_if(1)  # NE
+    for setting in (fixed_tic, adaptive_tick):
+        load_got(setting)
+        words.extend((0xb940314a, 0x7100015f))  # ldr w10, [x10, #0x30]; cmp w10, #0
+        keep_floor_if(0)
+    load_got(timing)
+    words.extend((nso_asm.LDRX(10, 10), 0x3940914a, 0x7100015f))  # clock pointer, adaptive flag at +0x24
+    keep_floor_if(0)
+    load_got(session)
+    words.extend((nso_asm.LDRX(10, 10), 0xf100015f))  # cmp x10, #0
+    keep_floor_if(0)
+    words.extend((nso_asm.LDRX(11, 10), nso_asm.LDRX(11, 11, 0x60 // 8)))
+    words.append(nso_asm.ADRP(12, start + 4 * len(words), getter))
+    words.extend((nso_asm.ADDI(12, 12, getter & 0xfff), nso_asm.CMPR(11, 12)))
+    keep_floor_if(1)  # only the verified getter uses this field and table
+    words.append(0xb940f14a)  # ldr w10, [x10, #0xf0], the session's raw state
+    words.append(0x7100015f | (ctx.found << 10))  # cmp w10, #live_play
+    keep_floor_if(1)
+    words.append(0x52800008)  # mov w8, #0: let the native one-refresh request through
+    done = start + 4 * len(words)
+    words.extend((0x7200029f, nso_asm.B(done + 4, site + 4)))  # restore tst w20, #1 and resume at csel
+    for index, condition in branches:
+        words[index] = nso_asm.BEQ(start + 4 * index, done) | condition
+    for word in words:
+        ctx.emit(word)
+    ctx.put(site, [nso_asm.B(site, start)], 'id Tech: honor one refresh only while the gameplay clock is adaptive')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'id Tech adaptive gameplay present interval',
+     'size': 0x224,
+     'fingerprints': ['ac7d0bf422079b7b8ce6631b4955f074c6ff285092042e388288ce626b3f8c08'],
+     'find': find_idtech_adaptive_present, 'stub': idtech_adaptive_present,
+     'others': ['clock', 'session getter'],
+     'reviewed': [('DOOM (2016) 1.4.1', 0x1c06590)]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
      'size': 0xd6c,
      'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],

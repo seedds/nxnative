@@ -158,7 +158,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Star Fox](0400E88025B1A000/README.md) | `0400E88025B1A000` | v131072 (Switch 2) | 21.4.4 (Ounce) | Its own engine (`vrender`, `vfs`), Wwise | NVN2 | — |
 | [Donkey Kong Country Returns HD](01009D901BC56000/README.md) | `01009D901BC56000` | 1.1.0 | 18.3.5 | Unity 6000.0.28f1 IL2CPP | NVN | — |
 | [Donkey Kong Country: Tropical Freeze](0100C1F0051B6000/README.md) | `0100C1F0051B6000` | 1.0.2 | 4.4.0 | Retro Studios' engine | NVN | — |
-| [DOOM (2016)](0100416004C00000/README.md) | `0100416004C00000` | 1.4.1 (Mac opening tested) | 6.4.0 | id Tech 6, Wwise, Bink | NVN | — |
+| [DOOM (2016)](0100416004C00000/README.md) | `0100416004C00000` | 1.4.1 (Mac opening tested) | 6.4.0 | id Tech 6, Wwise, Bink | NVN | <!-- frame-rate-note --> [60 fps gameplay](0100416004C00000/README.md#frame-rate) |
 | [DOOM + DOOM II](01008CB01E52E000/README.md) | `01008CB01E52E000` | 1.0.6 | 17.5.3 | KEX Engine | NVN | — |
 | [DOOM 3](010029D00E740000/README.md) | `010029D00E740000` | 1.0.5 | 14.3.0 | id Tech 4 (BFG Edition renderer), FMOD | OpenGL | — |
 | [DOOM Eternal](0100B1A00D8CE000/README.md) | `0100B1A00D8CE000` | 1.15 (Mac opening tested) | 12.3.1 | id Tech 7, Havok, Wwise, Bink 2 | NVN | <!-- frame-rate-note --> [60 fps target](0100B1A00D8CE000/README.md#frame-rate) |

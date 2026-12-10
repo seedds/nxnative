@@ -129,6 +129,7 @@ typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLPRI = 2, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20,
        SK_EBADF = 9, SK_EAGAIN = 35, SK_EINVAL = 22, SK_EMSGSIZE = 40, SK_EOPNOTSUPP = 45, SK_EADDRINUSE = 48, SK_ENOTCONN = 57,
        SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1,
+       SK_SOCK_NONBLOCK = 0x20000000, SK_SOCK_CLOEXEC = 0x10000000,   // in a socket() type, above its low four bits, as dm_net_socket reads them
        SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024 };
 typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port; size_t size; uint8_t data[]; } sk_packet;
 static struct {
@@ -156,10 +157,15 @@ static int efd_create(uint64_t v, int flags) {
     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
     pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
 }
+// The type's SOCK_NONBLOCK and SOCK_CLOEXEC bits set O_NONBLOCK and FD_CLOEXEC from creation, as Fcntl(F_SETFL / F_SETFD) would. DOOM (2016) creates its lobby's
+// UDP socket as SOCK_DGRAM | SOCK_NONBLOCK (main+0xa74f0); refused as an unknown type, it warned and retried 24 times a second from its title screen on.
 int dm_sk_socket(int family, int type, int protocol) {
     if (dm_net_enabled()) return dm_net_socket(family, type, protocol);
-    if (family != 2 || type != 2 || (protocol && protocol != 17)) return sk_fail();
-    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP); pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
+    unsigned base = (unsigned)type & 0xf, flags = (unsigned)type & ~0xfu;
+    if (family != 2 || base != 2 || (protocol && protocol != 17) || (flags & ~(unsigned)(SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC))) return sk_fail();
+    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP);
+    if (fd >= 0) { g_efd[fd].flags = flags & SK_SOCK_NONBLOCK ? SK_NONBLOCK : 0; g_efd[fd].fdflags = flags & SK_SOCK_CLOEXEC ? 1 : 0; }
+    pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
 }
 int dm_sk_close(int fd) {
     if (sk_net(fd)) return dm_net_close(fd);

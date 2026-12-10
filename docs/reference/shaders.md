@@ -1021,6 +1021,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` `ue_shaders` takes such a record when it is not `LSLG`, its stage from the record itself (`nvn2_stage`: the control section's stage byte, else the SPH), and checks the stage against the frequency in that numbering. Covered by `dm/tools/tests/test_uepak_iostore.py` (a synthetic decoded archive).
 - **Found on:** [Orbitals](../../dm/games/040032B023CA4000/README.md) (Unreal Engine 5.6.1): 40,995 shaders in the two libraries (4,515 + 36,480), 23,432 unique (3,556 vertex, 16,459 pixel, 3,415 compute, 2 geometry), split in 57 s.
 
+### Untagged Unreal shader records with extended Maxwell control sections
+
+- **Symptom:** `[RED] /ue_shaders/ShaderArchive-…: shader N has no recognized Unreal shader record layout` during `shader_split.py` on an IoStore shader library whose other shaders parse as untagged Maxwell records.
+- **Cause:** `uepak.raw_record` hardcoded `control_size=0x880`, while GLSLC appends NV assembly text (`!!NVcp5.0 ...`) past `+0x878` on FP64 compute shaders, extending the Maxwell control section well beyond `0x880` bytes (with its full length recorded at control `+0x20`).
+- **Fix:** `uepak.raw_record` accepts any Maxwell control section of at least `0x880` bytes whose `+0x20` length field matches the record's control length (matching `lslg` and `shader_binary.ctl_len`). Covered by `dm/tools/tests/test_uepak_iostore.py`.
+- **Found on:** [Professor Layton and the New World of Steam](../../dm/games/01007E301AA90000/README.md) 1.0.1: 4 FP64 compute shaders in `ShaderArchive-IoStore-a1b6036ed3d34cc5.ushaderbytecode` with control lengths `0x8188` to `0xe4ba8`; all 12,173 unique shaders split and compiled cleanly.
+
 ### IoStore patch containers keep their shader groups in the base container
 
 - **Symptom:** `ValueError: …/Glow-Switch_0_P.utoc: shader group 0 has no chunk` from `uepak.py io_archive` while the NSP script decodes the shaders (`decode_ue_shaders`, after `[4/8] UE shader decode`).

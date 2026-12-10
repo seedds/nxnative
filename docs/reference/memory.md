@@ -434,6 +434,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** `ue_malloc.py` matches the two stores at the end of the constructor and resolves the second destination through its relocation. The rewriter replays both stores after the observation gate installs the host vtable. Constructors without the matched sequence retain their existing rewrite.
 - **Found on:** [Bluey's Happy Snaps](../../dm/games/01005970258FE000/README.md) 1.0.6. The stores are at `main+0xaa704` and `main+0xaa714`.
 
+### Devirtualized FMallocBinned3 thread-local allocator callbacks
+
+- **Symptom:** `CRASH sig=11 addr=0` during `sdk: DT_INIT` right after `nninitStartup` replaces `FMallocBinned3` with the host malloc zone (`main+0x92214`, called from `main+0x8fbd8` with `x20` holding the static `FMallocBinned3` object whose vtable is already `g_vtable+0x10`).
+- **Cause:** right after constructing the static `FMallocBinned3` object, `nninitStartup` registers two callbacks with `nn::os::SetMemoryAllocatorForThreadLocal`. Instead of calling `Malloc` / `Free` through the object's vtable, the compiler devirtualized both callbacks to direct tail branches (`b`) into `FMallocBinned3::MallocExternal` and `FreeExternal`, which read uninitialized pool pointers from the bypassed guest allocator.
+- **Fix:** `ue_malloc.py` (`tls_virtual_calls`) checks for a `SetMemoryAllocatorForThreadLocal` call right after a static `FMallocBinned3` constructor call, inspects both callbacks for direct tail branches (`b`) with `x0` holding the same static object, and `patch_nso.py` redirects each branch through a three-instruction vtable-dispatch thunk (`ldr x16, [x0]; ldr x16, [x16, #slot*8]; br x16`) to the layout's `Malloc` / `Free` slot. Covered by `dm/tools/tests/test_ue_malloc.py`.
+- **Found on:** [Professor Layton and the New World of Steam](../../dm/games/01007E301AA90000/README.md) 1.0.1 (`main+0x21c548` → slot 6, `main+0x21c57c` → slot 10).
+
 ### A read of a just-freed block on the host allocator
 
 - **Symptom:** an Unreal game keeps running but stops making progress. In SHIN MEGAMI TENSEI V: Vengeance the first landed hit of a battle never returns to the menu: animations and audio continue, no thread is blocked, and there is no `[RED]` line.

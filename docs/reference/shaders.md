@@ -2314,6 +2314,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md): 26 such loops around the whole program in its uber shaders: the mid-size shader went from 176 loops to 0, the largest from 364 to 5, and 8 workers stalled for 5 h 40 before that. Three test shaders then compile in 89 s.
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_control_flow.py`.
 
+### SURED with another memory order
+
+- **Symptom:** the build logs `translation failed … SURED form 01114000` for one pixel shader, and at run time `[RED] shader 3f474981ab7d7c14 (pixel) failed to load`; the setup screen flickers where its draws are skipped.
+- **Cause:** `ASured` accepted one encoding of bits 64..96 besides the operation, size and handle register: bits 77..80, the memory scope and order, as `0b0111` (`.STRONG.GPU`, Mario Kart World, Yoshi and the Mysterious Book, PRAGMATA). Pokémon Scarlet's Switch 2 program encodes `0b1010` there (`004fe2000111400060804a000600759f` at `+0x420`, `SURED.U32`, operation 2).
+- **Fix:** `ASured` (`InstEmitAmpereMem.cs`) also accepts `0b1010`: one GPU's Metal atomics do not tell the orders apart, and `SUATOM` does not read those bits. Any other value is still refused, as is the rest of the word.
+- **Check:** `test_dmsh_ampere_mem.py` `Sured.test_another_memory_order` translates the game's instruction (it fails with `SURED form 01114000` on the earlier translator); `test_another_form_is_refused` still refuses `0b1111`. On the game the shader builds and the flicker is gone.
+- **Found on:** Pokémon Scarlet's Switch 2 program (`0400A3D008C5C000`), 4.0.0, `3f474981ab7d7c14` (`special/imgui.trsha`).
+
 ### A loop exit's subgroup block run by the lanes of every iteration together
 
 - **Symptom:** a warp-aggregated atomic in a loop lands for one leader only: PRAGMATA's compute shader `607ceeefb9478700` elects a leader, the lanes with its key leave the loop and reduce with one `SURED.MIN`, and the others go round again; translated, the lanes that left in different iterations voted together, the ballot mixed keys, and the other keys' minimums were lost. Found by an offline differential check of the shader against the instruction stream; no picture traced to it yet.

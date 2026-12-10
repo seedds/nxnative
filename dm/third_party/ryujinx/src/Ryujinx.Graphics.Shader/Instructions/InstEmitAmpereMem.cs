@@ -740,7 +740,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             int handleReg = x.Opcode == 0x3a0 ? 0xff : 0;   // 64..72: the register form's handle
 
-            if ((x.Bits(64, 96) & ~(0xf << 23) & ~(0x7 << 9) & ~handleReg) != 0x0010e000 || x.Bits(59, 61) != 0 ||
+            // 77..80 are the memory scope and order: 0b0111 (.STRONG.GPU) in the games above, 0b1010 in Pokémon Scarlet's Switch 2 program (3f474981ab7d7c14), which one GPU's
+            // Metal atomics do not tell apart; SUATOM does not read them. Another value is refused
+            int order = x.Bits(77, 81);
+            if ((order != 0x7 && order != 0xa) || (x.Bits(64, 96) & ~(0xf << 23) & ~(0x7 << 9) & ~(0xf << 13) & ~handleReg) != 0x00100000 || x.Bits(59, 61) != 0 ||
                 size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.U64))
             {
                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");

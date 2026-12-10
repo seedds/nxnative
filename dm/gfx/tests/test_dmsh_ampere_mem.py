@@ -444,6 +444,10 @@ class Sured(Translated):
         with self.assertRaises(AssertionError) as e: self.translate(inst(0x000fe200001ee000, self.FORM[1]) + inst(*EXIT))
         self.assertIn('SURED form', str(e.exception))
 
+    def test_another_memory_order(self):   # Pokémon Scarlet's Switch 2 program, 3f474981ab7d7c14 +0x420: 0b1010 in 77..80 where the others have 0b0111
+        msl = self.translate(inst(0x004fe20001114000, 0x60804a000600759f) + inst(*EXIT))
+        self.assertRegex(msl, r'atomic_fetch_\w+')
+
 
 class StageMemory(Translated):
     """A task or mesh shader's stage memory in shared memory, on the game's encodings (job stage_memory: workgroup 0, input 0x10, outputs 0x120, primitives 0x400)"""

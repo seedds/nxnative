@@ -4,7 +4,7 @@
 # NVN attribute format at run time into the 32-bit register words Maxwell's fetch gives the shader, bit-identical to Metal's vertex-descriptor fetch (t_pull.m), and the input
 # takes them with as_type, so the body runs unchanged. Entry points main0 / main0_z (the depth modes); the others (transform feedback, geometry capture, layer) are left out, and
 # their pipelines keep the vertex descriptor. Built offline into a library of its own beside <key>_b, with the same argument buffer and the same compile flags (-fpreserve-invariance:
-# the position is [[invariant]] there, so both pipelines of a draw compute it alike). Usage: variant(msl) → (new MSL, {'entry', 'entry_z', 'slot', 'inputs'[, 'entry_wl', 'entry_z_wl']}) or (None, reason)
+# the position is [[invariant]] there, so both pipelines of a draw compute it alike). Usage: variant(msl) → (new MSL, {'entry', 'entry_z', 'slot', 'inputs'[, 'entry_wl', 'entry_z_wl', 'entry_cr', 'entry_z_cr']}) or (None, reason)
 import os, re
 
 SLOT = 16   # the layout block's buffer index: the vertex buffers' first slot (nvn_mtl.m VB_SLOT), which a pipeline with no vertex descriptor does not use
@@ -61,6 +61,67 @@ static inline float4 dm_wl_offset(float4 p, float4 q, constant dm_wline& L, uint
     return p;
 }
 '''
+# Conservative rasterization (<entry>_cr, nvn_conserv.inc): Metal has none on Apple GPUs. A triangle draw made with SetConservativeRasterEnable on is drawn with 3 vertices a
+# triangle, each expanded outward: vertex v takes triangle v / 3 and its corner v % 3, finds the triangle's three vertex IDs from the conservative block (a list's 3t..3t+2, a
+# strip's t + (t & 1), t + 1 - (t & 1), t + 2, a fan's 0, t + 1, t + 2; indexed: read from the index buffer plus the base vertex; a list's restart index drops its triangle) and
+# runs the shader's body (dm_wlb_<entry>, the wide-line entries' body function) for all three. In window space each edge meeting at its corner moves outward by half a pixel's
+# extent along the edge's normal (|nx| + |ny| over 2: the pixel's corner furthest out, so every pixel the triangle touches is covered) plus the dilation, and the corner goes to
+# where the two moved edges meet (dm_cr_corner). Its outputs are the triangle's at that point: the homogeneous barycentrics that put Σλ·P (λ summing to 1) on the new point's ray
+# (a 3x3 solve in x, y and w) mix every floating-point output and the position (dm_cr_mix), so the rasterizer interpolates inside the triangle exactly what it did before, and the
+# texels outside it get the triangle's extrapolation, as on Maxwell. A triangle with a corner at w <= 0, a degenerate one (no area in window space) or a solve that fails is drawn as
+# it is. The expansion overshoots past a sharp corner (no bounding-box clip in the fragment stage): a few more texels, never fewer. The body runs three times a corner
+CR_MSL = '''struct dm_conserv { device const uchar* ib; float2 vp; float dilate; uint prim; uint count; int base; uint isz; uint restart; uint ri; uint pad; };   // nvn_conserv.inc cr_block
+static inline uint3 dm_cr_tri(constant dm_conserv& L, uint c, thread bool& cut)   // corner c's triangle: its three vertex IDs
+{
+    uint t = c / 3u;
+    uint3 i = L.prim == 5u ? uint3(t + (t & 1u), t + 1u - (t & 1u), t + 2u) : L.prim == 6u ? uint3(0u, t + 1u, t + 2u) : uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
+    uint3 v;
+    for (uint k = 0u; k < 3u; k++)
+    {
+        if (L.isz == 0u) { v[k] = uint(L.base) + i[k]; continue; }
+        uint x = L.isz == 1u ? uint(L.ib[i[k]]) : L.isz == 2u ? uint(((device const ushort*)L.ib)[i[k]]) : ((device const uint*)L.ib)[i[k]];
+        cut = cut || (L.restart != 0u && x == L.ri);
+        v[k] = x + uint(L.base);
+    }
+    return v;
+}
+// The homogeneous barycentrics of corner k moved outward (x: λ0, λ1, λ2), or float3(-1) to draw the triangle as it is; box: the triangle's bounding box in NDC (min x, max x,
+// min y, max y) grown by the same margin, which the corner's clip distances keep the expanded triangle in: past a sharp corner the moved edges meet far out, and the box cuts
+// that spike back, as the hardware clips it
+static inline float3 dm_cr_corner(float4 p0, float4 p1, float4 p2, uint k, constant dm_conserv& L, thread float4& box)
+{
+    float e = 1e-6f * max(max(abs(p0.w), abs(p1.w)), abs(p2.w));
+    if (p0.w <= e || p1.w <= e || p2.w <= e) return float3(-1.0f);
+    float2 s[3] = {p0.xy / p0.w * L.vp, p1.xy / p1.w * L.vp, p2.xy / p2.w * L.vp};
+    float area = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y);
+    if (abs(area) < 1e-8f) return float3(-1.0f);
+    float side = area > 0.0f ? 1.0f : -1.0f;
+    float2 a = s[(k + 2u) % 3u], c = s[k], b = s[(k + 1u) % 3u];
+    float2 d1 = c - a, d2 = b - c;
+    float l1 = length(d1), l2 = length(d2);
+    if (l1 == 0.0f || l2 == 0.0f) return float3(-1.0f);
+    float2 n1 = float2(d1.y, -d1.x) * (side / l1), n2 = float2(d2.y, -d2.x) * (side / l2);   // outward unit normals of the edges into and out of the corner
+    float dil = clamp(L.dilate, 0.0f, 0.75f);
+    float o1 = 0.5f * (abs(n1.x) + abs(n1.y)) + dil, o2 = 0.5f * (abs(n2.x) + abs(n2.y)) + dil;
+    float det = n1.x * n2.y - n1.y * n2.x;
+    float2 m;
+    if (abs(det) > 1e-4f) m = float2(o1 * n2.y - o2 * n1.y, n1.x * o2 - n2.x * o1) / det;   // where the two moved edges meet
+    else if (dot(n1, n2) > 0.0f) m = n1 * max(o1, o2);   // a straight corner: out along the normal
+    else m = (d1 / l1) * 4096.0f;   // a corner of no angle: far out along the tip, the box cuts it
+    if (length(m) > 4096.0f) m *= 4096.0f / length(m);
+    float g = 0.5f + dil;   // the box's margin: half a pixel and the dilation
+    float2 lo = min(min(s[0], s[1]), s[2]) - g, hi = max(max(s[0], s[1]), s[2]) + g;
+    box = float4(lo.x / L.vp.x, hi.x / L.vp.x, lo.y / L.vp.y, hi.y / L.vp.y);
+    float2 q = (c + m) / L.vp;   // the new corner in NDC
+    float3 r0 = float3(p0.x - q.x * p0.w, p1.x - q.x * p1.w, p2.x - q.x * p2.w), r1 = float3(p0.y - q.y * p0.w, p1.y - q.y * p1.w, p2.y - q.y * p2.w);
+    float3 lam = cross(r0, r1);   // the solution of r0·λ = 0 and r1·λ = 0, scaled so its components sum to 1
+    float sum = lam.x + lam.y + lam.z;
+    if (abs(sum) < 1e-12f) return float3(-1.0f);
+    lam /= sum;
+    if (dot(lam, float3(p0.w, p1.w, p2.w)) <= e) return float3(-1.0f);
+    return lam;
+}
+'''
 WL_ATTRS = ('buffer', 'texture', 'sampler', 'vertex_id', 'instance_id', 'base_instance', 'base_vertex')   # the parameters a wide-line entry can pass on to the body
 
 def _params(rest):
@@ -87,6 +148,43 @@ def _wl_mix(msl):
         body += (f'    for (int i = 0; i < {count}; i++) r.{n}[i] = mix(a.{n}[i], b.{n}[i], t);\n' if count else f'    r.{n} = mix(a.{n}, b.{n}, t);\n')
     return '\nstatic inline main0_out dm_wl_mix(main0_out a, main0_out b, float t)\n{\n    main0_out r = a;\n' + body + '    return r;\n}\n'
 
+def _cr_mix(msl, pos):
+    """dm_cr_mix: main0_out at homogeneous barycentrics l of three vertices' outputs (floating-point members and the position; flat and integer ones keep the first's), or None"""
+    m = re.search(r'\nstruct main0_out\n\{\n(.*?)\n\};', msl, re.S)
+    if not m: return None
+    body = ''
+    for ln in m.group(1).split('\n'):
+        mm = re.fullmatch(r'    (\w+) (\w+)(?: \[\[([^\]]*)\]\])?(?: \[(\d+)\])?;', ln)
+        if not mm: return None
+        t, n, attrs, count = mm.groups()
+        if not t.startswith(('float', 'half')) or 'flat' in (attrs or ''): continue
+        f = t.replace('half', 'float')
+        one = (lambda x: f'l.x * a.{x} + l.y * b.{x} + l.z * c.{x}') if t == f else (lambda x: f'{t}(l.x * {f}(a.{x}) + l.y * {f}(b.{x}) + l.z * {f}(c.{x}))')
+        body += (f'    for (int i = 0; i < {count}; i++) r.{n}[i] = ' + one(f'{n}[i]') + ';\n' if count else f'    r.{n} = ' + one(n) + ';\n')
+    return '\nstatic inline main0_out dm_cr_mix(main0_out a, main0_out b, main0_out c, float3 l)\n{\n    main0_out r = a;\n' + body + '    return r;\n}\n'
+
+def _cr_out(msl):
+    """struct main0_out_cr (main0_out with 4 clip distances more: the conservative entry's bounding box) and dm_cr_out, which fills it, or None"""
+    m = re.search(r'\nstruct main0_out\n\{\n(.*?)\n\};', msl, re.S)
+    if not m: return None
+    decl, copy, clip = [], '', None
+    for ln in m.group(1).split('\n'):
+        mm = re.fullmatch(r'    (\w+) (\w+)(?: \[\[([^\]]*)\]\])?(?: \[(\d+)\])?;', ln)
+        if not mm: return None
+        t, n, attrs, count = mm.groups()
+        if attrs == 'clip_distance':
+            if t != 'float' or clip: return None
+            clip = (n, int(count or 1)); continue
+        decl.append(ln)
+        copy += f'    for (int i = 0; i < {count}; i++) r.{n}[i] = o.{n}[i];\n' if count else f'    r.{n} = o.{n};\n'
+    name, have = clip or ('dm_cr_clip', 0)
+    if have + 4 > 8: return None   # Metal's limit
+    decl.append(f'    float {name} [[clip_distance]] [{have + 4}];')
+    if clip: copy += f'    for (int i = 0; i < {have}; i++) r.{name}[i] = o.{name}[i];\n'   # the shader's own distances first
+    copy += ''.join(f'    r.{name}[{have + i}] = c[{i}];\n' for i in range(4))
+    return ('\nstruct main0_out_cr\n{\n' + '\n'.join(decl) + '\n};\n'
+            '\nstatic inline main0_out_cr dm_cr_out(main0_out o, float4 c)\n{\n    main0_out_cr r;\n' + copy + '    return r;\n}\n')
+
 def _wide_line(entry, params, fbody, pos, inn, bn):
     """The wide-line entry of entry and its body function, or None when a parameter is not one it can pass on"""
     decl, args = [], []
@@ -97,6 +195,8 @@ def _wide_line(entry, params, fbody, pos, inn, bn):
         args.append({'vertex_id': '{v}', 'base_vertex': 'uint(dm_wl.base)'}.get(m.group(3), m.group(2)))
     wparams = [p for p in params if not p.endswith(('[[vertex_id]]', '[[base_vertex]]'))] + ['uint dm_wcorner [[vertex_id]]', f'constant dm_wline& dm_wl [[buffer({WL_LINE})]]']
     call = lambda v: f'dm_wlb_{entry}(dm_wl_in(dm_lay, {v}, {inn}, {bn}), ' + ', '.join(a.replace('{v}', v) for a in args) + ')'
+    cparams = [p for p in params if not p.endswith(('[[vertex_id]]', '[[base_vertex]]'))] + ['uint dm_ccorner [[vertex_id]]', f'constant dm_conserv& dm_cr [[buffer({WL_LINE})]]']
+    ccall = lambda v: f'dm_wlb_{entry}(dm_wl_in(dm_lay, {v}, {inn}, {bn}), ' + ', '.join(a.replace('{v}', v).replace('dm_wl.base', 'dm_cr.base') for a in args) + ')'
     return (f'\nstatic inline main0_out dm_wlb_{entry}(main0_in in, ' + ', '.join(decl) + ')\n{\n' + fbody +
             f'\nvertex main0_out {entry}_wl(' + ', '.join(wparams) + ')\n{\n'
             '    bool dm_cut = false; uint3 dm_e = dm_wl_ends(dm_wl, dm_wcorner, dm_cut);\n'
@@ -107,7 +207,17 @@ def _wide_line(entry, params, fbody, pos, inn, bn):
             '    if (dm_t.x > 1.0f) return main0_out{};   // the segment is wholly behind the eye (or the near plane)\n'
             '    if (dm_t.x > 0.0f) out = dm_wl_mix(out, dm_o, dm_t.x);\n'
             f'    out.{pos} = dm_wl_offset(out.{pos}, mix(dm_q, dm_p, dm_t.y), dm_wl, dm_e.z);\n'
-            '    return out;\n}\n')
+            '    return out;\n}\n'
+            f'\nvertex main0_out_cr {entry}_cr(' + ', '.join(cparams) + ')\n{\n'
+            '    bool dm_cut = false; uint3 dm_v = dm_cr_tri(dm_cr, dm_ccorner, dm_cut);\n'
+            '    if (dm_cut) return main0_out_cr{};   // a list triangle with a restart index: nothing drawn\n'
+            f'    main0_out dm_a = {ccall("dm_v.x")}, dm_b = {ccall("dm_v.y")}, dm_c = {ccall("dm_v.z")};\n'
+            '    uint dm_k = dm_ccorner % 3u; float4 dm_box = float4(0.0f);\n'
+            f'    float3 dm_l = dm_cr_corner(dm_a.{pos}, dm_b.{pos}, dm_c.{pos}, dm_k, dm_cr, dm_box);\n'
+            '    if (dm_l.x < -0.5f && dm_l.y < -0.5f && dm_l.z < -0.5f) return dm_cr_out(dm_k == 0u ? dm_a : dm_k == 1u ? dm_b : dm_c, float4(1.0f));   // drawn as it is\n'
+            '    main0_out dm_r = dm_cr_mix(dm_a, dm_b, dm_c, dm_l);   // flat and integer outputs: the first vertex\'s at every corner, the provoking one\n'
+            f'    float4 dm_p = dm_r.{pos};\n'
+            '    return dm_cr_out(dm_r, float4(dm_p.x - dm_box.x * dm_p.w, dm_box.y * dm_p.w - dm_p.x, dm_p.y - dm_box.z * dm_p.w, dm_box.w * dm_p.w - dm_p.y));\n}\n')
 
 FETCH = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dmsh_pull.metal')).read()
 
@@ -163,10 +273,13 @@ def variant(msl) -> 'tuple[str, dict] | tuple[None, str]':
     if ui < 0: return None, 'no "using namespace metal;"'
     ui += len('using namespace metal;')
     mix = _wl_mix(msl) if wl else None
-    if not mix: wl, wle = [], set()   # an output it cannot interpolate: no wide-line entries
-    head = head[:ui] + '\n\n' + FETCH + (WL_MSL if wl else '') + head[ui:]
+    cmix = _cr_mix(msl, pos) if wl else None
+    cout = _cr_out(msl) if wl else None
+    if not mix or not cmix or not cout: wl, wle = [], set()   # an output it cannot interpolate: no wide-line or conservative entries
+    head = head[:ui] + '\n\n' + FETCH + (WL_MSL + CR_MSL if wl else '') + head[ui:]
     if wl and mix:   # an endpoint's inputs, as the pulling entry's prologue reads them
         wl.insert(0, '\nstatic inline main0_in dm_wl_in(constant dm_vlayout& dm_lay, uint dm_v, uint dm_i, uint dm_b)\n{\n    main0_in in;\n'
-                  + ''.join(f'    in.{n} = as_type<{t}>(dm_fetch(dm_lay, {l}u, dm_v, dm_i, dm_b));\n' for t, n, l in members) + '    return in;\n}\n' + mix)
+                  + ''.join(f'    in.{n} = as_type<{t}>(dm_fetch(dm_lay, {l}u, dm_v, dm_i, dm_b));\n' for t, n, l in members) + '    return in;\n}\n' + mix + cmix + cout)
     return head + body + ''.join(wl), {'entry': 'main0', 'entry_z': 'main0_z' if 'main0_z' in entries else None, 'slot': SLOT, 'inputs': [l for _, _, l in members],
-                                       **({'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl' if 'main0_z' in wle else None} if 'main0' in wle else {})}
+                                       **({'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl' if 'main0_z' in wle else None,
+                                           'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr' if 'main0_z' in wle else None} if 'main0' in wle else {})}

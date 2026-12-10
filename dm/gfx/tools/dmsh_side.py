@@ -25,7 +25,7 @@
 #   · the rarer entry points (main0_discard, main0_tf, the layer ones) stay whole copies.
 # docs/reference/shaders.md, One compile for a vertex shader's libraries, has the measurements.
 # Usage: vs_unit(source with every entry point, dmsh_pull.variant's source or None, dmsh_vin.variant's source or None) → (the compile unit, the reflection's names of the pulling
-# entry points {'entry', 'entry_z', 'entry_wl', 'entry_z_wl'}, of the shadow-input ones {'entry', 'entry_z'}); raises ValueError on a source of another shape
+# entry points {'entry', 'entry_z', 'entry_wl', 'entry_z_wl', 'entry_cr', 'entry_z_cr'}, of the shadow-input ones {'entry', 'entry_z'}); raises ValueError on a source of another shape
 import re, struct
 import dmsh_alpha, dmsh_logic, dmsh_pull
 
@@ -152,7 +152,7 @@ def vs_unit(full, pulled=None, shadowed=None):
     if e0['end'] > ez['start'] or (e0['ret'], ez['ret']) != ('main0_out', 'main0_out') or e0['params'] != ez['params']: raise ValueError('main0 and main0_z differ in more than their bodies')
     gl, z = full[e0['body']:e0['end']], full[ez['body']:ez['end']]   # the body as main0 has it, with the depth line, and as main0_z has it
     if 'return out;' not in z or gl != z.replace('return out;', VS_DEPTH + '\n    return out;'): raise ValueError('main0 is not main0_z with the depth line')
-    taken = [n for n in (*VS_PULLED.values(), *VS_SHADOW.values(), 'main0_wl', 'main0_z_wl') if n in es] + [n for n in ('dm_vs_body', 'dm_wl_in') if n + '(' in full]
+    taken = [n for n in (*VS_PULLED.values(), *VS_SHADOW.values(), 'main0_wl', 'main0_z_wl', 'main0_cr', 'main0_z_cr') if n in es] + [n for n in ('dm_vs_body', 'dm_wl_in') if n + '(' in full]
     if taken: raise ValueError(f'the source has a {taken[0]} already')
     decl, args = [], []
     for p in _params(e0['params']):
@@ -189,15 +189,16 @@ def vs_unit(full, pulled=None, shadowed=None):
     if pulled:   # the layout block and its fetch, where dmsh_pull.variant puts them
         ui = head.find('using namespace metal;')
         if ui < 0: raise ValueError('no "using namespace metal;"')
-        ui += len('using namespace metal;'); head = head[:ui] + '\n\n' + dmsh_pull.FETCH + (dmsh_pull.WL_MSL if wide else '') + head[ui:]
+        ui += len('using namespace metal;'); head = head[:ui] + '\n\n' + dmsh_pull.FETCH + (dmsh_pull.WL_MSL + dmsh_pull.CR_MSL if wide else '') + head[ui:]
     src = (head + f'{VS_BODY}{decl})\n{{\n' + z + '\n' + (f'{VS_BODY_OUT}{decl})\n{{\n    return dm_vs_body({args});\n}}\n\n' if wide or gs_call else '')
            + calling(full[e0['start']:ez['end']], 'dm_vs_body', 1, 1) + rest)   # main0 and main0_z
     pn, vn = {}, {}
     if pulled:
         text, pn = renamed(pulled, VS_PULLED); src += text
-        if wide:   # dm_wl_in, dm_wl_mix, then each entry's body function dm_wlb_<entry> and its wide-line entry <entry>_wl: the pulling variant's last text
+        if wide:   # dm_wl_in, dm_wl_mix, dm_cr_mix, then each entry's body function dm_wlb_<entry>, its wide-line entry <entry>_wl and its conservative entry <entry>_cr: the pulling variant's last text
             wl = pulled[pulled.index('\nstatic inline main0_in dm_wl_in('):]
             pn.update({k: n + '_wl' for n, k in (('main0', 'entry_wl'), ('main0_z', 'entry_z_wl')) if f'\nvertex main0_out {n}_wl(' in wl})
+            pn.update({k: n + '_cr' for n, k in (('main0', 'entry_cr'), ('main0_z', 'entry_z_cr')) if f'\nvertex main0_out_cr {n}_cr(' in wl})   # the conservative entries share the body functions
             src += calling(wl, 'dm_vs_body_o', 'entry_wl' in pn, 'entry_z_wl' in pn)
     if shadowed:
         st = re.search(r'\nstruct main0_in_v\n\{\n.*?\n\};', shadowed, re.S)

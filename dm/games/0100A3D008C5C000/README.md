@@ -287,7 +287,7 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
 
 ## Open
 
-- [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented)
+- [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-drawn-by-the-vertex-shader)
   is unimplemented. The enable setter is ignored and the dilation setter
   reports `[RED] NVN unimplemented function called`. Its visual contribution
   has not been isolated; the diagnostic has not been suppressed.
@@ -308,7 +308,7 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
 - [A captured texture ID whose memory pool was finalized](../../../docs/reference/nvn-objects.md#a-captured-texture-id-whose-memory-pool-was-finalized).
 - [A frame capture runs under the standard thread policy](../../../docs/reference/nvn-objects.md#a-frame-capture-runs-under-the-standard-thread-policy).
 - [A capture refused after a change to the reflection structs](../../../docs/reference/nvn-objects.md#a-capture-refused-after-a-change-to-the-reflection-structs).
-- [Conservative rasterization remains unimplemented](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented).
+- Conservative rasterization is now drawn expanded ([Conservative rasterization drawn by the vertex shader](../../../docs/reference/rendering.md#conservative-rasterization-drawn-by-the-vertex-shader)); not checked on this game.
 - [Transform feedback captures, a pass and a dispatch each](../../../docs/reference/rendering.md#transform-feedback-captures-a-pass-and-a-dispatch-each).
 - [Trinity's rendezvous loses its release on Apple cores](../../../docs/reference/threads.md#trinitys-rendezvous-loses-its-release-on-apple-cores).
 - [Metal's build folders left by pipeline archive flushes](../../../docs/reference/shaders.md#metals-build-folders-left-by-pipeline-archive-flushes).

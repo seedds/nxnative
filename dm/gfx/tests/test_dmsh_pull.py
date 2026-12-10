@@ -39,10 +39,11 @@ class PullingInputs(unittest.TestCase):
 
     def test_inputs_through_the_layout_block(self):
         v, info = dmsh_pull.variant(shader(['float4', 'uint4', 'int4']))
-        self.assertEqual(info, {'entry': 'main0', 'entry_z': 'main0_z', 'slot': 16, 'inputs': [0, 1, 2], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'})
+        self.assertEqual(info, {'entry': 'main0', 'entry_z': 'main0_z', 'slot': 16, 'inputs': [0, 1, 2], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl',
+                                'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'})
         self.assertNotIn('[[stage_in]]', v)
         self.assertNotIn('[[attribute(', v)
-        self.assertEqual(v.count('constant dm_vlayout& dm_lay [[buffer(16)]]'), 4)   # main0 and main0_z, and their wide-line entries
+        self.assertEqual(v.count('constant dm_vlayout& dm_lay [[buffer(16)]]'), 6)   # main0 and main0_z, and their wide-line and conservative entries
         self.assertEqual(v.count('    in.m_1 = as_type<uint4>(dm_fetch(dm_lay, 1u, dm_vid, dm_iid, dm_bi));'), 2)
         self.assertEqual(v.count('    in.m_2 = as_type<int4>(dm_fetch(dm_lay, 2u, dm_vid, dm_iid, dm_bi));'), 2)
         self.assertEqual(v.count('    in.m_2 = as_type<int4>(dm_fetch(dm_lay, 2u, dm_v, dm_i, dm_b));'), 1)   # dm_wl_in, which both wide-line entries call
@@ -70,8 +71,27 @@ class PullingInputs(unittest.TestCase):
             self.assertEqual(g[:g.index('\n}\n')].count('return out;'), 2)   # the body unchanged, its early return included
         self.assertIn('    r.c = mix(a.c, b.c, t);\n    r.gl_Position = mix(a.gl_Position, b.gl_Position, t);\n', v)
         self.assertIn('for (int i = 0; i < 2; i++) r.gl_ClipDistance[i] = mix(a.gl_ClipDistance[i], b.gl_ClipDistance[i], t);', v)
-        self.assertNotIn('r.f =', v)   # a flat output keeps its own endpoint's value
+        self.assertNotIn('r.f = mix(', v)   # a flat output keeps its own endpoint's value
         self.assertEqual(v.count('struct dm_wline'), 1); self.assertEqual(v.count('static inline main0_in dm_wl_in('), 1)
+        self.compiles(v)
+
+    def test_conservative_entry(self):   # nvn_conserv.inc: 3 vertices a triangle, each corner moved outward, its outputs the triangle's there
+        v, info = dmsh_pull.variant(shader(['float4', 'uint4'], ret=True))
+        self.assertEqual((info['entry_cr'], info['entry_z_cr']), ('main0_cr', 'main0_z_cr'))
+        for e in ('main0', 'main0_z'):
+            f = v[v.index(f'vertex main0_out_cr {e}_cr('):]; f = f[:f.index('\n}\n')]
+            self.assertIn('uint dm_ccorner [[vertex_id]]', f); self.assertEqual(f.count('[[vertex_id]]'), 1)   # the corner, not a vertex of the triangle
+            self.assertIn('constant dm_conserv& dm_cr [[buffer(15)]]', f)
+            self.assertEqual(f.count(f'dm_wlb_{e}(dm_wl_in(dm_lay, dm_v.'), 3)   # the body for the three vertices, through the wide-line entries' body function
+            self.assertIn('float3 dm_l = dm_cr_corner(dm_a.gl_Position, dm_b.gl_Position, dm_c.gl_Position, dm_k, dm_cr, dm_box);', f)
+            self.assertIn('main0_out dm_r = dm_cr_mix(dm_a, dm_b, dm_c, dm_l);', f)
+        self.assertIn('    r.c = l.x * a.c + l.y * b.c + l.z * c.c;\n    r.gl_Position = l.x * a.gl_Position + l.y * b.gl_Position + l.z * c.gl_Position;\n', v)
+        self.assertNotIn('r.f = l.x', v)   # a flat output keeps the first vertex's
+        self.assertEqual(v.count('struct dm_conserv'), 1)
+        # its output: main0_out with the shader's own clip distances and the 4 of the bounding box after them, the box's in clip space at the corner's position
+        self.assertIn('    float gl_ClipDistance [[clip_distance]] [6];\n};', v)
+        self.assertIn('    for (int i = 0; i < 2; i++) r.gl_ClipDistance[i] = o.gl_ClipDistance[i];\n    r.gl_ClipDistance[2] = c[0];', v)
+        self.assertIn('return dm_cr_out(dm_r, float4(dm_p.x - dm_box.x * dm_p.w, dm_box.y * dm_p.w - dm_p.x, dm_p.y - dm_box.z * dm_p.w, dm_box.w * dm_p.w - dm_p.y));', v)
         self.compiles(v)
 
     def test_wide_line_template_parameter(self):

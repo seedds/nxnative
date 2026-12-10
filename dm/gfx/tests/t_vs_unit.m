@@ -34,7 +34,7 @@ static NSString *k_py =
 "full = dmsh_entry.vs_depth(src)[1] + dmsh_geometry.capture(src)\n"
 "pv, pinfo = dmsh_pull.variant(full); vv, shadows = dmsh_vin.variant(full)\n"
 "unit, pn, vn = dmsh_side.vs_unit(full, pv, vv)\n"
-"assert pn == {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'} and vn == {'entry': 'main0_v', 'entry_z': 'main0_zv'}, (pn, vn)\n"
+"assert pn == {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'} and vn == {'entry': 'main0_v', 'entry_z': 'main0_zv'}, (pn, vn)\n"
 "assert shadows == [{'location': 2, 'float': 16, 'sint': 17}], shadows\n"
 "strict = [f for f in dmsh_chain.MAC_METAL if not f.startswith('-fmetal-math-mode=')] + ['-fmetal-math-mode=safe', '-ffp-contract=off']\n"
 "def lib(name, text, flags=dmsh_chain.MAC_METAL):\n"

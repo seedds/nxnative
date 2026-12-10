@@ -149,6 +149,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             alu(0x124, InstName.Out, AOut);
             x(0x923, InstName.Isberd, AIsberd, N);
+            x(0x920, InstName.Al2p, AAl2p, N);
             x(0x927, InstName.Ast, AStageOut, N, writesRd: false);
             x(0x34e, InstName.Lepc, ALepc, N);
             x(0x357, InstName.Nop, ANop, N, writesRd: false);
@@ -279,6 +280,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (x.Rd + 1 < RegisterConsts.RegisterZeroIndex)
             {
                 context.Copy(Register(x.Rd + 1, RegisterType.Gpr), Const(0));
+            }
+        }
+
+        // AL2P Rd, Ra, addr (40..50): the physical address of attribute addr indexed by Ra, which ALD / AST with bit 77 then read and write, Ra + addr as on Maxwell
+        // (InstEmitAttribute Al2p). Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders index their attributes this way (44,958 of its shaders)
+        public static void AAl2p(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Rd < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(x.Rd, RegisterType.Gpr), context.IAdd(AGpr(x.Ra), Const(x.Bits(40, 50))));
             }
         }
 

@@ -107,11 +107,9 @@ static void tv_attach(void);
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
-@property (nonatomic) BOOL standing;   // the last orientation followOrientation saw: YES with the phone up
 @property (nonatomic) BOOL shapeAuto;   // Picture shape "auto" resolved the area's shape: the phone may turn, so the picture follows it (dm_screen_shape)
 @property (nonatomic) float lastShape;   // the shape last given to the game (0: 16:9)
 @property (nonatomic) uint32_t lastPixelW, lastPixelH;   // the view's pixels last given to the game (the picture's output is capped to them)
-@property (nonatomic) int playerMode;   // the console mode the player chose (DM_OPMODE, the in-game menu): a phone lying down returns to it
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
 #if __has_include(<UIKit/UIHingeInteraction.h>)
 - (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1));
@@ -182,7 +180,6 @@ static void launcher_done(void) { [g_root startGame]; }
         dm_lan_apply_saved_peers();
         dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
     }
-    self.playerMode = dm_opmode();   // the player's mode; the first layout pass applies the orientation's
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
     if (!getenv("DM_USER")) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"account.user"];
@@ -266,28 +263,9 @@ static void launcher_done(void) { [g_root startGame]; }
     front_ios_boot();
 }
 static UIWindow *g_tv;   // the TV scene's window while one shows the picture (tv_attach)
-// Console mode follows what the player is using while no TV shows the picture: a phone standing up is handheld, so the game's own touch screens (its
-// software keyboard above all) take touches; lying down it returns to the mode the player chose. A TV docks the game whatever the phone does
-// (tv_attach / tv_detach own the mode then). The switch is dm_set_opmode, which pushes the console mode change notification the game watches, so it follows
-// while it runs. The pad's Tap layout follows the console mode instead of forcing it: Tap is offered only while handheld, and a docked game drops it
-// (dm_gamepad_opmode_changed in DmGamepad.m).
-- (void)followOrientation:(CGRect)b {
-    if (g_tv) return;   // the picture is on the TV: docked there
-    BOOL standing = b.size.height > b.size.width;
-    if (standing != self.standing) {
-        self.standing = standing;
-        if (standing) {
-            if (dm_opmode() != 0) { dm_set_opmode(0); dm_gamepad_opmode_changed(); LOG("front end: console mode handheld, a phone standing up (the game's own keyboard takes touches)"); }
-        } else if (dm_opmode() != self.playerMode) {
-            dm_set_opmode(self.playerMode); dm_gamepad_opmode_changed();
-            LOG("front end: console mode %s again, lying down", self.playerMode ? "docked" : "handheld");
-        }
-    }
-}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; if (!self.game) return;
-    [self followOrientation:b];
     // While the picture is on the TV (g_tv) the phone's turn does not shape the game: the TV keeps the picture the phone had when it attached,
     // and the phone's next layout pass after tv_detach sends the shape it has then. A request from here would reshape the TV's picture and cap the
     // game's output to the phone's pixels.
@@ -458,7 +436,6 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_OPMODE")) {
         if (!value) return true;
         int m = atoi(value) ? 1 : 0;
-        g_root.playerMode = m;   // an explicit choice stands for the orientation's auto-pick
         if (g_tv_mode_was >= 0) { g_tv_mode_was = m; LOG("front end: console mode %s once the TV is unplugged (in-game menu)", m ? "docked" : "handheld"); return true; }
         dm_set_opmode(m); dm_gamepad_opmode_changed(); LOG("front end: console mode %s (in-game menu)", m ? "docked" : "handheld");
         return true;

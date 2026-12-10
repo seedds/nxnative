@@ -43,6 +43,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md) — opening tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
+- [Super Mario Odyssey (Switch 2)](dm/games/0400000000010000/README.md) — early gameplay tested
 - [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md) — opening tested
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md) — prologue tested

@@ -172,6 +172,23 @@ int main(void) {
     uint8_t done_rep[] = {0x15, 0x01, 0x01, 0x03, 0x10, 0x78, 0x00, 0x00, 0x01};   // the controller's answer to the last step, as recorded
     CHECK(s2_reply_is(done_rep, sizeof done_rep, S2_CMD_PAIR));
 
+    // Factory shipping mode (0x1FD000): 00 00 00 00 followed by 0xFF filler; console BLE init commands 0x07/0x01 and 0x16/0x01
+    {
+        uint8_t sh[S2_SHIPMENT_CHECK]; memset(sh, 0xFF, sizeof sh);
+        CHECK(!s2_shipment_active(sh, sizeof sh) && s2_shipment_cleared(sh, sizeof sh));   // cleared (all 0xFF)
+        memset(sh, 0, 4);
+        CHECK(s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));   // factory shipping mode
+        CHECK(!s2_shipment_active(sh, 0x1F) && !s2_shipment_active(NULL, sizeof sh));      // too short or NULL
+        sh[12] = 0x00; CHECK(!s2_shipment_active(sh, sizeof sh));                          // non-0xFF after marker: not shipping mode
+        memset(sh, 0, sizeof sh); CHECK(!s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));   // all-zero filler
+        memset(sh, 0xFF, sizeof sh); sh[0] = 0x01; CHECK(!s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));
+        memset(sh, 0xFF, 4); CHECK(!s2_shipment_cleared(sh, 3) && !s2_shipment_cleared(NULL, 4));
+        uint8_t init07[8], init16[8];
+        unhex("0791010100000000", init07); unhex("1691010100000000", init16);
+        CHECK(s2_command(f, sizeof f, S2_CMD_INIT_07, S2_SUB_INIT, NULL, 0) == 8 && !memcmp(f, init07, 8));
+        CHECK(s2_command(f, sizeof f, S2_CMD_INIT_16, S2_SUB_INIT, NULL, 0) == 8 && !memcmp(f, init16, 8));
+    }
+
     // The info block of the right Joy-Con (after the reply's 16 header bytes): serial at 2, ids at 18 and 20
     uint16_t vid, pid; char serial[15];
     n = unhex("0100484357353130303432333437323400007e0566200108023232", b);

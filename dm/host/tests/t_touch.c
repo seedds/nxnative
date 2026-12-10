@@ -3,7 +3,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include "game_profile.h"   // DM_GAME_SCREEN_UNION: whether the profile's adapter draws the interface in a centred 16:9 band (hle_touch.c maps touches then)
 typedef struct { uint32_t id; float x, y; } dm_touch;
+// The frame step page hle_touch.c reads: +0x58 the picture's ratio (zero, 16:9, until the picture-shape cases set one)
+// and +0x1c4 the UI dock (the fraction of the 16:9 layout band the interface moves down; the profile's adapter writes it)
+static uint8_t g_state_page[0x200];
+uint8_t *dm_fps_state = g_state_page;
 void dm_touch_set(const dm_touch *t, int n);
 int touch_fill(void *out, uint64_t now_ns);
 int touch_fill_n(void *out, int max, uint64_t now_ns, int points);
@@ -63,6 +68,44 @@ int main(void) {
         int r = touch_fill_n(got, 16, T0 + 283333339, 0); cases++;
         if (r != 0 || memcmp(got, exp, sizeof exp)) { fails++; printf("\u2717 console mode: an empty state numbered 18\n"); } else printf("\u2713 console mode: an empty state numbered 18\n"); }
     expect("handheld after console mode: number 19, the Start kept (640, 360)", T0 + 300000006, 19, 1, (want_pt[]){{16666667, 1, 6, 640, 360}});
+    dm_touch_set(NULL, 0); touch_fill((uint8_t[0x290]){0}, T0 + 316666673);                 // sample 20: End
+    // 9 Picture shapes: a wider picture centres the interface across part of the width, so x maps; a taller one centres it across part of
+    // the height, so y maps. The game reads the touch panel as 1280x720, so the mapped value is what lands there. The points are off the
+    // middle and the edges: the edges clamp to the same place with or without a mapping, and the middle is a fixed point of every scale.
+    // The mapping is compiled only for the profile whose adapter draws the interface in a centred 16:9 band (hle_touch.c, DM_GAME_SCREEN_UNION):
+    // other profiles, 1.43 included, take their touches as they are and the same points land unmapped.
+    float r = 2.0f; memcpy(g_state_page + 0x58, &r, 4);
+    dm_touch w = {7, 0.25f, 0.5f}; dm_touch_set(&w, 1);
+#if DM_GAME_SCREEN_UNION
+    expect("wider picture: x 0.25 lands at 0.21875 of the width (280, 360)", T0 + 333333340, 21, 1, (want_pt[]){{16666667, 1, 7, 280, 360}});
+#else
+    expect("wider picture: no mapping without the union profile (320, 360)", T0 + 333333340, 21, 1, (want_pt[]){{16666667, 1, 7, 320, 360}});
+#endif
+    dm_touch_set(NULL, 0); touch_fill((uint8_t[0x290]){0}, T0 + 350000007);                 // sample 22: End
+    r = 0.92f; memcpy(g_state_page + 0x58, &r, 4);
+    dm_touch t = {8, 0.5f, 0.6f}; dm_touch_set(&t, 1);
+#if DM_GAME_SCREEN_UNION
+    expect("taller picture: y 0.6 lands at 0.6932 of the height (640, 499)", T0 + 366666674, 23, 1, (want_pt[]){{16666667, 1, 8, 640, 499}});
+#else
+    expect("taller picture: no mapping without the union profile (640, 432)", T0 + 366666674, 23, 1, (want_pt[]){{16666667, 1, 8, 640, 432}});
+#endif
+    dm_touch_set(NULL, 0); touch_fill((uint8_t[0x290]){0}, T0 + 383333341);                 // sample 24: End
+    // 10 The UI dock (state +0x1c4, the profile's adapter): while the game's text keyboard is up the interface is drawn
+    // 323 of its 720-unit layout space lower, so a control sits that fraction of the band below where the band maps it
+    float dock = 323.0f / 720.0f; memcpy(g_state_page + 0x1c4, &dock, 4);
+    dm_touch docked = {10, 0.5f, 0.6f}; dm_touch_set(&docked, 1);
+#if DM_GAME_SCREEN_UNION
+    expect("docked interface: the same touch lands 0.4486 of the band higher (640, 176)", T0 + 400000008, 25, 1, (want_pt[]){{16666667, 1, 10, 640, 176}});
+#else
+    expect("docked interface: no mapping without the union profile (640, 432)", T0 + 400000008, 25, 1, (want_pt[]){{16666667, 1, 10, 640, 432}});
+#endif
+    dm_touch_set(NULL, 0); touch_fill((uint8_t[0x290]){0}, T0 + 416666675);                 // sample 26: End
+    dock = 0.0f; memcpy(g_state_page + 0x1c4, &dock, 4);
+    r = 16.0f / 9.0f; memcpy(g_state_page + 0x58, &r, 4);
+    dm_touch s = {9, 0.25f, 0.6f}; dm_touch_set(&s, 1);
+    expect("16:9 picture: a touch is not mapped (320, 432)", T0 + 433333342, 27, 1, (want_pt[]){{16666667, 1, 9, 320, 432}});
+    dm_touch_set(NULL, 0); touch_fill((uint8_t[0x290]){0}, T0 + 450000009);                 // sample 28: End
+    r = 0.0f; memcpy(g_state_page + 0x58, &r, 4);
     printf("== %d checks, %d failed ==\n", cases, fails);
     return fails != 0;
 }

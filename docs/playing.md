@@ -10,7 +10,7 @@ How to build and install a game: [README](../README.md#how-to-play).
 
 Pack with `--platform visionos`. The game is the same one the iPhone runs, in one system glass window on visionOS 27, not a VR view. The picture fills the glass, keeps its aspect while you resize it, and starts about 1.6 m wide. At Play the window's pixel size and the headset's refresh rate are taken, and that size stays for the rest of the session. M2 headsets go up to 100 Hz. M5 headsets also offer 90, 96 and 120.
 
-A tray on the side of the picture opens when you look at it. It has Play and Settings, and the one in use is highlighted. Settings pauses the game and opens the panel over the picture. Play closes the panel and continues. Dim darkens the environment your other windows are in, and the Digital Crown sets how dark that gets.
+A tray on the side of the picture opens when you look at it. It has Play and Settings, and the one in use is highlighted. Settings pauses the game and opens its own window in front of the game. The game window stays as it is. Play closes that window and continues. Dim darkens the environment your other windows are in, and the Digital Crown sets how dark that gets.
 
 Curved mode draws the picture on its own screen, which costs a little latency, so the flat window stays the full-frame-rate path. The tray and the panel move with that screen. The radius slider runs from a flat card to a wrap of about 800 mm, and starts at a gentle 1800 mm if you turn the curve on with the slider still at flat. Desk, TV and Cinema set the width (0.80 m, 1.60 m, about 3.2 m). Recenter puts the curved screen in front of you. Only recenter moves it. A size change on the flat window is applied when you press Play, so the window does not jump while the panel is open.
 

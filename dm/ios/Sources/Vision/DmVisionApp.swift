@@ -1,6 +1,6 @@
 // visionOS player: one system glass window (the picture opaque inside it), a curved mesh for the optional wrap, and dimming as a mixed immersive space.
-// Play locks the drawable first (front_vision.m), then posts dm.vision.play. Settings pauses over whichever surface is showing the picture. The window is resized to the picture at that
-// Play, and again when a flat size choice is confirmed by the next Play. Curvature copies the presented frame on the present thread (vision_present_mirror).
+// Play locks the drawable first (front_vision.m), then posts dm.vision.play. Settings pauses the game and opens its own window in front of this one. This window is not resized or covered for that.
+// A flat size choice is still applied by the next Play. Curvature copies the presented frame on the present thread (vision_present_mirror).
 import Metal
 import Observation
 import RealityKit
@@ -8,6 +8,7 @@ import SwiftUI
 import UIKit
 
 private let playSpaceID = "play"
+private let settingsWindowID = "settings"
 
 // The present thread blits into a DrawableQueue. Size and format are cached here so that thread never reads a MainActor texture.
 final class VisionMirror: @unchecked Sendable {
@@ -167,6 +168,14 @@ final class VisionStage {
         if sizeChanged && !curve { resizeFlat(keepingWidth: false) }
     }
 
+    // The settings window was closed without Play. Resume, and leave the game window's size alone.
+    func closeSettingsWindow() {
+        guard settings else { return }
+        settings = false
+        sizeAtSettings = nil
+        vision_settings_pause(0)
+    }
+
     func noteHDR(_ on: Bool) { hdr = on }
 
     // First appearance keeps whatever size the system restored. Presets and Play are what force a size.
@@ -244,11 +253,6 @@ final class VisionStage {
             if tray.parent !== screen { screen.addChild(tray) }
             tray.position = SIMD3(-(half + 0.08), 0, 0.03)
             tray.isEnabled = true
-        }
-        if let panel = attachments.entity(for: "panel") {
-            if panel.parent !== screen { screen.addChild(panel) }
-            panel.position = SIMD3(0, 0, 0.05)
-            panel.isEnabled = settings
         }
     }
 
@@ -520,14 +524,6 @@ private struct PlayHost: View {
                       attachmentAnchor: .scene(.leading), contentAlignment: .trailingBack) {
                 ModeTray(stage: stage)
             }
-            .overlay {
-                if stage.playing && stage.settings && !stage.curve {
-                    ZStack {
-                        Color.black.opacity(0.45).ignoresSafeArea()
-                        SettingsPanel(stage: stage)
-                    }
-                }
-            }
             .onAppear {
                 stage.controller = vision_controller_connected() != 0
                 stage.installFlatRange()
@@ -619,7 +615,6 @@ private struct CurveStage: View {
             stage.placeChrome(attachments, in: content)
         } attachments: {
             Attachment(id: "tray") { ModeTray(stage: stage) }
-            Attachment(id: "panel") { SettingsPanel(stage: stage) }
         }
         .modifier(CurveTouch(stage: stage))
         // Flat dimming draws nothing here. A hit-testable view would cover the room and take the click aimed at the window.
@@ -648,13 +643,22 @@ private struct CurveTouch: ViewModifier {
 
 private struct ModeTray: View {
     @Bindable var stage: VisionStage
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var gazed = false
 
     var body: some View {
         VStack(spacing: 8) {
             if gazed {
-                mode("Play", image: "play.fill", selected: !stage.settings) { stage.showPlay() }
-                mode("Settings", image: "slider.horizontal.3", selected: stage.settings) { stage.showSettings() }
+                mode("Play", image: "play.fill", selected: !stage.settings) {
+                    stage.showPlay()
+                    dismissWindow(id: settingsWindowID)
+                }
+                mode("Settings", image: "slider.horizontal.3", selected: stage.settings) {
+                    let open = stage.settings
+                    stage.showSettings()
+                    if !open { openWindow(id: settingsWindowID) }
+                }
             } else {
                 Image(systemName: stage.settings ? "slider.horizontal.3" : "play.fill")
                     .font(.title2)
@@ -732,8 +736,8 @@ private struct SettingsPanel: View {
             }
             .padding(28)
         }
-        .frame(width: 460, height: 560)
-        .glassBackgroundEffect()
+        .frame(width: 520, height: 680)
+        .onDisappear { stage.closeSettingsWindow() }
     }
 
     private func setting<Control: View>(_ title: String, _ detail: String, @ViewBuilder control: () -> Control) -> some View {
@@ -773,6 +777,18 @@ struct DmVisionApp: App {
             PlayHost(stage: stage)
         }
         .defaultSize(width: 1600, height: 900)
+
+        // Its own window, in front of the game window. It does not open with the app, and closing it does not resize the game.
+        WindowGroup(id: settingsWindowID) {
+            SettingsPanel(stage: stage)
+        }
+        .defaultSize(width: 520, height: 680)
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultWindowPlacement { _, _ in
+            WindowPlacement(.utilityPanel, size: CGSize(width: 520, height: 680))
+        }
 
         // Mixed, and coexist, so Play keeps the environment the other windows are in. Progressive would replace it with this space, and the space draws nothing, so the room was black. Dim darkens that same environment; the crown sets how far.
         ImmersiveSpace(id: playSpaceID) {

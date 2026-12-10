@@ -31,9 +31,20 @@ sys_resource	0x0
 # ---- Graphics ----
 # The game selects near-zero depth at boot, so offline pipeline bases use main0_z.
 depth_mode	zero
-# The port asks for two refreshes. The stock engine reaches 60 fps with display pacing alone.
+# The port asks for two refreshes.
 present_interval	display
+# The Frame rate row (settings.tsv) maps onto the limiters this title has. 30 and 60: the host caps presents and writes the engine's own limit to
+# match (hle_fpslock.c). 120: the cooked engine limiter raised to 120 (ue3_defaults.tsv) with the clock kept per platform (settings.py FPS_CHOICE_ENV).
+# Mac: the present pacer (DM_PRESENT_HZ=120, no display link) advances a present deadline by exactly 1/120 s each frame, so the 160 Hz panel
+# (6.25 ms refreshes) alternates 6.25 / 12.5 / 12.5 ms for the 8.333 ms period, where a fixed minimum duration rounded every frame up to 12.5 ms
+# (80 fps, measured). iOS: the display link at mode 2 raises the ProMotion panel to 120, and DM_PRESENT_HZ=120 makes each acquire wait one
+# 120 Hz link tick (hle_nvn.c link_target_hz), with no DM_PRESENT_SCREEN, which only concerns the link-less path. Uncapped (macOS only): the
+# present pacer's off triple (DM_PRESENT_HZ=0, DM_PRESENT_LINK=0, DM_PRESENT_SCREEN=0). Every choice also names DM_PRESENT_INTERVAL=display, the
+# one variable that decides display mode on a profile that does not, because the env files of the builds that set the pacer themselves carried it
+# and a choice must not depend on the profile for it. fps_present 120 is what makes the row offer 120 and Uncapped: it says the cooked engine
+# limiter is raised, so the pacer can hold 120.
 fps_target	60
+fps_present	120
 
 # ---- Shader split ----
 shader_groups	/BmGame/=bmgame /Binaries/=binaries

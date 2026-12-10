@@ -31472,6 +31472,17 @@ static id<MTLTexture> present_copy(id<MTLTexture> src, int k, uint64_t ticket) {
     return v;
 }
 static int g_pq_used_q4 = 1;   // presenting thread only: 1 when the last committed present ran on g_q4, 0 on g_pq4 (drains across queue switches for shared g_fx_present)
+// Deadline pacing for an explicit present rate (DM_PRESENT_HZ > 0, the launcher's 120) is enforced at the frame's START in the acquire (hle_nvn.c acq_pace_do), so this present is
+// immediate: the acquire sleeps until the frame's deadline, the game samples input and draws after that wait, and the finished frame goes to the compositor at once. Holding the finished
+// frame until the deadline instead (presentAtTime:) cost up to one period of input-to-photon latency -- its input had been sampled before the frame's work -- which made 120 feel
+// less responsive than uncapped even though both present as soon as they can. The deadline still advances by exactly 1/120 s per frame there, so on the 160 Hz panel (6.25 ms
+// refreshes) the 8.333 ms period (1.333 refreshes) lands on the 6.25 / 12.5 / 12.5 ms boundaries and averages 120 fps; presentAfterMinimumDuration rounded every frame up to
+// 12.5 ms (80 fps, measured). DM_PRESENT_HZ=0 (uncapped) and the 30/60 caps (DM_FPS_TARGET, which do not set DM_PRESENT_HZ) keep present / presentAfterMinimumDuration.
+static int present_deadline_paced(double period) {
+    static int hz = -1;
+    if (hz < 0) { const char *e = getenv("DM_PRESENT_HZ"); hz = e ? atoi(e) : 0; }
+    return hz > 0 && period > 0;
+}
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
@@ -31669,7 +31680,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         nvn_present_history_put(&g_present_history, pn, tt > 0 ? tt : NVN_PRESENT_UNTIMED);
         pres_seen(pn, tt);
     }];
-    // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
+    // An explicit rate (DM_PRESENT_HZ > 0) is paced by deadline in the acquire, before the frame's work, and presented here at once (hle_nvn.c acq_pace_do): the cap costs no added
+    // input-to-photon latency. The 30/60 caps keep the minimum-duration hold; the display link (target_ts > 0) presents at its target; uncapped presents at once.
 #if TARGET_OS_OSX
     // Compatibility with Steam: its overlay hooks MTLCommandBuffer presentation,
     // not Metal 4's direct drawable presentation. Order its overlay work after
@@ -31694,15 +31706,15 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         uint64_t ev = ++steam_seq;
         [q signalEvent:steam_event value:ev];
         [steam_cb encodeWaitForEvent:steam_event value:ev];
-        if (target_ts <= 0 && period > 0) [steam_cb presentDrawable:dr afterMinimumDuration:period];
+        if (target_ts <= 0 && period > 0 && !present_deadline_paced(period)) [steam_cb presentDrawable:dr afterMinimumDuration:period];
         else [steam_cb presentDrawable:dr];
         [steam_cb commit];
     } else
 #endif
     {
         [q signalDrawable:dr];
-        if (target_ts > 0) [dr present];
-        else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
+        if (target_ts > 0 || period <= 0 || present_deadline_paced(period)) [dr present];
+        else [dr presentAfterMinimumDuration:period];
     }
 #endif
     (void)frame;

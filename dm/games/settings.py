@@ -12,6 +12,27 @@ import game, nacp, nso_syms
 
 SECTIONS = ('Game', 'Controls', 'Performance')   # headings on the single settings screen
 SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows only by optional fields, so a reader of 1 reads every 1
+# The Frame rate row's choices that set more than one variable: {platform: {choice: {VAR: value}}}, written into the row as env_set and applied whole by the
+# launcher (LauncherSettings.swift apply / choose). The row's own variable stays the host's cap (DM_FPS_TARGET=0: none). Both 120 sets raise the game's own
+# limiter and run display mode (one present per display tick); they differ in who raises the screen to 120 and who keeps the clock:
+#   mac  the present pacer keeps the clock (DM_PRESENT_HZ=120) with the display link off (DM_PRESENT_LINK=0). The 160 Hz panel's 6.25 ms refreshes do not
+#        divide the 8.333 ms period (1.333 refreshes), and the link holds every present to its minimum duration, which rounded each frame up to 12.5 ms
+#        (80 fps, measured); the pacer advances a deadline by exactly 1/120 s instead, so frames land on 6.25 / 12.5 / 12.5 ms and average 120.
+#   ios  a ProMotion panel is a true 120 Hz, so the display link at mode 2 (DM_PRESENT_LINK=2) is what raises the panel to 120: without it the layer stays
+#        at 60 and no deadline can lift it. DM_PRESENT_HZ=120 stays as well: it sets the present period to 1/120 s and makes hle_nvn.c link_target_hz() return
+#        120, so an acquire waits ONE 120 Hz link tick per frame. Without it present_itv is 1 (display mode) and mtl_link_wait_tick(1) on the mode-2 link
+#        waits TWO ticks (16.7 ms) -- the mode-2 link's 60 Hz interval, i.e. 60 fps -- so the link alone does not make 120. No DM_PRESENT_SCREEN: it
+#        only concerns the link-less path (nvn_mtl.m present_screen_init).
+# Uncapped, macOS only, is the pacer-off triple (hle_nvn.c present_cfg, nvn_mtl.m present_screen_init). A choice without an entry sets its row's env alone.
+FPS_CHOICE_ENV = {
+    'mac': {
+        '120': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '120', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+        'uncapped': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+    },
+    'ios': {
+        '120': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '120', 'DM_PRESENT_LINK': '2'},
+    },
+}
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
@@ -153,6 +174,10 @@ def build(gid, patched, control, other_programs=()):
             if any(len(o) != 2 for o in opts): sys.exit(f'settings.tsv:{n}: choice values are value=label,...')
             if s['default'] not in [o[0] for o in opts]: s['default'] = opts[0][0]   # a default the game does not offer (a language it lacks): its first
             s['options'] = opts
+            if var == 'DM_FPS_TARGET':
+                # the choices that set more than one variable (FPS_CHOICE_ENV); every other choice sets its row's env alone
+                extra = {o[0]: FPS_CHOICE_ENV[platform][o[0]] for o in opts if o[0] in FPS_CHOICE_ENV[platform]}
+                if extra: s['env_set'] = extra
             if values == 'languages' and not have: s['note'] = UNKNOWN_LANGUAGES
         elif kind == 'range':
             lo, hi, st = (float(x) for x in values.split(':'))

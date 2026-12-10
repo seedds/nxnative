@@ -2499,6 +2499,15 @@ static void acq_wait_unref(acq_wait_t *aw) {
 static int variable_timer(uint64_t due) {
     return due && (!mtl_link_active() || mtl_link_stalled() || mtl_link_rate() < 60);
 }
+// The launcher's explicit present rate (DM_PRESENT_HZ > 0: the 120 row; dm/games/settings.py FPS_CHOICE_ENV). Its deadline is enforced here, at the frame's START,
+// and the present is immediate (nvn_mtl.m present_now): a finished frame held to a deadline (presentAtTime:) sits for up to one period with its input already sampled,
+// while a wait before the frame's work costs no input-to-photon latency -- the input is sampled right after this wait. The deadline advances by exactly one period;
+// a new period, a fresh window, or more than one period behind restarts it one period out (no catch-up burst).
+static int present_hz_explicit(void) {
+    static int hz = -1;
+    if (hz < 0) { const char *e = getenv("DM_PRESENT_HZ"); hz = e ? atoi(e) : 0; }
+    return hz > 0;
+}
 static int acq_pace_ready(const win_t *o, uint64_t at) {
     if (!dm_detclock_enabled()) {
         int snap = mtl_snap_on();
@@ -2507,7 +2516,8 @@ static int acq_pace_ready(const win_t *o, uint64_t at) {
         else if (present_unpaced(o)) {}
         else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
         else if (mtl_link_active()) { if (!link_ready(o)) return 0; }
-        else { if (at > now_ns()) return 0; }
+        else { if (at > now_ns()) return 0;
+               if (present_hz_explicit() && o->acq_due && o->acq_due > now_ns()) return 0; }   // the frame's start deadline, before the work (acq_pace_do)
         if (!present_unpaced(o) && !mtl_present_screen_ready()) return 0;
     } else {
         det_pace_init();
@@ -2558,7 +2568,16 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
             }
         } else {
             follow = 0;
-            if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+            if (present_hz_explicit()) {   // an explicit present rate: its deadline paces the frame's START here, before the work, and the present is immediate (nvn_mtl.m present_now)
+                // One deadline per queue, not per texture: with three active swap chain textures o->avail[idx] is read only every third acquire, so a deadline stored per
+                // texture would be two periods stale when its texture comes round and would never bind. A started frame advances it by one period; more than one period
+                // behind (a hitch, or a period change) restarts it one period out instead of paying the lateness back with a burst of short frames.
+                uint64_t t = now_ns(), due = o->acq_due;
+                if (o->acq_due_period != period || !due || t > due + period) due = t + period;
+                at = due; wait = due > t ? due - t : 0;
+                if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+                o->acq_due = due + period; o->acq_due_period = period;   // after the wait: an acquire that timed out above leaves the deadline for the next attempt
+            } else if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
         }
         if (!present_unpaced(o)) {
             uint64_t sw = 0;
@@ -3876,6 +3895,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
       int paced = !dm_detclock_enabled() && !follow && period > 0 && g_hz > 0;
       dm_vi_frame_queued(g_frame, paced ? now : 0, paced ? pc.target : 0, paced ? 1000000000ull / (uint64_t)g_hz : 0);
       if (!presented) dm_vi_frame_ticket(g_frame, 0); }
+    // The texture's own release (display time + one period) is the swap chain's contract; an explicit present rate (DM_PRESENT_HZ) paces the frame's START in the acquire instead
+    // (acq_pace_do: o->acq_due), because with three active textures this per-image time is read only every third acquire
     if (idx >= 0 && idx < 4) { pthread_mutex_lock(&acq_mu); o->avail[idx] = period ? slot + period : 0; pthread_mutex_unlock(&acq_mu); }
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded

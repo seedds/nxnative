@@ -1067,6 +1067,8 @@ check_t_image_type: RUN_ENV = MTL_DEBUG_LAYER=1
 t_image_srgb: $(OBJ_DIR)/t/t_image_srgb.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_image_srgb: RUN_ENV = MTL_DEBUG_LAYER=1
+t_texinfo_view: $(OBJ_DIR)/t/t_texinfo_view.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_stencil_view: $(OBJ_DIR)/t/t_stencil_view.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_stencil_view: RUN_ENV = MTL_DEBUG_LAYER=1

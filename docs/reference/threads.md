@@ -4,6 +4,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 
 ## Thread creation and cores
 
+### `CreateThread` inherits the creator's `FPCR` and `FPSR`
+
+- **Symptom:** Havok physics bodies whose angular velocity decays toward zero (such as dropped metal or concrete cubes on `X` in *Immortals Fenyx Rising*) trigger `hknpBodyExitedBroadPhaseEvent` (`main+0x2254e0` → `main+0x1fddc80` → `hknpWorld::removeBodies` at `main+0x22e158`) and hang frozen mid-air.
+- **Cause:** Horizon's `svcCreateThread` clones the creating thread's `FPCR` and `FPSR` onto the new thread (`KThreadContext::CloneFpuStatus()`). Darwin's `pthread_create` starts every thread with `FPCR = 0`, dropping `FPCR.FZ` (bit 24, Flush-to-Zero). The game's main thread sets `FPCR.FZ = 1` in Havok's `"Flush Denormals"` initializer (`main+0xbd20`) and Anvil's `TaskManager::Init` (`main+0xfd41ac`) right before spawning `TaskThread00`–`02`, which rely on inheriting it. With `FZ = 0`, Havok's swept-AABB calculation (`main+0x22503c..0x225088`) squares tiny damped angular velocities into a nonzero subnormal float (`~9e-44`), whose `frsqrte` (`~3.3e+21`) overflows float32 when squared and drives `frsqrts` non-finite, collapsing the quantized AABB to `(0, 0, 0)` and ejecting the body from the broadphase.
+- **Fix:** `hle_thread.c` captures the calling thread's `FPCR` and `FPSR` in `svc 0x08` (`CreateThread`) and restores them in `thread_main` right before `dm_thread_enter` (`entry.S` already preserves both across SVCs).
+- **Check:** `t_arbitrate_lock` verifies `FPCR.FZ` and `FPSR` inheritance from `CreateThread` time (even when cleared before `StartThread`), subnormal squaring under inherited `FZ = 1` vs `FZ = 0`. On *Immortals Fenyx Rising* (`01004A600EC0A000`, reporter save from issue #3903), five consecutive cube pickups and `X` drops landed cleanly on the ground with zero `hknpBodyExitedBroadPhaseEvent` hits.
+- **Found on:** [Immortals Fenyx Rising](../../dm/games/01004A600EC0A000/README.md).
+
 ### Application core masks on Switch 2
 
 - **Symptom:** `SaveDataManager` spins at `main+0xda20` and the startup watchdog fires before the game presents a frame.

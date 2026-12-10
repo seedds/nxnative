@@ -340,6 +340,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Threads
 
+- Havok physics bodies whose angular velocity decays toward zero (such as dropped metal or concrete cubes on `X` in *Immortals Fenyx Rising*) trigger `hknpBodyExitedBroadPhaseEvent` (`main+0x2254e0` → `main+0x1fddc80` → `hknpWorld::removeBodies` at `main+0x22e158`) and hang frozen mid-air. → [`CreateThread` inherits the creator's `FPCR` and `FPSR`](../reference/threads.md#createthread-inherits-the-creators-fpcr-and-fpsr)
 - `SaveDataManager` spins at `main+0xda20` and the startup watchdog fires before the game presents a frame. → [Application core masks on Switch 2](../reference/threads.md#application-core-masks-on-switch-2)
 - TSan reports races when guest threads first yield, sleep briefly, or enter rewritten spin waits together; a concurrent caller could also see `DM_YIELD_BACKOFF`'s default cap before its configured cap and start threshold were parsed. → [Concurrent first use of scheduler settings](../reference/threads.md#concurrent-first-use-of-scheduler-settings)
 - a malformed `DM_YIELD_BACKOFF` value can overflow signed multiplication (UBSan abort), silently disable back-off, or classify long positive `SleepThread` calls as polling waits; a valid cap of 1 s or longer passes `tv_nsec >= 1,000,000,000` to `nanosleep` (`EINVAL`), leaving a busy loop instead of sleeping. → [Validating yield back-off durations](../reference/threads.md#validating-yield-back-off-durations)

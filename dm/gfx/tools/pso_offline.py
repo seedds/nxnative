@@ -48,7 +48,7 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, errno, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
@@ -532,16 +532,85 @@ def isolate(items, run):
     return [(items[i], why) for i, why in bad]
 
 
+def publish(src, dst):
+    """Move src to dst atomically, also across volumes: on EXDEV copies data beside dst as <name>.partial (no copy2/chflags), replaces dst, then removes src."""
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try: os.replace(src, dst); return
+    except OSError as e:
+        if e.errno != errno.EXDEV: raise
+    part = dst.with_name(dst.name + '.partial')
+    try: shutil.copyfile(src, part); os.replace(part, dst)
+    except BaseException: part.unlink(missing_ok=True); raise
+    src.unlink(missing_ok=True)
+
+
+def local_scratch_root(need=0):
+    """A local folder for metal-tt / metal-pack scratch: WORK (the NSP script's scratch folder for its child tools), else the system's temporary folder,
+    the first not on vol_space.SLOW_SCRATCH_FS with at least need free bytes, or None."""
+    for root in ((os.environ.get('WORK') or '').strip(), tempfile.gettempdir()):
+        if root and Path(root).is_dir() and vol_space.fs_type(root) not in vol_space.SLOW_SCRATCH_FS and vol_space.free_bytes(root) >= need:
+            return Path(root)
+    return None
+
+
+class Scratch:
+    """Lazy per-step local scratch for a work folder on vol_space.SLOW_SCRATCH_FS (network SMB/NFS, FSKit exFAT/FAT).
+
+    Persistent caches (run.key, key.<arch>, batches.<arch>/, prewarm/) stay in --work so warm builds copy nothing and every completed batch is immediately durable.
+    Only active metal-tt and metal-pack steps allocate a bounded temporary subdir under WORK (else the system's temporary folder) and remove it as soon as the step ends.
+    With --work on an SMB share, metal-tt, air-tt and applegpu-nt hung in kernel state U paging files there (Mario Kart World; docs/reference/packing.md)."""
+    def __init__(self, work):
+        self.work = Path(work)
+        self.fs = vol_space.fs_type(self.work)
+        self.slow = self.fs in vol_space.SLOW_SCRATCH_FS
+        self._lock = threading.Lock()
+        self._root = None
+        self._warned = False
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+    def close(self):
+        with self._lock:
+            root, self._root = self._root, None
+        if root is not None: shutil.rmtree(root, ignore_errors=True)
+
+    def sub(self, name, need=0):
+        """A fresh local subdir for one compile or merge step needing `need` bytes, or None when work is already local or no local volume has room."""
+        if not self.slow: return None
+        with self._lock:
+            if self._root is not None:
+                if vol_space.free_bytes(self._root) >= need:
+                    d = self._root / name; shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
+                    return d
+                if not self._warned:
+                    self._warned = True
+                    print(f'[RED] pso_offline: local scratch ({self._root}) has less than {need / 2**30:.1f} GB free: {name} runs on {self.fs} ({self.work}) and may hang on a network share', flush=True)
+                return None
+            base = local_scratch_root(need)
+            if base is None:
+                if not self._warned:
+                    self._warned = True
+                    print(f'[RED] pso_offline: {self.work} is on {self.fs} and neither WORK nor {tempfile.gettempdir()} has {need / 2**30:.1f} GB free for local scratch: metal-tt works on {self.fs} and may hang on a network share', flush=True)
+                return None
+            self._root = Path(tempfile.mkdtemp(prefix='pso_offline-', dir=base))
+            print(f'pso_offline: {self.work} is on {self.fs}: compiler scratch runs locally ({self._root})', flush=True)
+            d = self._root / name; d.mkdir(parents=True)
+            return d
+
+
 def real_libraries(lib_dir, bases, work, computes=()):
-    """Where metal-tt finds the bases' libraries: it takes file paths, so the libraries of one file, and the functions specialized from a library of their own (needs_cut), get a
-    temporary folder of what this compile reads, which clear_real_libraries removes after it: a library of a folder is linked there, one of a single file copied.
-    An archive whose key still holds compiles nothing and gets none"""
+    """Where metal-tt finds the bases' libraries: it takes file paths, so the libraries of one file, libraries on a slow/network volume (vol_space.SLOW_SCRATCH_FS),
+    and the functions specialized from a library of their own (needs_cut) get a temporary folder of what this compile reads, which clear_real_libraries removes after it:
+    a local folder's library is linked there, one of a single file or a slow/network folder copied. An archive whose key still holds compiles nothing and gets none"""
     cuts = cut_entries(lib_dir, bases, computes)
     folder = os.path.isdir(lib_dir)
-    if folder and not cuts: return lib_dir
+    slow_lib = folder and vol_space.fs_type(lib_dir) in vol_space.SLOW_SCRATCH_FS
+    if folder and not cuts and not slow_lib: return lib_dir
     real = Path(work) / 'libraries'; shutil.rmtree(real, ignore_errors=True); real.mkdir(parents=True)
     for name in sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for lib, _ in computes}):
-        if folder: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
+        if folder and not slow_lib: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
     for lib, entry in sorted(cuts):   # a function specialized from a library of its own (needs_cut)
         (real / f'{cut_name(lib, entry)}.metallib').write_bytes(dmsh_side.cut((real / f'{lib}.metallib').read_bytes(), {entry})[1])
@@ -551,7 +620,7 @@ def real_libraries(lib_dir, bases, work, computes=()):
 def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_errors=True)
 
 
-def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=()):
+def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=(), scratch=None):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
@@ -561,9 +630,15 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
     if dst.is_file() and dst.stat().st_size and kf.is_file() and kf.read_text().strip() == key: return dst, True
     kf.unlink(missing_ok=True)
-    part = work / f'{arch}.mtl4a.partial'
-    write_failed(work, arch, *compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, osmin))
-    os.replace(part, dst); kf.write_text(key + '\n')
+    run_work = scratch.sub(f'batch-{arch}-{work.name}', space_needed(len(bases) + len(computes))) if scratch else None
+    try:
+        cdir = run_work or work
+        cjs = cdir / 'bases.mtl4-json' if run_work else js
+        part = cdir / f'{arch}.mtl4a.partial'
+        write_failed(work, arch, *compile_isolating(lib_dir, bases, computes, cjs, part, cdir, arch, platform, osmin))
+        publish(part, dst); kf.write_text(key + '\n')
+    finally:
+        if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
     return dst, False
 
 
@@ -685,7 +760,7 @@ def files_note(files):   # '820 MB', or '16012 MB in 4 files'
     return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0):
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None):
     """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
     (failed_bases, failed_computes, partials) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
@@ -700,7 +775,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         if old.name not in names: shutil.rmtree(old)
     def one(index, name, group, cgroup):
         print(f'pso_offline: {arch}: batch {index}/{total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache', flush=True)
-        piece, reused = compile_batch(lib_dir, group, work / f'batches.{arch}' / name, arch, platform, osmin, toolchain, cgroup)
+        piece, reused = compile_batch(lib_dir, group, work / f'batches.{arch}' / name, arch, platform, osmin, toolchain, cgroup, scratch=scratch)
         print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
         fb, fc = read_failed(work / f'batches.{arch}' / name, arch); failed[0].extend(fb); failed[1].extend(fc)
         return piece
@@ -717,17 +792,36 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     print(f'pso_offline: {arch}: merging {total} batches' + (f' into {len(chunks)} files, at most {PART_OBJECT_BYTES >> 30} GiB code/data, {PART_BYTES >> 30} GiB total, and {part_pipelines or PART_PIPELINES} pipelines each'
                                                          if len(chunks) > 1 else ''), flush=True)
     log_path = work / f'metal-pack.{arch}.log'; log_path.unlink(missing_ok=True)
-    for chunk, dst in zip(chunks, outs):
-        cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', *map(str, chunk), '-o', str(dst)]
-        with log_path.open('a') as log:   # every file's merge, so a failed one keeps the lines of those before it
-            r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
-        if r.returncode or not dst.is_file() or not dst.stat().st_size:
-            for p in outs: p.unlink(missing_ok=True)
-            sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
-        if not macho_offsets_ok(dst):
-            sz = dst.stat().st_size
-            for p in outs: p.unlink(missing_ok=True)
-            sys.exit(f'[RED] pso_offline: metal-pack output for {arch} overflowed a 32-bit Mach-O section offset ({sz / 2**30:.2f} GiB)')
+    try:
+        for ci, (chunk, dst) in enumerate(zip(chunks, outs)):
+            chunk_bytes = sum(p.stat().st_size for p in chunk)
+            mdir = scratch.sub(f'merge-{arch}-{ci:02d}', chunk_bytes + max(2 << 30, chunk_bytes)) if scratch else None
+            try:
+                if mdir is not None:
+                    staged = mdir / 'in'; staged.mkdir()
+                    inputs = []
+                    for pi, p in enumerate(chunk):
+                        sp = staged / f'{pi:05d}.mtl4a'; shutil.copyfile(p, sp); inputs.append(sp)
+                    out_path, tmp_dir, mlog = mdir / dst.name, mdir, mdir / f'metal-pack.{arch}.log'
+                else:
+                    staged, inputs, out_path, tmp_dir, mlog = None, chunk, dst, work, log_path
+                cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', *map(str, inputs), '-o', str(out_path)]
+                with mlog.open('a') as log:   # every file's merge, so a failed one keeps the lines of those before it
+                    r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(tmp_dir)))
+                if mdir is not None and mlog.is_file():
+                    with log_path.open('ab') as dst_log: dst_log.write(mlog.read_bytes())
+                if r.returncode or not out_path.is_file() or not out_path.stat().st_size:
+                    sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
+                if not macho_offsets_ok(out_path):
+                    sz = out_path.stat().st_size
+                    sys.exit(f'[RED] pso_offline: metal-pack output for {arch} overflowed a 32-bit Mach-O section offset ({sz / 2**30:.2f} GiB)')
+                if staged is not None: shutil.rmtree(staged, ignore_errors=True)
+                if mdir is not None: shutil.copyfile(out_path, dst)
+            finally:
+                if mdir is not None: shutil.rmtree(mdir, ignore_errors=True)
+    except BaseException:
+        for p in outs: p.unlink(missing_ok=True)
+        raise
     return (*failed, outs)
 
 
@@ -834,7 +928,7 @@ def script_libraries(scripts, lib_dir, real):
         data[js] = json.loads(Path(js).read_text())
         for lib in data[js].get('libraries', []):
             p = lib.get('path', '')
-            if Path(p).is_file(): continue
+            if Path(p).is_file() and vol_space.fs_type(p) not in vol_space.SLOW_SCRATCH_FS: continue
             h = lib['label'].upper(); want.add(h)
             if p and not p.startswith('_Path_not_available') and '/' not in p and '\\' not in p: hints.setdefault(h, p)
     real = Path(real); shutil.rmtree(real, ignore_errors=True); real.mkdir(parents=True)
@@ -970,7 +1064,7 @@ def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch
         kept_keys = [int(e['key'], 16) if e.get('key') else 0 for i, e in enumerate(entries) if i not in bad_idx]
         complete = bool(kept_keys) and all(k != 0 for k in kept_keys)
         non_zero = [k for k in kept_keys if k != 0]
-        dst_part = Path(str(dst) + '.partial'); os.replace(part, dst_part); os.replace(dst_part, dst)
+        publish(part, dst)
         if non_zero: write_keys_file(keys_dst, non_zero, complete)
         else: Path(keys_dst).unlink(missing_ok=True)
         Path(failed_dst).write_text(''.join(f'{k}\t{compiler_line(why)}\n' for (_, k, _), why in bad))
@@ -981,7 +1075,7 @@ def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch
         shutil.rmtree(work, ignore_errors=True)
 
 
-def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, lib_dir, batch_size):
+def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, lib_dir, batch_size, scratch=None):
     """Compile prewarm_export.json in sequential content-addressed cached metal-tt batches for each arch in archs and publish <arch>-prewarm-<NN>.mtl4a + .keys + prewarm.tsv into out.
     → ({arch: files}, [(arch, batch name, kind, why)] of pipelines left out). Raises PrewarmFailed when no arch succeeds (or on iOS when any arch fails)"""
     pw, out, export_dir = Path(work) / 'prewarm', Path(out), Path(export_dir)
@@ -1010,7 +1104,8 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
                 ckf.unlink(missing_ok=True); cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: {len(batch)} pipelines, compiling ...', flush=True); t0 = time.time()
                 try:
-                    bad = compile_prewarm_batch(cfg, batch, cache, ckeys, cfailed, arch_dir / f'{stem}.work', arch, platform, osmin, lib_dir)
+                    bwork = (scratch.sub(f'prewarm-{arch}-{stem}', space_needed(len(batch))) if scratch else None) or (arch_dir / f'{stem}.work')
+                    bad = compile_prewarm_batch(cfg, batch, cache, ckeys, cfailed, bwork, arch, platform, osmin, lib_dir)
                 except PrewarmFailed as e:
                     cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
                     if platform != 'macos' or len(archs) == 1: raise
@@ -1051,7 +1146,10 @@ def publish_prewarm(out, sources):
         else: old.unlink(missing_ok=True)
     for name, src in pending.items():
         try: os.link(src, out / name)
-        except OSError: shutil.copyfile(src, out / name)
+        except OSError:
+            dst = out / name; part = dst.with_name(dst.name + '.partial')
+            try: shutil.copyfile(src, part); os.replace(part, dst)
+            except BaseException: part.unlink(missing_ok=True); raise
 
 
 def clear_prewarm(out):
@@ -1061,7 +1159,7 @@ def clear_prewarm(out):
     (out / 'prewarm.tsv').unlink(missing_ok=True)
 
 
-def update_prewarm(a, lib_dir, out, work, archs, zero):
+def update_prewarm(a, lib_dir, out, work, archs, zero, scratch=None):
     """Validate and publish prewarm archives for both iOS and macOS, even when the pair archive uses its fast path; clears stale prewarm files whenever --prewarm-host is omitted or unused"""
     rows = prewarm_rows(a.manifest) if a.prewarm_host else ''
     prewarm = 'none (no --prewarm-host)' if not a.prewarm_host else 'none (the prewarm lists have no R or M rows)'
@@ -1073,7 +1171,7 @@ def update_prewarm(a, lib_dir, out, work, archs, zero):
             export_dir, reused = prewarm_export(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), rop_f16=rop_f16_for(a.platform))
             if reused: print('pso_offline: prewarm: exported descriptors reused (inputs unchanged)')
             tv = tool_version(a.platform)
-            files, pfailed = prewarm_compile(export_dir, out, archs, a.platform, osmin, tv, work, lib_dir, a.batch_size)
+            files, pfailed = prewarm_compile(export_dir, out, archs, a.platform, osmin, tv, work, lib_dir, a.batch_size, scratch=scratch)
             size = sum(f.stat().st_size for fs in files.values() for f in fs)
             prewarm = f'{sum(map(len, files.values()))} files ({size / 2**20:.0f} MB) from {n} rows, {len(pfailed)} pipelines left out (metal-tt could not compile them: left to the device)'
             for arch, name, kind, why in pfailed: print(f'[RED] pso_offline: prewarm: {arch}: metal-tt cannot compile a pipeline of {name} ({kind}: {why}): left out, the device builds it', flush=True)
@@ -1123,6 +1221,12 @@ def main(argv=None):
     if not a.pairs: sys.exit('[RED] pso_offline: no pair lists (--pairs or --game)')
     a.depth = a.depth or 'gl'
     lib_dir, out, work = shader_lib.view(a.msl), Path(a.out), Path(a.work)
+    with Scratch(work) as scratch:
+        return build(a, lib_dir, out, work, scratch)
+
+
+def build(a, lib_dir, out, work, scratch):
+    """main's run, keeping persistent caches in work while compiler scratch runs locally when work is on vol_space.SLOW_SCRATCH_FS"""
     chain = shader_lib.name_of(lib_dir)[2:] if shader_lib.name_of(lib_dir).startswith('b-') else sys.exit(f'[RED] pso_offline: {lib_dir} is not a b-<chain version> folder')
     archs = sorted({arch_name(x) for x in a.gpu.split(',') if x.strip()})
     if not archs: sys.exit('[RED] pso_offline: no GPU architecture (--gpu)')
@@ -1134,7 +1238,7 @@ def main(argv=None):
     quick = None if a.script_only else run_key(a, archs, text, osmin)
     if quick and (notes := run_reused(work, quick, out, archs, a.part_pipelines)):
         print('\n'.join(notes))
-        prewarm = update_prewarm(a, lib_dir, out, work, archs, zero)
+        prewarm = update_prewarm(a, lib_dir, out, work, archs, zero, scratch=scratch)
         if prewarm is not None:
             text = (out / 'archive.tsv').read_text()
             write_changed(out / 'archive.tsv', ''.join(ln + '\n' for ln in text.splitlines() if not ln.startswith('prewarm\t')) + f'prewarm\t{prewarm}\n')
@@ -1180,23 +1284,31 @@ def main(argv=None):
         part = work / f'{arch}.mtl4a.partial'
         for f in [part, *work.glob(f'{arch}-part-*.mtl4a.partial')]: f.unlink(missing_ok=True)
         t1 = time.time(); print(f'pso_offline: {arch}: metal-tt, {len(bases)} bases, {len(computes)} compute pipelines (minutes) ...', flush=True)
-        if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-            fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines)
-        else:
-            fb, fc = compile_isolating(lib_dir, bases, computes, js, part, work, arch, a.platform, osmin)
-            partials = [part]
-        write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
-        total = len(partials)
-        published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
-        for src, target in zip(partials, published[arch]): os.replace(src, target)
-        parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
+        run_work = None
+        try:
+            if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
+                fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch)
+            else:
+                run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
+                cdir = run_work or work
+                cjs = cdir / 'bases.mtl4-json' if run_work else js
+                cpart = cdir / f'{arch}.mtl4a.partial'
+                fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin)
+                partials = [cpart]
+            write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
+            total = len(partials)
+            published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
+            for src, target in zip(partials, published[arch]): publish(src, target)
+            parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
+        finally:
+            if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
         print(f'pso_offline: {arch}: {files_note(published[arch])} in {time.time() - t1:.0f} s')
     keep = {f.name for files in published.values() for f in files}
     for f in out.glob('*.mtl4a'):   # a prewarm-only build has no pair archives, but still has the requested target GPUs; keep their files for publication to reuse
         if f.name.startswith('._'): continue
         if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep): f.unlink()
     write_changed(out / 'prebuilt.tsv', st)
-    prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero)
+    prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero, scratch=scratch)
     rest = list(dict.fromkeys([*rest, *map(pair_of, failed_bases)]))   # the pairs the device still builds: those with function constants, then those metal-tt failed on
     rp = out / 'rest_pairs.tsv'
     if rest: write_changed(rp, ''.join(f'{v}\t{f}\n' for v, f in rest))

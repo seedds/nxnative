@@ -1183,7 +1183,7 @@ def scratch_work(default_dir, gid, environ=None):
         except OSError: pass
 
 
-SLOW_SCRATCH_FS = ('exfat', 'msdos', 'smbfs', 'nfs')   # file systems where per-shader small-file churn is slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS)
+SLOW_SCRATCH_FS = vol_space.SLOW_SCRATCH_FS   # file systems where per-shader small-file churn is slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS)
 SCRATCH_GB = 4   # the free space the system's temporary folder needs to take WORK: Metroid Prime 4 Beyond's 260,000 shaders had at most about 700 MB there at once
 
 

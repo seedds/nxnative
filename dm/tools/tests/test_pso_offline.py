@@ -2,6 +2,7 @@
 .metallib header, the bases the host's prebuild would make (pre_desc) and those it leaves out, the pipelines script, and the per-architecture reuse of metal-tt's archives.
 No game files, Xcode or GPU needed (metal-tt is replaced; temporary files only in a temporary folder)."""
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -351,6 +352,154 @@ class BuildCase(unittest.TestCase):
         args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
             return po.main(args)
+
+
+class LocalScratch(BuildCase):
+    """Per-step local scratch (Scratch, publish) when --work or --msl is on vol_space.SLOW_SCRATCH_FS: persistent caches stay in --work so warm builds create no scratch and
+    completed batches are immediately durable, while metal-tt and metal-pack run locally under WORK (else system temp) and clean up after each step."""
+    def setUp(self):
+        super().setUp()
+        self.local = self.t / 'local'; self.local.mkdir()
+        self.envs = []
+
+    def fake_run(self, cmd, **kw):
+        cmd = [str(c) for c in cmd]
+        if '-version' in cmd: return subprocess.CompletedProcess(cmd, 0, self.compiler + '\n', '')
+        if '--show-sdk-version' in cmd: return subprocess.CompletedProcess(cmd, 0, '27.1\n', '')
+        self.calls.append(cmd); self.envs.append(kw.get('env') or {})
+        out = Path(cmd[cmd.index('-o') + 1])
+        if 'metal-pack' in cmd:
+            inputs = cmd[cmd.index('1') + 1:cmd.index('-o')]
+            out.write_bytes(b'+'.join(Path(p).read_bytes() for p in inputs))
+        else:
+            out.write_bytes(b'archive ' + cmd[cmd.index('-arch') + 1].encode())
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def fs(self, path):
+        p = str(Path(path))
+        return 'smbfs' if p.startswith((str(self.work), str(self.lib))) else 'apfs'
+
+    def on_share(self, *extra, stdout=None):
+        buf = io.StringIO() if stdout is None else stdout
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local), DM_GAMES_DIR=str(self.prof.parent)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(buf):
+            return po.main(args)
+
+    def test_single_and_warm_reuse_create_no_scratch_on_cache_hit(self):
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+        out_arg = self.calls[0][self.calls[0].index('-o') + 1]
+        self.assertTrue(out_arg.startswith(str(self.local)))
+        self.assertTrue(self.envs[0]['TMPDIR'].startswith(str(self.local)))
+        self.assertEqual((self.out / 'applegpu_g18p.mtl4a').read_bytes(), b'archive applegpu_g18p')
+        self.assertTrue((self.work / 'key.applegpu_g18p').is_file())
+        self.assertEqual(list(self.local.iterdir()), [])   # scratch cleaned up
+        with mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('warm reuse must not allocate scratch')):
+            self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(po.shader_lib.pack(str(self.lib), say=lambda m: None))
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0); self.assertTrue((self.work / 'run.key').is_file())
+        with mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('run.key hit must not allocate scratch')):
+            self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_batched_compile_and_merge_run_locally_and_persist_batches_incrementally(self):
+        (self.lib / 'f2_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+        (self.lib / 'f2_b.metallib').write_bytes(metallib([('main0', False)]))
+        (self.prof / 'shader_pairs.tsv').write_text('# pairs\nv\tf\nv\tf2\n')
+        real_fake = self.fake_run
+        def fail_second_batch(cmd, **kw):
+            r = real_fake(cmd, **kw)
+            if 'metal-tt' in cmd and len(self.calls) == 2:
+                return subprocess.CompletedProcess(cmd, 1)
+            return r
+        with mock.patch.object(self, 'fake_run', fail_second_batch):
+            with self.assertRaises(SystemExit): self.on_share('--gpu', 'g18p', '--batch-size', '1')
+        # Batch 1 was published straight to persistent --work before batch 2 failed, and local scratch is cleaned up.
+        self.assertTrue((self.work / 'batches.applegpu_g18p/00001/applegpu_g18p.mtl4a').is_file())
+        self.assertTrue((self.work / 'batches.applegpu_g18p/00001/key.applegpu_g18p').is_file())
+        self.assertEqual(list(self.local.iterdir()), [])
+        self.calls.clear(); self.envs.clear()
+        self.assertEqual(self.on_share('--gpu', 'g18p', '--batch-size', '1'), 0)
+        # Only batch 2 compiled, then metal-pack merged both pieces locally.
+        tt = [c for c in self.calls if 'metal-tt' in c]
+        mp = [c for c in self.calls if 'metal-pack' in c]
+        self.assertEqual(len(tt), 1); self.assertEqual(len(mp), 1)
+        self.assertTrue(tt[0][tt[0].index('-o') + 1].startswith(str(self.local)))
+        self.assertTrue(mp[0][mp[0].index('-o') + 1].startswith(str(self.local)))
+        for inp in mp[0][mp[0].index('1') + 1:mp[0].index('-o')]:
+            self.assertTrue(inp.startswith(str(self.local)))
+        for env in self.envs:
+            self.assertTrue(env['TMPDIR'].startswith(str(self.local)))
+        self.assertEqual((self.out / 'applegpu_g18p.mtl4a').read_bytes(), b'archive applegpu_g18p+archive applegpu_g18p')
+        self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_prewarm_batch_runs_locally_and_reuses_without_scratch(self):
+        vlib = (self.lib / 'v_bp.metallib').read_bytes()
+        flib = (self.lib / 'f_b.metallib').read_bytes()
+        vh, fh = hashlib.sha256(vlib).hexdigest().upper(), hashlib.sha256(flib).hexdigest().upper()
+        exp = self.work / 'prewarm/export'; exp.mkdir(parents=True)
+        (exp / 'prewarm_export.json').write_text(json.dumps({
+            'libraries': [{'label': vh, 'path': 'v_bp.metallib'}, {'label': fh, 'path': 'f_b.metallib'}],
+            'function_descriptors': {'library_function_descriptors': [
+                {'label': 'v', 'library': f'lib:{vh}', 'name': 'main0_z'},
+                {'label': 'f', 'library': f'lib:{fh}', 'name': 'main0'},
+            ]},
+            'pipelines': [{'kind': 'render_pipeline_descriptors', 'key': '1', 'desc': {'vertex_function_descriptor': 'fnd:v', 'fragment_function_descriptor': 'fnd:f'}}],
+        }))
+        self.out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(io.StringIO()):
+            with po.Scratch(self.work) as scratch:
+                po.prewarm_compile(exp, self.out, ['applegpu_g18p'], 'ios', '27.0', self.compiler, self.work, self.lib, 1000, scratch=scratch)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.local)))
+        self.assertEqual(list(self.local.iterdir()), [])
+        self.assertTrue((self.out / 'applegpu_g18p-prewarm-00.mtl4a').is_file())
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('reused prewarm must not allocate scratch')):
+            with po.Scratch(self.work) as scratch:
+                po.prewarm_compile(exp, self.out, ['applegpu_g18p'], 'ios', '27.0', self.compiler, self.work, self.lib, 1000, scratch=scratch)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_local_work_folder_stays_as_it_is(self):
+        with mock.patch.object(po.vol_space, 'fs_type', return_value='apfs'):
+            self.assertEqual(self.main('--gpu', 'g18p'), 0)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.work)))
+        self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_loose_msl_folder_on_slow_fs_copies_libraries(self):
+        w = self.t / 'apfs-work'; w.mkdir()
+        fs = lambda p: 'smbfs' if str(Path(p)).startswith(str(self.lib)) else 'apfs'
+        with mock.patch.object(po.vol_space, 'fs_type', fs):
+            real = po.real_libraries(str(self.lib), [('v_bp', 'main0', 'f_b', 'main0')], w)
+        self.assertEqual(real, w / 'libraries')
+        self.assertTrue((real / 'v_bp.metallib').is_file() and not (real / 'v_bp.metallib').is_symlink())
+        self.assertTrue((real / 'f_b.metallib').is_file() and not (real / 'f_b.metallib').is_symlink())
+
+    def test_publish_across_volumes_and_cleanup_on_error(self):   # cross-volume publish uses copyfile (never copy2/chflags) and cleans .partial on error
+        src, dst = self.t / 'a.mtl4a', self.t / 'b.mtl4a'; src.write_bytes(b'archive')
+        real = os.replace
+        def replace(s, d):
+            if Path(s) == src: raise OSError(errno.EXDEV, 'Cross-device link')
+            return real(s, d)
+        with mock.patch.object(po.os, 'replace', replace), mock.patch.object(po.shutil, 'copy2', side_effect=AssertionError('publish must not use copy2')):
+            po.publish(src, dst)
+        self.assertEqual(dst.read_bytes(), b'archive'); self.assertFalse(src.exists()); self.assertFalse((self.t / 'b.mtl4a.partial').exists())
+        src.write_bytes(b'new')
+        with mock.patch.object(po.os, 'replace', replace), mock.patch.object(po.shutil, 'copyfile', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError): po.publish(src, dst)
+        self.assertEqual(dst.read_bytes(), b'archive'); self.assertTrue(src.exists()); self.assertFalse((self.t / 'b.mtl4a.partial').exists())
+
+    def test_low_space_fallback_warns_once_and_runs_on_work(self):
+        out = io.StringIO()
+        free = lambda p: 100 << 30 if str(Path(p)).startswith(str(self.work)) else 0
+        with mock.patch.object(po.vol_space, 'free_bytes', free):
+            self.assertEqual(self.on_share('--gpu', 'g18p', stdout=out), 0)
+        self.assertIn('[RED] pso_offline:', out.getvalue())
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.work)))
 
 
 class Build(BuildCase):

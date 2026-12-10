@@ -1,5 +1,5 @@
 // The Mii model system data stand-in (hle_mii.c dm_mii_standin, mounted by hle_fs.c MountSystemData): the Switch's MiiModel (0100000000000802) and the Switch 2's MiiResource
-// (0400000000000849) both mount, with every texture and shape file the games name, in the layout their Mii code reads. Nintendo Switch Sports Resort mounts the Switch 2 archive as
+// (0400000000000849, and 0400000000000802 for Mario Kart 8 Deluxe's Switch 2 program) all mount, with every texture and shape file the games name, in the layout their Mii code reads. Nintendo Switch Sports Resort mounts the Switch 2 archive as
 // MiiResource: and, refused, crashed later reading a texture file's part sizes through a null pointer. Expectations are written from the games' readers, not from this code
 #include "../hle_fs.c"
 #include "../hle_mii.c"
@@ -70,6 +70,10 @@ int main(void) {
     g_nmnt = 0;
     CHECK(h_fs_QuerySysDataCache(&cache, 0x0100000000000802ull) == RES_OK && h_fs_MountSysData("MiiResource", 0x0100000000000802ull, NULL, cache) == RES_OK,
           "the Switch's MiiModel still mounts");
+    g_nmnt = 0;
+    CHECK(h_fs_QuerySysDataCache(&cache, 0x0400000000000802ull) == RES_OK && h_fs_MountSysData("MiiResource", 0x0400000000000802ull, NULL, cache) == RES_OK,
+          "the Switch 2's 0400000000000802 mounts too (Mario Kart 8 Deluxe's Switch 2 program; it was \"target not found\")");
+    CHECK(texture_ok("MiiResource:/OunceTextureMidSRGB.dat") && shape_ok("MiiResource:/ShapeHigh.dat"), "with its files");
     CHECK(texture_ok("MiiResource:/NXTextureMidSRGB.dat") && shape_ok("MiiResource:/ShapeHigh.dat"), "with its files");
     snprintf(p, sizeof p, "%s/temp_sysdata/mii", root); struct stat a;
     char q[1200]; snprintf(q, sizeof q, "%s/temp_sysdata/0100000000000802", root); struct stat b2;

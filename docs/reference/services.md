@@ -1646,7 +1646,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** the game creates its lobby's socket as `nn::socket::Socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)` (`main+0xa74f0`, type `0x20000002`), which Horizon's `socket` takes, and makes another one non-blocking afterwards through `Fcntl(F_SETFL)`. The offline BSD service accepted the literal type `SOCK_DGRAM` only and answered ENETDOWN, so the lobby code retried. The network mode's `dm_net_socket` already read these bits.
 - **Fix:** `dm_sk_socket` reads the type's low four bits and its `SOCK_NONBLOCK` (`0x20000000`) and `SOCK_CLOEXEC` (`0x10000000`) bits: a UDP descriptor created with `SOCK_NONBLOCK` behaves as after `Fcntl(F_SETFL, O_NONBLOCK)`, and one created with `SOCK_CLOEXEC` has `FD_CLOEXEC` set as after `Fcntl(F_SETFD, FD_CLOEXEC)`. Any other bit, TCP and other families stay refused.
 - **Check:** `t_net_loopback` creates descriptors with both bits, reads `O_NONBLOCK` and `FD_CLOEXEC` back through `Fcntl(F_GETFL / F_GETFD)`, sees an empty non-blocking receive answer EAGAIN, and sees unknown flag bits and a stream socket with the bit refused. On the game, the same calls then create and bind their sockets, and the lobby's port probes go on without a warning.
-- **Found on:** DOOM (2016) (update 1.4, SDK 6.4.0); its profile and note are its own change.
+- **Found on:** [DOOM (2016)](../../dm/games/0100416004C00000/README.md) (update 1.4, SDK 6.4.0).
 
 ### LAN rooms across nxnative devices
 

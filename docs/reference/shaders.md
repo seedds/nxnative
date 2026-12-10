@@ -35,6 +35,22 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_idcl.py` covers both header layouts, RomFS image input, odd string reference indices, raw and compressed members, paired stages, and malformed ranges. The game notes record the archive and shader counts.
 - **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md), [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md).
 
+### id Tech GLSLC programs in RES archives
+
+- **Symptom:** the shader split finds no shader stages even though the game initializes NVN.
+- **Cause:** RES version 5 stores the Switch GLSLC programs in `renderProg` entries named `generated/nx/*.sb`. The latest `.pindex` is a cumulative directory. Each record gives the payload's patch number, offset and sizes. The payload begins with an eight-byte header after raw Deflate decoding. The game's compressed members end with a sync flush. [DOOMExtract directory layout](https://github.com/emoose/DOOMExtract/blob/master/DOOMExtract/DOOMResourceEntry.cs)
+- **Fix:** `idtech_res.py` reads the current directory and inflates only the shader ranges the splitter requests. The existing GLSLC reader validates and pairs the stages.
+- **Check:** `test_split_idtech_res.py` follows mixed patch references through loose files and RomFS images, checks the pairs and rejects malformed payloads. The 1.4.1 NSP split recovered 863 distinct stages.
+- **Found on:** [DOOM (2016)](../../dm/games/0100416004C00000/README.md).
+
+### Subword stores into halfword-aligned storage buffers
+
+- **Symptom:** large black triangular gaps cover the opening room's floor, mechanical arms and doorway. The gaps are already in the material buffers before lighting.
+- **Cause:** the depth prepass's geometry shaders write 16-bit indices for the indirect material draws. Some output bindings start two bytes into a 32-bit word. The translated `STG.U16` used a 32-bit compare-and-swap at the binding-relative word address, which is misaligned when the binding starts on an odd halfword.
+- **Fix:** `storage_subword_msl` lowers the bounded storage-buffer update to an 8- or 16-bit Metal store at the original byte address. It keeps the direct bounds test and the sparse-page fallback. The game's depth comparisons stay in effect.
+- **Check:** the shader overlay cleared the wedges in a matched standing view. `test_dmsh_storage_subword.py` checks both widths, the sparse fallback and a nonmatching compare-and-swap loop.
+- **Found on:** [DOOM (2016)](../../dm/games/0100416004C00000/README.md).
+
 ### Super Evil Megacorp PAK2 shader resources
 
 - **Symptom:** the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`.

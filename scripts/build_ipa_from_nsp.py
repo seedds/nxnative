@@ -2286,7 +2286,11 @@ def glslc_done(d):   # capture files written whole: a GLSLC output (magic 0x1986
     return out
 
 
-def apple_silicon():   # hw.optional.arm64 is 1 on Apple silicon (for a Python under Rosetta too); an Intel Mac has no such key
+def apple_silicon():
+    """On macOS an arm64 process already proves Apple silicon, without spawning sysctl (a Seatbelt sandbox may refuse hw.optional.arm64 with "Operation not permitted").
+    For x86_64 Python, hw.optional.arm64 is 1 under Rosetta on Apple silicon (so check_native_python() names Rosetta) and missing on an Intel Mac"""
+    if sys.platform != 'darwin': return False
+    if os.uname().machine == 'arm64': return True
     return subprocess.run(['sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True).stdout.strip() == '1'
 
 

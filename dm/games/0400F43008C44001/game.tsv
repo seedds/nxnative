@@ -1,0 +1,40 @@
+# Pokémon Legends: Z-A – Nintendo Switch 2 Edition (Switch 2 program, 2.0.2 = v393216).
+# Game Freak's Trinity engine on SDK 19.3.11 built for the Switch 2 (Ounce), NVN2. Modules main and sdk; every file lives in the Trinity packs of arc/data.trpfs.
+# The upgrade add-on is index 1 (0100F43008C45001), Mega Dimension index 2 (0100F43008C45002); each holds one dummy file. See README.md.
+
+# ---- Identity ----
+title_id	0400F43008C44001
+program_id	0400F43008C44001
+
+# ---- App ----
+name	Pokémon Legends: Z-A – Nintendo Switch 2 Edition
+ipa	PokMonLegendsZANintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	2.0.2	main=b2c251c89844abe55486b5cbab0b2198	sdk=5bf3e50715cd70bef47f1f19cb2f83a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (C / libc), subsdk1 (C / libc)
+modules	main sdk
+romfs_marker	arc/data.trpfs
+zip_store	.bnk:.pck:.trpfd:.trpfs:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/audio/=audio /arc/=arc /system/=system
+shader_note	Pokémon Legends: Z-A – Nintendo Switch 2 Edition shaders
+
+# ---- Rendering ----
+# the game calls nvnDeviceSetDepthMode with near = 0 at boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero

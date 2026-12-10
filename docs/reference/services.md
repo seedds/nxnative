@@ -1664,6 +1664,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_net` and `t_net_loopback` bind a sockaddr whose `sin_len` is `0x80`; `t_svc_memory` forks and checks SVC 7 exits 0.
 - **Found on:** [Portal 2](../../dm/games/0100ABD01785C000/README.md) (1.0.3, `v196608`, SDK 13.3.0, Apple silicon Mac, `DM_NETWORK=lan`). The same `SVC 0x7 … (placeholder returns success)` line was the last before the abort in [The friends notification queue opens offline](#the-friends-notification-queue-opens-offline) (Beach Buggy Racing 2), where the friends call was fixed and the exit path was not.
 
+### Offline local UDP sockets reject `IPPROTO_IP` options
+
+- **Symptom:** under the default offline mode (`DM_NETWORK=off`), a UE4 title crashes on startup (`sig=11 addr=0` at `main+0xc2263c` on Grounded) after `SetSockOpt(fd, IPPROTO_IP (0), IP_MULTICAST_LOOP (11), ..., 1)` fails with `ENOPROTOOPT` (42), while the same build boots cleanly under `DM_NETWORK=lan`.
+- **Cause:** UE4's `FUdpSocketBuilder` configures `IP_MULTICAST_LOOP` on its local UDP sockets (`"Receiver"` / `"Sender"` in `FOEIRemoteMessageManager`), closing the socket and returning `NULL` if `SetSockOpt` fails. The offline BSD service in `dm/host/hle_net.c` rejected every `level != 0xffff` option with `ENOPROTOOPT`, whereas Horizon and network mode's `dm_net_sockopt` accept basic per-socket `IPPROTO_IP` options on IPv4 UDP sockets.
+- **Fix:** `dm_sk_setopt` and `dm_sk_getopt` handle `IPPROTO_IP` (`level == 0`) options `IP_TOS` (3, `int`), `IP_TTL` (4, `int`, default 64, validated `0..255`), `IP_MULTICAST_TTL` (10, default 1, validated `0..255`), and `IP_MULTICAST_LOOP` (11, default 1, stored as `0`/`1`) on offline `SK_UDP` descriptors, accepting both 1-byte and `int` buffers for options 10 and 11. Invalid sizes/ranges fail with `EINVAL` and unsupported options (including multicast group membership) keep returning `ENOPROTOOPT`.
+- **Check:** `t_net_loopback` verifies default values, byte and `int` round-trips, out-of-range and invalid-size `EINVAL`, and unknown-option `ENOPROTOOPT`.
+- **Found on:** Grounded (`01006F301AE9C000`, v1.13 / `v851968`, Unreal Engine 4; PR #3888, not yet in the games table).
+
 ### LAN rooms across nxnative devices
 
 - **Symptom:** a game can exchange UDP packets with itself and still see an empty LAN lobby on another device.

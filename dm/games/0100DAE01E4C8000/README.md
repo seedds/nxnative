@@ -27,5 +27,5 @@ On the Apple M4 Pro, at the title with no window and the same host and shader li
 
 ## Open
 
-- The tested scenes call two unimplemented conservative raster state setters. The log showed no enable call in the tested opening. [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented)
+- The tested scenes call the two conservative raster state setters. The log showed no enable call in the tested opening, so their draws are unchanged. [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-drawn-by-the-vertex-shader)
 - Base-only boot, later gameplay, and iPhone and iPad runtime remain untested. No final Mac app or IPA was built.

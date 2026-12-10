@@ -11,6 +11,9 @@ build	v131072	1.11	main=24db41fcd513d080b4a3bfe4a0e46cf3	subsdk1=73f98f5f7a34d4c
 package	v131072
 shader_versions	v131072
 
+# The 60 fps mode also doubles the speed of frame-based game logic. Choose 30 for original timing.
+fps_target	60
+
 # The host supplies EGL and OpenGL ES. subsdk1 is NintendoSDK_movie.
 modules	main subsdk1 sdk
 romfs_marker	game.win

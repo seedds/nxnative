@@ -259,6 +259,112 @@ class Registry(unittest.TestCase):
         with self.assertRaises(MatchError):
             check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
 
+    def test_monolith_region_lock_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, B, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rule, = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+
+        def build(
+            *,
+            strings=(b'CloudTop', b'CloudData', b'CloudWork'),
+            different_callee=False,
+            wrap_and_w3=0x12000063,      # and w3, w3, #1
+            wrap_w4=0x320003e4,          # mov w4, #1
+            wrap_w5=0x321c03e5,          # mov w5, #0x10
+            clobber_w3_after_and=False,
+            branch_in_wrap=False,
+            dup_clouddata=False,
+        ):
+            img = bytearray(0x4000)
+            text_end = 0x2000
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            ro = 0x2200
+            vas = {}
+            for s in strings:
+                img[ro:ro + len(s) + 1] = s + b'\0'
+                vas[s] = ro
+                ro += len(s) + 1
+            if dup_clouddata:
+                img[ro:ro + 10] = b'CloudData\0'
+
+            impl = 0x1000
+            wrap = 0x1100
+            wrap2 = 0x1200
+            init = 0x0400
+
+            wrap_words = [
+                0xd10083ff,             # sub sp, sp, #0x20
+                wrap_and_w3,
+                wrap_w4,
+                wrap_w5,
+            ]
+            if clobber_w3_after_and:
+                wrap_words.append(0x2a1f03e3)  # mov w3, wzr
+            if branch_in_wrap:
+                wrap_words.append(B(wrap + 4 * len(wrap_words), wrap + 4 * len(wrap_words) + 4))
+            wrap_words.extend([
+                BL(wrap + 4 * len(wrap_words), impl),
+                0x910083ff,             # add sp, sp, #0x20
+                0xd65f03c0,             # ret
+                NOP,
+            ])
+            and_pc = wrap + 4
+            impl_words = [NOP, 0xd65f03c0]
+
+            top_va = vas.get(b'CloudTop', 0x2300)
+            data_va = vas.get(b'CloudData', 0x2320)
+            work_va = vas.get(b'CloudWork', 0x2340)
+
+            code = []
+            def emit(w): code.append(w)
+            def pc(): return init + 4 * len(code)
+
+            for va, callee in ((top_va, wrap), (data_va, wrap2 if different_callee else wrap), (work_va, wrap)):
+                emit(ADRP(2, pc(), va))
+                emit(ADDI(2, 2, va & 0xfff))
+                emit(0x2a1f03e3)
+                emit(BL(pc(), callee))
+            emit(0xd65f03c0)
+
+            funcs = {init: code, impl: impl_words, wrap: wrap_words}
+            if different_callee:
+                funcs[wrap2] = [0xd10083ff, wrap_and_w3, wrap_w4, wrap_w5, BL(wrap2 + 0x10, impl), 0x910083ff, 0xd65f03c0, NOP]
+
+            # Build minimal eh_frame_hdr + eh_frame FDEs
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(funcs) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(funcs))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, ws) in enumerate(sorted(funcs.items())):
+                struct.pack_into('<' + 'I' * len(ws), img, s, *ws)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(ws))
+            return img, text_end, and_pc
+
+        # Matches Region::create wrapper with both orr and movz encodings for w4/w5.
+        for w4, w5 in ((0x320003e4, 0x321c03e5), (0x52800024, 0x52800205)):
+            img, te, and_pc = build(wrap_w4=w4, wrap_w5=w5)
+            got = resolve(img, te, [rule], lambda _: None, red=False)
+            self.assertEqual([c[:3] for c in got], [(and_pc, '63000012', '23008052')])
+
+        # Fails closed on every invalid variant.
+        for label, (img, te, _) in (
+            ('missing CloudData', build(strings=(b'CloudTop', b'CloudWork'))),
+            ('duplicate CloudData string', build(dup_clouddata=True)),
+            ('different callee', build(different_callee=True)),
+            ('missing and w3', build(wrap_and_w3=NOP)),
+            ('missing w4=#1', build(wrap_w4=NOP)),
+            ('missing w5=#0x10', build(wrap_w5=NOP)),
+            ('clobbered w3', build(clobber_w3_after_and=True)),
+            ('branch in wrapper', build(branch_in_wrap=True)),
+        ):
+            self.assertEqual(resolve(img, te, [rule], lambda _: None, red=False), [], f'should fail closed for {label}')
+
     def test_sora_allocator_multiplier_finder(self):
         # sora_allocator_reservation anchors on the sole AllocateAddressRegion caller, survives register
         # reallocation and offset shifts (as between 1st Chapter SDK 19 and 2nd Chapter SDK 21), and fails

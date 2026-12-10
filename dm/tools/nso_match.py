@@ -8,7 +8,9 @@ A rule covers one function ({name, size, fingerprints, cuts}) or several that mu
 together ({name, functions: [{size, fingerprints, cuts}, ...]}): a multi-function rule
 applies only when every one of its functions matches, never in part.
 A cut rule can also anchor on the unique caller of a named import ({name, calls, find[, alias_only]}),
-where find(fn) verifies the build's code and returns function-relative cuts or raises MatchError.
+where find(fn) verifies the build's code and returns function-relative cuts or raises MatchError,
+or on an image-wide locator ({name, locate[, alias_only]}), where locate(module) verifies the build's
+code and data and returns (start, cuts) for a verified unwind function or raises MatchError.
 A rule can identify a short callee through a direct call in a uniquely matched
 caller ({called_by: {size, fingerprints, call}}), checking the callee's own
 fingerprint and original bytes at the resolved target.
@@ -228,7 +230,18 @@ class Image:
     def match(self, rule, *, fps_60=False):
         fps_60 = fps_60 or bool(rule.get('fps_60'))
         validate(rule, position_independent=fps_60)
-        if 'calls' in rule:
+        if 'locate' in rule:
+            res = rule['locate'](self)
+            if not isinstance(res, tuple) or len(res) != 2:
+                raise MatchError('image-anchored cut rule must return (start, cuts)')
+            start, raw_cuts = res
+            if not isinstance(start, int) or start not in self.functions:
+                raise MatchError(f'located start {start!r} is not a verified unwind function')
+            try:
+                _validate_cuts(raw_cuts, self.functions[start] - start, position_independent=fps_60)
+            except ValueError as e:
+                raise MatchError(str(e)) from e
+        elif 'calls' in rule:
             start, calls = _locate_callers(self, rule['calls'])
             fn = Function(self, start, calls)
             raw_cuts = rule['find'](fn)
@@ -580,9 +593,18 @@ def validate(rule, *, position_independent=False):
             raise ValueError('a patch of several functions needs only name, functions and optional alias_only or fps_60')
         if not isinstance(rule['functions'], (list, tuple)) or len(rule['functions']) < 2: raise ValueError('a patch of several functions needs at least two')
         for fn in rule['functions']:
-            if {'name', 'functions', 'alias_only', 'fps_60', 'calls', 'find'} & set(fn):
+            if {'name', 'functions', 'alias_only', 'fps_60', 'calls', 'find', 'locate'} & set(fn):
                 raise ValueError('a function of a patch has size, fingerprints, cuts and optional called_by and check')
             validate(dict(fn, name=rule['name']), position_independent=position_independent)
+        return
+    if 'locate' in rule:
+        required = {'name', 'locate'}
+        if not required <= set(rule) <= required | {'alias_only', 'fps_60'}:
+            raise ValueError('an image-anchored function patch needs name and locate (and optional alias_only or fps_60)')
+        if not isinstance(rule['name'], str) or not rule['name']:
+            raise ValueError('invalid function size/name')
+        if not callable(rule['locate']):
+            raise ValueError('an image-anchored function patch locate must be callable')
         return
     if 'calls' in rule or 'find' in rule:
         required = {'name', 'calls', 'find'}

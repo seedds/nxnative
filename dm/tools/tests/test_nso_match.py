@@ -1090,5 +1090,29 @@ class Patches(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(dict(rule, calls=bad_calls))
 
+    def test_image_anchored_cut_locate(self):
+        img = image({0x200: [MOV, RET]})
+        rule = {'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}
+        got = resolve(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+
+        # Must return a verified unwind function start and a (start, cuts) pair.
+        for bad_fn, pat in (
+            (lambda m: 0x200, 'must return'),
+            (lambda m: (0x204, [(0, 'c0035fd6', '1f2003d5', 'bad')]), 'not a verified unwind function'),
+            (lambda m: (0x200, []), 'no cuts'),
+        ):
+            with self.assertRaisesRegex(MatchError, pat):
+                Image(img, 0x2000).match_patch({'name': 'bad', 'locate': bad_fn})
+
+        # Malformed declarations are rejected by validate().
+        for bad_rule in (
+            {'name': '', 'locate': lambda m: (0x200, [])},
+            {'name': 'bad', 'locate': None},
+            {'name': 'bad', 'locate': lambda m: (0x200, []), 'cuts': []},
+        ):
+            with self.assertRaises(ValueError):
+                validate(bad_rule)
+
 
 if __name__ == '__main__': unittest.main()

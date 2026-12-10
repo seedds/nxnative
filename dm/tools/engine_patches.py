@@ -570,6 +570,151 @@ sora_allocator_reservation_binding = [{
 }]
 
 
+def _find_cstring(image, text_end, text):
+    """Unique offset of NUL-terminated ASCII string `text` at or after text_end."""
+    needle = text + b'\0'
+    hits = []
+    pos = text_end
+    while True:
+        idx = image.find(needle, pos)
+        if idx < 0:
+            break
+        if idx == text_end or image[idx - 1] == 0:
+            hits.append(idx)
+        pos = idx + 1
+    if len(hits) != 1:
+        raise MatchError(f'{len(hits)} {text.decode("ascii")!r} strings (need exactly one)')
+    return hits[0]
+
+
+def _bl_target(w, pc):
+    if (w & 0xfc000000) != 0x94000000:
+        return None
+    imm = w & 0x3ffffff
+    if imm & (1 << 25):
+        imm -= 1 << 26
+    return pc + imm * 4
+
+
+def _find_x2_string_refs(words, start_word, end_word, target_va):
+    """[(adrp_pc, add_pc), ...] for adrp xR, page; ... add x2, xR, #lo loading target_va into x2."""
+    page, lo = target_va & ~0xfff, target_va & 0xfff
+    refs = []
+    for i in range(start_word, end_word):
+        p = adrp(words[i], i * 4)
+        if p is None or p[1] != page:
+            continue
+        rd = p[0]
+        for j in range(i + 1, min(i + 9, end_word)):
+            u = words[j]
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd and (u & 31) == 2 and ((u >> 10) & 0xfff) == lo:
+                refs.append((i * 4, j * 4))
+                break
+            # Stop at direct branches / calls or overwrites of the base register.
+            if (u & 0x7c000000) == 0x14000000 or (u & 0xff000010) == 0x54000000 or (u & 0x7e000000) in (0x34000000, 0x36000000):
+                break
+            if u == 0xd65f03c0 or (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
+                break
+            if adrp(u, j * 4) is not None and (u & 31) == rd:
+                break
+    return refs
+
+
+def locate_monolith_region_lock(module):
+    """Enable the recursive mutex on Monolith's ml::Memory::Region heaps.
+
+    Monolith creates several regions (including CloudData and LayerData) through its
+    Region::create wrapper with isThreadSafe=0 (w3=wzr), then immediately queues multiple
+    concurrent async DevFileThread loads into them (five cloud assets into CloudData;
+    shd_layout.wishp, layer_lut.witx and lay_noise.witx into LayerData). On Horizon OS
+    all four DevFileThread workers share Core 1 at equal priority 46 and never preempt
+    each other during mspace_malloc; on nxnative they run on separate cores and corrupt
+    dlmalloc's treebin or loaded buffers (GitHub issue #796; 9/25 unpatched XCDE 1.1.2
+    Mac boots crashed: 2/25 in CloudData mspace_malloc, 7/25 in LayerData FlushDataCache).
+    Every ml::Memory::Region slot already initializes its recursive nn::os::MutexType, so
+    rewriting `and w3, w3, #1` to `mov w3, #1` in Region::create's wrapper serializes
+    Region::allocate and Region::free across all regions created through it (0/30 crashes).
+    """
+    img, text_end = module.image, module.text_end
+    data_va = _find_cstring(img, text_end, b'CloudData')
+    top_va = _find_cstring(img, text_end, b'CloudTop')
+    work_va = _find_cstring(img, text_end, b'CloudWork')
+
+    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+    data_refs = _find_x2_string_refs(words, 0, len(words), data_va)
+    if len(data_refs) != 1:
+        raise MatchError(f'{len(data_refs)} x2 references to CloudData (need exactly one)')
+    data_adrp, data_add = data_refs[0]
+    owners = [(s, e) for s, e in module.functions.items() if s <= data_adrp and data_add < e]
+    if len(owners) != 1:
+        raise MatchError(f'{len(owners)} unwind functions own CloudData reference at {data_adrp:#x}')
+    start, end = owners[0]
+
+    top_refs = _find_x2_string_refs(words, start // 4, end // 4, top_va)
+    work_refs = _find_x2_string_refs(words, start // 4, end // 4, work_va)
+    if len(top_refs) != 1 or len(work_refs) != 1:
+        raise MatchError(f'expected unique CloudTop/CloudWork refs in {start:#x} (got {len(top_refs)}/{len(work_refs)})')
+    if not (top_refs[0][1] < data_adrp and data_add < work_refs[0][0]):
+        raise MatchError(f'CloudTop/CloudData/CloudWork order mismatch in {start:#x}')
+
+    def next_bl_after(add_pc):
+        for pc in range(add_pc + 4, min(add_pc + 68, end), 4):
+            w = words[pc // 4]
+            target = _bl_target(w, pc)
+            if target is not None:
+                return pc, target
+            if (w & 0xfc000000) == 0x14000000 or (w & 0xff000010) == 0x54000000 or (w & 0x7e000000) in (0x34000000, 0x36000000) or w == 0xd65f03c0:
+                break
+        raise MatchError(f'no straight-line bl after string load at {add_pc:#x}')
+
+    _, top_callee = next_bl_after(top_refs[0][1])
+    _, wrap = next_bl_after(data_add)
+    _, work_callee = next_bl_after(work_refs[0][1])
+    if not (top_callee == wrap == work_callee):
+        raise MatchError(f'CloudTop/CloudData/CloudWork call different functions ({top_callee:#x}, {wrap:#x}, {work_callee:#x})')
+    if wrap not in module.functions:
+        raise MatchError(f'Region::create wrapper at {wrap:#x} has no unwind entry')
+
+    wrap_end = module.functions[wrap]
+    wrap_size = wrap_end - wrap
+    if not (0x20 <= wrap_size <= 0x80):
+        raise MatchError(f'Region::create wrapper at {wrap:#x} has unexpected size {wrap_size:#x}')
+    wrap_pcs = list(range(wrap, wrap_end, 4))
+    wrap_words = [words[pc // 4] for pc in wrap_pcs]
+    and_pcs = [pc for pc, w in zip(wrap_pcs, wrap_words) if w == 0x12000063]  # and w3, w3, #1
+    if len(and_pcs) != 1:
+        raise MatchError(f'Region::create wrapper at {wrap:#x} has {len(and_pcs)} `and w3, w3, #1` instructions (need 1)')
+    if not any(w in (0x320003e4, 0x52800024) for w in wrap_words):  # mov w4, #1
+        raise MatchError(f'Region::create wrapper at {wrap:#x} does not set w4=#1')
+    if not any(w in (0x321c03e5, 0x52800205) for w in wrap_words):  # mov w5, #0x10
+        raise MatchError(f'Region::create wrapper at {wrap:#x} does not set w5=#0x10')
+    wrap_bls = [(pc, t) for pc, w in zip(wrap_pcs, wrap_words) if (t := _bl_target(w, pc)) is not None]
+    if len(wrap_bls) != 1 or wrap_bls[0][1] not in module.functions:
+        raise MatchError(f'Region::create wrapper at {wrap:#x} does not call a single unwind function')
+    and_pc, bl_pc = and_pcs[0], wrap_bls[0][0]
+    if not (and_pc < bl_pc):
+        raise MatchError(f'Region::create wrapper `and w3, w3, #1` at {and_pc:#x} is not before bl at {bl_pc:#x}')
+
+    # Confirm no branch or later write to w3/x3 occurs between `and w3, w3, #1` and `bl`.
+    between = bytes(img[and_pc + 4:bl_pc])
+    ins = list(module.md.disasm(between, and_pc + 4))
+    if len(ins) * 4 != len(between):
+        raise MatchError(f'undecodable instruction in Region::create wrapper at {wrap:#x}')
+    for op in ins:
+        if op.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') or op.mnemonic.startswith('b.'):
+            raise MatchError(f'branch {op.mnemonic} inside Region::create wrapper at {op.address:#x}')
+        _, written = op.regs_access()
+        if {'x3', 'w3'} & {op.reg_name(r) for r in written}:
+            raise MatchError(f'w3 overwritten at {op.address:#x} before Region::create bl')
+
+    return wrap, [(
+        and_pc - wrap,
+        '63000012',  # and w3, w3, #1
+        '23008052',  # mov w3, #1
+        'Monolith ml::Memory::Region: enable recursive mutex (and w3, w3, #1 → mov w3, #1) for concurrent DevFileThread loads',
+    )]
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -646,6 +791,14 @@ MATCH_CUTS = {'main': [
      'cuts': [
          (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
      ]},
+
+    # Monolith creates several ml::Memory::Region heaps (including CloudData and LayerData) through Region::create's wrapper with isThreadSafe=0 (w3=wzr) and immediately
+    # queues concurrent async DevFileThread loads into them. On Switch all four DevFileThread workers share Core 1 at equal priority 46 so mspace_malloc never overlaps; on
+    # nxnative they run on separate cores, corrupting CloudData's dlmalloc treebin at startup, shd_cloud.wishp for a delayed CLD_MDL_CALC null dereference, or LayerData's
+    # shader/texture buffers for a FlushDataCache SIGBUS (GitHub issue #796; 9/25 unpatched XCDE 1.1.2 Mac boots crashed → 0/30 patched). Checked offline on Xenoblade
+    # Chronicles: Definitive Edition 1.1.2 (main+0x6f6758) and Xenoblade Chronicles 2: Torna 1.0.0 (main+0x893c20) and 2.0.1 (main+0x6e8eec).
+    {'name': 'Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads',
+     'locate': locate_monolith_region_lock},
 ]}
 
 

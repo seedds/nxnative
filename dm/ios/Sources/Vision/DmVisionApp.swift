@@ -95,6 +95,10 @@ final class VisionStage {
     private var placeZ: Float = -1.5
     private var placeYaw: Float = 0
     private var placeSet = false
+    // Set when Curve is turned on, until the glass window's pose has been copied. A saved pose is not used for that: it was taken from the head anchor, which stays at the origin, so the screen opened on the floor.
+    private var awaitingWindow = false
+    private var latestWindow: AffineTransform3D?
+    private(set) var anchorTicket = 0
     private var ranged = false
     private(set) var windowWasShrunk = false
     private var savedFlatWidth: CGFloat = 0
@@ -121,11 +125,6 @@ final class VisionStage {
         radiusT = d.object(forKey: "vision.radius") == nil ? dm_vision_radius_default() : d.float(forKey: "vision.radius")
         tiltDeg = d.object(forKey: "vision.tilt") == nil ? 0 : d.float(forKey: "vision.tilt")
         size = d.object(forKey: "vision.size") == nil ? 1 : d.integer(forKey: "vision.size")
-        placeSet = d.bool(forKey: "vision.place.set")
-        placeX = d.float(forKey: "vision.place.x")
-        placeY = d.float(forKey: "vision.place.y")
-        placeZ = d.float(forKey: "vision.place.z")
-        placeYaw = d.float(forKey: "vision.place.yaw")
         radiusT = min(max(radiusT, 0), 1)
         tiltDeg = min(max(tiltDeg, -15), 15)
         if size != 0 && size != 2 { size = 1 }
@@ -142,6 +141,18 @@ final class VisionStage {
 
     func enableCurve() {
         if radiusT <= 0 { radiusT = dm_vision_radius_default() }
+        placeSet = false
+        awaitingWindow = true
+        anchorTicket += 1
+    }
+
+    var curvePlaced: Bool { placeSet && !awaitingWindow }
+
+    func noteWindow(_ sample: AffineTransform3D?) {
+        // The shrunk bar is not the window the person had. Keep the sample from before that resize.
+        guard !windowWasShrunk else { return }
+        latestWindow = sample
+        if awaitingWindow && sample != nil { anchorTicket += 1 }
     }
 
     func scheduleSpace() { spaceTicket += 1 }
@@ -214,6 +225,7 @@ final class VisionStage {
         let length = simd_length(look)
         if length < 1e-3 { look = SIMD3(0, 0, -1) } else { look /= length }
         let pos = SIMD3<Float>(headPos.x, headPos.y, headPos.z) + look * 1.5
+        awaitingWindow = false
         screen.look(at: SIMD3(headPos.x, pos.y, headPos.z), from: pos, relativeTo: nil, forward: .positiveZ)
         let z = simd_act(screen.orientation, SIMD3<Float>(0, 0, 1))
         placeX = pos.x
@@ -240,9 +252,31 @@ final class VisionStage {
         }
         let pixels = frameKey()
         if !pixels.isEmpty && pixels != textureKey { rebuildTexture(pixels) }
-        if !placeSet, let head, head.isAnchored { recenter() }
-        else { applyPose() }
-        if placeSet, let screen, !content.entities.contains(where: { $0 === screen }) { content.add(screen) }
+        if awaitingWindow, let window = latestWindow { adoptWindow(window, in: content) }
+        guard placeSet else { return }
+        applyPose()
+        if let screen, !content.entities.contains(where: { $0 === screen }) { content.add(screen) }
+    }
+
+    // The mesh origin is the screen centre, and its +z points at the person, matching the glass window's pose in this space.
+    private func adoptWindow(_ window: AffineTransform3D, in content: RealityViewContent) {
+        let scene = content.convert(window, from: .immersiveSpace, to: .scene)
+        let pos = scene.translation
+        if abs(pos.x) < 1e-4 && abs(pos.y) < 1e-4 && abs(pos.z) < 1e-4 {
+            vision_log("curve window pose was the origin")
+            return
+        }
+        placeX = pos.x
+        placeY = pos.y
+        placeZ = pos.z
+        let forward = simd_act(scene.rotation, SIMD3<Float>(0, 0, 1))
+        placeYaw = atan2(forward.x, forward.z)
+        placeSet = true
+        awaitingWindow = false
+        applyPose()
+        savePlace()
+        shrinkForCurve()
+        vision_log(String(format: "curve at window %.2f %.2f %.2f", placeX, placeY, placeZ))
     }
 
     func placeChrome(_ attachments: RealityViewAttachments, in content: RealityViewContent) {
@@ -497,6 +531,15 @@ final class VisionStage {
     }
 }
 
+// Centre of the glass window in the immersive space, rotation only. Nil until that space is open. The origin is not a window: the head anchor reports it too, and using it put the screen on the floor.
+private func windowPose(from proxy: GeometryProxy3D) -> AffineTransform3D? {
+    guard let raw = proxy.transform(in: .immersiveSpace), let rotation = raw.rotation else { return nil }
+    let center = proxy.frame(in: .immersiveSpace).center
+    let translation = Vector3D(x: center.x, y: center.y, z: center.z)
+    if abs(translation.x) < 1e-4 && abs(translation.y) < 1e-4 && abs(translation.z) < 1e-4 { return nil }
+    return AffineTransform3D(rotation: rotation, translation: translation)
+}
+
 private func solidImage(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) -> CGImage? {
     let space = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
@@ -520,6 +563,9 @@ private struct PlayHost: View {
     var body: some View {
         HostView()
             .ignoresSafeArea()
+            .onGeometryChange3D(for: AffineTransform3D?.self, of: windowPose(from:)) { _, sample in
+                stage.noteWindow(sample)
+            }
             .ornament(visibility: stage.playing && !stage.curve ? .visible : .hidden,
                       attachmentAnchor: .scene(.leading), contentAlignment: .trailingBack) {
                 ModeTray(stage: stage)
@@ -578,6 +624,7 @@ private struct PlayHost: View {
             VisionMirror.shared.clear()
             vision_picture_hidden(0)
             if stage.windowWasShrunk { stage.restoreFlatWindow() }
+            stage.noteWindow(nil)
             return
         }
         // Already open: dim only changes the surroundings effect on the open space. Reopening it would swap the environment out and back.
@@ -594,7 +641,8 @@ private struct PlayHost: View {
         if stage.curve {
             vision_picture_hidden(1)
             vision_mirror_set(1)
-            stage.shrinkForCurve()
+            // Shrink only after the mesh has copied this window. Resizing first moves the window, and the sample would be the bar.
+            if stage.curvePlaced { stage.shrinkForCurve() }
         } else {
             vision_mirror_set(0)
             VisionMirror.shared.clear()
@@ -610,7 +658,7 @@ private struct CurveStage: View {
     var body: some View {
         RealityView { _, _ in
         } update: { content, attachments in
-            let _ = (stage.curve, stage.playing, stage.settings, stage.radiusT, stage.tiltDeg, stage.size, stage.aspect, stage.hdr, stage.spaceTicket)
+            let _ = (stage.curve, stage.playing, stage.settings, stage.radiusT, stage.tiltDeg, stage.size, stage.aspect, stage.hdr, stage.spaceTicket, stage.anchorTicket)
             stage.syncCurve(&content)
             stage.placeChrome(attachments, in: content)
         } attachments: {

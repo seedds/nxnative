@@ -115,6 +115,8 @@ SWITCH_BINDING = [
     ('pso_mtl4', '', {'what': 'MTL4Compiler pipelines on iOS', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with on an iPhone: {DEFAULT_SOON}'}),
     ('screen_aspect', '', {'what': 'a picture of a taller screen\'s own shape (DM_SCREEN_ASPECT)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code"}),
+    ('screen_union', '', {'what': 'a window that holds every picture shape, so the picture may change shape while the game runs (DM_SCREEN_ASPECT_UNION)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the display-size and frame stubs that read the union window are this build's code; the host's window, picture crop and present fit are general"}),
     ('game_env', 'DOTNET_GCRegionRange=', {'what': ".NET's garbage-collector region range", 'now': 'game', 'goal': 'game', 'purpose': 'address space', 'why': "measured for the game's regions"}),
     ('game_args', '+set r_swapInterval ', {'what': 'native id Tech gameplay rate', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': 'the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds'}),

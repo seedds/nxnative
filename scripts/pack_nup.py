@@ -450,8 +450,92 @@ def sibling_romfs(n, k):
     return out
 
 
-def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'
-    return n.tree_bytes(romfs_of(k, base)) + sum(n.tree_bytes(d) for d in sibling_romfs(n, k).values())
+UPGRADE_MARK = b'aocupgradeversion.txt'   # System/<this>, in a Switch 2 Edition's upgrade add-on: the version its Switch 2 program checks before it layers the add-on over the game data.
+# Its case differs by game (Breath of the Wild and Tears of the Kingdom: AoCUpgradeVersion.txt, Super Mario Bros. Wonder: AocUpgradeVersion.txt)
+
+
+def upgrade_addon(n, k):   # whether add-on package k is a Switch 2 Edition's upgrade add-on: System/AoCUpgradeVersion.txt in its RomFS, in any case
+    if k.kind != ADDON or k.romfs == NO_DIR: return False
+    sysdir = next((i for name, isdir, i in n.children(k.romfs) if isdir and name.lower() == b'system'), None)
+    return sysdir is not None and any(not isdir and name.lower() == UPGRADE_MARK for name, isdir, _ in n.children(sysdir))
+
+
+def lookup(n, d, path):   # (is dir, index) of a path below folder d, or None
+    isdir, i = True, d
+    for part in (p for p in path.split('/') if p):
+        if not isdir: return None
+        hit = next(((sd, j) for name, sd, j in n.children(i) if name == os.fsencode(part)), None)
+        if hit is None: return None
+        isdir, i = hit
+    return isdir, i
+
+
+def tree_files(n, d):   # the relative path of every file below folder d
+    out, todo = [], [(d, '')]
+    while todo:
+        dd, pre = todo.pop()
+        for name, isdir, i in n.children(dd):
+            if isdir: todo.append((i, pre + os.fsdecode(name) + '/'))
+            else: out.append(pre + os.fsdecode(name))
+    return out
+
+
+def merged_program(n, k, app, d, own):
+    """Why the RomFS folder d, which program app (package k) runs with, is a Switch 2 Edition program merged with its application's Switch 1 program but not with the upgrade add-on, so
+    pack_version splits it (own: the profile's program_files, the program's own paths); None when it is not. On the console the Switch 2 program's RomFS holds a few files and mounts
+    the Switch 1 program's by program index (MountRom(name, 0)) and the upgrade add-on (MountAddOnContent). A packer that folds program 0's files into program 1's RomFS and leaves
+    the add-on out gives the game a RomFS that looks complete: Breath of the Wild – Switch 2 Edition then sees content:/System/Version.txt, mounts neither, and stops on the first file
+    of the add-on it needs (Model/TexH.byml). A packer that also merges the add-on (Tears of the Kingdom's and Super Mario Bros. Wonder's NUPs) gives a RomFS the game runs as it is:
+    no split. Every condition below must hold, so a NUP of the console's layout, a program with no profile list and a fully merged RomFS stay as they are"""
+    if not own or not app & 0xFFF or n.application is None or app & ~0xFFF == n.application: return None   # program 0, or a program of its own application: not a Switch 2 Edition program
+    if 0 in sibling_romfs(n, k): return None   # program 0 is in the container: the console's layout
+    hits = [h for p in own if (h := lookup(n, d, p)) is not None]
+    if len(hits) != len(own): return None   # the profile's paths are not all there: not the layout the profile describes
+    files = tree_files(n, d)
+    if len(files) <= sum(len(tree_files(n, i)) if isdir else 1 for isdir, i in hits): return None   # only the program's own files: nothing merged
+    have = set(files)
+    for a in (x for x in n.packages if upgrade_addon(n, x)):
+        missing = [p for p in tree_files(n, a.romfs) if p not in have]
+        if missing: return f'its RomFS holds the files of program 0 ({len(files):,}) but {len(missing):,} of the {a.title_id:016X} upgrade add-on\'s are not merged into it'
+    return None   # no upgrade add-on, or one merged in whole: the game reads one RomFS
+
+
+def subset_entries(n, d, paths):
+    """romfs_image entries ([name, file index, is dir, a, b], breadth-first) of a RomFS of only these paths of folder d: a file, or a folder with everything below it"""
+    root = {}
+    for p in paths:
+        parts = [os.fsencode(x) for x in p.split('/') if x]
+        hit = lookup(n, d, p)
+        if not parts or hit is None: raise Error(f'{n.path}: no {p} in the program\'s RomFS')
+        t = root
+        for x in parts[:-1]: t = t.setdefault(x, {})
+        t[parts[-1]] = ('dir' if hit[0] else 'file', hit[1])
+    ents: list[list] = [[b'', None, True, 0, 0]]
+    specs: list[dict | tuple | None] = [root]   # per entry: a folder made of listed paths (dict), a whole folder of the container ('dir', index), or a file (None)
+    i = 0
+    while i < len(ents):
+        if ents[i][2]:
+            sp = specs[i]
+            assert sp is not None
+            kids = sorted(sp.items()) if isinstance(sp, dict) else [(name, ('dir' if isdir else 'file', j)) for name, isdir, j in n.children(sp[1])]
+            ents[i][3], ents[i][4] = len(ents), len(kids)
+            for name, v in kids:
+                if isinstance(v, dict) or v[0] == 'dir': ents.append([name, None, True, 0, 0]); specs.append(v)
+                else: ents.append([name, v[1], False, 0, 0]); specs.append(None)
+        i += 1
+    return ents
+
+
+def romfs_bytes(n, k, base, own=()):   # the bytes of the images packing version k writes: its own RomFS and the other programs' (own: the profile's program_files, for a merged program)
+    d = romfs_of(k, base)
+    if (app := k_program(n, k)) is not None and merged_program(n, k, app, d, own):
+        return n.tree_bytes(d) + sum(n.files[e[1]][1] for e in subset_entries(n, d, own) if not e[2])
+    return n.tree_bytes(d) + sum(n.tree_bytes(sd) for sd in sibling_romfs(n, k).values())
+
+
+def k_program(n, k):   # the program ID of package k's code, or None without one
+    i = n.child(k.exefs, b'main.npdm') if k.exefs != NO_DIR else None
+    return program_id(n.read(i), f'{k.name} exefs/main.npdm') if i is not None else None
 
 
 def exefs(n, k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
@@ -509,14 +593,15 @@ def verified(n, ents, dst):
         return None
 
 
-def pack(n, d, img, say=print, step=lambda s: None):
-    """The RomFS folder d of the container → img. Returns how: 'kept' (the stamp says the container tree and the packers are the same), 'verified' (the stamp is
+def pack(n, d, img, say=print, step=lambda s: None, *, only=None):
+    """The RomFS folder d of the container → img; only: just these paths of it (subset_entries). Returns how: 'kept' (the stamp says the container tree and the packers are the same), 'verified' (the stamp is
     from another packer, but the image checks against the container's hashes: its stamp is renewed) or 'packed'. step(name): the step it is in, for a progress line"""
     img.parent.mkdir(parents=True, exist_ok=True)
     dst = os.fspath(img)
-    digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes() + n.toc_sha + struct.pack('<I', d)).hexdigest()   # the TOC hash covers every name and file hash
+    digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes() + n.toc_sha + struct.pack('<I', d)
+                            + (b'\0only\0' + '\0'.join(only).encode() if only else b'')).hexdigest()   # the TOC hash covers every name and file hash
     if romfs_image.reusable(dst, digest): return 'kept'
-    ents = entries(n, d)
+    ents = subset_entries(n, d, only) if only else entries(n, d)
     if img.is_file():   # a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
         step('checking the image'); say(f'checking {img} against {n.path.name}')
         if identity := verified(n, ents, dst):
@@ -591,20 +676,28 @@ def _remove_entry(path):   # remove a generated file, symlink (without following
     else: path.unlink(missing_ok=True)
 
 
-def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
+def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None, own=()):
     """One version (the base package, or an update package) → out/ExeFS, out/RomFS.img and its control data, and out/romfs_programs/<index>.img for each other program of the
-    application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say."""
+    application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say. own: the profile's program_files, the paths
+    of the program's own RomFS: a program merged with program 0 but not with its upgrade add-on (merged_program) is split, these paths its RomFS.img and the whole merged RomFS
+    romfs_programs/0.img, the console's layout (program 0's image keeps the program's few files too: they are not told apart, and the game reads program 0's by its own paths)"""
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
-    how = pack(n, d, out / 'RomFS.img', say, step)
-    others = {f'{idx}.img': sd for idx, sd in sibling_romfs(n, k).items()}
+    others = {f'{idx}.img': (sd, f'program {idx} of the application ({n.siblings[idx][0]:016X}): its RomFS') for idx, sd in sibling_romfs(n, k).items()}
+    if why := merged_program(n, k, app, d, own):
+        (note or say)(f'{k.name}: a Switch 2 Edition program merged with program 0: {why}. Split as the console lays it out: {", ".join(own)} → RomFS.img (the profile\'s program_files), '
+                      f'the merged RomFS → {PROGRAMS}/0.img, which the game mounts by program index')
+        how = pack(n, d, out / 'RomFS.img', say, step, only=list(own))
+        others['0.img'] = (d, 'program 0 of the application, merged into this program\'s RomFS by its packer')
+    else:
+        how = pack(n, d, out / 'RomFS.img', say, step)
     progs = out / PROGRAMS
-    for name, sd in others.items():
-        say(f'program {name.removesuffix(".img")} of the application ({n.siblings[int(name.removesuffix(".img"))][0]:016X}): its RomFS → {PROGRAMS}/{name}')
+    for name, (sd, what) in others.items():
+        say(f'{what} → {PROGRAMS}/{name}')
         pack(n, sd, progs / name, say, step)
     control(k, out, app_package(n) if base is None else None, base, say=say if note is None else note)
     _remove_entry(out / 'html')

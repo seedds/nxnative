@@ -1,7 +1,7 @@
 """shader_split.yaz0 against the item-by-item decoder it replaced, kept here as the reference: the same bytes and the same red() text on generated streams
 (a small random encoder, overlapping copies at every short distance, both length forms up to 0x111, n = 0, n ending inside a group or a copy, truncated streams,
 back-references before the start), each as bytes, bytearray and memoryview, through yaz0 (the C decoder where it builds, the Python one after its failures) and
-through the Python decoder alone. Where the C decoder builds, its own result on each stream too: the reference's bytes, or the code of the reference's error,
+through the Python decoder alone, and through yaz0dec.yaz0 (the module tools' decoder: the reference's bytes, or ValueError where the reference is red). Where the C decoder builds, its own result on each stream too: the reference's bytes, or the code of the reference's error,
 and nothing written past n. No game files needed."""
 import ctypes
 import os
@@ -15,6 +15,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
 sys.path.insert(0, str(REPO / 'dm/tools/fuzz'))
+import yaz0dec
 import fuzz_shader_split as fz
 import tool_inputs
 ss = fz.ss
@@ -117,6 +118,11 @@ class Yaz0(unittest.TestCase):
             if d := differ(run(ss.yaz0, kind(s)), want): self.fail(f'{kind.__name__}, {len(s):#x} bytes: {d}')
             with python_only():
                 if d := differ(run(ss.yaz0, kind(s)), want): self.fail(f'the Python decoder, {kind.__name__}, {len(s):#x} bytes: {d}')
+        try: tools = ('ok', yaz0dec.yaz0(bytes(s)))
+        except ValueError as e: tools = ('error', str(e))
+        if want[0] == 'ok':
+            if d := differ(tools, want): self.fail(f'yaz0dec.yaz0, {len(s):#x} bytes: {d}')
+        else: self.assertEqual(tools[0], 'error', f'yaz0dec.yaz0, {len(s):#x} bytes: decoded where the reference is red ({want[1]})')
         if NATIVE:
             (kind, got), kept = native(s)
             self.assertTrue(kept, f'the C decoder wrote past n, {len(s):#x} bytes')

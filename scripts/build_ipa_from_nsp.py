@@ -12,6 +12,8 @@
 # PLATFORM = 'mac-app' / --platform mac-app: everything 'mac' builds, then a self-contained, double-clickable Mac app of the game (dm/mac/pack_app.py) in the NSP folder, <game name>.app (OUT_IPA / -o
 #   names another path): the launcher dm/mac/launcher.c, the Mac host, the RomFS (APFS clones on the build's volume), the Mac shader libraries, the DLC and the rewritten modules inside it; the save
 #   in ~/Library/Application Support/nxnative/<title ID>/, the log in ~/Library/Logs/nxnative/<title ID>.log. Signed ad-hoc, or with MAC_SIGN / --mac-sign; no hardened runtime, no notarization.
+# PLATFORM = 'visionos' / --platform visionos: the same steps as ios, including the iOS shader libraries (the chain is one), then each Mac library's .metal sources compiled again for visionOS (dm/ios/tools/xros_shaders.py).
+#   The IPA and the --prepare-xcode project build the DmVision target: one glass window on visionOS 27. No pipeline archive (the headset builds those bases on its first start). A Vulkan or OpenGL library with no .metal sources stops the pack.
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
@@ -80,7 +82,7 @@ ROMFS = 'bundle'                        # 'bundle' = the game files go into the 
 SHADER_FILES = False                    # True = an NVN game's shader library goes into the IPA as its separate files, for install tools that cannot copy a large file (AltServer: 2 GiB; the game files
                                         #   then need ROMFS 'separate' too). False = the library is one file, which installs faster and other install tools take whatever its size
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
-PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
+PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'visionos' = the same for a Vision Pro window (visionOS 27); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
@@ -1527,6 +1529,13 @@ def check_ios_sdk(env):   # the iOS platform is a separate download in Xcode's C
     dev = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True, env=env).stdout.strip()
     if 'CommandLineTools' in dev: raise BuildError(f'the selected developer folder is the Command Line Tools ({dev}), which have no iOS SDK: select Xcode with sudo xcode-select -s /Applications/Xcode.app')
     raise BuildError('the iOS SDK is not installed: install the iOS platform in Xcode → Settings → Components, or with xcodebuild -downloadPlatform iOS')
+
+
+def check_xros_sdk(env):   # visionOS is its own platform download. A visionOS pack still needs the iOS SDK: the shader chain compiles the iOS libraries before the visionOS retarget.
+    if subprocess.run(['xcrun', '--sdk', 'xros', '--show-sdk-version'], capture_output=True, text=True, env=env).returncode == 0: return
+    dev = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True, env=env).stdout.strip()
+    if 'CommandLineTools' in dev: raise BuildError(f'the selected developer folder is the Command Line Tools ({dev}), which have no visionOS SDK: select Xcode with sudo xcode-select -s /Applications/Xcode.app')
+    raise BuildError('the visionOS SDK is not installed: install the visionOS platform in Xcode → Settings → Components, or with xcodebuild -downloadPlatform visionOS')
 
 
 def check_translator(xlate, env):
@@ -3330,6 +3339,25 @@ def ios_wants_pulling(g, gpus, prepare_xcode, env):
     return (env.get('IOS_PULL') or '1') == '1'
 
 
+def retarget_xros(py, repo, sh, gfx, nvn_gl, env, logs):
+    """Compile the Mac library's .metal sources for visionOS into sh/xros, which build_ipa.sh then takes as MSL_IOS.
+    A library with no .metal sources (a Vulkan or GL metallib alone) stops the pack before any compile: a Mac or iOS metallib does not load on visionOS.
+    A supplemental GL library is checked first, so that failure does not wait behind the NVN compile."""
+    chain = chain_of(repo)
+    if gfx == 'vulkan': jobs = [(sh / 'vk', sh / 'xros' / 'vk')]
+    elif gfx == 'gl': jobs = [(sh / 'gl', sh / 'xros' / 'gl')]
+    else:
+        jobs = []
+        if nvn_gl: jobs.append((sh / 'cache' / 'gl', sh / 'xros' / 'gl'))
+        jobs.append((sh / 'cache' / f'b-{chain}', sh / 'xros' / f'b-{chain}'))
+    tool = repo / 'dm/ios/tools/xros_shaders.py'
+    PROG.stage('visionOS shaders')
+    for src, dst in jobs:
+        run([py, tool, src, dst], logs / f'xros_{dst.name}.log', env=env)
+    PROG.end('visionOS shader libraries')
+    return sh / 'xros'
+
+
 def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, seen=None, pull=None):
     """The iOS shader libraries (dmsh_build.py, which also builds the Mac's into sh/cache when the build wants them), or with mac only the Mac's (a Mac-only build: no IOSOUT). Returns the folder the host takes
     them from. Reused when the shader package (pkg_key, its content; None never reuses) and the chain's tools, the translator's bytes, profile and compilers are as at the last successful build:
@@ -4046,7 +4074,7 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'visionos'), help='ios = the IPA (or the Xcode project); visionos = the same for a Vision Pro window on visionOS 27 (Mac .metal sources retargeted; no pipeline archive); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
@@ -4291,12 +4319,12 @@ def _main(args, cleanup):
     repo = find_repo(here)
     prepare_xcode = args.prepare_xcode or PREPARE_XCODE
     platform = args.platform or PLATFORM
-    if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
+    if platform not in ('ios', 'mac', 'mac-app', 'visionos'): raise BuildError(f'PLATFORM / --platform must be ios, mac, mac-app or visionos: {platform}')
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
     speedfix = getattr(args, 'acnh_speedfix', None)
     if speedfix is not None:
-        if mac: raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
+        if platform != 'ios': raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
         speedfix = speedfix.expanduser().resolve()
         if not speedfix.is_dir(): raise BuildError(f'--acnh-speedfix checkout does not exist: {speedfix}')
     romfs_overlay = getattr(args, 'romfs_overlay', None)
@@ -4478,6 +4506,7 @@ def _main(args, cleanup):
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp))
     logs = work / 'logs'
     check_prereqs(env, xlate, mac)
+    if platform == 'visionos': check_xros_sdk(env)
     picks = pick_nsps(fam, have, versions)
     nup_label = pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ''
 
@@ -4661,6 +4690,8 @@ def _main(args, cleanup):
             mac_out = ios if mac else sh / 'cache'
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
             build_gl_shaders(py, repo, [cap], sh, env, logs, g, mac=mac, mac_out=mac_out)
+    if platform == 'visionos' and gfx != 'none':
+        ios = retarget_xros(py, repo, sh, gfx, nvn_gl, env, logs)
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
@@ -4745,6 +4776,7 @@ def _main(args, cleanup):
     say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
     ipa_work = work / ('ipa-speedfix' if ios_variant else 'ipa')
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
+    if platform == 'visionos': ipa_env.update(DM_PLATFORM='visionos', DM_GEN_SDK='xros', DM_APP_TARGET='DmVision')
     if ios_variant:
         ipa_env.update(DM_IOS_VARIANT=str(ios_variant), PATCHED=str(ios_variant / 'patched'))
     if overlay_spec: ipa_env['DM_IOS_ROMFS_OVERLAY'] = overlay_spec   # build_ipa.sh packs them as <App>/mods/<NNN>, which main.m layers over the RomFS
@@ -4760,9 +4792,10 @@ def _main(args, cleanup):
     if env_file: ipa_env['DM_ENV_FILE'] = str(Path(os.path.expanduser(env_file)).resolve())
     show_fps = SHOW_FPS if args.show_fps is None else args.show_fps
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
-    gpus = ios_gpus(gpu_opt, g, default_gpu_opt)
+    gpus = 'none' if platform == 'visionos' else ios_gpus(gpu_opt, g, default_gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
-    if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
+    if gfx == 'nvn' and platform == 'visionos': say('pipeline archive: none, the device builds the bases on its first start')
+    elif gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
         tsv = work / 'ipa_programs.tsv'; ipa_env['PROGRAMS_TSV'] = str(tsv)
@@ -4781,7 +4814,7 @@ def _main(args, cleanup):
         say(f'game project: {project}')
         say(f'Xcode derived data: {work / "xcode-derived-data"}')
         if separate: say_push_romfs(romfs, bundle_id)
-        say('choose the game scheme in Xcode, select your Team and iPhone or iPad, then Run (Release)')
+        say('choose the game scheme in Xcode, select your Team and ' + ('Vision Pro' if platform == 'visionos' else 'iPhone or iPad') + ', then Run (Release)')
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Xcode project', patched)
         return
     watch = IpaWatch(repo, ipa_work, out_ipa)

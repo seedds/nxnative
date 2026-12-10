@@ -84,6 +84,9 @@ if [ "$PREPARE_XCODE" = YES ]; then
 
 else DM_SCHEME_NAME=DmIOS; fi
 export DM_SCHEME_NAME
+export DM_APP_TARGET=${DM_APP_TARGET:-DmIOS}   # project.yml's scheme builds this target (DmVision for --platform visionos)
+export DM_PLATFORM=${DM_PLATFORM:-ios}         # ios (default) or visionos; the payload and the xcodebuild destination follow it
+export DM_GEN_SDK=${DM_GEN_SDK:-iphoneos}      # gen_build.py's host-shader SDK (xros for visionos)
 # An NVN game's libraries are the folder b-$V or the one file b-$V.img beside its name (dm/tools/shader_lib.py), read in place: whether they hold a shader, one of their files, the path to what is there
 lib_has() { "${DM_PYTHON:-python3}" "$DM/tools/shader_lib.py" has "$1" 2> /dev/null; }
 lib_cat() { "${DM_PYTHON:-python3}" "$DM/tools/shader_lib.py" cat "$1" "$2" 2> /dev/null; }
@@ -236,7 +239,8 @@ if [ -f "$ICON" ]; then
   else
     sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ]
   fi || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
-  printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
+  ICON_PLATFORM=ios; [ "${DM_PLATFORM:-ios}" != visionos ] || ICON_PLATFORM=visionos
+  printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"%s","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' "$ICON_PLATFORM" > "$AI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"
 else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
@@ -253,20 +257,25 @@ fi
 [ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
 xcodegen generate -q > /dev/null || die "xcodegen"
 plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
+[ ! -f Gen/Info-Vision.plist ] || plutil -replace DMTitleID -string "$GAME" -- Gen/Info-Vision.plist || die "DMTitleID"
 PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
 if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
   PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")
 fi
 if [ "$GFXAPI" = nvn ] && [ -n "$PREWARM_URL" ]; then
   plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info.plist || die "DMPrewarmUploadURL"
+  [ ! -f Gen/Info-Vision.plist ] || plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info-Vision.plist || die "DMPrewarmUploadURL"
 fi
 # DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c).
 # plutil -replace inserts or overwrites (and sets the type), so a project.yml that already defines these keys does not abort the prepare.
 COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty; } || { [ -f "$DM/../.nxnative-commit" ] && COMMIT=$(tr -d ' \t\r\n' < "$DM/../.nxnative-commit"); }
 [ -z "${COMMIT:-}" ] || { plutil -replace DMCommit -string "$COMMIT" -- Gen/Info.plist || die "DMCommit"; t "source: $COMMIT"; }
+[ ! -f Gen/Info-Vision.plist ] || [ -z "${COMMIT:-}" ] || { plutil -replace DMCommit -string "$COMMIT" -- Gen/Info-Vision.plist || die "DMCommit"; }
 case "$MSLDIR" in b-*) plutil -replace DMChain -string "${MSLDIR#b-}" -- Gen/Info.plist || die "DMChain";; esac
+[ ! -f Gen/Info-Vision.plist ] || case "$MSLDIR" in b-*) plutil -replace DMChain -string "${MSLDIR#b-}" -- Gen/Info-Vision.plist || die "DMChain";; esac
 # DM_METAL_CAPTURE=1: a development build that may write GPU frame captures (MetalCaptureEnabled; the host's DM_GPU_CAPTURE switch writes them to Documents/gpu_captures)
 if [ "${DM_METAL_CAPTURE:-0}" = 1 ]; then plutil -replace MetalCaptureEnabled -bool true -- Gen/Info.plist || die "MetalCaptureEnabled"; t "Metal frame capture: enabled (DM_METAL_CAPTURE=1)"; fi
+if [ "${DM_METAL_CAPTURE:-0}" = 1 ] && [ -f Gen/Info-Vision.plist ]; then plutil -replace MetalCaptureEnabled -bool true -- Gen/Info-Vision.plist || die "MetalCaptureEnabled"; fi
 RP=; if [ -n "${PROGRAMS_TSV:-}" ]; then   # a game of several programs: each program's files, which the Xcode build phase copies under p<index> as the IPA has them (stage_resources.sh)
   RP=Gen/resources_programs.tsv; printf '# program\tRomFS\tmarker\tiOS shaders\tshader folder (build_ipa.sh)\n' > "$RP"
   M0=$MSLDIR; while IFS= read -r row; do prog_set "$row"; printf '%s\t%s\t%s\t%s\t%s\n' "$PN" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" >> "$RP"; done < <(prog_rows); prog_back; MSLDIR=$M0; fi
@@ -279,14 +288,23 @@ if [ "$PREPARE_XCODE" = YES ]; then
   exit 0
 fi
 
-t "xcodebuild (Release, unsigned, iPhone + iPad)"
+if [ "${DM_PLATFORM:-ios}" = visionos ]; then t "xcodebuild (Release, unsigned, visionOS)"; else t "xcodebuild (Release, unsigned, iPhone + iPad)"; fi
 mkdir -p "$O"
-xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
+if [ "${DM_PLATFORM:-ios}" = visionos ]; then
+xcodebuild -project DmIOS.xcodeproj -scheme "$DM_SCHEME_NAME" -configuration Release -sdk xros -destination 'generic/platform=visionOS' -derivedDataPath "$DD" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
+  DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
+  || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
+# The product directory is Release-xros on current Xcode; find the bundle so a different name still packs.
+APP=$(find "$DD/Build/Products" -type d -name "${DM_APP_TARGET}.app" | head -1)
+else
+xcodebuild -project DmIOS.xcodeproj -scheme "$DM_SCHEME_NAME" -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
   DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
   || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
 # SYMROOT and OBJROOT above keep the unsigned build separate from the interactive Xcode app.
 APP=$DD/Build/Products/Release-iphoneos/DmIOS.app
+fi
 [ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"
 
 # Straight from the sources: the app without its signature, and without the folders an app built before pack_ipa.py still has (DerivedData keeps resources that left the project;
@@ -302,13 +320,14 @@ if [ -n "${DM_ENTITLEMENTS-default}" ]; then
   if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" "$ENT" || die "copy DM_ENTITLEMENTS"
   else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
     '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > "$ENT" || die "entitlements"; fi
-  EXE=$APP/DmIOS; [ ! -f "$APP/Info.plist" ] || EXE=$APP/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist") || die "CFBundleExecutable of $APP"
+  EXE=$APP/${DM_APP_TARGET:-DmIOS}; [ ! -f "$APP/Info.plist" ] || EXE=$APP/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist") || die "CFBundleExecutable of $APP"
   xattr -cr "$EXE" 2> /dev/null   # codesign refuses a file with a resource fork, Finder information or quarantine attributes
   codesign --force --sign - --entitlements "$ENT" "$EXE" || die "ad-hoc signature with the entitlements"
   codesign -d --entitlements - "$EXE" > /dev/null 2>&1 || die "the executable's signature has no entitlements"
   t "entitlements in the executable's ad-hoc signature (the install tool re-signs and keeps them)"
 fi
 P=Payload/DmIOS.app
+if [ "${DM_PLATFORM:-ios}" = visionos ]; then P=Payload/${DM_APP_TARGET}.app; fi
 SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/romfs_programs --skip $P/mods)
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, offline HTML pages and nn::jit image under its own folder
   [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: a game of several programs keeps its programs' files in the app"

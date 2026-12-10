@@ -25,6 +25,20 @@ import xcode_projects
 
 
 class XcodePipelineTests(unittest.TestCase):
+    def test_stage_resources_accepts_a_visionos_device(self):
+        script = REPO / 'dm/ios/tools/stage_resources.sh'
+        with tempfile.TemporaryDirectory() as temporary:
+            src = Path(temporary)
+            base = dict(os.environ, SRCROOT=str(src), TARGET_BUILD_DIR=str(src), UNLOCALIZED_RESOURCES_FOLDER_PATH='DmVision.app')
+            for platform in ('iphoneos', 'xros'):
+                result = subprocess.run(['bash', str(script)], env=dict(base, PLATFORM_NAME=platform), capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Missing game resource paths', result.stderr)
+            for platform in ('iphonesimulator', 'xrsimulator', ''):
+                result = subprocess.run(['bash', str(script)], env=dict(base, PLATFORM_NAME=platform), capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('not a simulator', result.stderr)
+
     def test_prepare_preserves_upstream_options_and_graphics_paths(self):
         for graphics in ('nvn', 'vulkan', 'gl'):
             for derived in (False, True):

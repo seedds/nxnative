@@ -117,8 +117,14 @@ const char *front_ios_device_check(void) {
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take (mtl_init repeats this check for the other routes)
     if (gpu.supportsBCTextureCompression) return NULL;
+#if TARGET_OS_VISION
+    // Vision Pro's GPU has BC, so this is the unexpected case. The iPhone wording would be wrong on a headset.
+    snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use.",
+             gpu ? gpu.name.UTF8String : "no Metal device");
+#else
     snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
              gpu ? gpu.name.UTF8String : "no Metal device");
+#endif
     fprintf(stderr, "[RED] boot: %s\n", msg);
     return msg;
 }
@@ -321,14 +327,27 @@ static void *boot_thread(void *p) {
     fprintf(stderr, "boot: dm_main returned %d\n", rc);
     return NULL;
 }
-void front_ios_boot(void) {   // Called by front_ios.m once the window and Metal view exist
+void front_ios_boot(void) {   // Called once the window and Metal view exist (front_ios.m, or the visionOS front)
     static int once; if (once++ || !g_boot_ok) return;
+#if TARGET_OS_VISION
+    void front_vision_audio_session(void); front_vision_audio_session();   // the visionOS front: the same short buffer, then a spatial experience anchored to the window
+#else
     void front_ios_audio_session(void); front_ios_audio_session();   // set a short I/O buffer before the game opens audio output (front_ios.m)
+#endif
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);   // the Switch main thread stack is set by npdm; the host gives plenty
     pthread_t t; pthread_create(&t, &a, boot_thread, NULL); pthread_detach(t);
 }
 int front_ios_boot_ok(void) { return g_boot_ok; }
 
+// Once, before any UI. iOS calls it from main; the visionOS SwiftUI app calls it from its init, because that app has no UIApplicationMain and no UIKit scene delegate.
+// A second call does not reopen the log or start the preload again.
+int front_player_prepare(void) {
+    static int once;
+    if (!once) { once = 1; g_boot_ok = boot_env(); }
+    return g_boot_ok;
+}
+
+#if !TARGET_OS_VISION
 @interface App : UIResponder <UIApplicationDelegate>
 @end
 @implementation App
@@ -357,6 +376,7 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 @end
 
 int main(int argc, char **argv) {
-    @autoreleasepool { g_boot_ok = boot_env(); }
+    @autoreleasepool { front_player_prepare(); }
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class)); }
 }
+#endif

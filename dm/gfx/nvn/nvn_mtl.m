@@ -54,6 +54,10 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "../../host/programs_tsv.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
 #include "game_profile.h"   // game profile constants (profile id, the profile's switches)
+#include "present_mirror.h"
+// Mac and iOS never register this, so a present there does not take the branch. The visionOS front sets it only while the curved mesh is showing.
+static dm_present_mirror_fn g_present_mirror;
+void dm_present_mirror_set(dm_present_mirror_fn fn) { g_present_mirror = fn; }
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
 // The NVN driver's constant segments c0 and c2 (byte offsets, slot counts) and the binding kinds of the shader reflection have one definition, which the shader build reads too (dmsh_build.py through dmsh_abi.py)
@@ -28790,9 +28794,19 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 // seconds, and each synchronous build stalls the replay about 80 ms (Xenoblade Chronicles DE, 0400FF500E34A001: 1280x720 to 960x540, 191 builds and 190 frames of
 // about 88 ms in 5 minutes of play). A kept scaler that becomes the network's current one again starts with a reset, as a new one does: its history is from another size.
 // Finalized networks (mtl_dlss_forget) drop all their cached scalers via deferred release on the replay thread so dead networks do not pin GPU memory across slots.
+// MetalFX's temporal scaler is API_UNAVAILABLE(visionos). NVN2 DLSS takes the bilinear stand-in there. The spatial scaler is a different type and stays.
+#if TARGET_OS_VISION
+#define DM_DLSS_METALFX 0
+#else
+#define DM_DLSS_METALFX 1
+#endif
 typedef struct {
     uint64_t net, used;
+#if DM_DLSS_METALFX
     id<MTL4FXTemporalScaler> sc;
+#else
+    id sc;
+#endif
     id<MTLTexture> inputs[DLSS_TEXTURES];
     id<MTLTexture> mv_in;   // pre-27 fallback: output-size motion vectors drawn down to the input's size (dlss_motion_to_input)
     NSUInteger key[11];
@@ -28874,6 +28888,7 @@ static int dlss_can_stage(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> de
     }
     return 1;
 }
+#if DM_DLSS_METALFX
 static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih) {
     dlss_retire_drain();
     const int out_mv = dlss_motion_is_output_res(c, mot, iw, ih, out.width, out.height);
@@ -28952,6 +28967,14 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
               e->out_mv ? " (output-size)" : "", (unsigned long)out.pixelFormat, e->mask ? (unsigned long)bias.pixelFormat : 0ul);
     return e->sc ? e : NULL;
 }
+#else
+static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih) {
+    (void)c; (void)col; (void)dep; (void)mot; (void)out; (void)bias; (void)iw; (void)ih;
+    static int once; if (!once++) MLOG("DLSS: MetalFX's temporal scaler is unavailable on visionOS; scaling bilinearly");
+    return NULL;
+}
+#endif
+#if DM_DLSS_METALFX
 static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *src, NSUInteger iw, NSUInteger ih) {
     id<MTL4FXTemporalScaler> sc = e->sc;
     MTLTextureUsage mask_usage = 0;
@@ -28987,6 +29010,11 @@ static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> 
     }
     return 1;
 }
+#else
+static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *src, NSUInteger iw, NSUInteger ih) {
+    (void)e; (void)a; (void)src; (void)iw; (void)ih; return 0;
+}
+#endif
 // MetalFX's Metal 4 scalers open encoders of their own with no barrier, before or after their work. Before them, in cb: an encoder that waits for the queue's earlier work and
 // holds the queue's later work (the scaler's encoders) behind its own, a copy: from src's region at o into dst at the origin when the caller copies (the present's crop), else
 // one word of a scratch buffer. Barriers around no work order nothing (An encoder of barriers alone orders nothing, docs/reference/rendering.md): behind an empty encoder of
@@ -29103,6 +29131,7 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
 // Pre-27 fallback for output-size motion vectors (macOS / iOS 26.x, where MetalFX has no outputResolutionMotionVectorsEnabled): draw the output-size map down to the input's size
 // (nearest texel: averaging dilated vectors across an edge makes motion no pixel has) into e->mv_in and scale the motion vectors by input / output. Uses sc.outputWidth / outputHeight
 // (not the record's builder ow / oh, which NetworkResize leaves stale). → 0 when the texture or draw fails
+#if DM_DLSS_METALFX
 static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *mot, NSUInteger iw, NSUInteger ih) {
     id<MTLTexture> m = *mot; id<MTL4FXTemporalScaler> sc = e->sc;
     NSUInteger ow = sc.outputWidth, oh = sc.outputHeight;
@@ -29128,6 +29157,11 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
     a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
     return 1;
 }
+#else
+static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *mot, NSUInteger iw, NSUInteger ih) {
+    (void)e; (void)a; (void)mot; (void)iw; (void)ih; return 0;
+}
+#endif
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
@@ -29172,6 +29206,7 @@ static void dlss_eval(const p_dlss *c) {
         else ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
         return;
     }
+#if DM_DLSS_METALFX
     id<MTL4FXTemporalScaler> sc = e->sc;
     MTLTextureUsage col_use = sc.colorTextureUsage | (keep_alpha ? MTLTextureUsageShaderRead : 0);
     MTLTextureUsage out_use = sc.outputTextureUsage | (keep_alpha ? MTLTextureUsageRenderTarget : 0);
@@ -29252,6 +29287,7 @@ static void dlss_eval(const p_dlss *c) {
         rec_cb_block(g_cb, encode_scaler);
     }
     ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
+#endif
 }
 
 // The colour channels a Metal format has, as a channel write mask: a clear whose mask covers them all writes every texel whole (FINAL FANTASY TACTICS - The Ivalice Chronicles clears an
@@ -31773,6 +31809,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     }
 #endif
     (void)frame;
+    // After a successful present only. A format mismatch returned above and must not be copied. The texture stays valid for this call; the hook retains it if it keeps the frame.
+    if (g_present_mirror && dr.texture) g_present_mirror((__bridge void *)dr.texture);
     return 1;
 }
 // ---------- Present thread ----------

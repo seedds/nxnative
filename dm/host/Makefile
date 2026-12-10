@@ -77,10 +77,12 @@ gen/spirv_cross/%.o: $(SPIRV_CROSS)/%.cpp $(SPIRV_CROSS_H) ../mac/min_os.mk
 $(SPIRV_CROSS_LIB): $(SPIRV_CROSS_OBJ)
 	rm -f $@; ar rcs $@ $^
 # The host's own Metal shaders (dm/gfx/msl/*.metal) compiled for MSL_SDK into gen/msl-<sdk>/host_msl_gen.h (dm/gfx/tools/host_msl.py; dm/gfx/nvn/host_msl.m loads them), so the host
-# compiles no MSL at run time. The iOS build (dm/ios/tools/gen_build.py) makes it with MSL_SDK=iphoneos, for the app's deployment target (MSL_MIN_iphoneos, as project.yml)
+# compiles no MSL at run time. The iOS build (dm/ios/tools/gen_build.py) makes it with MSL_SDK=iphoneos, for the app's deployment target (MSL_MIN_iphoneos, as project.yml).
+# A visionOS build sets MSL_SDK=xros (DM_GEN_SDK) and MSL_MIN_xros.
 MSL_SDK ?= macosx
 MSL_MIN_macosx = $(MACOS_MIN)
 MSL_MIN_iphoneos = 26.0
+MSL_MIN_xros = 27.0
 MSL_SRC = $(sort $(wildcard ../gfx/msl/*.metal))
 MSL_H = gen/msl-$(MSL_SDK)/host_msl_gen.h
 # Recheck the toolchain and target on every build; the generator keeps the header unchanged when its inputs match.

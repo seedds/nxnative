@@ -6,15 +6,17 @@
 # is missing) and the metallib compiled for the SDK. Without the Metal toolchain the header has the sources only: the host then compiles them and says so in a [RED] line.
 # Each run rechecks the compiler, SDK, deployment target and source contents. Matching inputs reuse the header without compiling; a toolchain installed after a source-only
 # build regenerates the libraries. The header is written only when it changes, so an unchanged run does not rebuild the host.
-# Usage: host_msl.py --sdk macosx|iphoneos [--min <OS version>] <header> <name.metal>...
+# Usage: host_msl.py --sdk macosx|iphoneos|xros [--min <OS version>] <header> <name.metal>...
+# visionOS (xros) has no -mxros-version-min. It compiles to AIR with -target air64-apple-xros<min> (default 27.0) and then metallib. macOS and iOS stay one metal invocation.
 import argparse, hashlib, os, subprocess, sys, tempfile
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--sdk', required=True, choices=['macosx', 'iphoneos'])
-ap.add_argument('--min', help='the lowest OS version the libraries must load on (iphoneos: the app\'s deployment target)')
+ap.add_argument('--sdk', required=True, choices=['macosx', 'iphoneos', 'xros'])
+ap.add_argument('--min', help='the lowest OS version the libraries must load on (iphoneos: the app\'s deployment target; xros defaults to 27.0)')
 ap.add_argument('out')
 ap.add_argument('sources', nargs='+')
 a = ap.parse_args()
+if a.sdk == 'xros' and not a.min: a.min = '27.0'
 
 def c_str(s):
     lines = s.split('\n')
@@ -43,9 +45,18 @@ with tempfile.TemporaryDirectory() as td:
         lib = b''
         if ver:
             ml = os.path.join(td, name + '.metallib')
-            cmd = ['xcrun', '-sdk', a.sdk, 'metal'] + ([f'-m{"ios" if a.sdk == "iphoneos" else "macosx"}-version-min={a.min}'] if a.min else []) + ['-o', ml, src]
-            r = subprocess.run(cmd)
-            if r.returncode: sys.exit(f'host_msl.py: {src} does not compile ({" ".join(cmd)})')
+            if a.sdk == 'xros':
+                air = os.path.join(td, name + '.air')
+                cmd = ['xcrun', '-sdk', 'xros', 'metal', '-c', '-target', f'air64-apple-xros{a.min}', '-o', air, src]
+                r = subprocess.run(cmd)
+                if r.returncode: sys.exit(f'host_msl.py: {src} does not compile ({" ".join(cmd)})')
+                link = ['xcrun', '-sdk', 'xros', 'metallib', '-o', ml, air]
+                r = subprocess.run(link)
+                if r.returncode: sys.exit(f'host_msl.py: {src} does not link ({" ".join(link)})')
+            else:
+                cmd = ['xcrun', '-sdk', a.sdk, 'metal'] + ([f'-m{"ios" if a.sdk == "iphoneos" else "macosx"}-version-min={a.min}'] if a.min else []) + ['-o', ml, src]
+                r = subprocess.run(cmd)
+                if r.returncode: sys.exit(f'host_msl.py: {src} does not compile ({" ".join(cmd)})')
             lib = open(ml, 'rb').read()
         out.append(f'static const char k_host_msl_src_{name}[] =\n{c_str(text)};')
         out.append(f'static const unsigned char k_host_msl_lib_{name}[] = {{' + ','.join(str(b) for b in lib or b'\0') + '};')

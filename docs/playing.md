@@ -6,6 +6,18 @@ How to build and install a game: [README](../README.md#how-to-play).
 - **Saves and logs** are in the Files app, under the game's name: `save/` and `log.txt` (the previous run is `log.prev.txt`). When something goes wrong, send `log.txt`.
 - **Reinstalling:** some sideloading tools give a reinstalled app a new data folder. Copy `save/` and `pso_user.tsv` over from the old one to keep your progress.
 
+## Vision Pro
+
+Pack with `--platform visionos`. The game is the same one the iPhone runs, in one system glass window on visionOS 27, not a VR view. The picture fills the glass, keeps its aspect while you resize it, and starts about 1.6 m wide. At Play the window's pixel size and the headset's refresh rate are taken, and that size stays for the rest of the session. M2 headsets go up to 100 Hz. M5 headsets also offer 90, 96 and 120.
+
+A tray on the side of the picture opens when you look at it. It has Play and Settings, and the one in use is highlighted. Settings pauses the game and opens the panel over the picture. Play closes the panel and continues. Dim darkens the environment your other windows are in, and the Digital Crown sets how dark that gets.
+
+Curved mode draws the picture on its own screen, which costs a little latency, so the flat window stays the full-frame-rate path. The tray and the panel move with that screen. The radius slider runs from a flat card to a wrap of about 800 mm, and starts at a gentle 1800 mm if you turn the curve on with the slider still at flat. Desk, TV and Cinema set the width (0.80 m, 1.60 m, about 3.2 m). Recenter puts the curved screen in front of you. Only recenter moves it. A size change on the flat window is applied when you press Play, so the window does not jump while the panel is open.
+
+Gaze-and-pinch and a direct touch reach the game's touchscreen. Action play stays on a Bluetooth controller. The iPhone's on-screen pad is not drawn.
+
+Nothing here was run on a headset.
+
 ## Touch controls
 
 The gear starts at the top centre and opens the in-game menu: **Tap** (in handheld mode, no controls and every touch to the game), **Touch controls** lets you adjust **Size** (`80%`, `100%`, `120%`) and **Opacity** (`25%`–`100%`), **Swap A/B and X/Y**, toggle **Left stick**, **D-pad**, **Right stick** and **L3 / R3** (all on by default; hiding the left stick moves the D-pad into the bottom-left thumb spot at the left stick's size), or **Reset** them, and the settings that take effect at once are there too, such as **Console mode** and **Game rumble** ([In-game menu](settings.md#in-game-menu)). The app remembers your choices.

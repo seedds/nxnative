@@ -195,10 +195,14 @@ static double guest_file_free_important(void) {
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)g_gf_dir, (CFIndex)strlen(g_gf_dir), true);   // a new URL each time: one caches the values it gave
     double r = -1; int64_t x; CFTypeRef v = NULL;
     if (!u) return r;
+#if TARGET_OS_TV   // tvOS has no important-usage capacity query: f_bavail alone
+    (void)x; (void)v;
+#else
     if (CFURLCopyResourcePropertyForKey(u, kCFURLVolumeAvailableCapacityForImportantUsageKey, &v, NULL) && v) {
         if (CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &x) && x >= 0) r = (double)x;
         CFRelease(v);
     }
+#endif
     CFRelease(u); return r;
 }
 // Every second the room left on the files' disk (they all lie on one volume): its free space less what the files' dirty pages may take when the kernel writes them out. Under

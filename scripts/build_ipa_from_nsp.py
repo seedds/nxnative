@@ -12,6 +12,9 @@
 # PLATFORM = 'mac-app' / --platform mac-app: everything 'mac' builds, then a self-contained, double-clickable Mac app of the game (dm/mac/pack_app.py) in the NSP folder, <game name>.app (OUT_IPA / -o
 #   names another path): the launcher dm/mac/launcher.c, the Mac host, the RomFS (APFS clones on the build's volume), the Mac shader libraries, the DLC and the rewritten modules inside it; the save
 #   in ~/Library/Application Support/nxnative/<title ID>/, the log in ~/Library/Logs/nxnative/<title ID>.log. Signed ad-hoc, or with MAC_SIGN / --mac-sign; no hardened runtime, no notarization.
+# PLATFORM = 'tvos' / --platform tvos: the iPhone's steps up to the shaders, then the Apple TV Xcode project (build_ipa.sh with DM_TVOS=1: dm/ios/project_tv.yml, dm/ios/SourcesTV) in <id>_build/tvos-xcode,
+#   compiled and signed with xcodebuild for the team (--team-id, else the Apple Development certificate's), and with --install installed on the Apple TV (scripts/tvos.py; docs/tvos.md).
+#   --skip-prepare reuses the prepared game as it is (no extraction, rewrite or shader checks) and goes straight to the project. The app's switches: DM_OPMODE from --mode, the profile's tvos_env.txt, --env.
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
@@ -81,7 +84,7 @@ SHADER_FILES = False                    # True = an NVN game's shader library go
                                         #   then need ROMFS 'separate' too). False = the library is one file, which installs faster and other install tools take whatever its size
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
 PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
-                                        #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
+                                        #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon); 'tvos' = an Apple TV app, built (and installed with --install)
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
 XCODE_WORKSPACE = ''                    # shared .xcworkspace (empty = NxNative.xcworkspace beside the game's NSP folder)
@@ -4046,9 +4049,24 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'tvos'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
-                    'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
+                    'Mac app of the game (default: <game name>.app in the NSP folder, -o names another); tvos = an Apple TV app, compiled and signed, installed with --install (docs/tvos.md) (default: the PLATFORM setting, ios)')
+    tv = ap.add_argument_group('Apple TV (--platform tvos)')
+    tv.add_argument('--install', nargs='?', const='auto', metavar='UDID', help='install the app on the Apple TV: the only paired one, or the one with this UDID')
+    tv.add_argument('--clean', action='store_true', help='uninstall the app from the Apple TV before installing: this deletes its saves')
+    tv.add_argument('--launch', action='store_true', help='start the game after installing')
+    tv.add_argument('--unsigned', action='store_true', help='build the app without signing (it cannot be installed)')
+    tv.add_argument('--skip-prepare', action='store_true', help='reuse the game prepared by an earlier build as it is (no extraction, rewrite or shader checks): straight to the Apple TV project')
+    tv.add_argument('--mode', choices=('docked', 'handheld'), default='docked', help='console mode (default docked; in handheld mode player 1 is the console\'s own controller, so a split-screen game asks to detach the Joy-Cons)')
+    tv.add_argument('--env', action='append', default=[], metavar='KEY=VALUE', help='a launch switch for the app, over the profile\'s tvos_env.txt (repeatable)')
+    tv.add_argument('--iconbg', metavar='IMAGE|#RRGGBB', help='the icon\'s back layer: an image (filling it) or a colour; the --icon art then sits whole on it, so the parallax moves it')
+    tv.add_argument('--shelf', help='the Top Shelf banner image, filled and cropped (default: made from the icon)')
+    tv.add_argument('--save-files', '--addons', dest='save_files', nargs='+', action='extend', default=[], metavar='PATH',
+                    help='files and folders bundled in the app and copied into the game\'s save at its start, at the same paths (a folder\'s contents mirror the save\'s root); '
+                         'Minecraft packs (.mcpack, .mcaddon, .mctemplate, a folder with manifest.json) go to games/com.mojang/<kind>/ (scripts/tv_save.py; --addons is the same)')
+    tv.add_argument('--invert-ab', action='store_true', help='swap the A and B buttons of physical controllers (DM_INVERT_AB=1)')
+    tv.add_argument('--invert-xy', action='store_true', help='swap the X and Y buttons of physical controllers (DM_INVERT_XY=1)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump or NUP without one), a JPEG or PNG of any size: a game with its own icon '
                     'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else such an app\'s icon is blank)')
@@ -4274,6 +4292,97 @@ def reconcile_provisional_marker(g, rom):
     return type(g)(g.dir)
 
 
+def tvos_module():
+    """scripts/tvos.py, beside this script, however this script was started (a front end may import it from elsewhere)"""
+    here = str(Path(globals().get('__file__') or sys.argv[0]).resolve().parent)
+    if here not in sys.path: sys.path.insert(0, here)
+    import tvos
+    return tvos
+
+
+def tvos_target(args, env):
+    """--platform tvos: the signing team and the Apple TV, settled before the build's long stages. (team, device): team '' unsigned, device None without --install"""
+    tvos = tvos_module()
+    try:
+        team = tvos.pick_team(args.team_id or TEAM_ID or env.get('DM_TEAM_ID'), args.unsigned, say)
+        return team, tvos.pick_device(args.install, say) if args.install else None
+    except tvos.Error as e: raise BuildError(str(e)) from e
+
+
+def tvos_app(repo, args, work, logs, ipa_env, *, bundle_id, romfs, separate, profile_dirs, env_file, show_fps, team, device):
+    """--platform tvos, the game prepared: the Apple TV project (build_ipa.sh --prepare-xcode with DM_TVOS=1) in <id>_build/tvos-xcode, Minecraft add-ons, xcodebuild into <id>_build/tvos-derived,
+    and with --install the app on the Apple TV (scripts/tvos.py). ipa_env: build_ipa.sh's environment for the game (GAME, W, PATCHED, ROMFS, MSL_IOS, AOC and what the full build adds)"""
+    tvos = tvos_module()
+    project, derived = work / 'tvos-xcode', work / 'tvos-derived'
+    extra = list(args.env) + ['DM_INVERT_AB=1'] * args.invert_ab + ['DM_INVERT_XY=1'] * args.invert_xy
+    try:
+        tv_env = tvos.write_env(work / 'tvos-env.txt', env_file, profile_dirs, args.mode, extra, say)
+        ipa_env = dict(ipa_env, DM_TVOS='1', DM_XCODE_PROJECT_DIR=str(project), DM_XCODE_DERIVED_DATA=str(derived), DM_TEAM_ID=team, DM_BUNDLE_ID=bundle_id,
+                       DM_ENV_FILE=str(tv_env), DM_PSO_GPUS='none', DM_SHOW_FPS='1' if show_fps else '0', DM_COPY_ROMFS='NO' if separate else 'YES')
+        if args.iconbg:
+            colour, bg = re.fullmatch(r'#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})', args.iconbg), Path(os.path.expanduser(args.iconbg))
+            if bg.is_file(): ipa_env['DM_ICON_BG'] = str(bg.resolve())
+            elif colour: ipa_env['DM_ICON_BG'] = '#' + colour.group(1)
+            else: raise BuildError(f'--iconbg {args.iconbg}: neither an image file nor a #RRGGBB colour')
+        if args.shelf: ipa_env['DM_SHELF'] = str(icon_file(args.shelf, '--shelf'))
+        where = "separate, sent into the app's Library/Caches (tvOS may clear them when storage runs low)" if separate else 'in the app'
+        say(f'game files: {where}; bundle ID {bundle_id}')
+        PROG.stage('prepare Xcode')
+        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], logs / 'tvos_project.log', env=ipa_env)
+        tvos.stage_save_files(args.save_files, project / 'Gen/dm/save-files', say)
+        PROG.stage('Apple TV build', step='xcodebuild' + ('' if team else ', unsigned'))
+        run(tvos.xcodebuild_cmd(project, derived, device, team), logs / 'tvos_xcodebuild.log')
+        app = tvos.built_app(derived)
+        if not app.is_dir(): raise BuildError(f'no app at {app} (see {logs / "tvos_xcodebuild.log"})')
+        PROG.end()
+        say(f'app: {app} ({bundle_id})')
+        if not device:
+            say('not installed: --install puts it on the Apple TV' if team else 'unsigned: sign it before installing (build again without --unsigned)')
+            return app
+        PROG.stage('install', step=device)
+        tvos.install(device, app, bundle_id, romfs, separate, args.clean, args.launch, say)
+        PROG.end()
+        return app
+    except tvos.Error as e: raise BuildError(str(e)) from e
+
+
+def tvos_prepared(repo, args, env, home, user_icon):
+    """--platform tvos --skip-prepare: the game an earlier build prepared in <title ID>_build (the newest rewritten version), as it is, straight to tvos_app"""
+    work = work_dir(args)
+    if work is None:
+        want = (args.title_id or TITLE_ID or '').upper()
+        builds = [b for b in home.glob('*_build') if re.fullmatch(r'[0-9A-Fa-f]{16}_build', b.name) and b.name.upper().startswith(want) and any(b.glob('patched_*'))]
+        if not builds: raise BuildError(f'--skip-prepare: no prepared game in {home} (no <title ID>_build with rewritten modules): build once without it')
+        work = max(builds, key=lambda b: max(p.stat().st_mtime for p in b.glob('patched_*')))
+    title = work.name[:16].upper()
+    patched = max((p for p in work.glob('patched_*') if p.is_dir()), key=lambda p: p.stat().st_mtime, default=None)
+    if patched is None: raise BuildError(f'--skip-prepare: no rewritten modules in {work}: build once without it')
+    pkg = patched.name.removeprefix('patched_')
+    romfs, shaders = work / 'extract' / pkg / 'RomFS.img', work / 'shader/ios'
+    if not romfs.is_file(): raise BuildError(f'--skip-prepare: no game image {romfs}: build once without it')
+    if not any((shaders / d).exists() for d in ('vk/vk_shaders.metallib', 'gl/gl_shaders.metallib')) and not list(shaders.glob('b-*')):
+        raise BuildError(f'--skip-prepare: no iOS shader libraries in {shaders}: build once without it')
+    say(f'--skip-prepare: {title} {pkg} as prepared in {work}')
+    if (work / 'profile' / title / 'game.tsv').is_file():   # a provisional or derived profile of that build
+        env = dict(env, DM_GAMES_DIR=os.pathsep.join([str(work / 'profile')] + [d for d in env.get('DM_GAMES_DIR', '').split(os.pathsep) if d]), DM_GAMES_FIRST='1')
+    team, device = tvos_target(args, env)
+    lang = language_code(args.language or LANGUAGE) if (args.language or LANGUAGE) else None
+    aoc = work / 'aoc'
+    ipa_env = dict(env, GAME=title, W=str(work / 'ipa'), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(shaders), AOC=str(aoc) if any(aoc.glob('*.img')) else '', DM_PYTHON=sys.executable)
+    if lang: ipa_env['DM_LANG'] = lang
+    icon = user_icon or (work / 'extract' / pkg / 'icon.jpg')
+    if icon.is_file(): ipa_env['DM_ICON'] = str(icon)
+    motion = MOTION if args.motion is None else args.motion
+    PROG.plan(2 + bool(device))
+    tvos_app(repo, args, work, work / 'logs', ipa_env, bundle_id=args.bundle_id or BUNDLE_ID or f'org.nxnative.{title.lower()}', romfs=romfs,
+             separate=(args.romfs or ROMFS) == 'separate', profile_dirs=[work / 'profile' / title, repo / 'dm/games' / title],
+             env_file=build_env_file(work, args.env_file or DM_ENV_FILE, motion), show_fps=bool(args.show_fps), team=team, device=device)
+
+
+TV_OPTIONS = (('--install', 'install'), ('--clean', 'clean'), ('--launch', 'launch'), ('--unsigned', 'unsigned'), ('--skip-prepare', 'skip_prepare'), ('--env', 'env'),
+              ('--iconbg', 'iconbg'), ('--shelf', 'shelf'), ('--save-files', 'save_files'), ('--invert-ab', 'invert_ab'), ('--invert-xy', 'invert_xy'))
+
+
 def main(args=None):
     with contextlib.ExitStack() as cleanup:
         return _main(args, cleanup)
@@ -4291,9 +4400,17 @@ def _main(args, cleanup):
     repo = find_repo(here)
     prepare_xcode = args.prepare_xcode or PREPARE_XCODE
     platform = args.platform or PLATFORM
-    if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
+    if platform not in ('ios', 'mac', 'mac-app', 'tvos'): raise BuildError(f'PLATFORM / --platform must be ios, mac, mac-app or tvos: {platform}')
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
+    tvos = platform == 'tvos'   # the iPhone's steps up to the shaders, then the Apple TV project, xcodebuild and the install (tvos_app)
+    for name, key in TV_OPTIONS + (('--mode handheld', 'mode'),):
+        on = getattr(args, key, None)
+        if on and on != 'docked' and not tvos: raise BuildError(f'{name} is for the Apple TV app: it needs --platform tvos')
+    if tvos:
+        if prepare_xcode: raise BuildError('--prepare-xcode makes an iPhone project: --platform tvos makes the Apple TV one itself')
+        if args.unsigned and args.install: raise BuildError('--unsigned cannot be installed: drop --unsigned, or --install')
+        if (args.clean or args.launch) and not args.install: raise BuildError('--clean and --launch act on the install: add --install')
     speedfix = getattr(args, 'acnh_speedfix', None)
     if speedfix is not None:
         if mac: raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
@@ -4311,6 +4428,7 @@ def _main(args, cleanup):
     check_native_python()
     keep = KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted
     if mac and not keep: say('keeping the extracted game files all the same: the game runs from them on the Mac' + (' and the app is made of clones of them' if mac_pack else '')); keep = True
+    if tvos and not keep: say('keeping the extracted game files all the same: the Apple TV project builds from them, and --skip-prepare reuses them'); keep = True
     if prepare_xcode and not keep: raise BuildError('--prepare-xcode requires --keep-extracted: Xcode builds from the extracted files')
     if args.xcode_workspace and not prepare_xcode: raise BuildError('--xcode-workspace requires --prepare-xcode')
     romfs_mode = args.romfs or ROMFS
@@ -4318,7 +4436,7 @@ def _main(args, cleanup):
     if romfs_mode == 'separate' and mac: raise BuildError(f'--romfs separate keeps the game files off the iPhone app: it cannot be combined with --platform {platform}, which runs from the extracted files')
     if romfs_mode == 'separate' and not keep: raise BuildError('--romfs separate requires --keep-extracted: the image must remain available for the one-time transfer to the phone')
     shader_files = SHADER_FILES if args.shader_files is None else args.shader_files
-    if shader_files and (mac or prepare_xcode): raise BuildError('SHADER_FILES / --shader-files shapes the IPA for install tools that cannot copy a large file: it cannot be combined with ' + (f'--platform {platform}' if mac else '--prepare-xcode, which Xcode installs'))
+    if shader_files and (mac or tvos or prepare_xcode): raise BuildError('SHADER_FILES / --shader-files shapes the IPA for install tools that cannot copy a large file: it cannot be combined with ' + (f'--platform {platform}' if mac or tvos else '--prepare-xcode, which Xcode installs'))
     gpu_opt = (args.gpu or PSO_GPUS).strip()
     if gpu_opt and not gamemod.valid_gpu_list(gpu_opt, allow_none=True):
         raise BuildError(f'--gpu / PSO_GPUS takes GPU architectures such as g18p,g17p, or none: {gpu_opt}')
@@ -4353,7 +4471,8 @@ def _main(args, cleanup):
     home = root or nsp_dir
     global NSP_FOLDER; NSP_FOLDER = home
     out_file, out_dir = out_target(args)
-    keys = None if (dump or existing) else Path(os.path.expanduser(args.keys or PROD_KEYS or ask('path of prod.keys: ', 'prod.keys (-k)'))).resolve()
+    skip_prepare = tvos and args.skip_prepare   # the game as an earlier build prepared it: no extraction, so no prod.keys
+    keys = None if (dump or existing or skip_prepare) else Path(os.path.expanduser(args.keys or PROD_KEYS or ask('path of prod.keys: ', 'prod.keys (-k)'))).resolve()
     if keys and not keys.is_file(): raise BuildError(f'no such file: {keys}')
     user_icon = icon_file(args.icon or ICON, '--icon / ICON'); spare_icon = icon_file(args.fallback_icon or FALLBACK_ICON, '--fallback-icon / FALLBACK_ICON')
     if str(repo / 'dm/games') not in sys.path: sys.path.insert(0, str(repo / 'dm/games'))
@@ -4367,6 +4486,8 @@ def _main(args, cleanup):
     env.setdefault('J', str(os.cpu_count() or 8))   # shader_split.py's and dmsh_build.py's workers (their default is 8)
     py = sys.executable
     env['DM_PYTHON'] = py
+    if skip_prepare: return tvos_prepared(repo, args, env, home, user_icon)
+    tv_team, tv_device = tvos_target(args, env) if tvos else ('', None)   # before the long stages: a missing team or Apple TV stops the build now
     exefs_spec = resolve_exefs_patches(getattr(args, 'exefs_patches', None), EXEFS_PATCHES, env.get('DM_EXEFS_PATCHES'))
     if exefs_spec:
         env['DM_EXEFS_PATCHES'] = exefs_spec
@@ -4469,7 +4590,8 @@ def _main(args, cleanup):
             if not saved_signing and legacy_config.exists() and f'/gen/{g.id}/' in legacy_config.read_text():
                 saved_signing = xcode_projects.signing_settings(repo / 'dm/ios/DmIOS.xcodeproj')
         except ValueError as e: raise BuildError(str(e)) from e
-    say('Mac app: the Mac shaders and the Mac host, packed into a Mac app; no iOS shaders, Xcode project or IPA' if mac_pack else 'Mac-only build for development: the Mac shaders and the Mac host, no iOS shaders, Xcode project or IPA' if mac else f'Xcode project: {project}' if prepare_xcode else f'output IPA: {out_ipa}')
+    say('Mac app: the Mac shaders and the Mac host, packed into a Mac app; no iOS shaders, Xcode project or IPA' if mac_pack else 'Mac-only build for development: the Mac shaders and the Mac host, no iOS shaders, Xcode project or IPA' if mac
+        else f'Apple TV app: project {work / "tvos-xcode"}' + (f', installed on {tv_device}' if tv_device else '') if tvos else f'Xcode project: {project}' if prepare_xcode else f'output IPA: {out_ipa}')
     say(f'work folder (extracted game files in extract/, {"kept for the next build" if keep else "deleted after the IPA is built"}): {work}')
     xlate = repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
     # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere, or the system's temporary folder when
@@ -4494,7 +4616,7 @@ def _main(args, cleanup):
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
-    PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
+    PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)) + bool(tvos and tv_device))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app; an Apple TV app: prepare Xcode + Apple TV build, and install)
     nx = None if (dump or existing) else find_nx_extract(repo, env)
     dirs = {}
     for ver in versions:   # each merged version streams directly into its own image
@@ -4568,7 +4690,7 @@ def _main(args, cleanup):
     icon, stand_in = app_icon(user_icon, spare_icon, game, base)
     if (not mac or mac_pack) and getattr(args, 'in_programs', None) is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
         if stand_in: say(f'no game icon: the app keeps the icon it has ({Path(out_ipa).name})' if kept else f'no game icon: the app takes the fallback icon {spare_icon} (--fallback-icon / FALLBACK_ICON)')
-        say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, icon, work if work_dir(args) is None else None)
+        say_game(app, app_name, app_version or '1.0', bundle_id, None if (prepare_xcode or tvos) else out_ipa, icon, work if work_dir(args) is None else None)
     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
     control = languages_control(game, base)
     have = nacp.languages(control)
@@ -4656,7 +4778,7 @@ def _main(args, cleanup):
         pkey = split_shaders(py, repo, [rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
-        ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
+        ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, 'none' if tvos else ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode or tvos, env))
         if nvn_gl:
             mac_out = ios if mac else sh / 'cache'
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
@@ -4741,8 +4863,8 @@ def _main(args, cleanup):
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
-    if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
-    say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
+    if not (prepare_xcode or tvos) and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
+    say('preparing the Apple TV project' if tvos else 'preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
     ipa_work = work / ('ipa-speedfix' if ios_variant else 'ipa')
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
     if ios_variant:
@@ -4758,17 +4880,25 @@ def _main(args, cleanup):
     if icon: ipa_env['DM_ICON'] = str(icon); say(f'app icon: {icon}')   # app icon (found above)
     else: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the home-screen icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the home-screen icon will be blank')
     if env_file: ipa_env['DM_ENV_FILE'] = str(Path(os.path.expanduser(env_file)).resolve())
-    show_fps = SHOW_FPS if args.show_fps is None else args.show_fps
+    show_fps = (SHOW_FPS and not tvos) if args.show_fps is None else args.show_fps   # off by default on the TV, where the counter sits over the picture
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
     gpus = ios_gpus(gpu_opt, g, default_gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
-    if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
+    if gfx == 'nvn' and tvos: say('pipeline archive: none on the Apple TV (an NVN game needs the Metal 4 GPU of an Apple TV 4K, 3rd generation)')
+    elif gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
         tsv = work / 'ipa_programs.tsv'; ipa_env['PROGRAMS_TSV'] = str(tsv)
         rows = [(0, g.id, patched, romfs, ios, gfx)] + [programs[n]['row'] for n in sorted(programs)]
         tsv.write_text('# program\tprofile\trewritten modules\tRomFS\tiOS shaders\tgraphics API (build_ipa.sh PROGRAMS_TSV)\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
         say(f'one app holding programs {", ".join(str(r[0]) for r in rows)}')
+    if tvos:
+        ipa_env['DM_RESOURCE_AOC_CHECKSUM'] = 'YES' if aoc_dir is not None else 'NO'
+        tvos_app(repo, args, work, logs, ipa_env, bundle_id=bundle_id, romfs=romfs, separate=separate, profile_dirs=[g.dir, repo / 'dm/games' / g.id], env_file=env_file,
+                 show_fps=show_fps, team=tv_team, device=tv_device)
+        rmtree(work / 'tmp')
+        report_profile_status(g, reg, pkg_ver, derived, provisional, 'Apple TV app', patched)
+        return
     if prepare_xcode:
         PROG.stage('prepare Xcode')
         ipa_env['DM_RESOURCE_AOC_CHECKSUM'] = 'YES' if aoc_dir is not None else 'NO'

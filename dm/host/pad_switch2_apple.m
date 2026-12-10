@@ -219,7 +219,8 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
             }];
         };
         void (^calibrate)(void) = ^{ S2Session *a = w; if (!a) return; [a seedRest:calibrate0]; };
-        if (s->_use == S2_ADV_PAIR) [s bond:calibrate]; else calibrate();
+        void (^afterBond)(void) = ^{ S2Session *a = w; if (!a) return; [a clearShipment:calibrate]; };
+        if (s->_use == S2_ADV_PAIR) [s bond:afterBond]; else afterBond();
     }];
 }
 // The gyro offset before the controller has lain still for a second (s2_rest): the one learned for this controller in an earlier session, kept under its serial number,
@@ -276,6 +277,44 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
             }); }];
         }); }];
     }); }];
+}
+// A factory-new controller that has never paired with a Switch 2 console ships with 00 00 00 00 at S2_ADDR_SHIPMENT and ignores button presses while asleep, even after
+// bonding (switch2_proto.h, s2_shipment_active). Send the console's BLE init commands (0x07/0x01, then 0x16/0x01 if still set) and re-read 0x1FD000 after each, never
+// issuing a raw flash erase. Skipped on _viaVc (third-party controllers with filler memory) and S2_ADV_TAKE (unbonded).
+- (void)clearShipment:(void (^)(void))done {
+    if (_viaVc || (_use != S2_ADV_PAIR && _use != S2_ADV_WAKE)) { done(); return; }
+    __weak S2Session *w = self;
+    [self readMemory:S2_SHIPMENT_CHECK at:S2_ADDR_SHIPMENT done:^(NSData *d) {
+        S2Session *s = w; if (!s) return;
+        if (!d || !s2_shipment_active(d.bytes, d.length)) { done(); return; }
+        LOG("[sw2] %s: factory shipping mode is set at 0x%06x: sending console BLE init", s2_kind(s->_pid), S2_ADDR_SHIPMENT);
+        [s send:S2_CMD_INIT_07 sub:S2_SUB_INIT payload:NULL len:0 done:^(NSData *r1) {
+            (void)r1; S2Session *t = w; if (!t) return;
+            [t readMemory:S2_SHIPMENT_CHECK at:S2_ADDR_SHIPMENT done:^(NSData *v1) {
+                S2Session *u = w; if (!u) return;
+                if (v1 && s2_shipment_cleared(v1.bytes, v1.length)) {
+                    LOG("[sw2] %s: cleared factory shipping mode (0x%06x via 0x07/0x01): button presses now wake it", s2_kind(u->_pid), S2_ADDR_SHIPMENT);
+                    done(); return;
+                }
+                [u send:S2_CMD_INIT_16 sub:S2_SUB_INIT payload:NULL len:0 done:^(NSData *r2) {
+                    (void)r2; S2Session *v = w; if (!v) return;
+                    [v readMemory:S2_SHIPMENT_CHECK at:S2_ADDR_SHIPMENT done:^(NSData *v2) {
+                        S2Session *z = w; if (!z) return;
+                        if (v2 && s2_shipment_cleared(v2.bytes, v2.length))
+                            LOG("[sw2] %s: cleared factory shipping mode (0x%06x via 0x16/0x01): button presses now wake it", s2_kind(z->_pid), S2_ADDR_SHIPMENT);
+                        else if (v2 && v2.length >= 4) {
+                            const uint8_t *b = v2.bytes;
+                            LOG("[sw2] %s: factory shipping mode at 0x%06x did not clear (%02x %02x %02x %02x): button presses may not wake it until paired with a Switch 2 console",
+                                s2_kind(z->_pid), S2_ADDR_SHIPMENT, b[0], b[1], b[2], b[3]);
+                        } else
+                            LOG("[sw2] %s: factory shipping mode at 0x%06x could not be re-read: button presses may not wake it until paired with a Switch 2 console",
+                                s2_kind(z->_pid), S2_ADDR_SHIPMENT);
+                        done();
+                    }];
+                }];
+            }];
+        }];
+    }];
 }
 // The features this controller reports: a Joy-Con 2's mouse sensor too once the game reads the sensors (dm_joy_mouse_wanted; the Pro Controller 2 has none), as the console
 // turns it on only for a game that uses it. Once on, it stays on while the controller is connected

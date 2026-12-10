@@ -25,8 +25,8 @@ enum { S2_PID_JOYCON_R = 0x2066, S2_PID_JOYCON_L = 0x2067, S2_PID_PRO = 0x2069 }
 #define S2_UUID_CMD_WR  "649D4AC9-8EB7-4E6C-AF44-1EA54FE5F005"   // commands
 #define S2_UUID_CMD_RSP "C765A961-D9D8-4D36-A20A-5315B111836A"   // command replies (notifications)
 
-enum { S2_CMD_MEMORY = 0x02, S2_CMD_LEDS = 0x09, S2_CMD_FEATURE = 0x0C, S2_CMD_PAIR = 0x15 };
-enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0x02, S2_SUB_FEATURE_ENABLE = 0x04,
+enum { S2_CMD_MEMORY = 0x02, S2_CMD_INIT_07 = 0x07, S2_CMD_LEDS = 0x09, S2_CMD_FEATURE = 0x0C, S2_CMD_PAIR = 0x15, S2_CMD_INIT_16 = 0x16 };
+enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_INIT = 0x01, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0x02, S2_SUB_FEATURE_ENABLE = 0x04,
        S2_SUB_PAIR_HOST = 0x01, S2_SUB_PAIR_KEY1 = 0x04, S2_SUB_PAIR_KEY2 = 0x02, S2_SUB_PAIR_DONE = 0x03 };
 // Features to switch on: buttons, sticks, motion, battery current and the magnetometer (the mask the console uses; all bits makes a Joy-Con 2 report phantom ZL / ZR)
 #define S2_FEATURES (0x01 | 0x02 | 0x04 | 0x20 | 0x80)
@@ -34,7 +34,7 @@ enum { S2_SUB_MEMORY_READ = 0x04, S2_SUB_LEDS_SET = 0x07, S2_SUB_FEATURE_SET = 0
 // 0x12 are int16 position counters that wrap (x right, y toward the player), 0x14 and 0x16 jump from about 1,600 and 150 on a surface to about 4,600 and 3,200 when lifted
 #define S2_FEATURE_MOUSE 0x10
 #define S2_MOUSE_SURFACE_MAX 1000   // 0x16 below this: on a surface
-enum { S2_ADDR_INFO = 0x00013000u, S2_ADDR_STICK1 = 0x00013080u, S2_ADDR_STICK2 = 0x000130C0u, S2_ADDR_USER_STICK1 = 0x001FC042u, S2_ADDR_USER_STICK2 = 0x001FC062u };
+enum { S2_ADDR_INFO = 0x00013000u, S2_ADDR_STICK1 = 0x00013080u, S2_ADDR_STICK2 = 0x000130C0u, S2_ADDR_USER_STICK1 = 0x001FC042u, S2_ADDR_USER_STICK2 = 0x001FC062u, S2_ADDR_SHIPMENT = 0x001FD000u };
 // Each stick's factory block (S2_ADDR_STICK1 / 2): its stick parameters (S2_STICK_PARAMS bytes), then its calibration (9 bytes: 0x130A8, 0x130E8)
 enum { S2_STICK_PARAMS = 0x28, S2_STICK_BLOCK = S2_STICK_PARAMS + 9 };
 
@@ -114,6 +114,20 @@ static inline int s2_advert_use(const s2_advert *a, const uint8_t *host) {
 #define S2_PAIR_KEY_LEN 17
 static inline void s2_pair_host_payload(uint8_t out[S2_PAIR_HOST_LEN], const uint8_t host[6]) { out[0] = 0x00; out[1] = 0x02; memcpy(out + 2, host, 6); memcpy(out + 8, host, 6); }
 static inline void s2_pair_key_payload(uint8_t out[S2_PAIR_KEY_LEN], const uint8_t key[16]) { out[0] = 0x00; memcpy(out + 1, key, 16); }
+
+// Factory shipping mode (ndeadly/switch2_controller_research memory_layout.md, BlueRetro #1249): a new controller that has never paired with a Switch 2 console ships
+// with 00 00 00 00 at S2_ADDR_SHIPMENT (the rest of its 0x1000-byte sector is 0xFF) and ignores button presses while asleep, waking only on Sync or USB-C power even
+// after bonding with 0x15. The console's BLE init sends 0x07/0x01 and 0x16/0x01 (bluetooth_interface.md). Checking both the zero marker and the 0xFF filler across
+// S2_SHIPMENT_CHECK bytes avoids mistaking unimplemented all-zero flash or unrelated data for shipping mode.
+#define S2_SHIPMENT_CHECK 0x40
+static inline int s2_shipment_active(const uint8_t *d, size_t n) {
+    if (!d || n < 0x20 || d[0] || d[1] || d[2] || d[3]) return 0;
+    for (size_t i = 4; i < n; i++) if (d[i] != 0xFF) return 0;
+    return 1;
+}
+static inline int s2_shipment_cleared(const uint8_t *d, size_t n) {
+    return d && n >= 4 && d[0] == 0xFF && d[1] == 0xFF && d[2] == 0xFF && d[3] == 0xFF;
+}
 
 // The controller info block (0x40 bytes at S2_ADDR_INFO): serial at 2 (14 characters), vendor id at 18, product id at 20
 static inline int s2_info_parse(const uint8_t *d, size_t n, uint16_t *vid, uint16_t *pid, char serial[15]) {

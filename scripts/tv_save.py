@@ -163,7 +163,8 @@ def push(sources, device, bundle):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split('\n\n', 1)[1])
+    head, _, rest = (__doc__ or '').partition('\n\n')
+    ap = argparse.ArgumentParser(description=head, formatter_class=argparse.RawDescriptionHelpFormatter, epilog=rest)
     ap.add_argument('command', choices=('push', 'list'))
     ap.add_argument('paths', nargs='*')
     ap.add_argument('--device', default=os.environ.get('TV_DEVICE'))

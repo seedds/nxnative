@@ -446,8 +446,15 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 
 - **Symptom:** FMOD initialization aborts with Result `0xa99` after the SDK tries to connect to `auddmg:u`. With enumeration supplied, the format query triggers the same abort.
 - **Cause:** SDK 20.5.14 opens a device-manager session from `ListVirtualOutputDevices` (`sdk+0x1fa0bc` on failure) and `IsVirtualOutputDeviceStreamFormatSupported` (`sdk+0x1fa30c`). The host already supplies the default device and handles opening its streams. The SDK's `GetOutputStreamFormat` returns a reference from its native stream object, while the host stores the format in its own stream.
-- **Fix:** enumerate the host's default virtual output. The format query returns an SDK Result, with zero for supported 48 kHz PCM16 and float formats in mono, stereo or 5.1. The five-argument `OpenOutputStream` overload opens through the same host output as the other overloads and leaves the release event unset. Return a reference to the open stream's stored format. `t_output_stream` checks enumeration bounds, format selection, polling open and the opened stream's format.
+- **Fix:** enumerate the host's default virtual output. The format query returns an SDK Result, with zero for supported PCM16 and float formats in mono, stereo or 5.1 at standard sample rates (8–48 kHz). The five-argument `OpenOutputStream` overload opens through the same host output as the other overloads and leaves the release event unset. Return a reference to the open stream's stored format. `t_output_stream` checks enumeration bounds, format selection, 32 kHz playback, polling open and the opened stream's format.
 - **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md), where FMOD opens and starts a polling 48 kHz stereo stream.
+
+### OutputStream sample rates below 48 kHz
+
+- **Symptom:** `[RED] OutputStream sample rate 32000: not supported (48 kHz only), the open fails`, followed by `[game] Bink: Mismatched number of tracks opened.` and silent Bink video playback.
+- **Cause:** unlike Horizon's `audout` service (which only accepts 48 kHz), SDK 21's virtual `OutputStream` (`auddmg:u`) supports other standard PCM sample rates (such as 32 kHz for Bink movie audio tracks). `hle_audio.c` rejected any rate other than 48 kHz in `os_open` and `IsVirtualOutputDeviceStreamFormatSupported`, and hardcoded `48000` in Core Audio's `AudioStreamBasicDescription` and the silent sink.
+- **Fix:** store each `aout`'s sample rate (`aout.rate`), accept standard PCM rates (8, 11.025, 12, 16, 22.05, 24, 32, 44.1 and 48 kHz) for `AU_OUTPUT_STREAM` while keeping `AudioOut` (`audout`) strictly at 48 kHz, pass `aout.rate` to Core Audio's output AudioUnit (which resamples on its input bus), pace the silent sink at `aout.rate` without drift, and raise `AOMAX` from 8 to 16 so `audren`, Wwise and multi-track Bink streams can stay open together. `t_output_stream` covers 32 kHz open/format/pacing and rejection of unsupported rates.
+- **Found on:** [The Elder Scrolls IV: Oblivion Remastered](../../dm/games/0400A71024D16000/README.md) (SDK 21.4.2, Bink 2 opening 32 kHz stereo `OutputStream`s at `main+0x270207c`).
 
 ### The AudioOutBuffer handed to the SDK is its own 40-byte object
 

@@ -1186,10 +1186,15 @@ class App(unittest.TestCase):
         (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
         custom_save.mkdir(parents=True, exist_ok=True)
         (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
+        (sup / 'slot').mkdir(parents=True, exist_ok=True)
+        (sup / 'slot_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'slot_user2/p2.bin').write_bytes(b'rel-user2-data')
+        (sup / 'slot.users').write_text('nxnative-users-2 03\nname 2 Bob\n')
+        unrelated_cwd = self.tmp / 'unrelated-cwd'; unrelated_cwd.mkdir(parents=True, exist_ok=True)
 
-        def run(**extra):
+        def run(cwd=None, **extra):
             env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
-            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, cwd=cwd, capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 7, p.stderr)
             return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
 
@@ -1202,6 +1207,18 @@ class App(unittest.TestCase):
             self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
             self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
             self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Relative DM_SAVE from an unrelated working directory anchors to Application Support before account selection
+            r = run(cwd=unrelated_cwd, DM_SAVE='slot', DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'slot'))
+            self.assertEqual(r.get('DM_USER'), '2')
+            # Relative DM_SAVE from player env.txt also anchors to Application Support
+            (sup / 'env.txt').write_text('DM_SAVE=slot\n')
+            try:
+                r = run(cwd=unrelated_cwd, DM_SAVE_SYNC='0')
+                self.assertEqual(r.get('DM_SAVE'), str(sup / 'slot'))
+                self.assertEqual(r.get('DM_USER'), '2')
+            finally:
+                (sup / 'env.txt').unlink(missing_ok=True)
             # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
             r = run(DM_USER='1')
             self.assertEqual(r.get('DM_USER'), '1')

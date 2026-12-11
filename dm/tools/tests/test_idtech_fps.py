@@ -7,7 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine_patches import idtech_adaptive_present
+import nso_asm
+from engine_patches import (
+    find_idtech_immediate_tick_scale,
+    idtech_adaptive_present,
+    idtech_immediate_tick_scale,
+)
+from nso_match import MatchError
 
 try:
     import unicorn as uc  # pyright: ignore[reportMissingImports]
@@ -70,3 +76,71 @@ class IdTechPresent(unittest.TestCase):
                 emulator.emu_start(entry, ret, count=50)
                 self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_PC), ret)
                 self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_W21), expected)
+
+    def test_immediate_tick_scale_executes_at_unit_scale(self):
+        assert uc is not None and arm is not None
+        emulator = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+        base, data = 0x10000, 0x12000
+        emulator.mem_map(base, 0x4000)
+        # Write 0.96f at data + 0xe3c so the unpatched load would scale dt_us by 0.96.
+        emulator.mem_write(data + 0xe3c, struct.pack('<I', 0x3f75c290))
+        load_word = 0xbd400101 | ((0xe3c // 4) << 10)  # ldr s1, [x8, #0xe3c]
+        seq = [
+            0x9e230100,                          # ucvtf s0, x8
+            nso_asm.ADRP(8, base + 0x74, data),  # adrp  x8, data
+            load_word,                           # ldr   s1, [x8, #0xe3c] (replaced at +0x78)
+            0xf94052a8,                          # ldr   x8, [x21, #0xa0]
+            0x9e230102,                          # ucvtf s2, x8
+            0x1f010800,                          # fmadd s0, s0, s1, s2
+            0x9e390018,                          # fcvtzu x24, s0
+        ]
+        emulator.mem_write(base + 0x70, struct.pack(f'<{len(seq)}I', *seq))
+
+        seen_site = []
+        ctx = SimpleNamespace(
+            base=base,
+            found=load_word.to_bytes(4, 'little').hex(),
+            site=lambda off, orig: seen_site.append((off, orig)),
+            put=lambda off, words, why: emulator.mem_write(off, struct.pack(f'<{len(words)}I', *words)),
+        )
+        idtech_immediate_tick_scale(ctx)
+        self.assertEqual(seen_site, [(base + 0x78, load_word.to_bytes(4, 'little').hex())])
+
+        state = data + 0x100
+        emulator.mem_write(state + 0xa0, struct.pack('<Q', 250))  # residual_us = 250
+        emulator.reg_write(arm.UC_ARM64_REG_X8, 16667)            # dt_us = 16667
+        emulator.reg_write(arm.UC_ARM64_REG_X21, state)
+        emulator.emu_start(base + 0x70, base + 0x70 + 4 * len(seq), count=20)
+        self.assertEqual(emulator.reg_read(arm.UC_ARM64_REG_X24), 16667 + 250)
+
+
+class IdTechImmediateTickScaleMatcher(unittest.TestCase):
+    def _build_fn(self, *, literal_off=0x2e3c, literal_bits=0x3f75c290, text_end=0x2000, load_word=None):
+        img = bytearray(0x4000)
+        start = 0x1000
+        page = literal_off & ~0xfff
+        lo = literal_off & 0xfff
+        if load_word is None:
+            load_word = 0xbd400101 | ((lo // 4) << 10)  # ldr s1, [x8, #lo]
+        struct.pack_into('<II', img, start + 0x74, nso_asm.ADRP(8, start + 0x74, page), load_word)
+        struct.pack_into('<I', img, literal_off, literal_bits)
+        module = SimpleNamespace(image=img, text_end=text_end)
+        return SimpleNamespace(module=module, start=start), load_word
+
+    def test_matches_096_literal_at_any_data_offset(self):
+        for off in (0x2e3c, 0x3004):
+            fn, load_word = self._build_fn(literal_off=off)
+            self.assertEqual(find_idtech_immediate_tick_scale(fn), load_word.to_bytes(4, 'little').hex())
+
+    def test_rejects_wrong_literal_segment_or_instruction(self):
+        fn_wrong_val, _ = self._build_fn(literal_bits=0x3f800000)  # 1.0f instead of 0.96f
+        with self.assertRaises(MatchError):
+            find_idtech_immediate_tick_scale(fn_wrong_val)
+
+        fn_in_text, _ = self._build_fn(literal_off=0x1800, text_end=0x2000)
+        with self.assertRaises(MatchError):
+            find_idtech_immediate_tick_scale(fn_in_text)
+
+        fn_wrong_reg, _ = self._build_fn(load_word=0xbd400102)  # ldr s2, [x8, #0]
+        with self.assertRaises(MatchError):
+            find_idtech_immediate_tick_scale(fn_wrong_reg)

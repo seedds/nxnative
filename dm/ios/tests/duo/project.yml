@@ -2,6 +2,9 @@ name: DuoHarness
 options:
   deploymentTarget:
     iOS: "26.0"
+settings:
+  base:
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64   # host headers (hle.h) are ARM64-only
 targets:
   DuoHarness:
     type: application

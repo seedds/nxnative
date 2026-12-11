@@ -169,4 +169,25 @@ class Collect(unittest.TestCase):
             self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tzstd .nro/plain.nro.zst', (out / 'nro.tsv').read_text())
 
 
+    def test_yaz0_snro_in_extra_dlc_root_is_collected(self):
+        wanted = nro(13)
+        digest = hashlib.sha256(wanted).digest()
+        # Encode wanted as a valid Yaz0 stream of literal groups.
+        yaz = bytearray(b'Yaz0' + struct.pack('>III', len(wanted), 0, 0))
+        for i in range(0, len(wanted), 8):
+            yaz.append(0xff)
+            yaz += wanted[i:i + 8]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rom/.nrr').mkdir(parents=True)
+            (root / 'rom/.nrr/AllDll.Nin_Ounce_NVN2.nrr').write_bytes(nrr([digest], 1))
+            (root / '3/.nro').mkdir(parents=True)
+            (root / '3/.nro/libPorterDll.Nin_Ounce_NVN2.snro').write_bytes(bytes(yaz))
+            out = root / 'out'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(out), '--extra', str(root / '3')], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((out / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.Nin_Ounce_NVN2.nrr\tyaz0 3:.nro/libPorterDll.Nin_Ounce_NVN2.snro', (out / 'nro.tsv').read_text())
+
+
 if __name__ == '__main__': unittest.main()

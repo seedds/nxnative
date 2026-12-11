@@ -146,11 +146,12 @@ int front_screen_settling(void) {
 // the frame interval jumping between them. In fullscreen, a screen whose rate is not a multiple of the game's switches to the mode of the same size with the highest rate that is (144 → 120 Hz
 // for 60 and 30 fps), for this app only: macOS switches it back when the host quits, crashes included, and leaving fullscreen or that screen switches it back at once. A window keeps the
 // screen's rate, because the switch changes the whole screen for every app and most external screens go black for a second or more. A screen with no such mode keeps the virtual ticks.
-// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (every present a 120 Hz refresh late and every other tick skipped,
-// 40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1, issue #347). A screen the 120 Hz link paces automatically (nvn_mtl.m link_vrr_120) whose best
-// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr), avoiding both the fixed-60 Hz
-// link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1 switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate
-// mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
+// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1,
+// issue #347), and the 120 Hz link shifts cadence after ~96-110 s on macOS 27.2.1 (issue #3816). A multiple-of-120 Hz VRR screen (nvn_mtl.m mtl_link_vrr_120_hz) whose best
+// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr) while the host paces presents without
+// CAMetalDisplayLink (mode 0, or the 120 Hz link for framegen/VRR), avoiding both the fixed-60 Hz link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1
+// switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one
+// with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
 // A switch reconfigures every screen, and with several screens (a DisplayLink one among them) that moved the fullscreen window off the switched screen and back: each move
 // switched the screen back and then again, 18 times in a minute, until two of three screens lost their signal and the Dock and Finder stopped answering (LNPANDY/NX2Apple#1085).
@@ -200,10 +201,36 @@ int mtl_hdr_mode_shown(int requested, int game_native); int mtl_hdr_mode_allowed
 static NSString *const k_hdr_titles[3] = {@"Off", @"BT.2446", @"Game's HDR"};
 static NSMenu *g_hdr_menu;
 static int hdr_screen_edr(void) { NSScreen *s = g_win.screen; return s && s.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0; }   // main thread
-static int hdr_listed(const char *list) {   // DM_HDR in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
-    const char *k = "DM_HDR"; size_t n = strlen(k);
+static int env_key_listed(const char *list, const char *k) {   // k in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
+    size_t n = strlen(k);
     for (const char *p = list; p && (p = strstr(p, k)); p += n) if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1;
     return 0;
+}
+static int hdr_listed(const char *list) { return env_key_listed(list, "DM_HDR"); }
+static int launcher_lists_env(const char *env) {
+    NSURL *url = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"dm/launcher.json"];
+    NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSArray *rows = [root isKindOfClass:NSDictionary.class] ? root[@"settings"] : nil;
+    if (![rows isKindOfClass:NSArray.class]) return 0;
+    NSString *want = @(env);
+    for (id row in rows) {
+        if ([row isKindOfClass:NSDictionary.class] && [row[@"env"] isKindOfClass:NSString.class] && [row[@"env"] isEqualToString:want]) return 1;
+    }
+    return 0;
+}
+// Persist the Window › Mute Sound toggle as launcher.DM_AUDIO_MUTE (docs/frontends.md, Saved choices; 0, the tested default, removes it).
+static void mute_save_choice(int muted) {
+    const char *state = muted ? "muted" : "unmuted";
+    const char *ignore = getenv("DM_SAVED_CHOICES");
+    if (ignore && !strcmp(ignore, "0")) { LOG("front end: sound %s for this run (DM_SAVED_CHOICES=0)", state); return; }
+    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
+    if (!dom || !launcher_lists_env("DM_AUDIO_MUTE")) { LOG("front end: sound %s for this run (the app's settings do not list it to keep)", state); return; }
+    CFPreferencesSetAppValue(CFSTR("launcher.DM_AUDIO_MUTE"), muted ? CFSTR("1") : NULL, dom);
+    CFPreferencesAppSynchronize(dom);
+    if (env_key_listed(getenv("DM_ENV_FILE_KEYS"), "DM_AUDIO_MUTE") || env_key_listed(getenv("DM_ENV_LAUNCH_KEYS"), "DM_AUDIO_MUTE"))
+        LOG("front end: sound %s kept as the saved choice; the next start still takes DM_AUDIO_MUTE from env.txt or its launch environment", state);
+    else LOG("front end: sound %s kept as the saved choice for the next start", state);
 }
 // the launcher's saved choice (dm/mac/launcher.c saved_choices), when the app's settings (Info.plist DMSettings) list this value of DM_HDR: the launcher ignores any other
 static void hdr_save_choice(int mode) {
@@ -340,7 +367,7 @@ static void screen_match_once(void) {   // screen_match_apply's work, never ente
     if (front_mac_keep_vrr(match, vrr, want, (int)round(pick_hz), mtl_link_vrr_120_hz(g_screen_fps))) {
         if (kept_id != id || kept_hz != g_screen_fps) {
             kept_id = id; kept_hz = g_screen_fps;
-            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen: the 120 Hz display link paces it (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
+            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
         }
     } else if (!pick && vrr && (hz <= 0 || hz_multiple(hz, want))) LOG("front end: variable-refresh screen at %.0f Hz has no fixed-rate mode of this size at a multiple of %d Hz: it keeps its rate", hz, want);
     else if (!pick) LOG("front end: screen at %.0f Hz has no mode of this size at a multiple of %d Hz: frames are paced on the nearest refreshes", hz, want);
@@ -1156,6 +1183,12 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     sender.state = self.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
     if (self.syncWindowHold) self.syncWindowHold(self.pauseOnFocusLoss, self.window.isKeyWindow, self.window.miniaturized);
 }
+- (void)toggleMuteSound:(NSMenuItem *)sender {
+    int muted = !dm_audio_muted();
+    dm_audio_mute_set(muted);
+    sender.state = muted ? NSControlStateValueOn : NSControlStateValueOff;
+    mute_save_choice(muted);
+}
 - (void)toggleStickMotion:(NSMenuItem *)sender {
     int enabled = !dm_stick_motion_enabled();
     dm_stick_motion_set(enabled);
@@ -1166,6 +1199,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     pads_reassign();
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleMuteSound:)) item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleStickMotion:)) item.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(reassignPlayers:)) return !g_merge;
     return YES;
@@ -2402,6 +2436,10 @@ void front_run(void (*guest)(void)) {
                                                action:g_focus_keep ? nil : @selector(togglePauseOnFocusLoss:) keyEquivalent:@""];
         pause_item.target = v;
         pause_item.state = v.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *mute_item = [wm addItemWithTitle:@"Mute Sound" action:@selector(toggleMuteSound:) keyEquivalent:@"m"];
+        mute_item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        mute_item.target = v;
+        mute_item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
         {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
             static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
             NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;

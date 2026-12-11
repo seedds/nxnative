@@ -1,0 +1,38 @@
+# Neon White 1.0.2 (Switch). Unity 2020.3.21f1 IL2CPP, FMOD, SDK 13.3.7, NVN 55.15.
+
+# ---- Identity ----
+title_id	0100B9201406A000
+program_id	0100B9201406A000
+
+# ---- App ----
+name	Neon White
+ipa	NeonWhite.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=7f9b15db06c9b875d10cad154031d0dd	subsdk0=525feff80957be306b46b74636256582	sdk=9c73fb73f529fedc9ffefa28246711cc
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets56.resource
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The game allocates address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The 3.14 GiB StandardAllocator reservation crowds out Unity's later regions on the
+# 4.375 GiB iPhone fallback layout. A 1 GiB reservation gives those regions room.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# The game selects near-zero depth at boot.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Neon White shaders

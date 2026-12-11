@@ -68,6 +68,11 @@ int main(void) {
     CHECK(all, "every texture file Switch Sports Resort names (NX and Ounce sets) reads in the texture layout, every part a texture that inflates");
     CHECK(shape_ok("MiiResource:/ShapeMid.dat") && shape_ok("MiiResource:/ShapeHigh.dat"), "both shape files read in the shape layout, every part one mesh in the file");
     g_nmnt = 0;
+    CHECK(h_fs_QuerySysDataCache(&cache, 0x0400000000000802ull) == RES_OK && cache > 0 &&
+          h_fs_MountSysData("MiiResource", 0x0400000000000802ull, NULL, cache) == RES_OK,
+          "the Switch 2's NX-format MiiModel (0400000000000802) also mounts");
+    CHECK(texture_ok("MiiResource:/NXTextureMidSRGB.dat") && shape_ok("MiiResource:/ShapeHigh.dat"), "with its NX texture and shape files");
+    g_nmnt = 0;
     CHECK(h_fs_QuerySysDataCache(&cache, 0x0100000000000802ull) == RES_OK && h_fs_MountSysData("MiiResource", 0x0100000000000802ull, NULL, cache) == RES_OK,
           "the Switch's MiiModel still mounts");
     CHECK(texture_ok("MiiResource:/NXTextureMidSRGB.dat") && shape_ok("MiiResource:/ShapeHigh.dat"), "with its files");

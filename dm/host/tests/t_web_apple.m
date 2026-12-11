@@ -14,6 +14,7 @@ void dm_input_peek(uint64_t *b, int32_t a[4]) { *b = 0; a[0] = a[1] = a[2] = a[3
 void dm_web_message(const char *msg, size_t n) { (void)msg; (void)n; }
 void dm_web_ended(uint32_t reason, const char *url) { ended++; last_reason = reason; url_set = url != NULL; }
 void dm_web_failed(const char *why) { (void)why; }
+int dm_audio_muted(void) { return 0; }
 
 @interface FakeScriptMessage : NSObject
 @property (nonatomic, strong) id body;

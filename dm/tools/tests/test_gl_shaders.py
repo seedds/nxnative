@@ -2,6 +2,7 @@
 name; Mega Man Legacy Collection's `};` after a function), a named uniform block's table row, only the samplers the MSL reads, .glsl files, and main's '#version' strings that are only a prefix. The shaders here are written for the test, in the form DOOM 3's renderer makes them."""
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,29 @@ FRAG = PREFIX + ('uniform vec4 _fa_[1];\nuniform sampler2D samp0;\n'
                  'in vec4 gl_FragCoord;\nin vec4 vofi_TexCoord0;\nin vec4 gl_Color;\n'
                  'out vec4 gl_FragColor;\nout float gl_FragDepth;\n'
                  'void main() {\n\tgl_FragColor = tex2D ( samp0 , vofi_TexCoord0 . xy + gl_FragCoord . xy ) * gl_Color * _fa_[0] ;\n\tgl_FragDepth = 0.5 ;\n}\n')
+
+
+class GameMakerShaders(unittest.TestCase):
+    def test_switch_shader_sources_and_bounds(self):
+        vert, frag = VERT.encode(), FRAG.encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'
+            root.mkdir()
+            game = root / 'game.win'
+            (root / 'options.ini').write_text('[LLVM-Switch]\n')
+            # Empty GEN8, then the SHDR offset table and fixed fields, then STRG with two sources.
+            shdr = struct.pack('<6I', 1, 32, 0, 0x80000001, 60, 65 + len(vert))
+            strings = struct.pack('<I', len(vert)) + vert + b'\0' + struct.pack('<I', len(frag)) + frag + b'\0'
+            body = (b'GEN8\0\0\0\0SHDR' + struct.pack('<I', len(shdr)) + shdr
+                    + b'STRG' + struct.pack('<I', len(strings)) + strings)
+            game.write_bytes(b'FORM' + struct.pack('<I', len(body)) + body)
+            expected = [(vert, 'vert', '/game.win:SHDR#0'), (frag, 'frag', '/game.win:SHDR#0')]
+            self.assertEqual(list(gl_shaders.sources([str(root)])), expected)
+            image = root.with_suffix('.img')
+            romfs_image.pack(root, image)
+            self.assertEqual(list(gl_shaders.sources([str(image)])), expected)
+            game.write_bytes(game.read_bytes()[:-1])
+            self.assertEqual(list(gl_shaders.gamemaker_sources(game)), [])
 
 
 class Fixups(unittest.TestCase):

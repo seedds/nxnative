@@ -1,0 +1,39 @@
+# Death's Door 1.1.6a, Unity 2019.4.29f1 IL2CPP, Nintendo SDK 12.3.6, NVN.
+
+# ---- Identity ----
+title_id	0100B31015AF8000
+program_id	0100B31015AF8000
+
+# ---- App ----
+name	Death's Door
+ipa	DeathsDoor.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.1.6a	main=0d20b5ff11828346ab6dead9043a8b6b	subsdk0=c21e6cdb086c7734345cb677057749f0	sdk=26dfae95ca29ae3c49dfd84d69f8b7fd
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets2.assets.resS
+zip_store	.assets:.bnk:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. Unity maps memory through SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Death's Door shaders
+
+# Offline pipeline bases use the near-zero depth mode selected at NVN initialization.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher finds the engine's vsync setting from its internal calls.
+fps_target	60

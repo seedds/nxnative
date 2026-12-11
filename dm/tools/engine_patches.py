@@ -1182,6 +1182,28 @@ def idtech_adaptive_present(ctx):
     ctx.put(site, [nso_asm.B(site, start)], 'id Tech: honor one refresh only while the gameplay clock is adaptive')
 
 
+def find_idtech_immediate_tick_scale(fn):
+    module = fn.module
+    # Verify the ADRP + LDR s1 at +0x74/+0x78 loads the hardcoded 0.96f scale factor
+    # used in fmadd s0, s0, s1, s2 (total_us = dt_us * 0.96f + residual_us).
+    page_word, load_word = struct.unpack_from('<II', module.image, fn.start + 0x74)
+    page = adrp(page_word, fn.start + 0x74)
+    if page is None or page[0] != 8 or load_word & 0xffc003ff != 0xbd400101:
+        raise MatchError('id Tech immediate adaptive tick scale load does not match')
+    literal = page[1] + ((load_word >> 10) & 0xfff) * 4
+    if not module.text_end <= literal <= len(module.image) - 4:
+        raise MatchError('id Tech immediate adaptive tick scale literal is outside the data segments')
+    if struct.unpack_from('<I', module.image, literal)[0] != 0x3f75c290:  # 0.96f
+        raise MatchError('id Tech immediate adaptive tick scale literal is not 0.96f')
+    return load_word.to_bytes(4, 'little').hex()
+
+
+def idtech_immediate_tick_scale(ctx):
+    site = ctx.base + 0x78
+    ctx.site(site, ctx.found)
+    ctx.put(site, [0x1e2e1001], 'id Tech: replace 0.96f scale with 1.0f in immediate adaptive tick')
+
+
 MATCH_STUBS = {'main': [
     {'name': 'id Tech adaptive gameplay present interval',
      'size': 0x224,
@@ -1189,6 +1211,11 @@ MATCH_STUBS = {'main': [
      'find': find_idtech_adaptive_present, 'stub': idtech_adaptive_present,
      'others': ['clock', 'session getter'],
      'reviewed': [('DOOM (2016) 1.4.1', 0x1c06590)]},
+    {'name': 'id Tech immediate adaptive tick scale',
+     'size': 0x13c,
+     'fingerprints': ['fec02993d9aba989016a7362ba0123f871c471e665c7fced46a842460a841b29'],
+     'find': find_idtech_immediate_tick_scale, 'stub': idtech_immediate_tick_scale,
+     'reviewed': [('DOOM (2016) 1.4.1', 0x1ecea00)]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
      'size': 0xd6c,
      'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],

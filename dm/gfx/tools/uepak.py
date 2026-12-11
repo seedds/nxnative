@@ -934,15 +934,17 @@ def lslg_rt_records(s):
     return records
 
 def raw_record(s):
-    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.
-    The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
+    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 and UE 5.5/5.6 IoStore libraries). Code and control use the same length fields as LSLG, with the control section's own +0x20 length
+    (0x880, or larger when NV assembly text follows +0x878) matching its record length before the tail. The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
     if s[:4] == b'LSLG': return None
     found = None
     for marker in re.finditer(CTL_MAGIC, s):
         k = marker.start()
         if s[k:k + 8] == CTL_NVN2: continue
-        sections = _maxwell_sections(s, k, control_size=0x880)
+        sections = _maxwell_sections(s, k)
         if sections is None: continue
+        ctl = sections[0]
+        if len(ctl) < 0x880 or struct.unpack_from('<I', ctl, 0x20)[0] != len(ctl): continue
         if found is not None: return None
         found = sections
     return found

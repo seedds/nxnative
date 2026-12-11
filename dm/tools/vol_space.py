@@ -84,6 +84,10 @@ def statfs_type(path):
     return fs.f_fstypename if fs is not None else b''
 
 
+SLOW_SCRATCH_FS = ('exfat', 'msdos', 'smbfs', 'nfs')   # file systems where a build's scratch files are slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS): the NSP script's
+# shader steps (scratch_environ) and pso_offline.py's metal-tt / metal-pack (Scratch) work elsewhere
+
+
 def fs_type(path):
     """The file system type name of the volume holding path, which need not exist yet (its nearest existing parent is asked): 'apfs', 'exfat', 'msdos', ...; '' when unknown."""
     return statfs_type(_existing_parent(path)).decode('ascii', 'ignore')

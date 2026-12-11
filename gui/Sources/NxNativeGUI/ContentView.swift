@@ -720,7 +720,17 @@ struct ContentView: View {
                 .controlSize(.small)
             }
 
-            if state.games.isEmpty {
+            if state.games.isEmpty && state.isScanningLibrary {
+                GroupBox {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("Scanning for built Mac games…")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                }
+            } else if state.games.isEmpty {
                 GroupBox {
                     VStack(spacing: 8) {
                         Image(systemName: "square.grid.2x2")
@@ -899,7 +909,7 @@ struct ContentView: View {
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.applicationBundle]
         if panel.runModal() == .OK {
-            for url in panel.urls { _ = state.addAppBundle(at: url) }
+            _ = state.addAppBundles(at: panel.urls)
         }
     }
 

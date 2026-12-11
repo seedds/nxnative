@@ -207,5 +207,35 @@ class ZstdDictHelpersTests(unittest.TestCase):
             decomp.sarc_zs_dicts(bytes(bad_range))
 
 
+class Yaz0Tests(unittest.TestCase):
+    @staticmethod
+    def _yaz0_literals(data):
+        out = bytearray(b'Yaz0' + struct.pack('>III', len(data), 0, 0))
+        for i in range(0, len(data), 8):
+            chunk = data[i:i + 8]
+            out.append(0xff)
+            out += chunk
+        return bytes(out)
+
+    def test_round_trip_and_backreference_native_and_python(self):
+        # 4 literals 'ABCD', then back-reference distance 4 length 12 (overlapping repeat -> 'ABCD' * 4), plus extended length 0x14 (distance 2 -> 'CD' * 10).
+        stream = b'Yaz0' + struct.pack('>III', 36, 0, 0) + bytes([0xf0, 65, 66, 67, 68, 0xa0, 0x03, 0x00, 0x01, 0x02])
+        expected = b'ABCD' * 4 + b'CD' * 10
+        self.assertEqual(decomp.yaz0_decompress(stream), expected)
+        with mock.patch.object(decomp, '_yaz0_native', return_value=None):
+            self.assertEqual(decomp.yaz0_decompress(stream), expected)
+        lit = self._yaz0_literals(b'hello yaz0 world!')
+        self.assertEqual(decomp.yaz0_decompress(lit), b'hello yaz0 world!')
+        self.assertEqual(decomp.yaz0_decompress(b'Yaz0' + bytes(12)), b'')
+
+    def test_rejects_bad_magic_bomb_and_truncation(self):
+        with self.assertRaisesRegex(ValueError, 'not a Yaz0'):
+            decomp.yaz0_decompress(b'NOPE' + bytes(16))
+        with self.assertRaisesRegex(ValueError, 'exceeds'):
+            decomp.yaz0_decompress(b'Yaz0' + struct.pack('>III', 1000, 0, 0) + b'\xff\x00', where='a.snro')
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            decomp.yaz0_decompress(b'Yaz0' + struct.pack('>III', 10, 0, 0) + b'\xff\x41', where='b.snro')
+
+
 if __name__ == '__main__':
     unittest.main()

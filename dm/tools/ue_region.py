@@ -115,9 +115,16 @@ def find(img, text_end, ro_off, data_off):
         if a % 4 == 0 and word(a) >> 26 == 0x25: starts.add(target(a))
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
-    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18): the function itself and those it jumps to or calls
+    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18); that function may itself call a reservation helper (The Elder Scrolls IV: Oblivion Remastered, UE 5)
     entry = sym[0]
-    fns = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    roots = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    fns, seen = [], set()
+    for r in roots:
+        if r not in seen: seen.add(r); fns.append(r)
+        for a in range(r, end(r), 4):
+            if word(a) >> 26 == 0x25:
+                t = target(a)
+                if t not in stubs and t not in seen and 0 <= t < text_end: seen.add(t); fns.append(t)
     found, why = [], []
     for start in fns:
         for p in range(start, end(start), 4):

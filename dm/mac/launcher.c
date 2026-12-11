@@ -239,6 +239,27 @@ static void programs_table(const char *contents, const char *res, const char *su
     fclose(f); fclose(o); setenv("DM_PROGRAMS", out, 0);
 }
 
+// Set the effective DM_SAVE before any launcher component (settings window, account selection, cloud save check,
+// prewarm upload/update) reads it: unset or empty defaults to <sup>/save; a relative path anchors to <sup>,
+// matching where the launcher chdirs before spawning dmhost.
+static int resolve_save_env(const char *sup) {
+    char resolved[PATH_MAX];
+    const char *raw = getenv("DM_SAVE");
+    if (!raw || !*raw) {
+        if (!sup || !*sup) return 0;
+        int n = snprintf(resolved, sizeof resolved, "%s/save", sup);
+        if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+        setenv("DM_SAVE", resolved, 1);
+        return 1;
+    }
+    if (raw[0] == '/') return 1;
+    if (!sup || !*sup) return 0;
+    int n = snprintf(resolved, sizeof resolved, "%s/%s", sup, raw);
+    if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+    setenv("DM_SAVE", resolved, 1);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     char self[PATH_MAX], exe[PATH_MAX]; uint32_t n = sizeof self;
     if (_NSGetExecutablePath(self, &n) || !realpath(self, exe)) return 1;
@@ -254,13 +275,14 @@ int main(int argc, char **argv) {
         // A front end's request (docs/frontends.md, DMLauncherCommands): the update the window's "Update prewarm list" button runs, without the window or the game. Before the
         // game-data checks, which alert, and before the log is rotated: the game's last log stays. The list goes beside the save (PrewarmManifestUpdate.destinationFile)
         const char *h = getenv("HOME");
-        if (h && *h) { snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/%s/env.txt", h, id); env_file(p); }
+        char sup[PATH_MAX] = "";
+        if (h && *h) {
+            snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", h, id);
+            snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p);
+        }
         snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
         free(g_file_keys); g_file_keys = NULL;
-        if (!getenv("DM_SAVE")) {
-            if (!h || !*h) return 1;
-            snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/%s/save", h, id); setenv("DM_SAVE", p, 0);
-        }
+        if (!resolve_save_env(sup)) return 1;
         return dm_prewarm_manifest_update_cli();
     }
     struct stat st;
@@ -300,7 +322,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
     setenv("DM_ENV_FILE_KEYS", g_file_keys ? g_file_keys : "", 1);
     free(g_file_keys);
-    setenv("DM_SAVE", save, 0);   // before the window: its cloud-save check compares this save with the cloud's (Launcher.swift SaveCheck)
+    resolve_save_env(sup);   // before the window, account selection, cloud check and prewarm: anchors relative DM_SAVE to sup
     int window = !(getenv("DM_LAUNCHER") && !strcmp(getenv("DM_LAUNCHER"), "0"));
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");

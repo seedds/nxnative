@@ -36,9 +36,25 @@ public struct LogSnapshot: Sendable, Equatable {
 }
 
 public enum SaveAndLogInspector {
+    /// Anchors a `DM_SAVE` override (or falls back to `defaultSaveURL`), resolving relative paths against `applicationSupportURL`.
+    public static func resolveSaveURL(
+        rawOverride: String?,
+        defaultSaveURL: URL,
+        applicationSupportURL: URL
+    ) -> URL {
+        guard let rawOverride, !rawOverride.isEmpty else {
+            return defaultSaveURL.standardizedFileURL
+        }
+        if rawOverride.hasPrefix("/") {
+            return URL(fileURLWithPath: rawOverride, isDirectory: true).standardizedFileURL
+        }
+        let baseDir = URL(fileURLWithPath: applicationSupportURL.standardizedFileURL.path, isDirectory: true)
+        return URL(fileURLWithPath: rawOverride, isDirectory: true, relativeTo: baseDir).standardizedFileURL
+    }
+
     /// Resolves the active `DM_SAVE` base directory matching `dm/mac/launcher.c`:
     /// inherited `DM_SAVE`, then player `env.txt`, then bundle `env.txt`, then the default `save/` directory.
-    /// Relative paths resolve against the game's Application Support directory (where the launcher `chdir`s before starting `dmhost`).
+    /// Relative paths resolve against the game's Application Support directory (where the launcher anchors `DM_SAVE`).
     public static func resolveSaveURL(
         defaultSaveURL: URL,
         applicationSupportURL: URL,
@@ -60,14 +76,11 @@ public enum SaveAndLogInspector {
                 rawOverride = nil
             }
         }
-        guard let rawOverride else {
-            return defaultSaveURL.standardizedFileURL
-        }
-        if rawOverride.hasPrefix("/") {
-            return URL(fileURLWithPath: rawOverride, isDirectory: true).standardizedFileURL
-        }
-        let baseDir = URL(fileURLWithPath: applicationSupportURL.standardizedFileURL.path, isDirectory: true)
-        return URL(fileURLWithPath: rawOverride, isDirectory: true, relativeTo: baseDir).standardizedFileURL
+        return resolveSaveURL(
+            rawOverride: rawOverride,
+            defaultSaveURL: defaultSaveURL,
+            applicationSupportURL: applicationSupportURL
+        )
     }
 
     public static func resolveSaveURL(

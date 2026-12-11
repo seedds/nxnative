@@ -372,9 +372,80 @@ static int test_resignal_remaining_released(void) {
     puts("AudioOut release event: remaining released buffer re-signals synchronously; empty tail stays quiet");
     return 0;
 }
+// Live process-wide mute (DM_AUDIO_MUTE / dm_audio_mute_set): au_render zeroes output samples while muted and restores them after unmuting,
+// while continuing to pull buffers, signal release events, and write unmuted PCM to DM_AUDIO_DUMP.
+static int test_live_mute(void) {
+    enum { FRAMES = 64 };
+    int16_t in[3][FRAMES * 2], out_buf[FRAMES * 2];
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < FRAMES * 2; i++) in[k][i] = (int16_t)(1000 + k * 500 + i);
+    char dump_path[128];
+    snprintf(dump_path, sizeof dump_path, "/tmp/dm_test_mute_dump_%d.pcm", (int)getpid());
+    unlink(dump_path);
+    setenv("DM_AUDIO", "0", 1);
+    setenv("DM_AUDIO_MUTE", "1", 1);
+    setenv("DM_AUDIO_DUMP", dump_path, 1);
+    atomic_store(&g_muted, -1);   // reset lazy init so DM_AUDIO_MUTE=1 is read from the environment
+
+    char out[64] = {0}, ev[64] = {0}; uint8_t prm[16] = {0};
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm) != RES_OK) { puts("FAIL live mute: open"); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (!dm_audio_muted()) { puts("FAIL live mute: DM_AUDIO_MUTE=1 not latched"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    aout_buf b[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        set_buf(&b[k], in[k], sizeof in[k], sizeof in[k]);
+        if (!h_au_Append(out, &b[k])) { puts("FAIL live mute: append"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    }
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof out_buf, out_buf}}};
+
+    // Block 0: starts muted via DM_AUDIO_MUTE=1 -> output buffer must be all zero, guest buffer still released and signaled.
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    memset(out_buf, 0x5a, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != 0) { puts("FAIL live mute: block 0 not zero while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    uint64_t wait0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - wait0 < 2000000000ull) usleep(1000);
+    if (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0) { puts("FAIL live mute: block 0 release event not signaled while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[0]) { puts("FAIL live mute: block 0 not released while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Block 1: unmute live -> audio samples return immediately.
+    dm_audio_mute_set(0);
+    if (dm_audio_muted()) { puts("FAIL live mute: unmute state mismatch"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    memset(out_buf, 0, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != in[1][i]) { puts("FAIL live mute: block 1 did not return audio after unmute"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[1]) { puts("FAIL live mute: block 1 not released"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Block 2: mute live again -> output buffer zeroed again, buffer still released.
+    dm_audio_mute_set(1);
+    if (!dm_audio_muted()) { puts("FAIL live mute: re-mute state mismatch"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    memset(out_buf, 0x5a, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != 0) { puts("FAIL live mute: block 2 not zero after re-mute"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[2]) { puts("FAIL live mute: block 2 not released"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Dump file is named <base>.<id> when a->id > 0; check that DM_AUDIO_DUMP still captured the unmuted guest PCM.
+    char actual_dump[160];
+    if (a->id) snprintf(actual_dump, sizeof actual_dump, "%s.%d", dump_path, a->id);
+    else snprintf(actual_dump, sizeof actual_dump, "%s", dump_path);
+    h_au_Close(out);
+    FILE *df = fopen(actual_dump, "rb");
+    int16_t dumped[FRAMES * 2] = {0};
+    int dump_ok = df && fread(dumped, 1, sizeof dumped, df) == sizeof dumped && memcmp(dumped, in[0], sizeof dumped) == 0;
+    if (df) fclose(df);
+    unlink(actual_dump);
+    unsetenv("DM_AUDIO_DUMP");
+    unsetenv("DM_AUDIO_MUTE");
+    dm_audio_mute_set(0);
+    if (!dump_ok) { puts("FAIL live mute: DM_AUDIO_DUMP did not preserve unmuted PCM"); return 1; }
+    puts("live mute: DM_AUDIO_MUTE latch, live mute/unmute zeroing, buffer releases and DM_AUDIO_DUMP verified");
+    return 0;
+}
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
     char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;
@@ -403,6 +474,8 @@ int main(void) {
     int got2 = 0, seen2 = 0, susp = 0, resumed = 0;
     while (got2 < 6 && now_ns() - t0 < 10000000000ull) {
         uint64_t ms = (now_ns() - t0) / 1000000;
+        if (ms >= 50 && ms < 250 && !dm_audio_muted()) dm_audio_mute_set(1);
+        else if (ms >= 250 && dm_audio_muted()) dm_audio_mute_set(0);
         if (!susp && ms >= 150) { dm_audio_suspend(1); susp = 1; }
         // Stopping the AudioUnit can take past the resume deadline while buffers finish.
         if (susp && !resumed && (now_ns() - t0) / 1000000 >= 350) { dm_audio_suspend(0); resumed = 1; }

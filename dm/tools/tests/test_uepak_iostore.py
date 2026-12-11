@@ -362,6 +362,20 @@ class IoStore(unittest.TestCase):
         self.assertEqual(uepak.raw_record(rec), (ctl, code))
         self.assertIsNone(uepak.lslg(rec))   # no tag: the LSLG reader leaves it alone
 
+    def test_an_untagged_record_with_extended_control_section_parses(self):
+        code = ss.CS_MAGIC + bytes(0x3c)
+        ext = b'!!NVcp5.0\n' + bytes(0x100 - 10)
+        ctl_size = 0x880 + len(ext)
+        ctl = (ss.CTL_MAGIC + bytes(0x20 - 4) + struct.pack('<I', ctl_size)
+               + bytes(0x704 - 0x24) + struct.pack('<I', len(code)) + bytes(0x880 - 0x708) + ext)
+        rec = bytes(32) + struct.pack('<I', len(code)) + code + struct.pack('<I', ctl_size) + ctl + bytes(33)
+        self.assertEqual(uepak.raw_record(rec), (ctl, code))
+        self.assertEqual(ss.ue_shaders(self.decoded_archive([(rec, 5)]), 'A'), [('A#UE0', 'cs', ctl, code)])
+        # Mismatch between record control length and ctl[+0x20] is still rejected
+        bad_ctl = ctl[:0x20] + struct.pack('<I', 0x880) + ctl[0x24:]
+        bad_rec = bytes(32) + struct.pack('<I', len(code)) + code + struct.pack('<I', ctl_size) + bad_ctl + bytes(33)
+        self.assertIsNone(uepak.raw_record(bad_rec))
+
     def test_magic_in_the_shader_code_does_not_hide_the_control_section(self):
         rec, ctl, code = self.untagged(ss.GFX_MAGIC + bytes(12) + ss.CTL_MAGIC + bytes(44))
         self.assertEqual(ss.ue_shaders(self.decoded_archive([(rec, 3)]), 'A'), [('A#UE0', 'ps', ctl, code)])

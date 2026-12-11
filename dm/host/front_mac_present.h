@@ -36,7 +36,7 @@ static inline const char *front_mac_layer_opaque_why(int mode, int fullscreen, i
 }
 
 // The screen's mode in fullscreen (front_mac.m screen_match_once, DM_SCREEN_MATCH): 0 keeps every screen's mode; 1 switches a variable-refresh screen to a fixed-rate mode
-// at a multiple of the game's rate wherever it has one; unset (or any other value) the same, except that a variable-refresh screen the 120 Hz display link paces in fullscreen
+// at a multiple of the game's rate wherever it has one; unset (or any other value) the same, except that a multiple-of-120 Hz variable-refresh screen (mtl_link_vrr_120_hz)
 // keeps its mode when switching would drop it below 120 Hz (e.g. 120 Hz ProMotion -> fixed 60 Hz; a 240 Hz VRR screen with a fixed 120 Hz mode still switches to fixed 120 Hz).
 // Keeping the variable mode avoids both the fixed-60 Hz link's extra refresh of latency and mid-gameplay mode switches across 60/30 fps changes (docs/reference/frame-rate.md)
 enum {

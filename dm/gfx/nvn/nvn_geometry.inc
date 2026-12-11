@@ -1345,6 +1345,7 @@ static int geo_run_passes(uint32_t op, const void *a) {
         if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && !geo_query_run()) return 0;
         sbw_note(ad, 16, SBW_REPORT); return 1;
     }
+    if (op == OP_REPORT_VALUE) { const p_report_value *rv = a; sbw_note(rv->addr, 16, SBW_REPORT); return 1; }
     if (op == OP_RESET_COUNTER) { uint64_t t; memcpy(&t, a, 8); return t != NVN_COUNTER_TYPE_SAMPLES_PASSED || geo_query_run(); }
     if (op == OP_SIGNAL_EVENT) return 1;
     return state_op(op, a);

@@ -198,4 +198,119 @@ final class BuildHistoryTests: XCTestCase {
         XCTAssertTrue(upToDate.needsUserNotice)
         XCTAssertEqual(upToDate.alertTitle, "Nothing to Rebuild")
     }
+
+    func testBuildFolderCleanerProtectsCLISavesXcodeSeparateRomFSAndOutputs() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-protect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let tid = "01002CD00A51C000"
+        let build = root.appendingPathComponent("\(tid)_build", isDirectory: true)
+        try fm.createDirectory(at: build, withIntermediateDirectories: true)
+
+        // Ordinary standalone Mac build: cleanable
+        var normal = BuildJobConfig()
+        normal.inputPath = root.appendingPathComponent("Game").path
+        normal.platform = .macApp
+        XCTAssertTrue(BuildFolderCleaner.isCleanable(build, savedConfig: normal))
+
+        // Saved-mode protections (for older records whose producer still emitted buildFolder)
+        var xcodeCfg = normal
+        xcodeCfg.platform = .ios
+        xcodeCfg.prepareXcode = true
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: xcodeCfg))
+        XCTAssertThrowsError(try BuildFolderCleaner.delete(build, savedConfig: xcodeCfg))
+        XCTAssertTrue(fm.fileExists(atPath: build.path))
+
+        var separateCfg = normal
+        separateCfg.platform = .ios
+        separateCfg.romfsMode = .separate
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: separateCfg))
+        XCTAssertThrowsError(try BuildFolderCleaner.delete(build, savedConfig: separateCfg))
+        XCTAssertTrue(fm.fileExists(atPath: build.path))
+
+        var inputInside = normal
+        inputInside.inputPath = build.path
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: inputInside))
+
+        var outputInside = normal
+        outputInside.outputPath = build.appendingPathComponent("Game.app").path
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: outputInside))
+
+        var explicitWork = normal
+        explicitWork.workDir = build.path
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: explicitWork))
+
+        // Live workspace protections: xcode/DmIOS.xcodeproj and run/save
+        let xcodeProj = build.appendingPathComponent("xcode/DmIOS.xcodeproj", isDirectory: true)
+        try fm.createDirectory(at: xcodeProj, withIntermediateDirectories: true)
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: normal))
+        XCTAssertThrowsError(try BuildFolderCleaner.delete(build, savedConfig: normal))
+        XCTAssertTrue(fm.fileExists(atPath: xcodeProj.path))
+        try fm.removeItem(at: build.appendingPathComponent("xcode"))
+
+        let cliSave = build.appendingPathComponent("run/save", isDirectory: true)
+        try fm.createDirectory(at: cliSave, withIntermediateDirectories: true)
+        try Data("save".utf8).write(to: cliSave.appendingPathComponent("slot1.bin"))
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(build, savedConfig: normal))
+        XCTAssertThrowsError(try BuildFolderCleaner.delete(build, savedConfig: normal))
+        XCTAssertTrue(fm.fileExists(atPath: cliSave.appendingPathComponent("slot1.bin").path))
+        try fm.removeItem(at: build.appendingPathComponent("run"))
+
+        // Once protected entries are absent and config is standalone, deletion succeeds
+        try BuildFolderCleaner.delete(build, savedConfig: normal)
+        XCTAssertFalse(fm.fileExists(atPath: build.path))
+    }
+
+    func testSharedRecordWithoutBuildFolderOverridesLegacyDefaultsAndDoesNotResurrectOnSave() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-a2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let tid = "01002CD00A51C000"
+        let buildDir = root.appendingPathComponent("\(tid)_build", isDirectory: true)
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+
+        let history = BuildHistory(defaults: defaults, appSupportRoot: appSupport)
+
+        // 1. Legacy UserDefaults-only installation (no last_build.json yet) still loads its cleanable folder.
+        var legacyCfg = BuildJobConfig()
+        legacyCfg.inputPath = root.appendingPathComponent("NSPs").path
+        let legacyData = try JSONEncoder().encode(legacyCfg)
+        defaults.set(legacyData, forKey: BuildHistory.keyPrefix + tid)
+        defaults.set(buildDir.path, forKey: BuildHistory.folderPrefix + tid)
+        XCTAssertEqual(history.cleanableBuildFolder(titleID: tid)?.path, buildDir.path)
+
+        // 2. CLI writes last_build.json using buildDir as input, intentionally omitting buildFolder.
+        let jsonDir = appSupport.appendingPathComponent(tid, isDirectory: true)
+        try fm.createDirectory(at: jsonDir, withIntermediateDirectories: true)
+        let cliPayload: [String: Any] = [
+            "inputPath": buildDir.path,
+            "platform": "mac-app"
+        ]
+        try JSONSerialization.data(withJSONObject: cliPayload)
+            .write(to: jsonDir.appendingPathComponent(BuildHistory.fileName))
+
+        // Lookup must honor the current shared record (no cleanable folder), ignoring stale UserDefaults.
+        XCTAssertNil(history.cleanableBuildFolder(titleID: tid))
+
+        // 3. Even if the shared record uses a separate input path, omitting buildFolder still means not cleanable,
+        // and a subsequent GUI save must NOT copy the stale UserDefaults buildFolder back into last_build.json.
+        let cliNoClean: [String: Any] = [
+            "inputPath": root.appendingPathComponent("OtherNSPs").path,
+            "platform": "mac-app"
+        ]
+        try JSONSerialization.data(withJSONObject: cliNoClean)
+            .write(to: jsonDir.appendingPathComponent(BuildHistory.fileName))
+        XCTAssertNil(history.cleanableBuildFolder(titleID: tid))
+
+        var guiUpdated = BuildJobConfig()
+        guiUpdated.inputPath = root.appendingPathComponent("OtherNSPs").path
+        guiUpdated.seenShadersOnly = true
+        history.save(guiUpdated, titleID: tid)
+        XCTAssertNil(history.cleanableBuildFolder(titleID: tid))
+
+        let savedRaw = try Data(contentsOf: jsonDir.appendingPathComponent(BuildHistory.fileName))
+        let savedDict = try XCTUnwrap(JSONSerialization.jsonObject(with: savedRaw) as? [String: Any])
+        XCTAssertNil(savedDict["buildFolder"])
+    }
 }

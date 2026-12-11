@@ -265,12 +265,14 @@ class RtCompile(unittest.TestCase):
                    CHAIN='chain', MTL=SimpleNamespace(compile=Mock(), with_compiler=Mock()),
                    PRE_STATS=Counter(), os=__import__('os'), json=json, subprocess=subprocess)
         self.assertEqual(env['rt_finish'](self.plan), ('rt_library', 'RT failed', 'bad RT module', None))
+        self.assertNotIn('rt_library', env['digests'])
         env['publish_cache'].assert_not_called()
         env['commit'].assert_not_called()
         env['cache_lookup'].return_value = True, 'hit'
         env['restore_cache'].return_value = True
         env['output_of'].return_value = b'{"stage":"rt"}'
         self.assertEqual(env['rt_finish'](self.plan)[1], 'ok')
+        self.assertIn('rt_library', env['digests'])
         env['commit'].assert_called_once_with('rt_library')
 
     def test_partial_selection_builds_all_rt_modules_only_when_requested(self):
@@ -279,26 +281,65 @@ class RtCompile(unittest.TestCase):
                      any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets) and
                      isinstance(n.value, ast.Call) and getattr(n.value.func, 'id', '') == 'build_keys')
         selection = ast.Module(body=tree.body[start:start + 4], type_ignores=[])
-        env: dict = dict(build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'})
+        seen = []
+        env = lift('plan_rt', build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'},
+                   dmsh_rt_build=SimpleNamespace(make_job=list),
+                   dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
+                   rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
         self.assertEqual(env['keys'], [])
         self.assertEqual(env['want'], {'b'})  # nonempty: output cleanup must preserve ordinary libraries
-        plan_statement = next(n for n in tree.body if isinstance(n, ast.Try) and
-                              any(isinstance(t, ast.Name) and t.id == 'RT_PLAN' for node in n.body
-                                  if isinstance(node, ast.Assign) for t in node.targets))
-        seen = []
-        env.update(dmsh_rt_build=SimpleNamespace(make_job=list),
-                   dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
-                   rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
-        exec(compile(ast.Module(body=[plan_statement], type_ignores=[]), 'dmsh_build.py', 'exec'), env)
+        plan, skip = env['plan_rt']()
+        self.assertIsNotNone(plan)
+        self.assertIsNone(skip)
         self.assertEqual(seen, [('a', b'a'), ('b', b'b')])
         seen.clear()
         env['want'] = {'raster'}
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
         self.assertEqual(env['keys'], ['raster'])
-        exec(compile(ast.Module(body=[plan_statement], type_ignores=[]), 'dmsh_build.py', 'exec'), env)
-        self.assertIsNone(env['RT_PLAN'])
+        self.assertEqual(env['plan_rt'](), (None, None))
         self.assertEqual(seen, [])
+
+    def test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested(self):
+        def make_plan_env(*, want, make_job, package_record=lambda key, rec: (key, rec)):
+            return lift('plan_rt', BUILD_RT=True, RT_KEYS={'a'}, want=want,
+                        rec_of=lambda key: ('rt_other.bin', key.encode()),
+                        dmsh_rt_compile=SimpleNamespace(package_record=package_record),
+                        dmsh_rt_build=SimpleNamespace(make_job=make_job), sys=sys)
+        env = make_plan_env(want=set(), make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
+        self.assertEqual(env['plan_rt'](), (None, 'unsupported executable entry kind'))
+        env = make_plan_env(want={'a'}, make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
+        with self.assertRaises(SystemExit):
+            env['plan_rt']()
+        env = make_plan_env(want=set(), make_job=list,
+                            package_record=Mock(side_effect=InvalidModule('corrupt RT package record')))
+        with self.assertRaises(SystemExit):
+            env['plan_rt']()
+        res = []
+        fenv = lift('finish_rt_step', RT_SKIP='unsupported executable entry kind', RT_PLAN=None, res=res,
+                    dmsh_rt_compile=rt, progress=Mock(), rt_finish=Mock(), want=set())
+        fenv['finish_rt_step']()
+        self.assertEqual(res, [('rt_library', 'RT failed', 'unsupported executable entry kind', None)])
+        fenv['rt_finish'].assert_not_called()
+        res = []
+        fenv = lift('finish_rt_step', RT_SKIP=None, RT_PLAN=self.plan, res=res, dmsh_rt_compile=rt,
+                    progress=Mock(), rt_finish=Mock(return_value=('rt_library', 'RT failed', 'compile failed', None)),
+                    want=set())
+        fenv['finish_rt_step']()
+        self.assertEqual(res, [('rt_library', 'RT failed', 'compile failed', None)])
+        with tempfile.TemporaryDirectory(prefix='dm-rt-fail-test-') as tmp:
+            out, work = Path(tmp) / 'out', Path(tmp) / 'work'
+            out.mkdir(); work.mkdir()
+            res = []
+            fenv = lift('finish_rt_step', RT_SKIP=None, RT_PLAN=self.plan, res=res, dmsh_rt_compile=rt,
+                        progress=Mock(), rt_finish=Mock(return_value=('rt_library', 'RT failed', 'compile failed', None)),
+                        want={'a'}, atomic_json=lambda p, obj: Path(p).write_text(json.dumps(obj)),
+                        out=str(out), w=str(work), PROGRESS=None, os=os, shutil=shutil, sys=sys)
+            with self.assertRaises(SystemExit):
+                fenv['finish_rt_step']()
+            self.assertFalse(work.exists())
+            self.assertEqual(json.loads((out / '_b_build.json').read_text()),
+                             [{'key': 'rt_library', 'st': 'RT failed', 'err': 'compile failed'}])
 
     def test_cache_requires_ios_rt_source_without_changing_ordinary_outputs(self):
         with tempfile.TemporaryDirectory(prefix='dm-rt-cache-test-') as tmp:

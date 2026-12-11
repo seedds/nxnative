@@ -7,6 +7,7 @@
 #   · capture folders (the Mac host's DM_GL_CAPTURE): <key>.vert / <key>.frag, what the game really compiled, for sources it puts together at run time.
 #   · loose source files: *.vert / *.frag, and *.glsl, whose name says nothing of its stage (Mega Man Legacy Collection's shaders/nx/*.glsl, read and compiled as they are).
 #     libGDX's *.vs / *.fs are read where the directory has a complete source of each stage (Slay the Spire).
+#   · GameMaker's Switch data files (game.win): the GLSL ES source pair stored in each SHDR record.
 # Per shader:
 #   · key = sha256(the source text up to its first NUL)[:16] (hex), as the host hashes the strings glShaderSource gets; the Metal function is gl_<key>_v or gl_<key>_f;
 #   · the stage: a capture's extension, an archive file's _vp / _fp; a string in main or a .glsl file says nothing of its stage, so it is translated as each stage that compiles (one of
@@ -31,7 +32,7 @@
 #        gl_shaders.py --capture-shader <vert|frag> <source file> <out dir>   (one Mac shader for the capture host)
 import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
-from romfs import os, open
+from romfs import mmap, os, open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
@@ -84,6 +85,45 @@ def paired_sources(folder, names):
     return found if len({stage for _, stage in found.values()}) == 2 else {}
 
 
+def gamemaker_sources(path):
+    """Yield the GLSL ES pair GameMaker's Switch runner compiles for each custom shader."""
+    try:
+        with open(os.path.join(os.path.dirname(path), 'options.ini'), 'rb') as options:
+            if b'[LLVM-Switch]' not in options.read(4096): return
+    except FileNotFoundError:
+        return
+    with open(path, 'rb') as f:
+        head = f.read(16)
+        if len(head) < 16 or head[:4] != b'FORM' or head[8:12] != b'GEN8': return
+        end = struct.unpack_from('<I', head, 4)[0] + 8
+        if end < 16 or end > f.seek(0, 2): return
+        with mmap.mmap(f.fileno(), end, access=mmap.ACCESS_READ) as data:
+            pos = 8
+            while pos + 8 <= end:
+                tag, size = struct.unpack_from('<4sI', data, pos)
+                start, stop = pos + 8, pos + 8 + size
+                if stop > end: return
+                if tag == b'SHDR': break
+                pos = stop
+            else:
+                return
+            if size < 4: return
+            count = struct.unpack_from('<I', data, start)[0]
+            table_end = start + 4 + 4 * count
+            if table_end > stop: return
+            for i in range(count):
+                record = struct.unpack_from('<I', data, start + 4 + 4 * i)[0]
+                if not table_end <= record <= stop - 16: continue
+                vert, frag = struct.unpack_from('<II', data, record + 8)
+                for offset, stage in ((vert, 'vert'), (frag, 'frag')):
+                    if not 12 <= offset < end: continue
+                    length = struct.unpack_from('<I', data, offset - 4)[0]
+                    stop_text = offset + length
+                    if stop_text >= end or data.find(b'\0', offset, stop_text + 1) != stop_text: continue
+                    source = data[offset:stop_text]
+                    if is_standalone_glsl(source): yield source, stage, i
+
+
 def sources(roots):
     """(source bytes, stage or None, where) for every shader in the input paths"""
     for r in roots:
@@ -104,6 +144,8 @@ def sources(roots):
                         if not nm.endswith('.shad'): continue
                         st = 'vert' if nm.endswith('_vp.shad') else 'frag' if nm.endswith('_fp.shad') else None
                         yield text_of(a.read(nm)), st, f'/{os.path.relpath(p, r)}:{nm}'
+                elif low == 'game.win':
+                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{os.path.relpath(p, r)}:SHDR#{i}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]

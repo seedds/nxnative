@@ -78,6 +78,9 @@ public final class AppState {
 
     // Library & Running Sessions
     public var games: [GameBundle] = []
+    public private(set) var isScanningLibrary = false
+    private var libraryScanTask: Task<Void, Never>?
+    private var libraryScanGeneration: UInt64 = 0
     public var runningGameIDs: Set<String> = []
     public var lastSessionResults: [String: GameSessionResult] = [:]
     public var launchErrorMessage: String?
@@ -88,8 +91,8 @@ public final class AppState {
     public private(set) var buildQueue = BuildQueue()
     public private(set) var currentBuild: QueuedBuild?
     public private(set) var finishedBuilds: [FinishedBuild] = []
-    /// True while a finished build's post-build folder delete is running before the next queued build starts.
-    public private(set) var isCleaningAfterBuild = false
+    /// True while a build-folder deletion (manual or post-build) is running so builds queue until it finishes.
+    public private(set) var isCleaningBuildFolder = false
     private let buildHistory = BuildHistory()
     public var isBuilding = false
     public var buildStageIndex = 0
@@ -273,13 +276,25 @@ public final class AppState {
     // MARK: - Library Management
 
     public func refreshLibrary() {
+        libraryScanTask?.cancel()
+        libraryScanGeneration &+= 1
+        let generation = libraryScanGeneration
         let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
         let urls = (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]) + pinnedAppPaths)
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: $0) }
-        games = GameBundle.discover(in: urls)
-        refreshFreshness()
-        refreshCleanableBuildFolders()
+        isScanningLibrary = true
+        libraryScanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let discovered = GameBundle.discover(in: urls, isCancelled: { Task.isCancelled })
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.libraryScanGeneration == generation else { return }
+                self.games = discovered
+                self.isScanningLibrary = false
+                self.refreshFreshness()
+                self.refreshCleanableBuildFolders()
+            }
+        }
     }
 
     /// Each app compared with the checkout (by `game.id`), worked out off the main thread: git is run per app.
@@ -336,12 +351,28 @@ public final class AppState {
 
     @discardableResult
     public func addAppBundle(at url: URL) -> Bool {
-        guard let bundle = GameBundle.inspect(appURL: url) else { return false }
-        if !pinnedAppPaths.contains(bundle.id) {
-            pinnedAppPaths.append(bundle.id)
+        addAppBundles(at: [url]) > 0
+    }
+
+    @discardableResult
+    public func addAppBundles(at urls: [URL]) -> Int {
+        var newPaths: [String] = []
+        var existing = Set(pinnedAppPaths)
+        var accepted = 0
+        for url in urls {
+            guard let bundle = GameBundle.inspect(appURL: url) else { continue }
+            accepted += 1
+            if existing.insert(bundle.id).inserted {
+                newPaths.append(bundle.id)
+            }
         }
-        refreshLibrary()
-        return true
+        if !newPaths.isEmpty {
+            pinnedAppPaths.append(contentsOf: newPaths)
+        }
+        if accepted > 0 {
+            refreshLibrary()
+        }
+        return accepted
     }
 
     public func addLibraryFolder(_ url: URL) {
@@ -387,9 +418,9 @@ public final class AppState {
 
     // MARK: - Building Games
 
-    /// True while a build is running or cleaning up its build folder before the next queued build starts.
+    /// True while a build or a build-folder deletion is running, so incoming builds wait in the queue.
     public var isBuildBusy: Bool {
-        isBuilding || currentBuild != nil || isCleaningAfterBuild
+        isBuilding || currentBuild != nil || isCleaningBuildFolder
     }
 
     /// The builder's Build, and its Add to Queue while a build runs: the builder's settings as they are now, so editing
@@ -634,15 +665,21 @@ public final class AppState {
     /// What the last Clean Build Folder did, for an alert.
     public var cleanMessage: String?
 
-    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use), then runs `then`.
+    /// Deletes the game's build folder off the main thread while holding `isCleaningBuildFolder` so incoming builds
+    /// queue until deletion completes or fails, then starts the next queued build if any.
     public func cleanBuildFolder(titleID: String, name: String, then: (@MainActor @Sendable () -> Void)? = nil) {
-        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { then?(); return }
+        guard !isBuildBusy, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else {
+            then?()
+            return
+        }
         let tid = titleID.uppercased()
+        let savedConfig = buildHistory.load(titleID: tid)
+        isCleaningBuildFolder = true
         Task.detached(priority: .utility) { [weak self] in
             let message: String
             let deleted: Bool
             do {
-                try BuildFolderCleaner.delete(folder)
+                try BuildFolderCleaner.delete(folder, savedConfig: savedConfig)
                 message = "\(name): build folder cleared."
                 deleted = true
             } catch {
@@ -650,10 +687,13 @@ public final class AppState {
                 deleted = false
             }
             await MainActor.run {
-                if deleted { self?.cleanableBuildFolders.removeValue(forKey: tid) }
-                self?.refreshCleanableBuildFolders()
-                self?.cleanMessage = message
+                guard let self else { then?(); return }
+                if deleted { self.cleanableBuildFolders.removeValue(forKey: tid) }
+                self.refreshCleanableBuildFolders()
+                self.cleanMessage = message
+                self.isCleaningBuildFolder = false
                 then?()
+                self.startNextBuild()
             }
         }
     }
@@ -757,15 +797,10 @@ public final class AppState {
         }
 
         if let clean = cleanAfter {
-            // the next build waits: it may use the same folder
-            isCleaningAfterBuild = true
-            cleanBuildFolder(titleID: clean.tid, name: clean.name) { [weak self] in
-                self?.isCleaningAfterBuild = false
-                self?.startNextBuild()
-            }
-        } else {
-            startNextBuild()
+            // If deletion starts, isCleaningBuildFolder holds the queue until completion; if ineligible, startNextBuild runs now.
+            cleanBuildFolder(titleID: clean.tid, name: clean.name)
         }
+        startNextBuild()
     }
 
     private func appendBuildLog(_ text: String, isError: Bool, isStderr: Bool) {

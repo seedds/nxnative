@@ -1,5 +1,6 @@
-// The curved mesh lives inside the Play window: it fits the window's width and height, its centre stays on the window plane (never at a room
-// position such as the floor), and its edges never come further forward than PlayLayout.sceneDepth, the depth of the window's content.
+// The curved mesh lives inside the Play window: it fits the window's width and height, its centre is exactly on the glass (the root's origin: the
+// view puts the root at z = -depth/2 of its fixed frame), and its edges never come further forward than PlayLayout.sceneDepth, the depth of the
+// window's content. The touch slab is collision only and may reach CurvedScreenEntity.slab behind the glass.
 import RealityKit
 import XCTest
 @testable import VisionShell
@@ -33,16 +34,17 @@ final class CurvedScreenTests: XCTestCase {
                 screen.update(size: .init(windowWidth: width, windowHeight: width * 9 / 16, depth: depth), aspect: 16 / 9, amount: amount, frameGeneration: 0)
                 let box = screen.picture.visualBounds(relativeTo: screen.root)
                 let what = "width \(width) m, curvature \(amount)"
-                XCTAssertLessThanOrEqual(box.max.z + CurvedScreenEntity.slab, depth + 0.0005, "edges inside the window's depth: \(what)")
-                XCTAssertGreaterThanOrEqual(box.min.z, -0.0005, "nothing behind the picture's centre: \(what)")
+                XCTAssertLessThanOrEqual(box.max.z, depth + 0.0005, "edges inside the window's depth: \(what)")
+                XCTAssertGreaterThanOrEqual(box.min.z, -0.0005, "the visible surface is never behind the glass: \(what)")
+                XCTAssertEqual(box.min.z, 0, accuracy: 0.0005, "the centre is exactly on the glass: \(what)")
                 XCTAssertLessThanOrEqual(box.extents.x, width + 0.002, what)
                 XCTAssertEqual(box.center.y, 0, accuracy: 0.001, what)
                 XCTAssertEqual(box.center.x, 0, accuracy: 0.001, what)
-                // The touch slab: its back face is on the glass (root + slab behind = 0), its front is the surface.
+                // The touch slab is collision only: it reaches the slab's thickness behind the glass and no further forward than the surface.
                 let hull = screen.picture.components[CollisionComponent.self]?.shapes.first?.bounds
                 XCTAssertNotNil(hull, what)
-                XCTAssertGreaterThanOrEqual((hull?.min.z ?? -1) + CurvedScreenEntity.slab, -0.0005, "no part behind the glass: \(what)")
-                XCTAssertLessThanOrEqual((hull?.max.z ?? 1) + CurvedScreenEntity.slab, depth + 0.0005, what)
+                XCTAssertGreaterThanOrEqual(hull?.min.z ?? 1, -CurvedScreenEntity.slab - 0.0005, "slab behind the glass by its thickness: \(what)")
+                XCTAssertLessThanOrEqual(hull?.max.z ?? 1, depth + 0.0005, what)
             }
         }
     }
@@ -61,7 +63,7 @@ final class CurvedScreenTests: XCTestCase {
         }
         XCTAssertGreaterThan(last, 0.1, "the slider's top is a real curve")
         XCTAssertLessThan(last, 1, "limited by the depth")
-        XCTAssertEqual(depthLast, sceneDepthMetres - CurvedScreenEntity.slab, accuracy: 0.002)
+        XCTAssertEqual(depthLast, sceneDepthMetres, accuracy: 0.002, "full slider: the edges reach the window's depth")
     }
 
     func testDeeperBudgetAllowsMoreCurve() {
@@ -81,12 +83,11 @@ final class CurvedScreenTests: XCTestCase {
     // curved); the curve may use at most that depth, whatever the window proposes. The UI test reads the laid-out depth in both modes.
     func testSceneDepthIsOneConstantAndTheCurveNeverExceedsIt() {
         XCTAssertEqual(CurvedScreen.maxDepth, PlayLayout.sceneDepth)
-        XCTAssertGreaterThanOrEqual(PlayLayout.sceneDepth, 60)
-        XCTAssertLessThanOrEqual(PlayLayout.sceneDepth, 100)
+        XCTAssertEqual(PlayLayout.sceneDepth, 200)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: 0), 0)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: 50), 50)
-        XCTAssertEqual(CurvedScreen.depthBudget(proposed: 5000), PlayLayout.sceneDepth)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: 540), PlayLayout.sceneDepth)
+        XCTAssertEqual(CurvedScreen.depthBudget(proposed: 5000), PlayLayout.sceneDepth)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: -1), 0)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: .nan), 0)
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: .infinity), 0)

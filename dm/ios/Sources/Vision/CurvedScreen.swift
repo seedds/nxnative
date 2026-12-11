@@ -50,6 +50,12 @@ struct CurvedScreen: View {
                     .onChanged { screen.touch($0) }
                     .onEnded { _ in screen.liftTouches() }
             )
+            #if VISION_SHELL
+            // Simulator harness only: the depth this view is laid out with, for the UI test (the proxy of the curve's own GeometryReader3D).
+            .overlay(alignment: .topLeading) {
+                Text("curve depth \(Int(proxy.size.depth))").font(.caption2).opacity(0.7).padding(6).accessibilityIdentifier("play.curved.depth")
+            }
+            #endif
             .accessibilityElement()
             .accessibilityIdentifier("play.curved")
             .accessibilityValue(String(format: "%.3f", screen.appliedAmount))

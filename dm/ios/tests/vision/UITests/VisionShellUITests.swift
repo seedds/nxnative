@@ -125,26 +125,28 @@ final class VisionShellUITests: XCTestCase {
         }
     }
 
-    // The scene depth is one constant, flat or curved, at any curvature (turning the curve on used to add depth: the window jumped forward and its
-    // controls went on the headset), and the real tray is where it was: it never moves with the curvature.
+    // The curve is laid out with one depth, PlayLayout.sceneDepth (200 pt), at any curvature, and the real tray does not move when the curve turns on or
+    // the curvature changes (on the headset the window jumped and its controls went when the depth followed the curve).
+    // The depth is read from the curve's own GeometryReader3D (CurvedScreen.swift shows it as play.curved.depth in this harness only). A flat window has
+    // no curve to read, and onGeometryChange3D on its root content reports depth 0 in the simulator (the headset reports the real depth in its log:
+    // "play window: content ... pt deep"), so flat is checked by the tray's position only.
     func testSceneDepthAndTrayStayPutWhateverTheCurvature() {
-        func read(_ args: [String]) -> (depth: Int, tray: CGRect, label: String) {
+        func read(_ args: [String]) -> (depth: Int?, tray: CGRect) {
             app.terminate()
             app.launchArguments = args
             app.launch()
-            let size = app.staticTexts["play.size"]
-            XCTAssertTrue(size.waitForExistence(timeout: 15))
             let tray = app.buttons["mode.settings"]
             XCTAssertTrue(tray.waitForExistence(timeout: 15))
             Thread.sleep(forTimeInterval: 3)   // the curve and its queue settle
-            let depth = Int(size.label.split(separator: "x").last!.trimmingCharacters(in: .whitespaces)) ?? -1
-            return (depth, tray.frame, size.label)
+            let curve = app.staticTexts["play.curved.depth"]
+            let depth = curve.exists ? Int(curve.label.split(separator: " ").last ?? "") : nil
+            return (depth, tray.frame)
         }
         let flat = read(["--reset-settings"])
-        XCTAssertEqual(flat.depth, 80, "flat: the content is PlayLayout.sceneDepth deep (\(flat.label))")
+        XCTAssertNil(flat.depth, "flat: no curve in the window")
         for amount in ["0.0", "0.3", "1.0"] {
             let curved = read(["-vision.curved", "YES", "-vision.curveAmount", amount])
-            XCTAssertEqual(curved.depth, flat.depth, "curved at \(amount): same depth as flat")
+            XCTAssertEqual(curved.depth, 200, "curved at \(amount): the curve is laid out with PlayLayout.sceneDepth")
             XCTAssertEqual(curved.tray.minX, flat.tray.minX, accuracy: 1, "tray x at \(amount)")
             XCTAssertEqual(curved.tray.minY, flat.tray.minY, accuracy: 1, "tray y at \(amount)")
         }

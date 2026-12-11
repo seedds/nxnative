@@ -46,7 +46,6 @@ struct PlayWindow: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
     @State private var shaper = WindowShaper()
-    @State private var contentSize = [0, 0, 0]
     private var curvedShowing: Bool { model.curved && model.gameRunning }
 
     var body: some View {
@@ -60,7 +59,6 @@ struct PlayWindow: View {
         // the controls may go, when content depth changes). Content is at the back, on the glass, and comes forward at most this far.
         .frame(depth: PlayLayout.sceneDepth, alignment: .back)
         .onGeometryChange3D(for: [Int].self, of: { [Int($0.size.width), Int($0.size.height), Int($0.size.depth)] }) { size in
-            contentSize = size
             Engine.log("play window: content \(size[0]) x \(size[1]) pt, \(size[2]) pt deep, \(curvedShowing ? "curved" : "flat")")
         }
         .background(curvedShowing ? Color.clear : Color.black)
@@ -70,11 +68,6 @@ struct PlayWindow: View {
         // under the picture, so neither the flat view nor the curved screen sits over it.
         .safeAreaInset(edge: .bottom) {
             if model.gameRunning { ModeOrnament(model: model, idPrefix: "inwindow.").padding(12) }
-        }
-        // The laid-out size of the content, for the UI test: the depth must be PlayLayout.sceneDepth flat and curved.
-        .overlay(alignment: .topTrailing) {
-            Text("size \(contentSize[0]) x \(contentSize[1]) x \(contentSize[2])").font(.caption2).opacity(0.7).padding(6)
-                .accessibilityIdentifier("play.size")
         }
         #endif
         .ornament(visibility: model.gameRunning ? .visible : .hidden, attachmentAnchor: .scene(.leading), contentAlignment: .trailing) {

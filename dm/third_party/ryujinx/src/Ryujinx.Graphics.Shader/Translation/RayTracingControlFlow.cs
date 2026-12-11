@@ -73,6 +73,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 case AmpereOpcodes.Bra: _ = DirectTarget(instruction); break;
                 // The ordinary emitter discards BMOV's barrier/GPR effects.
                 // Such an instruction cannot participate in an RPC proof.
+                case 0x355:
+                case 0x356:
                 case 0xf55:
                 case 0xf56:
                     throw new InvalidOperationException("RT entries do not support barrier/register BMOV state transfers.");

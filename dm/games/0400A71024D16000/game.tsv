@@ -33,5 +33,7 @@ sys_resource	0x2800000
 # ---- Graphics ----
 # The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
 depth_mode	zero
+# The game caps itself at 30 fps via Unreal's t.MaxFPS; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	The Elder Scrolls IV: Oblivion Remastered shaders

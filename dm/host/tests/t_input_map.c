@@ -1,4 +1,4 @@
-// Mac front end button/key maps and physical key state (input_map.h): default map, DM_KEYMAP, modifier-keycode rejection,
+// Mac front end button/key maps and physical key state (input_map.h): default map, DM_KEYMAP, Shift / Control / Option as keys (⌘, Caps Lock and fn rejected),
 // per-key state tracking with Shift+arrow compatibility, DM_PAD_MAP, and silent launcher validation (input_map_valid).
 #include "../input_map.h"
 
@@ -26,19 +26,24 @@ int main(void) {
     int up = 0; for (int c = 0; c < IM_KEYS; c++) if (k.fn[c] == 13) up++;
     CHECK(up == 0, "Up=none leaves Up on no key");
 
-    // Boundary key codes and modifier-only keycode rejection (54..63)
+    // Boundary key codes; Shift, Control and Option (either side) are keys, ⌘ (54, 55), Caps Lock (57) and fn (63) are not
     key_map_default(&k);
     CHECK(key_map_parse(&k, "A=0,B=53,X=64,Y=127") == 0 && key_map_fn(&k, 0) == 0 && key_map_fn(&k, 53) == 1 && key_map_fn(&k, 64) == 2 && key_map_fn(&k, 127) == 3, "boundary codes 0, 53, 64, 127 are accepted");
     key_map_default(&k);
+    CHECK(key_map_parse(&k, "ZR=56,ZL=59,L=58,R=60,X=62,Y=61") == 0 && key_map_fn(&k, 56) == 9 && key_map_fn(&k, 59) == 8 && key_map_fn(&k, 58) == 6
+          && key_map_fn(&k, 60) == 7 && key_map_fn(&k, 62) == 2 && key_map_fn(&k, 61) == 3, "left and right Shift, Control and Option take a function");
+    CHECK(input_map_valid("ZR=56,ZL=59,L=58,R=60,X=62,Y=61", 0), "launcher: Shift, Control and Option are valid keys");
+    key_map_default(&k);
     int mod_bad = 0;
-    for (int mc = 54; mc <= 63; mc++) {
-        char spec[16]; snprintf(spec, sizeof spec, "A=%d", mc);
+    static const int never[] = {54, 55, 57, 63};
+    for (int i = 0; i < 4; i++) {
+        char spec[16]; snprintf(spec, sizeof spec, "A=%d", never[i]);
         if (key_map_parse(&k, spec) == 1 && !input_map_valid(spec, 0)) mod_bad++;
     }
-    CHECK(mod_bad == 10 && key_map_fn(&k, 38) == 0, "all modifier-only keycodes 54..63 are rejected and leave A on J");
+    CHECK(mod_bad == 4 && key_map_fn(&k, 38) == 0, "Command (54, 55), Caps Lock (57) and fn (63) are rejected and leave A on J");
 
     key_map_default(&k);
-    CHECK(key_map_parse(&k, "Q=1,ZL=abc,A=128,A=56,B=,=5,X=7,Y=99999") == 7, "seven malformed entries are counted");
+    CHECK(key_map_parse(&k, "Q=1,ZL=abc,A=128,A=55,B=,=5,X=7,Y=99999") == 7, "seven malformed entries are counted");
     CHECK(key_map_fn(&k, 7) == 2 && key_map_fn(&k, 6) == 8 && key_map_fn(&k, 38) == 0 && key_map_fn(&k, 34) == 3, "valid entry applies, malformed entries change nothing");
     CHECK(key_map_parse(&k, "") == 0 && key_map_parse(&k, NULL) == 0 && key_map_parse(&k, "L=12,") == 0, "empty lists and trailing comma are accepted by parser");
 
@@ -80,6 +85,24 @@ int main(void) {
     CHECK(key_state_event(&st, &k, 123, 1, 0) == 1, "arrow explicitly bound to RLeft fires without Shift");
     key_state_sticks(st.held, &lx, &ly, &rx, &ry);
     CHECK(rx == -DM_STICK_MAX && key_state_buttons(st.held) == 0, "RLeft drives negative rx");
+
+    // A modifier key as a key: it holds its function, and as Shift it still turns the arrows into the right stick
+    key_map_default(&k); key_state_clear(&st);
+    CHECK(key_state_event(&st, &k, 56, 1, 1) == 0 && st.held == 0, "default: left Shift holds nothing");
+    key_map_parse(&k, "ZR=56");
+    CHECK(key_state_event(&st, &k, 56, 1, 1) == 1 && key_state_buttons(st.held) == DM_BTN_ZR, "ZR=56: left Shift holds ZR");
+    CHECK(key_state_event(&st, &k, 126, 1, 1) == 1, "Up with the bound Shift held");
+    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
+    CHECK(key_state_buttons(st.held) == DM_BTN_ZR && ry == DM_STICK_MAX, "the bound Shift keeps ZR and still makes Up the right stick");
+    CHECK(key_state_event(&st, &k, 56, 0, 0) == 1 && key_state_buttons(st.held) == 0 && key_state_event(&st, &k, 126, 0, 0) == 1 && st.held == 0, "releasing Shift, then Up, clears both");
+
+    // flagsChanged: whether that very modifier key is down, from the event's device-dependent flags (left and right apart), with device-independent fallback
+    CHECK(key_modifier_down(56, 0x20102) && !key_modifier_down(60, 0x20102) && key_modifier_down(60, 0x20104) && !key_modifier_down(56, 0x20104), "left and right Shift apart");
+    CHECK(key_modifier_down(59, 0x40101) && key_modifier_down(62, 0x42100) && !key_modifier_down(59, 0x42100), "left and right Control apart");
+    CHECK(key_modifier_down(58, 0x80120) && key_modifier_down(61, 0x80140) && !key_modifier_down(61, 0x80120), "left and right Option apart");
+    CHECK(key_modifier_down(56, 0x20000) && key_modifier_down(60, 0x20000) && key_modifier_down(59, 0x40000) && key_modifier_down(62, 0x40000)
+          && key_modifier_down(58, 0x80000) && key_modifier_down(61, 0x80000), "synthetic/remapped events without side bits fall back to device-independent modifier flags");
+    CHECK(!key_modifier_down(56, 0x100) && !key_modifier_down(55, 0x100108) && !key_modifier_down(0, 0x20102), "a release, ⌘ and a non-modifier key are not down");
 
     // SL, SR, Shake, opposing stick cancel, clear, and out-of-range/unpressed releases
     key_map_default(&k); key_state_clear(&st);

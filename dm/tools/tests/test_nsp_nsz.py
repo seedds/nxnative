@@ -40,7 +40,7 @@ class Nsz(unittest.TestCase):
         self.base = self.tmp / 'Game [v0].nsz'; pfs0(self.base, [meta(APP), 'a.ncz'])
         self.upd = self.tmp / 'Game [v65536].nsz'; pfs0(self.upd, [meta(APP | 0x800, 65536), 'b.ncz'])
         self.keys = self.tmp / 'custom keys' / 'console.keys'; self.keys.parent.mkdir(); self.keys.write_text('test keys\n')
-        self.runs, self.fail_conversion = [], False
+        self.runs, self.fail_conversion, self.expect_key_symlink = [], False, True
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_nsz),
                    mock.patch.object(importlib.util, 'find_spec', lambda m, *a: object() if m == 'nsz' else None)):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
@@ -55,8 +55,12 @@ class Nsz(unittest.TestCase):
         else: self.assertEqual([str(x) for x in cmd[1:3]], ['--keys', str(self.keys.resolve())])   # the standalone executable finds no keys in cwd
         self.assertEqual(Path(cwd), out)
         staged = Path(cwd) / 'keys.txt'
-        self.assertTrue(staged.is_symlink())
-        self.assertEqual(staged.resolve(), self.keys.resolve())
+        if self.expect_key_symlink:
+            self.assertTrue(staged.is_symlink())
+            self.assertEqual(staged.resolve(), self.keys.resolve())
+        else:
+            self.assertFalse(staged.is_symlink())
+            self.assertTrue(staged.is_file())
         self.assertEqual(staged.read_text(), 'test keys\n')
         self.runs.append(src.name)
         if src.suffix not in nsp.COMPRESSED: return   # the real nsz: PathTools.isCompressedGame takes a lowercase extension only, skips anything else and exits 0 with no output
@@ -122,6 +126,14 @@ class Nsz(unittest.TestCase):
             fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
         self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
         self.assertTrue(src.is_file())
+
+    def test_keys_copy_fallback_without_symlinks(self):   # Windows without Developer Mode, or filesystems without symlinks
+        self.upd.unlink(); self.expect_key_symlink = False
+        app, fam = nsp.scan_nsps(self.tmp, fake_contents)
+        with mock.patch.object(Path, 'symlink_to', side_effect=OSError(1314, 'no symlink privilege')):
+            fam = nsp.decompress_nsz(self.tmp, app, fam, self.keys, {})
+        self.assertEqual(fam['base'].read_bytes(), b'nsp of Game [v0].nsz')
+        self.assertFalse((fam['base'].parent / 'partial').exists())
 
     def test_lowercase_extension_is_given_as_it_is(self):
         self.upd.unlink()

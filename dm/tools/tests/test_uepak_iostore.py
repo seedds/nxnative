@@ -1,7 +1,9 @@
 """IoStore shader resolution using synthetic TOCs, libraries and shader groups; no game files or keys."""
 import contextlib
+import errno
 import io
 import json
+import ntpath
 import os
 from pathlib import Path
 import struct
@@ -605,6 +607,31 @@ class IoStore(unittest.TestCase):
             ss.ue_io_shaders(str(toc), 'Game.utoc', (0,), [])
         self.assertEqual(seen, [(raw, '/Game.utoc#Game/M_A.uasset')])
 
+    def test_pak_and_iostore_names_keep_slashes_under_windows_os_path(self):
+        class _WinOS:
+            sep = '\\'
+            path = ntpath
+            def __getattr__(self, name): return getattr(os, name)
+
+        win_os = _WinOS()
+        toc = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE), b'b')], version=5,
+                        directory=directory({0: 'HUD/T_A.uasset'}, '../../../Game/Content/L10N/ja/'))
+        parsed = uepak.Toc(str(toc))
+        with patch.object(uepak, 'os', win_os):
+            self.assertEqual(parsed.names(), {0: 'Game/Content/L10N/ja/HUD/T_A.uasset'})
+
+        class _StubPak:
+            mount = '../../../'
+            def read(self, name, decode=None): return b'payload'
+
+        key = str(self.romfs / 'pakchunk0-Switch.pak')
+        ss._PAKS[key] = _StubPak(); self.addCleanup(ss._PAKS.pop, key, None)
+        seen = []
+        with patch.object(ss, 'os', win_os), \
+             patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((d, label))):
+            ss.ue_legacy_shaders(key, 'pakchunk0-Switch.pak', ('Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin',), [])
+        self.assertEqual(seen, [(b'payload', '/pakchunk0-Switch.pak#Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin')])
+
 
 FAKE_HOST = """#!{python} -I
 import struct, sys, zlib
@@ -729,6 +756,44 @@ class OodleTables(unittest.TestCase):
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
             self.assertEqual(spawn.call_count, 1)
         self.stop()
+
+    def test_oodle_pipe_einval_reports_host_output_and_closes_cleanly(self):
+        # On Windows, writing/flushing/closing a pipe to an exited child raises OSError(EINVAL) rather than BrokenPipeError.
+        class DeadPipe:
+            closed = False
+            def write(self, data): return len(data)
+            def flush(self): raise OSError(errno.EINVAL, 'Invalid argument')
+            def close(self):
+                self.closed = True
+                raise OSError(errno.EINVAL, 'Invalid argument')
+        class FakeProc:
+            def __init__(self):
+                self.stdin, self.stdout, self.waited = DeadPipe(), io.BytesIO(b''), False
+            def poll(self): return None
+            def wait(self, timeout=None): self.waited = True; return 1
+            def kill(self): self.waited = True
+
+        # shader_split.oodle_ask + _oodle_close
+        proc = FakeProc()
+        err = io.BytesIO(b'windows oodle died\n')
+        ss._OODLE = (proc, err)
+        try:
+            self.assertEqual(ss.oodle_ask(b'x', 4), (None, True))
+            self.assertTrue(proc.waited)
+            self.assertTrue(proc.stdin.closed)
+            self.assertIn('windows oodle died', ss.oodle_said())
+        finally:
+            ss._OODLE = None
+
+        # uepak.OodleHost.__call__ + close
+        proc2 = FakeProc()
+        with patch('subprocess.Popen', return_value=proc2), patch('tempfile.TemporaryFile', return_value=io.BytesIO(b'uepak oodle died\n')):
+            host = uepak.OodleHost('host', 'mods')
+        with self.assertRaisesRegex(ValueError, r"the game's Oodle in the Mac host failed.*\n.*uepak oodle died"):
+            host(b'x', 4)
+        host.close()
+        self.assertTrue(proc2.waited)
+        self.assertTrue(proc2.stdin.closed)
 
     def test_a_package_that_does_not_read_costs_only_itself(self):
         bad = bytes(16) + self.table([self.real(), (struct.pack('<q', 0xb8c), 30650, 0)])

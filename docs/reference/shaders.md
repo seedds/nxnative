@@ -2844,11 +2844,11 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Barrier moves around warp shuffles
 
-- **Symptom:** `Ampere instruction f55 at 0x… (000fe20000000000000000001a0f7f55) is not implemented` in the shader build; those shaders are left out.
-- **Cause:** `0xf55` and `0xf56` (BMOV) save convergence barrier B15 into R26 before a block of warp shuffles (SHFL) and restore it after. The translator had no entry for either.
-- **Fix:** both are no-ops, as the barriers they save are (BSSY, BSYNC, BREAK, WARPSYNC): per thread they do nothing. In the shaders found, no other instruction reads R26 after them, and the register beside the barrier field (R15) is read live by an FMUL, so neither writes a general register (`InstEmitAmpere.cs`).
-- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md#shaders): pixel shaders `02e49c189b769074` and `49241cf469c76830`, 16 pairs each (chain 95ba69b5403e).
-- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py` (`BarrierMoves`: the game's encodings leave the translated shader unchanged; it fails on the translator before).
+- **Symptom:** `Ampere instruction f55 at 0x… (000fe20000000000000000001a0f7f55) is not implemented` or `Ampere instruction 355 at 0x… (000e3600001000000000000000257355) is not implemented` in the shader build; those shaders are left out.
+- **Cause:** `0xf55` / `0xf56` (register-pair / uniform-path `BMOV`) and `0x355` / `0x356` (general-register `BMOV.32[.CLEAR] Rd, B#` and `BMOV.32 B#, Rb`) save a convergence barrier register before nested `BSSY` or warp shuffles (`SHFL`) and restore it before `BSYNC` / `BREAK`. The translator had no entry for `0xf55`/`0xf56` originally, and later no entry for the `0x355`/`0x356` GPR forms.
+- **Fix:** all four are no-ops (`InstName.Nop`, `InstEmit.ANop`, `writesRd: false` in `InstEmitAmpere.cs`), as the convergence barriers they save are (`BSSY`, `BSYNC`, `BREAK`, `WARPSYNC`): per thread they do nothing, and `RayTracingControlFlow.cs` rejects all four in ray-tracing entries. In every shader inspected (`0xf55`/`0xf56` on Hyrule Warriors: Age of Imprisonment; all 48 `0x355`/`0x356` pairs across 16 compute shaders on Oblivion Remastered), no intervening instruction reads or writes the saved scratch register before its matching restore, and for `0xf55`/`0xf56` the register beside the barrier field (`R15`) is read live by an `FMUL`, so none writes a general register.
+- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md#shaders) (`0xf55`/`0xf56`: pixel shaders `02e49c189b769074` and `49241cf469c76830`, 16 pairs each, chain `95ba69b5403e`) and [The Elder Scrolls IV: Oblivion Remastered](../../dm/games/0400A71024D16000/README.md#shaders) (`0x355`/`0x356`: 16 global compute shaders `bc0ba9935ea9a856`, `0d8f846dff064899`, ..., 3 pairs each, chain `7fed9400d216`).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py` (`BarrierMoves`: both pairs of encodings leave the translated shader unchanged; they fail on the translator before) and `dotnet run --project dm/gfx/tests/rt_control_flow/ControlFlow.csproj` (rejects `0x355`, `0x356`, `0xf55`, `0xf56` in ray-tracing entries).
 
 ### YIELD
 

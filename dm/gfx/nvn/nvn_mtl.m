@@ -1575,6 +1575,8 @@ static int reg_read(uint64_t g, int *id_, int *samp) {   // → 0 when note g is
 static struct { uintptr_t lo, hi; } *g_addr; static size_t g_naddr, g_addr_cap;   // sorted, disjoint. Under g_mu
 static size_t addr_first(uintptr_t lo) { size_t a = 0, b = g_naddr; while (a < b) { size_t m = a + (b - a) / 2; if (g_addr[m].hi <= lo) a = m + 1; else b = m; } return a; }   // the first range that ends after lo
 static int addr_meets(uintptr_t lo, uintptr_t hi) { size_t i = addr_first(lo); return i < g_naddr && g_addr[i].lo < hi; }
+static int g_gmem_active;   // under g_mu: 1 once gmem_map has built a raw global memory table
+static int pool_in_gmem(const pool_ent *p) { return g_gmem_active && !p->gmem_skip && addr_meets(p->lo, p->hi); }
 void mtl_pool_addressed(const void *mem, uint64_t size) {
     uintptr_t lo = (uintptr_t)mem, hi = lo + size;
     pthread_mutex_lock(&g_mu);
@@ -1944,7 +1946,7 @@ static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
     for (int i = 0; i < g_npool; i++) {
         const pool_ent *p = &g_pools[i];
         if (p->buf != buf) continue;
-        int gm = addr_meets(p->lo, p->hi);
+        int gm = pool_in_gmem(p);
         const char *use = gm && p->n_other ? "gmem_map+direct" : gm ? "gmem_map-only" : p->n_other ? "direct" : p->n_tex_reads ? "tex-upload" : "unlooked";
         const char *span = p->reach == REACH_WHOLE ? ", whole-big" : p->reach == REACH_SPAN ? ", span" : (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? ", seg" : (p->reach == REACH_SHORT || big_of(p->lo) >= 0) ? ", chunk" : "";
         snprintf(out, n, " [pool flags %#x, %s, other %u, tex %u%s]", p->flags, use, p->n_other, p->n_tex_reads, span);
@@ -6529,15 +6531,16 @@ static void rgb3_pack_rows(uint8_t *dst, size_t drow, size_t dimg, const uint8_t
         for (size_t x = 0; x < w; x++) memcpy(d + x * db, s + x * sb, db);
     }
 }
-// A zero-copy buffer over [addr, addr + len) for the open upload batch, which retires it with its staging, for a large pool, or a pool no address was given out in and that is not resident: a
-// one-time read must not leave that memory wired. In Ocarina of Time's first scene, pools that hold only textures took 4.6 GB of the working set against 1.6 GB for the textures made from them.
+// A zero-copy buffer over [addr, addr + len) for the open upload batch, which retires it with its staging, for a large pool, or a non-resident pool that the active raw memory table (gmem_map) does not own: a
+// one-time read must not leave that memory wired. Engines such as Unity call nvnMemoryPoolGetBufferAddress on every pool at creation even when no shader uses raw global memory, and gmem_map skips texture-only
+// sparse segments; in both cases the pool is not in gmem_map and should stay unwired across texture uploads. In Ocarina of Time's first scene, pools that hold only textures took 4.6 GB of the working set against 1.6 GB for the textures made from them.
 // nil elsewhere (or if it is refused: the caller looks the address up as usual). The GPU only reads it, so it is made over the pages the upload has just protected, not through pool_buf,
 // which would make them writable again and the texture count as written at once
 static uint64_t g_up_src_made;   // source buffers made (t_upload_src)
 static id<MTLBuffer> up_big_src(uint64_t addr, uint64_t len, uint64_t *off, int may_split) {
     // Not once the raw memory table holds the whole pool (big_full): the lookup finds that buffer. Ocarina of Time's first scene made 4,664 of these in one batch, 2.1 GB counted against the working set for pages already wired
     pthread_mutex_lock(&g_mu); int k = big_of(addr), in = k >= 0 && !g_big[k].full;
-    if (k < 0 && len) { int i = pool_held(addr, len); in = i >= 0 && !g_pools[i].res && !addr_meets(g_pools[i].lo, g_pools[i].hi); }
+    if (k < 0 && len) { int i = pool_held(addr, len); in = i >= 0 && !g_pools[i].res && !pool_in_gmem(&g_pools[i]); }
     pthread_mutex_unlock(&g_mu);
     if (!in || !len) return nil;
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1), b = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
@@ -21435,6 +21438,7 @@ static id<MTLBuffer> gmem_map(void) {
     for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
     int n = 1, over = 0; uint64_t end = 0;
     pthread_mutex_lock(&g_mu);
+    g_gmem_active = 1;
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) big_full_locked(&g_big[k], "raw global memory's pool table");   // the pool table reaches all of a large pool
     gen = atomic_load(&g_pool_gen); pidx_sort();
     for (int k = 0; k < g_npool; k++) {
@@ -34703,7 +34707,7 @@ void mem_census(const char *why) { @autoreleasepool {
           if (!p->res) { nr_n++; nr_b += span; continue; }
           uint64_t rb = p->blen ? p->blen : span;
           if (p->n_other) { r_dir_n++; r_dir_b += rb; }
-          else if (addr_meets(p->lo, p->hi)) { r_gm_n++; r_gm_b += rb; }
+          else if (pool_in_gmem(p)) { r_gm_n++; r_gm_b += rb; }
           else { r_oth_n++; r_oth_b += rb; }
       }
       pthread_mutex_unlock(&g_mu);

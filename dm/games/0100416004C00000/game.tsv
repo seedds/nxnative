@@ -4,6 +4,8 @@ program_id	0100416004C00000
 name	DOOM
 ipa	Doom.ipa
 app_category	public.app-category.games
+# Both sticks are used, for movement and for the camera.
+pad_layout	full
 
 # One refresh during adaptive gameplay. Give the engine room to track short and long frames.
 game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15

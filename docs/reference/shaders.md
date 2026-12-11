@@ -1014,6 +1014,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_rt.py` (`test_ue_inline_shaders_extracts_sage_and_rt_lslg_records`) and `test_dmsh_rt.py` (`test_sdk19_outer_header_without_region_selectors`). On Persona 3 Reload, the split extracts all 32,293 unique shaders (including 8 ray-tracing modules) with 0 unreadable files.
 - **Found on:** [Persona 3 Reload](../../dm/games/040091C0232EE000/README.md#found-on-this-game).
 
+### Unsupported ray-tracing modules in full shader builds
+
+- **Symptom:** a full shader build (`--platform ios`, `--platform mac-app`, or `--platform mac` without `--seen-shaders`) stops before building ordinary shaders with `[RED] RT library inputs: unsupported executable entry kind` (or `unsupported native RT stack requirement`).
+- **Cause:** Switch 2 Unreal Engine 4 games ship eight stock `GlobalShaderCache` ray-tracing modules, including a kind-5 any-hit callback (`DefaultOpaqueAHS_20`, returning via `RET.ABS.NODEC R6` at `+0xe0`) and ray-generation shaders with indirect scene loads (plus `native_module160_bytes = 64` on SDK 21), outside the current RT backend subset (`kind in (0, 7, 8)`, `R4:R5` returns, single static AS slot). `dmsh_build.py` aborted the whole build on any RT planning or compile failure instead of recording the failure and publishing the supported raster and compute shaders.
+- **Fix:** `dm/gfx/tools/dmsh_build.py` (`plan_rt`, `finish_rt_step`, chain bumped) still fails hard on corrupt RT package records (`package_record`) and on partial builds that explicitly request an RT key (`want` intersects `RT_KEYS`), but in a full build logs `[RED] RT library skipped: <reason>`, records `('rt_library', 'RT failed', reason, None)` in `_b_build.json`, omits `rt_library_b.*`, and publishes the ordinary shaders. `shader_regressions.py` still catches regressions on games whose `rt_library` previously built, and `rtp_library()` fails explicitly at runtime if an omitted RT library is ever requested.
+- **Check:** `dm/gfx/tests/test_dmsh_rt_compile.py` (`test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested`).
+- **Found on:** [Persona 3 Reload](../../dm/games/040091C0232EE000/README.md#found-on-this-game) (issue #3960) and [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
+
 ### Unreal Engine 5.6 IoStore shader libraries
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`, the split's log ending in `shaders: 0`, and no `UE shader decode` step, on a game whose container holds shader libraries and whose pak names `GlobalShaderCache-`: from 2026-11-04 until [issue #1277](https://github.com/seedds/nxnative/issues/1277) was fixed, such a pak counted as inline.

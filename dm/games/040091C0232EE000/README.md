@@ -23,7 +23,7 @@ In playable Iwatodai Station at 60 fps, the Metal residency set reached 3,255 MB
 - `shader_split.py` extracts **32,293** unique shaders (4,373 vertex, 26,580 pixel, 1,261 compute, 71 geometry, 8 raytracing) with 0 unreadable files.
 - The game sets near-zero depth (`depth_mode zero`).
 - `shader_seen.tsv` records the 1,957 shader keys requested from launch through playable Iwatodai Station (all 1,957 compiled cleanly with 0 failures).
-- **Open.** A full 32,293-shader library (and its stamped `c1_full.tsv` / `cb_extent.tsv`) has not been built yet; the partial library emits the expected unstamped-library warnings at startup.
+- **Open.** A full 32,293-shader library (and its stamped `c1_full.tsv` / `cb_extent.tsv`) has not been built yet; the partial library emits the expected unstamped-library warnings at startup. Its 8 stock UE4 global ray-tracing modules include kind-5 any-hit `DefaultOpaqueAHS_20` (`f2e2752c2005ca2e`, `RET.ABS.NODEC R6` at `+0xe0`) and ray-generation modules with indirect scene loads, outside the current RT runtime subset; full builds now skip `rt_library_b` with `[RED]` instead of aborting ordinary shaders.
 
 ## Driving it on the Mac
 
@@ -38,4 +38,5 @@ On the Mac, the host opens a 128 GiB alias region; Unreal reserves 62 GiB at ali
 ## Found on this game
 
 - [Inline Switch 2 LSLG shaders and SDK 19 RTCore outer metadata](../../../docs/reference/shaders.md#inline-switch-2-lslg-shaders-and-sdk-19-rtcore-outer-metadata)
+- [Unsupported ray-tracing modules in full shader builds](../../../docs/reference/shaders.md#unsupported-ray-tracing-modules-in-full-shader-builds)
 - [Shader-code pools wired by the raw pool table](../../../docs/reference/memory.md#shader-code-pools-wired-by-the-raw-pool-table) (unified `0xe2` `SHADER_CODE | COMPRESSIBLE` pools must still be admitted into `gmem_map` on `nvnMemoryPoolGetBufferAddress`, otherwise UE 4.27's GPUScene upload compute shader `b9363f8b98d7e3ca` drops all writes to `PrimitiveSceneData` and static-mesh environment geometry disappears)

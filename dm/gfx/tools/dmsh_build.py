@@ -1194,8 +1194,17 @@ def rec_of(key):
                  f'split the shaders again (the NSP script does when {dm_dir} is removed)')
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
-try: RT_PLAN = dmsh_rt_build.make_job(dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)) if BUILD_RT else None
-except ValueError as _e: sys.exit(f'[RED] RT library inputs: {_e}')
+def plan_rt():
+    """Plan the universal RT library; an unsupported RT subset skips only it in a full build."""
+    if not BUILD_RT: return None, None
+    try: records = [dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)]
+    except ValueError as e: sys.exit(f'[RED] RT library inputs: {e}')
+    try: return dmsh_rt_build.make_job(records), None
+    except ValueError as e:
+        if want: sys.exit(f'[RED] RT library inputs: {e}')
+        print(f'[RED] RT library skipped: {e}', flush=True)
+        return None, str(e)
+RT_PLAN, RT_SKIP = plan_rt()
 for key in keys: digests[key] = shader_key(key, *rec_of(key))
 def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
     if k in digests: return digests[k]
@@ -1348,23 +1357,32 @@ def rt_finish(plan):
                 debug=os.environ.get('XLATE_DEBUG', '1') != '0', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
                 compile_metal=MTL.compile, with_compiler=MTL.with_compiler)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            digests.pop(key, None)
             return key, 'RT failed', str(e), None
         publish_cache(key, digests[key], rule_fps[key], CODE_FP)
     commit(key)
     return key, 'ok', '', refl
-if RT_PLAN:
+def finish_rt_step():
+    if RT_SKIP is not None:
+        res.append((dmsh_rt_compile.KEY, 'RT failed', RT_SKIP, None))
+        return
+    if not RT_PLAN:
+        return
     progress('compiling RT library', 0, 1, force=True)
-    _rt_result = rt_finish(RT_PLAN); res.append(_rt_result)
-    if _rt_result[1] != 'ok':
-        # Ordinary completed shaders remain in CAS. Never stamp or publish a
-        # library whose universal RT product failed, nor stage partial targets.
-        atomic_json(os.path.join(out, '_b_build.json'), [{'key': r[0], 'st': r[1], 'err': r[2]} for r in res])
-        shutil.rmtree(w, ignore_errors=True)
-        if PROGRESS:
-            try: os.unlink(PROGRESS)
-            except FileNotFoundError: pass
-        sys.exit('[RED] ' + _rt_result[2])
+    result = rt_finish(RT_PLAN); res.append(result)
+    if result[1] != 'ok':
+        if want:
+            # Ordinary completed shaders remain in CAS. Never publish a partial
+            # build whose explicitly requested RT product failed.
+            atomic_json(os.path.join(out, '_b_build.json'), [{'key': r[0], 'st': r[1], 'err': r[2]} for r in res])
+            shutil.rmtree(w, ignore_errors=True)
+            if PROGRESS:
+                try: os.unlink(PROGRESS)
+                except FileNotFoundError: pass
+            sys.exit('[RED] ' + result[2])
+        print(f'[RED] RT library skipped: {result[2]}', flush=True)
     progress('compiling RT library', 1, 1, force=True)
+finish_rt_step()
 # Passthrough geometry as mesh shaders (dmsh_mesh.py): <vertex key>_<geometry key>_m3 for each pair dmsh_chain.mesh_pairs names (the split's geo_pairs.tsv, every vertex / geometry
 # pair of a shader variation; the pipeline record's G rows, the pairs the game drew with no mesh library; and the profile's geo_mesh.tsv) whose vertex library and lean kernel exist (a
 # geometry shader that is not a lean passthrough has no _bl3 and is skipped); the host draws a lean triangle-list geometry draw with it when its pair has one, and through the

@@ -25,6 +25,9 @@ class FakePackage:
 
 
 def make_image(fmt, size=(264, 352), mode="RGB"):
+    if Image is None:
+        raise RuntimeError("Pillow is required for image generation")
+
     image = Image.new(mode, size, (255, 0, 0))
     buffer = io.BytesIO()
     image.save(buffer, format=fmt)

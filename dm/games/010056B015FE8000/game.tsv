@@ -38,6 +38,11 @@ depth_mode	zero
 # The native clock measures elapsed time; dynamic-resolution thresholds target 60 fps in patches.py.
 present_interval	display
 fps_target	60
+# 120 on a 120 Hz screen when the player's Frame rate picks it (fps_max), 60 by default: the game's present interval is its only limit and its clock measures the time that
+# passed, so with the clock's floor cuts in patches.py a 120 Hz frame carries half a frame of game time (README.md 120 fps).
+fps_max	120
+# fps_hold off: no game step has to keep the screen's rate (the clock follows the time that passed), so a late frame is shown at the next refresh instead of stepping down to 60
+fps_hold	off
 # The game fills texture storage on the CPU and publishes it with mapped-range flushes.
 tex_flush_upload	on
 # Some title backgrounds are filled after initialization without an NVN flush.

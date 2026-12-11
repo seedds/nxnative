@@ -950,9 +950,65 @@ class Build(BuildCase):
         with self.assertRaisesRegex(po.IsolateFailed, 'does not repeat on one pipeline alone'):
             po.isolate(['a', 'b'], pair_only_fail)
         self.assertEqual(calls, [['a', 'b'], ['a'], ['b']])
-        # Respects max_failed budget (e.g. remaining budget after cross-batch pre-testing).
-        with self.assertRaisesRegex(po.IsolateFailed, f'more than {po.MAX_FAILED} pipelines'):
+        # Respects max_failed budget and reports the actual limit exceeded.
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 1 pipelines'):
             po.isolate(['bad1', 'bad2', 'ok'], lambda sub: 'err' if any(x.startswith('bad') for x in sub) else None, max_failed=1)
+
+    def test_isolate_intrabatch_known_bad_and_scaled_limits(self):
+        # Limits stay at MAX_FAILED for small groups and scale gently for 1,000-base batches.
+        self.assertEqual(po._fail_limits(16), (8, 8))
+        self.assertEqual(po._fail_limits(40), (8, 10))
+        self.assertEqual(po._fail_limits(200), (10, 50))
+        self.assertEqual(po._fail_limits(1000), (50, 250))
+
+        # Intra-batch known_bad: one crashing pixel shader appearing 12 times (> MAX_FAILED) in a 64-base batch is bisected once;
+        # all 11 later pairs in the same batch are pre-tested alone with zero additional multi-item crashes.
+        bad_idx = {5, 11, 17, 23, 29, 35, 41, 47, 53, 57, 60, 62}
+        items = [(f'v{i}', 'fbad' if i in bad_idx else f'fgood{i}') for i in range(64)]
+        calls, saved, merged = [], [], []
+        def run(sub):
+            calls.append(list(sub))
+            return 'applegpu-nt crash' if any(f == 'fbad' for _, f in sub) else None
+        bad = po.isolate(
+            items, run,
+            save_piece=lambda: (saved.append(len(saved)), len(saved) - 1)[1],
+            merge_pieces=lambda ps: merged.append(list(ps)),
+            item_fns=lambda it: it,
+        )
+        self.assertEqual([it for it, _ in bad], [items[i] for i in sorted(bad_idx)])
+        self.assertEqual(len(merged), 1)
+        # Only the single bisection path down to index 5 (depth <= 7) has multi-item failing runs; every other failure is a singleton pre-test.
+        multi_fails = [c for c in calls if len(c) > 1 and any(f == 'fbad' for _, f in c)]
+        self.assertLessEqual(len(multi_fails), 7)
+        self.assertTrue(all(items[5] in c for c in multi_fails), f'unexpected multi-item failures after first fbad: {multi_fails}')
+
+        # Cross-batch known_bad: 15 pairs (> MAX_FAILED) of an already-known-bad shader in a 100-base batch pre-test alone and compile the clean 85 in one pass.
+        items100 = [(f'v{i}', 'fbad' if i < 15 else f'fgood{i}') for i in range(100)]
+        calls.clear()
+        kb, ec = {'fbad'}, set()
+        bad = po.isolate(items100, run, item_fns=lambda it: it, known_bad=kb, ever_clean=ec)
+        self.assertEqual(len(bad), 15)
+        self.assertEqual(len(calls), 16)   # 15 singleton pre-tests + 1 clean compile of the remaining 85
+        self.assertEqual(len(calls[-1]), 85)
+
+        # Scaled bisection cap: 200 items allow 10 distinct bisected failures (5%) and stop at 11.
+        distinct_ok = [(f'v{i}', f'f{i}') for i in range(200)]
+        fail10 = {f'f{i * 19}' for i in range(10)}
+        bad10 = po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail10 for _, f in sub) else None, item_fns=lambda it: it)
+        self.assertEqual(len(bad10), 10)
+        fail11 = fail10 | {'f199'}
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 10 pipelines'):
+            po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail11 for _, f in sub) else None, item_fns=lambda it: it)
+
+        # Total-group cap: >25% failing still aborts even when all failures come from one known-bad shader.
+        items_sys = [(f'v{i}', 'fbad' if i < 26 else f'fgood{i}') for i in range(100)]
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 25 pipelines'):
+            po.isolate(items_sys, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
+
+        # All items failing in pre-testing raises IsolateFailed (nothing compiled).
+        all_bad = [(f'v{i}', 'fbad') for i in range(4)]
+        with self.assertRaises(po.IsolateFailed):
+            po.isolate(all_bad, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
 
     def test_a_failing_base_in_one_group_keeps_the_other_groups(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]

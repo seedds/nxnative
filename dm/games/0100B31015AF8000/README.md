@@ -8,11 +8,17 @@ The NPDM declares 16 MiB of system resources. During the address-region check, U
 
 The shader split found 14,232 stages in Unity assets under `Data/` and 11 in `main`. All 14,243 compiled for the Mac using shader chain `b341aeaeeb85`. The game selects near-zero depth at NVN initialization. All 75 entries in the existing 1.1.5 prewarm list built successfully with the 1.1.6a shaders.
 
+## Frame rate
+
+The Switch build asks NVN for two vblanks per frame. The profile defaults to 60 fps through the shared Unity frame-rate support. The rewriter finds Unity's settings through its internal-call table, and the host sets `QualitySettings.vSyncCount` to one and presents at the selected rate. The launcher offers 30 fps. `DM_FPS_TARGET=0` restores the game's own pacing. [Unity frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+On the Mac setup below, six-second samples counted 30.0 → 60.0 fps at the title and 30.0 → 59.5 fps standing at the bus stop, using frames taken by the display link. The median interval between bus-stop submissions fell from 33.32 to 16.65 ms. The 60 fps run had one 206 ms frame near the start of that sample. A 1.4-second left-stick hold from the same starting position ended beside the same steps at both rates, with the camera travel differing by about 2.5%.
+
 ## Mac verification
 
 The development host reached the title screen, started a new game, advanced both bus driver lines and reached player control outside Reaping Commission Headquarters. It committed the save and exited cleanly, with no `[RED]` lines or reported audio underruns. To reproduce the opening, press A on **Start**, A on the new slot, A on **Start** under that slot, then A to advance each of Sharon's lines. J is Switch A on the default Mac keyboard map.
 
-Measured on an Apple M6 Mac mini with macOS 27.2.1 (26B131) and Xcode 27.2 (27B52). The game ran at its stock pacing, with a 1920 × 1080 picture in a 1280 × 720 window, audio and Metal HUD enabled.
+Measured on an Apple M6 Mac mini with macOS 27.2.1 (26B131) and Xcode 27.2 (27B52), with a 1920 × 1080 picture in a 1280 × 720 window, audio and Metal HUD enabled. The original bring-up sampled the game's stock pacing.
 
 | Scene | Submitted frames | Submitted FPS | Frame time p50 / p95 |
 |---|---:|---:|---:|

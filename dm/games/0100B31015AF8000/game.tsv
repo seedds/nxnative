@@ -33,3 +33,7 @@ shader_note	Death's Door shaders
 
 # Offline pipeline bases use the near-zero depth mode selected at NVN initialization.
 depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher finds the engine's vsync setting from its internal calls.
+fps_target	60

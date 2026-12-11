@@ -1,0 +1,39 @@
+# Game profile of Mario Kart 8 Deluxe's Switch 2 program (4.0.1). Boots on the Mac to the title screen's demo race and the menus, whose movie previews play, at 60 fps
+# Format: see dm/games/README.md
+# The Switch 1 game is 0100152000022000; this program has its own build IDs (SDK 21 built for the Switch 2, Ounce, NVN2), so none of that profile's values carry over.
+# See README.md
+
+# ---- Identity ----
+title_id	0400152000022000
+program_id	0400152000022000
+
+# ---- App ----
+# "(Nintendo Switch 2)" tells it from the Switch 1 profile in profile listings and the Mac window title
+name	Mario Kart 8 Deluxe (Nintendo Switch 2)
+ipa	MarioKart8Deluxe.ipa
+app_category	public.app-category.racing-games
+
+# ---- Versions ----
+build	v0	4.0.1	main=870cbf290b308647cb615e9381c65fb1	subsdk1=fa59f52f77959b2180f495922e37533b	sdk=a7c2bf20edbf09bfbb4deee8913d7935
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (NintendoSDK_movie; the host plays the previews itself, hle_movie.c)
+modules	main subsdk1 sdk
+romfs_marker	UI/cmn/movie/StaffCredits.mp4
+zip_store	.bfres:.bfstm:.bslnk:.mp4:.ptcl:.sarc:.szs:.webm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/MapObj/=mapobj /Course/=course /Kart/=kart /UI/=ui /Audio/=audio /Driver/=driver /Ghost/=ghost /RaceCommon/=racecommon /Common/=common /Trophy/=trophy /DriverTex/=drivertex /UI3D/=ui3d /Data/=data /DriverAnim/=driveranim /AI/=ai
+shader_note	Mario Kart 8 Deluxe shaders

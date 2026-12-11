@@ -1,0 +1,37 @@
+# Lorelei and the Laser Eyes 1.1.0, Unity 2021.3.42f1 IL2CPP, Nintendo SDK 18.3.2, NVN.
+
+# ---- Identity ----
+title_id	01009F701688E000
+program_id	01009F701688E000
+
+# ---- App ----
+name	Lorelei and the Laser Eyes
+ipa	LoreleiAndTheLaserEyes.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.0	main=36249f41384de4da82c683fe6277163e	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.resource
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. Unity reserves SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room for Unity's own pools in the 4.375 GiB fallback alias region.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Lorelei and the Laser Eyes shaders
+
+# NVN initializes with near-zero depth. Use it for offline pipeline bases.
+depth_mode	zero

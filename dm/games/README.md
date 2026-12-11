@@ -82,6 +82,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Another Crab's Treasure](0100A21017C42000/README.md) | `0100A21017C42000` | 2.0.001.6 | 16.2.4 | Unity 2020.3.48f1 IL2CPP, FMOD | NVN | [60 fps target](0100A21017C42000/README.md#frame-rate) |
 | [Aokana - Four Rhythms Across the Blue](0100990011866000/README.md) | `0100990011866000` | 1.01 | 9.4.1 | Unity 2018.4.22f1 IL2CPP, FMOD | NVN | — |
 | [Apollo Justice: Ace Attorney Trilogy](010020D01B890000/README.md) | `010020D01B890000` | 1.0.1 | 15.3.2 | Capcom's RE Engine, Havok, Wwise | NVN | [60 fps target](010020D01B890000/README.md#frame-rate) |
+| [Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS](0100EE601A408000/README.md) | `0100EE601A408000` | 1.0.1 (Mac tested) | 14.3.0 | HAMSTER's Arcade Archives emulator | NVN | — |
 | [art of rally](0100A88012504000/README.md) | `0100A88012504000` | 1.1.9 (Mac opening verified) | 13.3.2 | Unity 2019.4.40f1 IL2CPP, FMOD | NVN | — |
 | [Assassin's Creed III Remastered](01007F600B134000/README.md) | `01007F600B134000` | 1.0.0 (provisional Mac profile) | 5.4.0 | Ubisoft Scimitar / Anvil | NVN | [60 fps target](01007F600B134000/README.md#frame-rate) |
 | [Assassin's Creed The Ezio Collection](0100670014482000/README.md) | `0100670014482000` | 1.3 (partial Mac validation) | 11.4.3 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](0100670014482000/README.md#frame-rate), <!-- frame-rate-note --> [Revelations and The Lost Archive 60 fps target](0100670014482000/README.md#frame-rate) |

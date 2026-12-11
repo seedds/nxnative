@@ -1,0 +1,26 @@
+# Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS 1.0.1, Nintendo SDK 14.3.0, NVN.
+
+title_id	0100EE601A408000
+program_id	0100EE601A408000
+name	Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS
+ipa	ArcadeArchivesTetrisTheAbsoluteTheGrandMaster2Plus.ipa
+app_category	public.app-category.games
+
+build	v65536	1.0.1	main=5c2ccc5554396d43dadb241ab6a554cb	subsdk2=1da80b86dbec7b78d16ed8f10c688606	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v65536
+shader_versions	v65536
+
+# main imports the GLSLC compiler from subsdk2.
+modules	main subsdk2 sdk
+romfs_marker	KOZGOPR6N-MEDIUM.OTF
+zip_store	.otf:.png:.metallib
+
+# The NPDM declares zero system resource. The 3.14 GiB heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/sound/=sound /shader/=shader
+shader_note	Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS shaders

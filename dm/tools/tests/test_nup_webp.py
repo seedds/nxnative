@@ -4,12 +4,12 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image  # pyright: ignore[reportMissingImports]
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import pack_nup
+import pack_nup  # pyright: ignore[reportMissingImports]
 
 
 class FakePackage:

@@ -8,9 +8,12 @@ program_id	01007E301AA90000
 name	Professor Layton and the New World of Steam
 ipa	ProfessorLaytonAndTheNewWorldOfSteam.ipa
 app_category	public.app-category.games
-# Handheld: the puzzles are played on the touch screen, and the host reports touch points only in handheld mode, as a docked
-# Switch has none (hle_hid.c); the Mac's mouse and the iPhone's taps reach the game only then. Handheld also renders at 720p
+# The puzzles are played on the touch screen, which the host reports in handheld mode as a Switch does. Handheld (720p) is the
+# iPhone's start, where the Tap layout needs it. Docked touch on the picture grid lets the touches through in console mode too
+# (hle_hid.c touch_docked): the game reads them as pixels of its 1920x1080 picture. With it the Mac launcher starts docked
+# (game.py DM_GAME_OPMODE_MAC), so the mouse works at 1080p there
 op_mode	handheld
+touch_docked	picture
 
 # ---- Versions ----
 build	v65536	1.0.1	main=cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	subsdk0=070207ee2e345e1d67a6dcb30aacd4d9	sdk=a54aeb48bc09ad696a3eca7e7da37105

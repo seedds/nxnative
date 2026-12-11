@@ -1,0 +1,26 @@
+# ACA NEOGEO METAL SLUG 1.0.2, Nintendo SDK 6.4.0, NVN.
+
+title_id	0100EBE002B3E000
+program_id	0100EBE002B3E000
+name	ACA NEOGEO METAL SLUG
+ipa	AcaNeogeoMetalSlug.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.2	main=859b8a3313fb2057128ab828ff655182	subsdk0=dc3c4f945b334a9c6d9c39cffe7ff852	sdk=e29be8ad6778527aa248310d0c71a8a5
+package	v131072
+shader_versions	v131072
+
+# The game imports its runtime shader compiler from subsdk0.
+modules	main subsdk0 sdk
+romfs_marker	c1.bin.gz
+zip_store	.metallib
+
+# The NPDM declares zero system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/data/=data /sound/=sound
+shader_note	ACA NEOGEO METAL SLUG shaders

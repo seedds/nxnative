@@ -3,7 +3,8 @@
 //
 // DM_KEYMAP=<name>=<key code>,... moves a function to another macOS virtual key code (NSEvent.keyCode, decimal 0..127), or "none" to leave it unbound.
 // Names match DM_KEYS (hle_hid.c): A..Down (16 buttons), LUp..LRight, RUp..RRight, SL, SR, Shake.
-// Modifier-only keycodes (54..63: Command, Shift, CapsLock, Option, Control, Function) are rejected because AppKit reports them via flagsChanged, not keyDown/keyUp.
+// Shift, Control and Option, left or right (56, 59, 58, 60, 62, 61), take a function like any key (the front ends read them from flagsChanged); Command (54, 55: the menus'),
+// Caps Lock (57: a lock, not a held key) and fn (63: the system's) are rejected. A Shift key with a function is still Shift for Shift+arrow.
 // One key holds one function: the function leaves its old key, and the target key's previous function is left unbound (so "A=40,B=38" swaps A and B).
 // Shift+arrow keys drive the right stick only while an arrow key retains its default D-pad assignment; explicit remaps take precedence.
 // key_state tracks each pressed physical key's bound function until key-up, so key repeats, mid-hold Shift changes, or two keys driving the same function never collide or stick.
@@ -53,8 +54,24 @@ static inline int im_pad_source(const char *s, size_t n) {
     return -1;
 }
 
-// macOS virtual key codes 54..63 are modifier-only keys (RightCommand, Command, Shift, CapsLock, Option, Control, RightShift, RightOption, RightControl, Function).
+// macOS virtual key codes 54..63 are the modifier keys (RightCommand, Command, Shift, CapsLock, Option, Control, RightShift, RightOption, RightControl, Function), which AppKit
+// reports through flagsChanged, not keyDown / keyUp. Every other code below 128 and Shift, Control and Option take a function; Command, Caps Lock and fn never do.
 static inline int key_code_modifier(unsigned code) { return code >= 54u && code <= 63u; }
+static inline int key_code_bindable(unsigned code) { return code < IM_KEYS && code != 54u && code != 55u && code != 57u && code != 63u; }
+
+// flagsChanged of a modifier key: whether that key is down now, from the event's device-dependent flags (IOKit's NX_DEVICE*KEYMASK),
+// which tell left from right, falling back to the device-independent modifier flag when neither side bit is set (synthetic/remapped events).
+static inline int key_modifier_down(unsigned code, unsigned long flags) {
+    switch (code) {
+        case 56: return (flags & (0x2ul | 0x4ul)) ? (flags & 0x2ul) != 0 : (flags & 0x20000ul) != 0;        // left Shift
+        case 60: return (flags & (0x2ul | 0x4ul)) ? (flags & 0x4ul) != 0 : (flags & 0x20000ul) != 0;        // right Shift
+        case 59: return (flags & (0x1ul | 0x2000ul)) ? (flags & 0x1ul) != 0 : (flags & 0x40000ul) != 0;     // left Control
+        case 62: return (flags & (0x1ul | 0x2000ul)) ? (flags & 0x2000ul) != 0 : (flags & 0x40000ul) != 0;  // right Control
+        case 58: return (flags & (0x20ul | 0x40ul)) ? (flags & 0x20ul) != 0 : (flags & 0x80000ul) != 0;     // left Option
+        case 61: return (flags & (0x20ul | 0x40ul)) ? (flags & 0x40ul) != 0 : (flags & 0x80000ul) != 0;     // right Option
+    }
+    return 0;
+}
 
 static inline void key_map_default(key_map *m) {
     memset(m->fn, -1, sizeof m->fn);
@@ -105,7 +122,7 @@ static inline int im_key_one(void *ctx, int f, const char *v, size_t n) {
         if (v[i] < '0' || v[i] > '9') return 0;
         code = code * 10u + (unsigned)(v[i] - '0');
     }
-    if (code >= IM_KEYS || key_code_modifier(code)) return 0;
+    if (!key_code_bindable(code)) return 0;
     for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;
     m->fn[code] = (int8_t)f;
     return 1;

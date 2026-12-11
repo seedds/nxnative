@@ -24,6 +24,7 @@ A Switch 2 game: base build `v0` (1.0.1), SDK 19.3.9 built for the Switch 2 (`Ou
 - [Texture storage classes (`GetStorageClass`)](../../../docs/reference/nvn-objects.md#texture-storage-classes-getstorageclass) — fixed the boot OOM crash (`main+0x18cb844`) and world-load OOM crash (`main+0x2a23818`) by implementing `nvn_tex_storage_class` (`0x100` for NVN2 unified non-compressible memory, distinct classes for `COMPRESSIBLE` render targets/depth buffers).
 - [Domain shader storage buffer table (`DMSH_C0_SSBO_DS`)](../../../docs/reference/shaders.md#domain-shader-storage-buffer-table-dmsh_c0_ssbo_ds) — measured `DMSH_C0_SSBO_DS = 0x310` on the 33 domain shaders with `tep_s*` bindings and split `c0_ssbo_base(stage, mesh_kind)` in `nvn_mtl.m` so stage 4 distinguishes domain from mesh shaders.
 - [FromSoftware's `CSFlipper` frame-time table](../../../docs/reference/frame-rate.md#fromsoftwares-csflipper-frame-time-table-found-by-its-lookup) — automatic `engine`-bound lookup (`fps_target.py` + `hle_fpslock.c`) replacing the hardcoded 40/30 fps busy-wait cap with `fps_target 60`.
+- [DLSS output subrectangle smaller than its output texture](../../../docs/reference/rendering.md#dlss-output-subrectangle-smaller-than-its-output-texture) — in handheld mode (`DM_OPMODE=0`), Elden Ring evaluates a `1536×864` DLSS network into `1920×1080` backing textures; sizing MetalFX to `ow × oh` instead of the full output texture fixes the 1.25× top-left viewport crop and HUD/lock-on offset (issue #3984).
 
 ## Frame rate
 

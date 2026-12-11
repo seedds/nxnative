@@ -541,16 +541,21 @@ class StageMemory(Translated):
 
 
 class BarrierMoves(Translated):
-    """BMOV around warp shuffles (Hyrule Warriors: Age of Imprisonment's pixel shaders 02e49c189b769074 and 49241cf469c76830): convergence barrier B15 to and
-    from R26, in the game's encodings. Per thread they do nothing, as the barriers they save do"""
+    """BMOV around warp shuffles (0xf55/0xf56: Hyrule Warriors: Age of Imprisonment) and nested convergence barriers (0x355/0x356: The Elder Scrolls IV:
+    Oblivion Remastered's cs_global compute shaders, e.g. bc0ba9935ea9a856): convergence barrier state saved to and restored from a register. Per thread
+    they do nothing, as the barriers they save do"""
     SAVE = (0x000fe20000000000, 0x000000001a0f7f55)      # +0x25c0
     RESTORE = (0x000fe40000100000, 0x000000001a0f7f56)   # +0x25d0
     RESTORE_PLAIN = (0x000fe40000000000, 0x000000001a0f7f56)
+    GPR_SAVE = (0x000e360000100000, 0x0000000000257355)     # BMOV.32.CLEAR R37, B0 (+0x3840)
+    GPR_RESTORE = (0x0011e20000000000, 0x0000002500007356)  # BMOV.32 B0, R37 (+0x3880)
 
     def test_no_effect_on_the_shader(self):
         plain = self.translate(inst(*SUATOM) + inst(*EXIT))
         moved = self.translate(inst(*self.SAVE) + inst(*self.RESTORE) + inst(*SUATOM) + inst(*self.RESTORE_PLAIN) + inst(*EXIT))
         self.assertEqual(moved, plain)
+        gpr_moved = self.translate(inst(*self.GPR_SAVE) + inst(*SUATOM) + inst(*self.GPR_RESTORE) + inst(*EXIT))
+        self.assertEqual(gpr_moved, plain)
 
 
 class Yield(Translated):

@@ -173,7 +173,7 @@ def spirv_sources(roots):
     for root in roots:
         if not os.path.exists(root): red(f'{root}: no such file or folder')
         for path, kind in shader_inputs(root):
-            name = os.path.basename(path) if kind == 'nso' else '/' + os.path.relpath(path, root)
+            name = os.path.basename(path) if kind == 'nso' else '/' + os.path.relpath(path, root).replace(os.sep, '/')
             if kind == 'spirv':
                 with open(path, 'rb') as f: modules = [(None, f.read())]
             else:

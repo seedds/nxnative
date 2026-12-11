@@ -39,9 +39,8 @@ static kbd_hid_dev *g_kbd_hid_devs;
 static kbd_hid_front g_kbd_front;
 
 // USB HID Keyboard/Keypad usage (Page 0x07) -> macOS virtual key code (0..127), or -1 if unmapped.
-// Covers all non-modifier keys accepted by DM_KEYMAP (input_map.h); modifier usages (0xE0..0xE7)
-// are handled separately and Caps Lock (0x39), PrintScreen/ScrollLock/Pause (0x46..0x48), and Insert (0x49)
-// stay unmapped. Both 0x31 (US \) and 0x32 (ISO #/~) map to kVK_ANSI_Backslash (42) as on macOS.
+// Covers every key DM_KEYMAP accepts (input_map.h), Shift, Control and Option (0xE0..0xE2, 0xE4..0xE6) too; Command (0xE3, 0xE7) is
+// tracked separately, and Caps Lock (0x39), PrintScreen/ScrollLock/Pause (0x46..0x48), and Insert (0x49) stay unmapped. Both 0x31 (US \) and 0x32 (ISO #/~) map to kVK_ANSI_Backslash (42) as on macOS.
 static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
     static const int8_t alpha[26] = {
         0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
@@ -60,6 +59,8 @@ static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
     if (usage >= 0x53 && usage <= 0x63) return pad[usage - 0x53];
     if (usage == 0x64) return 10;   // ISO Section (kVK_ISO_Section)
     if (usage == 0x67) return 81;   // Keypad Equals (kVK_ANSI_KeypadEquals)
+    static const int8_t mod[7] = {59, 56, 58, -1, 62, 60, 61};   // left Control, Shift, Option, (Command), right Control, Shift, Option
+    if (usage >= 0xE0 && usage <= 0xE6) return mod[usage - 0xE0];
     return -1;
 }
 
@@ -119,8 +120,8 @@ static void kbd_hid_publish_dev(const kbd_hid_dev *d, int p) {
 }
 
 static void kbd_hid_process_key(kbd_hid_dev *d, uint32_t usage, int down) {
-    if (usage == 0xE1) { d->shift_left = down; return; }
-    if (usage == 0xE5) { d->shift_right = down; return; }
+    if (usage == 0xE1) d->shift_left = down;    // Shift for Shift+arrow, and a key of its own (below)
+    if (usage == 0xE5) d->shift_right = down;
     if (usage == 0xE3) { d->cmd_left = down; return; }
     if (usage == 0xE7) { d->cmd_right = down; return; }
     if (down && (d->cmd_left || d->cmd_right)) return;   // ignore Command shortcuts (⌘Q, ⌘⇧R, ⌃⌘F) so menu keys do not leak to the game

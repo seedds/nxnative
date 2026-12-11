@@ -51,6 +51,22 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [A Little to the Left](0100354017668000/README.md) | `0100354017668000` | 3.6.0 | 13.3.7 | Unity 2020.3.26f1 IL2CPP, FMOD | NVN | [60 fps target](0100354017668000/README.md#frame-rate) |
 | [A Short Hike](01004890117B2000/README.md) | `01004890117B2000` | 1.9.21.1 (Mac opening verified) | 12.3.9 | Unity 2019.4.29f1 IL2CPP, FMOD | NVN | — |
 | [Absolum](0100A83022A22000/README.md) | `0100A83022A22000` | 1.1.2 | 18.3.2 | FNA / .NET NativeAOT (FNA3D's NVN driver) | NVN | — |
+| [ACA NEOGEO METAL SLUG](0100EBE002B3E000/README.md) | `0100EBE002B3E000` | 1.0.2 | 6.4.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO METAL SLUG 2](010086300486E000/README.md) | `010086300486E000` | 1.0.0 (base) | 1.3.1 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO METAL SLUG 3](0100BA8001DC6000/README.md) | `0100BA8001DC6000` | 1.0.2 | 4.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO METAL SLUG 4](01009CE00AFAE000/README.md) | `01009CE00AFAE000` | 1.0.1 | 4.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO METAL SLUG 5](01004C000AFDC000/README.md) | `01004C000AFDC000` | 1.0.0 (base) | 6.4.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO METAL SLUG X](01008FD004DB6000/README.md) | `01008FD004DB6000` | 1.0.0 (base) | 1.3.1 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '94](0100EB2001DCC000/README.md) | `0100EB2001DCC000` | 1.0.1 | 6.4.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '95](01009DC001DB6000/README.md) | `01009DC001DB6000` | 1.0.1 | 3.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '96](01006F0004FB4000/README.md) | `01006F0004FB4000` | 1.0.0 (base) | 3.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '97](0100170008728000/README.md) | `0100170008728000` | 1.0.0 (base) | 4.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '98](0100B42001DB4000/README.md) | `0100B42001DB4000` | 1.0.2 | 9.3.1 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS '99](0100583001DCA000/README.md) | `0100583001DCA000` | 1.0.0 (base) | 1.3.1 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS 2000](0100B97002B44000/README.md) | `0100B97002B44000` | 1.0.0 (base) | 1.3.1 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS 2001](010048200AFC2000/README.md) | `010048200AFC2000` | 1.0.0 (base) | 4.5.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS 2002](0100CFD00AFDE000/README.md) | `0100CFD00AFDE000` | 1.0.0 (base) | 6.4.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
+| [ACA NEOGEO THE KING OF FIGHTERS 2003](0100EF100AFE6000/README.md) | `0100EF100AFE6000` | 1.0.0 (base) | 6.4.0 | HAMSTER’s ACA NEOGEO emulator | NVN | — |
 | [Ace Angler: Fishing Spirits](01007C50132C8000/README.md) | `01007C50132C8000` | 1.2.3 (provisional Mac profile) | 13.3.5 | Unity 2021.2.17f1 IL2CPP, CRIWARE | NVN | — |
 | [Ace Attorney Investigations Collection](010005501E68C000/README.md) | `010005501E68C000` | 1.0.0.2 | 17.5.3 | Unity 2022.3.17f1 IL2CPP | NVN | — |
 | [ACE COMBAT 7: SKIES UNKNOWN DELUXE EDITION](0100E3401D660000/README.md) | `0100E3401D660000` | 1.0.0 (provisional Mac profile) | 15.3.2 | Unreal Engine 4.18.2, trueSKY, CRIWARE, Wwise | NVN | [60 fps target](0100E3401D660000/README.md#frame-rate) |
@@ -59,13 +75,16 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [AI: THE SOMNIUM FILES](010089B00D09C000/README.md) | `010089B00D09C000` | 1.0.1 | 6.4.2 | Unity 2017.4.17f1 IL2CPP | NVN | — |
 | [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN | [60 fps target](01007300020FA000/README.md#frame-rate) |
 | [AI: THE SOMNIUM FILES - nirvanA Initiative](0100713016CCC000/README.md) | `0100713016CCC000` | 1.0.2 | 13.3.5 | Unity 2020.3.30f1 IL2CPP | NVN | — |
-| [Alba: A Wildlife Adventure](01007FB013B10000/README.md) | `01007FB013B10000` | 1.2.3 (base, Mac opening verified) | 10.4.1 | Unity 2019.4.13f1 IL2CPP, Wwise, FMOD | NVN | — |
+| [Alba: A Wildlife Adventure](01007FB013B10000/README.md) | `01007FB013B10000` | 1.2.3 (base, Mac opening verified) | 10.4.1 | Unity 2019.4.13f1 IL2CPP, Wwise, FMOD | NVN | [60 fps target](01007FB013B10000/README.md#frame-rate) |
 | [Alien: Isolation](010075D00E8BA000/README.md) | `010075D00E8BA000` | 1.1.5_64113 | 8.2.0 | Creative Assembly's Cathode, Havok, Wwise | NVN | [60 fps target](010075D00E8BA000/README.md#frame-rate) |
 | [ANIMAL WELL](010020D01AD24000/README.md) | `010020D01AD24000` | 1.0.10 | 20.5.7 | its own (not named) | NVN | — |
 | [Animal Crossing: New Horizons](01006F8002326000/README.md) | `01006F8002326000` | 3.0.3 | 20.5.4 | Nintendo EPD (sead / agl / gsys) | NVN | — |
+| [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](04006F8002326000/README.md) | `04006F8002326000` | 3.0.3 (Switch 2, Mac island arrival tested) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl / gsys) | NVN2 | — |
+| [Another Code: Recollection](0100CB9018F5A000/README.md) | `0100CB9018F5A000` | 1.0.0 (Mac opening verified) | 13.3.2 | Unity 2021.2.9f1 IL2CPP, CRIWARE | NVN | [60 fps target](0100CB9018F5A000/README.md#frame-rate) |
 | [Another Crab's Treasure](0100A21017C42000/README.md) | `0100A21017C42000` | 2.0.001.6 | 16.2.4 | Unity 2020.3.48f1 IL2CPP, FMOD | NVN | [60 fps target](0100A21017C42000/README.md#frame-rate) |
 | [Aokana - Four Rhythms Across the Blue](0100990011866000/README.md) | `0100990011866000` | 1.01 | 9.4.1 | Unity 2018.4.22f1 IL2CPP, FMOD | NVN | — |
 | [Apollo Justice: Ace Attorney Trilogy](010020D01B890000/README.md) | `010020D01B890000` | 1.0.1 | 15.3.2 | Capcom's RE Engine, Havok, Wwise | NVN | [60 fps target](010020D01B890000/README.md#frame-rate) |
+| [Arcade Archives TETRIS THE ABSOLUTE THE GRAND MASTER 2 PLUS](0100EE601A408000/README.md) | `0100EE601A408000` | 1.0.1 (Mac tested) | 14.3.0 | HAMSTER's Arcade Archives emulator | NVN | — |
 | [art of rally](0100A88012504000/README.md) | `0100A88012504000` | 1.1.9 (Mac opening verified) | 13.3.2 | Unity 2019.4.40f1 IL2CPP, FMOD | NVN | — |
 | [Assassin's Creed III Remastered](01007F600B134000/README.md) | `01007F600B134000` | 1.0.0 (provisional Mac profile) | 5.4.0 | Ubisoft Scimitar / Anvil | NVN | [60 fps target](01007F600B134000/README.md#frame-rate) |
 | [Assassin's Creed The Ezio Collection](0100670014482000/README.md) | `0100670014482000` | 1.3 (partial Mac validation) | 11.4.3 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](0100670014482000/README.md#frame-rate), <!-- frame-rate-note --> [Revelations and The Lost Archive 60 fps target](0100670014482000/README.md#frame-rate) |
@@ -497,7 +516,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Tetris Effect: Connected](0100DE501433A000/README.md) | `0100DE501433A000` | 1.0.0 (base) (Offline) | 10.4.0 | Unreal Engine 4.26.2, Wwise | NVN | — |
 | [Tetris Forever](0100FAA020246000/README.md) | `0100FAA020246000` | 1.0.7 (Mac tested) | 21.4.2 | Digital Eclipse's Bakesale Engine, NintendoSDK_movie | NVN | — |
 | [The Adventures of Elliot: The Millennium Tales](0400B6302227E000/README.md) | `0400B6302227E000` | v196608 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Unreal Engine 5.6, CRIWARE, NintendoSDK_movie | NVN2 | — |
-| [The Elder Scrolls IV: Oblivion Remastered](0400A71024D16000/README.md) | `0400A71024D16000` | 0.1 (Switch 2, Mac opening verified) | 21.4.2 (Ounce) | Unreal Engine 5, Havok, Wwise, Bink 2, NintendoSDK_movie | NVN2 | — |
+| [The Elder Scrolls IV: Oblivion Remastered](0400A71024D16000/README.md) | `0400A71024D16000` | 0.1 (Switch 2, Mac opening verified) | 21.4.2 (Ounce) | Unreal Engine 5, Havok, Wwise, Bink 2, NintendoSDK_movie | NVN2 | [60 fps target](0400A71024D16000/README.md#frame-rate) |
 | [The Elder Scrolls V: Skyrim](01000A10041EA000/README.md) | `01000A10041EA000` | 1.1.404.0 (provisional Mac profile) | 14.3.0 | Bethesda's Creation Engine, Havok, Bink | NVN | [60 fps target](01000A10041EA000/README.md#frame-rate) |
 | [The Elder Scrolls V: Skyrim Anniversary Edition](04008C6024BB4000/README.md) | `04008C6024BB4000` | 1.7.86.0 (Switch 2, Mac opening tested) | 20.5.17 (Ounce) | Bethesda's Creation Engine, Havok, Bink | NVN2 | <!-- frame-rate-note --> [Native 60 fps Performance mode](04008C6024BB4000/README.md#frame-rate) |
 | [The Game of Life 2](0100B620139D8000/README.md) | `0100B620139D8000` | 1.0.2 (Mac tested) | 18.3.2 | Unity 2022.3.43f1 IL2CPP, FMOD | NVN | — |

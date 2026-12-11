@@ -27,6 +27,9 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000
 
+# ---- Frame rate ----
+fps_target	60
+
 # ---- Shaders ----
 shader_groups	/Data/=data
 shader_note	Alba shaders

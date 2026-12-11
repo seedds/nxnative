@@ -36,6 +36,7 @@ static void kb_map_changed(void) { keys_release(); kb_pad_sync(); }   // the pan
 // A key went down or up (a modifier key too: flagsChanged); mods: the modifiers held as it went down (KM_MOD_*). With a modifier held a key is its chord's target when
 // the chord is bound (Shift + ↑ the right stick by default), until it is released
 static void kb_on_key(unsigned short c, int down, int mods) {
+    km_tp_key(&g_tp, CACurrentMediaTime());   // macOS may restart a trackpad finger's touch around a key (keymap_mouse.h km_tp)
     if (!g_in.kbd_on) return;
     if (cp_blocks_input(g_cp.phase)) {   // the prompt has the keyboard: Return or the key of A is done, Escape or the key of B closes it, no key reaches the game
         int t = c < KM_KEYS ? g_km.key[c] : KM_NONE;

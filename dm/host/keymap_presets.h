@@ -49,7 +49,11 @@ static inline int km_preset_write(const keymap *m, int device, int pad, const ch
             KM_PUT("\n");
         }
     }
-    if (device != KM_DEV_CONTROLLER) { KM_PUT("\n# Mouse sensitivity (1 the normal speed)\n"); for (int o = 0; o < KM_OUTS; o++) KM_PUT("MOUSE%sSPEED=%g\n", km_out_names[o], m->mouse_speed[o]); }
+    if (device != KM_DEV_CONTROLLER) {
+        KM_PUT("\n# Mouse sensitivity (1 the normal speed)\n"); for (int o = 0; o < KM_OUTS; o++) KM_PUT("MOUSE%sSPEED=%g\n", km_out_names[o], m->mouse_speed[o]);
+        KM_PUT("\n# A trackpad's sticks (stick or swipe), and the button that turns the mouse to the motion controls while held (none: no button)\n");
+        KM_PUT("TRACKPAD=%s\nMOTIONHOLD=%s\n", m->tp_mode == KM_TP_SWIPE ? "swipe" : "stick", m->motion_hold == KM_NONE ? "none" : km_targets[m->motion_hold].name);
+    }
     #undef KM_PUT
     return (int)len;
 }
@@ -57,6 +61,7 @@ static inline int km_preset_write(const keymap *m, int device, int pad, const ch
 static inline void km_preset_apply(keymap *m, const keymap *pre, int device, int pad) {
     if (device == KM_DEV_CONTROLLER) { memcpy(m->pads[pad], pre->pads[0], PM_N); return; }
     memcpy(m->key, pre->key, sizeof m->key); memcpy(m->mouse, pre->mouse, sizeof m->mouse); memcpy(m->mouse_speed, pre->mouse_speed, sizeof m->mouse_speed);
+    m->tp_mode = pre->tp_mode; m->motion_hold = pre->motion_hold;
 }
 static inline int km_preset_is(const keymap *m, const keymap *pre, int device, int pad) {
     return device == KM_DEV_CONTROLLER ? !memcmp(m->pads[pad], pre->pads[0], PM_N) : km_keys_same(m, pre);

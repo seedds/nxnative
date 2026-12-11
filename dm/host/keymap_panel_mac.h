@@ -72,6 +72,7 @@ static int kp_fixed(void) {
     NSMutableDictionary<NSNumber *, NSView *> *_rows;   // by target
     NSMutableArray<NSView *> *_mouseViews;   // the Mouse and trackpad part: the keyboard's view only
     NSPopUpButton *_device;
+    NSSegmentedControl *_tpMode; NSPopUpButton *_hold; NSView *_tpRow, *_holdRow;   // the trackpad's mode (TRACKPAD) and the mode shift's button (MOTIONHOLD), while the mouse is on a stick
     NSPopUpButton *_mouse; NSSlider *_speed[KM_OUTS]; NSTextField *_speedValue[KM_OUTS]; NSButton *_invert[KM_OUTS]; NSView *_tune[KM_OUTS], *_invRow[KM_OUTS];   // the mouse's output, and per output
 }
 
@@ -132,7 +133,7 @@ static int kp_fixed(void) {
     [_mouse addItemWithTitle:@"None"]; _mouse.lastItem.tag = -1; _mouse.lastItem.target = self; _mouse.lastItem.action = @selector(mouseUse:);
     for (int o = 0; o < KM_OUTS; o++) { [_mouse addItemWithTitle:@(km_out_labels[o])]; _mouse.lastItem.tag = o; _mouse.lastItem.target = self; _mouse.lastItem.action = @selector(mouseUse:); }
     [_mouse.widthAnchor constraintEqualToConstant:150].active = YES;
-    NSMutableArray *mrows = [NSMutableArray arrayWithObject:@[@"Mouse moves", _mouse]];
+    NSMutableArray *mrows = [NSMutableArray arrayWithObject:@[@"Moves", _mouse]];
     for (int o = 0; o < KM_OUTS; o++) {
         _speed[o] = [NSSlider sliderWithValue:1 minValue:0.2 maxValue:10 target:self action:@selector(mouseSpeed:)]; _speed[o].tag = o;   // continuous: the value follows the drag, saved when let go
         [_speed[o].widthAnchor constraintEqualToConstant:90].active = YES;
@@ -149,6 +150,21 @@ static int kp_fixed(void) {
         [row.widthAnchor constraintEqualToAnchor:rows.widthAnchor constant:-28].active = YES;
         if (i) { if (i % 2) _tune[i / 2] = row; else _invRow[i / 2 - 1] = row; }   // an output's sensitivity row and Invert Y axis row, hidden while it takes no mouse
         else [_mouseViews addObject:row];
+    }
+    {   // the trackpad's mode and the mode shift, each a row as the others
+        _tpMode = [NSSegmentedControl segmentedControlWithLabels:@[@"Stick", @"Swipe"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(trackpadMode:)];
+        _hold = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        [_hold addItemWithTitle:@"None"]; _hold.lastItem.tag = -1;
+        static const int order[] = {KM_ZR, KM_ZL, KM_R, KM_L, KM_A, KM_B, KM_X, KM_Y, KM_LS, KM_RS, KM_PLUS, KM_MINUS, KM_DLEFT, KM_DUP, KM_DRIGHT, KM_DDOWN};
+        for (size_t i = 0; i < sizeof order / sizeof *order; i++) { [_hold addItemWithTitle:@(km_targets[order[i]].label)]; _hold.lastItem.tag = order[i]; }
+        _hold.target = self; _hold.action = @selector(motionHold:); [_hold.widthAnchor constraintEqualToConstant:150].active = YES;
+        NSArray *ctl = @[_tpMode, _hold], *name = @[@"Trackpad", @"Motion while holding"];
+        for (int i = 0; i < 2; i++) {
+            NSView *sp = [NSView new]; [sp setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            NSStackView *r = [NSStackView stackViewWithViews:@[[self label:name[i] bold:NO], sp, ctl[i]]];
+            [rows addView:r inGravity:NSStackViewGravityTop]; [r.widthAnchor constraintEqualToAnchor:rows.widthAnchor constant:-28].active = YES;
+            if (i) _holdRow = r; else _tpRow = r;
+        }
     }
     NSTextField *how = [self label:@"A click on the game captures the pointer; Esc lets it go. Right-click a row for a single mouse direction (Mouse \u2192 on a button: a quick flick presses it)." bold:NO];
     how.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize]; how.textColor = NSColor.secondaryLabelColor; how.lineBreakMode = NSLineBreakByWordWrapping; how.maximumNumberOfLines = 4;
@@ -223,6 +239,10 @@ static int kp_fixed(void) {
     [self fillDevices];
     int dest = km_mouse_dest(&g_km);
     _mouse.itemArray[0].title = dest == -1 ? @"None" : dest == -2 ? @"Custom" : @(km_out_labels[dest]);
+    int onStick = km_mouse_moves(&g_km, KM_OUT_RSTICK) || km_mouse_moves(&g_km, KM_OUT_LSTICK);
+    _tpRow.hidden = _holdRow.hidden = v == KM_DEV_CONTROLLER || !onStick;
+    _tpMode.selectedSegment = g_km.tp_mode == KM_TP_SWIPE ? 1 : 0;
+    [_hold selectItemWithTag:g_km.motion_hold == KM_NONE ? -1 : g_km.motion_hold];
     for (int o = 0; o < KM_OUTS; o++) {
         _tune[o].hidden = v == KM_DEV_CONTROLLER || !km_mouse_moves(&g_km, o); _invRow[o].hidden = v == KM_DEV_CONTROLLER || dest != o;
         _speed[o].doubleValue = g_km.mouse_speed[o]; _speedValue[o].stringValue = [NSString stringWithFormat:@"%.1f", g_km.mouse_speed[o]];
@@ -361,12 +381,20 @@ static int kp_fixed(void) {
     [self stopCapture];
     int o = (int)it.tag; km_mouse_use(&g_km, o);
     if (!km_mouse_on(&g_km)) ml_release();
-    [self changed:o < 0 ? @"The mouse moves nothing." : [NSString stringWithFormat:@"The mouse moves the %s; click the game to capture the pointer.", km_out_labels[o]]];
+    [self changed:o < 0 ? @"The mouse and the trackpad move nothing." : [NSString stringWithFormat:@"The mouse or a trackpad finger moves the %s; click the game to capture the pointer.", km_out_labels[o]]];
 }
 - (void)mouseSpeed:(NSSlider *)s {   // while dragging the value is shown and used, let go it is saved
     int o = (int)s.tag; float v = (float)(round(s.doubleValue * 10) / 10);
     g_km.mouse_speed[o] = v; _speedValue[o].stringValue = [NSString stringWithFormat:@"%.1f", v];
-    if (NSApp.currentEvent.type != NSEventTypeLeftMouseDragged) [self changed:[NSString stringWithFormat:@"%s: mouse sensitivity %.1f.", km_out_labels[o], v]];
+    if (NSApp.currentEvent.type != NSEventTypeLeftMouseDragged) [self changed:[NSString stringWithFormat:@"%s: speed %.1f.", km_out_labels[o], v]];
+}
+- (void)trackpadMode:(NSSegmentedControl *)c {   // a trackpad finger holds the stick (Stick) or moves it by its speed (Swipe)
+    g_km.tp_mode = c.selectedSegment == 1 ? KM_TP_SWIPE : KM_TP_STICK;
+    [self changed:g_km.tp_mode == KM_TP_SWIPE ? @"A trackpad moves the stick by its speed, as a mouse does." : @"A trackpad finger holds the stick by where it is from where it landed, as a thumb."];
+}
+- (void)motionHold:(NSPopUpButton *)p {   // the button whose holding turns the mouse and the trackpad to the motion controls
+    int t = (int)p.selectedItem.tag; g_km.motion_hold = t < 0 ? KM_NONE : (uint8_t)t;
+    [self changed:t < 0 ? @"No button turns the mouse to the motion controls." : [NSString stringWithFormat:@"While %s is held, the mouse and the trackpad turn the motion controls (a game's motion aiming).", km_targets[t].label]];
 }
 - (void)mouseInvert:(NSButton *)b {   // mouse up and down swapped on the output
     int o = (int)b.tag; km_mouse_invert(&g_km, o, b.state == NSControlStateValueOn);

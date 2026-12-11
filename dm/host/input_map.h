@@ -17,7 +17,9 @@
 // Targets: A B X Y LS RS (stick presses) L R ZL ZR PLUS MINUS DLEFT DUP DRIGHT DDOWN SHAKE LLEFT LUP LRIGHT LDOWN RLEFT RUP RRIGHT RDOWN TURNLEFT TILTUP TURNRIGHT TILTDOWN
 // SL SR (a single Joy-Con's rail buttons),
 // any case. Keys: km_keys' names or #<code>, shift+, ctrl+ or opt+ before one for a chord (control+, option+, alt+ read too; a modifier key itself takes none); ⌘, Caps Lock
-// and fn are never bound (⌘ is the menus'). MOUSERSTICKSPEED, MOUSELSTICKSPEED, MOUSEMOTIONSPEED (default 1, keymap_mouse.h) scale the mouse on each. PR #386's form reads
+// and fn are never bound (⌘ is the menus'). MOUSERSTICKSPEED, MOUSELSTICKSPEED, MOUSEMOTIONSPEED (default 1, keymap_mouse.h) scale the mouse on each;
+// TRACKPAD=stick (the default: a finger holds a stick by where it is) or swipe (by its speed, as a mouse); MOTIONHOLD=<button> (default none): while that button is held,
+// the mouse and the trackpad turn the motion controls instead (a game's motion aiming, held with its aiming button). PR #386's form reads
 // too (NX2Apple ships it): <name>=<key code>,<name>=<key code>,… with its names (Plus, Minus, Left Up Right Down for the D-pad, LUp … RRight, Shake): a token of several
 // entries separated by ',' takes its numbers as key codes. The default map is the Mac's fixed layout of before (WASD, the arrows the D-pad, Shift + the arrows the right
 // stick, Space shakes, [ ] SL SR), every controller input as itself and no mouse movement. Pure, so tests/t_keymap.c checks it without a window.
@@ -58,7 +60,10 @@ enum { KM_OUT_RSTICK, KM_OUT_LSTICK, KM_OUT_MOTION, KM_OUTS };   // what mouse m
 
 // Each input's target, or KM_NONE: key[key slot], mouse[direction], pads[controller map][pad source]; pad_name[map] its key ("" for the default, and for a map not
 // used: the maps used come first); mouse_speed[KM_OUT_*]
-typedef struct { uint8_t key[KM_KEY_SLOTS], mouse[KM_MAXIS_N], pads[KM_PADS][PM_N]; char pad_name[KM_PADS][KM_PAD_NAME]; float mouse_speed[KM_OUTS]; } keymap;
+// tp_mode: how a trackpad moves the sticks the mouse drives (KM_TP_STICK: a finger holds them by where it is, keymap_mouse.h km_touch_sticks; KM_TP_SWIPE: by its speed, as a
+// mouse); motion_hold: the button (a target with km_press_bits) whose holding turns the mouse and the trackpad to the motion controls (km_mouse_tick), KM_NONE none
+enum { KM_TP_STICK, KM_TP_SWIPE };
+typedef struct { uint8_t key[KM_KEY_SLOTS], mouse[KM_MAXIS_N], pads[KM_PADS][PM_N]; char pad_name[KM_PADS][KM_PAD_NAME]; float mouse_speed[KM_OUTS]; uint8_t tp_mode, motion_hold; } keymap;
 // The keys held: pressed[code] 1 + the target the key pressed (it is released as it went down), held[target] the keys down on it, down[code] every key down, bound or not (the
 // modifiers); mbtn the buttons the mouse's movement holds, mrx, mry, mlx, mly the sticks it holds (mouselook_mac.h)
 typedef struct { uint8_t pressed[KM_KEYS], held[KM_N], down[KM_KEYS]; uint64_t mbtn; int32_t mrx, mry, mlx, mly; } km_state;
@@ -288,6 +293,14 @@ static inline int km_apply_in(keymap *m, const char *s, char *err, size_t errn, 
             if (out >= 0 && !pad) { char *end; double v = strtod(eq + 1, &end);
                 if (*end || v <= 0 || v > 10) { KM_ERR("%s=%s is not a speed above 0, up to 10", ent, eq + 1); continue; }
                 m->mouse_speed[out] = (float)v; continue; }
+            if (!pad && !strcasecmp(ent, "TRACKPAD")) {
+                if (!strcasecmp(eq + 1, "stick")) m->tp_mode = KM_TP_STICK; else if (!strcasecmp(eq + 1, "swipe")) m->tp_mode = KM_TP_SWIPE;
+                else KM_ERR("TRACKPAD=%s is not stick or swipe", eq + 1);
+                continue; }
+            if (!pad && !strcasecmp(ent, "MOTIONHOLD")) {
+                int h = !eq[1] || !strcasecmp(eq + 1, "none") ? KM_NONE : km_target(eq + 1);
+                if (h != KM_NONE && (h < 0 || !km_press_bits(h))) { KM_ERR("MOTIONHOLD=%s is not a button", eq + 1); continue; }
+                m->motion_hold = (uint8_t)h; continue; }
             if (t < 0) { KM_ERR("no target '%s'", ent); continue; }
             int codes[KM_SLOTS], nc = 0, kinds = !eq[1] && !pad ? 1 << KM_CLASS_KEY : 0;   // the kinds the entry names, whose inputs it replaces
             for (char *k = eq + 1, *next; k && *k; k = next) {
@@ -324,11 +337,13 @@ static inline void km_default(keymap *m) {
     for (int p = 0; p < KM_PADS; p++) pm_identity(m->pads[p]);
     memset(m->pad_name, 0, sizeof m->pad_name);
     for (int o = 0; o < KM_OUTS; o++) m->mouse_speed[o] = 1;
+    m->tp_mode = KM_TP_STICK; m->motion_hold = KM_NONE;
     km_apply(m, KM_DEFAULT, NULL, 0);
 }
 static inline int km_parse(keymap *m, const char *s, char *err, size_t errn) { km_default(m); return km_apply(m, s, err, errn); }   // DM_KEYMAP over the default map
-static inline int km_keys_same(const keymap *a, const keymap *b) {   // the keyboard's and the mouse's part (keys, mouse buttons and directions, sensitivities)
+static inline int km_keys_same(const keymap *a, const keymap *b) {   // the keyboard's and the mouse's part (keys, mouse buttons and directions, sensitivities, the trackpad and the mode shift)
     for (int o = 0; o < KM_OUTS; o++) if (a->mouse_speed[o] != b->mouse_speed[o]) return 0;
+    if (a->tp_mode != b->tp_mode || a->motion_hold != b->motion_hold) return 0;
     return !memcmp(a->key, b->key, sizeof a->key) && !memcmp(a->mouse, b->mouse, sizeof a->mouse);
 }
 static inline int km_same(const keymap *a, const keymap *b) { return km_keys_same(a, b) && !memcmp(a->pads, b->pads, sizeof a->pads) && !memcmp(a->pad_name, b->pad_name, sizeof a->pad_name); }
@@ -363,6 +378,7 @@ static inline int km_format(const keymap *m, char *out, size_t n) {
     if (!km_keys_same(m, &d)) {
         for (int t = 0; t < KM_N; t++) { KM_PUT("%s%s=", t ? " " : "", km_targets[t].name); KM_ENTRY(0, t); }
         for (int o = 0; o < KM_OUTS; o++) KM_PUT(" MOUSE%sSPEED=%g", km_out_names[o], m->mouse_speed[o]);
+        KM_PUT(" TRACKPAD=%s MOTIONHOLD=%s", m->tp_mode == KM_TP_SWIPE ? "swipe" : "stick", m->motion_hold == KM_NONE ? "none" : km_targets[m->motion_hold].name);
     }
     for (int p = 1; p < KM_PADS && m->pad_name[p][0]; p++) for (int t = 0; t < KM_N; t++) {
         int differs = 0; for (int s = 0; s < PM_N; s++) differs |= (m->pads[p][s] == t) != (km_pad_default(s) == t);

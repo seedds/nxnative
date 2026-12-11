@@ -253,6 +253,111 @@ int main(void) {
       CHECK(nk == 4 && nc == 2 && !strcmp(list[0].name, "Default") && !strcmp(list[1].name, "Swap") && list[1].device == KM_DEV_CONTROLLER, "each device lists its own presets, after Default");
     }
 
+    // the trackpad as a stick (km_touch_sticks): the finger's offset from its centre is the push of the sticks the mouse drives, full at the radius, Invert Y and the
+    // sensitivity followed, nothing for a map whose mouse drives no stick
+    { int32_t ts[4]; int dr[2]; const double r = KM_TP_RADIUS;
+      km_default(&m); km_mouse_use(&m, KM_OUT_RSTICK);
+      CHECK(fabs(km_touch_radius(&m) - r) < 1e-9, "the right stick at sensitivity 1: the radius is KM_TP_RADIUS");
+      km_touch_sticks(&m, r / 2, 0, ts, dr);
+      CHECK(dr[1] && !dr[0] && abs(ts[2] - 16384) < 2 && !ts[3] && !ts[0] && !ts[1], "half the radius right: the right stick half right, the left stick not the finger's");
+      km_touch_sticks(&m, 0, r * 3, ts, dr);
+      CHECK(ts[3] == 32767 && !ts[2], "past the radius up: the right stick fully up");
+      km_touch_sticks(&m, r, r, ts, dr);
+      CHECK(abs(ts[2] - 23170) < 2 && abs(ts[3] - 23170) < 2, "diagonally past the radius: fully over, on the diagonal (not 100% each way)");
+      km_touch_sticks(&m, 0, 0, ts, dr);
+      CHECK(dr[1] && !ts[2] && !ts[3], "at the centre: the stick in the middle (the game's own dead zone applies, nothing is lifted)");
+      km_mouse_invert(&m, KM_OUT_RSTICK, 1); km_touch_sticks(&m, 0, r / 2, ts, dr);
+      CHECK(abs(ts[3] + 16384) < 2, "Invert Y: the finger up pushes the stick down");
+      km_mouse_invert(&m, KM_OUT_RSTICK, 0); m.mouse_speed[KM_OUT_RSTICK] = 2; km_touch_sticks(&m, r / 4, 0, ts, dr);
+      CHECK(fabs(km_touch_radius(&m) - r / 2) < 1e-9 && abs(ts[2] - 16384) < 2, "sensitivity 2: half the radius, a quarter of KM_TP_RADIUS is half over");
+      km_default(&m); km_mouse_use(&m, KM_OUT_LSTICK); km_touch_sticks(&m, -r, 0, ts, dr);
+      CHECK(dr[0] && !dr[1] && ts[0] == -32767, "the left stick: the finger left pushes it fully left");
+      km_default(&m); km_mouse_use(&m, KM_OUT_MOTION);
+      CHECK(km_touch_radius(&m) == 0, "the mouse on the motion controls: no trackpad stick (the turns stay with the pointer's movement)");
+      km_mouse ms; memset(&ms, 0, sizeof ms); km_mouse_out mo; km_default(&m); km_mouse_use(&m, KM_OUT_RSTICK);
+      for (int i = 0; i < 10; i++) km_mouse_step(&m, &ms, 3, 0, 1.0 / 120, &mo);
+      km_mouse_still(&ms); km_mouse_step(&m, &ms, 0, 0, 1.0 / 120, &mo);
+      CHECK(!mo.sticks[2], "the finger lifted: the movement that went with it is forgotten, no flick after");
+      CHECK(km_touch_same(1, 0.017, 0.016, 2), "a key, the touch ends 16 ms later and begins again 17 ms after, 2 points off: the same finger, its push kept");
+      CHECK(km_touch_same(1, 0.115, 0.002, 0.4), "the slowest restart measured, 115 ms: still the same finger");
+      CHECK(!km_touch_same(1, KM_TP_GRACE + 0.01, 0.01, 2), "a touch beginning after the grace: a new finger, centred where it lands");
+      CHECK(!km_touch_same(1, 0.01, 0.01, KM_TP_SAME + 5), "a touch beginning in time but elsewhere on the trackpad: another finger");
+      CHECK(!km_touch_same(1, 0.01, 0.5, 2), "no key just before the end: the finger was lifted, and one put down at once is a new centre");
+      CHECK(!km_touch_same(1, 0.01, -1, 2), "no key at all: lifted");
+      CHECK(km_touch_grace(0.5) == 0 && km_touch_grace(-1) == 0, "lifted with no key just before: the stick goes back at once, no grace");
+      CHECK(!km_touch_same(0, 0.01, 0.01, 2), "no finger held before: a new one");
+
+      // edge spin (km_es_spin): begun as the finger reaches an edge moving outward, at its speed (KM_ES_MIN at least), kept while it stays there, stopped as it leaves
+      double sx = 0, sy = 0;
+      CHECK(km_es_edges(0.5, 0.5) == 0 && km_es_edges(0.5, 0.97) == KM_ES_TOP && km_es_edges(0.02, 0.02) == (KM_ES_LEFT | KM_ES_BOTTOM), "the edges: none in the middle, the top, a corner");
+      km_es_spin(KM_ES_TOP, 0, -400, &sx, &sy);
+      CHECK(sx == 0 && sy == -400, "the finger reaches the top moving up at 400 points/s (the pointer's y down): it spins up at 400");
+      km_es_spin(KM_ES_TOP, 0, 0, &sx, &sy);
+      CHECK(sy == -400, "the finger stopped at the top: the spin goes on");
+      km_es_spin(0, 0, 50, &sx, &sy);
+      CHECK(sy == 0, "the finger moves back in: the spin stops");
+      sx = sy = 0; km_es_spin(KM_ES_TOP, 0, 300, &sx, &sy);
+      CHECK(sy == 0, "a finger at the top moving down (coming in): no spin");
+      sx = sy = 0; km_es_spin(KM_ES_RIGHT, 20, 0, &sx, &sy);
+      CHECK(sx == KM_ES_MIN, "a finger creeping to the right edge: it spins at KM_ES_MIN");
+      sx = sy = 0; km_es_spin(KM_ES_LEFT | KM_ES_TOP, -5000, -200, &sx, &sy);
+      CHECK(sx == -KM_ES_MAX && sy == -200, "the top left corner, fast left and up: both ways, the fast one at KM_ES_MAX");
+      km_es_spin(KM_ES_TOP, 0, 0, &sx, &sy);
+      CHECK(sx == 0 && sy == -200, "the finger slid off the left edge along the top: the left spin stops, the upward one goes on");
+
+      // the finger as the front ends follow it (km_tp): a key's restart keeps its push, a lift lets go at once, an edge spins the pointer's movement on
+      km_tp tp; int32_t st4[4]; double ddx, ddy; const double tk = 1.0 / 120;
+      km_default(&m); km_mouse_use(&m, KM_OUT_RSTICK); km_tp_init(&tp, 1, 1);
+      CHECK(km_tp_touch(&tp, 1, 100, 100, 0.3, 0.5, 10.0) == 1, "a finger lands: a new finger, centred there");
+      km_tp_touch(&tp, 0, 100 + r / 2, 100, 0.35, 0.5, 10.1); memset(st4, 0, sizeof st4); km_tp_sticks(&m, &tp, st4);
+      CHECK(abs(st4[2] - 16384) < 2, "it moves half the radius right: the right stick half right");
+      km_tp_key(&tp, 10.200); CHECK(km_tp_end(&tp, 10.210) == 0, "a key goes down and the touch ends 10 ms later: not a lift");
+      memset(st4, 0, sizeof st4); km_tp_sticks(&m, &tp, st4); CHECK(abs(st4[2] - 16384) < 2, "meanwhile the stick keeps its push");
+      ddx = ddy = 0; CHECK(km_tp_tick(&tp, &ddx, &ddy, tk, 10.300) == 0, "90 ms on, within the grace: still held");
+      CHECK(km_tp_touch(&tp, 1, 100 + r / 2 + 1, 100, 0.35, 0.5, 10.325) == 0, "the touch begins again 115 ms after, a point off: the same finger");
+      memset(st4, 0, sizeof st4); km_tp_sticks(&m, &tp, st4); CHECK(abs(st4[2] - (int32_t)lrint((r / 2 + 1) / r * 32767)) < 2, "its centre kept: the push goes on (a point further)");
+      CHECK(km_tp_end(&tp, 12.0) == 1, "the touch ends with no key just before: lifted, at once");
+      memset(st4, 0, sizeof st4); km_tp_sticks(&m, &tp, st4); CHECK(!st4[2] && !st4[3], "lifted: the stick is the pointer's again (nothing held)");
+      km_tp_key(&tp, 13.000); km_tp_end(&tp, 13.010); ddx = ddy = 0;
+      CHECK(km_tp_tick(&tp, &ddx, &ddy, tk, 13.5) == 0, "no finger held: no lift to report");
+      km_tp_touch(&tp, 1, 50, 50, 0.2, 0.5, 14.0); km_tp_key(&tp, 14.1); km_tp_end(&tp, 14.11); ddx = ddy = 0;
+      CHECK(km_tp_tick(&tp, &ddx, &ddy, tk, 14.5) == 1, "a key's end and nothing begins again within the grace: lifted on the tick after it");
+      km_tp_init(&tp, 1, 1); km_tp_touch(&tp, 1, 100, 100, 0.5, 0.8, 20.0);
+      for (int i = 0; i < 12; i++) { ddx = 0; ddy = -400 * tk; km_tp_tick(&tp, &ddx, &ddy, tk, 20.0 + i * tk); }   // moving up at 400 points/s
+      km_tp_touch(&tp, 0, 100, 150, 0.5, 0.97, 20.1);   // reaches the top
+      ddx = ddy = 0; km_tp_tick(&tp, &ddx, &ddy, tk, 20.11);
+      CHECK(ddy < -2.5 && ddy > -4, "the finger reaches the top moving up and rests there: the pointer goes on up, about 400 points/s");
+      km_tp_touch(&tp, 0, 100, 140, 0.5, 0.85, 20.2); ddx = ddy = 0; km_tp_tick(&tp, &ddx, &ddy, tk, 20.21);
+      CHECK(ddy == 0, "it moves back in: the spin stops");
+      km_tp_init(&tp, 0, 1); km_tp_touch(&tp, 1, 100, 100, 0.3, 0.5, 30.0); km_tp_touch(&tp, 0, 100 + r, 100, 0.4, 0.5, 30.1);
+      memset(st4, 0, sizeof st4); km_tp_sticks(&m, &tp, st4); CHECK(!st4[2], "the finger stick off (TRACKPAD=swipe): the sticks stay the pointer's speed");
+
+      // the trackpad's mode and the mode shift (TRACKPAD, MOTIONHOLD): parsed, saved with the keyboard's part, and the shift turning the movement to the motion controls
+      { keymap a; char o[KM_FORMAT_MAX], err[128];
+        km_default(&a); CHECK(a.tp_mode == KM_TP_STICK && a.motion_hold == KM_NONE && km_format(&a, o, sizeof o) == 0, "the default: a finger stick, no mode shift, nothing saved");
+        CHECK(km_parse(&a, "TRACKPAD=swipe MOTIONHOLD=zr", err, sizeof err) == 0 && a.tp_mode == KM_TP_SWIPE && a.motion_hold == KM_ZR, "TRACKPAD=swipe MOTIONHOLD=zr");
+        km_format(&a, o, sizeof o); keymap b; km_parse(&b, o, NULL, 0);
+        CHECK(strstr(o, " TRACKPAD=swipe MOTIONHOLD=ZR") && km_same(&a, &b), "saved with the keyboard's part, and read back the same");
+        CHECK(km_parse(&a, "MOTIONHOLD=RUP", NULL, 0) == 1 && a.motion_hold == KM_NONE, "MOTIONHOLD takes a button, not a stick direction");
+        CHECK(km_parse(&a, "TRACKPAD=fast", NULL, 0) == 1 && a.tp_mode == KM_TP_STICK, "TRACKPAD takes stick or swipe");
+        CHECK(km_parse(&a, "pro-controller.TRACKPAD=swipe", NULL, 0) == 1, "neither is a controller map's");
+        km_parse(&a, "MOTIONHOLD=ZR MOTIONHOLD=none", NULL, 0); CHECK(a.motion_hold == KM_NONE, "MOTIONHOLD=none: no mode shift");
+      }
+      { keymap a; km_default(&a); km_mouse_use(&a, KM_OUT_RSTICK); a.motion_hold = KM_ZR;
+        km_mouse s1, s2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); int sh = 0; km_mouse_out mo;
+        for (int i = 0; i < 30; i++) km_mouse_tick(&a, &s1, &s2, &sh, 0, 150 * tk, 0, tk, &mo);
+        CHECK(!sh && mo.sticks[2] > 0 && !mo.motion, "ZR up: the mouse moves the right stick");
+        for (int i = 0; i < 30; i++) km_mouse_tick(&a, &s1, &s2, &sh, DM_BTN_ZR, 150 * tk, 0, tk, &mo);
+        CHECK(sh && !mo.sticks[2] && mo.motion && mo.yaw < -0.05, "ZR held: the right stick rests, the movement turns the motion controls (right)");
+        km_mouse_tick(&a, &s1, &s2, &sh, 0, 0, 0, tk, &mo);
+        CHECK(!sh && !mo.sticks[2], "ZR let go with the pointer still: back to the stick, at rest (nothing carried over)");
+        a.motion_hold = KM_NONE; km_mouse_tick(&a, &s1, &s2, &sh, DM_BTN_ZR, 150 * tk, 0, tk, &mo);
+        CHECK(!sh && !mo.motion, "no MOTIONHOLD: ZR changes nothing");
+        km_mouse_use(&a, KM_OUT_MOTION); a.motion_hold = KM_ZR; km_mouse_tick(&a, &s1, &s2, &sh, DM_BTN_ZR, 150 * tk, 0, tk, &mo);
+        CHECK(!sh && mo.motion, "the mouse on the motion controls already: no shift, the same motion");
+      }
+    }
+
     // mouse movement through the map (km_mouse_step), as the game ticks it at 120 Hz: a steady speed holds the stick steady where the formula puts it, the stick goes back once the
     // pointer stops, a trackpad's uneven reports stay near the mean, Invert Y, the left stick, a fast flick pressing a button, the motion turns
     { const double dt = 1.0 / 120; km_mouse ms; km_mouse_out mo;

@@ -78,6 +78,26 @@ void dm_km_key(const keymap *m, void *st, int code, int down, int mods) { km_key
 uint64_t dm_km_held(const void *st, int32_t *sticks) { const km_state *s = st; km_sticks(s, sticks, sticks + 1, sticks + 2, sticks + 3); return km_buttons(s); }
 void dm_km_pad_apply(const keymap *m, int pad, uint64_t *buttons, int32_t *axes) { if (pad >= 0 && pad < KM_PADS) pm_apply(m->pads[pad], buttons, axes); }
 int dm_km_mouse_state_size(void) { return (int)sizeof(km_mouse); }
+void dm_km_mouse_still(void *st) { km_mouse_still((km_mouse *)st); }
+// A tick with the mode shift (keymap_mouse.h km_mouse_tick): st and st2 dm_km_mouse_state_size() bytes each, shifted kept between ticks; as dm_km_mouse_step otherwise
+int dm_km_mouse_tick(const keymap *m, void *st, void *st2, int *shifted, uint64_t held, double dx, double dy, double dt, int32_t *sticks, uint64_t *press, double *motion) {
+    km_mouse_out o; km_mouse_tick(m, (km_mouse *)st, (km_mouse *)st2, shifted, held, dx, dy, dt, &o);
+    memcpy(sticks, o.sticks, sizeof o.sticks); *press = o.press; motion[0] = o.tilt; motion[1] = o.turn_rate; motion[2] = o.yaw;
+    return o.motion;
+}
+// The trackpad's mode (KM_TP_STICK 0, KM_TP_SWIPE 1) and the mode shift's button (a target, -1 none)
+int dm_km_trackpad(const keymap *m) { return m->tp_mode; }
+void dm_km_set_trackpad(keymap *m, int mode) { m->tp_mode = mode == KM_TP_SWIPE ? KM_TP_SWIPE : KM_TP_STICK; }
+int dm_km_motion_hold(const keymap *m) { return m->motion_hold == KM_NONE ? -1 : m->motion_hold; }
+void dm_km_set_motion_hold(keymap *m, int t) { m->motion_hold = t >= 0 && t < KM_N && km_press_bits(t) ? (uint8_t)t : KM_NONE; }
+// The trackpad's finger as the game follows it (keymap_mouse.h km_tp), for the controller test: st is dm_km_tp_size() bytes, dm_km_tp_init'ed
+int dm_km_tp_size(void) { return (int)sizeof(km_tp); }
+void dm_km_tp_init(void *st, int stick, int edge) { km_tp_init((km_tp *)st, stick, edge); }
+void dm_km_tp_key(void *st, double now) { km_tp_key((km_tp *)st, now); }
+int dm_km_tp_touch(void *st, int fresh, double x, double y, double nx, double ny, double now) { return km_tp_touch((km_tp *)st, fresh, x, y, nx, ny, now); }
+int dm_km_tp_end(void *st, double now) { return km_tp_end((km_tp *)st, now); }
+int dm_km_tp_tick(void *st, double *dx, double *dy, double dt, double now) { return km_tp_tick((km_tp *)st, dx, dy, dt, now); }
+void dm_km_tp_sticks(const keymap *m, const void *st, int32_t *sticks) { km_tp_sticks(m, (const km_tp *)st, sticks); }
 int dm_km_mouse_step(const keymap *m, void *st, double dx, double dy, double dt, int32_t *sticks, uint64_t *press, double *motion) {
     km_mouse_out o; km_mouse_step(m, (km_mouse *)st, dx, dy, dt, &o);
     memcpy(sticks, o.sticks, sizeof o.sticks); *press = o.press; motion[0] = o.tilt; motion[1] = o.turn_rate; motion[2] = o.yaw;

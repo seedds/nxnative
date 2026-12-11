@@ -902,6 +902,19 @@ public func dmPrewarmManifestUpdateCLI() -> Int32 {
 @_silgen_name("dm_km_held") private func dm_km_held(_ st: UnsafeRawPointer, _ sticks: UnsafeMutablePointer<Int32>) -> UInt64
 @_silgen_name("dm_km_mouse_state_size") private func dm_km_mouse_state_size() -> Int32
 @_silgen_name("dm_km_mouse_step") private func dm_km_mouse_step(_ m: UnsafeRawPointer, _ st: UnsafeMutableRawPointer, _ dx: Double, _ dy: Double, _ dt: Double, _ sticks: UnsafeMutablePointer<Int32>, _ press: UnsafeMutablePointer<UInt64>, _ motion: UnsafeMutablePointer<Double>) -> Int32
+@_silgen_name("dm_km_mouse_still") private func dm_km_mouse_still(_ st: UnsafeMutableRawPointer)
+@_silgen_name("dm_km_mouse_tick") private func dm_km_mouse_tick(_ m: UnsafeRawPointer, _ st: UnsafeMutableRawPointer, _ st2: UnsafeMutableRawPointer, _ shifted: UnsafeMutablePointer<Int32>, _ held: UInt64, _ dx: Double, _ dy: Double, _ dt: Double, _ sticks: UnsafeMutablePointer<Int32>, _ press: UnsafeMutablePointer<UInt64>, _ motion: UnsafeMutablePointer<Double>) -> Int32
+@_silgen_name("dm_km_trackpad") private func dm_km_trackpad(_ m: UnsafeRawPointer) -> Int32
+@_silgen_name("dm_km_set_trackpad") private func dm_km_set_trackpad(_ m: UnsafeMutableRawPointer, _ mode: Int32)
+@_silgen_name("dm_km_motion_hold") private func dm_km_motion_hold(_ m: UnsafeRawPointer) -> Int32
+@_silgen_name("dm_km_set_motion_hold") private func dm_km_set_motion_hold(_ m: UnsafeMutableRawPointer, _ t: Int32)
+@_silgen_name("dm_km_tp_size") private func dm_km_tp_size() -> Int32
+@_silgen_name("dm_km_tp_init") private func dm_km_tp_init(_ st: UnsafeMutableRawPointer, _ stick: Int32, _ edge: Int32)
+@_silgen_name("dm_km_tp_key") private func dm_km_tp_key(_ st: UnsafeMutableRawPointer, _ now: Double)
+@_silgen_name("dm_km_tp_touch") private func dm_km_tp_touch(_ st: UnsafeMutableRawPointer, _ fresh: Int32, _ x: Double, _ y: Double, _ nx: Double, _ ny: Double, _ now: Double) -> Int32
+@_silgen_name("dm_km_tp_end") private func dm_km_tp_end(_ st: UnsafeMutableRawPointer, _ now: Double) -> Int32
+@_silgen_name("dm_km_tp_tick") private func dm_km_tp_tick(_ st: UnsafeMutableRawPointer, _ dx: UnsafeMutablePointer<Double>, _ dy: UnsafeMutablePointer<Double>, _ dt: Double, _ now: Double) -> Int32
+@_silgen_name("dm_km_tp_sticks") private func dm_km_tp_sticks(_ m: UnsafeRawPointer, _ st: UnsafeRawPointer, _ sticks: UnsafeMutablePointer<Int32>)
 @_silgen_name("dm_km_pad_apply") private func dm_km_pad_apply(_ m: UnsafeRawPointer, _ pad: Int32, _ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
 
 /// What a view of the map shows: the keyboard and mouse, or a controller map (input_map.h KM_DEV_*)
@@ -922,6 +935,7 @@ struct MapDevice: Hashable {
 struct KeyMap {
     static let outs = Int(dm_km_outs())
     static let outputs = (0..<dm_km_outs()).map { String(cString: dm_km_out_label($0)) }   // input_map.h KM_OUT_*: what the mouse moves
+    static let holdButtons = [9, 8, 7, 6, 0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15]   // the mode shift's choices: the Switch's buttons (KM_A..KM_DDOWN), the shoulders first
     static func mouseKey(_ button: Int) -> Int? { let k = dm_km_mouse_key(Int32(button)); return k < 0 ? nil : Int(k) }   // a mouse button's key code
     static func padSlot(_ source: Int) -> Int { Int(dm_km_pad_slot(Int32(source))) }   // a controller's input (pad_map.h pad source) as a binding
     static let mouseDirs = (0..<4).map { Int(dm_km_maxis_slot(Int32($0))) }   // mouse movement left, up, right, down as bindings
@@ -956,6 +970,12 @@ struct KeyMap {
     mutating func useMouse(_ o: Int?) { change { dm_km_mouse_use($0, Int32(o ?? -1)) } }
     var mouseDest: Int? { let d = read { dm_km_mouse_dest($0) }; return d == -1 ? nil : Int(d) }
     func mouseMoves(_ o: Int) -> Bool { read { dm_km_mouse_moves($0, Int32(o)) } != 0 }
+    /// How a trackpad moves the sticks the mouse drives (TRACKPAD: false a finger holds them by where it is, true by its speed), and the button whose holding turns the
+    /// mouse and the trackpad to the motion controls (MOTIONHOLD; a target, nil none)
+    var trackpadSwipe: Bool { read { dm_km_trackpad($0) } == 1 }
+    mutating func setTrackpadSwipe(_ on: Bool) { change { dm_km_set_trackpad($0, on ? 1 : 0) } }
+    var motionHold: Int? { let t = read { dm_km_motion_hold($0) }; return t < 0 ? nil : Int(t) }
+    mutating func setMotionHold(_ t: Int?) { change { dm_km_set_motion_hold($0, Int32(t ?? -1)) } }
     func inverted(_ o: Int) -> Bool { read { dm_km_mouse_inverted($0, Int32(o)) } != 0 }
     mutating func invert(_ o: Int, _ on: Bool) { change { dm_km_mouse_invert($0, Int32(o), on ? 1 : 0) } }
 
@@ -985,6 +1005,27 @@ struct KeyMap {
         let on = read { k in st.withUnsafeMutableBytes { s in dm_km_mouse_step(k, s.baseAddress!, dx, dy, dt, &sticks, &press, &m) } }
         return (sticks, press, on != 0 ? (m[0], m[1], m[2]) : nil)
     }
+    static func mouseStill(_ st: inout [UInt8]) { st.withUnsafeMutableBytes { dm_km_mouse_still($0.baseAddress!) } }   // the finger lifted: no flick after (km_mouse_still)
+    /// A tick as mouseStep, with the mode shift (keymap_mouse.h km_mouse_tick): st2 the motion turns' filters while shifted, held the buttons the keys hold
+    func mouseTick(_ st: inout [UInt8], _ st2: inout [UInt8], shifted: inout Bool, held: UInt64, dx: Double, dy: Double, dt: Double) -> (sticks: [Int32], press: UInt64, motion: (tilt: Double, turnRate: Double, yaw: Double)?) {
+        var sticks: [Int32] = [0, 0, 0, 0], press: UInt64 = 0, m: [Double] = [0, 0, 0], sh: Int32 = shifted ? 1 : 0
+        let on = read { k in st.withUnsafeMutableBytes { s in st2.withUnsafeMutableBytes { s2 in dm_km_mouse_tick(k, s.baseAddress!, s2.baseAddress!, &sh, held, dx, dy, dt, &sticks, &press, &m) } } }
+        shifted = sh != 0
+        return (sticks, press, on != 0 ? (m[0], m[1], m[2]) : nil)
+    }
+    /// A trackpad's finger as the game follows it (keymap_mouse.h km_tp): touchState to start (the finger stick and the edge spin each on or off), then each key,
+    /// each touch of it (fresh: another touch than the one followed; x, y points of the trackpad, nx, ny 0 to 1, y up), its end (true: lifted), each tick (the edge spin's
+    /// movement added to dx, dy; true: it turned out lifted), and the sticks it holds put over sticks
+    static func touchState(stick: Bool, edge: Bool) -> [UInt8] {
+        var st = [UInt8](repeating: 0, count: Int(dm_km_tp_size())); st.withUnsafeMutableBytes { dm_km_tp_init($0.baseAddress!, stick ? 1 : 0, edge ? 1 : 0) }; return st
+    }
+    static func touchKey(_ st: inout [UInt8], now: Double) { st.withUnsafeMutableBytes { dm_km_tp_key($0.baseAddress!, now) } }
+    static func touch(_ st: inout [UInt8], fresh: Bool, x: Double, y: Double, nx: Double, ny: Double, now: Double) {
+        _ = st.withUnsafeMutableBytes { dm_km_tp_touch($0.baseAddress!, fresh ? 1 : 0, x, y, nx, ny, now) }
+    }
+    static func touchEnd(_ st: inout [UInt8], now: Double) -> Bool { st.withUnsafeMutableBytes { dm_km_tp_end($0.baseAddress!, now) } != 0 }
+    static func touchTick(_ st: inout [UInt8], dx: inout Double, dy: inout Double, dt: Double, now: Double) -> Bool { st.withUnsafeMutableBytes { dm_km_tp_tick($0.baseAddress!, &dx, &dy, dt, now) } != 0 }
+    func touchSticks(_ st: [UInt8], _ sticks: inout [Int32]) { read { m in st.withUnsafeBytes { s in sticks.withUnsafeMutableBufferPointer { dm_km_tp_sticks(m, s.baseAddress!, $0.baseAddress!) } } } }
     /// A controller's state through controller map pad's remap (pad_map.h pm_apply), as the game gets it
     func remap(pad: Int, _ buttons: UInt64, _ axes: [Int32]) -> (UInt64, [Int32]) {
         var b = buttons, a = axes
@@ -1248,7 +1289,7 @@ struct KeyMapSheet: View {
     private static func columns(_ width: CGFloat, _ d: InputDevice) -> [[String]] {
         let first = ["Buttons", "Left stick", "Right stick", "D-pad"]
         let order = first.filter { t in KeyMap.groups.contains { $0.0 == t } } + KeyMap.groups.map(\.0).filter { !first.contains($0) } + (d == .keyboard ? [mouseCard] : [])
-        let rows = order.map { t in (KeyMap.groups.first { $0.0 == t }?.1.count ?? 5) + 1 }   // the mouse's: its output, three speeds and a note
+        let rows = order.map { t in (KeyMap.groups.first { $0.0 == t }?.1.count ?? 7) + 1 }   // the mouse's: its output, the trackpad, the mode shift, speeds and a note
         let n = width >= 1032 ? 3 : width >= 696 ? 2 : 1, share = Double(rows.reduce(0, +)) / Double(n) * 1.1
         var cols: [[String]] = [[]], height = 0
         for (t, r) in zip(order, rows) {
@@ -1262,14 +1303,32 @@ struct KeyMapSheet: View {
     /// What mouse movement moves: its four directions on one output (Custom while they are bound otherwise: a row's menu binds one), then each output's speed and Invert Y
     @ViewBuilder private var mouse: some View {
         header(KeyMapSheet.mouseCard)
-        line("Mouse moves") {
+        line("Moves") {
             Menu(map.mouseDest.map { $0 < 0 ? "Custom" : KeyMap.outputs[$0] } ?? "None") {
                 Button("None") { map.useMouse(nil); save("The mouse moves nothing.") }
                 ForEach(0..<KeyMap.outs, id: \.self) { o in
-                    Button(KeyMap.outputs[o]) { map.useMouse(o); save("The mouse moves the \(KeyMap.outputs[o]); in the game a click captures the pointer.") }
+                    Button(KeyMap.outputs[o]) { map.useMouse(o); save("The mouse or a trackpad finger moves the \(KeyMap.outputs[o]); in the game a click captures the pointer.") }
                 }
             }
             .frame(width: 150)
+        }
+        if map.mouseMoves(0) || map.mouseMoves(1) {   // the mouse on a stick: how a trackpad moves it, and the button that turns it to the motion controls while held
+            line("Trackpad") {
+                Picker("", selection: Binding(get: { map.trackpadSwipe }, set: { v in map.setTrackpadSwipe(v)
+                    save(v ? "A trackpad moves the stick by its speed, as a mouse does." : "A trackpad finger holds the stick by where it is from where it landed, as a thumb.") })) {
+                    Text("Stick").tag(false); Text("Swipe").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+            }
+            line("Motion while holding") {
+                Menu(map.motionHold.map { KeyMap.label(target: $0) } ?? "None") {
+                    Button("None") { map.setMotionHold(nil); save("No button turns the mouse to the motion controls.") }
+                    ForEach(KeyMap.holdButtons, id: \.self) { t in
+                        Button(KeyMap.label(target: t)) { map.setMotionHold(t); save("While \(KeyMap.label(target: t)) is held, the mouse and the trackpad turn the motion controls (a game's motion aiming).") }
+                    }
+                }
+                .frame(width: 150)
+            }
         }
         ForEach(0..<KeyMap.outs, id: \.self) { o in   // each output the mouse moves: its sensitivity and Invert Y axis, a row each (named for the output when the mouse moves several)
             if map.mouseMoves(o) {
@@ -1338,7 +1397,7 @@ struct KeyMapSheet: View {
     private func speedSlider(_ o: Int) -> some View {
         HStack {
             Slider(value: Binding(get: { Double(map.speed(o)) }, set: { map.setSpeed(o, Float(($0 * 10).rounded() / 10)) }), in: 0.2...10) { editing in
-                if !editing { save(String(format: "%@: mouse sensitivity %.1f.", KeyMap.outputs[o], map.speed(o))) }
+                if !editing { save(String(format: "%@: speed %.1f.", KeyMap.outputs[o], map.speed(o))) }
             }
             .frame(width: 110)
             Text(String(format: "%.1f", map.speed(o))).monospacedDigit().frame(width: 30)

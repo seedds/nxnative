@@ -45,7 +45,7 @@ struct ControllerTestSheet: View {
             }
             .padding(16).frame(maxWidth: .infinity)
             .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            Text(device.key == nil ? "Press keys or click, and move the mouse over the controller for the inputs bound to its movement. What lights up is what the game gets."
+            Text(device.key == nil ? "Press keys or click, and move the mouse over the controller or rest a finger on the trackpad for the inputs bound to its movement. What lights up is what the game gets."
                  : "Press buttons and push the sticks on the \(device.name). What lights up is what the game gets from it.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
@@ -89,16 +89,28 @@ final class ControllerTestInput: ObservableObject {
     private var keys = KeyMap.keyState()                    // the keys and mouse buttons held, as the game holds them (input_map.h km_state)
     private var dx = 0.0, dy = 0.0, last: CGPoint?          // the pointer's movement over the drawing since the last tick (y down), and where it was
     private var mouse = KeyMap.mouseState(), lastTick = 0.0
+    // A trackpad's finger, followed as the game follows it (keymap_mouse.h km_tp): the finger stick as the map's TRACKPAD says, the edge spin unless DM_TRACKPAD_EDGE is 0
+    static let edgeSpin = ProcessInfo.processInfo.environment["DM_TRACKPAD_EDGE"].map { (Int($0) ?? 1) != 0 } ?? true
+    private var tp = KeyMap.touchState(stick: true, edge: edgeSpin), finger: (any NSCopying & NSObjectProtocol)?
+    private var mouse2 = KeyMap.mouseState(), shifted = false     // the motion turns while the mode shift holds (MOTIONHOLD)
+    var now: () -> Double = CACurrentMediaTime                // a check's clock
     var padState: ((UInt64, [Int32]))? = nil                // a check's stand-in for the controllers
     var padMotion: PadMotion?, padMotionStub = false        // and for their motion (with padMotionStub set)
     private var timer: Timer?, monitor: Any?
 
-    func configure(map: KeyMap, device: MapDevice) { self.map = map; self.device = device; mouse = KeyMap.mouseState(); keys = KeyMap.keyState() }
+    func configure(map: KeyMap, device: MapDevice) {
+        self.map = map; self.device = device; mouse = KeyMap.mouseState(); keys = KeyMap.keyState()
+        tp = KeyMap.touchState(stick: !map.trackpadSwipe, edge: Self.edgeSpin); finger = nil; mouse2 = KeyMap.mouseState(); shifted = false
+    }
     func start(map: KeyMap, device: MapDevice) {
         configure(map: map, device: device)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]) { [weak self] e in
+        if let v = NSApp.keyWindow?.contentView { Self.allowTouches(v) }   // a trackpad's fingers, as the game reads them (mouselook_mac.h)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .gesture]) { [weak self] e in
             guard let self else { return e }
             switch e.type {
+            case .gesture:
+                if self.device.key == nil { self.touches(e.touches(matching: .any, in: nil)) }
+                return e
             case .flagsChanged:   // Shift, Control or Option: a key of the map when bound, and a chord's modifier (keyboard_mac.h kb_start)
                 if let bit = KeyMap.modifierBits[Int(e.keyCode)] { self.key(Int(e.keyCode), down: e.modifierFlags.rawValue & bit != 0) }
                 return e
@@ -125,7 +137,21 @@ final class ControllerTestInput: ObservableObject {
         PadInputs.motionStop()
     }
 
-    func key(_ code: Int, down: Bool, mods: Int = 0) { map.key(&keys, code, down: down, mods: mods) }   // as the game's kb_on_key: a chord resolved as the key goes down
+    func key(_ code: Int, down: Bool, mods: Int = 0) {   // as the game's kb_on_key: a chord resolved as the key goes down; macOS may restart a trackpad finger's touch around it
+        map.key(&keys, code, down: down, mods: mods); KeyMap.touchKey(&tp, now: now())
+    }
+    private static func allowTouches(_ v: NSView) { v.allowedTouchTypes = .indirect; v.wantsRestingTouches = true; v.subviews.forEach(allowTouches) }
+    /// A trackpad's touches (an event's): the first finger down is followed, as in the game (mouselook_mac.h ml_touches)
+    func touches(_ ts: Set<NSTouch>) {
+        let f = ts.first { t in finger.map { t.identity.isEqual($0) } ?? !t.phase.isDisjoint(with: [.began, .moved, .stationary]) }
+        if finger != nil, f == nil || !f!.phase.isDisjoint(with: [.ended, .cancelled]) { finger = nil; touchEnded(); return }
+        guard let f, f.phase.isDisjoint(with: [.ended, .cancelled]) else { return }
+        let fresh = finger == nil; finger = f.identity
+        touch(fresh: fresh, x: f.normalizedPosition.x * f.deviceSize.width, y: f.normalizedPosition.y * f.deviceSize.height, nx: f.normalizedPosition.x, ny: f.normalizedPosition.y)
+    }
+    /// The pieces touches drives, which a check drives too: a touch of the finger (fresh: a new touch), and its end
+    func touch(fresh: Bool, x: Double, y: Double, nx: Double, ny: Double) { KeyMap.touch(&tp, fresh: fresh, x: x, y: y, nx: nx, ny: ny, now: now()) }
+    func touchEnded() { if KeyMap.touchEnd(&tp, now: now()) && !map.trackpadSwipe { KeyMap.mouseStill(&mouse) } }
     func move(dx: Double, dy: Double) { self.dx += dx; self.dy += dy }
     /// The pointer over the drawing (nil: it left): its movement since the last report
     func hover(_ p: CGPoint?) {
@@ -138,7 +164,9 @@ final class ControllerTestInput: ObservableObject {
         var s = SwitchInput()
         if device.key == nil {   // the keyboard and the mouse
             (s.buttons, s.sticks) = KeyMap.held(keys)   // the buttons, SL / SR, the shake and the sticks the keys hold (input_map.h km_buttons, km_sticks)
-            let m = map.mouseStep(&mouse, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look (input_map.h km_mouse_step)
+            if KeyMap.touchTick(&tp, dx: &dx, dy: &dy, dt: dt, now: now()) && !map.trackpadSwipe { KeyMap.mouseStill(&mouse) }   // a finger at an edge: its movement goes on
+            var m = map.mouseTick(&mouse, &mouse2, shifted: &shifted, held: s.buttons, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look, with its mode shift
+            if !shifted { map.touchSticks(tp, &m.sticks) }   // a trackpad finger holds the sticks the mouse drives (keymap_mouse.h km_tp_sticks)
             s.buttons |= m.press
             for i in 0..<4 where abs(m.sticks[i]) > abs(s.sticks[i]) { s.sticks[i] = m.sticks[i] }   // the further over wins, as input_map.h km_sticks
             if let mo = m.motion { s.motion = true; s.tilt = mo.tilt; s.yaw = mo.yaw }

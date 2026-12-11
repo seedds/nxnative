@@ -45,6 +45,46 @@ import SwiftUI
         map.invert(0, true); input.configure(map: map, device: .keyboard)
         run(60, dy: -150); check(abs(input.state.sticks[3] + want) < 200, "Invert Y axis: up is the stick down (\(input.state.sticks[3]))")
 
+        // a trackpad's finger, as the game follows it (keymap_mouse.h km_tp): a stick where it holds, a key's restart of its touch not letting go, a lift letting go,
+        // an edge spinning the motion turns on (the window's own clock, so the restart's timing is the measured one)
+        var clock = 100.0; input.now = { clock }
+        func tick(_ n: Int = 1) { for _ in 0..<n { clock += dt; input.step(dt: dt) } }
+        map = KeyMap(); map.useMouse(0); input.configure(map: map, device: .keyboard)
+        do {
+            input.touch(fresh: true, x: 100, y: 100, nx: 0.3, ny: 0.5); input.touch(fresh: false, x: 115, y: 100, nx: 0.35, ny: 0.5); tick()
+            check(abs(input.state.sticks[2] - 16384) < 2, "a finger half the radius right of where it landed: the right stick half right (\(input.state.sticks[2]))")
+            tick(30); check(abs(input.state.sticks[2] - 16384) < 2, "the finger resting there: the push held, as a thumb holds a stick")
+            input.key(38, down: true); clock += 0.01; input.touchEnded(); tick(10)
+            check(abs(input.state.sticks[2] - 16384) < 2 && input.state.buttons == 1, "J goes down and macOS ends the touch: A, and the stick keeps its push")
+            input.touch(fresh: true, x: 115.5, y: 100, nx: 0.35, ny: 0.5); tick()
+            check(abs(input.state.sticks[2] - 16384) < 1000, "the touch begins again where it was: the same finger, its push going on (\(input.state.sticks[2]))")
+            input.key(38, down: false); clock += 1; input.touchEnded(); tick()
+            check(input.state.sticks[2] == 0, "the finger lifted: the stick back to the middle")
+        }
+        if ControllerTestInput.edgeSpin {
+            map.useMouse(2); input.configure(map: map, device: .keyboard)
+            input.touch(fresh: true, x: 100, y: 100, nx: 0.5, ny: 0.5)
+            for _ in 0..<20 { input.move(dx: 0, dy: -400 * dt); tick() }
+            let t0 = input.state.tilt; input.touch(fresh: false, x: 100, y: 200, nx: 0.5, ny: 0.97); tick(30)
+            check(input.state.tilt > t0 + 0.05, "the finger resting at the trackpad's top after moving up: the controller goes on tilting up (\(t0) → \(input.state.tilt))")
+            input.touch(fresh: false, x: 100, y: 180, nx: 0.5, ny: 0.85); tick(15); let t1 = input.state.tilt; tick(30)   // the turn's smoothing settles first
+            check(abs(input.state.tilt - t1) < 0.01, "it moves back in: the tilt stops (\(t1) → \(input.state.tilt))")
+            clock += 1; input.touchEnded(); tick()
+        }
+        // the mode shift (MOTIONHOLD=ZR): while ZR's key is held the mouse turns the motion controls and the right stick rests; TRACKPAD=swipe: no finger stick
+        map = KeyMap("ZR=j MOTIONHOLD=ZR"); map.useMouse(0); input.configure(map: map, device: .keyboard)
+        for _ in 0..<30 { input.move(dx: 150 * dt, dy: 0); tick() }
+        check(input.state.sticks[2] > 0 && !input.state.motion, "ZR up: the mouse moves the right stick")
+        input.key(38, down: true); for _ in 0..<30 { input.move(dx: 150 * dt, dy: 0); tick() }
+        check(input.state.pressed(9) && input.state.sticks[2] == 0 && input.state.motion && input.state.yaw < -0.05, "J (ZR) held: ZR, the right stick at rest, the motion controls turned right (\(input.state.yaw))")
+        input.key(38, down: false); tick()
+        check(!input.state.motion || input.state.sticks[2] == 0, "J let go: the stick again")
+        map = KeyMap("TRACKPAD=swipe"); map.useMouse(0); input.configure(map: map, device: .keyboard)
+        input.touch(fresh: true, x: 100, y: 100, nx: 0.3, ny: 0.5); input.touch(fresh: false, x: 130, y: 100, nx: 0.4, ny: 0.5); tick(5)
+        check(input.state.sticks[2] == 0, "TRACKPAD=swipe: a finger resting off its landing place holds no stick")
+        clock += 1; input.touchEnded(); tick()
+        input.now = CACurrentMediaTime
+
         // keys: J is A, Shift + ↑ the right stick up (not the D-pad), a key held with the mouse the further over
         map = KeyMap(); input.configure(map: map, device: .keyboard)
         input.key(38, down: true); input.step(dt: dt); check(input.state.buttons == 1, "J: A")

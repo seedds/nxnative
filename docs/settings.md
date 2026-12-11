@@ -183,7 +183,7 @@ Mac only, off by default: when the game window is no longer in front (you click 
 
 ### Left / Right stick dead zone
 
-**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / Steam Controller pads, 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
+**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / first Steam Controller pads, 10 % for the Steam Controller (2026), 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
 
 ### Switch 2 controllers
 

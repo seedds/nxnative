@@ -35,6 +35,7 @@
 #include "pad_apple.h"
 #include "pad_hid_mac.h"
 #include "pad_gip_mac.h"
+#include "pad_triton_mac.h"
 #include "pad_switch2_apple.h"
 #include "kbd_hid_mac.h"
 #include "dm_lan_peers.h"
@@ -478,8 +479,9 @@ static int pad_join(const void *owner, const char *name);
 static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
 static void pads_motion_changed(GCController *gone);
-// GameController's controllers that the host reads from their HID reports instead, so they stay unread here: identical pads (pad_hid_mac.h) and original Joy-Cons (pad_jc1_mac.h)
-static int pad_gc_unread(GCController *c) { return hidpad_gc_unread(c) || jc1_gc_unread(c); }
+// GameController's controllers that the host reads from their HID reports instead, so they stay unread here: identical pads (pad_hid_mac.h), original Joy-Cons (pad_jc1_mac.h)
+// and Steam Controllers (2026, pad_triton_mac.h)
+static int pad_gc_unread(GCController *c) { return hidpad_gc_unread(c) || jc1_gc_unread(c) || triton_gc_unread(c); }
 // Passive Switch Pro HID stick fallback (motion_pro_mac.h): check both mapped and unmapped GameController sticks so a system-remapped axis still counts as live
 static GCController *g_pro_gc, *g_pro_gc_prev, *g_pro_gc_gone;
 static int pro_gc_stick_nonzero(GCController *c, int right) {
@@ -582,7 +584,7 @@ static int pad_join(const void *owner, const char *name) {
 }
 // DM_PAD_MERGE: whether a controller still plays player 1 (gone: one just removed, not counted), a GameController one or a raw HID pad (pad_hid_mac.h)
 static int merge_pads_left(GCController *gone) {
-    if (g_hidpads || g_gippads || g_jc1_pads || dm_switch2_pads()) return 1;
+    if (g_hidpads || g_gippads || g_jc1_pads || dm_switch2_pads() || triton_any()) return 1;
     for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) return 1;
     return 0;
 }
@@ -601,7 +603,7 @@ static void pads_changed(GCController *gone) {
             pad_read(c.extendedGamepad);
         }
         if (gone) { if (!jc1_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
-        if (!any) { if (!g_hidpads && !g_gippads && !g_jc1_pads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
+        if (!any) { if (!g_hidpads && !g_gippads && !g_jc1_pads && !dm_switch2_pads() && !triton_any()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
         pads_motion_changed(gone);
         return;
     }
@@ -661,6 +663,7 @@ static void display_awake(int on) {
 // button-up events; minimizing or opening an in-app modal dialog still releases controllers immediately. When paused controllers resume, each is read as it is now.
 static int g_mouse_down;   // the mouse holds the touch (DmGameView)
 // Nothing the controllers pressed stays pressed (focus lost, minimized, modal dialog, or the Home quit prompt open)
+static void touch_publish(void);
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
@@ -668,6 +671,8 @@ static void pads_release(void) {
     for (gip_pad *d = g_gippads; d; d = d->next) { int p = pad_slot_of(&g_slots, d); if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { int p = jc1pad_player(d); if (p >= 0) { dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0); } }
+    for (triton_pad *d = g_tripads; d; d = d->next) { int p = d->live ? tripad_player(d) : -1; if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
+    touch_publish();   // a Steam Controller's trackpad finger lifts
 }
 static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controllers read from IOKit (pad_hid_mac.h)
     for (hid_pad *d = g_hidpads; d; d = d->next) { int p = hidpad_full(d) ? pad_slot_of(&g_slots, d) : -1; if (p >= 0) dm_motion_clear_hid(p); }
@@ -681,6 +686,7 @@ static void pads_reread(void) {
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1pad_read(d);
     kbd_hid_reread();
+    for (triton_pad *d = g_tripads; d; d = d->next) if (d->live) tripad_read(d);
 }
 static void hq_close(void);
 static void kbd_release(void) {
@@ -699,12 +705,12 @@ static void input_apply(front_mac_input_diff d) {
     if (d.pad_release) {
         g_s2_cap_held = 0;
         dm_motion_pro_active(0); hidpad_motion_clear();
-        dm_switch2_active(0); dm_jc1_active(0);
+        dm_switch2_active(0); dm_jc1_active(0); triton_active(0);
         pads_release();
     }
     if (d.pad_resume) {
         dm_motion_pro_active(1);
-        dm_switch2_active(1); dm_jc1_active(1);
+        dm_switch2_active(1); dm_jc1_active(1); triton_active(1);
         pads_reread();
     }
 }
@@ -903,6 +909,67 @@ static void jc1pad_detach(jc1_pad *d) {   // d is already off g_jc1_pads
     cp_poll();   // one player fewer
 }
 static void jc1_models_changed(void) { pads_changed(nil); }
+// Steam Controllers (2026) read from their own reports (pad_triton_mac.h): a player from its first report, as a GameController controller is from its connection, or at its
+// first button press with DM_PAD_PRESS_TO_JOIN. Its rumble goes to the controller itself (dm_triton_rumble), its six-axis sensor to the player's HID motion, and its right
+// trackpad touched is a finger on the touchscreen (touch_publish)
+static int tripad_player(const triton_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
+static void tripad_read(triton_pad *d) {
+    if (!g_in.pad_on) return;
+    hq_poll();   // Home and the prompt's A and B come from these controllers too
+    if (hq_blocks_input(g_hq.phase)) return;
+    int p = tripad_player(d); const triton_state *s = &d->st;
+    if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
+        if (!g_press_to_join || !s->buttons || (p = pad_join(d, d->name)) < 0) return;
+        dm_haptics_apple_set_sink(p, dm_triton_rumble);   // its rumble goes over HID, not to a Core Haptics engine
+    }
+    if (cp_poll()) return;   // the controller applet's prompt has the controllers
+    if (s->buttons) merge_rumble_to(dm_triton_rumble);
+    pad_set(p, s->buttons, s->s[0], s->s[1], s->s[2], s->s[3]);
+    touch_publish();
+}
+static void tripad_attach(triton_pad *d) {
+    if (g_press_to_join && !g_merge) { LOG("controller '%s' (Steam Controller 2026) connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", d->name); cp_poll(); return; }
+    int p = g_merge ? 0 : pad_slot_take(&g_slots, d, d->name); char nb[16];
+    if (p < 0) { LOG("controller '%s' (Steam Controller 2026) connected: all %d players are taken, not used", d->name, DM_PLAYERS); return; }
+    npad_name(p, nb, sizeof nb); LOG("controller '%s' (Steam Controller 2026) connected: player %d (npad %s)", d->name, p + 1, nb);
+    if (!g_merge) { dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_triton_rumble); }
+    cp_poll();   // one controller fewer to wait for
+}
+static void tripad_detach(triton_pad *d) {   // d is no longer live
+    touch_publish();   // its finger lifts
+    if (g_merge) {
+        LOG("controller '%s' (Steam Controller 2026) disconnected", d->name);
+        dm_motion_clear_hid(0);
+        if (!triton_any() && g_merge_sink == dm_triton_rumble) merge_rumble_to(NULL);
+        if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+        return;
+    }
+    int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    dm_haptics_apple_set_sink(p, NULL);
+    dm_motion_clear_hid(p);
+    npad_name(p, nb, sizeof nb); LOG("controller '%s' (Steam Controller 2026) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
+    dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    dm_pad_players(pad_slot_mask(&g_slots));
+    cp_poll();   // one player fewer
+}
+static void tripad_motion(triton_pad *d, const float acc[3], const float rot[3], uint64_t ns) {
+    int p = !s2pad_blocked() ? tripad_player(d) : -1; if (p < 0) return;
+    dm_motion_set_hid(p, acc, rot, ns);
+}
+static void triton_models_changed(void) { pads_changed(nil); }
+// The touchscreen's fingers the front end holds: the mouse's (finger 0, DmGameView) and each Steam Controller's right trackpad touched (finger 1 + its player), pushed as one
+// set (front.h dm_touch_set). A set that becomes empty is pushed once, so a touch scripted by DM_CTL is not cleared on every report
+static dm_touch g_mouse_touch; static int g_touch_published;
+static void touch_publish(void) {
+    dm_touch t[1 + DM_PLAYERS]; int n = 0;
+    if (g_mouse_down) t[n++] = g_mouse_touch;
+    if (!s2pad_blocked()) for (triton_pad *d = g_tripads; d; d = d->next) {
+        int p = d->live && d->st.pad[1].touch ? tripad_player(d) : -1; if (p < 0 || n >= 1 + DM_PLAYERS) continue;
+        float x, y; triton_touch_point(&d->st.pad[1], &x, &y); t[n++] = (dm_touch){(uint32_t)(1 + p), x, y};
+    }
+    if (n || g_touch_published) dm_touch_set(n ? t : NULL, n);
+    g_touch_published = n > 0;
+}
 // Quit with the Home button (home_quit.h, LNPANDY/NX2Apple#336): held for 2 s it opens the prompt (home_quit_mac.h) over the game's view, A quits through the same path as ⌘Q
 // (NSApp terminate, so the save writer and the other exit handlers run as there), B or Home closes it. While the prompt is open the game is told it lost the focus, as the
 // Switch's HOME menu does, and gets no controller input or touch; the keyboard and ⌘Q work as always. DM_HOME_QUIT=0 turns it off
@@ -944,6 +1011,7 @@ static void hq_buttons(int *home, int *a, int *b, GCController **holder) {
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { if (s2_pad_home(&d->st)) *home = 1; s2_pad_ab(&d->st, a, b); }   // Switch 2 controllers: no GCController, so no holder (the prompt shows the default A / B symbols)
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { if (jc1_pad_home(d)) *home = 1; jc1_pad_ab(d, a, b); }   // original Joy-Cons read from HID (pad_jc1_mac.h)
     for (gip_pad *d = g_gippads; d; d = d->next) { *home |= d->st.guide; *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B); }   // Xbox One pads over USB (pad_gip_mac.h)
+    for (triton_pad *d = g_tripads; d; d = d->next) if (d->live) { *home |= d->st.home; *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B); }   // Steam Controllers (2026, pad_triton_mac.h): Steam is Home
 }
 static void hq_fade(NSView *v, int in) {
     if (!v) return;
@@ -1017,6 +1085,7 @@ static void cp_buttons(int *a, int *b) {
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1_pad_ab(d, a, b);             // original Joy-Cons read from HID (pad_jc1_mac.h)
     for (gip_pad *d = g_gippads; d; d = d->next) { *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B); }   // Xbox One pads over USB (pad_gip_mac.h)
     kbd_hid_ab(a, b);
+    for (triton_pad *d = g_tripads; d; d = d->next) if (d->live) { *a |= !!(d->st.buttons & DM_BTN_A); *b |= !!(d->st.buttons & DM_BTN_B); }   // Steam Controllers (2026, pad_triton_mac.h)
 }
 static int cp_waiting(void) {   // connected controllers that are no player yet
     if (g_merge) return 0;
@@ -1028,6 +1097,7 @@ static int cp_waiting(void) {   // connected controllers that are no player yet
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (pad_slot_of(&g_slots, d) < 0) n++;
     n += kbd_hid_waiting();
     if (g_kbd_sep && g_kbd_slot < 0) n++;
+    for (triton_pad *d = g_tripads; d; d = d->next) if (d->live && pad_slot_of(&g_slots, d) < 0) n++;
     return n;
 }
 static void cp_show(void) {   // the card, built again when its count or its done action changes
@@ -1161,11 +1231,12 @@ static void pads_start(void) {
     hq_log_setting();
     dm_motion_pro_start(pro_devices_changed, pro_gc_sticks, pro_stick_changed);
     dm_jc1_start(g_merge);
+    triton_start();   // before hidpad_start: it tells pad_hid_mac.h which Steam Controller (2026) interfaces it reads
     hidpad_start();
     gippad_start();
     static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
     dm_switch2_start(&s2front);
-    if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
+    if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); triton_active(0); }
 }
 
 // Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
@@ -1214,9 +1285,9 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     if (w / h > a) w = h * a; else h = w / a;
     double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
-    dm_touch_set(&t, 1); g_mouse_down = 1;
+    g_mouse_touch = t; g_mouse_down = 1; touch_publish();
 }
-- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
+- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; touch_publish(); } }
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {

@@ -31,15 +31,12 @@ dm/gfx/tests/t_border.m	clang-analyzer-security.ArrayBound	2
 dm/gfx/tests/t_capture.c	bugprone-misplaced-pointer-arithmetic-in-alloc	1
 dm/gfx/tests/t_clear_ds.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_float_pad.m	bugprone-suspicious-memory-comparison	1
-dm/gfx/tests/t_geometry.m	clang-analyzer-nullability.NullablePassedToNonnull	8
+dm/gfx/tests/t_geometry.m	clang-analyzer-nullability.NullablePassedToNonnull	7
 dm/gfx/tests/t_geometry.m	clang-analyzer-security.ArrayBound	1
-dm/gfx/tests/t_geometry_feedback.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_geometry_primitive_id.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_image_alias.m	clang-analyzer-nullability.NullablePassedToNonnull	1
-dm/gfx/tests/t_initial_uncached.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_missing_src1.m	bugprone-suspicious-memory-comparison	2
 dm/gfx/tests/t_perf_order.m	bugprone-unsafe-functions	2
-dm/gfx/tests/t_pfv.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_present_alloc.m	bugprone-unsafe-functions	1
 dm/gfx/tests/t_present_alloc.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_present_rescue.m	bugprone-unsafe-functions	1
@@ -61,7 +58,6 @@ dm/gfx/tests/t_tex_fit_root.m	clang-analyzer-nullability.NullablePassedToNonnull
 dm/gfx/tests/t_transform_feedback.m	bugprone-suspicious-memory-comparison	4
 dm/gfx/tests/t_transform_feedback.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_unwritten_store.m	bugprone-suspicious-memory-comparison	1
-dm/gfx/tests/t_upload_budget.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_view_swizzle.m	clang-analyzer-nullability.NullablePassedToNonnull	2
 dm/gfx/vk/hle_vk.m	clang-analyzer-security.ArrayBound	1
 dm/gfx/vk/hle_vk.m	clang-analyzer-unix.Malloc	1

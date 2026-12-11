@@ -25,6 +25,41 @@ static void fill(tex_t *t, void *mem, uint8_t v) {
     CHECK("fixture swizzle succeeds", !nvn_swizzle(&t->d, 0, 0, linear, w * 4, mem));
     free(linear);
 }
+static void gpu_read_region(id<MTLTexture> image, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h, unsigned d, size_t row, size_t img, uint8_t *out_buf) {
+    static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
+    id<MTLTexture> src = image.parentTexture ?: image;
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:img * d options:MTLResourceStorageModeShared];
+    if (!src || !buf) { fprintf(stderr, "gpu_read_region: no buffer\n"); return; }
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    int is3d = src.textureType == MTLTextureType3D;
+    for (unsigned i = 0; i < d; i++)
+        [be copyFromTexture:src sourceSlice:is3d ? 0 : slice + i sourceLevel:level sourceOrigin:MTLOriginMake(x, y, is3d ? z + i : 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:(size_t)i * img destinationBytesPerRow:row destinationBytesPerImage:img];
+    [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK("gpu region readback completes", cb.status == MTLCommandBufferStatusCompleted);
+    memcpy(out_buf, buf.contents, img * d);
+}
+static void direct_write_rect(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const uint8_t *src, size_t row, int bw, int bh, int bpb) {
+    uint32_t row_bytes, rows, slices, gbpb; uint64_t base; unsigned th, td;
+    CHECK("direct_write_rect geom ok", !nvn_deswizzle_geom(&t->d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &gbpb) && (int)gbpb == bpb);
+    uint32_t x0 = (uint32_t)(r->xoffset / bw) * (uint32_t)bpb, y0 = (uint32_t)(r->yoffset / bh);
+    size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
+    uint32_t lb = nvn_tex_level_gobs(&t->d, level) * 64u; if (lb < row_bytes) lb = row_bytes;
+    uint32_t x1 = x0 + (uint32_t)wb - 1, y1 = y0 + (uint32_t)hb - 1;
+    uint32_t bh_g = 1u << th, bd_g = 1u << td;
+    uint64_t gobs_x = (lb + 63u) / 64u;
+    uint64_t block = 512ull * bh_g * bd_g;
+    uint64_t min_off = base + (y0 / (8u * bh_g)) * gobs_x * block + (x0 / 64u) * block + ((y0 % (8u * bh_g)) / 8u) * 512ull;
+    uint64_t max_off = base + (y1 / (8u * bh_g)) * gobs_x * block + (x1 / 64u) * block + ((y1 % (8u * bh_g)) / 8u + 1u) * 512ull;
+    if (max_off > t->L.size) max_off = t->L.size;
+    dm_guest_write_prepare(t->mem + min_off, (size_t)(max_off - min_off));
+    for (size_t y = 0; y < hb; y++)
+        for (size_t x = 0; x < wb;) {
+            uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;
+            memcpy(t->mem + base + nvn_bl_offset(bx, y0 + (uint32_t)y, 0, lb, rows, th, td, nvn_gob_order(&t->d)), src + y * row + x, n);
+            x += n;
+        }
+}
 static uint8_t first_red(id<MTLTexture> image) {   // the red of texel (3, 5), read through a blit: the texture is private
     static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
     id<MTLBuffer> out = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
@@ -580,31 +615,69 @@ int main(void) {
             // Stage another patch, resolve through normal submission (mtl_sub_begin flush), and verify zero full re-uploads.
             uint8_t p3[2] = {0x99, 0xAA}; NVNcopyRegion r3 = {1, 1, 0, 1, 1, 1};
             CHECK("wt 2D 1x1 patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p3, 2, 2, 1, 1, 2) == 1);
-            resolve(&t2d);
+            mt = resolve(&t2d);
             uint64_t wtb1 = 0, wtn1 = 0; mtl_wt_stats(&wtb1, &wtn1);
             CHECK("wt 2D caused zero full re-uploads", g_pkg_reuploads == reup0);
             CHECK("wt 2D recorded sub-region blits", wtb1 == wtb0 + 4 && wtn1 > wtn0);
-            uint8_t px1[2] = {0}; mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
-            CHECK("wt 2D submitted 1x1 patch readback matches", px1[0] == 0x99 && px1[1] == 0xAA);
+            uint8_t px1[2] = {0}, gpx[2] = {0}, grb0[16 * 8 * 2] = {0}, grb1[8 * 8 * 2] = {0};
+            mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            gpu_read_region(mt, 0, 0, 6, 6, 0, 16, 8, 1, 32, sizeof grb0, grb0);
+            gpu_read_region(mt, 1, 0, 2, 2, 0, 8, 8, 1, 16, sizeof grb1, grb1);
+            CHECK("wt 2D submitted 1x1 patch matches in storage and GPU texture", px1[0] == 0x99 && px1[1] == 0xAA && gpx[0] == 0x99 && gpx[1] == 0xAA);
+            CHECK("wt 2D submitted overlapping mip0 and mip1 patches match GPU texture", memcmp(grb0, rb0, sizeof grb0) == 0 && memcmp(grb1, rb1, sizeof grb1) == 0);
 
             // Same-thread mid-submission write flushes when resolved within the open submission.
             mtl_sub_begin();
             CHECK("wt 2D resolves before mid-submission write", tex_mtl(&t2d) != nil);
             uint8_t p4[2] = {0xBC, 0xDE};
             CHECK("wt 2D mid-submission write staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p4, 2, 2, 1, 1, 2) == 1);
-            CHECK("wt 2D re-resolves after mid-submission write", tex_mtl(&t2d) != nil);
+            mt = tex_mtl(&t2d);
+            CHECK("wt 2D re-resolves after mid-submission write", mt != nil);
             finish();
             memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
-            CHECK("wt 2D mid-submission own-thread patch landed", px1[0] == 0xBC && px1[1] == 0xDE);
+            memset(gpx, 0, sizeof gpx); gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            CHECK("wt 2D mid-submission own-thread patch landed in storage and GPU texture", px1[0] == 0xBC && px1[1] == 0xDE && gpx[0] == 0xBC && gpx[1] == 0xDE);
 
-            // Direct CPU store into guest storage triggers a full re-upload and replaces prior GPU-only state.
+            // Queued staged patch on mip0 + direct CPU write on mip1 before submission: whole re-upload in wt_flush_list picks up both.
+            uint8_t pm0_q[4 * 4 * 2], pm1_d[4 * 4 * 2];
+            memset(pm0_q, 0x61, sizeof pm0_q); memset(pm1_d, 0x82, sizeof pm1_d);
+            NVNcopyRegion rm0_q = {20, 20, 0, 4, 4, 1}, rm1_d = {12, 12, 0, 4, 4, 1};
+            CHECK("wt 2D queued mip0 patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &rm0_q, pm0_q, 8, sizeof pm0_q, 1, 1, 2) == 1);
+            direct_write_rect(&t2d, 1, 0, &rm1_d, pm1_d, 8, 1, 1, 2);
+            mt = resolve(&t2d);
+            uint8_t gm0_q[4 * 4 * 2] = {0}, gm1_d[4 * 4 * 2] = {0};
+            gpu_read_region(mt, 0, 0, 20, 20, 0, 4, 4, 1, 8, sizeof gm0_q, gm0_q);
+            gpu_read_region(mt, 1, 0, 12, 12, 0, 4, 4, 1, 8, sizeof gm1_d, gm1_d);
+            CHECK("wt 2D queued mip0 + direct mip1 before submit both land on GPU texture", memcmp(gm0_q, pm0_q, sizeof gm0_q) == 0 && memcmp(gm1_d, pm1_d, sizeof gm1_d) == 0);
+
+            // Queued staged patch followed by overlapping direct CPU write before submission: newer direct write wins (not clobbered by older queued blit).
+            uint8_t po[4 * 4 * 2], pn[4 * 4 * 2], pa[2 * 2 * 2];
+            memset(po, 0x3A, sizeof po); memset(pn, 0x9C, sizeof pn); memset(pa, 0xE5, sizeof pa);
+            NVNcopyRegion ro = {32, 32, 0, 4, 4, 1}, ra = {33, 33, 0, 2, 2, 1};
+            CHECK("wt 2D older queued patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &ro, po, 8, sizeof po, 1, 1, 2) == 1);
+            direct_write_rect(&t2d, 0, 0, &ro, pn, 8, 1, 1, 2);
+            CHECK("wt 2D post-direct staged patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &ra, pa, 4, sizeof pa, 1, 1, 2) == 1);
+            mt = resolve(&t2d);
+            uint8_t go[4 * 4 * 2] = {0};
+            gpu_read_region(mt, 0, 0, 32, 32, 0, 4, 4, 1, 8, sizeof go, go);
+            int ord_ok = 1;
+            for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+                uint8_t want = (x >= 1 && x < 3 && y >= 1 && y < 3) ? 0xE5 : 0x9C;
+                if (go[(y * 4 + x) * 2] != want || go[(y * 4 + x) * 2 + 1] != want) ord_ok = 0;
+            }
+            CHECK("wt 2D queued + overlapping direct + queued preserves exact write order on GPU", ord_ok);
+
+            // Direct CPU store into guest storage triggers a full re-upload and replaces prior content.
             memset(lin0, 0x55, 128 * 128 * 2);
             dm_guest_write_prepare(t2d.mem, t2d.L.size);
             CHECK("wt 2D direct CPU overwrite swizzle", !nvn_swizzle(&t2d.d, 0, 0, lin0, 128 * 2, t2d.mem));
-            resolve(&t2d);
-            CHECK("wt 2D direct CPU write triggered full re-upload", g_pkg_reuploads == reup0 + 1);
+            uint64_t reup_ov = g_pkg_reuploads;
+            mt = resolve(&t2d);
+            CHECK("wt 2D direct CPU write triggered full re-upload", g_pkg_reuploads == reup_ov + 1);
             memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
-            CHECK("wt 2D direct CPU write value visible after re-upload", px1[0] == 0x55 && px1[1] == 0x55);
+            memset(gpx, 0, sizeof gpx); gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            CHECK("wt 2D direct CPU write value visible in storage and GPU texture after re-upload", px1[0] == 0x55 && px1[1] == 0x55 && gpx[0] == 0x55 && gpx[1] == 0x55);
 
             // 2DArray BC7 compressed 16x16 sub-region on slice 1 (like id Tech 6 MegaTexture cache).
             tex_t tbc = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7092, .pool = &f.pool, .off = 0x40000, .mem = (uint8_t *)f.mem + 0x40000};
@@ -617,14 +690,15 @@ int main(void) {
             for (size_t i = 0; i < sizeof bc_pat; i++) bc_pat[i] = (uint8_t)((i * 37 + 13) & 0xFF);
             NVNcopyRegion rbc = {16, 0, 1, 16, 16, 1};
             CHECK("wt BC7 2DArray 16x16 slice-1 patch staged", mtl_tex_write_subregion(&tbc, 0, 0, &rbc, bc_pat, 64, sizeof bc_pat, 4, 4, 16) == 1);
-            resolve(&tbc);
+            id<MTLTexture> mt_bc = resolve(&tbc);
             CHECK("wt BC7 2DArray caused zero full re-uploads", g_pkg_reuploads == reup_bc);
-            uint8_t bc_out[4 * 4 * 16] = {0}, bc_z0[4 * 4 * 16]; memset(bc_z0, 0xFF, sizeof bc_z0);
+            uint8_t bc_out[4 * 4 * 16] = {0}, bc_gpu[4 * 4 * 16] = {0}, bc_z0[4 * 4 * 16]; memset(bc_z0, 0xFF, sizeof bc_z0);
             NVNcopyRegion rbc0 = {16, 0, 0, 16, 16, 1};
             mtl_read_texels(&tbc, 0, 0, &rbc, bc_out, 64, sizeof bc_out);
+            gpu_read_region(mt_bc, 0, 1, 16, 0, 0, 16, 16, 1, 64, sizeof bc_gpu, bc_gpu);
             mtl_read_texels(&tbc, 0, 0, &rbc0, bc_z0, 64, sizeof bc_z0);
             int bc_zero = 1; for (size_t i = 0; i < sizeof bc_z0; i++) if (bc_z0[i]) bc_zero = 0;
-            CHECK("wt BC7 2DArray slice-1 blocks match byte-for-byte", memcmp(bc_out, bc_pat, sizeof bc_pat) == 0);
+            CHECK("wt BC7 2DArray slice-1 blocks match byte-for-byte in storage and GPU", memcmp(bc_out, bc_pat, sizeof bc_pat) == 0 && memcmp(bc_gpu, bc_pat, sizeof bc_pat) == 0);
             CHECK("wt BC7 2DArray untouched slice-0 remains zero", bc_zero);
 
             // 3D RGBA8 sub-slices.
@@ -636,10 +710,11 @@ int main(void) {
             uint8_t p3d[4 * 4 * 4 * 2]; memset(p3d, 0x6A, sizeof p3d);
             NVNcopyRegion r3d = {4, 4, 2, 4, 4, 2};
             CHECK("wt 3D 2-slice patch staged", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
-            resolve(&t3d);
-            uint8_t o3d[4 * 4 * 4 * 2] = {0};
+            id<MTLTexture> mt_3d = resolve(&t3d);
+            uint8_t o3d[4 * 4 * 4 * 2] = {0}, g3d[4 * 4 * 4 * 2] = {0};
             mtl_read_texels(&t3d, 0, 0, &r3d, o3d, 16, 64);
-            CHECK("wt 3D 2-slice patch readback matches", memcmp(o3d, p3d, sizeof p3d) == 0);
+            gpu_read_region(mt_3d, 0, 0, 4, 4, 2, 4, 4, 2, 16, 64, g3d);
+            CHECK("wt 3D 2-slice patch readback matches in storage and GPU", memcmp(o3d, p3d, sizeof p3d) == 0 && memcmp(g3d, p3d, sizeof p3d) == 0);
 
             // Pending patches dropped cleanly on pool finalization (wt_drop_pool).
             CHECK("wt pending patch staged before pool drop", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
@@ -648,6 +723,132 @@ int main(void) {
             teardown(&f);
             mtl_sub_begin(); finish();
             CHECK("wt pool drop left queue clean", !atomic_load_explicit(&g_wt_pending, memory_order_acquire));
+            CHECK("wt pool drop released all RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
+        }
+
+        // GitHub issue #3971: 1024x1024 RGBA8 texture with small + large staged WriteTexels, followed by direct CPU stores
+        // (disjoint page, same 16 KB host page with partial overlap, post-reupload alias reuse, >WT_PATCH_MAX fallback,
+        // and 4 KB-misaligned edge-page neighbor writes).
+        {
+            const size_t BIG_POOL = 8u << 20;
+            void *bmem = NULL;
+            if (posix_memalign(&bmem, getpagesize(), BIG_POOL)) abort();
+            memset(bmem, 0, BIG_POOL);
+            pool_t bpool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = bmem, .size = BIG_POOL, .flags = CACHED};
+            mtl_pool_add(bmem, BIG_POOL);
+            nvn_dirty_add_range(bmem, BIG_POOL);
+
+            tex_t big = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7094, .pool = &bpool, .off = 0, .mem = bmem};
+            big.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&big.d, &big.L);
+            const size_t NPIX = 1024u * 1024u;
+            uint8_t *model = malloc(NPIX * 4), *gpu_fb = malloc(NPIX * 4), *cpu_fb = malloc(NPIX * 4);
+            for (size_t i = 0; i < NPIX; i++) { model[i * 4] = 0x10; model[i * 4 + 1] = 0x20; model[i * 4 + 2] = 0x30; model[i * 4 + 3] = 0xFF; }
+            CHECK("wt 1024 initial swizzle", !nvn_swizzle(&big.d, 0, 0, model, 1024 * 4, big.mem));
+            mtl_tex_init(&big); mtl_tex_cpu_written(&big);
+            id<MTLTexture> mt = resolve(&big);
+            CHECK("wt 1024 initial upload succeeds", mt != nil);
+            uint64_t reup0 = g_pkg_reuploads;
+
+            // Small (16x16) and large (512x512 = 1 MiB = WT_PATCH_MAX) staged WriteTexels.
+            uint8_t *sm = malloc(16 * 16 * 4), *lg = malloc(512 * 512 * 4);
+            for (size_t i = 0; i < 16 * 16; i++) { sm[i * 4] = 0xA1; sm[i * 4 + 1] = 0xA2; sm[i * 4 + 2] = 0xA3; sm[i * 4 + 3] = 0xFF; }
+            for (size_t i = 0; i < 512 * 512; i++) { lg[i * 4] = 0xB1; lg[i * 4 + 1] = 0xB2; lg[i * 4 + 2] = 0xB3; lg[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rsm = {8, 8, 0, 16, 16, 1}, rlg = {256, 256, 0, 512, 512, 1};
+            CHECK("wt 1024 small rect staged", mtl_tex_write_subregion(&big, 0, 0, &rsm, sm, 16 * 4, 16 * 16 * 4, 1, 1, 4) == 1);
+            CHECK("wt 1024 1 MiB large rect staged", mtl_tex_write_subregion(&big, 0, 0, &rlg, lg, 512 * 4, 512 * 512 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 16; y++) memcpy(model + ((size_t)(8 + y) * 1024 + 8) * 4, sm + (size_t)y * 16 * 4, 16 * 4);
+            for (int y = 0; y < 512; y++) memcpy(model + ((size_t)(256 + y) * 1024 + 256) * 4, lg + (size_t)y * 512 * 4, 512 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 staged rects caused zero full re-uploads", g_pkg_reuploads == reup0);
+
+            // (a) Direct CPU write on a disjoint 16 KB page -> triggers re-upload; both staged rects must survive.
+            uint8_t *dr1 = malloc(64 * 64 * 4);
+            for (size_t i = 0; i < 64 * 64; i++) { dr1[i * 4] = 0xC1; dr1[i * 4 + 1] = 0xC2; dr1[i * 4 + 2] = 0xC3; dr1[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rdr1 = {768, 832, 0, 64, 64, 1};
+            direct_write_rect(&big, 0, 0, &rdr1, dr1, 64 * 4, 1, 1, 4);
+            for (int y = 0; y < 64; y++) memcpy(model + ((size_t)(832 + y) * 1024 + 768) * 4, dr1 + (size_t)y * 64 * 4, 64 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 disjoint direct write triggered re-upload", g_pkg_reuploads == reup0 + 1);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            NVNcopyRegion rfull = {0, 0, 0, 1024, 1024, 1};
+            mtl_read_texels(&big, 0, 0, &rfull, cpu_fb, 1024 * 4, NPIX * 4);
+            CHECK("wt 1024 after disjoint direct write: GPU texture matches full model (staged rects preserved)", memcmp(gpu_fb, model, NPIX * 4) == 0);
+            CHECK("wt 1024 after disjoint direct write: ReadTexels matches full model", memcmp(cpu_fb, model, NPIX * 4) == 0);
+
+            // (b) Direct CPU write in the EXACT SAME 16 KB host page as rsm (partially overlapping rsm at x=[16,32), y=[8,24)).
+            uint8_t *dr2 = malloc(16 * 16 * 4);
+            for (size_t i = 0; i < 16 * 16; i++) { dr2[i * 4] = 0xD1; dr2[i * 4 + 1] = 0xD2; dr2[i * 4 + 2] = 0xD3; dr2[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rdr2 = {16, 8, 0, 16, 16, 1};
+            direct_write_rect(&big, 0, 0, &rdr2, dr2, 16 * 4, 1, 1, 4);
+            for (int y = 0; y < 16; y++) memcpy(model + ((size_t)(8 + y) * 1024 + 16) * 4, dr2 + (size_t)y * 16 * 4, 16 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 same-host-page direct write triggered re-upload", g_pkg_reuploads == reup0 + 2);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            CHECK("wt 1024 after same-host-page direct write: non-overlapping half of rsm + dr2 + rlg all match", memcmp(gpu_fb, model, NPIX * 4) == 0);
+
+            // (c) Reuse cached RW alias after pkg_upload re-protected t->mem PROT_READ, then trim and re-create alias.
+            uint8_t *post = malloc(8 * 8 * 4);
+            for (size_t i = 0; i < 8 * 8; i++) { post[i * 4] = 0xE1; post[i * 4 + 1] = 0xE2; post[i * 4 + 2] = 0xE3; post[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rpost = {0, 0, 0, 8, 8, 1};
+            CHECK("wt 1024 post-reupload staged write succeeds with cached alias", mtl_tex_write_subregion(&big, 0, 0, &rpost, post, 8 * 4, 8 * 8 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 8; y++) memcpy(model + (size_t)y * 1024 * 4, post + (size_t)y * 8 * 4, 8 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 post-reupload staged write caused zero full re-uploads", g_pkg_reuploads == reup0 + 2);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 8, 8, 1, 8 * 4, 8 * 8 * 4, gpu_fb);
+            CHECK("wt 1024 post-reupload staged write landed on GPU", memcmp(gpu_fb, post, 8 * 8 * 4) == 0);
+
+            wt_trim(1);
+            CHECK("wt_trim(1) unmapped idle RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
+            NVNcopyRegion rpost2 = {0, 8, 0, 8, 8, 1};
+            CHECK("wt 1024 staged write after wt_trim(1) remaps alias", mtl_tex_write_subregion(&big, 0, 0, &rpost2, post, 8 * 4, 8 * 8 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 8; y++) memcpy(model + (size_t)(8 + y) * 1024 * 4, post + (size_t)y * 8 * 4, 8 * 4);
+            // Queued rpost2 followed by >WT_PATCH_MAX fallback overlapping it: fallback returns 0, direct write wins in exact order.
+            uint8_t *over = malloc(512 * 520 * 4);
+            for (size_t i = 0; i < 512 * 520; i++) { over[i * 4] = 0x71; over[i * 4 + 1] = 0x72; over[i * 4 + 2] = 0x73; over[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rover = {0, 0, 0, 512, 520, 1};
+            CHECK("wt 1024 >WT_PATCH_MAX falls back cleanly", mtl_tex_write_subregion(&big, 0, 0, &rover, over, 512 * 4, 512 * 520 * 4, 1, 1, 4) == 0);
+            direct_write_rect(&big, 0, 0, &rover, over, 512 * 4, 1, 1, 4);
+            for (int y = 0; y < 520; y++) memcpy(model + (size_t)y * 1024 * 4, over + (size_t)y * 512 * 4, 512 * 4);
+            mt = resolve(&big);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            CHECK("wt 1024 >WT_PATCH_MAX fallback after queued patch preserves exact order + untouched rects", memcmp(gpu_fb, model, NPIX * 4) == 0);
+
+            // (d) 4 KB-misaligned texture sharing its first 16 KB host page with a neighbor.
+            tex_t mis = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7095, .pool = &bpool, .off = 0x501000, .mem = (uint8_t *)bmem + 0x501000};
+            mis.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 128, .height = 128, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&mis.d, &mis.L);
+            fill(&mis, mis.mem, 0x22);
+            mtl_tex_init(&mis); mtl_tex_cpu_written(&mis);
+            id<MTLTexture> mt_mis = resolve(&mis);
+            CHECK("wt misaligned initial upload succeeds", mt_mis != nil);
+            uint64_t reup_mis = g_pkg_reuploads;
+            uint8_t mis_p[4 * 4 * 4]; memset(mis_p, 0xCC, sizeof mis_p);
+            NVNcopyRegion rmis = {0, 0, 0, 4, 4, 1};
+            CHECK("wt misaligned edge-page patch staged", mtl_tex_write_subregion(&mis, 0, 0, &rmis, mis_p, 16, sizeof mis_p, 1, 1, 4) == 1);
+            mt_mis = resolve(&mis);
+            CHECK("wt misaligned staged patch caused zero re-uploads", g_pkg_reuploads == reup_mis);
+            // Neighbor writes into [0x500000, 0x501000) in the same 16 KB host page -> safe re-upload preserves mis_p and refreshes edge snapshot.
+            dm_guest_write_prepare((uint8_t *)bmem + 0x500000, 64);
+            memset((uint8_t *)bmem + 0x500000, 0x42, 64);
+            mt_mis = resolve(&mis);
+            uint8_t mis_g[4 * 4 * 4] = {0};
+            gpu_read_region(mt_mis, 0, 0, 0, 0, 0, 4, 4, 1, 16, sizeof mis_g, mis_g);
+            CHECK("wt misaligned neighbor write preserves staged edge patch", memcmp(mis_g, mis_p, sizeof mis_p) == 0);
+            uint64_t reup_mis2 = g_pkg_reuploads;
+            dm_guest_write_prepare((uint8_t *)bmem + 0x500000, 64);
+            memset((uint8_t *)bmem + 0x500000, 0x43, 64);
+            resolve(&mis);
+            CHECK("wt misaligned subsequent neighbor write skipped by refreshed edge snapshot", g_pkg_reuploads == reup_mis2);
+
+            free(model); free(gpu_fb); free(cpu_fb); free(sm); free(lg); free(dr1); free(dr2); free(post); free(over);
+            mtl_tex_release(&big); mtl_tex_release(&mis);
+            mtl_alias_drop_pool(&bpool);
+            nvn_dirty_remove_range(bmem);
+            mtl_pool_del(bmem);
+            mtl_drain();
+            free(bmem);
+            CHECK("wt 1024 teardown released all RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
         }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);

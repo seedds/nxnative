@@ -1320,8 +1320,13 @@ HLE_FORCE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15Aud
     (void)buf; (void)size; (void)dev;
     return os_open(g, NULL, fmt, frames, dm_bigstack_caller(__builtin_return_address(0)));
 }
+// A started stream has room for its whole capacity: its event fires then too, not only as written blocks play. eFootball Kick-Off! waits on the event before its first write
+static void os_room(ostream *o) { aout *a = ao(o->key); if (a->event) notify_release(a); }
 HLE_FORCE("_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE", "start the stream's output", Result, h_os_Start, void *g) {
-    ostream *o = os_of(g); o->state = OS_STARTED; return au_start_at(o->key, dm_bigstack_caller(__builtin_return_address(0)));
+    ostream *o = os_of(g); o->state = OS_STARTED;
+    Result r = au_start_at(o->key, dm_bigstack_caller(__builtin_return_address(0)));
+    if (!r) os_room(o);
+    return r;
 }
 // Star Fox (Wwise 2024.1, main+0xbce9294) starts its main and passthrough streams together
 HLE_FORCE("_ZN2nn5audio18StartOutputStreamsEPKPNS0_16OutputStreamTypeEi", "start several streams' outputs", Result, h_os_StartN, void *const *gs, int n) {
@@ -1329,6 +1334,7 @@ HLE_FORCE("_ZN2nn5audio18StartOutputStreamsEPKPNS0_16OutputStreamTypeEi", "start
     for (int i = 0; i < n; i++) {
         ostream *o = os_of(gs[i]); o->state = OS_STARTED;
         Result r = au_start_at(o->key, lr); if (r) return r;
+        os_room(o);
     }
     return RES_OK;
 }

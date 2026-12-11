@@ -1,7 +1,8 @@
 // Front end keyboard (Mac front_mac.m) and controller button maps (Mac front_mac.m, iOS DmGamepad.m; pure C so t_input_map.c tests it without AppKit/UIKit or controllers,
 // and dm/mac/launcher.c validates saved choices with the same parser).
 //
-// DM_KEYMAP=<name>=<key code>,... moves a function to another macOS virtual key code (NSEvent.keyCode, decimal 0..127), or "none" to leave it unbound.
+// DM_KEYMAP=<name>=<key>,... moves a function to another key, by its macOS virtual key code (NSEvent.keyCode, decimal 0..127) or its name (im_key_names: space, j, up, f1,
+// kp5, any case; the US layout's places, as the codes are), or "none" to leave it unbound. A number is always a key code, so the digit keys (18..29) have no names.
 // Names match DM_KEYS (hle_hid.c): A..Down (16 buttons), LUp..LRight, RUp..RRight, SL, SR, Shake.
 // Modifier-only keycodes (54..63: Command, Shift, CapsLock, Option, Control, Function) are rejected because AppKit reports them via flagsChanged, not keyDown/keyUp.
 // One key holds one function: the function leaves its old key, and the target key's previous function is left unbound (so "A=40,B=38" swaps A and B).
@@ -56,6 +57,26 @@ static inline int im_pad_source(const char *s, size_t n) {
 // macOS virtual key codes 54..63 are modifier-only keys (RightCommand, Command, Shift, CapsLock, Option, Control, RightShift, RightOption, RightControl, Function).
 static inline int key_code_modifier(unsigned code) { return code >= 54u && code <= 63u; }
 
+// Key names for DM_KEYMAP (as PR #2781's controller mapping names them): macOS virtual key codes by their place on the US layout (Carbon kVK_*)
+static const struct { const char *name; uint8_t code; } im_key_names[] = {
+    {"a", 0}, {"b", 11}, {"c", 8}, {"d", 2}, {"e", 14}, {"f", 3}, {"g", 5}, {"h", 4}, {"i", 34}, {"j", 38}, {"k", 40}, {"l", 37}, {"m", 46},
+    {"n", 45}, {"o", 31}, {"p", 35}, {"q", 12}, {"r", 15}, {"s", 1}, {"t", 17}, {"u", 32}, {"v", 9}, {"w", 13}, {"x", 7}, {"y", 16}, {"z", 6},
+    {"minus", 27}, {"equal", 24}, {"lbracket", 33}, {"rbracket", 30}, {"semicolon", 41}, {"quote", 39}, {"backslash", 42},
+    {"comma", 43}, {"period", 47}, {"slash", 44}, {"grave", 50}, {"section", 10},
+    {"space", 49}, {"return", 36}, {"tab", 48}, {"delete", 51}, {"escape", 53}, {"left", 123}, {"right", 124}, {"down", 125}, {"up", 126},
+    {"lshift", 56}, {"rshift", 60}, {"lctrl", 59}, {"rctrl", 62}, {"lopt", 58}, {"ropt", 61},   // modifier keys: named, but refused as above
+    {"home", 115}, {"end", 119}, {"pageup", 116}, {"pagedown", 121}, {"fdelete", 117}, {"help", 114},
+    {"f1", 122}, {"f2", 120}, {"f3", 99}, {"f4", 118}, {"f5", 96}, {"f6", 97}, {"f7", 98}, {"f8", 100}, {"f9", 101}, {"f10", 109}, {"f11", 103}, {"f12", 111},
+    {"kp0", 82}, {"kp1", 83}, {"kp2", 84}, {"kp3", 85}, {"kp4", 86}, {"kp5", 87}, {"kp6", 88}, {"kp7", 89}, {"kp8", 91}, {"kp9", 92},
+    {"kpdot", 65}, {"kpstar", 67}, {"kpplus", 69}, {"kpclear", 71}, {"kpslash", 75}, {"kpenter", 76}, {"kpminus", 78}, {"kpequal", 81},
+};
+
+static inline int im_key_name(const char *v, size_t n) {   // a key's code by its name (any case), -1 for none
+    for (size_t i = 0; i < sizeof im_key_names / sizeof *im_key_names; i++)
+        if (strlen(im_key_names[i].name) == n && !strncasecmp(v, im_key_names[i].name, n)) return im_key_names[i].code;
+    return -1;
+}
+
 static inline void key_map_default(key_map *m) {
     memset(m->fn, -1, sizeof m->fn);
     static const struct { uint8_t code; int8_t fn; } d[] = {
@@ -99,11 +120,17 @@ static inline int im_key_one(void *ctx, int f, const char *v, size_t n) {
         for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;
         return 1;
     }
-    if (!n || n > 3) return 0;
     unsigned code = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (v[i] < '0' || v[i] > '9') return 0;
-        code = code * 10u + (unsigned)(v[i] - '0');
+    if (n && v[0] >= '0' && v[0] <= '9') {   // a key code
+        if (n > 3) return 0;
+        for (size_t i = 0; i < n; i++) {
+            if (v[i] < '0' || v[i] > '9') return 0;
+            code = code * 10u + (unsigned)(v[i] - '0');
+        }
+    } else {
+        int c = im_key_name(v, n);
+        if (c < 0) return 0;
+        code = (unsigned)c;
     }
     if (code >= IM_KEYS || key_code_modifier(code)) return 0;
     for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;

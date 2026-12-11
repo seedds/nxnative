@@ -42,6 +42,20 @@ int main(void) {
     CHECK(key_map_fn(&k, 7) == 2 && key_map_fn(&k, 6) == 8 && key_map_fn(&k, 38) == 0 && key_map_fn(&k, 34) == 3, "valid entry applies, malformed entries change nothing");
     CHECK(key_map_parse(&k, "") == 0 && key_map_parse(&k, NULL) == 0 && key_map_parse(&k, "L=12,") == 0, "empty lists and trailing comma are accepted by parser");
 
+    // Key names (the US layout's places, any case) beside key codes; a number is always a key code, so the digit keys go by theirs
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "A=space,B=Return,X=f1,Y=kp5,ZR=up,ZL=lbracket,L=SLASH,R=fdelete") == 0 && key_map_fn(&k, 49) == 0 && key_map_fn(&k, 36) == 1 && key_map_fn(&k, 122) == 2
+          && key_map_fn(&k, 87) == 3 && key_map_fn(&k, 126) == 9 && key_map_fn(&k, 33) == 8 && key_map_fn(&k, 44) == 6 && key_map_fn(&k, 117) == 7, "keys by name");
+    CHECK(key_map_fn(&k, 38) == -1 && key_map_fn(&k, 32) == -1 && key_map_fn(&k, 123) == 12, "a function on a named key leaves its old key (J, U); Left keeps its own");
+    CHECK(key_map_parse(&k, "LUp=w,LLeft=a,LDown=s,LRight=d") == 0 && key_map_fn(&k, 13) == IM_LUP && key_map_fn(&k, 0) == IM_LLEFT && key_map_fn(&k, 1) == IM_LDOWN && key_map_fn(&k, 2) == IM_LRIGHT,
+          "letters by name");
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "A=b") == 0 && key_map_fn(&k, 11) == 0, "A=B in DM_KEYMAP is A on the B key");
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "A=1,B=29") == 0 && key_map_fn(&k, 1) == 0 && key_map_fn(&k, 29) == 1, "a number is a key code (1 is S, 29 is the 0 key), as before");
+    CHECK(key_map_parse(&k, "A=spacebar,B=f13,X=lshift,Y=lcmd,ZR=") == 5 && key_map_fn(&k, 1) == 0, "an unknown name, a modifier key's name and no key are malformed and change nothing");
+    CHECK(input_map_valid("A=space,LUp=w,RUp=up,Shake=kpenter", 0) && !input_map_valid("A=spacebar", 0) && !input_map_valid("A=lshift", 0), "launcher: named keys valid, an unknown or a modifier key's name not");
+
     // Per-physical-key state tracking and Shift+arrow camera handling
     key_map_default(&k);
     key_state st; key_state_clear(&st);
@@ -122,7 +136,7 @@ int main(void) {
     CHECK(!input_map_valid("A=128", 0) && !input_map_valid("A=abc", 0) && !input_map_valid("A=-1", 0) && !input_map_valid("A=+1", 0) && !input_map_valid("A= 40", 0) && !input_map_valid("A=", 0) && !input_map_valid("A", 0), "keymap: out-of-range, text, sign, space, empty value invalid");
     CHECK(!input_map_valid("A=LUp", 1) && !input_map_valid("Shake=B", 1) && !input_map_valid("SL=A", 1) && !input_map_valid("A=SR", 1) && !input_map_valid("A=Q", 1) && !input_map_valid("A=40", 1), "pad map: sticks, rail buttons, Shake, unknown names and key codes invalid");
     CHECK(!input_map_valid("A=GL", 1) && !input_map_valid("A=GR", 1) && !input_map_valid("GL=GR", 1) && !input_map_valid("GR=GL", 1) && !input_map_valid("GL=40", 1) && !input_map_valid("GL=LUp", 1), "pad map: GL/GR invalid as targets or with non-button values");
-    CHECK(!input_map_valid("A=B", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "the two maps are not interchangeable");
+    CHECK(!input_map_valid("A=ZL", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "the two maps are not interchangeable");
     CHECK(!input_map_valid("", 0) && !input_map_valid("", 1) && !input_map_valid(NULL, 0) && !input_map_valid(NULL, 1), "empty and NULL invalid");
     CHECK(!input_map_valid(",", 0) && !input_map_valid("A=40,,B=38", 0) && !input_map_valid(",A=40", 0), "empty entries invalid");
 

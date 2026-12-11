@@ -87,9 +87,12 @@ class Package:
             self._meta_reported = True
         return recs
 
-
-def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG')   # a JPEG's start of image, or PNG's signature
-
+def image(v):
+    return v is not None and (
+        v[:2] == b'\xff\xd8'
+        or v[:4] == b'\x89PNG'
+        or (v[:4] == b'RIFF' and v[8:12] == b'WEBP')
+    )  #Recognize JPEG, PNG, or WebP images by their file signatures.
 
 def nacp_like(v):
     if v is None or len(v) != NACP_SIZE or image(v):
@@ -512,9 +515,30 @@ def control(k, out, fallback=None, base=None, *, say=print):
     meta.update(k.meta(say=say))
     nacp_bytes = meta.get(T_NACP)
     icon = icon_of(meta) or (icon_of(base.meta(say=say)) if base is not None and base is not k else None)
+
+    # Convert WebP icons to JPEG while preserving their original dimensions.
+    # Pillow is optional; without it, the icon is skipped.
+    if icon and icon[:4] == b'RIFF' and icon[8:12] == b'WEBP':
+        try:
+            from PIL import Image
+        except ImportError:
+            say(f'{k.name}: WebP icon skipped (Pillow is not installed)')
+            icon = None
+        else:
+            with Image.open(io.BytesIO(icon)) as source:
+                rgba = source.convert('RGBA')
+                background = Image.new('RGB', rgba.size, (0, 0, 0))
+                background.paste(rgba, mask=rgba.getchannel('A'))
+
+                buffer = io.BytesIO()
+                background.save(buffer, format='JPEG', quality=95)
+                icon = buffer.getvalue()
+
     for name, data in (('control.nacp', nacp_bytes), ('icon.jpg', icon)):
-        if data: (out / name).write_bytes(data)
-        else: (out / name).unlink(missing_ok=True)
+        if data:
+            (out / name).write_bytes(data)
+        else:
+            (out / name).unlink(missing_ok=True)
 
 
 def romfs_of(k, base):   # the RomFS folder a version runs with: its own, or the base game's for an update without one

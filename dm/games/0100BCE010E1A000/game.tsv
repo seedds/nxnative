@@ -1,0 +1,34 @@
+# NAMCO MUSEUM ARCHIVES Vol 2 1.0.0 (v0), SDK 9.3.1.
+
+# ---- Identity ----
+title_id	0100BCE010E1A000
+program_id	0100BCE010E1A000
+
+# ---- App ----
+name	NAMCO MUSEUM ARCHIVES Vol 2
+ipa	NamcoMuseumArchivesVol2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=958c98ba802281e3b13e555071a03d83	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	alldata.bin
+zip_store	.bin:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	NAMCO MUSEUM ARCHIVES Vol 2 shaders

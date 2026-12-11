@@ -1102,6 +1102,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertNotNil(root);
     [root.view layoutIfNeeded];
     XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
+                  && dm_setting_live("DM_AUDIO_MUTE", NULL)
                   && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
                   && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
@@ -1169,6 +1170,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
     dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
     dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);
+    dm_setting_live("DM_AUDIO_MUTE", "1"); XCTAssertEqual(dm_audio_muted(), 1);
+    dm_setting_live("DM_AUDIO_MUTE", "0"); XCTAssertEqual(dm_audio_muted(), 0);
     dm_setting_live("DM_OPMODE", "1"); XCTAssertEqual(dm_opmode(), 1);
     dm_setting_live("DM_OPMODE", "0"); XCTAssertEqual(dm_opmode(), 0);
     dm_setting_live("DM_SHOW_FPS", "1");

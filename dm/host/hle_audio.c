@@ -39,7 +39,7 @@ typedef struct {
     uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
     size_t staged_pos, staged_size;    // Owned by the active consumer, like pos
     AudioUnit au;
-    int start_phase, reset_pending, mute;   // a reset during start/stop replaces the unit after the HAL call returns
+    int start_phase, reset_pending;         // a reset during start/stop replaces the unit after the HAL call returns
     int unit_lost;                          // a new unit (media services reset, route change) could not be made: the next route change tries again
     int closed;                             // Close returned while a start or stop was in flight: that worker frees the output
     _Atomic int hold_device;               // callbacks output silence while the silent sink owns the queue or the unit is stopping
@@ -69,6 +69,26 @@ static aout *g_aos[AOMAX];
 static pthread_mutex_t g_aos_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_suspended;
 static int g_paused;   // No device or silent sink may consume queued PCM.
+// Process-wide mute (DM_AUDIO_MUTE; live toggle via dm_audio_mute_set): -1 reads DM_AUDIO_MUTE lazily on first use
+// so callers that set the environment inside main (iOS launcher, unit tests) are seen, while au_render reads it lock-free.
+static _Atomic int g_muted = -1;
+static int audio_mute_init(void) {
+    const char *e = getenv("DM_AUDIO_MUTE");
+    int v = e && atoi(e) != 0;
+    int exp = -1;
+    if (atomic_compare_exchange_strong_explicit(&g_muted, &exp, v, memory_order_acq_rel, memory_order_acquire))
+        return v;
+    return exp;
+}
+int dm_audio_muted(void) {
+    int v = atomic_load_explicit(&g_muted, memory_order_acquire);
+    return v < 0 ? audio_mute_init() : v;
+}
+void dm_audio_mute_set(int on) {
+    int want = on ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g_muted, want, memory_order_acq_rel);
+    if (prev >= 0 ? prev != want : want) LOG("audio: %s", want ? "muted" : "unmuted");
+}
 static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p was not created by the host", g); return a; }
 // the call site as "module+offset"; "host" when the host itself calls (in-process audio renderer)
 static const char *site(void *lr, char *buf, size_t n) {
@@ -247,7 +267,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
     } else {
         pull_device(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
         atomic_store_explicit(&a->device_pulling, 0, memory_order_release);
-        if (a->mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
+        if (atomic_load_explicit(&g_muted, memory_order_relaxed) > 0) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
     return noErr;
 }
@@ -718,7 +738,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     }
     aout *a = calloc(1, sizeof *a);
     if (!a) return RES_FAIL;
-    const char *mute = getenv("DM_AUDIO_MUTE"); a->mute = mute && atoi(mute);
+    (void)dm_audio_muted();   // latch DM_AUDIO_MUTE off the real-time callback thread before starting any AudioUnit
     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;
     a->allow_early_release = source == AU_GUEST_AUDIO_OUT;

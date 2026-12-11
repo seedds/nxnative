@@ -33,6 +33,14 @@ def make_image(fmt, size=(264, 352), mode="RGB"):
 
 class TestNupWebP(unittest.TestCase):
 
+    def setUp(self):
+        if Image is None and self._testMethodName not in (
+            "test_image_detection",
+            "test_invalid_data_unchanged",
+            "test_webp_without_pillow",
+        ):
+            self.skipTest("Pillow is not installed")
+            
     def extract(self, data):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
@@ -89,7 +97,7 @@ class TestNupWebP(unittest.TestCase):
         import builtins
         from unittest.mock import patch
 
-        original = make_image("WEBP")
+        original = b"RIFF" + bytes(4) + b"WEBP" + b"VP8X"
         real_import = builtins.__import__
 
         def blocked_import(name, *args, **kwargs):

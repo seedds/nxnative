@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter), [Mute game audio](#mute-game-audio)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
@@ -129,6 +129,10 @@ iPhone and iPad. **Automatic**, the default, turns with the device as before: la
 ### Frame-rate counter
 
 Shows the frames per second at the top left.
+
+### Mute game audio
+
+iPhone and iPad. Off by default. Silences the game while it keeps running as before. The [in-game menu](#in-game-menu) turns it on and off while you play.
 
 ## Controls
 
@@ -340,7 +344,7 @@ Each time the game starts, with or without cloud saves, the save it starts from 
 
 On the iPhone and iPad the gear starts at the top centre of the touch controls. Tap it to open the menu or drag it within the safe area; dropping it near the top centre snaps it back to the default slot, and dropping it where it would overlap a touch control returns it to its previous position. The app remembers the position per game and temporarily uses the top centre if that spot would overlap a control in the current layout. [Menu button](#menu-button) controls its visibility, including when a controller is connected.
 
-The menu holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Tap** (no controls and every touch to the game, in handheld mode), **Touch controls** (**Size**, **Opacity**, **Swap A/B and X/Y**, **Left stick** / **D-pad** / **Right stick** / **L3 / R3** toggles, and **Reset** when changed; hidden in Tap or while a physical controller or keyboard is connected), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start (and **Reset to tested defaults** followed by **Play** clears touch-control customizations too); a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
+The menu holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation**, the **Frame-rate counter** and **Mute game audio**, then **Tap** (no controls and every touch to the game, in handheld mode), **Touch controls** (**Size**, **Opacity**, **Swap A/B and X/Y**, **Left stick** / **D-pad** / **Right stick** / **L3 / R3** toggles, and **Reset** when changed; hidden in Tap or while a physical controller or keyboard is connected), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start (and **Reset to tested defaults** followed by **Play** clears touch-control customizations too); a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
 Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
 
@@ -375,6 +379,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
+| Mute game audio (iPhone and iPad) | `DM_AUDIO_MUTE` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
 | Menu button (iPhone and iPad) | `DM_MENU_BUTTON` | `dim` (default), `fade` hidden until a touch, `off` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |

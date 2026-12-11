@@ -750,7 +750,10 @@ def decompress_nsz(nsp_dir, app, fam, keys, env, work=None):
             log = logs / f'nsz_{p.stem}.log'
             try:
                 # nsz 4.6.1 loads keys.txt beside argv[0] at import time; with argv[0] = 'nsz' that is cwd. That release has no --keys option.
-                (tmp / 'keys.txt').symlink_to(keys.resolve())
+                try: (tmp / 'keys.txt').symlink_to(keys.resolve())
+                except OSError:   # Windows without Developer Mode refuses symlinks (WinError 1314): a copy in the scratch folder, removed with it
+                    if os.name != 'nt': raise
+                    shutil.copyfile(keys, tmp / 'keys.txt')
                 run([*nsz, *keys_opt, '-D', '-o', tmp, nsz_source(p, tmp)], log, env=env, cwd=tmp)
                 if not (tmp / dst.name).is_file(): raise BuildError(f'nsz made no {dst.name} (full output: {log})')
                 swap_in(tmp / dst.name, dst)
@@ -1397,7 +1400,10 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             if p.name != 'game.tsv' and not keep(p): rmtree(p)
         for p in src:
             # Registered cuts stay the same file: patch_nso.py deduplicates real paths, so an external profile must not register copied claims for the same builds.
-            if shader_only and p.name == 'patches.py': (pdir / p.name).symlink_to(p.resolve())
+            if shader_only and p.name == 'patches.py':
+                try: (pdir / p.name).symlink_to(p.resolve())
+                except OSError:   # Windows without Developer Mode refuses symlinks (WinError 1314): no link; patch_nso.py still loads the repository's file
+                    if os.name != 'nt': raise
             else: shutil.copyfile(p, pdir / p.name)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None

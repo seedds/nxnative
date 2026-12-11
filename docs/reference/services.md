@@ -1672,6 +1672,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_net_loopback` verifies default values, byte and `int` round-trips, out-of-range and invalid-size `EINVAL`, and unknown-option `ENOPROTOOPT`.
 - **Found on:** Grounded (`01006F301AE9C000`, v1.13 / `v851968`, Unreal Engine 4; PR #3888, not yet in the games table).
 
+### `SO_NO_OFFLOAD` and `SO_NO_DDP` are accepted
+
+- **Symptom:** a mission never starts: the loading screen ("Initializing mission") stays for ever with its tips cycling, the game draws at its frame rate, memory stays flat, and the `Network` thread takes a whole core from the menus on (`threads up to frame …: top: 0x1020 'Network' … 999 ms/s`). No red line, no crash. `DM_HLECOUNT` shows `nn::socket::Socket` and `Bind` twice, `SetSockOpt` once and no other socket call.
+- **Cause:** CryNetwork's socket manager (`CSocketIOManagerSelect::Init`, Crysis 3 Remastered `main+0x1026560`) makes two UDP wake-up sockets, binds them (127.0.0.1 from port 0x401 up, then any address) and sets `SOL_SOCKET` option 0x4000 on both; when a call fails it returns false and the engine runs on a null manager, whose `CreateDatagramSocket` returns no socket (`main+0x101ca90`: `str xzr, [x8]; ret`) and whose poll returns at once (the spinning thread). Every game start then fails in `CNetNub::Init` → `CNetwork::CreateNub("<local>:64087")` → `CActionGame::Init` (`GameWarning("Failed initializing game")`), and the front end keeps its loading screen. Horizon's sockets are FreeBSD's, where 0x4000 is `SO_NO_OFFLOAD` and 0x8000 `SO_NO_DDP`: plain `so_options` bits any socket takes. The offline service answered `ENOPROTOOPT` (42), and network mode's `net_option` `EOPNOTSUPP`, so `DM_NETWORK=lan` did not help.
+- **Fix:** both transports accept the two options and keep them per socket, and `GetSockOpt` reads the option's bit back as FreeBSD does (`hle_net.c` `dm_sk_setopt` / `dm_sk_getopt`, `hle_net_backend.c` `dm_net_sockopt`; macOS has neither option, so nothing goes to the host socket).
+- **Check:** `t_net_loopback` (offline) and `t_net` (network mode) set, read back and clear them. Found with `DM_PROBE` on the engine's warning function (`main+0x690bd0`, the format string in x0), which is a live engine log in a release build that writes none.
+- **Found on:** Crysis 3 Remastered (`0100CD3010AE2000`, 1.3.0, Saber's CryEngine port, SDK 10.8; provisional profile): with the fix `map Tutorial nb` loads the level and the game plays at 30 fps. Crysis 2 Remastered (`0100582010AE0000`) has the same manager.
+
 ### LAN rooms across nxnative devices
 
 - **Symptom:** a game can exchange UDP packets with itself and still see an empty LAN lobby on another device.

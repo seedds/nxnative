@@ -124,6 +124,13 @@ int main(void) {
     uint16_t badsz = 1; assert(h_nsk_SetSockOpt(reused, 0, 11, &badsz, sizeof badsz) == -1 && h_sk_GetLastError() == SK_EINVAL);
     v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == 42);
     assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
+    // SO_NO_OFFLOAD (0x4000) and SO_NO_DDP (0x8000): FreeBSD's offload hints, which any socket takes and reads back as the option's bit
+    { int got = -1; unsigned gl = sizeof got;
+      assert(h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0);
+      v = 1; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x4000, &v, sizeof v) == 0 && h_nsk_SetSockOpt(reused, 0xffff, 0x8000, &v, sizeof v) == 0);
+      assert(h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0x4000 && h_nsk_GetSockOpt(reused, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000);
+      v = 0; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x4000, &v, sizeof v) == 0 && h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0);
+      v = 1; }
     assert(h_sk_Close(reused) == 0 && h_sk_Close(self) == 0 && h_sk_Close(event) == 0);
 
     // SO_REUSEADDR permits a wildcard/specific-address overlap. Delivery chooses the more specific local binding, not whichever fd was allocated first.

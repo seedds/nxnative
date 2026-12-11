@@ -63,6 +63,13 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([event(1, 100, 4)], declared=2)
 
+    def test_empty_input_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / 'empty.tsv'
+            p.write_text('')
+            with self.assertRaisesRegex(ValueError, 'Unrecognized trace header'):
+                analyze(p)
+
 
 if __name__ == '__main__':
     unittest.main()

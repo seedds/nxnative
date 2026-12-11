@@ -13,6 +13,8 @@ from pathlib import Path
 def analyze(path):
     raw = path.read_bytes()
     lines = raw.decode().splitlines()
+    if not lines:
+        raise ValueError('Unrecognized trace header')
     header = re.fullmatch(
         r'# fence_trace_v1 CPU=CLOCK_UPTIME_RAW_ns; cutoff=(\d+) first=(\d+) last=(\d+) records=(\d+) dropped=(\d+); cutoff is NOT completion, missing joins remain unknown',
         lines[0],

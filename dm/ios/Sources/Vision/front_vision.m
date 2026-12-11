@@ -48,7 +48,7 @@ const char *front_ios_device_check(void);
 bool front_ios_hud_enabled_from_saved_choice(void);
 bool dm_show_launcher(void *view_controller, void (*done)(void));
 void dm_prewarm_upload_schedule(void);
-extern void vision_present_mirror(void *texture);   // EngineBridge.swift
+extern void vision_present_mirror(void *texture, void *event, uint64_t value);   // EngineBridge.swift
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
 
 int dm_thermal_now(void);

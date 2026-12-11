@@ -1,35 +1,46 @@
 // The curved picture, drawn inside the Play window: a RealityKit mesh (curve_geom.c) textured with the frames the game presents (VisionMirror).
 // It is part of the window's content, so it moves, resizes and closes with the window. Nothing is anchored to the room or the head.
-// The mesh centre sits on the window plane and the edges come forward, at most CurvedScreen.depthBudget in front of it.
+// The mesh sits at the back of the window's content, on the glass, and its edges come forward by at most PlayLayout.sceneDepth (less a few
+// millimetres for the touch slab). The window's content has that one depth flat and curved alike, so nothing of the curve is outside the
+// window's bounds and turning it on changes nothing about the scene.
 import RealityKit
 import SwiftUI
 
 struct CurvedScreen: View {
     let model: PlayerModel
-    // How far the edges stand in front of the window plane, in points, for the tray's clearance (PlayWindow).
-    @Binding var edgeDepth: CGFloat
     @Environment(\.physicalMetrics) private var metrics
     @State private var screen = CurvedScreenEntity()
 
-    // How far in front of the window plane the edges may come, in points. Window content may stand forward of the glass; this keeps the
-    // strongest wrap of a wide window within reach of a seated person's arm and clear of the window's own controls.
-    static let depthBudget: CGFloat = 360
+    // The most the edges may come forward, in points: the depth of the window's content.
+    static let maxDepth: CGFloat = PlayLayout.sceneDepth
+
+    // The depth the curve may use: what the window proposes, never more than maxDepth. Not a number or negative counts as none (the picture
+    // stays flat).
+    static func depthBudget(proposed: CGFloat) -> CGFloat {
+        guard proposed.isFinite, proposed > 0 else { return 0 }
+        return min(proposed, maxDepth)
+    }
 
     var body: some View {
         GeometryReader3D { proxy in
-            // Read here, in the body, so a change to any of them runs the update below.
+            // Read here, in the body, so a change to any of them runs the update below. proxy.size.depth is the window's depth proposal.
+            let budget = Self.depthBudget(proposed: proxy.size.depth)
             let size = CurvedScreenEntity.Size(
                 windowWidth: Float(metrics.convert(proxy.size.width, to: .meters)),
                 windowHeight: Float(metrics.convert(proxy.size.height, to: .meters)),
-                depth: Float(metrics.convert(Self.depthBudget, to: .meters)))
+                depth: Float(metrics.convert(budget, to: .meters)))
             let frame = proxy.frame(in: .local)
             let aspect = Float(model.pictureAspect), amount = Float(model.curveAmount), generation = model.frameGeneration
             RealityView { content in
                 content.add(screen.root)
+                screen.updates = content.subscribe(to: SceneEvents.Update.self) { _ in
+                    MainActor.assumeIsolated { screen.sceneUpdated() }
+                }
             } update: { content in
                 // The mesh centre goes on the window plane: the back of this view's depth, centred in its width and height.
                 let bounds = content.convert(frame, from: .local, to: .scene)
-                screen.root.position = SIMD3(bounds.center.x, bounds.center.y, bounds.min.z)
+                screen.root.position = SIMD3(bounds.center.x, bounds.center.y, bounds.min.z + CurvedScreenEntity.slab)
+                screen.noteBounds(bounds)
                 screen.update(size: size, aspect: aspect, amount: amount, frameGeneration: generation)
             }
             .gesture(
@@ -41,15 +52,11 @@ struct CurvedScreen: View {
             .accessibilityElement()
             .accessibilityIdentifier("play.curved")
             .accessibilityValue(String(format: "%.3f", screen.appliedAmount))
+            .onChange(of: proxy.size.depth, initial: true) { _, depth in
+                Engine.log(String(format: "curved: the window proposes %.0f pt of depth, the curve may use %.0f", depth, budget))
+            }
         }
-        .frame(depth: Self.depthBudget, alignment: .back)
-        .onChange(of: screen.edgeDepthMetres, initial: true) { _, metres in
-            edgeDepth = metrics.convert(CGFloat(metres), from: .meters)
-        }
-        .onDisappear {
-            screen.liftTouches()
-            edgeDepth = 0
-        }
+        .onDisappear { screen.liftTouches() }
     }
 }
 
@@ -75,6 +82,25 @@ final class CurvedScreenEntity {
     @ObservationIgnored private var heightMM: Float = 0
     @ObservationIgnored private var radiusMM: Float = 0
     @ObservationIgnored private var slots: [SpatialEventCollection.Event.ID: UInt32] = [:]
+    @ObservationIgnored var updates: EventSubscription?
+
+    // The thickness of the touch slab behind the surface, in metres. The mesh root stands this far in front of the glass so the slab's back face
+    // is on the glass and nothing of the curve is behind it; the mesh's own depth budget is the window's depth less this.
+    static let slab: Float = 0.004
+
+    // Where frames come from and where they go: the engine and the shared mirror in the app, stand-ins in the tests.
+    @ObservationIgnored var frameProvider: () -> (width: Int, height: Int, hdr: Bool)? = { Engine.frame() }
+    @ObservationIgnored var mirror: VisionMirror = .shared
+
+    // A texture queue is made only after RealityKit has run a few scene updates with this entity in the scene (sceneUpdated). A queue made in the
+    // same pass that adds the entity (a new curved screen: curve turned on, or on again while Settings had the game paused) was never handed a
+    // drawable on the headset (Timeout reached while waiting for next drawable, for a second, until a second queue made later worked at once), so
+    // the curve stayed black for that second.
+    enum TextureState: Equatable { case none, waiting(updates: Int), ready }
+    @ObservationIgnored private(set) var textureState = TextureState.none
+    @ObservationIgnored private var wanted: (width: Int, height: Int, hdr: Bool)?
+    static let updatesBeforeQueue = 5
+    @ObservationIgnored private var lastBounds = ""
 
     init() {
         root.name = "curved"
@@ -89,10 +115,14 @@ final class CurvedScreenEntity {
         // The picture fits the window like the flat view does; the arc keeps that width.
         let width = min(size.windowWidth, size.windowHeight * a) * 1000
         let height = width / a
-        let fitted = min(max(amount, 0), dm_curve_amount_within(width, size.depth * 1000))
+        // The slider's whole range is used: 1 is the strongest wrap this window's depth allows, not a fixed angle that a shallow depth clips.
+        let usable = max(size.depth - Self.slab, 0)
+        let fitted = min(max(amount, 0), 1) * dm_curve_amount_within(width, usable * 1000)
         let radius = dm_curve_radius_for(width, fitted)
         let key = "\(width)-\(height)-\(radius)"
         if key != meshKey {
+            Engine.log(String(format: "curved: mesh %.0f x %.0f mm, curvature %.2f, edges %.0f mm forward",
+                              width, height, min(max(amount, 0), 1), dm_curve_depth_mm(width, radius)))
             meshKey = key
             widthMM = width
             heightMM = height
@@ -101,9 +131,9 @@ final class CurvedScreenEntity {
             edgeDepthMetres = dm_curve_depth_mm(width, radius) / 1000
             rebuildMesh()
         }
-        if let frame = Engine.frame() {
+        if let frame = frameProvider() {
             let tkey = "\(frame.width)x\(frame.height)-\(frame.hdr)-\(frameGeneration)"
-            if tkey != textureKey { rebuildTexture(frame, key: tkey) }
+            if tkey != textureKey { requestTexture(frame, key: tkey) }
         }
     }
 
@@ -135,30 +165,59 @@ final class CurvedScreenEntity {
             let mesh = try MeshResource.generate(from: [desc])
             if var model = picture.model { model.mesh = mesh; picture.model = model }
             else { picture.model = ModelComponent(mesh: mesh, materials: [UnlitMaterial(color: .black)]) }
-            // A slab a few millimetres deep behind the surface, so a pinch on any part of the picture lands on the entity.
+            // A slab a few millimetres deep behind the surface, so a pinch on any part of the picture lands on the entity. The root stands one slab
+            // in front of the glass, so the slab's back face is on the glass and nothing goes behind it, outside the window's bounds.
             var hull = positions
-            hull.append(contentsOf: positions.map { $0 - SIMD3<Float>(0, 0, 0.004) })
+            hull.append(contentsOf: positions.map { $0 - SIMD3<Float>(0, 0, Self.slab) })
             picture.components.set(CollisionComponent(shapes: [ShapeResource.generateConvex(from: hull)], isStatic: true))
         } catch {
             Engine.log("curved mesh: \(error.localizedDescription)")
         }
     }
 
-    private func rebuildTexture(_ frame: (width: Int, height: Int, hdr: Bool), key: String) {
+    // Asks for a texture queue for this frame format and size; it is made after a few scene updates (sceneUpdated).
+    private func requestTexture(_ frame: (width: Int, height: Int, hdr: Bool), key: String) {
+        mirror.clear()   // the old queue's texture is leaving the mesh
+        wanted = frame
+        textureKey = key
+        textureState = .waiting(updates: 0)
+    }
+
+    // Each RealityKit scene update (main thread).
+    func sceneUpdated() {
+        guard case .waiting(let n) = textureState, let frame = wanted else { return }
+        guard n + 1 >= Self.updatesBeforeQueue else { textureState = .waiting(updates: n + 1); return }
         let source: MTLPixelFormat = frame.hdr ? .rgba16Float : .bgra8Unorm
         do {
             let seed = try TextureResource(image: Self.black, options: .init(semantic: frame.hdr ? .hdrColor : .color, mipmapsMode: .none))
-            let queue = try TextureResource.DrawableQueue(.init(pixelFormat: VisionMirror.queueFormat(for: source), width: frame.width, height: frame.height,
-                                                                usage: [.shaderRead, .pixelFormatView], mipmapsMode: .none))
+            let queue = try TextureResource.DrawableQueue(VisionMirror.queueDescriptor(width: frame.width, height: frame.height, sourceFormat: source))
             seed.replace(withDrawables: queue)
             var material = UnlitMaterial(texture: seed)
             material.faceCulling = .none
             if var model = picture.model { model.materials = [material]; picture.model = model }
-            VisionMirror.shared.install(queue, width: frame.width, height: frame.height, sourceFormat: source)
-            textureKey = key
+            textureState = .ready
+            mirror.install(queue, width: frame.width, height: frame.height, sourceFormat: source) { [weak self] in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.replaceStuckQueue() } }
+            }
         } catch {
+            textureState = .none
             Engine.log("curved texture: \(error.localizedDescription)")
         }
+    }
+
+    // The mirror got no drawable for a second: make a new queue (and texture) and try again.
+    private func replaceStuckQueue() {
+        guard let frame = wanted else { return }
+        Engine.log("curved: the texture queue gave no drawable for a second; making a new one")
+        requestTexture(frame, key: textureKey)
+    }
+
+    // Logs the scene bounds the mesh was laid out in (metres, scene units) when they change: headset evidence of the window's depth, flat or curved.
+    func noteBounds(_ bounds: BoundingBox) {
+        let line = String(format: "%.3f x %.3f x %.3f m, back at z %.3f", bounds.extents.x, bounds.extents.y, bounds.extents.z, bounds.min.z)
+        guard line != lastBounds else { return }
+        lastBounds = line
+        Engine.log("curved: scene bounds " + line)
     }
 
     func touch(_ value: EntityTargetValue<SpatialEventCollection>) {

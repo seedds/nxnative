@@ -80,6 +80,10 @@ final class VisionShellUITests: XCTestCase {
         waitState("paused · pauses 1 · resumes 0 · touches 0 · curved")
         runButton.tap()
         waitState("running · pauses 1 · resumes 1 · touches 0 · curved")
+        // Frames reach the curved screen: the stub presents like the headset (2560x1440, an event after the frame) and shows the mirror's count.
+        let label = app.staticTexts["guest.state"]
+        let mirrored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", ".*mirrored [0-9]{2,}.*"), object: label)
+        XCTAssertEqual(XCTWaiter().wait(for: [mirrored], timeout: 10), .completed, "frames copied to the curve: \(label.label)")
         // Leave the harness flat for the next run.
         settingsButton.tap()
         XCTAssertTrue(curved.waitForExistence(timeout: 10))
@@ -104,5 +108,45 @@ final class VisionShellUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "the app survived the curve going on and off")
         runButton.tap()
         waitState("running · pauses 1 · resumes 1 · touches 0")
+    }
+
+    // 11 Dec 2026: with the curve already on at launch, the curved screen stayed black in about half of all starts (the headset showed the
+    // same): the mirror asked the DrawableQueue for a drawable before RealityKit had taken its texture in, and the queue then refused every
+    // frame. Start with the curve on several times; frames must reach it every time.
+    func testCurveOnAtLaunchShowsFrames() {
+        for start in 1...4 {
+            app.terminate()
+            app.launchArguments = ["-vision.curved", "YES", "-vision.curveAmount", start % 2 == 0 ? "1.0" : "0.15"]
+            app.launch()
+            let label = app.staticTexts["guest.state"]
+            XCTAssertTrue(label.waitForExistence(timeout: 15))
+            let mirrored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", ".*curved · mirrored [0-9]{2,}.*"), object: label)
+            XCTAssertEqual(XCTWaiter().wait(for: [mirrored], timeout: 10), .completed, "start \(start): frames copied to the curve: \(label.label)")
+        }
+    }
+
+    // The scene depth is one constant, flat or curved, at any curvature (turning the curve on used to add depth: the window jumped forward and its
+    // controls went on the headset), and the real tray is where it was: it never moves with the curvature.
+    func testSceneDepthAndTrayStayPutWhateverTheCurvature() {
+        func read(_ args: [String]) -> (depth: Int, tray: CGRect, label: String) {
+            app.terminate()
+            app.launchArguments = args
+            app.launch()
+            let size = app.staticTexts["play.size"]
+            XCTAssertTrue(size.waitForExistence(timeout: 15))
+            let tray = app.buttons["mode.settings"]
+            XCTAssertTrue(tray.waitForExistence(timeout: 15))
+            Thread.sleep(forTimeInterval: 3)   // the curve and its queue settle
+            let depth = Int(size.label.split(separator: "x").last!.trimmingCharacters(in: .whitespaces)) ?? -1
+            return (depth, tray.frame, size.label)
+        }
+        let flat = read(["--reset-settings"])
+        XCTAssertEqual(flat.depth, 80, "flat: the content is PlayLayout.sceneDepth deep (\(flat.label))")
+        for amount in ["0.0", "0.3", "1.0"] {
+            let curved = read(["-vision.curved", "YES", "-vision.curveAmount", amount])
+            XCTAssertEqual(curved.depth, flat.depth, "curved at \(amount): same depth as flat")
+            XCTAssertEqual(curved.tray.minX, flat.tray.minX, accuracy: 1, "tray x at \(amount)")
+            XCTAssertEqual(curved.tray.minY, flat.tray.minY, accuracy: 1, "tray y at \(amount)")
+        }
     }
 }

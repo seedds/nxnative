@@ -13,7 +13,7 @@ Pack with `--platform visionos`. The game is the same one the iPhone runs, in a 
 - **Play and Settings:** a tray on the left edge of the Play window. It shows two icons; look at it and it widens to show their names. The current one is highlighted.
 - **Settings** pauses the game and opens a Settings window in front of the Play window. Changes apply at once, so you can see them on the paused picture. **Run** (or **Play** in the tray, or closing the Settings window any other way) closes it and the game carries on.
 - **Dimming:** Off, Dim or Dark darkens the room around the windows. visionOS applies it while one of the game's windows is the one you are using.
-- **Curved screen** bends the picture inside the Play window, edges toward you, like a curved monitor. **Curvature** goes from gentle to the strongest wrap the window has room for (100 degrees, less for a very wide window, so the edges never come more than about 30 cm forward of the window). The curved picture moves, resizes and closes with the window. It is a copy of each frame, which costs a little latency; the flat window is the full-frame-rate path.
+- **Curved screen** bends the picture inside the Play window, edges toward you, like a curved monitor. **Curvature** goes from flat to a gentle wrap: the edges come forward about 6 cm at most, however wide the window (about 27 degrees edge to edge on a window of average size, more on a small one). The curved picture moves, resizes and closes with the window. It is a copy of each frame, which costs a little latency; the flat window is the full-frame-rate path.
 
 Gaze-and-pinch and a direct touch reach the game's touchscreen, on the flat or the curved picture. Action play stays on a Bluetooth controller. The iPhone's on-screen pad is not drawn.
 

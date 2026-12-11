@@ -46,20 +46,22 @@ struct PlayWindow: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
     @State private var shaper = WindowShaper()
-    @State private var curveEdgeDepth: CGFloat = 0
-
-    // The curved screen's edges stand in front of the window plane, and seen from in front they cover a strip just outside the window's
-    // left edge, where the tray sits. The tray moves out by that strip: roughly 0.6 of the edge depth for a viewer a metre or two away.
-    private var trayClearance: CGFloat { curvedShowing ? curveEdgeDepth * 0.6 + 12 : 0 }
-
+    @State private var contentSize = [0, 0, 0]
     private var curvedShowing: Bool { model.curved && model.gameRunning }
 
     var body: some View {
         ZStack {
             GameHostView { shaper.scene = $0 }
             if curvedShowing {
-                CurvedScreen(model: model, edgeDepth: $curveEdgeDepth)
+                CurvedScreen(model: model)
             }
+        }
+        // One depth for the window's content whatever the mode: turning the curve on must not change the scene's bounds (the window may move,
+        // the controls may go, when content depth changes). Content is at the back, on the glass, and comes forward at most this far.
+        .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+        .onGeometryChange3D(for: [Int].self, of: { [Int($0.size.width), Int($0.size.height), Int($0.size.depth)] }) { size in
+            contentSize = size
+            Engine.log("play window: content \(size[0]) x \(size[1]) pt, \(size[2]) pt deep, \(curvedShowing ? "curved" : "flat")")
         }
         .background(curvedShowing ? Color.clear : Color.black)
         #if VISION_SHELL
@@ -69,12 +71,18 @@ struct PlayWindow: View {
         .safeAreaInset(edge: .bottom) {
             if model.gameRunning { ModeOrnament(model: model, idPrefix: "inwindow.").padding(12) }
         }
+        // The laid-out size of the content, for the UI test: the depth must be PlayLayout.sceneDepth flat and curved.
+        .overlay(alignment: .topTrailing) {
+            Text("size \(contentSize[0]) x \(contentSize[1]) x \(contentSize[2])").font(.caption2).opacity(0.7).padding(6)
+                .accessibilityIdentifier("play.size")
+        }
         #endif
         .ornament(visibility: model.gameRunning ? .visible : .hidden, attachmentAnchor: .scene(.leading), contentAlignment: .trailing) {
-            ModeOrnament(model: model).padding(.trailing, trayClearance)
+            ModeOrnament(model: model).padding(.trailing, PlayLayout.trayGap)
         }
         .preferredSurroundingsEffect(model.dimming.effect)
         .onChange(of: curvedShowing, initial: true) { _, on in Engine.showCurved(on) }
+        .onChange(of: (model.curveAmount * 100).rounded()) { _, percent in Engine.log("curved: curvature \(Int(percent)) %") }
         .onChange(of: model.pictureAspect) { _, aspect in shaper.shape(aspect: aspect) }
         .onChange(of: scenePhase) { _, phase in
             Engine.log("play window: \(phase)")

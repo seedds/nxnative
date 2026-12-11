@@ -6,6 +6,7 @@ import UIKit
 struct SettingsView: View {
     @Bindable var model: PlayerModel
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -57,6 +58,7 @@ struct SettingsView: View {
         .padding(28)
         .frame(width: 460, height: 520)
         .preferredSurroundingsEffect(model.dimming.effect)   // the effect follows the active scene, so both windows ask for it
+        .onChange(of: scenePhase) { _, phase in Engine.log("settings window: \(phase)") }
         .onAppear {
             Engine.log("settings: window appeared")
             model.settingsOpened()

@@ -74,3 +74,14 @@ private struct ModeButton: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
+
+// Fixed measurements of the Play window, in points. None of them depends on the curve, the curvature or the mode.
+enum PlayLayout {
+    // The depth of the Play window's content, flat and curved alike (DmVisionApp.swift PlayWindow). The curved screen's edges come forward by at
+    // most this much, so the window's bounds never change when the curve turns on or the curvature moves, and nothing stands outside them.
+    // 80 pt is about 6 cm (1 m is about 1360 pt): a gentle wrap at full curvature: 27 degrees from edge to edge on a window 1280 pt wide, 54 degrees on one 640 pt wide.
+    static let sceneDepth: CGFloat = 80
+    // The space between the tray and the window's left edge. The curved screen's forward edge, seen from a metre or two away, appears a little
+    // outside the window's edge; this keeps it off the tray. Constant, so the tray never moves with the curvature.
+    static let trayGap: CGFloat = 32
+}

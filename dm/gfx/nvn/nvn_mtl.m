@@ -57,6 +57,8 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "present_mirror.h"
 // Mac and iOS never register this, so a present there does not take the branch. The visionOS front sets it only while the curved mesh is showing.
 static dm_present_mirror_fn g_present_mirror;
+static id<MTLSharedEvent> g_mirror_ev;   // present_now signals it after each present while the hook is set (present_mirror.h)
+static uint64_t g_mirror_seq;            // present thread only
 void dm_present_mirror_set(dm_present_mirror_fn fn) { g_present_mirror = fn; }
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
@@ -31740,6 +31742,12 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     [q commit:buffers count:1 options:o];
     pthread_mutex_unlock(&g_res_commit_mu);
     g_pq_used_q4 = !on_pq;
+    // The mirror's copy runs on its own queue: it waits for this signal, after the render into dr.texture just committed (present_mirror.h)
+    dm_present_mirror_fn mirror = g_present_mirror; uint64_t mirror_v = 0;
+    if (mirror) {
+        if (!g_mirror_ev) g_mirror_ev = [g_dev newSharedEvent];
+        if (g_mirror_ev) { mirror_v = ++g_mirror_seq; [q signalEvent:g_mirror_ev value:mirror_v]; }
+    }
     if (target_ts > 0 && !g_fg_owing) {
         static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
         static uint64_t lead_n;
@@ -31810,7 +31818,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     (void)frame;
     // After a successful present only. A format mismatch returned above and must not be copied. The texture stays valid for this call; the hook retains it if it keeps the frame.
-    if (g_present_mirror && dr.texture) g_present_mirror((__bridge void *)dr.texture);
+    if (mirror && mirror_v && dr.texture) mirror((__bridge void *)dr.texture, (__bridge void *)g_mirror_ev, mirror_v);
     return 1;
 }
 // ---------- Present thread ----------

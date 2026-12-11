@@ -10,6 +10,7 @@
 static uint64_t test_now = 10000000000ull;
 static unsigned test_waits, test_spurious;
 static int test_silent;
+static uint64_t test_tick_delay;   // a callback the system moved: its tick comes this long after the wait began (0: 2 ms, as the others)
 static int test_clock_gettime(clockid_t clock, struct timespec *t) {
     (void)clock;
     *t = (struct timespec){.tv_sec = test_now / 1000000000ull, .tv_nsec = test_now % 1000000000ull};
@@ -44,9 +45,9 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     if (cond != &g_link_cv || mutex != &g_link_mu) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
     test_waits++;
     if (test_spurious) { test_spurious--; return 0; }
-    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec;
-    if (test_silent || test_now + 2000000ull >= end) { test_now = end; return ETIMEDOUT; }
-    test_now += 2000000ull; g_link_tick_n++;
+    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_tick_delay ? test_tick_delay : 2000000ull;
+    if (test_silent || test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
+    test_now += delay; g_link_tick_n++;
     return 0;
 }
 // Ticks per wait over 50 waits of the given kind (frames that take no time: each wait is the whole frame)
@@ -252,6 +253,24 @@ int main(int argc, char **argv) { @autoreleasepool {
     atomic_store(&g_fs_k, 2);
     acquire_ticks(120, 0, 1, 2, "120 fps: hold 2 is two ticks");
     CHECK(nvn_fps_high_now() == 60, "120 fps: hold 2 sets a target of 60, so the game's step doubles with the time on screen");
+    // 120 fps in a window: the system moves callbacks (the next one 17-29 ms after the previous one; docs/reference/frame-rate.md, "A callback the system
+    // moved was taken for a silent link at 120 fps"). The acquire waits for the moved callback: its fallback is for a link that has gone silent, two 60 Hz periods
+    // at the least, where a wait that gave up after two present periods (16.7 ms) took one for that and left the next acquire a tick behind. The wait is the real one
+    atomic_store(&g_fs_k, 1);
+    {
+        win_t w120 = {.interval = 2}; int idx; uint64_t tick, start; unsigned waits;
+        test_tick_delay = 25000000ull; tick = g_link_tick_n; start = test_now;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick + 1 && test_now - start == 25000000ull, "120 fps: a callback moved 25 ms is waited for, not taken for a silent link");
+        test_tick_delay = 0; tick = g_link_tick_n; waits = test_waits;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick + 1 && test_waits == waits + 1, "  the next acquire waits for the next tick as before");
+        test_silent = 1; tick = g_link_tick_n; start = test_now;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick && test_now - start == 33333332ull, "  a link silent for two 60 Hz periods is still given up");
+        test_silent = 0;
+    }
+    atomic_store(&g_fs_k, 2);
     atomic_store(&g_high_cap, 60); g_link_mode = 1;
     acquire_ticks(120, 0, 1, 1, "a screen below 120 Hz: hold 2 is one tick of a 60 Hz link");
     CHECK(nvn_game_fps() == 60, "a screen below 120 Hz configures a 60 Hz link");

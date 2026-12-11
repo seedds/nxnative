@@ -125,6 +125,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Chicory: A Colorful Tale](0100DEC01622A000/README.md) | `0100DEC01622A000` | 1.0.4 (Mac opening verified) | 13.3.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [CHRONO CROSS: THE RADICAL DREAMERS EDITION](0100AC20128AC000/README.md) | `0100AC20128AC000` | 1.0.3 (Mac) | 13.3.0 | Collection launcher, Chrono Cross remaster, Radical Dreamers | NVN | — |
 | [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 1.0.0 (base) | 9.3.1 | NintendoWare Bezel Engine 1.44.0 | NVN | — |
+| [Contra Anniversary Collection](0100DCA00DA7E000/README.md) | `0100DCA00DA7E000` | 1.1.1 (Mac played) | 6.5.0 | Retro game collection | NVN | — |
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN | [60 fps target](010070201D1BA000/README.md#frame-rate) |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN | — |
 | [Crash Team Racing Nitro-Fueled](0100F9F00C696000/README.md) | `0100F9F00C696000` | 1.0.15 (Mac tested) | 8.2.0 | Beenox's Alchemy engine, Havok, FMOD, Bink | NVN | [60 fps target](0100F9F00C696000/README.md#frame-rate) |

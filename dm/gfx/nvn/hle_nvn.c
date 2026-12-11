@@ -1220,6 +1220,10 @@ NVN(nvnQueueBuilderGetQueueMemorySize, size_t, const NVNqueueBuilder *b) {
     return (qb_size(o, QB_CMD) + qb_size(o, QB_COMP) + qb_size(o, QB_CTL) + 4095) & ~(size_t)4095;
 }
 NVN(nvnQueueBuilderSetQueueMemory, void, NVNqueueBuilder *b, void *m, size_t n) { QB(b)->mem = m; QB(b)->mem_sz = n; }
+// What SetQueueMemory stored, as NVN1's driver reads it back (Wreckfest's sdk 12.3.9: GetMemorySize 0x472210 ldr w0, [x0, #0x24], a 32-bit size; GetMemory 0x472220 ldr x0, [x0, #0x30]).
+// Wreckfest calls GetMemorySize at start-up; unimplemented, it was a red line and returned nothing
+NVN_NOPROTO(nvnQueueBuilderGetMemorySize, int, const NVNqueueBuilder *b) { return (int)QB(b)->mem_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetMemory, void *, const NVNqueueBuilder *b) { return QB(b)->mem; }
 NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     NVNdevice *d = ((const queue_builder_t *)b)->dev;
     // NVN emits SET_WINDOW_ORIGIN / FLIP_Y into the queue's initial GPU state.

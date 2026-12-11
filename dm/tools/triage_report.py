@@ -163,7 +163,7 @@ def named_on_main(repo, main, since):
 
 
 def main_profiles(repo, main):
-    return {p.rsplit('/', 1)[-1].upper() for p in git(repo, 'ls-tree', '--name-only', main, 'dm/games/').stdout.split()}
+    return {m.group(1).upper() for p in git(repo, 'ls-tree', '-r', '--name-only', main, 'dm/games/').stdout.split() if (m := PROFILE.match(p))}
 
 
 def analyse_git(data, repo, main):

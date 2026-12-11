@@ -1,0 +1,40 @@
+# Rogue Legacy 2 for Switch, update 1.2.2 (v196608), Nintendo SDK 16.2.0.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01007DA0134C0000
+program_id	01007DA0134C0000
+
+# ---- App ----
+name	Rogue Legacy 2
+ipa	RogueLegacy2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.2.2	main=c942112a6f4abb395a76e36435400e38	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Music.bank
+zip_store	.assets:.bank:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity allocates in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room in the compact alias region for Unity's own reservations. See README.md.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# Unity selects NVN depth with near = 0 during startup.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Rogue Legacy 2 shaders

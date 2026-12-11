@@ -1,0 +1,37 @@
+# Game profile of Mario Kart 8 Deluxe (Switch 2, version 4.0.1 = v0 in the NUP, SDK 21.4.7 Ounce, NVN2).
+# Nintendo's sead / agl / gsys engine with NintendoWare (G3d, Ui2d, Vfx, Atk), Pia networking and nn::ndve movie upscaling.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0400152000022000
+program_id	0400152000022000
+
+# ---- App ----
+name	Mario Kart 8 Deluxe
+ipa	MarioKart8DeluxeSwitch2.ipa
+app_category	public.app-category.racing-games
+
+# ---- Versions ----
+# The NUP carries 4.0.1 in its base package (v0) and the Booster Course Pass licence add-on (0100152000023001, index 1).
+build	v0	4.0.1	main=870cbf290b308647cb615e9381c65fb1	subsdk1=fa59f52f77959b2180f495922e37533b	sdk=a7c2bf20edbf09bfbb4deee8913d7935
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 (NintendoSDK_movie) is not loaded: main takes nothing from it that the host does not supply.
+modules	main subsdk1 sdk
+romfs_marker	UI/cmn/movie/StaffCredits.mp4
+zip_store	.bfres:.bfstm:.bslnk:.mp4:.ptcl:.sarc:.szs:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (no virtual address memory); main requests an 8.82 GB heap inside the 9.00 GB heap region of the Switch 2's 9 GB application pool.
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+# 76,193 shaders (35,088 vertex, 41,042 pixel, 62 compute, 1 geometry), 40,178 variation pairs.
+shader_groups	/MapObj/=mapobj /Course/=course /Kart/=kart /UI/=ui /Audio/=audio /Driver/=driver /Ghost/=ghost /RaceCommon/=racecommon /Common/=common /Trophy/=trophy /DriverTex/=drivertex /UI3D/=ui3d /Data/=data /DriverAnim/=driveranim /AI/=ai
+shader_note	Mario Kart 8 Deluxe Switch 2 shaders

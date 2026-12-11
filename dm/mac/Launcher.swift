@@ -196,10 +196,10 @@ struct LauncherView: View {
                     .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .leading), removal: .move(edge: .leading)))
             }
         }
-        .ignoresSafeArea(edges: .top)
         .clipped()
-        .background(Surface.ground.ignoresSafeArea())
-        .frame(minWidth: 520, idealWidth: LauncherWindowLayout.width)
+        .frame(minWidth: LauncherWindowLayout.minWidth, idealWidth: LauncherWindowLayout.width, minHeight: LauncherWindowLayout.least)
+        .background(Surface.ground)
+        .ignoresSafeArea(edges: .top)
         .onChange(of: mainHeight, initial: true) {
             if mainHeight > 0 { fit(mainHeight) }
         }
@@ -227,12 +227,12 @@ struct LauncherView: View {
     }
 
     private var advancedPage: some View {
-        VStack(spacing: 0) {
+        ScrollView {
+            AdvancedSettingsContent(m: m)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .safeAreaInset(edge: .top, spacing: 0) {
             advancedBar
-            ScrollView {
-                AdvancedSettingsContent(m: m)
-            }
-            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -564,6 +564,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
     var play = false
     var content: CGFloat = 0   // the main page's height below the title bar
     var placed = false   // the window has its measured height and its place on the screen; until then it is transparent (place)
+    private var userResized = false   // true once the user or window manager resizes the window; fit() stops overriding height
+    private var programmaticResize = false
     private var dragged = false
     private var screenWork: DispatchWorkItem?
 
@@ -579,15 +581,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         app.addItem(.separator())
         app.addItem(withTitle: "Quit \(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.submenu = app; menu.addItem(item); NSApp.mainMenu = menu
-        // Fixed width and non-resizable so tiling window managers leave the settings panel floating; height fits the main page once and stays fixed when navigating into Advanced
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: LauncherWindowLayout.width, height: LauncherWindowLayout.minHeight),
-                         styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
-        w.title = name; w.isReleasedWhenClosed = false; w.delegate = self
-        w.backgroundColor = Surface.groundColor
-        w.titleVisibility = .hidden; w.titlebarAppearsTransparent = true
-        let bar = NSToolbar(identifier: "launcher")
-        bar.displayMode = .iconOnly; bar.allowsUserCustomization = false; bar.allowsDisplayModeCustomization = false
-        w.toolbar = bar; w.toolbarStyle = .unified; w.titlebarSeparatorStyle = .none
+        let w = LauncherWindowLayout.makeWindow(title: name)
+        w.delegate = self
         w.alphaValue = 0   // until place(): avoids showing at the placeholder height before the first layout pass
         window = w
         if let screen = w.screen ?? NSScreen.main {
@@ -595,7 +590,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         let barHeight = w.frame.height - w.contentLayoutRect.height
         let host = SettingsHost(rootView: LauncherView(m: model, bar: barHeight, done: { [weak self] in self?.finish($0) }, fit: { [weak self] in self?.fit($0) }))
-        host.sizingOptions = []
+        host.sizingOptions = [.minSize]
         w.contentView = host
         host.layoutSubtreeIfNeeded()
         // no activation and no ordering in front of another app's windows: LaunchServices activates an app opened from Finder or the Dock (applicationDidBecomeActive), open -g does not
@@ -608,6 +603,15 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return .terminateNow   // not terminateCancel, which a logout or restart takes as a refusal and stops
     }
     func windowWillClose(_ n: Notification) { finish(false) }
+    func windowDidResize(_ n: Notification) {
+        if placed && !programmaticResize { userResized = true }
+    }
+
+    private func setWindowFrame(_ w: NSWindow, _ frame: NSRect, animate: Bool) {
+        programmaticResize = true
+        defer { programmaticResize = false }
+        w.setFrame(frame, display: true, animate: animate)
+    }
 
     /// The window moved onto another display (a window manager moved it, or the player dragged it): clamp its height to that display's visible height minus margin.
     /// During a live mouse drag, wait via one cancellable work item until the button is released so setFrame never fights the window server or double-fires.
@@ -637,32 +641,38 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let wasDragged = dragged
         dragged = false
         let chrome = w.frame.height - w.contentLayoutRect.height
-        let target = max(content + chrome, LauncherWindowLayout.minHeight)
+        let target = userResized ? w.frame.height : max(content + chrome, LauncherWindowLayout.minHeight)
         let visible = screen.visibleFrame
+        let width = min(w.frame.width, max(LauncherWindowLayout.minWidth, visible.width))
         if wasDragged {
-            let next = LauncherWindowLayout.fitted(w.frame, height: target, visible: visible)
-            if abs(next.height - w.frame.height) > 0.5 || abs(next.maxY - w.frame.maxY) > 0.5 { w.setFrame(next, display: true) }
+            var next = LauncherWindowLayout.fitted(w.frame, height: target, visible: visible)
+            next.size.width = width
+            if abs(next.height - w.frame.height) > 0.5 || abs(next.maxY - w.frame.maxY) > 0.5 || abs(next.width - w.frame.width) > 0.5 {
+                setWindowFrame(w, next, animate: false)
+            }
         } else {
             // Moved by a window manager: refit to the destination display's height and centre it there
-            let probe = NSRect(x: w.frame.minX, y: visible.maxY - LauncherWindowLayout.margin(visible), width: w.frame.width, height: 1)
+            let probe = NSRect(x: w.frame.minX, y: visible.maxY - LauncherWindowLayout.margin(visible), width: width, height: 1)
             let h = LauncherWindowLayout.fitted(probe, height: target, visible: visible).height
-            w.setFrame(NSRect(x: w.frame.minX, y: w.frame.maxY - h, width: w.frame.width, height: h), display: true)
+            setWindowFrame(w, NSRect(x: w.frame.minX, y: w.frame.maxY - h, width: width, height: h), animate: false)
             w.center()
         }
     }
 
-    /// Main page content height (LauncherView.fit): fit once before place(), and adjust only if the main page itself grows/shrinks (e.g. toggling Microphone or Show at launch).
+    /// Main page content height (LauncherView.fit): fit once before place(), and adjust while the window has not been manually resized
+    /// if the main page itself grows/shrinks (e.g. toggling Microphone or Show at launch).
     func fit(_ height: CGFloat) {
         content = height
         guard let w = window, let screen = w.screen else { return }
+        if placed && userResized { return }
         let chrome = w.frame.height - w.contentLayoutRect.height
         let target = max(height + chrome, LauncherWindowLayout.minHeight)
         let next = LauncherWindowLayout.fitted(w.frame, height: target, visible: screen.visibleFrame)
         if !placed {
-            w.setFrame(next, display: true)
+            setWindowFrame(w, next, animate: false)
             place()
         } else if abs(next.height - w.frame.height) > 0.5 {
-            w.setFrame(next, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            setWindowFrame(w, next, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         }
     }
 
@@ -696,9 +706,26 @@ final class SettingsHost<Content: View>: NSHostingView<Content> {
 }
 
 enum LauncherWindowLayout {
+    static let minWidth: CGFloat = 520
     static let width: CGFloat = 560
-    static let minHeight: CGFloat = 640   // single comfortable height so the secondary Advanced list scrolls cleanly without resizing the window
-    static let least: CGFloat = 320       // a window dragged near the screen's bottom edge is never squashed below this
+    static let minHeight: CGFloat = 640   // initial comfortable height so the secondary Advanced list scrolls cleanly without resizing the window
+    static let least: CGFloat = 320       // minimum window height, and a window dragged near the screen's bottom edge is never squashed below this
+
+    /// Builds the launcher's NSWindow: resizable with .fullScreenNone so tiling window managers such as AeroSpace leave it floating (no AXFullScreenButton)
+    /// while keeping manual resizing and the green zoom button working.
+    static func makeWindow(title: String) -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: minHeight),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.collectionBehavior.insert(.fullScreenNone)
+        w.minSize = NSSize(width: minWidth, height: least)
+        w.title = title; w.isReleasedWhenClosed = false
+        w.backgroundColor = Surface.groundColor
+        w.titleVisibility = .hidden; w.titlebarAppearsTransparent = true
+        let bar = NSToolbar(identifier: "launcher")
+        bar.displayMode = .iconOnly; bar.allowsUserCustomization = false; bar.allowsDisplayModeCustomization = false
+        w.toolbar = bar; w.toolbarStyle = .unified; w.titlebarSeparatorStyle = .none
+        return w
+    }
 
     /// The room the window keeps to the screen's top and bottom edges: 64 pt on a 14-inch laptop's screen and larger, down to 20 pt on a 700 pt screen.
     static func margin(_ visible: NSRect) -> CGFloat { min(64, max(20, 20 + ((visible.height - 700) / 5.5).rounded())) }
@@ -763,6 +790,8 @@ public func dmMacRecordLaunchKeys() {
     var keys = settings.map(\.env).filter { getenv($0) != nil }
     if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
     if getenv("DM_USER") != nil && !keys.contains("DM_USER") { keys.append("DM_USER") }
+    if getenv("DM_KEYMAP") != nil && !keys.contains("DM_KEYMAP") { keys.append("DM_KEYMAP") }
+    if getenv("DM_PAD_MAP") != nil && !keys.contains("DM_PAD_MAP") { keys.append("DM_PAD_MAP") }
     setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
 }
 
@@ -792,4 +821,28 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
     model.apply(persist: true)
     return 1
+}
+
+/// The Mac launcher's `--update-prewarm` (launcher.c; docs/frontends.md): PrewarmManifestUpdate.update without the window, for a front end.
+/// One JSON line on stdout, {"result": "updated" | "up_to_date" | "not_found" | "failed" | "unavailable", "pipelines": N, "message": "..."}; exit 0 when the
+/// list is settled (updated, up to date, or none online), 1 when the update failed, 2 when the app has no prewarm list to update (PrewarmManifestUpdate.available).
+/// The update calls back on the main queue, so the main run loop turns until it has.
+@_cdecl("dm_prewarm_manifest_update_cli")
+public func dmPrewarmManifestUpdateCLI() -> Int32 {
+    func emit(_ fields: [String: Any]) {
+        if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), let line = String(data: data, encoding: .utf8) {
+            print(line)
+        }
+        fflush(stdout)
+    }
+    guard PrewarmManifestUpdate.available else { emit(["result": "unavailable"]); return 2 }
+    var outcome: PrewarmManifestUpdate.Result?
+    PrewarmManifestUpdate.update { outcome = $0 }
+    while outcome == nil { _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1)) }
+    switch outcome! {
+    case .updated(let n): emit(["result": "updated", "pipelines": n]); return 0
+    case .upToDate(let n): emit(["result": "up_to_date", "pipelines": n]); return 0
+    case .notFound: emit(["result": "not_found"]); return 0
+    case .failed(let message): emit(["result": "failed", "message": message]); return 1
+    }
 }

@@ -60,6 +60,10 @@ int main(void) { @autoreleasepool {
     CHECK("and its uniform buffer alone in the buffer list", sh_buf_list(all, &l) == 1 && l[0] == 0);
     NvShader *none = [NvShader new];
     CHECK("a shader with no binding has empty lists", sh_tex_list(none, &l) == 0 && sh_buf_list(none, &l) == 0 && none->lists_nb == 1);
+    NvShader *full = [NvShader new];
+    full->rf.nb = NVN_REFL_MAXB;
+    for (int i = 0; i < full->rf.nb; i++) full->rf.b[i].kind = NVN_RB_TEXU;
+    check_lists(full, "full reflection uses every byte in both lists");
     // What a list is for: with an inline update deferred, a buffer texture or image the shader picks on the GPU (a pool or a table of handles: TEXP, TEXH, IMGP) may be the
     // one updated, whatever is bound, so the draw conflicts (ubd_conflict_textures). A kind missing from the texture list never reached that test
     g_nubd = 1;

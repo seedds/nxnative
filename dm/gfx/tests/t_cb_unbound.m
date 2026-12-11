@@ -69,6 +69,14 @@ int main(void) { @autoreleasepool {
     CHECK(g_cb_miss_n == 4, "nothing is reported with both slots bound");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "third submission completed"); mtl_drain();
     CHECK(out[1] == 8, "control: the guarded read takes the bound slot's value");
+    out[1] = 0;
+    a->cb_ext[3] = 4; a->rf.b[1].fixw = 1;
+    S.ubo[5][3].size = 2 * page;   // the declared bank exceeds the pool, while all reads fit
+    mtl_sub_begin(); en = enc_c_begin(); args_dirty_all();
+    CHECK(encode_args((id<MTLCommandEncoder>)en, a, 5, 0), "a bank larger than its pool encodes when its read extent fits");
+    enc_c_pso(en, pa); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); enc_c_end(en);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "oversized bank submission completed"); mtl_drain();
+    CHECK(out[1] == 8 && g_cb_miss_n == 4, "the shader reads the allocation instead of the zero bank");
     // a slot the game bound empty itself (address 0, size 0; S.ubo_set keeps that a bind set it) is noted apart, without [RED]: it is not one of these cases, and the same slot never bound or unmapped is
     NvShader *c = shader(lib, @"fb", "7200000000000003_b"); out[3] = 0xdead0003u;
     mtl_sub_begin(); en = enc_c_begin(); args_dirty_all();

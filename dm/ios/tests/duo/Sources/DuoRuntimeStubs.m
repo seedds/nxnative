@@ -124,7 +124,10 @@ void mtl_present_edr(float potential, float live) { (void)potential; (void)live;
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}
+static int g_audio_muted;
 void dm_audio_suspend(int on) { (void)on; }
+void dm_audio_mute_set(int on) { g_audio_muted = on ? 1 : 0; }
+int dm_audio_muted(void) { return g_audio_muted; }
 void dm_audio_reset(void) {}
 void dm_audio_route_changed(void) {}
 int dm_audio_route(void) { return 2; }

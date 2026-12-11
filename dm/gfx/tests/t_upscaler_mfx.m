@@ -161,6 +161,13 @@ int main(void) { @autoreleasepool {
     { NvShader *two_tex = upscaler("4f41ccf24f163e0d_b"); two_tex->rf.nb = 3;
       two_tex->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 3};
       CHECK(!up_mfx_1tex_1img(two_tex, NULL, NULL), "a 2-texture shader (NDVE resampler 4f41ccf24f163e0d) fails the 1-texture 1-image check"); }
+    { NSMutableSet<NSString *> *saved = g_up_keys;
+      g_up_keys = nil;
+      CHECK(up_mfx_key_count() == DM_GAME_UPSCALER_N, "up_mfx_key_count matches DM_GAME_UPSCALER_N without runtime shader map");
+      g_up_keys = [NSMutableSet setWithObjects:@"aaaaaaaaaaaaaaaa", @"bbbbbbbbbbbbbbbb", nil];
+      if (DM_GAME_UPSCALER_N) [g_up_keys addObject:[[NSString alloc] initWithBytes:DM_GAME_UPSCALER_KEYS length:16 encoding:NSUTF8StringEncoding]];
+      CHECK(up_mfx_key_count() == DM_GAME_UPSCALER_N + 2, "up_mfx_key_count counts the union of compile-time and runtime shader-map keys");
+      g_up_keys = saved; }
     const char *up = getenv("DM_UPSCALER"); int on = up && !strcmp(up, "metalfx");
     tex_t in = texture(77, 960, 540, NVN_FORMAT_RGBA16F), out = texture(78, 1920, 1080, NVN_FORMAT_RGBA16F), same = texture(79, 960, 540, NVN_FORMAT_RGBA16F);
     out.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; same.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;

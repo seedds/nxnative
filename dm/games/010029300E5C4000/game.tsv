@@ -1,0 +1,37 @@
+# The Stanley Parable: Ultra Deluxe 1.10 (v458752), Unity 2019.4.33f1 IL2CPP, FMOD, Nintendo SDK 13.3.2, NVN 55.15.
+
+# ---- Identity ----
+title_id	010029300E5C4000
+program_id	010029300E5C4000
+
+# ---- App ----
+name	The Stanley Parable: Ultra Deluxe
+ipa	TheStanleyParableUltraDeluxe.ipa
+app_category	public.app-category.games
+# First-person camera uses the right stick.
+pad_layout	full
+
+# ---- Versions ----
+build	v458752	1.10	main=b115edf28dee2c46aa2d647a800aa65f	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/voice.default
+zip_store	.assets:.dat:.default:.mp4:.ps4:.resource:.ress:.switch:.xbox:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity makes address regions without setting a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unity selects near-zero depth. The offline pipeline bases use the matching vertex entry.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Stanley Parable: Ultra Deluxe shaders

@@ -1,0 +1,32 @@
+# Shadowrun: Dragonfall - Director's Cut 1.3.0, Unity 2020.3.25f1 IL2CPP, Nintendo SDK 13.3.2.
+
+title_id	01008310154C4000
+program_id	01008310154C4000
+name	Shadowrun: Dragonfall - Director's Cut
+ipa	ShadowrunDragonfallDirectorsCut.ipa
+app_category	public.app-category.games
+
+build	v196608	1.3.0	main=4e74d5280eb6cc5f659f9bddbd725144	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v196608
+shader_versions	v196608
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assetbundle:.assets:.bundle:.dat:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The 3.14 GiB StandardAllocator reservation leaves little room for Unity's later regions.
+stdalloc_cap	0x40000000
+
+# The game selects near-zero depth. Use the same mode for prebuilt pipelines.
+depth_mode	zero
+# The shared Unity matcher finds the frame-rate settings through the internal-call table.
+fps_target	60
+shader_groups	/Data/=data
+shader_note	Shadowrun: Dragonfall - Director's Cut shaders

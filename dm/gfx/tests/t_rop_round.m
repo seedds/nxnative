@@ -50,9 +50,10 @@ static void merged_case(NSString *source, prog_t *program, int on) {
         "{\n    main0_out out = {};\n    out.m_0 = float4(as_type<float>(0x3e858586u));\n    dm_blend0(out, dm_blend);\n    dm_merged_out r = {};\n    r.m_1 = out.m_0;\n    return r;\n}\n"];
     NSError *error = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:merged options:nil error:&error];
     CHECK(lib != nil); if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return; }
-    MTLFunctionConstantValues *mcv = [MTLFunctionConstantValues new]; BOOL no = NO;
-    [mcv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC];
-    id<MTLFunction> fn = fn_spec(lib, @"main_m", mcv, nil);   // as shader_load: a function with dm_blend_off is specialized with false
+    MTLFunctionConstantValues *mcv = [MTLFunctionConstantValues new]; uint32_t dyn = DMSH_BLEND_FC_DYNAMIC;
+    [mcv setConstantValue:&dyn type:MTLDataTypeUInt atIndex:DMSH_BLEND_ZERO_FC];
+    [mcv setConstantValue:&dyn type:MTLDataTypeUInt atIndex:DMSH_BLEND_ROUND_FC];
+    id<MTLFunction> fn = fn_spec(lib, @"main_m", mcv, nil);   // as shader_load: dynamic blend/ROP constants
     CHECK(fn != nil); if (!fn) return;
     static tex_t unused = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 98310}, target = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 98311};
     unused.d = (nvn_texdesc){.width = 8, .height = 1, .depth = 1, .samples = 1, .levels = 1, .target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F};
@@ -103,8 +104,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     NvProg *pr = [NvProg new];
     pr->sh[0] = [NvShader new]; pr->sh[0]->fn = [lib newFunctionWithName:@"vertex_main"]; pr->sh[0]->stage = 0; snprintf(pr->sh[0]->key, sizeof pr->sh[0]->key, "vrop_b");
     NvShader *ps = [NvShader new]; pr->sh[1] = ps;
-    MTLFunctionConstantValues *pcv = [MTLFunctionConstantValues new]; BOOL pno = NO;
-    [pcv setConstantValue:&pno type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC];
+    MTLFunctionConstantValues *pcv = [MTLFunctionConstantValues new]; uint32_t pdyn = DMSH_BLEND_FC_DYNAMIC;
+    [pcv setConstantValue:&pdyn type:MTLDataTypeUInt atIndex:DMSH_BLEND_ZERO_FC];
+    [pcv setConstantValue:&pdyn type:MTLDataTypeUInt atIndex:DMSH_BLEND_ROUND_FC];
     ps->fn = fn_spec(lib, @"main0", pcv, nil); ps->stage = 1; ps->has_bz = 1; snprintf(ps->key, sizeof ps->key, "prop_b");   // as shader_load
     CHECK(ps->fn != nil);
     static prog_t program; program.serial = 98300; serial_put(program.serial, pr);
@@ -191,25 +193,27 @@ int main(int argc, char **argv) { @autoreleasepool {
     S.color.logic_op = NVN_LOGIC_OP_COPY; S.color.blend_en = 0;
     static const uint8_t lmap[8] = {0xff, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};   // physical target 1 is output 2
     g_pass.cfmt[0] = 0; g_pass.cfmt[1] = MTLPixelFormatRGBA16Unorm; CHECK(rop_word(lmap) == (on ? (uint32_t)DMSH_ROUND_16 << (2 * DMSH_BLEND_ROUND_BITS) : 0u));
-    // pso_blend_live / pso_off must read k->cfmt (not g_pass.cfmt): a normalized target gets blend_live even if g_pass is float/empty, and RGBA16Float keeps FN_OFF_BLEND when hardware already does RTZ
+    // pso_off must read k->cfmt (not g_pass.cfmt) and specialize exact (dm_bz_fc, dm_rop_fc): a normalized target gets DMSH_ROUND_8, and RGBA16Float gets 0 when hardware already does RTZ
     {   memset(g_pass.cfmt, 0, sizeof g_pass.cfmt); g_pass.cfmt[0] = MTLPixelFormatRGBA32Float;
         pso_key k = {.cfmt = {MTLPixelFormatRGBA8Unorm}, .blend_en = 0, .chmask = 0xf};
-        CHECK(pso_blend_live(&k, ps, 0) == (on ? 1 : 0));
-        CHECK(pso_off(&k, ps, 0) == (on ? FN_OFF_BORDER : (FN_OFF_BORDER | FN_OFF_BLEND)));
+        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, on ? DMSH_ROUND_8 : 0u));
         pso_key kf = {.cfmt = {MTLPixelFormatRGBA16Float}, .blend_en = 0, .chmask = 0xf};
-        CHECK(pso_blend_live(&kf, ps, 0) == (on && f16 ? 1 : 0));
-        CHECK(pso_off(&kf, ps, 0) == (on && f16 ? FN_OFF_BORDER : (FN_OFF_BORDER | FN_OFF_BLEND)));
-        // Force FN_OFF_BLEND with rop_word = DMSH_ROUND_8 bound: dm_rop is compiled out, so Sonic Frontiers' 66.5/255 stores Apple's 67 instead of NVIDIA's 66
+        CHECK(pso_off(&kf, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, on && f16 ? DMSH_ROUND_F16 : 0u));
+        // Force bz=0, rop=0 with runtime rop_word = DMSH_ROUND_8 bound: dm_rop is compiled out, so Sonic Frontiers' 66.5/255 stores Apple's 67 instead of NVIDIA's 66
         MTLRenderPipelineDescriptor *d = pso_desc(&k, pr->sh[0], ps, nil, 0);
-        NSError *be = nil; id<MTLRenderPipelineState> off_ps = pso_build(d, FN_OFF_BORDER | FN_OFF_BLEND, &be);
-        CHECK(off_ps != nil);
-        if (off_ps) {
+        NSError *be = nil; id<MTLRenderPipelineState> off_ps = pso_build(d, fn_off_blend(FN_OFF_BORDER, 0, 0), &be);
+        // Specialize bz=0, rop=DMSH_ROUND_8 with runtime dm_blend zeroed: dm_rop_fc still rounds 66.5/255 to NVIDIA's 66 without reading dm_s.round
+        id<MTLRenderPipelineState> spec_ps = pso_build(d, fn_off_blend(FN_OFF_BORDER, 0, DMSH_ROUND_8), &be);
+        CHECK(off_ps != nil && spec_ps != nil);
+        if (off_ps && spec_ps) {
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:1 mipmapped:NO];
             td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
             id<MTLTexture> rt = [g_dev newTextureWithDescriptor:td];
-            uint32_t rw[2] = {0u, DMSH_ROUND_8}; id<MTLBuffer> bb = [g_dev newBufferWithBytes:rw length:16 options:MTLResourceStorageModeShared];
-            CHECK(rt != nil && bb != nil);
-            if (rt && bb) {
+            uint32_t rw[2] = {0u, DMSH_ROUND_8}, rw0[2] = {0u, 0u};
+            id<MTLBuffer> bb = [g_dev newBufferWithBytes:rw length:16 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bb0 = [g_dev newBufferWithBytes:rw0 length:16 options:MTLResourceStorageModeShared];
+            CHECK(rt != nil && bb != nil && bb0 != nil);
+            if (rt && bb && bb0) {
                 id<MTLCommandBuffer> cb = q_cb(); MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
                 rp.colorAttachments[0].texture = rt; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
@@ -220,6 +224,14 @@ int main(int argc, char **argv) { @autoreleasepool {
                 uint8_t raw[W * 4] = {0}; [rt getBytes:raw bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, 1) mipmapLevel:0];
                 int idx = -1; for (int x = 0; x < W; x++) if (v[x] == 0.260784327983856201171875f) { idx = x; break; }
                 CHECK(idx >= 0 && raw[idx * 4 + 3] == 67u);
+
+                cb = q_cb(); re = [cb renderCommandEncoderWithDescriptor:rp];
+                [re setRenderPipelineState:spec_ps]; [re setFragmentBuffer:bb0 offset:0 atIndex:DMSH_BLEND_BUFFER];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                CHECK(cb.status == MTLCommandBufferStatusCompleted);
+                memset(raw, 0, sizeof raw); [rt getBytes:raw bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, 1) mipmapLevel:0];
+                CHECK(idx >= 0 && raw[idx * 4 + 3] == 66u);
             }
         }
     }

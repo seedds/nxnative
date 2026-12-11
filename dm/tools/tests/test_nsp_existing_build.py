@@ -182,7 +182,7 @@ class ExistingBuild(unittest.TestCase):
         args = nsp.parse_args([str(self.build), '--platform', 'mac', '--no-heap-check'])
         seen_profile = {}
 
-        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional):
+        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional, **_kw):
             seen_profile['dir'] = g.dir
             seen_profile['name'] = g.get('name')
             seen_profile['provisional'] = provisional
@@ -198,6 +198,23 @@ class ExistingBuild(unittest.TestCase):
         self.assertEqual(seen_profile['name'], 'Hyrule Warriors: Age of Imprisonment')
         self.assertFalse(seen_profile['provisional'])
 
+    def test_existing_build_folder_reports_no_cleanable_build_in_game_event(self):
+        # An existing <id>_build folder is the user's game input: say_game must report build=None so a front end cannot delete it.
+        args = nsp.parse_args([str(self.build), '--platform', 'mac-app', '--no-heap-check'])
+        seen_builds = []
+
+        def fake_say_game(app, name, version, bundle_id, out, icon, build=None):
+            seen_builds.append(build)
+
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'check_metal'), \
+             mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}), \
+             mock.patch.object(nsp, 'say_game', side_effect=fake_say_game), \
+             mock.patch.object(nsp, 'rewrite', side_effect=RuntimeError('stop at rewrite')):
+            with self.assertRaisesRegex(RuntimeError, 'stop at rewrite'):
+                nsp.main(args)
+        self.assertEqual(seen_builds, [None])
+
     def test_provisional_local_profile_stays_provisional_and_skips_sibling_discovery(self):
         build = self.tmp / f'{UNKNOWN_TID:016X}_build'
         extracted(build, 0, UNKNOWN_TID, main_bid='22' * 16)
@@ -210,7 +227,7 @@ class ExistingBuild(unittest.TestCase):
         args = nsp.parse_args([str(build), '--platform', 'mac', '--no-heap-check'])
         seen = {}
 
-        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional):
+        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional, **_kw):
             seen['provisional'] = provisional
             seen['dir'] = g.dir
             return g
@@ -265,7 +282,7 @@ class ExistingBuild(unittest.TestCase):
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'check_prereqs'), \
              mock.patch.object(nsp, 'free_gb', return_value=100.0), \
              mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}), \
-             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov: g), \
+             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov, **_kw: g), \
              mock.patch.object(nsp, 'chain_header'), \
              mock.patch.object(nsp, 'build_vk_shaders', return_value=self.build / 'shader'), \
              mock.patch.object(nsp, 'run', side_effect=fake_run), \
@@ -281,7 +298,7 @@ class ExistingBuild(unittest.TestCase):
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), \
              mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}), \
-             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov: g), \
+             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov, **_kw: g), \
              mock.patch.object(nsp, 'chain_header'), \
              mock.patch.object(nsp, 'build_vk_shaders', return_value=self.build / 'shader'), \
              mock.patch.object(nsp, 'mac_host', return_value=(self.build / 'dmhost', self.build / 'font')), \

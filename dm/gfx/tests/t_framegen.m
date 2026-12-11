@@ -513,6 +513,73 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         CHECK("unsupported format: skips synthesis and logs RED_ONCE(188)", !g_snap[last_slot()].gen_ok && g_red_once[188] > red_before);
     }
+    // Periodic tilted stairs under camera rotation (#3904): 5-level pyramid (1024x576, 64 px/texel at top=4)
+    // with 84 px step period (< 128 px Nyquist of level 4) rotating ~30 px/frame near the sides.
+    // Box downsampling + integer-only coarsest search aliases the steps into multi-texel slides and stamps
+    // dark riser blocks onto bright treads (and vice versa); anti-aliased pyramid + half-texel top search stays clean.
+    {
+        enum { SW = 1024, SH = 576 };
+        g_test_layer.drawableSize = CGSizeMake(SW, SH);
+        mtl_present_screen(SW, SH); mtl_present_layer(SW, SH);
+        for (int i = 0; i < 4; i++) tick();
+        uint8_t *buf = malloc((size_t)SW * SH * 4);
+        double (^stair_luma)(int, int, double) = ^double(int x, int y, double ang) {
+            double cx = x - SW * 0.5, cy = y - SH * 0.5;
+            double ca = cos(ang), sa = sin(ang);
+            double u = cx * ca - cy * sa, v = cx * sa + cy * ca;
+            double phase = fmod(v + 8400.0, 84.0) / 84.0;
+            // Anti-aliased dark riser (0..0.32) and bright textured tread (0.32..1.0), plus fine stone texture
+            double base = (phase < 0.04) ? 0.78 - phase / 0.04 * 0.54
+                        : (phase < 0.30) ? 0.24
+                        : (phase < 0.34) ? 0.24 + (phase - 0.30) / 0.04 * 0.54 : 0.78;
+            double tex = 0.04 * sin(u * 0.09) * cos(v * 0.13) + 0.02 * sin(u * 0.31 + v * 0.27);
+            return fmin(fmax(base + tex, 0.0), 1.0);
+        };
+        double angs[3] = {0.10, 0.17, 0.24};
+        tex_t stex[3];
+        for (int i = 0; i < 3; i++) {
+            for (int y = 0; y < SH; y++) for (int x = 0; x < SW; x++) {
+                uint8_t v = (uint8_t)(stair_luma(x, y, angs[i]) * 255.0 + 0.5);
+                size_t o = 4 * ((size_t)y * SW + x);
+                buf[o] = v; buf[o + 1] = v; buf[o + 2] = v; buf[o + 3] = 255;
+            }
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:SW height:SH mipmapped:NO];
+            d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+            [mt replaceRegion:MTLRegionMake2D(0, 0, SW, SH) mipmapLevel:0 withBytes:buf bytesPerRow:SW * 4];
+            tex_t t = {.magic=MAGIC('T','E','X',0), .serial=98001 + (uint64_t)i};
+            t.d.width = SW; t.d.height = SH; t.d.depth = t.d.levels = t.d.samples = 1;
+            t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8;
+            serial_put(t.serial, mt); res_add(mt); res_commit();
+            stex[i] = t;
+        }
+        for (int i = 0; i < 3; i++) { present_enqueue(&stex[i], 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        int ks = last_slot();
+        CHECK("periodic stairs: generates 5-level frame", g_snap[ks].gen_ok && g_snap[ks].gen.width == SW);
+        if (g_snap[ks].gen_ok) {
+            size_t nb = (size_t)SW * SH * 4;
+            id<MTLBuffer> rb = readback_buffer(nb);
+            id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromTexture:g_snap[ks].gen sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(SW, SH, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:SW * 4 destinationBytesPerImage:nb];
+            [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const uint8_t *got = rb.contents;
+            double mid_ang = 0.5 * (angs[1] + angs[2]);
+            long bad = 0, tot = 0; double sum_err = 0;
+            // Interior ROI away from screen borders (where rotation exposes out-of-frame pixels)
+            for (int y = 96; y < SH - 96; y++) for (int x = 128; x < SW - 128; x++) {
+                double want = stair_luma(x, y, mid_ang);
+                double gval = got[4 * ((size_t)y * SW + x)] / 255.0;
+                double err = fabs(gval - want);
+                sum_err += err;
+                if (err > 0.25) bad++;   // riser/tread inversion block (>64/255 luma jump)
+                tot++;
+            }
+            double mean_err = sum_err / tot, bad_pct = 100.0 * bad / tot;
+            printf("periodic stairs: mean_err=%.4f, inverted_blocks(>0.25)=%.2f%%\n", mean_err, bad_pct);
+            CHECK("periodic stairs: no riser/tread aliasing blocks", mean_err < 0.05 && bad_pct < 3.0);
+        }
+        free(buf);
+    }
     present_drop_for_suspend(); mtl_drain();
     printf("frame generation: %d checks, %d failed\n", checks, failed);
     return failed != 0;

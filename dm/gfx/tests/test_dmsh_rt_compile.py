@@ -248,46 +248,98 @@ class RtCompile(unittest.TestCase):
             self.assertEqual(list((work / 'ios').glob('rt_library_b.*')), [])
 
     def test_build_hook_replaces_universal_product_and_keeps_ordinary_cache(self):
-        env = lift('owned_output', want={'1' * 16}, dmsh_rt_compile=rt)
-        self.assertTrue(env['owned_output']('1' * 16))
-        self.assertTrue(env['owned_output']('rt_library'))
-        self.assertFalse(env['owned_output']('2' * 16))
+        env = lift('owned_output', want={'1' * 16}, dmsh_rt_compile=rt,
+                   BUILD_RT=True, RT_KEYS={'3' * 16}, STAMP_BEFORE={'mac': 'same', 'ios': 'outdated'}, INPUTS='same')
+        self.assertTrue(env['owned_output']('mac', '1' * 16))
+        self.assertTrue(env['owned_output']('mac', 'rt_library'))
+        self.assertFalse(env['owned_output']('mac', '2' * 16))
+        env['BUILD_RT'] = False
+        self.assertFalse(env['owned_output']('mac', 'rt_library'))
+        self.assertTrue(env['owned_output']('ios', 'rt_library'))
         helper = SimpleNamespace(KEY=rt.KEY, cache_digest=Mock(return_value='digest'),
                                  build_library=Mock(side_effect=ValueError('bad RT module')))
-        env = lift('rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
+        env = lift('label_dir', 'stage_dir', 'rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
                    digests={}, rule_fps={}, cache_lookup=Mock(return_value=(False, 'miss')),
                    restore_cache=Mock(), output_of=Mock(), publish_cache=Mock(), commit=Mock(),
-                   w='/tmp', out='/tmp/out', IOSOUT=None, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
+                   w='/tmp', out='/tmp/out', IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
                    CHAIN='chain', MTL=SimpleNamespace(compile=Mock(), with_compiler=Mock()),
                    PRE_STATS=Counter(), os=__import__('os'), json=json, subprocess=subprocess)
         self.assertEqual(env['rt_finish'](self.plan), ('rt_library', 'RT failed', 'bad RT module', None))
+        self.assertNotIn('rt_library', env['digests'])
         env['publish_cache'].assert_not_called()
         env['commit'].assert_not_called()
         env['cache_lookup'].return_value = True, 'hit'
         env['restore_cache'].return_value = True
         env['output_of'].return_value = b'{"stage":"rt"}'
         self.assertEqual(env['rt_finish'](self.plan)[1], 'ok')
+        self.assertIn('rt_library', env['digests'])
         env['commit'].assert_called_once_with('rt_library')
 
-    def test_rt_only_selection_remains_partial_and_universal_input_is_not_filtered(self):
+    def test_partial_selection_builds_all_rt_modules_only_when_requested(self):
         tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
         start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and
                      any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets) and
                      isinstance(n.value, ast.Call) and getattr(n.value.func, 'id', '') == 'build_keys')
-        selection = ast.Module(body=tree.body[start:start + 3], type_ignores=[])
-        env: dict = dict(build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'})
+        selection = ast.Module(body=tree.body[start:start + 4], type_ignores=[])
+        seen = []
+        env = lift('plan_rt', build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'},
+                   dmsh_rt_build=SimpleNamespace(make_job=list),
+                   dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
+                   rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
         self.assertEqual(env['keys'], [])
         self.assertEqual(env['want'], {'b'})  # nonempty: output cleanup must preserve ordinary libraries
-        plan_statement = next(n for n in tree.body if isinstance(n, ast.Try) and
-                              any(isinstance(t, ast.Name) and t.id == 'RT_PLAN' for node in n.body
-                                  if isinstance(node, ast.Assign) for t in node.targets))
-        seen = []
-        env.update(dmsh_rt_build=SimpleNamespace(make_job=list),
-                   dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
-                   rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
-        exec(compile(ast.Module(body=[plan_statement], type_ignores=[]), 'dmsh_build.py', 'exec'), env)
+        plan, skip = env['plan_rt']()
+        self.assertIsNotNone(plan)
+        self.assertIsNone(skip)
         self.assertEqual(seen, [('a', b'a'), ('b', b'b')])
+        seen.clear()
+        env['want'] = {'raster'}
+        exec(compile(selection, 'dmsh_build.py', 'exec'), env)
+        self.assertEqual(env['keys'], ['raster'])
+        self.assertEqual(env['plan_rt'](), (None, None))
+        self.assertEqual(seen, [])
+
+    def test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested(self):
+        def make_plan_env(*, want, make_job, package_record=lambda key, rec: (key, rec)):
+            return lift('plan_rt', BUILD_RT=True, RT_KEYS={'a'}, want=want,
+                        rec_of=lambda key: ('rt_other.bin', key.encode()),
+                        dmsh_rt_compile=SimpleNamespace(package_record=package_record),
+                        dmsh_rt_build=SimpleNamespace(make_job=make_job), sys=sys)
+        env = make_plan_env(want=set(), make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
+        self.assertEqual(env['plan_rt'](), (None, 'unsupported executable entry kind'))
+        env = make_plan_env(want={'a'}, make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
+        with self.assertRaises(SystemExit):
+            env['plan_rt']()
+        env = make_plan_env(want=set(), make_job=list,
+                            package_record=Mock(side_effect=InvalidModule('corrupt RT package record')))
+        with self.assertRaises(SystemExit):
+            env['plan_rt']()
+        res = []
+        fenv = lift('finish_rt_step', RT_SKIP='unsupported executable entry kind', RT_PLAN=None, res=res,
+                    dmsh_rt_compile=rt, progress=Mock(), rt_finish=Mock(), want=set())
+        fenv['finish_rt_step']()
+        self.assertEqual(res, [('rt_library', 'RT failed', 'unsupported executable entry kind', None)])
+        fenv['rt_finish'].assert_not_called()
+        res = []
+        fenv = lift('finish_rt_step', RT_SKIP=None, RT_PLAN=self.plan, res=res, dmsh_rt_compile=rt,
+                    progress=Mock(), rt_finish=Mock(return_value=('rt_library', 'RT failed', 'compile failed', None)),
+                    want=set())
+        fenv['finish_rt_step']()
+        self.assertEqual(res, [('rt_library', 'RT failed', 'compile failed', None)])
+        with tempfile.TemporaryDirectory(prefix='dm-rt-fail-test-') as tmp:
+            out, work = Path(tmp) / 'out', Path(tmp) / 'work'
+            out.mkdir(); work.mkdir()
+            res = []
+            fenv = lift('finish_rt_step', RT_SKIP=None, RT_PLAN=self.plan, res=res, dmsh_rt_compile=rt,
+                        progress=Mock(), rt_finish=Mock(return_value=('rt_library', 'RT failed', 'compile failed', None)),
+                        want={'a'}, atomic_json=lambda p, obj: Path(p).write_text(json.dumps(obj)),
+                        out=str(out), w=str(work), PROGRESS=None, os=os, shutil=shutil, sys=sys)
+            with self.assertRaises(SystemExit):
+                fenv['finish_rt_step']()
+            self.assertFalse(work.exists())
+            self.assertEqual(json.loads((out / '_b_build.json').read_text()),
+                             [{'key': 'rt_library', 'st': 'RT failed', 'err': 'compile failed'}])
 
     def test_cache_requires_ios_rt_source_without_changing_ordinary_outputs(self):
         with tempfile.TemporaryDirectory(prefix='dm-rt-cache-test-') as tmp:
@@ -299,7 +351,7 @@ class RtCompile(unittest.TestCase):
                         (directory / (key + '_b' + ext)).write_text('test cache artifact')
                     if directory == out:
                         (directory / (key + '_b.metal')).write_text('test source artifact')
-            env = lift('cache_outputs', out=str(out), IOSOUT=str(ios), TARGETS={'mac', 'ios'},
+            env = lift('label_dir', 'stage_dir', 'cache_outputs', out=str(out), IOSOUT=str(ios), STAGE_DIR={}, TARGETS={'mac', 'ios'},
                        cache_path=lambda digest: digest, dmsh_rt_compile=rt, os=os)
             self.assertIsNotNone(env['cache_outputs']('a' * 16, 'digest'))
             self.assertIsNone(env['cache_outputs']('rt_library', 'digest'))
@@ -316,11 +368,12 @@ class RtCompile(unittest.TestCase):
                               keep: b'old unselected library', 'inputs.tsv': b'stamp'}, image)
             (out / 'rt_library_b.json').write_bytes(b'new catalog')
             store = SimpleNamespace(blob_ids=lambda prefix: {}, delete_prefix=Mock())
-            env = lift('owned_output', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
-                       label_dir=lambda label: str(out), STAGE='stage/test',
+            env = lift('owned_output', 'stage_dir', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
+                       BUILD_RT=True,
+                       label_dir=lambda label: str(out), STAGE='stage/test', STAGE_DIR={},
                        shader_lib=shader_lib, romfs=romfs, OLD_IMAGE={'mac': romfs.Path(image)},
                        OUT_KEY=re.compile(r'([0-9a-f]{16}|rt_library)_b'),
-                       dmsh_chain=SimpleNamespace(STAMP='inputs.tsv'), STAMP_BEFORE='same', INPUTS='same',
+                       dmsh_chain=SimpleNamespace(STAMP='inputs.tsv'), STAMP_BEFORE={'mac': 'same'}, INPUTS='same',
                        STORE=store, os=os, shutil=shutil)
             env['publish_library']('mac')
             published = {p.name: p.read_bytes() for p in romfs.Path(image).iterdir()}

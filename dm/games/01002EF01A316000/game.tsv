@@ -1,0 +1,33 @@
+# Brotato 1.1.15.4, Godot 3.6.1, Nintendo SDK 20.5.17.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01002EF01A316000
+program_id	01002EF01A316000
+
+# ---- App ----
+name	Brotato
+ipa	Brotato.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	1.1.15.4	main=eec753f1272fcae6d8c18faeb74c3929	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data.hvp
+zip_store	.hvp:.metallib
+
+# ---- Memory ----
+# No system resource in main.npdm. The guest uses the standard Switch application pool.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Brotato shaders

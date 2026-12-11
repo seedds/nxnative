@@ -7,6 +7,7 @@
 #   · capture folders (the Mac host's DM_GL_CAPTURE): <key>.vert / <key>.frag, what the game really compiled, for sources it puts together at run time.
 #   · loose source files: *.vert / *.frag, and *.glsl, whose name says nothing of its stage (Mega Man Legacy Collection's shaders/nx/*.glsl, read and compiled as they are).
 #     libGDX's *.vs / *.fs are read where the directory has a complete source of each stage (Slay the Spire).
+#   · GameMaker's Switch data files (game.win): the GLSL ES source pair stored in each SHDR record.
 # Per shader:
 #   · key = sha256(the source text up to its first NUL)[:16] (hex), as the host hashes the strings glShaderSource gets; the Metal function is gl_<key>_v or gl_<key>_f;
 #   · the stage: a capture's extension, an archive file's _vp / _fp; a string in main or a .glsl file says nothing of its stage, so it is translated as each stage that compiles (one of
@@ -25,12 +26,13 @@
 #   m:<name>=<id>:<offset>:<type>:<count>:<array stride>:<matrix stride>:<row major>  a named uniform block member (qualified with <block>. when instanced)
 #   t:<name>=<texture id>:<sampler id>:<type>[:<unit>[:<count>]]  a combined sampler (-1 for absent sampler ID or implicit unit; count is for arrays)
 #   o:<name>=<location>                          a fragment output, [[color(location)]]
+#   d:1                                        fragment depth is selected by Metal function constant 0
 # <TAB> where it came from
 # Usage: gl_shaders.py <input path>... <out dir> [--ios <dir>]   (input paths: the RomFS, the main NSO, capture folders)
 #        gl_shaders.py --capture-shader <vert|frag> <source file> <out dir>   (one Mac shader for the capture host)
 import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
-from romfs import os, open
+from romfs import mmap, os, open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
@@ -38,7 +40,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 
 VEC_TYPES = {'float', 'vec2', 'vec3', 'vec4', 'int', 'ivec2', 'ivec3', 'ivec4', 'uint', 'uvec2', 'uvec3', 'uvec4', 'bool',
              'mat2', 'mat3', 'mat4', 'mat2x3', 'mat2x4', 'mat3x2', 'mat3x4', 'mat4x2', 'mat4x3'}
-TABLE_ABI = '# GL shader ABI 3'   # sampler arrays extend the argument-buffer table
+TABLE_ABI = '# GL shader ABI 5'   # vertex shaders with clip distances take a mask in buffer 1
+DEPTH_OUTPUT = re.compile(r'\[\[depth\((any|greater|less)\)\]\]')
 
 def red(msg): sys.exit('[RED] ' + msg)
 
@@ -82,6 +85,45 @@ def paired_sources(folder, names):
     return found if len({stage for _, stage in found.values()}) == 2 else {}
 
 
+def gamemaker_sources(path):
+    """Yield the GLSL ES pair GameMaker's Switch runner compiles for each custom shader."""
+    try:
+        with open(os.path.join(os.path.dirname(path), 'options.ini'), 'rb') as options:
+            if b'[LLVM-Switch]' not in options.read(4096): return
+    except FileNotFoundError:
+        return
+    with open(path, 'rb') as f:
+        head = f.read(16)
+        if len(head) < 16 or head[:4] != b'FORM' or head[8:12] != b'GEN8': return
+        end = struct.unpack_from('<I', head, 4)[0] + 8
+        if end < 16 or end > f.seek(0, 2): return
+        with mmap.mmap(f.fileno(), end, access=mmap.ACCESS_READ) as data:
+            pos = 8
+            while pos + 8 <= end:
+                tag, size = struct.unpack_from('<4sI', data, pos)
+                start, stop = pos + 8, pos + 8 + size
+                if stop > end: return
+                if tag == b'SHDR': break
+                pos = stop
+            else:
+                return
+            if size < 4: return
+            count = struct.unpack_from('<I', data, start)[0]
+            table_end = start + 4 + 4 * count
+            if table_end > stop: return
+            for i in range(count):
+                record = struct.unpack_from('<I', data, start + 4 + 4 * i)[0]
+                if not table_end <= record <= stop - 16: continue
+                vert, frag = struct.unpack_from('<II', data, record + 8)
+                for offset, stage in ((vert, 'vert'), (frag, 'frag')):
+                    if not 12 <= offset < end: continue
+                    length = struct.unpack_from('<I', data, offset - 4)[0]
+                    stop_text = offset + length
+                    if stop_text >= end or data.find(b'\0', offset, stop_text + 1) != stop_text: continue
+                    source = data[offset:stop_text]
+                    if is_standalone_glsl(source): yield source, stage, i
+
+
 def sources(roots):
     """(source bytes, stage or None, where) for every shader in the input paths"""
     for r in roots:
@@ -102,6 +144,8 @@ def sources(roots):
                         if not nm.endswith('.shad'): continue
                         st = 'vert' if nm.endswith('_vp.shad') else 'frag' if nm.endswith('_fp.shad') else None
                         yield text_of(a.read(nm)), st, f'/{os.path.relpath(p, r)}:{nm}'
+                elif low == 'game.win':
+                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{os.path.relpath(p, r)}:SHDR#{i}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]
@@ -148,6 +192,29 @@ def own_name(t, decl, name, new, out=None):
     if not re.search(decl, t, flags=re.M): return t
     t = re.sub(decl, out or '', t, flags=re.M)
     return re.sub(rf'\b{name}\b', new, t)
+
+def add_glsl_declaration(t, declaration):
+    lines = t.splitlines(keepends=True)
+    at = 0
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#version', '#extension', '#line', '#pragma'))):
+        at += 1
+    lines.insert(at, declaration + '\n')
+    return ''.join(lines)
+
+
+# NVIDIA accepts desktop-style replication of a floating literal in GLSL ES, e.g. 0.0.rrrr.
+FLOAT_LITERAL_SWIZZLE = re.compile(
+    r'(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)\s*\.\s*(([xrs])\3{0,3})\b')
+
+
+def es_float_literal_swizzles(t):
+    def lower(match):
+        literal = match[1]
+        count = len(match[2])
+        return f'vec{count}({literal})' if count > 1 else f'({literal})'
+
+    return FLOAT_LITERAL_SWIZZLE.sub(lower, t)
+
 
 def empty_declarations(t):
     """t without empty declarations (`;`) at file scope: after a function body's `}`, doubled/repeated `;;`, or standalone `;` after directives."""
@@ -222,6 +289,13 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
     else:
         t = own_name(t, r'^[ \t]*in\s+vec4\s+gl_Color\s*;', 'gl_Color', 'dm_Color', 'in vec4 dm_Color;')
         t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FragColor\s*;', 'gl_FragColor', 'dm_FragColor', 'out vec4 dm_FragColor;')
+    if re.match(r'#version[ \t]+\d+[ \t]+es\b', t):
+        # Nintendo's GL driver also accepts the legacy output in ES 3 shaders that never declare it.
+        if stage == 'frag' and re.search(r'\bgl_FragColor\b', t):
+            t = rename_identifier(t, 'gl_FragColor', 'dm_FragColor', renamed)
+            output = next(k for k, v in renamed.items() if v == 'gl_FragColor')
+            t = add_glsl_declaration(t, f'layout(location = 0) out mediump vec4 {output};')
+        t = es_float_literal_swizzles(t)
     return variable_offsets(t, stage)
 
 # All GLSL texture functions taking a texel offset: {name: {arg_count: offset_arg_index}}.
@@ -373,11 +447,7 @@ def variable_offsets(t, stage='frag'):
     ver = re.search(r'^\s*#\s*version\s+(\d+)([^\r\n]*)', rewritten, re.M)
     desktop = bool(ver and not re.match(r'[ \t]+es\b', ver[2]) and int(ver[1]) not in (100, 300, 310, 320))
     helpers = offset_helpers(used, stage, desktop, prefix)
-    lines = rewritten.splitlines()
-    at = 0
-    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#version', '#extension', '#line', '#pragma'))):
-        at += 1
-    return '\n'.join((*lines[:at], helpers, *lines[at:])) + ('\n' if rewritten.endswith('\n') else '')
+    return add_glsl_declaration(rewritten, helpers)
 
 def glsl_type(t, refl):
     return refl['types'][t]['name'] if t in refl.get('types', {}) else t
@@ -507,6 +577,39 @@ def explicit_sampler_bindings(text):
             if nm: out[nm.group(1)] = unit
     return out
 
+
+def explicitly_bound_blocks(text):
+    """The block names with a GLSL binding, before glslang assigns the implicit bindings."""
+    pattern = (r'(?:\blayout\s*\(([^;{}]*?)\)\s*uniform\b|\buniform\s+layout\s*\(([^;{}]*?)\))'
+               r'\s+(\w+)\s*\{')
+    return {name for before, after, name in re.findall(pattern, text) if re.search(r'\bbinding\s*=', before or after)}
+
+
+def mask_clip_distances(msl, entry):
+    """Keep Metal's user clipping but send a positive distance for each disabled GL plane."""
+    clip = re.search(r'\bfloat (\w+)(?:\s*\[\s*(\d+)\s*\])?\s*\[\[clip_distance\]\](?:\s*\[\s*(\d+)\s*\])?;', msl)
+    signature = re.search(rf'(?m)^vertex [^\n]*\b{entry}\((.*)\)$', msl)
+    if not clip or not signature:
+        return None
+    name, before, after = clip.groups()
+    count = int(before or after or 1)
+    mask = f'{entry}_clip_mask'
+
+    def guarded_return(match):
+        indent, result = match.groups()
+        value = f'{result}.{name}'
+        if before or after:
+            guard = (f'for (uint i = 0; i < {count}; ++i) '
+                     f'if (!({mask} & (1u << i))) {value}[i] = 1.0;')
+        else:
+            guard = f'if (!({mask} & 1u)) {value} = 1.0;'
+        return f'{indent}{guard}\n{match[0]}'
+
+    # Slot 0 holds shader arguments. Vertex attributes use slots 15 through 30.
+    args = signature[1] + (', ' if signature[1] else '') + f'constant uint& {mask} [[buffer(1)]]'
+    body, returns = re.subn(r'(?m)^([ \t]*)return (\w+);', guarded_return, msl[signature.end():])
+    return msl[:signature.start(1)] + args + ')' + body if returns else None
+
 # The game's names that the rewrite renames (es100, fixups): the table rows give them back as the game wrote them, since the host finds attributes, uniforms and samplers by the
 # game's name (glGetAttribLocation, glGetUniformLocation); the key is the hash of the game's own source
 def game_names(f, renamed):
@@ -596,22 +699,37 @@ def translate(src, stage, key, tmp):
     # Varyings by name: the out struct of a vertex shader and the in struct of a fragment shader (stage_in members of a vertex shader are [[attribute(n)]])
     m = re.sub(r'(\b(\w+)\s+\[\[)user\(locn\d+\)', lambda x: f'{x.group(1)}user({renamed.get(x.group(2), x.group(2))})', m)
     m = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', m)   # a NaN operand gives the other one, as on the Switch's GPU (vk_shaders.py PRECISE)
+    # GL accepts a depth-writing fragment shader with no depth attachment. In Metal the
+    # output has to be absent from the pipeline interface, even when the shader computes it.
+    depth = stage == 'frag' and DEPTH_OUTPUT.search(m)
+    if depth:
+        m = DEPTH_OUTPUT.sub(r'[[depth(\1), function_constant(_dm_gl_writes_depth)]]', m)
+        m = m.replace('using namespace metal;\n', 'using namespace metal;\n'
+                      'constant bool _dm_gl_writes_depth [[function_constant(0)]];\n', 1)
+    clip = stage == 'vert' and '[[clip_distance]]' in m
+    if clip:
+        m = mask_clip_distances(m, f'gl_{key}_v')
+        if m is None: return 'could not bind the OpenGL clip-distance mask'
     open(msl, 'w').write(m)
     ids = {n: int(i) for n, i in re.findall(r'\b(\w+)\s+\[\[id\((\d+)\)\]\]', m)}
     nargs = max(ids.values(), default=-1) + 1
     f = []
     if stage == 'vert':
         for v in refl.get('inputs', []): f.append(f'a:{v["name"]}={v["location"]}:{v["type"]}')
+        if clip: f.append('c:1')
     else:
         for v in refl.get('outputs', []): f.append(f'o:{v["name"]}={v["location"]}')
+        if depth: f.append('d:1')
     # a bool uniform is a uint in the SPIR-V block (it has no bool members), but the game asks GL for its declared type: LÖVE's Shader:send takes only a boolean for a GLSL bool
     bools = {n for n in re.findall(r'\buniform\s+(?:(?:lowp|mediump|highp)\s+)?bool\s+(\w+)\s*;', pre)} | active_bools
+    bound_blocks = explicitly_bound_blocks(fixed)
     for u in refl.get('ubos', []):
         aid = ids.get(buffers[u['type']])
         if aid is None: continue
         t = refl['types'][u['type']]
         if t['name'] != 'gl_DefaultUniformBlock':   # a named block: the buffer the game binds to its binding point (glUniformBlockBinding, glBindBufferRange)
-            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}')
+            binding = f':{u["binding"]}' if t['name'] in bound_blocks else ''
+            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}{binding}')
             prefix = f'{t["name"]}.' if u['type'] in instanced else ''
             block_members(refl, t['members'], prefix, 0, aid, f, active_bools)
             continue
@@ -722,7 +840,7 @@ def main():
             if not any(k == key for k, _ in seen): print(f'[RED] {where} ({key}) does not translate: {" / ".join(errs)}')
         if not fixed and not seen: red('no GLSL shaders translated')
         tsv = [TABLE_ABI, '# GL shaders (dm/gfx/tools/gl_shaders.py): key = sha256(GLSL source)[:16], Metal function gl_<key>_v / gl_<key>_f; a: vertex inputs, u: default uniform block members '
-               '(offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), m: their members (name=block id:offset:type:count:array stride:matrix stride:row major), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs']
+               '(offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), m: their members (name=block id:offset:type:count:array stride:matrix stride:row major), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs, d: optional fragment depth']
         if fixed:
             tsv.append('# Fixed-function OpenGL uses the host Metal shaders')
         else:

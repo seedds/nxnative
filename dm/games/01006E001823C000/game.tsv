@@ -25,8 +25,5 @@ sys_resource	0x1400000
 # Match the game's NVN depth mode when building pipeline bases offline.
 depth_mode	zero
 
-# Race vertex shaders select buffer texture slots through the NVN c2 tables.
-tex_dyn_slots	on
-
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Sonic Racing: CrossWorlds shaders

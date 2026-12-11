@@ -107,14 +107,16 @@ static void finalized_upload(int write_after_record) {
     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
     CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
-    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
+    CHECK(g_treg[1].view && g_treg[2].view && g_treg[2].alt && !g_treg[1].transient_sub && !g_treg[2].transient_sub, "owner-held retired descriptor views stay cached across submissions");
     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
     mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "recorded snapshot can be replayed again");
     CHECK(!memcmp(mem+131072, pixels, sizeof pixels), "replayed retired snapshot keeps its CPU content");
-    mtl_reg_tex(1,NULL,NULL); mtl_reg_tex(2,NULL,NULL); h_nvnCommandBufferFinalize(&cmd);
+    h_nvnCommandBufferFinalize(&cmd);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "pool finalization retires owner-held descriptor views");
     CHECK(!tex_cpu_written(&snap), "pool finalization drops retired CPU classification");
+    mtl_reg_tex(1,NULL,NULL); mtl_reg_tex(2,NULL,NULL);
     defer_drain(); munmap(mem,len);
 }
 // nvnMemoryPoolFinalize on a game thread while the submit thread walks the texture IDs (pool_gpu, holding g_rmu): the finalize dropped the pool's CPU-written classification before it
@@ -795,6 +797,55 @@ static void upload_tear_stress(int rounds, int linear) {
     if (rounds > 8) CHECK(g_rs_commits - rs0 <= MOVIE_SLOTS, "movie stress residency commits stay bounded by the slot ring");
     h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
 }
+// Reused misaligned 64x64 RGBA8 (16 KB, zero whole host pages) GPU-written storage overwritten via nvnTextureWriteTexels on a sibling texture object
+// (FINAL FANTASY TACTICS - The Ivalice Chronicles, GitHub issue #3876): nvnTextureWriteTexels clears GPU ownership so nvn_ft_poll and tex_mtl upload the fresh pixels
+// instead of leaving the sibling staging texture stuck on a stale GPU alias.
+static void sibling_write_texels_clears_gws(void) {
+    const size_t len = 262144;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "sibling WriteTexels: pool initialized");
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetSize2D(&tb, 64, 64);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10200);   // misaligned 16 KB: zero whole 16 KB host pages
+
+    NVNtexture dst = {0}, stage = {0}, writer = {0};
+    CHECK(h_nvnTextureInitialize(&dst, &tb), "sibling WriteTexels: GPU destination initialized");
+    const tex_t *td = (const tex_t *)&dst;
+    uintptr_t lo = (uintptr_t)td->mem, hi = lo + td->L.size, wa, we;
+    whole_pages(lo, hi, &wa, &we);
+    CHECK(td->L.size == 0x4000 && we <= wa, "sibling WriteTexels: misaligned 64x64 spans zero whole host pages");
+    mtl_tex_gpu_written(td);
+    p_clear_tex clr = {.tex = td, .r = {0, 0, 0, 64, 64, 1}, .mask = 15, .c.f = {0.2f, 0, 0, 1}};
+    mtl_sub_begin(); clear_tex(&clr); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "sibling WriteTexels: GPU clear completes");
+    CHECK(gws_owned(lo, hi), "sibling WriteTexels: GPU-written misaligned storage is GPU-owned");
+    h_nvnTextureFinalize(&dst);
+
+    CHECK(h_nvnTextureInitialize(&stage, &tb) && h_nvnTextureInitialize(&writer, &tb), "sibling WriteTexels: staging and writer initialized over same storage");
+    uint8_t *px = malloc(64 * 64 * 4);
+    for (int i = 0; i < 64 * 64; i++) { px[i * 4] = 210; px[i * 4 + 1] = 40; px[i * 4 + 2] = 90; px[i * 4 + 3] = 255; }
+    NVNcopyRegion reg = {0, 0, 0, 64, 64, 1};
+    h_nvnTextureWriteTexels(&writer, NULL, &reg, px);
+    h_nvnTextureFinalize(&writer);
+    CHECK(!gws_owned(lo, hi), "sibling WriteTexels: nvnTextureWriteTexels clears zero-whole-page GPU ownership");
+
+    mtl_sub_begin();
+    nvn_ft_poll();
+    id<MTLTexture> im = tex_mtl((const tex_t *)&stage);
+    CHECK(im != nil && mtl_wait(mtl_sub_commit(), 5000000000ull), "sibling WriteTexels: staging texture uploads");
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromTexture:im sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(3, 5, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const uint8_t *got = rb.contents;
+    CHECK(got[0] == 210 && got[1] == 40 && got[2] == 90 && got[3] == 255, "sibling WriteTexels: staging texture reads new WriteTexels pixels, not stale GPU alias");
+
+    free(px);
+    h_nvnTextureFinalize(&stage); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
+}
 int main(int argc, const char **argv) { @autoreleasepool {
     enum { N = 6442, BASE = 1000 };
     static tex_t t[N];
@@ -837,7 +888,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); handover_holders(); retire_after_completion(); retire_across_threads();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

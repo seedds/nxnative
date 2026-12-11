@@ -109,8 +109,6 @@ SWITCH_BINDING = [
      'why': 'as tex_flush_upload, for pools the CPU writes without a flush'}),
     ('tex_copy_staging', '', {'what': 'record-time copy of CPU staging bytes at one verified buffer-to-texture upload site', 'now': 'build', 'goal': 'host', 'purpose': 'rendering',
      'why': 'a main build ID and return address identify one CPU upload site because NVN also supports GPU-written buffer-to-texture copies; tracking GPU-written ranges would make staging capture general'}),
-    ('tex_dyn_slots', '', {'what': "buffer-texture handles indexed through c2's tables", 'now': 'game', 'goal': 'host', 'purpose': 'shaders',
-     'why': "right only where the handle comes from c2's tables: the translator could prove that per shader"}),
     ('feedback_snap', '', {'what': 'draws that sample their own colour attachment read a snapshot', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': 'the replay could find such draws itself, at the cost of a pass split each'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with: {DEFAULT_SOON}'}),
@@ -120,13 +118,17 @@ SWITCH_BINDING = [
     ('game_env', 'DOTNET_GCRegionRange=', {'what': ".NET's garbage-collector region range", 'now': 'game', 'goal': 'game', 'purpose': 'address space', 'why': "measured for the game's regions"}),
     ('game_args', '+set r_swapInterval ', {'what': 'native id Tech gameplay rate', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': 'the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds'}),
+    ('game_args', '-SwitchVirtualAddressSpaceSize=', {'what': "Unreal's engine address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': 'the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout'}),
+    ('game_args', '--nn_thread_pool_max_size=', {'what': "W4 Games' Godot thread-pool limit", 'now': 'game', 'goal': 'game', 'purpose': 'memory',
+     'why': 'the engine option limits the number of large worker stacks so the game has room in its allocator'}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default"}),
     ('shader_key_skip', '', {'what': 'control-section bytes left out of shader keys', 'now': 'game', 'goal': 'game', 'purpose': 'shaders',
      'why': "the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key"}),
     ('ue_texture_pool', '', {'what': "Unreal's texture streaming pool", 'now': 'game', 'goal': 'game', 'purpose': 'memory', 'why': "the game's own budget, raised to its Windows value"}),
-    ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' address ranges", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
-     'why': "the rewriter finds the allocator in any build (snowdrop_pools.py); the sizes are measured against each game's regions, and the cause, an iPhone's address space, is a platform limit"}),
+    ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' compact address ranges for unentitled iOS", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit"}),
     ('present_interval', '', {'what': 'one frame per display tick', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'right only for games whose logic does not count frames'}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
@@ -186,7 +188,7 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
     at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
     ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
                                 others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0,
-                                unity_qs=(0, 0, 0, 4, 0), unity_target=0)
+                                unity_qs=(0, 0, 0, 4, 0), unity_target=0, ue_cvars={'t.MaxFPS': 0x1000})
     fn(ctx)
     in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + OTHER_STEP) for label, a in at.items()}
     return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)
@@ -196,7 +198,10 @@ def anchor_description(rule):
     if 'locate' in rule:
         return rule.get('anchor', 'its image-anchored locator')
     if 'calls' in rule:
-        return f'the one function that calls `{rule["calls"]}`'
+        calls = rule['calls']
+        if isinstance(calls, str):
+            return f'the one function that calls `{calls}`'
+        return 'the one function that calls ' + ' and '.join(f'`{s}`' for s in calls)
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
 
 
@@ -333,6 +338,9 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
+                if 'calls' in r:
+                    lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
+                    continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
                 lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
         for module, rules in mfs.items():
@@ -354,15 +362,18 @@ def page():
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():
-            for i, r in enumerate(rules):
+            seen_names = set()
+            for r in rules:
+                first_of_group = r['name'] not in seen_names
+                seen_names.add(r['name'])
                 if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
-                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * first_of_group
                     lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
                                  + 'on the reviewed builds ' + '; '.join(dict.fromkeys(reviewed_sites(g) for g in got)))
                     continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
-                n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
+                n_fs += (len(sites) + sum(map(len, in_others.values()))) * first_of_group
                 lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ('; native frame targets require the complete correction' if r.get('fps_required') else ''))

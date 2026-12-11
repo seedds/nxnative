@@ -720,9 +720,18 @@ int main(int argc, char **argv) { @autoreleasepool {
     present(&queue,&window,0);
     tk=display_ticket(win->ticket[0],before);
     pthread_mutex_lock(&g_pq_mu);
+    int original=tk && !(g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
+    pthread_mutex_unlock(&g_pq_mu);
+    EXPECT("real QueuePresent: later frames keep the window's creation origin",1,original);
+    h_nvnWindowFinalize(&window);
+    EXPECT("new window initialized after the device origin changed",1,h_nvnWindowInitialize(&window,&wb));
+    mtl_present_progress(&before,&done);
+    present(&queue,&window,0);
+    tk=display_ticket(win->ticket[0],before);
+    pthread_mutex_lock(&g_pq_mu);
     int lower=tk && (g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
     pthread_mutex_unlock(&g_pq_mu);
-    EXPECT("real QueuePresent: the window uses its device's lower-left origin",1,lower);
+    EXPECT("real QueuePresent: the new window captures the lower-left origin",1,lower);
 #endif
     h_nvnWindowFinalize(&window);
 #ifndef CROP_LEGACY_HEADER

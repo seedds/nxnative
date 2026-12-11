@@ -14,6 +14,7 @@ uint32_t dm_ssl_context_create(void *object, unsigned version);
 uint32_t dm_ssl_context_destroy(void *object);
 uint32_t dm_ssl_context_id(void *object, uint64_t *out);
 uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, unsigned size, int format);
+uint32_t dm_ssl_import_client(void *object, uint64_t *id, const void *bytes, unsigned size, const char *password, unsigned password_size);
 uint32_t dm_ssl_remove_pki(void *object, uint64_t id);
 uint32_t dm_ssl_connection_create(void *object, void *context);
 uint32_t dm_ssl_connection_destroy(void *object);

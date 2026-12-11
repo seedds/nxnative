@@ -15,15 +15,26 @@ void bf_want_note(const char *key);
 
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
 void mtl_pool_add(const void *mem, uint64_t size);
+void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags);
 void mtl_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this range, so raw global memory may reach it
+void mtl_pool_unaddress(const void *mem, uint64_t size);   // a virtual reservation is munmapped: drop stale addressed ranges before the OS reuses the VA
 void mtl_pool_del(const void *mem);
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd);   // in one step for every lookup (a sparse pool's runs, hle_nvn.c vrun_set)
+void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a virtual pool (bounds MTL_LEN_UNKNOWN and admits its segments to gmem_map)
+void mtl_vbuf_del(const void *buf_obj);
+void mtl_vbuf_drop_pool(const void *pool);
+void mtl_vbuf_drop_range(const void *mem, uint64_t size);
+void mtl_vtex_drop_pool(const void *pool);
+void mtl_vtouch_add(const void *mem, uint64_t size);   // non-NVNbuffer GPU-buffer address on a virtual pool (gmem_discover, TextureGetTextureAddress on linear/CPU-visible)
 void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void mtl_alias_drop_pool(const void *pool);
 // physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release)
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
+// Explicit length sentinel for lookups whose extent is not known on the CPU (indirect index buffers, address-bound storage buffers).
+// Known 0- and 1-byte lookups stay bounded and never promote a chunked large pool to a whole-pool buffer.
+#define MTL_LEN_UNKNOWN UINT64_MAX
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 1 on success; buf is a (__bridge) id<MTLBuffer>
 int mtl_addr_known(uint64_t addr, uint64_t len);   // 1 when the range lies in one memory pool (as mtl_addr finds it); does not make the pool resident
 int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi);   // guest range [lo, hi) of the pool holding addr, making no buffer or chunk
@@ -36,6 +47,15 @@ void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size);
 void mtl_ubq_seal(mtl_ubq *t);
 void mtl_ubq_set(mtl_ubq *t);
 void mtl_ubq_release(mtl_ubq *t, uint64_t fence);
+
+// Submit-time buffer-to-texture snapshots (DM_NVN_B2T_SNAP): CPU-written upload sources copied once at submit into pooled GPU buffers.
+int mtl_b2t_snap_on(void);
+typedef struct mtl_b2tq mtl_b2tq;
+mtl_b2tq *mtl_b2tq_begin(void);
+void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_t rec_off);
+void mtl_b2tq_seal(mtl_b2tq *t);
+void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base);
+void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence);
 
 typedef struct {
     uint32_t pso, cps, shaders, dss;
@@ -57,6 +77,7 @@ void mtl_dlss_forget(uint64_t serial);                 // nvnDlssNetworkFinalize
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n);               // Buffer copy in GPU ordering
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v);   // Write the event value after completion (0 write / 1 add)
 void mtl_sub_counter(uint64_t addr, uint32_t type);                       // Write the counter record after completion
+void mtl_sub_report_value(uint64_t addr, uint32_t v);                     // Write a 16-byte NVNcounterData { (uint64_t)v, timestamp } after completion
 uint64_t mtl_sub_commit(void);
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
@@ -93,6 +114,7 @@ void mtl_present_layer(uint32_t w, uint32_t h);   // a sized vi layer (hle_vi.c)
 void mtl_present_screen(uint32_t w, uint32_t h);   // a screen taller than 16:9 (loader.c, DM_SCREEN_ASPECT): the picture's shape for a texture of that shape
 void mtl_set_fstep_fine(int on);                   // late frames at a 30 fps cap's hold 2 are shown on the 60 Hz link at frame latency 2 (hle_nvn.c fstep_tick)
 void mtl_set_vrr_fps(int fps);                     // active Switch 2 VRR rate from vi::SetLayerExtendedSwapInterval (0 = none; hle_nvn.c)
+void mtl_set_present_cap_fps(int fps);             // active host frame-rate cap (0 = uncapped; hle_nvn.c)
 void mtl_present_edr(float potential, float live);   // the screen's EDR headroom, the most it can show and what it shows now (front ends; DM_HDR's layer and vi peak). Any thread
 #define MTL_HDR_PAPER_WHITE 203   // nits: BT.2408's reference white, the paper white vi reports and the HDR present's EDR 1.0
 // HDR modes (DM_HDR: 0 Off, 1 BT.2446, 2 Game's HDR), for a front end's menu. Any thread

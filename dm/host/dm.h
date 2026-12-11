@@ -47,8 +47,9 @@ __attribute__((weak)) void dm_log(const char *fmt, ...) {
 
 #define DM_SWITCH_ALIAS  UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
 #define DM_SWITCH2_ALIAS UINT64_C(0x2000000000)   // a Switch 2's alias region on Mac: 128 GB (holds two 60 GB reservations, e.g. Xenoblade Chronicles 2 Switch 2 Edition)
-// The alias region this run gets: on the Mac, at least the console's alias region (64 GB for Switch 1, 128 GB for Switch 2 when ounce is set);
-// on an iPhone, the profile's mem_alias; or DM_ALIAS_SIZE when set.
+#define DM_SWITCH_STACK  UINT64_C(0x80000000)     // a Switch's stack region: 2 GB
+// The baseline alias region this run gets: on the Mac, at least the console's alias region (64 GB for Switch 1, 128 GB for Switch 2 when ounce is set);
+// on an iPhone, the profile's mem_alias (which mem_init_once may probe-expand for virtual-address-memory profiles when DM_ALIAS_SIZE is unset and large VA is available); or DM_ALIAS_SIZE when set.
 // Shared by mem_init_once (hle_svc.c, with ounce = dm_sdk_ounce() after sdk loads) and the Mac loader's undo_alias_cuts (loader.c, which runs before sdk loads and compares against DM_SWITCH_ALIAS).
 static inline size_t dm_alias_size_for(int ounce) {
     size_t pg = (size_t)getpagesize();
@@ -67,6 +68,22 @@ static inline size_t dm_alias_size_for(int ounce) {
     return alias;
 }
 static inline size_t dm_alias_size(void) { return dm_alias_size_for(0); }
+// The baseline stack region this run gets: on the Mac, at least Horizon's 2 GB stack region;
+// on an iPhone, the profile's mem_stack (which mem_init_once may probe-expand to 2 GB when DM_STACK_SIZE is unset and large VA is available); or DM_STACK_SIZE when set.
+static inline size_t dm_stack_size(void) {
+    size_t pg = (size_t)getpagesize();
+#if TARGET_OS_IPHONE
+    size_t stack = DM_GAME_MEM_STACK;
+#else
+    size_t stack = DM_GAME_MEM_STACK > DM_SWITCH_STACK ? DM_GAME_MEM_STACK : DM_SWITCH_STACK;
+#endif
+    const char *ss = getenv("DM_STACK_SIZE");
+    if (ss && *ss) {
+        stack = (size_t)strtoull(ss, NULL, 0);
+        if (stack < 0x1000000 || (stack & (pg - 1))) die("DM_STACK_SIZE %s: at least 16 MB, in whole host pages", ss);
+    }
+    return stack;
+}
 
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
 typedef struct { int64_t d_tag; union { uint64_t d_val, d_ptr; } d_un; } Elf64_Dyn;
@@ -97,7 +114,10 @@ typedef struct {
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
     uint64_t lanoire_render_skip;   // native render-skip flag; the target field then holds L.A. Noire's clock in ticks/s
     uint64_t fps_interval_u8;   // live frame interval byte in main's writable data (fps_target.py); 0 = none
+    uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
+    uint32_t fromsoft_flipper_count;
     uint64_t fps_startup_interval;   // timing-page byte the engine's startup interval read selects; 0 = no stub
+    uint64_t fps_cut_mode;     // timing-page byte selecting runtime 60 fps MATCH_CUTS (1 = 60 fps, 0 = original); 0 = none
     uint32_t fps_target_field;
     int fps_target_f32;       // RE Engine MaxFps is float; earlier fixups name an int32 frame rate
     uint64_t liquid_render_period;   // Liquid Engine's rewritten pre-present wait, a float in milliseconds
@@ -165,7 +185,8 @@ const struct mach_header_64 *dm_game_image_header(void);   // Mach-O image carry
 void nro_unload(module_t *m);   // take an NRO out of the lookups and bind the imports that pointed into it again
 int svc_nro_deactivate(module_t *m);   // mark inactive under the memory map lock, refusing while a stack borrows its data
 void dm_device_share(const void *p, uint64_t size, int share);   // guest memory a device maps (share 1) or no longer maps (0): Horizon's DeviceShared attribute, which refuses unmapping it (hle_svc.c)
-int dm_guest_file_active(void);   // 1 when the guest's memory reservation is file-backed (DM_GUEST_FILE, hle_svc.c)
+int dm_guest_file_active(void);   // 1 when the guest's memory reservation or giant module bss is file-backed (DM_GUEST_FILE, hle_svc.c)
+int dm_guest_file_map_bss(const char *name, void *base, size_t len);   // map sparse guest files over a front-patch module's bss when DM_GUEST_FILE is active (hle_svc.c); 1 if file-backed, 0 if left anonymous
 void *module_sym(module_t *m, const char *name);
 int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
 int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown
@@ -187,7 +208,10 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_REGION_ASK = 22, OBS_REGION_GOT = 23, OBS_REGION_FREE = 24,   // the SDK's address regions, gates the rewriter places by symbol in every sdk (patch_nso.py "Address regions", hle_svc.c)
        OBS_STDALLOC_INIT = 25,                                         // StandardAllocator::Initialize's entry, the same way: its callback writes the size (hle_svc.c)
        OBS_UE_REGION = 26,                                             // the store of Unreal's engine region size before nninitStartup reserves it: the register its upper bits name (dm/tools/ue_region.py, hle_svc.c)
-       OBS_MAX = 27 };
+       OBS_SNOWDROP_POOLS = 27,                                        // Snowdrop three-pool allocator's 12 GB reservation load (dm/tools/snowdrop_pools.py, hle_svc.c): param packs xs | xb<<5 | (field>>3)<<10
+       OBS_SNOWDROP_PAGES = 28,                                        // Snowdrop large allocator's 64 KB page limit (w5) right before init (dm/tools/snowdrop_pools.py, hle_svc.c)
+       OBS_MONOLITH_REGION = 29,                                       // Monolith 60 GB allocator wrapper's size load (x0) (dm/tools/monolith_region.py, hle_svc.c): param = static call-site count
+       OBS_MAX = 30 };
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns (entry.S restores them from the frame), which OBS_STDALLOC_INIT and OBS_UE_REGION do
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param));
@@ -196,14 +220,16 @@ uint64_t now_ns(void);
 uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)
 uint64_t guest_ns_at_host_time(uint64_t host_ns);  // Host Mach-absolute ns projected into the current guest clock
 int guest_clock_pinned(void);  // the guest clock is frozen or DM_DETCLOCK's: guest_ns_at_host_time maps every host time to one
+int guest_clock_frozen(void);  // frozen by guest_clock_freeze_for (background, keyboard, prepare, archive init, applet), not DM_DETCLOCK
+int dm_focus_seen(void);       // hle_oe.c: 1 in focus with no library applet open, 2 out of focus or applet open, 3 background
 uint64_t guest_ticks(void);           // The guest's system counter on that clock: 19.2 MHz, or 31.25 MHz for the Switch 2 (hle_os.c)
 int dm_detclock_enabled(void);
 void guest_clock_freeze(int on);
 void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation; Stop / Flush / Finalize cancel the wait
-enum { DM_CLOCK_APPLET = 5 };          // AlwaysSuspend while a foreground library applet is open
+enum { DM_CLOCK_APPLET = 5, DM_CLOCK_MAC_FOCUS = 6 };   // AlwaysSuspend library applet; Mac focus pause
 void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (hle_os.c)
 void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits during suspension or preparation
-void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate
+void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate (AlwaysSuspend applet or Mac focus pause)
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
 void dm_guest_frame_tick(void);        // Called on every present (NVN, Vulkan, OpenGL): runs dm_cheats_present and, when DM_DETCLOCK is on, advances the guest clock
 uint64_t dm_nvn_frame_count(void);
@@ -220,6 +246,7 @@ extern struct dm_flags { int thr, svc, fs, dbg, imports, bootprof; } g_flag;
 void *objmap_get(const void *guest); void objmap_put(const void *guest, void *host); void *objmap_del(const void *guest);
 void hle_signal_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent (any thread)
 void hle_bind_system_event(void *g, int autoclear);   // On a guest thread, bind a guest SystemEvent to a kernel event
+void hle_destroy_system_event(void *g);   // On a guest thread, destroy a bound guest SystemEvent through nn::os::DestroySystemEvent
 void hle_clear_system_event(void *g);    // hle_thread.c: clear a bound service-layer SystemEvent (any thread)
 int hle_signal_bound_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent only if it is bound (any thread); 0 when it is not
 uint64_t hle_system_event_binding(void *g);   // Opaque lifetime ID of a binding, 0 if unbound; a rebind gets a new ID even if its address and handle are reused

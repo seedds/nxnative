@@ -1,8 +1,0 @@
-# kind: evidence  Risk of Rain shaders (GLSLC in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)
-# column 5 names the chosen source of each key, a copy in the game before one in an add-on; no PC shader pairing supplied
-package	index	stage	dm_ctl_sha16	source
-ps_nx.bin	0	pixel	ccba05e1a9b5555c	/nx/flatcolour.nvn#GLSLC@0x0
-ps_nx.bin	1	pixel	1f46ba4113710ec5	/nx/outliner.nvn#GLSLC@0x0
-ps_nx.bin	2	pixel	d4f181f7687f5d29	/nx/palswap.nvn#GLSLC@0x0
-ps_nx.bin	3	pixel	728df13d03472c00	/nx/quadShader.nvn#GLSLC@0x0#var
-vs_nx.bin	0	vertex	94dc1a87ed85272f	/nx/quadShader.nvn#GLSLC@0x0#var

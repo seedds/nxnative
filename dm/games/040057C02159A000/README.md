@@ -59,6 +59,7 @@ Independent whole-host fixtures use the original modules, real public builders/h
 - [RT programs and resources](../../../docs/reference/nvn-objects.md#nvn2-ray-modules-have-no-initialized-program): the shared backend supplies real program ownership, metadata-driven continuations and traversal; uniform-ID relocation fixes the later actual dispatch fault.
 - [An unbound uniform slot](../../../docs/reference/rendering.md#an-unbound-uniform-slot-reads-the-zero-bank): this draw's unbound bone palette is behind unused skinning branches, as verified above.
 - Existing [Joy-Con 2 mouse sensor and pointer support](../../../docs/reference/services.md#the-joy-con-2-mouse-sensor-and-pointer) was checked separately on this title before this profile was added.
+- [SDK 20+ audio input notifications and event-based input streams](../../../docs/reference/audio.md#no-audio-input-devices): entering Tech Demos 4 (Noise Reduction) and 10 (Echo Generator) aborted in `audio::AcquireAudioInputDeviceNotification` (`main+0x163cb4` → `sdk+0x1d6f00` → `aud:u`, Result `0xe15`), and the Mac app omitted the Microphone setting because event-based `OpenInputStream` was not yet supported ([issue #3664](https://github.com/seedds/nxnative/issues/3664)); hardware retest on both tech demos remains open.
 
 ## Mac runs
 

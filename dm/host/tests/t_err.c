@@ -49,13 +49,26 @@ static void *hook(const char *name) {
 static char logbuf[16384];
 static FILE *log_file; static int saved_err;
 static void log_begin(void) {
-    fflush(stderr); saved_err = dup(2); log_file = tmpfile(); dup2(fileno(log_file), 2);
+    log_file = tmpfile();
+    if (!log_file) { perror("t_err: tmpfile"); exit(1); }
+    if (fflush(stderr) == EOF || (saved_err = dup(STDERR_FILENO)) < 0 || dup2(fileno(log_file), STDERR_FILENO) < 0) {
+        perror("t_err: redirect stderr");
+        exit(1);
+    }
     atomic_store(&calls, 0); atomic_store(&seen_wait, 0); atomic_store(&seen_applet, 0);
     got_title[0] = got_text[0] = 0;
 }
 static void log_end(void) {
-    fflush(stderr); dup2(saved_err, 2); close(saved_err);
-    rewind(log_file); size_t n = fread(logbuf, 1, sizeof logbuf - 1, log_file); logbuf[n] = 0; fclose(log_file);
+    if (fflush(stderr) == EOF || dup2(saved_err, STDERR_FILENO) < 0) {
+        fputs("t_err: cannot finish capturing stderr\n", stdout);
+        exit(1);
+    }
+    close(saved_err);
+    if (fseek(log_file, 0, SEEK_SET) != 0) { perror("t_err: seek captured stderr"); exit(1); }
+    size_t n = fread(logbuf, 1, sizeof logbuf - 1, log_file);
+    if (ferror(log_file)) { fputs("t_err: cannot read captured stderr\n", stderr); exit(1); }
+    logbuf[n] = 0;
+    fclose(log_file);
 }
 
 static void (*show_result)(Result), (*show_code)(uint64_t), (*show_variant)(const void *), (*show_app)(const void *);

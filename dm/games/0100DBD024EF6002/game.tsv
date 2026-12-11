@@ -1,0 +1,27 @@
+# BLUE REFLECTION Quartet, Second Light. Cartridge 1.0.0, Nintendo SDK 20.5.14.
+
+title_id	0100DBD024EF6002
+program_id	0100DBD024EF6002
+program_of	0100DBD024EF6000
+name	BLUE REFLECTION Quartet
+ipa	BlueReflectionQuartet.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=2ac874a6be817af41031592fdf9de16d	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v0
+shader_versions	v0
+modules	main subsdk0 sdk
+romfs_marker	Data/B4/NX/Sound/School_VOICE.ktsl2stbin
+zip_store	.g1t:.gz:.ktsl2asbin:.ktsl2stbin:.mp4:.pdat:.trmd:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+present_interval	display
+fps_target	60
+shader_groups	/Event/=event /Data/=data /Saves/=saves /Script/=script /DLC/=dlc
+shader_note	BLUE REFLECTION Quartet shaders

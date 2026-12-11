@@ -254,6 +254,12 @@ static void emit_lv_seg(chain *c, const tex_t *t, int lv, int sl) {
     r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)sl,.nlayers=1};
     emit(c,OP_SET_RT,&r,sizeof r); triangle(c);
 }
+// The op a level-grouped copy jumps back to when it ends (rg_plan's `end`): the copy is the segments, the tail, then one OP_JUMP. back: 0 the most recent copy, 1 the one before it
+static const uint8_t *rg_end(int back) {
+    const uint8_t *p=g_rg_buf[(g_rg_next-1-back+RG_BUFS)%RG_BUFS]; if(!p) return NULL;
+    for(int guard=0;guard<4096;guard++) { op_hdr h; memcpy(&h,p,8); if(h.op==OP_JUMP) { const uint8_t *t; memcpy(&t,p+8,8); return t; } p+=h.size; }
+    return NULL;
+}
 static void level_group(id<MTLLibrary> lib) {
     const uint8_t red[4]={255,0,0,255};
     tex_t t=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,3);
@@ -315,6 +321,50 @@ static void level_group(id<MTLLibrary> lib) {
     }
     r0=g_rg_runs; execute(&c3);
     CHECK("3D texture targets refuse level grouping",g_rg_runs==r0);
+
+    // Occlusion queries open (Xenoblade Chronicles DE resets samples-passed at the head of every frame and reports at its tail): the run between the two still regroups, and the reported
+    // samples passed is the same as without regrouping because the report sums every pass's visibility slot and all draws stay between the same reset and report. A samples-passed reset
+    // inside the chain ends the scan there, so the draws before and after it regroup as two runs and a report at the end counts only the post-reset half.
+    if(want) {
+        int saved_rg=g_rg_mode, saved_counting=g_vis_counting, saved_need=g_vis_need, saved_on=g_vis_on;
+        g_vis_on=1; g_vis_counting=1; g_vis_need=1;
+        uint64_t reported[2][2];
+        for(int on=0;on<2;on++) {
+            g_rg_mode=on;
+            chain cv={0}; bind(&cv,&pg,3);
+            uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED; emit(&cv,OP_RESET_COUNTER,&type,sizeof type);
+            for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&cv,&t,lorder[i],sl);
+            emit(&cv,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&reported[on][0]},16);
+            memset(reported[on],0,sizeof reported[on]); layers_zero(&t,3,6);
+            r0=g_rg_runs; uint64_t c0v=g_sm_ncont; execute(&cv);
+            wait_sm_amp();
+            CHECK(on?"the open-query run regroups once with DM_NVN_LEVEL_GROUP on":"the open-query run does not regroup with DM_NVN_LEVEL_GROUP=0",
+                g_rg_runs-r0==(uint64_t)on && g_sm_ncont-c0v==(uint64_t)(on?15:0));
+            if(on) CHECK("the open-query run's copy jumps back to the report",rg_end(0) && *(const uint32_t*)rg_end(0)==OP_REPORT_COUNTER);
+            CHECK(on?"every pixel of all 3 levels and 6 layers is red with the query open and regrouping":"every pixel of all 3 levels and 6 layers is red with the query open and no regrouping",
+                !check_solid_2d_layers(&t,0,0,5,red) && !check_solid_2d_layers(&t,1,0,5,red) && !check_solid_2d_layers(&t,2,0,5,red));
+            layers_zero(&t,3,6);
+        }
+        CHECK("samples passed with regrouping equals samples passed without it",reported[1][0]==reported[0][0] && reported[0][0]>0);
+
+        uint64_t reported_reset[2]={0,0};
+        uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED;
+        chain cq={0}; bind(&cq,&pg,3);
+        for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) {
+            if(sl==3 && i==0) emit(&cq,OP_RESET_COUNTER,&type,sizeof type);
+            emit_lv_seg(&cq,&t,lorder[i],sl);
+        }
+        emit(&cq,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&reported_reset[0]},16);
+        r0=g_rg_runs; execute(&cq);
+        CHECK("a samples-passed reset inside the chain ends the scan there: the draws before and after it regroup as two runs",g_rg_runs-r0==2);
+        CHECK("the first of the two copies ends at the reset and the second at the report",
+            rg_end(1) && *(const uint32_t*)rg_end(1)==OP_RESET_COUNTER && rg_end(0) && *(const uint32_t*)rg_end(0)==OP_REPORT_COUNTER);
+        CHECK("the report after the mid-chain reset counts only the post-reset half of samples",reported_reset[0]*2==reported[0][0]);
+        CHECK("every pixel of all 3 levels and 6 layers is red across the reset",
+            !check_solid_2d_layers(&t,0,0,5,red) && !check_solid_2d_layers(&t,1,0,5,red) && !check_solid_2d_layers(&t,2,0,5,red));
+        layers_zero(&t,3,6);
+        g_rg_mode=saved_rg; g_vis_counting=saved_counting; g_vis_need=saved_need; g_vis_on=saved_on;
+    }
 }
 // A draw into six layers of one level, a colour target per layer (fsp_plan): split into one draw per layer with one output each, every layer gets its own output.
 // Target i is layer 5 - i, so the layer each output goes to is the attachment's, not the output's number. A fragment that may discard keeps its targets and gives the same pixels
@@ -436,6 +486,122 @@ static void merge_read_order(id<MTLLibrary> lib) {
         CHECK("the first draw reads before the write",!layers_read(&a,0,0,black));
         CHECK("the last draw reads after the write",!layers_read(&c,0,0,red));
     }
+}
+
+static int cpu_layers_read(const tex_t *t, int level, int base, const uint8_t *solid) {
+    unsigned w=MAX(8u>>level,1u); uint8_t lin[8*8*4]; int bad=0;
+    for(int s=0;s<6;s++) {
+        memset(lin,0xEE,sizeof lin);
+        if(nvn_deswizzle(&t->d,(unsigned)level,(unsigned)(base+s),t->mem,lin,w*4)) { bad|=1<<s; continue; }
+        int k=5-s; uint8_t want[4]={(uint8_t)(51*k),(uint8_t)(255-51*k),255,255};
+        for(unsigned i=0;i<w*w;i++) if(memcmp(lin+4*i,solid ? solid : want,4)) { bad|=1<<s; break; }
+    }
+    return bad;
+}
+static void merges_cpu_visible(id<MTLLibrary> lib) {
+    // 1. 8-way face-split merge on CPU-visible cubemap/array targets: alternating lv0 / lv1 across 8 textures (16 draws) collapses into 2 passes of 8 attachments,
+    //    and every layer of every level mirrors back to guest CPU-visible storage via rt_mirror_defer / rt_mirror_drain.
+    size_t pool_sz=2u<<20; void *mem=NULL;
+    if(posix_memalign(&mem,getpagesize(),pool_sz)) abort();
+    memset(mem,0,pool_sz); mtl_pool_add(mem,pool_sz); nvn_dirty_add_range(mem,pool_sz);
+    pool_t pool={.magic=MAGIC('P','O','O','L'),.mem=mem,.size=pool_sz,.flags=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    tex_t ts[8]; size_t off=0;
+    for(int i=0;i<8;i++) {
+        ts[i]=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,2);
+        ts[i].pool=&pool; ts[i].off=(int64_t)off; ts[i].mem=(uint8_t *)mem+off;
+        off=(off+ts[i].L.size+4095u)&~(size_t)4095u;
+        mtl_tex_init(&ts[i]);
+    }
+    prog_t pg={0}; NvProg *p=make_program(lib,&pg,"six");
+    p->sh[0]->fn=fn4_note(p->sh[0]->fn,lib,@"v",nil); p->sh[1]->fn=fn4_note(p->sh[1]->fn,lib,@"six",nil); p->sh[1]->rf.color_mask=0x3f;
+    chain c={0}; bind(&c,&pg,3);
+    for(int i=0;i<8;i++) for(int lv=0;lv<2;lv++) { faces_target(&c,&ts[i],lv,0); triangle(&c); }
+    execute(&c);
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
+    const char *fs=getenv("DM_NVN_FACE_SPLIT"), *fm=getenv("DM_NVN_FACE_MERGE");
+    int split=!(fs && !strcmp(fs,"0")), on=split && !(fm && !strcmp(fm,"0"));
+    for(int i=0;i<8;i++) layers_zero(&ts[i],2,6);
+    memset(mem,0,off);
+    c.n-=8; uint64_t p0=g_fsp_npass, m0=g_fsm_npass, d0=g_fsm_moved, st0=g_gsb_stores;
+    execute(&c);
+    CHECK("8 CPU-visible two-level face-split textures collapse into 2 passes of 8 attachments",
+          g_fsp_npass-p0==(uint64_t)(split?(on?2:16):0) && g_fsm_npass-m0==(uint64_t)(on?2:0) && g_fsm_moved-d0==(uint64_t)(on?14:0));
+    CHECK("all 16 CPU-visible face-split subresources mirror back to guest storage",g_gsb_stores-st0==16);
+    int gpu_bad=0, cpu_bad=0;
+    for(int i=0;i<8;i++) for(int lv=0;lv<2;lv++) { gpu_bad|=layers_read(&ts[i],lv,0,NULL); cpu_bad|=cpu_layers_read(&ts[i],lv,0,NULL); }
+    CHECK("every layer of all 8 CPU-visible textures matches in Metal and guest storage",!gpu_bad && !cpu_bad);
+
+    // 2. 64 B/px tile-memory cap: 5 RGBA32Float (16 B/px) targets merge at most 4-way (3 joined + 1 base = 64 B/px), leaving the 5th in a second pass.
+    tex_t f32[5];
+    for(int i=0;i<5;i++) { f32[i]=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA32F,6); mtl_tex_init(&f32[i]); }
+    chain c32={0}; bind(&c32,&pg,3);
+    for(int i=0;i<5;i++) { faces_target(&c32,&f32[i],0,0); triangle(&c32); }
+    execute(&c32);
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
+    c32.n-=8; p0=g_fsp_npass; m0=g_fsm_npass; d0=g_fsm_moved; execute(&c32);
+    CHECK("RGBA32Float (16 B/px) caps face-merge at 4 attachments (64 B/px)",
+          g_fsp_npass-p0==(uint64_t)(split?(on?2:5):0) && g_fsm_npass-m0==(uint64_t)(on?1:0) && g_fsm_moved-d0==(uint64_t)(on?3:0));
+
+    // 3. Deferred writeback hazard on a joined draw: pass 1 draws red into CPU-visible w (deferred in g_rtmd), then pass 2 merges a (reads zero UBO) and c (reads w's backing
+    //    memory as a UBO). g_fsm_drain must drain g_rtmd before pass 2 so joined draw c sees red instead of zeros.
+    size_t woff=off, zoff=(off+65536u)&~(size_t)4095u;
+    tex_t w=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
+    w.pool=&pool; w.off=(int64_t)woff; w.mem=(uint8_t *)mem+woff; mtl_tex_init(&w);
+    tex_t a=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6), b=texture(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6);
+    prog_t wpg={0}, upg={0}; make_program(lib,&wpg,"red");
+    NvProg *up=make_program(lib,&upg,"six_ubo");
+    up->sh[0]->fn=fn4_note(up->sh[0]->fn,lib,@"v",nil); up->sh[1]->fn=fn4_note(up->sh[1]->fn,lib,@"six_ubo",nil);
+    up->sh[1]->ae=[up->sh[1]->fn newArgumentEncoderWithBufferIndex:0]; up->sh[1]->arg_len=up->sh[1]->ae.encodedLength;
+    up->sh[1]->rf.color_mask=0x3f; up->sh[1]->rf.nb=1;
+    up->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_CBUF,.reg=0,.aid=0};
+    chain ch={0};
+    bind(&ch,&wpg,3); rt(&ch,&w,-1,NULL); triangle(&ch);
+    bind(&ch,&upg,3);
+    p_bind_buf uz={.stage=1,.index=0,.addr=(uint64_t)((uint8_t *)mem+zoff),.size=16};
+    p_bind_buf uw={.stage=1,.index=0,.addr=(uint64_t)w.mem,.size=16};
+    emit(&ch,OP_BIND_UBO,&uz,sizeof uz); faces_target(&ch,&a,0,0); triangle(&ch);
+    emit(&ch,OP_BIND_UBO,&uw,sizeof uw); faces_target(&ch,&b,0,0); triangle(&ch);
+    execute(&ch);
+    for(int i=0;i<g_sm_amp_n;i++) for(int k=0;k<2000;k++) { os_unfair_lock_lock(&g_sm_amp_lock); int done=g_sm_amp[i].done; os_unfair_lock_unlock(&g_sm_amp_lock); if(done) break; usleep(1000); }
+    layers_zero(&w,1,1); layers_zero(&a,1,6); layers_zero(&b,1,6);
+    memset((uint8_t *)mem+woff,0,w.L.size); memset((uint8_t *)mem+zoff,0,256);
+    ch.n-=8; d0=g_fsm_moved; execute(&ch);
+    const uint8_t black[]={0,0,0,0}, red[]={255,0,0,255};
+    CHECK("joined draw reading deferred CPU-visible target storage joins safely after draining g_rtmd",
+          g_fsm_moved-d0==(uint64_t)(on?1:0) && !layers_read(&a,0,0,black) && !layers_read(&b,0,0,red));
+
+    // 4. Open samples-passed occlusion query: face-merge still merges between reset and report, fsp_encode counts once per draw (matching un-split MRT),
+    //    and a mid-run OP_RESET_COUNTER stops fsm_plan so pre-reset and post-reset draws never cross the reset.
+    {
+        int saved_counting=g_vis_counting, saved_need=g_vis_need, saved_on=g_vis_on;
+        uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED, rep_full[2]={0,0}, rep_mid[2]={0,0};
+        chain cq={0}; bind(&cq,&pg,3);
+        emit(&cq,OP_RESET_COUNTER,&type,sizeof type);
+        for(int i=0;i<4;i++) for(int lv=0;lv<2;lv++) { faces_target(&cq,&ts[i],lv,0); triangle(&cq); }
+        emit(&cq,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&rep_full[0]},16);
+        p0=g_fsp_npass; m0=g_fsm_npass; d0=g_fsm_moved; execute(&cq);
+        CHECK("face-merge still merges while samples-passed counting is open",
+              g_fsp_npass-p0==(uint64_t)(split?(on?2:8):0) && g_fsm_npass-m0==(uint64_t)(on?2:0) && g_fsm_moved-d0==(uint64_t)(on?6:0));
+        CHECK("face-split/merge counts exact 1x samples passed (4*64 + 4*16 = 320)",rep_full[0]==320);
+
+        chain cm={0}; bind(&cm,&pg,3);
+        emit(&cm,OP_RESET_COUNTER,&type,sizeof type);
+        for(int i=0;i<4;i++) {
+            if(i==2) emit(&cm,OP_RESET_COUNTER,&type,sizeof type);
+            for(int lv=0;lv<2;lv++) { faces_target(&cm,&ts[i],lv,0); triangle(&cm); }
+        }
+        emit(&cm,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&rep_mid[0]},16);
+        p0=g_fsp_npass; m0=g_fsm_npass; d0=g_fsm_moved; execute(&cm);
+        CHECK("mid-run samples-passed reset stops face-merge at the boundary",
+              g_fsp_npass-p0==(uint64_t)(split?(on?4:8):0) && g_fsm_npass-m0==(uint64_t)(on?4:0) && g_fsm_moved-d0==(uint64_t)(on?4:0));
+        CHECK("report after mid-run reset counts only the post-reset half (160)",rep_mid[0]==160);
+        g_vis_counting=saved_counting; g_vis_need=saved_need; g_vis_on=saved_on;
+    }
+
+    for(int i=0;i<8;i++) mtl_tex_release(&ts[i]);
+    for(int i=0;i<5;i++) mtl_tex_release(&f32[i]);
+    mtl_tex_release(&w); mtl_tex_release(&a); mtl_tex_release(&b);
+    mtl_alias_drop_pool(&pool); nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
 }
 
 static void hoists(id<MTLLibrary> lib) {
@@ -636,9 +802,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         "fragment Six six() { Six o; o.c0=float4(0,1,1,1); o.c1=float4(0.2,0.8,1,1); o.c2=float4(0.4,0.6,1,1); o.c3=float4(0.6,0.4,1,1); o.c4=float4(0.8,0.2,1,1); o.c5=float4(1,0,1,1); return o; }\n"
         "struct ReadArgs { texture2d<float> t [[id(0)]]; };\n"
         "fragment Six six_read(constant ReadArgs &a [[buffer(0)]]) { float4 c=a.t.read(uint2(0)); return {c,c,c,c,c,c}; }\n"
+        "struct UboArgs { constant uint *u [[id(0)]]; };\n"
+        "fragment Six six_ubo(constant UboArgs &a [[buffer(0)]]) { uint v=*a.u; float4 c=float4(v&255u,(v>>8)&255u,(v>>16)&255u,(v>>24)&255u)/255.0; return {c,c,c,c,c,c}; }\n"
         "struct Args { device uint *p [[id(0)]]; };\n"
         "kernel void compute_one(constant Args &a [[buffer(0)]]) { *a.p=73; }\n" options:nil error:&error];
     if(!lib) { fprintf(stderr,"%s\n",error.localizedDescription.UTF8String); return 2; }
-    slices(lib); slices_mrt(lib); level_group(lib); faces(lib); merges(lib); merge_read_order(lib); hoists(lib); posts();
+    slices(lib); slices_mrt(lib); level_group(lib); faces(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
     printf("performance ordering: %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

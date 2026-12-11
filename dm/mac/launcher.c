@@ -1,12 +1,15 @@
 // Mac app launcher (CFBundleExecutable of the .app that dm/mac/pack_app.py packs): sets the host's environment from the bundle, then runs the Mac host (Contents/MacOS/dmhost) as a child.
 // The host is not exec'ed: macOS privacy checks (TCC) attribute a child's file access to the app that launched it, while a launcher that hands its process over (a shell script exec'ing
 // dmhost) gets EPERM on every open on a removable volume, with no prompt, signed or not. The launcher forwards SIGTERM / SIGINT / SIGHUP to the host and returns its exit code.
-// Bundle layout: Resources/romfs.img (the game's RomFS image; legacy romfs/ also supported), Resources/msl/<b-chain.img | vk | gl> (the Mac shader libraries), Resources/aoc/<index> (DLC), Resources/pso (the pipeline archive made
-// offline, handed to the host as DM_PSO_BUNDLE as the iOS app's main.m does), Resources/dm (the rewritten modules, the shader tables and pairs, font/, env.txt); romfs.img, msl, aoc and pso are links into the signed data bundles in Contents/PlugIns (pack_app.py). Saves, the pipeline list and temporary files go to ~/Library/Application Support/nxnative/<title ID>/, the host's output to ~/Library/Logs/nxnative/<title ID>.log
+// Bundle layout: the signed data bundles in Contents/PlugIns hold RomFS (GameData), shader libraries (ShaderLibraries), DLC (AddOnContent), the pipeline archive (PipelineArchive) and
+// other programs' RomFS (GameDataPrograms) (pack_app.py). Older apps hold them in Contents/Resources. Resources/dm holds the rewritten modules, the shader tables and pairs, font/ and env.txt;
+// Resources/control.nacp and Resources/html stay in Resources (passed as DM_CONTROL_NACP and DM_HTML). Saves, the pipeline list and temporary files go to ~/Library/Application Support/nxnative/<title ID>/, the host's output to ~/Library/Logs/nxnative/<title ID>.log
 // (the previous run's kept as <title ID>.prev.log). Environment switches: one KEY=VALUE per line in <Application Support folder>/env.txt, then Resources/dm/env.txt (the first one wins; neither
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then dm/mac/Launcher.swift (sharing dm/ios/Sources/LauncherSettings.swift's LauncherModel)
 // resolves the app's settings from Resources/dm/launcher.json: saved choices (launcher.<VAR> strings in the app's preferences domain, checked against launcher.json; DM_SAVED_CHOICES=0
 // ignores them) and, for any unset setting, launcher.json's tested default.
+// DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: saved_controls() checks them with the host's own
+// parser (dm/host/input_map.h input_map_valid) on every launch (with or without the window), ignores any value the host would not take whole, and follows DM_SAVED_CHOICES=0.
 // So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
 // Before the host starts, dm_mac_launcher runs in this process and puts the resolved settings into the environment while keeping what the launch environment and env files set
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
@@ -26,6 +29,7 @@
 #include <unistd.h>
 #include "account_users.h"
 #include "dm_lan_peers.h"
+#include "input_map.h"
 #include "romfs_image.h"
 #include "save_sync.h"
 #include "session_events.h"
@@ -34,6 +38,7 @@ extern char **environ;
 void dm_mac_record_launch_keys(void);   // Launcher.swift: records settings from dm/launcher.json already set in the launch environment into DM_ENV_LAUNCH_KEYS
 int dm_mac_launcher(int show_window);   // Launcher.swift: 1 = start the game (resolved settings in the environment), 0 = the player quit
 void dm_prewarm_upload_schedule(void);
+int dm_prewarm_manifest_update_cli(void);   // Launcher.swift: --update-prewarm, one JSON line on stdout, the exit status
 int dm_mac_microphone_consent(void);
 static pid_t g_child;
 static char *g_file_keys;   // the variables the env files set (DM_ENV_FILE_KEYS)
@@ -78,6 +83,18 @@ static int modules_present(const char *dm) {   // the packer's inventory detects
     return 1;
 }
 
+static void nested_asset(char *out, size_t size, const char *contents, const char *bundle, const char *name) {
+    snprintf(out, size, "%s/PlugIns/%s.bundle/Contents/Resources/%s", contents, bundle, name);
+}
+
+static int bundle_directory(char *out, size_t size, const char *contents, const char *res, const char *bundle, const char *name) {
+    struct stat st;
+    nested_asset(out, size, contents, bundle, name);
+    if (!stat(out, &st) && S_ISDIR(st.st_mode)) return 1;
+    snprintf(out, size, "%s/%s", res, name);
+    return !stat(out, &st) && S_ISDIR(st.st_mode);
+}
+
 static void mkdirs(const char *path) {   // mkdir -p
     char p[PATH_MAX]; snprintf(p, sizeof p, "%s", path);
     for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; }
@@ -96,6 +113,37 @@ static void env_file(const char *path) {   // KEY=VALUE lines, # starts a commen
         if (!getenv(k)) { setenv(k, eq + 1, 0); add_key(&g_file_keys, k); fprintf(stderr, "launcher: env %s=%s (%s)\n", k, eq + 1, path); }
     }
     fclose(f);
+}
+
+// Saved control remaps (launcher.DM_KEYMAP, launcher.DM_PAD_MAP): validated whole by the host's parser (input_map.h), applied after launch env and env.txt on both windowed and no-window launches.
+static void saved_control(CFStringRef domain, const char *env, int pad) {
+    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("launcher.%s"), env);
+    if (!key) return;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key, domain); CFRelease(key);
+    if (!v) return;
+    char s[1024];
+    if (CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8))
+        fprintf(stderr, "launcher: saved choice for %s ignored: not a string of at most %zu bytes\n", env, sizeof s - 1);
+    else if (!input_map_valid(s, pad))
+        fprintf(stderr, "launcher: saved choice %s=%s ignored: the host does not take it\n", env, s);
+    else if (getenv(env))
+        fprintf(stderr, "launcher: saved choice %s=%s not used: %s=%s is set (environment or env.txt)\n", env, s, env, getenv(env));
+    else {
+        setenv(env, s, 0);
+        fprintf(stderr, "launcher: env %s=%s (saved choice)\n", env, s);
+    }
+    CFRelease(v);
+}
+
+static void saved_controls(void) {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef domain = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!domain) return;
+    const char *off = getenv("DM_SAVED_CHOICES");
+    if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: saved controls ignored (DM_SAVED_CHOICES=0)\n"); return; }
+    CFPreferencesAppSynchronize(domain);
+    saved_control(domain, "DM_KEYMAP", 0);
+    saved_control(domain, "DM_PAD_MAP", 1);
 }
 
 // Local account (LauncherUsers.swift AccountUserRow, account.user in the app's preferences): selects DM_USER (1..8) for
@@ -191,26 +239,71 @@ static void programs_table(const char *contents, const char *res, const char *su
     fclose(f); fclose(o); setenv("DM_PROGRAMS", out, 0);
 }
 
+// Set the effective DM_SAVE before any launcher component (settings window, account selection, cloud save check,
+// prewarm upload/update) reads it: unset or empty defaults to <sup>/save; a relative path anchors to <sup>,
+// matching where the launcher chdirs before spawning dmhost.
+static int resolve_save_env(const char *sup) {
+    char resolved[PATH_MAX];
+    const char *raw = getenv("DM_SAVE");
+    if (!raw || !*raw) {
+        if (!sup || !*sup) return 0;
+        int n = snprintf(resolved, sizeof resolved, "%s/save", sup);
+        if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+        setenv("DM_SAVE", resolved, 1);
+        return 1;
+    }
+    if (raw[0] == '/') return 1;
+    if (!sup || !*sup) return 0;
+    int n = snprintf(resolved, sizeof resolved, "%s/%s", sup, raw);
+    if (n < 0 || (size_t)n >= sizeof resolved) return 0;
+    setenv("DM_SAVE", resolved, 1);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     char self[PATH_MAX], exe[PATH_MAX]; uint32_t n = sizeof self;
     if (_NSGetExecutablePath(self, &n) || !realpath(self, exe)) return 1;
     char contents[PATH_MAX], res[PATH_MAX], host[PATH_MAX], dm[PATH_MAX], romfs[PATH_MAX], p[PATH_MAX];
     snprintf(contents, sizeof contents, "%s", exe); *strrchr(contents, '/') = 0; *strrchr(contents, '/') = 0;   // .../Contents/MacOS/<launcher> → .../Contents
     snprintf(res, sizeof res, "%s/Resources", contents); snprintf(host, sizeof host, "%s/MacOS/dmhost", contents);
-    snprintf(dm, sizeof dm, "%s/dm", res); snprintf(romfs, sizeof romfs, "%s/romfs", res);
+    snprintf(dm, sizeof dm, "%s/dm", res);
     char name[256] = "nxnative", id[64] = "", marker[512] = "", lang[32] = "";
     if (!info_string("CFBundleName", name, sizeof name)) snprintf(name, sizeof name, "nxnative");
     info_string("DMRomfsMarker", marker, sizeof marker); info_string("DMLanguage", lang, sizeof lang);
     if (!info_string("DMTitleID", id, sizeof id) || strchr(id, '/')) { boot_failed(NULL); alert(name, "This app has no title ID in its Info.plist (DMTitleID): pack it again with build_ipa_from_nsp.py --platform mac-app."); return 1; }
-    struct stat st; snprintf(p, sizeof p, "%s/romfs.img", res);
-    int valid_romfs;
-    if (!stat(p, &st)) {
-        romfs_img *image = romfs_image_open(p); valid_romfs = image != NULL;
-        romfs_image_close(image); snprintf(romfs, sizeof romfs, "%s", p);
-    } else { snprintf(p, sizeof p, "%s/%s", romfs, marker); valid_romfs = !stat(p, &st); }
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--update-prewarm")) {
+        // A front end's request (docs/frontends.md, DMLauncherCommands): the update the window's "Update prewarm list" button runs, without the window or the game. Before the
+        // game-data checks, which alert, and before the log is rotated: the game's last log stays. The list goes beside the save (PrewarmManifestUpdate.destinationFile)
+        const char *h = getenv("HOME");
+        char sup[PATH_MAX] = "";
+        if (h && *h) {
+            snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", h, id);
+            snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p);
+        }
+        snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
+        free(g_file_keys); g_file_keys = NULL;
+        if (!resolve_save_env(sup)) return 1;
+        return dm_prewarm_manifest_update_cli();
+    }
+    struct stat st;
+    nested_asset(romfs, sizeof romfs, contents, "GameData", "romfs.img");
+    romfs_img *image = romfs_image_open(romfs);
+    if (!image) {
+        snprintf(romfs, sizeof romfs, "%s/romfs.img", res);
+        image = romfs_image_open(romfs);
+    }
+    int valid_romfs = image != NULL;
+    romfs_image_close(image);
+    if (!valid_romfs) {
+        valid_romfs = bundle_directory(romfs, sizeof romfs, contents, res, "GameData", "romfs");
+        if (valid_romfs && *marker) {
+            snprintf(p, sizeof p, "%s/%s", romfs, marker);
+            valid_romfs = !stat(p, &st);
+        }
+    }
     if (access(host, X_OK) || !valid_romfs || !modules_present(dm)) {
         boot_failed(id);
-        alert(name, "The game data inside this app is missing or incomplete (Contents/Resources/romfs.img, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");
+        alert(name, "The game data inside this app is missing or incomplete (RomFS, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");
         return 1;
     }
     const char *home = getenv("HOME"); if (!home || !*home) { boot_failed(id); return 1; }
@@ -229,11 +322,12 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
     setenv("DM_ENV_FILE_KEYS", g_file_keys ? g_file_keys : "", 1);
     free(g_file_keys);
-    setenv("DM_SAVE", save, 0);   // before the window: its cloud-save check compares this save with the cloud's (Launcher.swift SaveCheck)
+    resolve_save_env(sup);   // before the window, account selection, cloud check and prewarm: anchors relative DM_SAVE to sup
     int window = !(getenv("DM_LAUNCHER") && !strcmp(getenv("DM_LAUNCHER"), "0"));
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     if (!dm_mac_launcher(window)) return 0;   // Quit: no game
+    saved_controls();
     int active_user = account_user();
     dm_prewarm_upload_schedule();
     cloud_saves_folder();
@@ -242,7 +336,7 @@ int main(int argc, char **argv) {
     setenv("DM_ROOT", sup, 0); setenv("DM_ROMFS", romfs, 0); setenv("DM_TEMP", temp, 0);
     snprintf(p, sizeof p, "%s/Pictures/nxnative/%s", home, id); setenv("DM_ALBUM_DIR", p, 0);   // local album screenshots (hle_album.c); created lazily on first save
     snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/system", home); setenv("DM_SYSTEM_DIR", p, 0);   // the player's own console files, for every game
-    snprintf(p, sizeof p, "%s/msl", res); setenv("DM_MSL_DIR", p, 0);
+    bundle_directory(p, sizeof p, contents, res, "ShaderLibraries", "msl"); setenv("DM_MSL_DIR", p, 0);
     snprintf(p, sizeof p, "%s/font", dm); setenv("DM_FONT_DIR", p, 0);
     snprintf(p, sizeof p, "%s/shader_map.tsv", dm); if (!stat(p, &st)) setenv("DM_NVN_SHMAP", p, 0);
     snprintf(p, sizeof p, "%s/shader_missing.txt", sup); setenv("DM_NVN_MISSING_KEYS", p, 0);   // the shaders this app's library lacked, for the next --seen-shaders build: a log is gone after two more starts (nvn_mtl.m shader_missing_note)
@@ -253,8 +347,11 @@ int main(int argc, char **argv) {
         setenv("DM_NVN_RUNTIME_COMPILER", p, 0);
         setenv("DM_NVN_RUNTIME_SOURCE", "1", 0);
     }
-    snprintf(p, sizeof p, "%s/aoc", res); if (!stat(p, &st)) setenv("DM_AOC_DIR", p, 0);
-    snprintf(p, sizeof p, "%s/pso", res); if (!stat(p, &st)) setenv("DM_PSO_BUNDLE", p, 0);   // the bases of every shader pair: the first start builds none
+    if (bundle_directory(p, sizeof p, contents, res, "AddOnContent", "aoc")) setenv("DM_AOC_DIR", p, 0);
+    if (bundle_directory(p, sizeof p, contents, res, "PipelineArchive", "pso")) setenv("DM_PSO_BUNDLE", p, 0);   // the bases of every shader pair: the first start builds none
+    if (bundle_directory(p, sizeof p, contents, res, "GameDataPrograms", "romfs_programs")) setenv("DM_ROMFS_PROGRAMS", p, 0);
+    snprintf(p, sizeof p, "%s/control.nacp", res); if (!stat(p, &st) && S_ISREG(st.st_mode)) setenv("DM_CONTROL_NACP", p, 0);
+    snprintf(p, sizeof p, "%s/html", res); if (!stat(p, &st) && S_ISDIR(st.st_mode)) setenv("DM_HTML", p, 0);
     if (*lang) setenv("DM_LANG", lang, 0);
     setenv("DM_WINDOW", "1", 0); setenv("DM_AUDIO", "1", 0);
     programs_table(contents, res, sup);

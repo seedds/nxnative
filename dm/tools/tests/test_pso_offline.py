@@ -2,6 +2,7 @@
 .metallib header, the bases the host's prebuild would make (pre_desc) and those it leaves out, the pipelines script, and the per-architecture reuse of metal-tt's archives.
 No game files, Xcode or GPU needed (metal-tt is replaced; temporary files only in a temporary folder)."""
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -90,8 +91,10 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.constants(p), {'main0': ('dm_border_off',), 'main0_u': ('dm_border_off', 'spvLinearTextureAlignmentOverride'), 'vs': ()})
             self.assertEqual(po.functions(p), {'main0': True, 'main0_u': True, 'vs': False})
             self.assertEqual(po.HOST_CONSTANTS['dm_border_off'], (216, True))   # dmsh_abi.h DMSH_BORDER_FC, set as nvn_mtl.m pre_fn sets it
-            self.assertEqual(po.HOST_CONSTANTS['dm_blend_off'], (217, False))   # dmsh_abi.h DMSH_BLEND_OFF_FC: false in the pair archive so hybrid stand-ins serve every blend state
+            self.assertEqual(po.HOST_CONSTANTS['dm_bz_fc'], (217, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ZERO_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every blend state
+            self.assertEqual(po.HOST_CONSTANTS['dm_rop_fc'], (221, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ROUND_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every ROP state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
+            self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -197,6 +200,13 @@ class Plan(unittest.TestCase):
                          [('fnd:pull_bp.main0.host', 'fnd:fb_b.main0.host'), ('fnd:pull_bp.main0.host', 'fnd:fs_b.main0')])
         self.shader('plain', {}, {'_b': vz})
         self.assertNotIn('specialized_function_descriptors', po.script(self.d, [('plain_b', 'main0', 'fs_b', 'main0')])['function_descriptors'])   # none: the script as before
+        self.shader('fbr', {}, {'_b': [('main0', ('dm_border_off', 'dm_bz_fc', 'dm_rop_fc'))]})
+        jbr = po.script(self.d, [('plain_b', 'main0', 'fbr_b', 'main0')])
+        self.assertEqual(jbr['function_descriptors']['specialized_function_descriptors'][0]['constant_values'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 217}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 221}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
+        ])
 
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]
@@ -342,6 +352,154 @@ class BuildCase(unittest.TestCase):
         args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
             return po.main(args)
+
+
+class LocalScratch(BuildCase):
+    """Per-step local scratch (Scratch, publish) when --work or --msl is on vol_space.SLOW_SCRATCH_FS: persistent caches stay in --work so warm builds create no scratch and
+    completed batches are immediately durable, while metal-tt and metal-pack run locally under WORK (else system temp) and clean up after each step."""
+    def setUp(self):
+        super().setUp()
+        self.local = self.t / 'local'; self.local.mkdir()
+        self.envs = []
+
+    def fake_run(self, cmd, **kw):
+        cmd = [str(c) for c in cmd]
+        if '-version' in cmd: return subprocess.CompletedProcess(cmd, 0, self.compiler + '\n', '')
+        if '--show-sdk-version' in cmd: return subprocess.CompletedProcess(cmd, 0, '27.1\n', '')
+        self.calls.append(cmd); self.envs.append(kw.get('env') or {})
+        out = Path(cmd[cmd.index('-o') + 1])
+        if 'metal-pack' in cmd:
+            inputs = cmd[cmd.index('1') + 1:cmd.index('-o')]
+            out.write_bytes(b'+'.join(Path(p).read_bytes() for p in inputs))
+        else:
+            out.write_bytes(b'archive ' + cmd[cmd.index('-arch') + 1].encode())
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def fs(self, path):
+        p = str(Path(path))
+        return 'smbfs' if p.startswith((str(self.work), str(self.lib))) else 'apfs'
+
+    def on_share(self, *extra, stdout=None):
+        buf = io.StringIO() if stdout is None else stdout
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local), DM_GAMES_DIR=str(self.prof.parent)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(buf):
+            return po.main(args)
+
+    def test_single_and_warm_reuse_create_no_scratch_on_cache_hit(self):
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+        out_arg = self.calls[0][self.calls[0].index('-o') + 1]
+        self.assertTrue(out_arg.startswith(str(self.local)))
+        self.assertTrue(self.envs[0]['TMPDIR'].startswith(str(self.local)))
+        self.assertEqual((self.out / 'applegpu_g18p.mtl4a').read_bytes(), b'archive applegpu_g18p')
+        self.assertTrue((self.work / 'key.applegpu_g18p').is_file())
+        self.assertEqual(list(self.local.iterdir()), [])   # scratch cleaned up
+        with mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('warm reuse must not allocate scratch')):
+            self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(po.shader_lib.pack(str(self.lib), say=lambda m: None))
+        self.assertEqual(self.on_share('--gpu', 'g18p'), 0); self.assertTrue((self.work / 'run.key').is_file())
+        with mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('run.key hit must not allocate scratch')):
+            self.assertEqual(self.on_share('--gpu', 'g18p'), 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_batched_compile_and_merge_run_locally_and_persist_batches_incrementally(self):
+        (self.lib / 'f2_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+        (self.lib / 'f2_b.metallib').write_bytes(metallib([('main0', False)]))
+        (self.prof / 'shader_pairs.tsv').write_text('# pairs\nv\tf\nv\tf2\n')
+        real_fake = self.fake_run
+        def fail_second_batch(cmd, **kw):
+            r = real_fake(cmd, **kw)
+            if 'metal-tt' in cmd and len(self.calls) == 2:
+                return subprocess.CompletedProcess(cmd, 1)
+            return r
+        with mock.patch.object(self, 'fake_run', fail_second_batch):
+            with self.assertRaises(SystemExit): self.on_share('--gpu', 'g18p', '--batch-size', '1')
+        # Batch 1 was published straight to persistent --work before batch 2 failed, and local scratch is cleaned up.
+        self.assertTrue((self.work / 'batches.applegpu_g18p/00001/applegpu_g18p.mtl4a').is_file())
+        self.assertTrue((self.work / 'batches.applegpu_g18p/00001/key.applegpu_g18p').is_file())
+        self.assertEqual(list(self.local.iterdir()), [])
+        self.calls.clear(); self.envs.clear()
+        self.assertEqual(self.on_share('--gpu', 'g18p', '--batch-size', '1'), 0)
+        # Only batch 2 compiled, then metal-pack merged both pieces locally.
+        tt = [c for c in self.calls if 'metal-tt' in c]
+        mp = [c for c in self.calls if 'metal-pack' in c]
+        self.assertEqual(len(tt), 1); self.assertEqual(len(mp), 1)
+        self.assertTrue(tt[0][tt[0].index('-o') + 1].startswith(str(self.local)))
+        self.assertTrue(mp[0][mp[0].index('-o') + 1].startswith(str(self.local)))
+        for inp in mp[0][mp[0].index('1') + 1:mp[0].index('-o')]:
+            self.assertTrue(inp.startswith(str(self.local)))
+        for env in self.envs:
+            self.assertTrue(env['TMPDIR'].startswith(str(self.local)))
+        self.assertEqual((self.out / 'applegpu_g18p.mtl4a').read_bytes(), b'archive applegpu_g18p+archive applegpu_g18p')
+        self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_prewarm_batch_runs_locally_and_reuses_without_scratch(self):
+        vlib = (self.lib / 'v_bp.metallib').read_bytes()
+        flib = (self.lib / 'f_b.metallib').read_bytes()
+        vh, fh = hashlib.sha256(vlib).hexdigest().upper(), hashlib.sha256(flib).hexdigest().upper()
+        exp = self.work / 'prewarm/export'; exp.mkdir(parents=True)
+        (exp / 'prewarm_export.json').write_text(json.dumps({
+            'libraries': [{'label': vh, 'path': 'v_bp.metallib'}, {'label': fh, 'path': 'f_b.metallib'}],
+            'function_descriptors': {'library_function_descriptors': [
+                {'label': 'v', 'library': f'lib:{vh}', 'name': 'main0_z'},
+                {'label': 'f', 'library': f'lib:{fh}', 'name': 'main0'},
+            ]},
+            'pipelines': [{'kind': 'render_pipeline_descriptors', 'key': '1', 'desc': {'vertex_function_descriptor': 'fnd:v', 'fragment_function_descriptor': 'fnd:f'}}],
+        }))
+        self.out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(io.StringIO()):
+            with po.Scratch(self.work) as scratch:
+                po.prewarm_compile(exp, self.out, ['applegpu_g18p'], 'ios', '27.0', self.compiler, self.work, self.lib, 1000, scratch=scratch)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.local)))
+        self.assertEqual(list(self.local.iterdir()), [])
+        self.assertTrue((self.out / 'applegpu_g18p-prewarm-00.mtl4a').is_file())
+        with mock.patch.object(po.vol_space, 'fs_type', self.fs), mock.patch.dict(os.environ, WORK=str(self.local)), \
+                mock.patch.object(po.subprocess, 'run', self.fake_run), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(po.tempfile, 'mkdtemp', side_effect=AssertionError('reused prewarm must not allocate scratch')):
+            with po.Scratch(self.work) as scratch:
+                po.prewarm_compile(exp, self.out, ['applegpu_g18p'], 'ios', '27.0', self.compiler, self.work, self.lib, 1000, scratch=scratch)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_local_work_folder_stays_as_it_is(self):
+        with mock.patch.object(po.vol_space, 'fs_type', return_value='apfs'):
+            self.assertEqual(self.main('--gpu', 'g18p'), 0)
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.work)))
+        self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_loose_msl_folder_on_slow_fs_copies_libraries(self):
+        w = self.t / 'apfs-work'; w.mkdir()
+        fs = lambda p: 'smbfs' if str(Path(p)).startswith(str(self.lib)) else 'apfs'
+        with mock.patch.object(po.vol_space, 'fs_type', fs):
+            real = po.real_libraries(str(self.lib), [('v_bp', 'main0', 'f_b', 'main0')], w)
+        self.assertEqual(real, w / 'libraries')
+        self.assertTrue((real / 'v_bp.metallib').is_file() and not (real / 'v_bp.metallib').is_symlink())
+        self.assertTrue((real / 'f_b.metallib').is_file() and not (real / 'f_b.metallib').is_symlink())
+
+    def test_publish_across_volumes_and_cleanup_on_error(self):   # cross-volume publish uses copyfile (never copy2/chflags) and cleans .partial on error
+        src, dst = self.t / 'a.mtl4a', self.t / 'b.mtl4a'; src.write_bytes(b'archive')
+        real = os.replace
+        def replace(s, d):
+            if Path(s) == src: raise OSError(errno.EXDEV, 'Cross-device link')
+            return real(s, d)
+        with mock.patch.object(po.os, 'replace', replace), mock.patch.object(po.shutil, 'copy2', side_effect=AssertionError('publish must not use copy2')):
+            po.publish(src, dst)
+        self.assertEqual(dst.read_bytes(), b'archive'); self.assertFalse(src.exists()); self.assertFalse((self.t / 'b.mtl4a.partial').exists())
+        src.write_bytes(b'new')
+        with mock.patch.object(po.os, 'replace', replace), mock.patch.object(po.shutil, 'copyfile', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError): po.publish(src, dst)
+        self.assertEqual(dst.read_bytes(), b'archive'); self.assertTrue(src.exists()); self.assertFalse((self.t / 'b.mtl4a.partial').exists())
+
+    def test_low_space_fallback_warns_once_and_runs_on_work(self):
+        out = io.StringIO()
+        free = lambda p: 100 << 30 if str(Path(p)).startswith(str(self.work)) else 0
+        with mock.patch.object(po.vol_space, 'free_bytes', free):
+            self.assertEqual(self.on_share('--gpu', 'g18p', stdout=out), 0)
+        self.assertIn('[RED] pso_offline:', out.getvalue())
+        self.assertTrue(self.calls[0][self.calls[0].index('-o') + 1].startswith(str(self.work)))
 
 
 class Build(BuildCase):
@@ -691,11 +849,17 @@ class Build(BuildCase):
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--no-compute'])
         compiles = [names for kind, names in observed if kind == 'compile']
         self.assertEqual(compiles[0], [f'vertex{i}' for i in range(5)])
-        self.assertEqual(compiles[-1], ['vertex0', 'vertex1', 'vertex3', 'vertex4'])   # the archive: every base but the one that fails
-        self.assertIn(['vertex2'], compiles)                                            # tried alone before it is named
+        self.assertEqual(compiles, [
+            ['vertex0', 'vertex1', 'vertex2', 'vertex3', 'vertex4'],
+            ['vertex0', 'vertex1'],
+            ['vertex2'],
+            ['vertex3', 'vertex4'],
+        ])                                                                              # clean halves compiled once and merged (no recompile of all clean bases, no duplicate single try)
+        self.assertIn(('merge', 2), observed)
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\nv\tf\n')   # after the pairs with function constants
         self.assertIn('failed\t1 bases', (self.out / 'archive.tsv').read_text())
+        self.assertIn('pso_offline: applegpu_g18p: metal-tt failed on 5 pipelines, isolating ...', out.getvalue())
         self.assertRegex(out.getvalue(), r'\[RED\] pso_offline: applegpu_g18p: metal-tt cannot compile the base of v \+ f \(v_bp\.vertex2, f_b\.main0\)')
         self.assertEqual(out.getvalue().count('[RED]'), 1)
         n = len(observed); out = io.StringIO()   # a second run reuses the archive and still names the pair
@@ -705,6 +869,90 @@ class Build(BuildCase):
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--no-compute'])
         self.assertEqual(len(observed), n)
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\nv\tf\n')
+
+    def test_cross_batch_known_bad_function_pretests_and_clears_on_pass(self):
+        # Batch 1 isolates bad pixel shader fbad_b (while vertex v0_bp also succeeds with fgood_b, so only fbad_b becomes known_bad).
+        # Batch 2 pre-tests (v1_bp, fbad_b) alone and compiles the rest in one clean pass with zero full-batch failure or bisection.
+        # Batch 3 has a pair-specific pass (v2_bp, fbad_b): pre-test passes, keeps it in the batch, and clears fbad_b from known_bad.
+        bases = [
+            ('v0_bp', 'main0', 'fgood_b', 'main0'),
+            ('v0_bp', 'main0', 'fbad_b', 'main0'),
+            ('v1_bp', 'main0', 'fgood_b', 'main0'),
+            ('v1_bp', 'main0', 'fbad_b', 'main0'),
+            ('v2_bp', 'main0', 'fgood_b', 'main0'),
+            ('v2_bp', 'main0', 'fbad_b', 'main0'),
+        ]
+        for lib in ('v0_bp', 'v1_bp', 'v2_bp', 'fgood_b', 'fbad_b'):
+            (self.lib / f'{lib}.metallib').write_bytes(metallib([('main0', False)]))
+        original = self.fake_run
+        observed = []
+        def runner(cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            if 'metal-pack' in cmd:
+                pieces = [Path(p) for p in cmd if p.endswith('.mtl4a')]
+                observed.append(('merge', len(pieces)))
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b''.join(p.read_bytes() for p in pieces))
+                return subprocess.CompletedProcess(cmd, 0)
+            if 'metal-tt' in cmd and '-o' in cmd:
+                cfg = json.loads(next(Path(p) for p in cmd if p.endswith('.mtl4-json')).read_text())
+                fns = {f['label']: (f['library'].removeprefix('lib:'), f['name']) for f in cfg['function_descriptors']['library_function_descriptors']}
+                pairs = [(fns[p['vertex_function_descriptor'].removeprefix('fnd:')][0], fns[p['fragment_function_descriptor'].removeprefix('fnd:')][0])
+                         for p in cfg['pipeline_descriptors']['render_pipeline_descriptors']]
+                observed.append(('compile', pairs))
+                if any(f == 'fbad_b' and v != 'v2_bp' for v, f in pairs):
+                    Path(cmd[cmd.index('-o') + 1]).write_bytes(b'partial')
+                    return subprocess.CompletedProcess(cmd, 1)
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'arc')
+                return subprocess.CompletedProcess(cmd, 0)
+            return original(cmd, **kw)
+        real_calls = []
+        orig_real = po.real_libraries
+        def count_real(*a, **kw):
+            real_calls.append(a[1])
+            return orig_real(*a, **kw)
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), \
+                mock.patch.object(po, 'real_libraries', side_effect=count_real):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        # Batch 1 bisected; Batch 2 pre-tested (v1, fbad) alone and compiled (v1, fgood) cleanly without crashing on the full batch;
+        # Batch 3 pre-tested (v2, fbad) alone -> passed -> kept both bases in Batch 3's single compile.
+        self.assertEqual(observed, [
+            ('compile', [('v0_bp', 'fgood_b'), ('v0_bp', 'fbad_b')]),
+            ('compile', [('v0_bp', 'fgood_b')]),
+            ('compile', [('v0_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fgood_b')]),
+            ('compile', [('v2_bp', 'fbad_b')]),
+            ('compile', [('v2_bp', 'fgood_b'), ('v2_bp', 'fbad_b')]),
+            ('merge', 3),
+        ])
+        self.assertEqual(len(real_calls), 3)   # staged once per batch, never re-staged during bisection
+        self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v0\tfbad\nv1\tfbad\n')
+
+        # Resumed run: remove batch 2's cache while keeping batch 1 cached; batch 1's reused failed.tsv must still seed known_bad for batch 2.
+        shutil.rmtree(self.work / 'batches.applegpu_g18p/00002')
+        (self.work / 'key.applegpu_g18p').unlink(missing_ok=True)
+        (self.work / 'run.key').unlink(missing_ok=True)
+        observed.clear()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertEqual(observed, [
+            ('compile', [('v1_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fgood_b')]),
+            ('merge', 3),
+        ])
+
+    def test_isolate_non_repeating_and_max_failed_edges(self):
+        # Failure that does not repeat on any single pipeline raises IsolateFailed.
+        calls = []
+        def pair_only_fail(sub):
+            calls.append(list(sub))
+            return 'boom' if len(sub) > 1 else None
+        with self.assertRaisesRegex(po.IsolateFailed, 'does not repeat on one pipeline alone'):
+            po.isolate(['a', 'b'], pair_only_fail)
+        self.assertEqual(calls, [['a', 'b'], ['a'], ['b']])
+        # Respects max_failed budget (e.g. remaining budget after cross-batch pre-testing).
+        with self.assertRaisesRegex(po.IsolateFailed, f'more than {po.MAX_FAILED} pipelines'):
+            po.isolate(['bad1', 'bad2', 'ok'], lambda sub: 'err' if any(x.startswith('bad') for x in sub) else None, max_failed=1)
 
     def test_a_failing_base_in_one_group_keeps_the_other_groups(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
@@ -738,6 +986,111 @@ class Build(BuildCase):
         with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
             self.main('--batch-size','2','--os-min','27.0')
         self.assertEqual(observed, [('merge',2)])
+
+    @staticmethod
+    def _fake_macho(pre_metallib, metallib_size, wrapped=False):   # minimal 64-bit Mach-O with __TEXT,__metallib for pre_metallib_bytes / macho_offsets_ok tests
+        vmaddr = fileoff = 1024
+        addr = pre_metallib + (1 << 32) if wrapped else pre_metallib
+        off32 = pre_metallib & 0xFFFFFFFF
+        sect = struct.pack('<16s16sQQIIIIIIII', b'__metallib', b'__TEXT', addr, metallib_size, off32, 4, 0, 0, 0, 0, 0, 0)
+        seg = struct.pack('<II16sQQQQIIII', 0x19, 72 + len(sect), b'__TEXT', vmaddr, (addr - vmaddr) + metallib_size, fileoff, pre_metallib - fileoff + metallib_size, 1, 1, 1, 0) + sect
+        hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, 0x0100000C, 0, 12, 1, len(seg), 0, 0)
+        return hdr + seg + b'\0' * max(0, pre_metallib + metallib_size - len(hdr) - len(seg))
+
+    def test_parts_of(self):   # runs of pieces by object bytes, total bytes, and pipelines, in group order; a piece larger than a part alone
+        d = self.t / 'pieces'; d.mkdir(); ps = []
+        for i, n in enumerate((3, 3, 3, 9, 1)): p = d / f'{i}.mtl4a'; p.write_bytes(b'x' * n); ps.append(p)
+        with mock.patch.object(po, 'PART_BYTES', 6), mock.patch.object(po, 'PART_OBJECT_BYTES', 6), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [1] * 5)], [['0', '1'], ['2'], ['3'], ['4']])
+        with mock.patch.object(po, 'PART_BYTES', 100), mock.patch.object(po, 'PART_OBJECT_BYTES', 100), mock.patch.object(po, 'PART_PIPELINES', 3):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [2, 1, 1, 1, 1])], [['0', '1'], ['2', '3', '4']])
+        self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 1, 4), 'applegpu_g13s-part-01-of-04.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
+        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset is detected
+        m1, m2, bad = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a'
+        m1.write_bytes(self._fake_macho(2000, 1000))
+        m2.write_bytes(self._fake_macho(2000, 1000))
+        bad.write_bytes(self._fake_macho(2000, 1000, wrapped=True))
+        self.assertEqual(po.pre_metallib_bytes(m1), 2000)
+        self.assertTrue(po.macho_offsets_ok(m1))
+        self.assertFalse(po.macho_offsets_ok(bad))
+        with mock.patch.object(po, 'PART_BYTES', 10000), mock.patch.object(po, 'PART_OBJECT_BYTES', 3000), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of([m1, m2], [1, 1])], [['m1'], ['m2']])
+
+    def test_groups_past_a_part_make_more_files(self):   # Metroid Prime 4 Beyond: one merge of its 131 groups opened, but Metal looked up none of its bases
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual([x for x in observed if x[0] == 'merge'], [('merge', 1)] * 3)
+            files = sorted(f.name for f in self.out.glob('*.mtl4a'))
+            self.assertEqual(files, ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text().split()[0], '3')
+            self.assertIn('files\tapplegpu_g18p 3\n', (self.out / 'archive.tsv').read_text())
+            self.assertFalse(list(self.work.glob('*.partial')))
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused (a library folder has no run key: the archive key and every file)
+            (self.work / 'run.key').unlink(missing_ok=True); self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused: the archive key and every file
+            self.assertEqual(len(observed), n)
+            (self.out / 'applegpu_g18p-part-03-of-03.mtl4a').unlink(); (self.work / 'run.key').unlink(missing_ok=True)   # a file missing: merged again from the cached groups
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            # Removing parts.<arch> while multi-part files exist must re-merge all parts, never keep a truncated subset
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.assertEqual(po.published_parts(self.out, self.work, 'applegpu_g18p'), [])
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')),
+                             ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):   # the default limits: merged again, into one file
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 3)])
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            self.assertNotIn('files\t', (self.out / 'archive.tsv').read_text())
+            # One file within all limits and no parts.<arch> record (a build from before parts): kept, and parts.<arch> written
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            # Pre-parts single file with --part-pipelines override: must split, not reuse
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--part-pipelines', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+            # Back to one file, then test pre-parts single file exceeding PART_PIPELINES or PART_BYTES: merged again into parts
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_PIPELINES', 2): self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_BYTES', 1), mock.patch.object(po, 'PART_OBJECT_BYTES', 1):
+                self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+
+    def test_a_failed_part_merge_publishes_no_file(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, _ = self.batched_runner()
+        merges = []
+        def run(cmd, **kw):
+            if 'metal-pack' in [str(c) for c in cmd]:
+                merges.append(cmd)
+                if len(merges) == 2: return subprocess.CompletedProcess(cmd, 1)   # the second file
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', run), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+        self.assertFalse((self.work / 'key.applegpu_g18p').exists())
+        # A merged output with a wrapped 32-bit Mach-O section offset is rejected before publication
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'macho_offsets_ok', return_value=False), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
 
     def test_groups_are_the_default_above_the_batch_size(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
@@ -808,7 +1161,7 @@ class Build(BuildCase):
 
     def test_low_disk_space_stops_before_metal_tt(self):   # Cruis'n Blast: a full volume made metal-tt fail with only "applegpu-nt command failed"
         self.work.mkdir(parents=True); (self.work / 'translate-0001').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
-        with mock.patch.object(po.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(1 << 40, 1 << 40, 300 << 20)), mock.patch.object(po.vol_space, 'important_bytes', lambda p: None), \
+        with mock.patch.object(po.vol_space, 'free_bytes', return_value=300 << 20), \
                 self.assertRaises(SystemExit) as e: self.main()
         self.assertIn('GB free', str(e.exception)); self.assertEqual(self.calls, [])
         self.assertEqual(sorted(p.name for p in self.work.iterdir()), ['bases.mtl4-json'])   # a failed run's temporaries cleared
@@ -819,8 +1172,8 @@ class Build(BuildCase):
             if '-version' in cmd or '--show-sdk-version' in cmd: return self.fake_run(cmd)
             (self.work / 'translate-0001').mkdir(); (self.work / 'translate-0001/x').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
             return subprocess.CompletedProcess(cmd, 1)
-        usage = lambda _: shutil._ntuple_diskusage(1 << 40, 1 << 40, free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30)
-        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.shutil, 'disk_usage', usage), \
+        raw_free = lambda _: free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30
+        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.vol_space, 'free_bytes', return_value=100 << 30), mock.patch.object(po.vol_space, 'raw_free_bytes', side_effect=raw_free), \
                 mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work)])
         return str(e.exception), {p.name for p in self.work.iterdir()}
@@ -848,27 +1201,44 @@ class Prewarm(BuildCase):
         (self.prof / 'pso_manifest.tsv').write_text('# list\nS\tv\t0\nR\tr1\nC\tc_b\nM\t-\tm1\nR\tr1\nR\tr2\n')
         self.host = self.t / 'dmhost'; self.host.write_bytes(b'host 1')
         self.vbp = hashlib.sha256((self.lib / 'v_bp.metallib').read_bytes()).hexdigest().upper()
-        self.host_runs, self.tt, self.periods, self.host_exit, self.tt_fail, self.write_scripts = [], [], 2, 0, (), True
+        self.host_runs, self.tt, self.host_exit, self.tt_fail, self.extra_pipelines = [], [], 0, (), []
+
+    def _export_doc(self, vbp_hash, f_hash=None):
+        libs = [{'label': vbp_hash, 'path': 'v_bp.metallib'}]
+        lfns = [{'label': f'F{i}', 'name': 'main0', 'library': vbp_hash} for i in range(4)]
+        pipes = [
+            {'kind': 'render_pipeline_descriptors', 'key': '0000000000000011', 'desc': {'vertex_function_descriptor': 'fnd:F0', 'label': 'p00'}},
+            {'kind': 'render_pipeline_descriptors', 'key': '0000000000000012', 'desc': {'vertex_function_descriptor': 'fnd:F1', 'label': 'p01'}},
+            {'kind': 'render_pipeline_descriptors', 'key': '0000000000000013', 'desc': {'vertex_function_descriptor': 'fnd:F2', 'label': 'p02'}},
+            {'kind': 'mesh_render_pipeline_descriptors', 'key': '0000000000000014', 'desc': {'mesh_function_descriptor': 'fnd:F0', 'label': 'm0'}},
+        ]
+        if f_hash:
+            libs.append({'label': f_hash, 'path': 'f_b.metallib'})
+            lfns.append({'label': 'FF', 'name': 'main0', 'library': f_hash})
+            pipes.append({'kind': 'render_pipeline_descriptors', 'key': '0000000000000015', 'desc': {'vertex_function_descriptor': 'fnd:FF', 'label': 'p_fb'}})
+        pipes.extend(self.extra_pipelines)
+        return {'format': 1, 'chain': 'X', 'depth': 'near=0', 'lines': len(pipes),
+                'libraries': libs, 'function_descriptors': {'library_function_descriptors': lfns}, 'pipelines': pipes}
 
     def fake_run(self, cmd, **kw):
         cmd = [str(c) for c in cmd]
         if cmd == ['sysctl', '-n', 'kern.osversion']: return subprocess.CompletedProcess(cmd, 0, '25A1\n', '')
-        if cmd == [str(self.host)]:   # the bundle form: per period an archive for this Mac, its index and its script; the stamp
+        if cmd == [str(self.host)]:   # DM_PSO_PREBUILD=export: writes prewarm_export.json and prewarm.tsv without compiling
             env = kw['env']; self.host_runs.append(env); made = Path(env['DM_PSO_PREBUILD_OUT']); made.mkdir(parents=True, exist_ok=True)
-            for k in range(self.periods if not self.host_exit else 0):
-                (made / f'{self.MAC}-prewarm-{k:02d}.mtl4a').write_bytes(b'mac'); (made / f'{self.MAC}-prewarm-{k:02d}.keys').write_bytes(b'DMPSOIX2' + bytes([k]))
-                if self.write_scripts:
-                    rp = [{'vertex_function_descriptor': f'fnd:F{k}{i}', 'label': f'p{k}{i}'} for i in range(3)]
-                    (made / f'prewarm-{k:02d}.mtl4-json').write_text(json.dumps({'libraries': [{'label': self.vbp, 'path': '_Path_not_available_for_lib_from_data_with_UUID_' + self.vbp}],
-                        'function_descriptors': {'library_function_descriptors': [{'label': f'F{k}{i}', 'name': 'main0', 'library': self.vbp} for i in range(3)]},
-                        'pipeline_descriptors': {'render_pipeline_descriptors': rp, 'mesh_render_pipeline_descriptors': [{'mesh_function_descriptor': f'fnd:F{k}0', 'label': f'm{k}'}]}}))
-            if not self.host_exit: (made / 'prewarm.tsv').write_text('chain\tX\n')
-            print('[dm] [nvn-mtl] pipeline prebuild: the prewarm lists\' 3 lines in 1.0 s: 2 render pipelines', file=kw['stdout'])
+            if not self.host_exit:
+                vbp_h = hashlib.sha256((self.lib / 'v_bp.metallib').read_bytes()).hexdigest().upper() if (self.lib / 'v_bp.metallib').is_file() else self.vbp
+                fb_h = hashlib.sha256((self.lib / 'f_b.metallib').read_bytes()).hexdigest().upper() if (self.lib / 'f_b.metallib').is_file() and getattr(self, 'include_fb', False) else None
+                doc = self._export_doc(vbp_h, fb_h)
+                (made / 'prewarm_export.json').write_text(json.dumps(doc))
+                (made / 'prewarm.tsv').write_text(f'chain\tX\ndepth\tnear=0\nlines\t{doc["lines"]}\npipelines\t{len(doc["pipelines"])}\n')
+                print(f'[dm] [nvn-mtl] pipeline prebuild: exported {len(doc["pipelines"])} unique pipelines from {doc["lines"]} prewarm lines in 0.1 s', file=kw['stdout'])
             return subprocess.CompletedProcess(cmd, self.host_exit)
-        if 'metal-tt' in cmd and ('-ios-version-min' in cmd or '-macos-version-min' in cmd) and 'pipelines.mtl4-json' in cmd[8]:
+        if 'metal-tt' in cmd and ('-ios-version-min' in cmd or '-macos-version-min' in cmd) and ('run.mtl4-json' in cmd[8] or 'pipelines.mtl4-json' in cmd[8]):
             d = json.loads(Path(cmd[8]).read_text()); labels = [x['label'] for k in po.PIPELINE_KINDS for x in d['pipeline_descriptors'].get(k, [])]
             self.tt.append((cmd[5], labels)); self.assertTrue(Path(d['libraries'][0]['path']).is_file())   # the library found by its bytes
             if set(labels) & set(self.tt_fail): return subprocess.CompletedProcess(cmd, 1)
+            Path(cmd[cmd.index('-o') + 1]).write_bytes(f'archive {cmd[5]}'.encode())
+            return subprocess.CompletedProcess(cmd, 0)
         if 'metal-pack' in cmd: self.tt.append(('pack', len(cmd) - 8)); Path(cmd[cmd.index('-o') + 1]).write_bytes(b'packed'); return subprocess.CompletedProcess(cmd, 0)
         return super().fake_run(cmd, **kw)
 
@@ -904,50 +1274,82 @@ class Prewarm(BuildCase):
 
     def test_files_beside_the_archive_and_reuse(self):
         with mock.patch.dict(os.environ, DM_SAVE='/x/save', DM_PSO_PREBUILD_THREADS='3'):
-            self.assertEqual(self.main('--gpu', 'g18p,g17p', '--prewarm-host', str(self.host)), 0)
+            self.assertEqual(self.main('--gpu', 'g18p,g17p', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
         env = self.host_runs[0]
-        self.assertEqual((env['DM_PSO_PREBUILD'], env['DM_PSO_BUNDLE'], env['DM_PSO_PREBUILD_DEPTH'], env['DM_MSL_DIR']), ('tool', 'off', 'zero', str(self.t)))
+        self.assertEqual((env['DM_PSO_PREBUILD'], env['DM_PSO_ARCHIVE'], env['DM_PSO_BUNDLE'], env['DM_PSO_PREBUILD_DEPTH'], env['DM_MSL_DIR']),
+                         ('export', 'off', 'off', 'zero', str(self.t)))
         self.assertEqual(Path(env['DM_PSO_MANIFEST']).read_text(), 'R\tr1\nM\t-\tm1\nR\tr2\n')   # the M rows' mesh pipelines too
         self.assertEqual(sorted(p.name for p in Path(env['DM_NVN_SHMAP']).parent.iterdir()), ['c1_full.tsv', 'shader_map.tsv'])   # no pair list: those are the archive's
         self.assertFalse(any(k in env for k in ('DM_SAVE', 'DM_PSO_USER')))
-        self.assertEqual(env.get('DM_PSO_PREBUILD_THREADS'), '3')   # passed on: fewer workers on a small Mac
+        self.assertEqual(env.get('DM_PSO_PREBUILD_THREADS'), '3')
+        self.assertEqual(env.get('DM_NVN_ROP_F16'), '1')
         names = sorted(p.name for p in self.out.iterdir())
         for arch in ('applegpu_g17p', 'applegpu_g18p'):
             for k in range(2):
                 self.assertIn(f'{arch}-prewarm-{k:02d}.mtl4a', names)
-                self.assertEqual((self.out / f'{arch}-prewarm-{k:02d}.keys').read_bytes(), b'DMPSOIX2' + bytes([k]))   # this Mac's index of the same period
+                kdata = (self.out / f'{arch}-prewarm-{k:02d}.keys').read_bytes()
+                self.assertEqual(kdata[:8], b'DMPSOIX2')
+                self.assertEqual(struct.unpack('<II', kdata[8:16]), (1, 2))
         self.assertEqual((self.out / 'applegpu_g18p-prewarm-01.mtl4a').read_bytes(), b'archive applegpu_g18p')
         self.assertIn('applegpu_g18p.mtl4a', names); self.assertIn('prewarm.tsv', names)
         self.assertEqual(sorted(a for a, _ in self.tt), ['applegpu_g17p'] * 2 + ['applegpu_g18p'] * 2)
-        self.assertEqual(self.tt[0][1], ['p00', 'p01', 'p02', 'm0'])
+        self.assertEqual(self.tt[0][1], ['p00', 'p01'])
         self.assertIn('prewarm\t4 files', (self.out / 'archive.tsv').read_text())
         self.host_runs.clear(); self.tt.clear()
-        self.main('--gpu', 'g18p,g17p', '--prewarm-host', str(self.host))
+        self.main('--gpu', 'g18p,g17p', '--batch-size', '2', '--prewarm-host', str(self.host))
         self.assertEqual((self.host_runs, self.tt), ([], []))   # inputs unchanged: nothing runs
-        self.main('--gpu', 'g18p', '--prewarm-host', str(self.host))
+        self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
         self.assertEqual((self.host_runs, self.tt), ([], []))
         self.assertFalse(list(self.out.glob('applegpu_g17p*')))   # a GPU no longer asked for
-        (self.prof / 'pso_manifest.tsv').write_text('R\tr3\n')
-        self.main('--gpu', 'g18p', '--prewarm-host', str(self.host))
-        self.assertEqual((len(self.host_runs), len(self.tt)), (1, 0))   # new rows: the host runs again; its scripts are the same bytes here, so metal-tt has nothing new
+        # Host binary changes without changing exported descriptors: re-exports in seconds, 0 metal-tt compiles!
+        self.host.write_bytes(b'host 2')
+        self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual((len(self.host_runs), len(self.tt)), (1, 0))
+        self.host_runs.clear()
+        # Appending new rows to the manifest compiles ONLY the new tail batch, reusing earlier batches!
+        self.extra_pipelines = [{'kind': 'render_pipeline_descriptors', 'key': '0000000000000099', 'desc': {'vertex_function_descriptor': 'fnd:F3', 'label': 'p_new'}}]
+        (self.prof / 'pso_manifest.tsv').write_text('R\tr1\nM\t-\tm1\nR\tr2\nR\tr3\n')
+        self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual(len(self.host_runs), 1)
+        self.assertEqual(self.tt, [('applegpu_g18p', ['p_new'])])
+        self.assertTrue((self.out / 'applegpu_g18p-prewarm-02.mtl4a').is_file())
         self.main('--gpu', 'g18p')
         self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))   # without a host: none, not stale ones
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
 
+    def test_shader_change_recompiles_only_affected_batch(self):
+        self.include_fb = True
+        self.assertEqual(self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(len(self.tt), 3)   # [p00,p01], [p02,m0], [p_fb]
+        self.tt.clear(); self.host_runs.clear()
+        (self.lib / 'f_b.metallib').write_bytes(metallib([('main0', False), ('changed', False)]))
+        self.assertEqual(self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(len(self.host_runs), 1)
+        self.assertEqual(self.tt, [('applegpu_g18p', ['p_fb'])])   # only the batch using f_b.metallib recompiled
+
     def test_groups_and_a_pipeline_metal_tt_cannot_compile(self):
-        self.periods, self.tt_fail = 1, ('p01',)
-        self.assertEqual(self.main('--batch-size', '2', '--prewarm-host', str(self.host)), 0)
-        compiled = [x for x in self.tt if x[0] != 'pack']
-        self.assertEqual(compiled[0], ('applegpu_g18p', ['p00', 'p01']))
-        self.assertIn(('applegpu_g18p', ['p00']), compiled); self.assertIn(('applegpu_g18p', ['p02', 'm0']), compiled)
-        self.assertEqual(self.tt[-1], ('pack', 2))
-        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.mtl4a').read_bytes(), b'packed')
+        self.tt_fail = ('p01',)
+        self.assertEqual(self.main('--batch-size', '4', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(self.tt, [
+            ('applegpu_g18p', ['p00', 'p01', 'p02', 'm0']),
+            ('applegpu_g18p', ['p00', 'p01']),
+            ('applegpu_g18p', ['p00']),
+            ('applegpu_g18p', ['p01']),
+            ('applegpu_g18p', ['p02', 'm0']),
+            ('pack', 2),
+        ])
         self.assertIn('1 pipelines left out', (self.out / 'archive.tsv').read_text())
-        self.assertFalse((self.out / 'applegpu_g18p-prewarm-00.keys').exists())   # a complete index must not claim the omitted pipeline, shadowing its device capture
+        # Exact index: complete=1 with ONLY the 3 compiled keys (omitted p01 key 0x12 is excluded, never shadowing device capture)
+        kdata = (self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes()
+        self.assertEqual(kdata[:8], b'DMPSOIX2')
+        complete, count = struct.unpack('<II', kdata[8:16])
+        self.assertEqual((complete, count), (1, 3))
+        keys = struct.unpack('<3Q', kdata[16:])
+        self.assertEqual(keys, (0x11, 0x13, 0x14))
         self.tt.clear()
-        self.main('--batch-size', '2', '--prewarm-host', str(self.host))
+        self.main('--batch-size', '4', '--prewarm-host', str(self.host))
         self.assertEqual(self.tt, [])
-        self.assertFalse((self.out / 'applegpu_g18p-prewarm-00.keys').exists())   # the cached partial archive has the same contract
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(), kdata)
 
     def test_library_changes_invalidate_host_cache_without_a_new_stamp(self):
         args = (self.host, 'R\tr1\n', [self.prof / 'shader_map.tsv'], self.lib, False, 'OS')
@@ -957,11 +1359,16 @@ class Prewarm(BuildCase):
         os.utime(lib, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertNotEqual(po.prewarm_host_key(*args), key)
 
+    def test_ios_prewarm_takes_the_targets_rop_f16(self):
+        self.assertEqual((po.rop_f16_for('ios'), po.rop_f16_for('macos')), ('1', None))
+        args = (self.host, 'R\tr1\n', [self.prof / 'shader_map.tsv'], self.lib, False, 'OS', False)
+        self.assertNotEqual(po.prewarm_host_key(*args, rop_f16='1'), po.prewarm_host_key(*args, rop_f16=None))
+
     def test_relative_host_and_child_paths(self):
         with contextlib.chdir(self.t):
             self.assertEqual(self.main('--msl', self.lib.name, '--out', 'out', '--work', 'work', '--prewarm-host', 'dmhost'), 0)
         env = self.host_runs[0]
-        for name in ('DM_PSO_ARCHIVE', 'DM_PSO_PREBUILD_OUT', 'DM_PSO_MANIFEST', 'DM_MSL_DIR', 'DM_NVN_SHMAP'):
+        for name in ('DM_PSO_PREBUILD_OUT', 'DM_PSO_MANIFEST', 'DM_MSL_DIR', 'DM_NVN_SHMAP'):
             self.assertTrue(Path(env[name]).is_absolute(), name)
 
     def test_host_launch_error_keeps_pair_archive(self):
@@ -992,34 +1399,31 @@ class Prewarm(BuildCase):
             self.main()
             self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))
 
-    def test_macos_native_prewarm_skips_metal_tt_and_compiles_other_gpus(self):
-        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--prewarm-host', str(self.host)), 0)
-        self.assertEqual(self.tt, [])   # this Mac's GPU publishes the host's native captures directly
+    def test_macos_prewarm_compiles_via_cached_metal_tt_and_adds_other_gpus(self):
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(sorted(a for a, _ in self.tt), ['applegpu_g16g'] * 2)
         archive = self.out / 'applegpu_g16g-prewarm-00.mtl4a'
-        self.assertEqual(archive.read_bytes(), b'mac')
-        self.assertEqual(archive.stat().st_ino, (self.work / 'prewarm/host/applegpu_g16g-prewarm-00.mtl4a').stat().st_ino)
+        self.assertEqual(archive.read_bytes(), b'archive applegpu_g16g')
         before = (archive.stat().st_ino, archive.stat().st_ctime_ns)
-        self.host_runs.clear()
-        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--prewarm-host', str(self.host)), 0)
-        self.assertEqual(self.host_runs, [])
+        self.host_runs.clear(); self.tt.clear()
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual((self.host_runs, self.tt), ([], []))
         self.assertEqual((archive.stat().st_ino, archive.stat().st_ctime_ns), before)
-        # Adding another Mac GPU compiles only that GPU's scripts with metal-tt and keeps this Mac's native files.
-        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g,g17p', '--prewarm-host', str(self.host)), 0)
+        # Adding another Mac GPU compiles only that GPU's batches and preserves g16g's published files.
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g,g17p', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)
         self.assertEqual(sorted(a for a, _ in self.tt), ['applegpu_g17p'] * 2)
         self.assertEqual((self.out / 'applegpu_g17p-prewarm-00.mtl4a').read_bytes(), b'archive applegpu_g17p')
-        self.assertEqual((self.out / 'applegpu_g17p-prewarm-00.keys').read_bytes(), b'DMPSOIX2\x00')
         self.assertEqual((archive.stat().st_ino, archive.stat().st_ctime_ns), before)
         # Dropping --prewarm-host clears prewarm files while keeping the pair archive.
         self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g'), 0)
         self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g16g.mtl4a'])
         self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))
 
-    def test_macos_prewarm_only_bundle_without_base_or_metal_tt(self):
+    def test_macos_prewarm_only_bundle(self):
         (self.prof / 'shader_pairs.tsv').write_text('# cover: single-stage padding pairs\nv\tf\n')
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / 'applegpu_g16g-prewarm-99.mtl4a').write_bytes(b'stale')
-        with mock.patch.object(po, 'tool_version', side_effect=AssertionError('native macOS prewarm-only must not require metal-tt')):
-            self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--no-compute', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--batch-size', '2', '--no-compute', '--prewarm-host', str(self.host)), 0)
         self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
         self.assertTrue((self.out / 'prebuilt.tsv').is_file())
         self.assertTrue((self.out / 'prewarm.tsv').is_file())
@@ -1028,38 +1432,36 @@ class Prewarm(BuildCase):
         self.assertEqual(list(self.out.glob('*.mtl4a')), [])
         self.assertFalse((self.out / 'prewarm.tsv').exists())
 
-    def test_macos_other_gpu_prewarm_failure_keeps_native_files(self):
-        self.tt_fail = ('p00', 'p01', 'p02', 'm0', 'p10', 'p11', 'p12', 'm1')
+    def test_macos_other_gpu_prewarm_failure_keeps_working_gpu_files(self):
+        def fail_g17p(cmd, **kw):
+            cmd_s = [str(c) for c in cmd]
+            if 'metal-tt' in cmd_s and 'applegpu_g17p' in cmd_s and ('run.mtl4-json' in cmd_s[8]):
+                return subprocess.CompletedProcess(cmd_s, 1)
+            return self.fake_run(cmd, **kw)
         out = io.StringIO()
-        with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
-            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g16g,g17p', '--os-min', '27.0', '--prewarm-host', str(self.host)])
+        with mock.patch.object(po.subprocess, 'run', fail_g17p), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g16g,g17p', '--batch-size', '2', '--os-min', '27.0', '--prewarm-host', str(self.host)])
         self.assertEqual(r, 0)
         self.assertEqual(sorted(p.name for p in self.out.glob('*-prewarm-*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
         self.assertIn('[RED] pso_offline: prewarm: applegpu_g17p:', out.getvalue())
-        # Without scripts at all, this Mac's native files still publish while the other GPU warns.
-        shutil.rmtree(self.work / 'prewarm')
-        self.write_scripts, self.tt_fail = False, ()
-        out = io.StringIO()
-        with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
-            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g16g,g17p', '--os-min', '27.0', '--prewarm-host', str(self.host)])
-        self.assertEqual(r, 0)
-        self.assertEqual(sorted(p.name for p in self.out.glob('*-prewarm-*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
-        self.assertIn('wrote 0 pipelines scripts', out.getvalue())
 
-    def test_a_failed_host_leaves_the_archive(self):
-        self.out.mkdir(); (self.out / 'applegpu_g18p-prewarm-07.mtl4a').write_bytes(b'old')
-        self.host_exit = 1
+    def test_a_failed_host_leaves_the_archive_and_keeps_prior_export(self):
+        self.main('--prewarm-host', str(self.host))
+        prior_export = (self.work / 'prewarm/export/prewarm_export.json').read_text()
+        self.host.write_bytes(b'broken host'); self.host_exit = 1
         out = io.StringIO()
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
             r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--prewarm-host', str(self.host)])
         self.assertEqual(r, 0)
-        self.assertIn('[RED] pso_offline: prewarm: the host\'s prebuild tool made 0 files', out.getvalue())
+        self.assertIn('[RED] pso_offline: prewarm: the host\'s prebuild exporter failed', out.getvalue())
         self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
         self.assertIn('prewarm\tnone (failed)', (self.out / 'archive.tsv').read_text())
-        self.host_exit = 0; self.host_runs.clear()
+        self.assertEqual((self.work / 'prewarm/export/prewarm_export.json').read_text(), prior_export)   # staging failure did not wipe prior export
+        self.host.write_bytes(b'fixed host'); self.host_exit = 0; self.host_runs.clear(); self.tt.clear()
         self.main('--prewarm-host', str(self.host))
-        self.assertEqual(len(self.host_runs), 1)   # nothing kept from the failed run
-        self.assertTrue((self.out / 'applegpu_g18p-prewarm-01.mtl4a').is_file())
+        self.assertEqual(len(self.host_runs), 1)
+        self.assertEqual(self.tt, [])   # cached metal-tt batches survived the failed export!
+        self.assertTrue((self.out / 'applegpu_g18p-prewarm-00.mtl4a').is_file())
 
     @unittest.skipUnless(shutil.which('xcrun'), 'needs Xcode and Metal')
     def test_metal_tt_takes_a_mesh_pipeline(self):   # the M rows: a native mesh pipeline descriptor, as the host's script writes it, compiles for an iPhone's GPU

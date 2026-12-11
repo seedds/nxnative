@@ -1,0 +1,27 @@
+# Dungeons of Dreadrock - The Dead King's Secret (Switch update 1.07, v196608).
+title_id	0100DC601B96E000
+program_id	0100DC601B96E000
+name	Dungeons of Dreadrock - The Dead King's Secret
+ipa	DungeonsOfDreadrockTheDeadKingsSecret.ipa
+app_category	public.app-category.games
+
+build	v196608	1.07	main=e5b912e453611405724180e5b84761eb	subsdk0=9e1376576f4cf0dabbc1e2945ff29240	sdk=cef4b66df7580347c8a6fd2f00578967
+package	v196608
+shader_versions	v196608
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.dat:.mp4:.png:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource, so Unity uses virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# The game sets NVN depth to near zero. Build the offline pipeline bases in that mode.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Dungeons of Dreadrock - The Dead King's Secret shaders

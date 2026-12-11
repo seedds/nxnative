@@ -26,6 +26,7 @@ typedef NSView DmView;
 
 void front_web_attach(DmView *box);   // front_mac.m / front_ios.m: puts the page's view over the game picture (main thread)
 void front_web_detach(DmView *box);   // and takes it away again, handing the keyboard focus back to the game
+int dm_audio_muted(void);             // hle_audio.c: process-wide mute (DM_AUDIO_MUTE / live toggle)
 
 static NSString *const SHIM = @R"JS(
 (function () {
@@ -325,7 +326,7 @@ static NSString *mime(NSString *ext) {
 #if TARGET_OS_IPHONE
     c.allowsInlineMediaPlayback = YES;
 #endif
-    const char *ae = getenv("DM_AUDIO"); int sound = ae ? atoi(ae) != 0 : TARGET_OS_IPHONE;   // as hle_audio.c real_audio
+    const char *ae = getenv("DM_AUDIO"); int sound = (ae ? atoi(ae) != 0 : TARGET_OS_IPHONE) && !dm_audio_muted();   // as hle_audio.c real_audio + mute
     const char *dbg = getenv("DM_WEB_LOG");   // DM_WEB_LOG=1: each key the page is given and where the focus is after it
     NSString *cfg = [NSString stringWithFormat:@"window.__dm_cfg={muted:%s,repeat_delay:%u,repeat_pulse:%u,debug:%s};", sound ? "false" : "true", o.repeat_delay, o.repeat_pulse, dbg && atoi(dbg) ? "true" : "false"];
     [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[cfg stringByAppendingString:SHIM] injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];

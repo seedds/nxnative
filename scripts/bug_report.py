@@ -41,7 +41,7 @@ ALLOWED = (
     '~/Library/Logs/DiagnosticReports/ crash reports (.ips, .crash) of dmhost or the app, the newest 3 of the last 7 days',
     '/Library/Logs/DiagnosticReports/ and ~/Library/Logs/DiagnosticReports/ GPU fault reports (gpuEvent-<process>-*.ips) of dmhost or the app written during this game\'s last two Mac app runs (with no Mac app log, of the last 7 days, marked as not matched), the newest 10',
     '/Library/Logs/DiagnosticReports/ and ~/Library/Logs/DiagnosticReports/ Metal compiler crash reports (MTLCompilerService-*.ips) whose responsible process is dmhost or the app: those of this app\'s coalition, and of a host run another way during this game\'s last two Mac app runs or its build\'s host steps (with neither, of the last 7 days, marked as not matched), the newest 5',
-    'Info.plist of the app (a few keys, or of a matching Mac .app directly in the NSP folder for its commit and shader chain stamps), game.tsv of the profile (name and build rows), dm/gfx/nvn/dmsh_chain.h, the names of the b-<V> folders in the app\'s Contents/Resources/msl/ or the build\'s shader/, shader/cache/ and shader/ios/',
+    'Info.plist of the app (a few keys, or of a matching Mac .app directly in the NSP folder for its commit and shader chain stamps), game.tsv of the profile (name and build rows), dm/gfx/nvn/dmsh_chain.h, the names of the b-<V> folders in the app\'s ShaderLibraries bundle (or Contents/Resources/msl/) or the build\'s shader/, shader/cache/ and shader/ios/',
 )
 
 HEX = r'[0-9a-fA-F]'
@@ -169,17 +169,22 @@ def shader_dirs(app, build):
     """Available library names only (a folder b-<chain>/ or its image b-<chain>.img, which dmsh_build.py writes); a build may retain several old chains, so none establishes the chain the player ran."""
     root = app if app else build
     app_root = app.resolve() if app else None
-    dirs = [app / 'Contents/Resources/msl'] if app else [build / s for s in ('shader', 'shader/cache', 'shader/ios')] if build else []
+    if app:
+        bundle_msl = app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl'
+        dirs = [bundle_msl, app / 'Contents/Resources/msl']
+    else:
+        dirs = [build / s for s in ('shader', 'shader/cache', 'shader/ios')] if build else []
     found = []
     for d in dirs:
-        if d.is_symlink():
-            # Packed Mac apps link Contents/Resources/msl into Contents/PlugIns/ShaderLibraries.bundle; follow only symlinks that stay inside the app.
+        if app_root:
+            # Stay inside the app bundle (older packed Mac apps linked Contents/Resources/msl into ShaderLibraries.bundle).
             try:
-                if not app_root or not d.resolve().is_relative_to(app_root): continue
+                if not d.resolve().is_relative_to(app_root): continue
             except OSError: continue
         if not d.is_dir(): continue
         found.extend(p.relative_to(root).as_posix() for p in d.iterdir()
                      if not p.is_symlink() and ((p.is_dir() and re.fullmatch(r'b-[0-9a-f]+', p.name)) or (p.is_file() and re.fullmatch(r'b-[0-9a-f]+\.img', p.name))))
+        if app and found: break
     return sorted(found)
 
 

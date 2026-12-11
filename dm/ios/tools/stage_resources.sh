@@ -13,6 +13,7 @@ case "$APP" in /*.app) ;; *) die "Unexpected app resource destination: $APP";; e
 resource_dm=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parents[2])' "$0")
 check_program() {   # RomFS, marker, shader libraries, shader folder
     python3 "$resource_dm/tools/romfs.py" "$1" "$2" || die "Game files unavailable: $1/$2"
+    [ "$4" != none ] || return 0
     [ -d "$3" ] || [ -f "$3" ] || die "Shader libraries unavailable: $3"
     # The host is compiled from the repository's current sources and loads only msl/b-<its chain version>: after a chain change (a pull, dmsh_chain.py --header) the prepared shaders are another chain's
     case "$4" in b-*)
@@ -37,6 +38,9 @@ if [ -n "$DM_RESOURCE_PROGRAMS" ]; then
     while IFS=$'\t' read -r pn romfs marker shaders msldir; do check_program "$romfs" "$marker" "$shaders" "$msldir"; done < <(prog_rows)
 else check_program "$DM_RESOURCE_ROMFS" "$DM_RESOURCE_MARKER" "$DM_RESOURCE_SHADERS" "$DM_RESOURCE_MSLDIR"; fi
 [ -z "$DM_RESOURCE_AOC" ] || [ -d "$DM_RESOURCE_AOC" ] || die "Add-on content unavailable: $DM_RESOURCE_AOC"
+DM_RESOURCE_MODS=${DM_RESOURCE_MODS:-}   # (a project prepared before packed mods has none)
+mods=(); IFS=: read -r -a mods <<< "$DM_RESOURCE_MODS"
+for m in ${mods[@]+"${mods[@]}"}; do [ -n "$m" ] || continue; [ -d "$m" ] || die "Mod folder unavailable: $m"; done
 DM_RESOURCE_PSO=${DM_RESOURCE_PSO:-}   # (a project prepared before the pipeline archive has none)
 [ -z "$DM_RESOURCE_PSO" ] || [ -f "$DM_RESOURCE_PSO/prebuilt.tsv" ] || die "Pipeline archive unavailable: $DM_RESOURCE_PSO"
 echo 'Copy game resources (the first build copies the complete game; later builds sync changes)'
@@ -77,6 +81,7 @@ sync_libraries() {   # shader libraries (a folder, or an NVN game's one file: dm
 }
 sync_program_libraries() {
     local gl="${1%/*}/gl" keep_gl=0 old
+    if [ "$3" = none ]; then rm -rf "${2:?}"; return; fi
     sync_libraries "$1" "$2" "$3"
     if [[ "$3" = b-* ]] && [ -f "$gl/gl_shaders.metallib" ] && [ -f "$gl/gl_shaders.tsv" ]; then
         sync_libraries "$gl" "$2" gl
@@ -132,6 +137,20 @@ if [ -n "$DM_RESOURCE_AOC" ]; then
     fi
 else
     rm -rf "$APP/aoc"
+fi
+# The mod folders (build_ipa.sh DM_IOS_ROMFS_OVERLAY) as mods/<NNN>, the names keeping their order for main.m
+keep_mods=' '; i=0
+for m in ${mods[@]+"${mods[@]}"}; do
+    [ -n "$m" ] || continue
+    slot=$(printf '%03d' "$i")
+    sync_dir "$m" "$APP/mods/$slot"
+    keep_mods="$keep_mods $slot "
+    i=$((i + 1))
+done
+if [ "$i" -eq 0 ]; then
+    rm -rf "$APP/mods"
+else
+    for old in "$APP/mods/"*; do [ -e "$old" ] || continue; case "$keep_mods" in *" $(basename "$old") "*) ;; *) rm -rf "$old";; esac; done
 fi
 # The pipeline archive made offline (the shader pairs' bases, build_ipa.sh): the app hands <App>/pso to the host as DM_PSO_BUNDLE
 if [ -n "$DM_RESOURCE_PSO" ]; then

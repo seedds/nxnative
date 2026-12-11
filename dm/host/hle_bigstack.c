@@ -54,8 +54,11 @@ __asm__(
     ".private_extern _dm_bigstack_enter\n"
     "_dm_bigstack_enter:\n"
     "    mov x17, #0\n"
+    // _dm_bigstack_enter falls through into _dm_bigstack_enter_n, and "blr x16" falls through into _dm_bigstack_ret. The file is assembled with .subsections_via_symbols, so a plain
+    // global label starts an atom the linker may place anywhere (ThinLTO put _dm_bigstack_ret ahead of _dm_bigstack_enter); .alt_entry keeps each label in the atom of the code before it
     ".globl _dm_bigstack_enter_n\n"
     ".private_extern _dm_bigstack_enter_n\n"
+    ".alt_entry _dm_bigstack_enter_n\n"
     "_dm_bigstack_enter_n:\n"
     "    sub sp, sp, #0xb0\n"
     "    stp x29, x30, [sp, #0xa0]\n"
@@ -100,6 +103,7 @@ __asm__(
     "3:  blr x16\n"
     ".globl _dm_bigstack_ret\n"
     ".private_extern _dm_bigstack_ret\n"
+    ".alt_entry _dm_bigstack_ret\n"
     "_dm_bigstack_ret:\n"
     "    ldr x9, [x19]\n"
     "    mov sp, x9\n"

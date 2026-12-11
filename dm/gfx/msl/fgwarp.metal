@@ -1,6 +1,6 @@
 // Host-side frame synthesis (DM_FRAMEGEN, nvn_fg.inc):
-//   fgw_luma0 / fgw_down2   5-level quarter-resolution luma pyramid per snapshot slot
-//   fgw_search / fgw_median coarse-to-fine block matching (vectors from cur to prev in level pixels) + 3x3 median
+//   fgw_luma0 / fgw_down2   5-level quarter-resolution anti-aliased luma pyramid per snapshot slot
+//   fgw_search / fgw_median coarse-to-fine block matching (vectors from cur to prev in level pixels) + top/base 3x3 median
 //   fgw_conf / fgw_pin      mean camera motion accumulation + still-overlay (HUD) pinning to zero motion
 //   fgw_pick                per 2x2 pixels of the picture: pick best motion among {0, global mean, 3x3 block neighbours}
 //   fgw_interp              per pixel: pick best of 4 nearest 2x2 tiles (5-tap plus), Catmull-Rom bidirectional warp,
@@ -26,8 +26,15 @@ kernel void fgw_luma0(texture2d<float> src [[texture(0)]], texture2d<float, acce
 kernel void fgw_down2(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-    float2 uv = (float2(g) * 2.0f + 1.0f) / float2(src.get_width(), src.get_height());
-    dst.write(src.sample(s, uv), g);
+    // Separable 6-tap binomial low-pass [1, 5, 10, 10, 5, 1] / 32 via 3x3 hardware bilinear taps centered on 2*g + 1:
+    // suppresses Nyquist aliasing of periodic structures (stairs, tiles, fences) across pyramid levels.
+    float2 inv = 1.0f / float2(src.get_width(), src.get_height());
+    float2 uv = (float2(g) * 2.0f + 1.0f) * inv, o = (5.0f / 3.0f) * inv;
+    const float w0 = 3.0f / 16.0f, w1 = 10.0f / 16.0f;
+    float v = w0 * (w0 * src.sample(s, uv + float2(-o.x, -o.y)).r + w1 * src.sample(s, uv + float2(0.0f, -o.y)).r + w0 * src.sample(s, uv + float2(o.x, -o.y)).r)
+            + w1 * (w0 * src.sample(s, uv + float2(-o.x,  0.0f)).r + w1 * src.sample(s, uv).r                       + w0 * src.sample(s, uv + float2(o.x,  0.0f)).r)
+            + w0 * (w0 * src.sample(s, uv + float2(-o.x,  o.y)).r + w1 * src.sample(s, uv + float2(0.0f,  o.y)).r + w0 * src.sample(s, uv + float2(o.x,  o.y)).r);
+    dst.write(float4(v, 0, 0, 0), g);
 }
 
 static inline float fgw_px(texture2d<float> t, int2 q, int2 lim) { return t.read(uint2(clamp(q, int2(0), lim))).r; }
@@ -39,20 +46,42 @@ static float fgw_sad(texture2d<float> cur, texture2d<float> prev, int2 q, int2 d
     return c;
 }
 
+static float fgw_sad_f(texture2d<float> cur, texture2d<float> prev, int2 q, float2 d, int r, int2 lim, float2 inv_sz) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float c = 0;
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
+        float2 puv = (float2(q + int2(x, y)) + d + 0.5f) * inv_sz;
+        c += fabs(fgw_px(cur, q + int2(x, y), lim) - prev.sample(s, puv).r);
+    }
+    return c;
+}
+
 kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]], texture2d<float> coarse [[texture(2)]],
                        texture2d<float, access::write> mv [[texture(3)]], constant FgwParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
-    int2 lim = int2(cur.get_width(), cur.get_height()) - 1;
+    int2 sz = int2(cur.get_width(), cur.get_height()), lim = sz - 1;
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
     int2 q = int2(g); int r = p.patch;
-    float2 base = 0;
-    if (p.coarse) {
-        float bc = fgw_sad(cur, prev, q, int2(0), r, lim);
-        int2 cl = int2(coarse.get_width(), coarse.get_height()) - 1, cq = q / 2;
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-            float2 v = coarse.read(uint2(clamp(cq + int2(x, y), int2(0), cl))).xy * 2.0f;
-            float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
-            if (c < bc) { bc = c; base = v; }
+    float2 inv_sz = 1.0f / float2(sz);
+    if (!p.coarse) {
+        // Coarsest level: half-texel bilinear search so sub-texel perpendicular motion on sloped edges
+        // resolves directly instead of sliding multiple texels along the edge aperture.
+        float2 best = 0; float bestc = 1e30f;
+        int R2 = p.R * 2;
+        for (int y = -R2; y <= R2; y++) for (int x = -R2; x <= R2; x++) {
+            float2 d = float2(x, y) * 0.5f;
+            float c = fgw_sad_f(cur, prev, q, d, r, lim, inv_sz) + p.zbias * length(d);
+            if (c < bestc) { bestc = c; best = d; }
         }
+        mv.write(float4(best, 0, 0), g);
+        return;
+    }
+    float2 base = 0;
+    float bc = fgw_sad(cur, prev, q, int2(0), r, lim);
+    int2 cl = int2(coarse.get_width(), coarse.get_height()) - 1, cq = q / 2;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float2 v = coarse.read(uint2(clamp(cq + int2(x, y), int2(0), cl))).xy * 2.0f;
+        float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
+        if (c < bc) { bc = c; base = v; }
     }
     int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f;
     for (int y = -p.R; y <= p.R; y++) for (int x = -p.R; x <= p.R; x++) {
@@ -63,11 +92,11 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
     float2 v = float2(best);
     if (p.sub) {
         float c0 = fgw_sad(cur, prev, q, best, r, lim);
-        float cl = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
-        float cu = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
-        float dx = cl - 2.0f * c0 + cr, dy = cu - 2.0f * c0 + cd;
-        if (dx > 1e-4f) v.x += clamp(0.5f * (cl - cr) / dx, -0.5f, 0.5f);
-        if (dy > 1e-4f) v.y += clamp(0.5f * (cu - cd) / dy, -0.5f, 0.5f);
+        float cl_s = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
+        float cu_s = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
+        float dx = cl_s - 2.0f * c0 + cr_s, dy = cu_s - 2.0f * c0 + cd_s;
+        if (dx > 1e-4f) v.x += clamp(0.5f * (cl_s - cr_s) / dx, -0.5f, 0.5f);
+        if (dy > 1e-4f) v.y += clamp(0.5f * (cu_s - cd_s) / dy, -0.5f, 0.5f);
     }
     mv.write(float4(v, 0, 0), g);
 }

@@ -104,7 +104,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertGreaterEqual(high, 12)   # the gain that felt right in Ocarina of Time on a genuine Pro Controller
 
     def test_tv_resolution_is_listed_only_when_modules_query_switch2_display_resolution(self):
-        """vi-res: main or an NRO imports QueryDisplayBufferMaxResolution, or ListDisplays alongside an Ounce SDK module"""
+        """vi-res: main or an NRO imports QueryDisplayBufferMaxResolution, or ListDisplays / oe::GetDefaultDisplayResolution alongside an Ounce SDK module"""
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
         want_opts = [['auto', 'Automatic'], ['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['2160', '4K']]
         nro_rows = '# name\tsha256\tsize\tnrr\twhere\nrefused\t' + '0' * 64 + '\t0\nloop\t' + '1' * 64 + '\t4096\n'
@@ -116,7 +116,10 @@ class LauncherSettingsTests(unittest.TestCase):
                 ('ListDisplays with Switch 1 sdk', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: NX }'}, False),
                 ('ListDisplays with Switch 2 sdk', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
                 ('ListDisplays with Switch 2 subsdk0', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'subsdk0.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
-                ('Ounce sdk alone without VI resolution query', {'main.patched.bin': module('x'), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, False)]:
+                ('oe::GetDefaultDisplayResolution with Switch 1 sdk', {'main.patched.bin': module(OE_DEF_RES_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: NX }'}, False),
+                ('oe::GetDefaultDisplayResolution with Switch 2 sdk', {'main.patched.bin': module(OE_DEF_RES_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
+                ('oe::GetDefaultDisplayResolution with Switch 2 subsdk0', {'main.patched.bin': module(OE_DEF_RES_QUERY), 'subsdk0.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
+                ('Ounce sdk alone without VI/OE resolution query', {'main.patched.bin': module('x'), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, False)]:
             for platform in ('ios', 'mac'):
                 with self.subTest(case=case, platform=platform), tempfile.TemporaryDirectory() as tmp, \
                         patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
@@ -140,19 +143,24 @@ class LauncherSettingsTests(unittest.TestCase):
             (p1 / 'sdk.patched.bin').write_bytes(b'spec: Ounce')
             rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
             self.assertNotIn('DM_DISPLAY_RES', rows)
+            (p0 / 'main.patched.bin').write_bytes(module(OE_DEF_RES_QUERY))
+            rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
+            self.assertNotIn('DM_DISPLAY_RES', rows)
             (p1 / 'main.patched.bin').write_bytes(module(BUF_MAX_RES_QUERY))
             rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
             self.assertIn('DM_DISPLAY_RES', rows)
 
-    def test_launcher_and_host_ask_for_the_same_vi_res_queries(self):   # settings.py's vi-res and hle_vi.c's buf_max_res callers
+    def test_launcher_and_host_ask_for_the_same_vi_res_queries(self):   # settings.py's vi-res and host buf_max_res callers
         settings_text = (ROOT / 'dm/games/settings.py').read_text(encoding='utf-8')
         vi_text = (ROOT / 'dm/gfx/hle_vi.c').read_text(encoding='utf-8')
-        for prefix, full in (('_ZN2nn2vi31QueryDisplayBufferMaxResolution', BUF_MAX_RES_QUERY),
-                             ('_ZN2nn2vi12ListDisplays', LIST_DISPLAYS_QUERY)):
+        oe_text = (ROOT / 'dm/host/hle_oe.c').read_text(encoding='utf-8')
+        for prefix, full, host_text in (('_ZN2nn2vi31QueryDisplayBufferMaxResolution', BUF_MAX_RES_QUERY, vi_text),
+                                        ('_ZN2nn2vi12ListDisplays', LIST_DISPLAYS_QUERY, vi_text),
+                                        ('_ZN2nn2oe27GetDefaultDisplayResolution', OE_DEF_RES_QUERY, oe_text)):
             with self.subTest(prefix=prefix):
                 self.assertTrue(full.startswith(prefix))
                 self.assertIn(f"'{prefix}'", settings_text)
-                self.assertIn(f'"{full}"', vi_text)
+                self.assertIn(f'"{full}"', host_text)
 
     def test_a_hidden_default_falls_back_to_the_first_value_offered(self):
         rows = 'DM_X\tchoice\ta=A?vi-hdr,b=B,c=C?vi-hdr\ta\talways\tGame\tX\n'
@@ -192,6 +200,19 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn')['DM_SHOW_FPS']
         self.assertEqual((s['on'], s['off']), ('1', '0'))
 
+    def test_stick_deadzones_are_choice_rows_on_both_platforms(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        want_opts = [['default', 'Default'], ['0', 'Off'], ['5', '5%'], ['10', '10%'], ['15', '15%'], ['20', '20%'], ['25', '25%'], ['30', '30%'], ['40', '40%'], ['50', '50%']]
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                rows = {r['env']: r for r in listed['settings']}
+                for env in ('DM_STICK_DEADZONE_L', 'DM_STICK_DEADZONE_R'):
+                    s = rows[env]
+                    self.assertEqual((s['kind'], s['section'], s['default'], s['options']), ('choice', 'Controls', 'default', want_opts))
+                self.assertEqual(conforms(listed, schema, schema), [])
+
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
@@ -200,7 +221,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO'})   # Mac-only Display mode and NVN texture filtering
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode and focus pause
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
@@ -320,6 +341,13 @@ class LauncherSettingsTests(unittest.TestCase):
                 row = {s['env']: s for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}['DM_RENDER_SCALE']
             self.assertEqual((row['min'], row['max']), (0.5, top))
 
+    def test_every_setting_is_a_player_switch(self):   # docs/env_switches.tsv lists each settings row's variable with class player
+        rows = [l.split('\t') for l in (ROOT / 'docs/env_switches.tsv').read_text(encoding='utf-8').splitlines()[1:] if l]
+        cls = {r[0]: r[1] for r in rows if len(r) > 1}
+        keys = {l.split('\t')[0] for l in (ROOT / 'dm/games/settings.tsv').read_text(encoding='utf-8').splitlines() if l and not l.startswith('#') and l.startswith('DM_')}
+        self.assertTrue(keys)
+        self.assertEqual({k: cls.get(k) for k in keys if cls.get(k) != 'player'}, {})
+
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'
         for bad, why in [('DM_X\ttoggle\t-\t0\talways\tGame\tX\t\tlevel=basic\textra\n', 'columns'),
@@ -339,6 +367,7 @@ class LauncherSettingsTests(unittest.TestCase):
 HDR_QUERY = '_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE'
 BUF_MAX_RES_QUERY = '_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE'
 LIST_DISPLAYS_QUERY = '_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi'
+OE_DEF_RES_QUERY = '_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_'
 
 
 def module(symbol, defined=False):

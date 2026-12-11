@@ -1,0 +1,35 @@
+# Jack Jeanne, Switch update 1.0.2 (v131072).
+# Unity 2020.3.36f1 IL2CPP, FMOD, SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	010036D01937E000
+program_id	010036D01937E000
+
+# ---- App ----
+name	Jack Jeanne
+ipa	JackJeanne.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=55147087ccea499a4e869842a975d056	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Switch/global/sound/bgm
+zip_store	.assets:.dat:.mp4:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves virtual address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Jack Jeanne shaders
+# Pipeline prebuild follows the depth mode requested by the game.
+depth_mode	zero

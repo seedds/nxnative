@@ -116,8 +116,9 @@ else:
 #     independent (no PC-relative / branch / anything involving x18 or tpidr), asserted offline; when the host has no callback attached the gate block goes in and out once and returns
 #   FRAME_STEP = {build ID: function(ctx)}: the frame step stubs of a main ("Frame step in whole vsyncs" below)
 #   STUBS = {build ID: function(ctx)}: code a fix needs in the patch area, branched to from its sites ("Stubs" below)
-#   MATCH_STUBS = {module: [rule, ...]}: STUBS placed by the same function matcher as MATCH_FRAME_STEP, without a frame-step state page. A rule with fps_required=True disables
-#     native engine frame targets unless its stub sets ctx.fps_ready=True after installing every required correction; an unmatched future build keeps its original speed.
+#   MATCH_STUBS = {module: [rule, ...]}: STUBS placed by the same function matcher as MATCH_FRAME_STEP (nso_match.locate_stubs: independent named groups, with alternatives
+#     sharing a name), without a frame-step state page. A rule with fps_required=True disables native engine frame targets unless its stub sets ctx.fps_ready=True after
+#     installing every required correction; an unmatched future build keeps its original speed.
 #   MATCH_FRAME_STEP = {'main': [{name, size, fingerprints, stub}, ...]}: the frame step stubs of any main without FRAME_STEP, placed by the function they patch (nso_match.locate_stub:
 #     one complete unwind function of that size and fingerprint, or no stubs and a red line); stub(ctx) writes its sites at ctx.base + offsets inside that function. Rules are
 #     one patch's reviewed implementations (one name). Only the profile selected by DM_GAME participates, as for MATCH_CUTS. A rule's others = {label: {size, fingerprints}}
@@ -127,7 +128,9 @@ else:
 #   MATCH_CUTS = {module name: [nso_match rule, ...]}: fallback for modules without registered CUTS. Only the profile selected by DM_GAME participates; a derived profile uses
 #     the repository's rules, an external-only provisional profile its own. Missing or ambiguous matches are reported and skipped; known builds retain their exact CUTS.
 #     A rule of several functions applies whole or not at all. For such a module <name>.match.tsv lists the cuts of the profile's registered builds of it and each patch's result,
-#     which the NSP script reports with the build (what an unregistered build lost)
+#     which the NSP script reports with the build (what an unregistered build lost).
+#     A rule with fps_60=True compiles each position-independent cut into a patch-area trampoline reading TIMING_PAGE (FPS_CUT_MODE in fixups.tsv), so DM_FPS_TARGET=60 runs the
+#     patched instructions and DM_FPS_TARGET=30 (or 0) runs the original instructions on both Mac and iOS.
 #     A function rule may also check relocated data through check(module, start), raising MatchError when the data differs from the patch's assumptions.
 #   sdk_patches.py's MATCH_CUTS are SDK-wide: every game's module of that name whose build has no CUTS, whatever the profile (a build that must keep Nintendo's code registers an
 #     empty CUTS list). They are fixes of Nintendo's code that hold for any game on a platform with a small address space; a build without a reviewed implementation of one keeps
@@ -169,7 +172,9 @@ PATCHES, PATCH_WHERE = load_patches()
 BUILD_ID = MOD.build_id[:0x10].hex()
 cuts = list(PATCHES['CUTS'].get(BUILD_ID, []))
 ALIAS_OFFS = set(PATCHES['ALIAS_CUTS'].get(BUILD_ID, ()))
+FPS60_OFFS = set()
 assert ALIAS_OFFS <= {c[0] for c in PATCHES['CUTS'].get(BUILD_ID, [])}, f'ALIAS_CUTS of build {BUILD_ID} name offsets that are not among its CUTS: {sorted(ALIAS_OFFS - {c[0] for c in PATCHES["CUTS"].get(BUILD_ID, [])})}'
+SDK_KEY = 'sdk' if NAME == 'sdk' or (NAME.startswith('subsdk') and NAME[6:].isdigit() and (b'NintendoSDK_nnSdk-' in IMG or b'NintendoSdk_nnSdk-' in IMG)) else NAME
 if BUILD_ID not in PATCHES['CUTS']:
     from nso_match import resolve
     profile = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
@@ -186,8 +191,8 @@ if BUILD_ID not in PATCHES['CUTS']:
             if bid: own.add(bid)
             if bid and bid != BUILD_ID and PATCHES['CUTS'].get(bid): known.append((bid, c[2], len(PATCHES['CUTS'][bid])))
     outcomes, sdk_outcomes = [], []
-    cuts += resolve(IMG, TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS)
-    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(NAME, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS)
+    cuts += resolve(IMG, TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
+    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(SDK_KEY, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
     if BUILD_ID not in own and (known or outcomes or sdk_outcomes):   # a build the game was brought up on lost nothing
         os.makedirs(outdir, exist_ok=True)
         with open(os.path.join(outdir, NAME + '.match.tsv'), 'w') as f:
@@ -195,6 +200,9 @@ if BUILD_ID not in PATCHES['CUTS']:
             for bid, disp, n in known: f.write(f'registered\t{bid}\t{disp}\t{n}\n')
             for kind, got in (('patch', outcomes), ('sdk', sdk_outcomes)):
                 for name, offs, why in got: f.write(f'{kind}\t{name}\t{",".join(f"{o:#x}" for o in offs) if offs else "-"}\t{why}\n')
+assert not (FPS60_OFFS and NAME != 'main'), f'fps_60 MATCH_CUTS are only supported on main (got {NAME})'
+FPS_CUTS = [c for c in cuts if c[0] in FPS60_OFFS]
+cuts = [c for c in cuts if c[0] not in FPS60_OFFS]
 # the frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP), found before any cut changes the image
 FS_MATCH = None
 if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
@@ -204,12 +212,13 @@ if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
 # separate: finding the engine interval alone does not prove every consumer scales.
 STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
 assert all(isinstance(r.get('fps_required', False), bool) for r in STUB_RULES), 'fps_required must be a bool'
-NATIVE_FPS_BLOCKED = any(r.get('fps_required', False) for r in STUB_RULES)
-STUB_MATCH = None
+FPS_REQUIRED_STUBS = {r['name'] for r in STUB_RULES if r.get('fps_required', False)}
+NATIVE_FPS_BLOCKED = bool(FPS_REQUIRED_STUBS)
+STUB_MATCHES = []
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
-    from nso_match import locate_stub
-    STUB_MATCH = locate_stub(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
-SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(NAME, [])
+    from nso_match import locate_stubs
+    STUB_MATCHES = locate_stubs(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
+SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(SDK_KEY, [])
 SHARED_STUB_MATCHES = []
 if SHARED_STUB_RULES:
     from nso_match import locate_stubs
@@ -227,7 +236,13 @@ if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
 if LEVEL5_STARTUP and TIMING_PAGE >= 1 << 32:
     print(f'[RED] {NAME}: Level-5 startup interval is out of range; keeping the original timing')
     LEVEL5_STARTUP = None
-if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP:
+if FPS_CUTS and (HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP):
+    print(f'[RED] {NAME}: fps_60 cuts conflict with another timing-page user; keeping the original timing')
+    FPS_CUTS = []
+if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+    print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
+    FPS_CUTS = []
+if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS:
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -270,6 +285,11 @@ elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[
 FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
                    if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
 if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
+FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
+    fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
+    if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
+if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
+elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -296,6 +316,7 @@ if '[RED] ' in unity_why: print(f'[RED] {NAME}: {unity_why}: the host cannot wri
 # the object its own allocator's vtable there (dm/host/hle_uemalloc.c), whose place and slot layout the fixups table names (UE_MALLOC_VT, UE_MALLOC_SLOT)
 import ue_malloc
 UE_CALLS, UE_VT, UE_SLOT, UE_PUBLISH, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+UE_TLS_CALLS = ue_malloc.tls_virtual_calls(bytes(IMG), TEXT_END, UE_CALLS, UE_SLOT) if UE_CALLS else ()
 for _c in UE_CALLS or ():
     check_exefs_conflict(_c, 4, f'FMallocBinned3 cut ({ue_why})')
     cuts.append((_c, bytes(IMG[_c:_c + 4]).hex(), struct.pack('<I', NOP).hex(), f'{ue_why}: the constructor call → nop, gate OBS_UE_MALLOC on it (ue_malloc.py)'))
@@ -314,17 +335,20 @@ if UB_CUT:
 elif ub_why.startswith('[RED] '): print(f'[RED] {NAME}: {ub_why[6:]}: its whole reservation stays')
 
 # ---- Snowdrop's three-pool page allocator (main: dm/tools/snowdrop_pools.py finds its constructor by its structure, without a build ID) ----
-# Its 12 GB of address ranges become the sizes the profile decides on (snowdrop_pools, measured against the game's regions)
+# Observation gates OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES go on its 12 GB load and large-page limit (below): the host keeps the native 12 GB on Mac (64 GB) and entitled iOS (16 GB),
+# and shrinks to the profile's snowdrop_pools (default 2048 512 1280 MB) only when the alias region cannot hold 12 GB (unentitled iOS, DM_ALIAS_SIZE, or DM_KEEP_ALIAS_CUTS=1)
 import snowdrop_pools
-sd_sites, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, '')
-if sd_sites is not None:
-    sd_sizes, sd_from = snowdrop_pools.profile_sizes()
-    for off, ob, nb, why in snowdrop_pools.cuts(IMG, sd_sites, sd_sizes):
-        check_exefs_conflict(off, 4, f'Snowdrop pool cut ({why})')
-        cuts.append((off, ob, nb, why))
-        IMG[off:off + 4] = bytes.fromhex(nb)
-    print(f'{NAME}: {sd_why}: large {sd_sizes[0]} MB, 512 KB pages {sd_sizes[1]} MB, 64 KB pages {sd_sizes[2]} MB ({sd_from})')
-elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an iPhone')
+SD_SITES, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, '')
+if SD_SITES is not None: print(f'{NAME}: {sd_why}')
+elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB reservation stays and fails on an unentitled iPhone')
+
+# ---- Monolith's 60 GB allocator wrapper (main: dm/tools/monolith_region.py finds its 4-instruction wrapper by its structure, without a build ID) ----
+# Observation gate OBS_MONOLITH_REGION goes on its 60 GB load (below), without replaying it: the host keeps the native 60 GB on Mac (128 GB Switch 2 alias)
+# and adapts to alias_room() on entitled iOS (16 GB probed alias for single-container games, 34 GB alias for XC2 SW2's two containers)
+import monolith_region
+MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, 0, '')
+if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
+elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
 
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
@@ -1124,7 +1148,7 @@ def tail_call_padded(insl, j):
     if j + 1 >= len(insl) or any(not (p.mnemonic == 'nop' or p.mnemonic == 'udf' and p.op_str == '#0') for p in insl[j + 1:]): return False
     if any(b.address != a.address + 4 for a, b in zip(insl, insl[1:])): return False
     for p in insl[:j]:
-        if p.mnemonic not in ('mov', 'ldr', 'ldrh', 'ldp', 'add', 'str', 'stp'): return False
+        if p.mnemonic not in ('mov', 'ldr', 'ldrb', 'ldrh', 'ldur', 'ldurb', 'ldurh', 'ldp', 'add', 'str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp'): return False
         if {p.reg_name(r) for r in p.regs_access()[1]} & {'sp', 'wsp', 'fp', 'lr', 'x29', 'w29', 'x30', 'w30'}: return False
     for p in reversed(insl[:j]):
         if not {'x18', 'w18'} & {p.reg_name(r) for r in p.regs_access()[1]}: continue
@@ -1517,7 +1541,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION = 21, 22, 23, 24, 25, 26   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1565,9 +1589,28 @@ if UE_REGION is not None:
         check_exefs_conflict(UE_REGION_X1, 4, f'engine region size ({ue_region_why})')
         assert UE_REGION_X1 not in kinds and not any(lo <= UE_REGION_X1 < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
         struct.pack_into('<I', IMG, UE_REGION_X1, 0xAA0003E1 | UE_REGION_REG << 16)
+# Snowdrop's three-pool allocator (above): two gates replace mov x0,#12 GB and mov w5,#0x10000 without replaying them; the host keeps 12 GB when alias_room() holds it, else writes the compact layout
+if SD_SITES is not None:
+    sd_param = SD_SITES['xs'] | SD_SITES['xb'] << 5 | (SD_SITES['field'] >> 3) << 10
+    for key, oid, why in (
+        ('total', OBS_SNOWDROP_POOLS | sd_param << 8, f'Snowdrop three-pool allocator: x{SD_SITES["xs"]}+{SD_SITES["field"]:#x}, end x{SD_SITES["xb"]}, size x0 (hle_svc.c)'),
+        ('pages', OBS_SNOWDROP_PAGES, 'Snowdrop three-pool allocator: large-allocator max 64 KB page count in w5 (hle_svc.c)'),
+    ):
+        off = SD_SITES[key]
+        check_exefs_conflict(off, 4, f'Snowdrop pool gate ({why})')
+        assert off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Snowdrop pool gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, oid, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
+# Monolith's 60 GB allocator wrapper (above): gate replaces mov x0,#0xf00000000 without replaying it; the host keeps 60 GB when alias_room() holds it, else sizes from alias_room()
+if MONOLITH_REGION is not None:
+    why = f'Monolith 60 GB allocator wrapper: size x0 ({MONOLITH_REGION_COUNT} container{"s" if MONOLITH_REGION_COUNT != 1 else ""}, hle_svc.c)'
+    check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
+    assert MONOLITH_REGION not in kinds and not any(lo <= MONOLITH_REGION < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
+    region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
-    replay = emit_ue_malloc_publication if oid == OBS_UE_MALLOC and UE_PUBLISH else None
+    if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
+    else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
 
@@ -1614,6 +1657,16 @@ def stub_put(off, words, why, kind):
     for i, w in enumerate(words): struct.pack_into('<I', IMG, off + 4 * i, w)
     cuts.append((off, old.hex(), bytes(IMG[off:off + 4 * len(words)]).hex(), why)); stat(kind)
 
+for _b, _slot in UE_TLS_CALLS:
+    stub_site(_b, ORIG_TEXT[_b:_b + 4].hex(), 'FMallocBinned3 devirtualized TLS callback')
+    use_area(_b)
+    _entry = here()
+    emit(LDRX(16, 0))
+    emit(LDRX(16, 16, _slot))
+    emit(BR(16))
+    stub_put(_b, [B(_b, _entry)], f'FMallocBinned3 devirtualized TLS callback → vtable slot {_slot} (ue_malloc.py)', 'ue_malloc_tls')
+    print(f'{NAME}: FMallocBinned3 devirtualized TLS callback at {NAME}+{_b:#x} → vtable slot {_slot} (ue_malloc.py)')
+
 # Both paths use the same period from writable data. Keep the native wait,
 # tick accounting and Present call, and leave the simulation clock independent.
 for off, reg in zip(LIQUID_SITES, (8, 9)):
@@ -1636,6 +1689,41 @@ if LEVEL5_STARTUP:
     emit(B(here(), off + 8))
     stub_put(off, [B(off, entry), NOP], 'Level-5: select interval before the engine caches it', 'level5_startup_interval')
     print(f'{NAME}: Level-5 startup frame interval read at main+{off:#x} (fps_target.py)')
+
+if FPS_CUTS:
+    assert TIMING_PAGE % 0x1000 == 0, 'fps_60 timing page must be page-aligned'
+    for off, ob, nb, why in FPS_CUTS:
+        stub_site(off, ob, 'fps_60 cut')
+        ob_b, nb_b = bytes.fromhex(ob), bytes.fromhex(nb)
+        orig_words = struct.unpack(f'<{len(ob_b) // 4}I', ob_b)
+        new_words = struct.unpack(f'<{len(nb_b) // 4}I', nb_b)
+        for w in orig_words + new_words:
+            ins = dis(w, off)
+            assert (ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz', 'svc', 'mrs', 'msr')
+                    and not ins.mnemonic.startswith(('b.', 'ldxr', 'stxr', 'ldaxr', 'stlxr', 'ldxp', 'stxp', 'ldaxp', 'stlxp'))
+                    and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str)
+                    and not has18(ins)
+                    and not (ins.mnemonic == 'sub' and ins.op_str.startswith('sp, sp, ') and '#' not in ins.op_str)), (
+                f'fps_60 cut instruction cannot run in trampoline at {off:#x}: {ins.mnemonic} {ins.op_str}')
+        use_area(off)
+        entry = here()
+        orig_pc = entry + (6 + len(new_words)) * 4
+        # Preserve all registers and NZCV flags: spill x16 to a 16-byte stack slot, test the 1-byte mode on TIMING_PAGE, restore x16, then run new or original words.
+        emit(0xF81F0FF0)                                # str x16, [sp, #-16]!
+        emit(ADRP(16, here(), TIMING_PAGE))             # adrp x16, TIMING_PAGE
+        emit(0x39400210)                                # ldrb w16, [x16]
+        emit(CBNZW(16, here(), orig_pc) ^ 0x01000000)   # cbz w16, orig_pc
+        emit(0xF84107F0)                                # ldr x16, [sp], #16
+        for w in new_words:
+            emit(w)
+        emit(BX(here(), off + len(ob_b)))
+        assert here() == orig_pc
+        emit(0xF84107F0)                                # ldr x16, [sp], #16
+        for w in orig_words:
+            emit(w)
+        emit(BX(here(), off + len(ob_b)))
+        stub_put(off, [BX(off, entry)] + [NOP] * (len(orig_words) - 1), why, 'fps_60_cut')
+    print(f'{NAME}: {len(FPS_CUTS)} runtime-selectable 60 fps cut(s) via TIMING_PAGE {TIMING_PAGE:#x}')
 
 def stub_address(off, what, lo_off=None):   # ADRP and its low instruction (adjacent unless explicitly supplied), read from the original text
     lo_off = off + 4 if lo_off is None else lo_off
@@ -1663,21 +1751,35 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
 # its sites, with here / emit / site / put / address as above. A game stub may use an installed frame step's ctx.state and declare controls for it. With no installed frame step
 # ctx.state is zero. ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None.
+# Profile stubs also get ctx.ue_cvars, mapping each recognized Unreal console variable to its registered object in main.
 # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
-if BUILD_ID in STUBS or STUB_MATCH:
+if BUILD_ID in STUBS:
     use_area(0)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
-                              put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'),
-                              address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                              base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {},
-                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'),
-                              state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
-    (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
+                               put=lambda off, words, why: stub_put(off, words, why, 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               base=0, others={}, found=None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+    STUBS[BUILD_ID](st)
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
     RENDER_SCALE = st.render_scale
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
+elif STUB_MATCHES:
+    fps_ready_names = set()
+    for rule, base, others, found in STUB_MATCHES:
+        use_area(base)
+        st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                   put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                   address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                                   base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+        rule['stub'](st)
+        assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+        RENDER_SCALE = st.render_scale
+        if st.fps_ready: fps_ready_names.add(rule['name'])
+    if FPS_REQUIRED_STUBS and FPS_REQUIRED_STUBS <= fps_ready_names: NATIVE_FPS_BLOCKED = False
 for rule, base, others, found in SHARED_STUB_MATCHES:
     use_area(base)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
@@ -2081,7 +2183,9 @@ with open(P('fixups.tsv'), 'w') as f:
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
+    if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
+    if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)
     if NATIVE_FPS_BLOCKED: f.write('# NATIVE_FPS_BLOCKED\t0x1\n')   # a required matched timing correction was not installed

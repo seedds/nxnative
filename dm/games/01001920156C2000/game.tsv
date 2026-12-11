@@ -1,0 +1,32 @@
+# Trails from Zero, NIS America v1.5.8 (v458752), Yamaneko / DXVK, SDK 22.2.8.
+
+# ---- Identity ----
+title_id	01001920156C2000
+program_id	01001920156C2000
+
+# ---- App ----
+name	The Legend of Heroes: Trails from Zero
+ipa	TheLegendOfHeroesTrailsFromZero.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.5.8	main=98e40ed2f1636e1012850145fda41100	subsdk2=f8d104d0506dd81b8ded236fe0f9e9f2	sdk=7c061c742df3aab3f0d5522ea5cb89a2
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main subsdk2 sdk
+romfs_marker	movie_us/ed7_ed_ounce.webm
+zip_store	.opus:.png:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. On boot the game requests a 3.14 GiB heap.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Vulkan ----
+# Enter New Game on Normal so the shader capture includes the first 3D scene.
+vk_capture_route	18:A,21:Up,22:A,24:A

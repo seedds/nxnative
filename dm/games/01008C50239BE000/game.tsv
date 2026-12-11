@@ -1,0 +1,39 @@
+# Plants vs. Zombies: Replanted 1.5.1, Unity 6000.0.52f1, Nintendo SDK 20.5.17.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01008C50239BE000
+program_id	01008C50239BE000
+
+# ---- App ----
+name	Plants vs. Zombies: Replanted for Nintendo Switch™
+ipa	PlantsVsZombiesReplantedForNintendoSwitch.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.5.1	main=fd16cf39105b2a7a3fe4f5997af8d1fb	subsdk0=ab62fe8edd07a6a293f885d54359e559	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/defaultlocalgroup_assets_ui/sprites_7b6badfe8e0a8eda343971674ff10ec8.bundle
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. In the first 15 seconds of nnMain,
+# the game used address regions within the first 3.21 GiB of its 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Plants vs. Zombies: Replanted for Nintendo Switch™ shaders
+
+# ---- Graphics ----
+# Match the game's near-zero NVN depth mode when prebuilding pipelines.
+depth_mode	zero

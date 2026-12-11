@@ -90,6 +90,28 @@ class UnityPassPairsTests(unittest.TestCase):
         self.assertEqual(pairs, set())
         self.assertEqual(split.var_pairs(found), {(key(vertex), key(fragment))})
 
+    def test_switch2_combined_program_with_pixel_first_in_storage(self):
+        def ampere(stage, shader_type):
+            ctl, code = bytearray(0xe0), bytearray(0x100)
+            struct.pack_into('<4sI', ctl, 0, split.CTL_MAGIC, 0xc9)
+            struct.pack_into('<I', ctl, 0x30, len(ctl))
+            struct.pack_into('<I', ctl, 0x44, len(code))
+            struct.pack_into('<I', code, 0, (shader_type << 10) | 1)
+            return stage, bytes(ctl), bytes(code)
+
+        vertex, fragment = ampere('vs', 1), ampere('ps', 5)
+        header = [0] * 9 + [-1] * 9 + [0] * 19
+        data = b''
+        for slot, (_, ctl, code) in ((1, fragment), (0, vertex)):
+            header[9 + slot], header[18 + slot], header[27 + slot] = len(data), len(ctl), len(code)
+            data += ctl + code
+        payload = struct.pack('<37i', *header) + data
+        _, found = self.read(shader_object(shader_pass([0], [0])), [(27, 0, payload)])
+        self.assertEqual([item[1:] for item in found], [vertex, fragment])
+        self.assertEqual(split.var_pairs(found), {(key(vertex), key(fragment))})
+        with self.assertRaisesRegex(SystemExit, 'stage 0 block out of bounds'):
+            split.unity_program(payload[:-1], 'fixture', nvn2=True)
+
     def test_scanner_routes_legacy_cover_to_supplemental_table(self):
         vertex, fragment = shader('vs'), shader('ps', (1,))
         pair = key(vertex), key(fragment)

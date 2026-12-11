@@ -41,6 +41,7 @@ Xcode 27.2 built an arm64 IPA for iOS 26.0 or later. The archive contains the ga
 - [Zero-gradient cube comparisons between SAM and RAM](../../../docs/reference/shaders.md#zero-gradient-cube-comparisons-between-sam-and-ram).
 - [Server environment queries without nsd](../../../docs/reference/services.md#server-environment-queries-without-nsd).
 - [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
+- [Hardware Opus isolated on host libopus (guest libopus symbol collision)](../../../docs/reference/audio.md#hardware-opus-isolated-on-host-libopus-guest-libopus-symbol-collision).
 
 ## Open
 

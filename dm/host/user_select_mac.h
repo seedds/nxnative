@@ -18,7 +18,7 @@ static inline int user_select_mac(const front_user *users, int count, int allow_
         list.lastItem.tag = users[i].slot;
     }
     if (allow_create) { [list addItemWithTitle:@"Add user"]; list.lastItem.tag = FRONT_USER_CREATE; }
-    int def = front_user_default_index(users, count);
+    int def = front_user_default_index(users, count, allow_create);
     if (def >= 0) [list selectItemAtIndex:def];
     alert.buttons.firstObject.enabled = list.numberOfItems > 0;
     alert.accessoryView = list; alert.window.initialFirstResponder = list;

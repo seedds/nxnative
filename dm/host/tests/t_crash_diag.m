@@ -12,7 +12,20 @@
 
 int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const module_t *m, const Dl_info *di);
 void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp);
+void dm_backtrace_to(FILE *f, uint64_t fp);
 void dm_vm_census(FILE *f);
+
+// Adjacent global functions in .text: a return address from a noreturn bl at the end of t_bt_caller equals t_bt_next.
+__asm__(
+    ".text\n.p2align 2\n"
+    ".globl _t_bt_caller\n_t_bt_caller:\n"
+    "    nop\n"
+    "    nop\n"
+    ".globl _t_bt_next\n_t_bt_next:\n"
+    "    ret\n"
+);
+extern void t_bt_caller(void);
+extern void t_bt_next(void);
 
 void svc_guest_range(uint8_t **base, size_t *size) { *base = NULL; *size = 0; }
 int thr_name_of(pthread_t pt, char *b, size_t n) { (void)pt; (void)b; (void)n; return 0; }
@@ -52,6 +65,13 @@ static char *run_stack_dump(uint64_t fp, uint64_t sp) {
     FILE *tf = tmpfile();
     if (!tf) return NULL;
     crash_dump_stack(tf, fp, sp);
+    return read_tmpfile(tf);
+}
+
+static char *run_backtrace(uint64_t fp) {
+    FILE *tf = tmpfile();
+    if (!tf) return NULL;
+    dm_backtrace_to(tf, fp);
     return read_tmpfile(tf);
 }
 
@@ -219,6 +239,48 @@ int main(void) { @autoreleasepool {
         g_mod = NULL;
         g_nmod = 0;
         munmap(blk, pg * 3);
+    }
+
+    // 9. Return addresses at the end of a function (noreturn bl) resolve to the caller, not +0 of the next symbol (issue #3766)
+    {
+        uint64_t caller = (uint64_t)(uintptr_t)t_bt_caller;
+        uint64_t next = (uint64_t)(uintptr_t)t_bt_next;
+        checks++;
+        if (next != caller + 8) {
+            failed++;
+            fprintf(stderr, "adjacent test symbols separated: caller=%#llx next=%#llx\n",
+                    (unsigned long long)caller, (unsigned long long)next);
+        }
+
+        mod.size = 0x1000000;
+        g_mod = &mod;
+        g_nmod = 1;
+
+        uint64_t frames[3][2];
+        frames[2][0] = 0;
+        frames[2][1] = (uint64_t)(uintptr_t)mod.base + 0x1234;   // guest return address stays exact
+        frames[1][0] = (uint64_t)(uintptr_t)frames[2];
+        frames[1][1] = caller + 4;                               // mid-function return address stays exact
+        frames[0][0] = (uint64_t)(uintptr_t)frames[1];
+        frames[0][1] = next;                                     // return address after noreturn bl at end of t_bt_caller
+
+        char *bt = run_backtrace((uint64_t)(uintptr_t)frames[0]);
+        g_mod = NULL;
+        g_nmod = 0;
+        if (!bt) {
+            fputs("could not read backtrace output\n", stderr);
+            return 2;
+        }
+        expect_str("noreturn backtrace", "[dm] bt: t_bt_caller+0x8 t_bt_caller+0x4 main+0x1234\n", bt);
+        free(bt);
+
+        // Non-return-address lookup (e.g. pc) at t_bt_next still resolves to t_bt_next+0
+        Dl_info next_di = {0};
+        checks++;
+        if (!dladdr((void *)next, &next_di) || !next_di.dli_sname || strcmp(next_di.dli_sname, "t_bt_next") != 0) {
+            failed++;
+            fprintf(stderr, "exact lookup for t_bt_next failed: got %s\n", next_di.dli_sname ? next_di.dli_sname : "(null)");
+        }
     }
 
     printf("t_crash_diag: %d checks, %d failed\n", checks, failed);

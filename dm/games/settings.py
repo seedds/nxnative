@@ -103,7 +103,8 @@ def build(gid, patched, control, other_programs=()):
                     mods = game_modules(folder)
                     if nso_syms.imports_prefix(mods, '_ZN2nn2vi31QueryDisplayBufferMaxResolution'):
                         found = True; break
-                    if nso_syms.imports_prefix(mods, '_ZN2nn2vi12ListDisplays') and any(
+                    if (nso_syms.imports_prefix(mods, '_ZN2nn2vi12ListDisplays')
+                            or nso_syms.imports_prefix(mods, '_ZN2nn2oe27GetDefaultDisplayResolution')) and any(
                             b'spec: Ounce' in p.read_bytes() for p in sdk_modules(folder)):
                         found = True; break
                 vi_res.append(found)

@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import lz4.block
+
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -44,7 +46,7 @@ def tlv(recs):
     return b''.join(struct.pack('<HHI', t, 0, len(v)) + v for t, v in recs)
 
 
-def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
+def write_nup(path, packages, *, update_flags=0, raw_romfs=False, program_exefs=None):
     """packages: [(kind, title ID, version, {'exefs': {name: bytes}, 'romfs': {path: bytes}}, meta bytes)] → a NUP file, every file of 200 bytes or more zstd-compressed"""
     dirs, files, slots, pool = [], [], [], bytearray()
     def walk(name, tree):   # tree: {name: bytes or dict}; dirs pre-order, children contiguous and sorted
@@ -68,6 +70,12 @@ def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
         t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
+        if program_exefs is not None and 'program' in sub:
+            directory = sub['program']
+            for component in (str(program_exefs), 'exefs'):
+                _, first, count = dirs[directory]
+                directory = next(i for kind, i in slots[first:first + count] if kind == 'd' and dirs[i][0] == component)
+            sub['exefs'] = directory
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
     def name(s):
         b = s.encode(); off = len(pool); pool.extend(b); return off, len(b)
@@ -379,6 +387,62 @@ class Head(Base):
         write_nup(self.path, [(0, TID, 0, {'exefs': version()['exefs'], 'romfs': {'short': b'abc'}}, b'')])
         n = self.open(); k = n.packages[0]
         self.assertEqual(n.head(n.child(k.romfs, b'short')), b'abc')
+
+
+class Lz4b(Base):
+    def setUp(self):
+        super().setUp()
+        self.first = b'A' * 4096
+        self.second = b'raw tail'
+        compressed = lz4.block.compress(self.first, store_size=False)
+        self.raw = self.first + self.second
+        self.payload = (
+            struct.pack('<4sIII3Q', b'LZ4B', 12, 2, 0, 40, 40 + len(compressed), 40 + len(compressed) + len(self.second))
+            + compressed + self.second
+        )
+
+    def archive(self, payload, digest):
+        control = npdm(TID)
+        exefs = {'main': b'code', 'main.npdm': (len(control), hashlib.sha256(control).digest(), control, 0)}
+        tree = {'exefs': exefs, 'romfs': {'lz4b.bin': (len(self.raw), digest, payload, 2)}}
+        write_nup(self.path, [(0, TID, 0, tree, b'')])
+        return pack_nup.Nup(self.path)
+
+    def test_prefix_verify_and_extract_mixed_blocks(self):
+        with self.archive(self.payload, hashlib.sha256(self.raw).digest()) as n:
+            app, base, _, _ = pack_nup.scan(n)
+            idx = n.child(base.romfs, b'lz4b.bin')
+            self.assertEqual(n.head(idx), self.first[:32])
+            self.assertEqual(n.head(idx, len(self.first) + 3), self.first + self.second[:3])
+            self.assertEqual(n.head(idx, len(self.raw) + 1), self.raw)
+            with mock.patch.object(pack_nup, 'zstd', None):
+                self.assertEqual(pack_nup.verify(n, say=lambda _: None), 0)
+            out = self.dir / 'packed'
+            pack_nup.pack_version(n, base, base, app, out, say=lambda _: None)
+            self.assertEqual((romfs.Path(out / 'RomFS.img') / 'lz4b.bin').read_bytes(), self.raw)
+
+    def test_refuses_invalid_lz4b_members(self):
+        digest = hashlib.sha256(self.raw).digest()
+        invalid = [
+            (self.payload[:12], digest, 'truncated LZ4B header'),
+            (self.payload[:32], digest, 'truncated LZ4B offset table'),
+            (self.payload[:-1], digest, 'invalid LZ4B extent bounds'),
+            (self.payload, b'\0' * 32, 'SHA-256'),
+        ]
+        for fmt, offset, value, error in (
+            ('<I', 4, 17, 'invalid LZ4B header'),
+            ('<I', 8, 1, 'invalid LZ4B block count'),
+            ('<Q', 24, 40, 'invalid LZ4B block 0 bounds'),
+            ('<Q', 24, 41, 'LZ4 block'),
+        ):
+            payload = bytearray(self.payload)
+            struct.pack_into(fmt, payload, offset, value)
+            invalid.append((payload, digest, error))
+        for payload, sha, error in invalid:
+            with self.subTest(error=error), self.archive(payload, sha) as n:
+                idx = n.child(n.packages[0].romfs, b'lz4b.bin')
+                with self.assertRaisesRegex(pack_nup.Error, error):
+                    n.read(idx)
 
 
 NEW = 0x0400000000123000   # a title no profile has
@@ -928,6 +992,23 @@ class Programs(Base):
     def out(self): return self.dir / 'out'
 
     def names(self, img): return set(romfs_image.read_index(img))
+
+    def test_romfs_beside_indexed_program_exefs(self):
+        tree = {'program': {'0': {'exefs': version(tid=S1)['exefs'], 'romfs': {'other.bin': b'other'}},
+                            '1': {'exefs': version(tid=S2)['exefs'], 'romfs': {'dummy.bin': b'own'}}}}
+        write_nup(self.path, [(1, S2, VER, tree, program_nacp()),
+                              (2, S1 + 0x1009, 0, {'romfs': {'upgrade.bin': b'upgrade'}}, b'')],
+                  update_flags=pack_nup.STANDALONE, raw_romfs=True, program_exefs=1)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        update = vers[VER]
+        self.assertEqual((app, base, pack_nup.romfs_bytes(n, update, base)), (S2, None, 3))
+        survey = self.dir / 'survey'
+        self.assertEqual(nsp.survey_nup(n, update, base, survey), 1)
+        self.assertIn('/dummy.bin\t3\t', (survey / 'romfs_manifest.tsv').read_text())
+        pack_nup.pack_version(n, update, base, app, self.out(), say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), {'dummy.bin'})
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'aoc/9.img'), {'upgrade.bin'})
 
     def test_switch_2_program_by_default_with_the_other_beside_it(self):
         write_nup(self.path, edition())

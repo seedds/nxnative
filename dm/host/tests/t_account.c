@@ -11,7 +11,7 @@ void dm_applet_leave(void) {}
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 static int waiting;
 void dm_thread_native_wait(int entering) { waiting += entering ? 1 : -1; assert(waiting >= 0); }
-static int choice, calls, can_create, can_skip, shown;
+static int choice, calls, can_create, can_skip, shown, use_picker_default;
 static unsigned choices, shown_open;
 static char shown_nicks[8][33];
 int front_user_select(const front_user *users, int n, int create, int skip) {
@@ -21,6 +21,11 @@ int front_user_select(const front_user *users, int n, int create, int skip) {
         choices |= 1u << users[i].slot;
         if (users[i].open) shown_open |= 1u << users[i].slot;
         strlcpy(shown_nicks[users[i].slot], users[i].nickname, sizeof shown_nicks[0]);
+    }
+    if (use_picker_default) {
+        int def = front_user_default_index(users, n, create);
+        if (def < 0) return FRONT_USER_CANCEL;
+        return def < n ? users[def].slot : FRONT_USER_CREATE;
     }
     return choice;
 }
@@ -125,6 +130,47 @@ int main(int argc, char **argv) {
             setenv("DM_USER", " 2", 1);
             assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 0);
             h_acc_CloseUser(&h);
+        } else if (!strcmp(argv[1], "--picker-default")) {
+            // Startup, first/third co-op join, rejoin, profile switch, and all-8-open flows
+            // through ShowUserSelector with empty invalidUidList, keeping explicit registration.
+            unsetenv("DM_USER");
+            uint8_t settings[0x88] = {0};
+            UserHandle h[DM_USERS];
+            // 1. Startup (no user open): dialog appears and defaults to user 1 without creating user 2.
+            use_picker_default = 1;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 1);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 2. User 1 opens; Player 2 presses + and cancels: dialog appears and registers nothing.
+            assert(h_acc_OpenPre(&h[0]) == RES_OK && dm_uid_user(&h[0]) == 0);
+            use_picker_default = 0; choice = FRONT_USER_CANCEL;
+            assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == 2 && shown == 1 && shown_open == 1 && can_create);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 3. Player 2 accepts default ("Add user"): registers and returns user 2 without opening it.
+            use_picker_default = 1;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 3);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 2);
+            assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 1);
+            assert(h_acc_OpenUser(&h[1], &out) == RES_OK);
+            // 4. Both users 1 and 2 open; Player 3 accepts default ("Add user"): creates user 3.
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 2 && calls == 4);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 3);
+            // 5. User 2 closes; default reuses closed user 2 instead of creating user 4.
+            h_acc_CloseUser(&h[1]);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 5);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 3);
+            // 6. Profile switch while user 1 is open: dialog stays interactive so user 3 or user 1 can be chosen.
+            use_picker_default = 0; choice = 2;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 2 && calls == 6);
+            choice = 0;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 7);
+            // 7. All 8 users registered and open (allow_create == 0): default falls back to user 1.
+            for (int i = 1; i < DM_USERS; i++) {
+                if (i >= 3) assert(dm_account_create_user(i) == 0);
+                Uid u = user_uid(i); assert(h_acc_OpenUser(&h[i], &u) == RES_OK);
+            }
+            use_picker_default = 1;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && !can_create && calls == 8);
+            for (int i = 0; i < DM_USERS; i++) h_acc_CloseUser(&h[i]);
         } else {
             choice = FRONT_USER_CREATE;
             assert(h_acc_ShowCreator() == RES_FAIL); // missing parent, never publish an unpersisted user
@@ -257,19 +303,29 @@ int main(int argc, char **argv) {
     FILE *f = fopen(path, "w"); assert(f); fputs("broken registry\n", f); fclose(f);
     child(argv[0], "--corrupt", save);
     unlink(path);
+    child(argv[0], "--picker-default", save);
+    unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
     rmdir(root);
-    // Picker default selection prefers the first user not already open, falling back to 0 when all are open.
+    // Picker default selection prefers the first user not already open, then "Add user" when allowed,
+    // falling back to 0 only when every listed user is open and creation is disallowed.
     {
         const front_user all_closed[] = {{0, 0, "Player"}, {1, 0, "Player 2"}};
         const front_user first_open[] = {{0, 1, "Player"}, {1, 0, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user second_open[] = {{0, 0, "Player"}, {1, 1, "Player 2"}};
         const front_user two_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user single_open[] = {{0, 1, "Player"}};
         const front_user all_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}};
-        assert(front_user_default_index(NULL, 0) == -1 && front_user_default_index(all_closed, 0) == -1);
-        assert(front_user_default_index(all_closed, 2) == 0);
-        assert(front_user_default_index(first_open, 3) == 1);
-        assert(front_user_default_index(two_open, 3) == 2);
-        assert(front_user_default_index(all_open, 2) == 0);
+        assert(front_user_default_index(NULL, -1, 1) == -1);
+        assert(front_user_default_index(NULL, 0, 0) == -1 && front_user_default_index(NULL, 0, 1) == 0);
+        assert(front_user_default_index(all_closed, 0, 0) == -1 && front_user_default_index(all_closed, 0, 1) == 0);
+        assert(front_user_default_index(NULL, 1, 1) == -1);
+        assert(front_user_default_index(all_closed, 2, 0) == 0 && front_user_default_index(all_closed, 2, 1) == 0);
+        assert(front_user_default_index(first_open, 3, 0) == 1 && front_user_default_index(first_open, 3, 1) == 1);
+        assert(front_user_default_index(second_open, 2, 1) == 0);
+        assert(front_user_default_index(two_open, 3, 0) == 2 && front_user_default_index(two_open, 3, 1) == 2);
+        assert(front_user_default_index(single_open, 1, 1) == 1 && front_user_default_index(single_open, 1, 0) == 0);
+        assert(front_user_default_index(all_open, 2, 1) == 2 && front_user_default_index(all_open, 2, 0) == 0);
     }
     puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
     return 0;

@@ -15,13 +15,17 @@
 //   HTTP discovery on Wi-Fi (lan_discovery.m). Every game process with LAN on serves GET DM_LAN_HTTP_PATH, which
 //   answers this protocol's capabilities as JSON, and advertises it as DM_LAN_SERVICE (_http._tcp, local.) with TXT
 //   nxproto, nxver, nxid (a random 16-hex-digit ID for the process), nxtitle (the title ID the host was built for,
-//   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too) and path. Without a title
-//   ID the game neither advertises nor browses. It browses the same type. A service is contacted only when its TXT
-//   names this protocol and version, exactly this title, an ID its service name carries, and not this process.
+//   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too), nxlcid (the
+//   LocalCommunicationIds nn::ldn can use: those of the game's control data but 0 and -1, each once, the first replaced
+//   by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves AutoLocalCommunicationId; 16
+//   uppercase hex digits each, comma separated) and path. Without a title ID the game neither advertises nor browses. It browses the same type. A service is
+//   contacted only when its TXT names this protocol and version, this title or another whose nxlcid lists an ID this
+//   game's control data lists (on Horizon two games meet over nn::ldn only on a LocalCommunicationId both list), an
+//   ID its service name carries, and not this process.
 //   DNS-SD then resolves the service on the Wi-Fi interface, checks its current TXT again, and looks up its IPv4
 //   address there; only an address on the Wi-Fi subnet that is not this device's goes on to TCP, as that numeric
 //   endpoint on that interface. Its address enters the list only after its HTTP/1.1 answer (200, JSON, Content-Length
-//   or close) repeats the protocol, version, ID and title. The listener, the browser and every HTTP connection are
+//   or close) repeats the protocol, version, ID and the TXT's title. The listener, the browser and every HTTP connection are
 //   bound to the Wi-Fi interface (no Ethernet, no peer-to-peer links, no USB networking). A peer leaves the list when
 //   its service's last registration goes away, or after LAN_FAILS rechecks in a row fail (its record is then
 //   reconfirmed, which flushes a game that left without a goodbye). At most 2 * DM_LAN_PEER_CAP matching services
@@ -48,7 +52,7 @@
 //
 // Log lines (stderr), each once per change: "lan: discovery http" (the game process starts discovery);
 // "lan: explicit peers N[: a.b.c.d ...]"; "lan: on-link IFACE A.B.C.D/PREFIX wifi" (the interface discovery uses);
-// "lan: http peer A.B.C.D instance=ID iface=IFACE" (after a validated answer); "lan: http removed A.B.C.D reason=R"
+// "lan: http peer A.B.C.D instance=ID title=TITLE iface=IFACE" (after a validated answer); "lan: http removed A.B.C.D reason=R"
 // (gone: last registration lost; txt: its TXT stopped matching; resolve / off-subnet / unreachable / timeout / invalid /
 // oversized / access: rechecks failed; interface: Wi-Fi changed); "lan: http discovery refused (not authorized)";
 // "lan: local network access allowed" (the probe saw the grant).

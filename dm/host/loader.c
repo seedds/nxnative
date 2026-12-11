@@ -530,7 +530,10 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
+        else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
@@ -600,13 +603,29 @@ static void install_fps_state(module_t *m) {
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
 }
+static int g_fps_cut_active;
+int dm_fps_cut_active(void) { return g_fps_cut_active; }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
-    // Set the startup interval after the launcher's settings are in place.
-    // The engine reads this once, before deriving its wait and present timing.
+    // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
+    g_fps_cut_active = 0;
     for (int i = 0; i < g_nmod; i++) {
         module_t *m = &g_mod[i];
+        if (m->fps_cut_mode && !m->native_fps_blocked) {
+            const char *e = getenv("DM_FPS_TARGET");
+            int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+            const char *src = e ? "DM_FPS_TARGET" : "game profile fps_target";
+            uint8_t on = t == 60 ? 1 : 0;
+            m->base[m->fps_cut_mode] = on;
+            g_fps_cut_active = 1;
+            if (t == 60)
+                LOG("%s: 60 fps patch enabled (%s)", m->name, src);
+            else if (t == 0 || t == 30)
+                LOG("%s: 60 fps patch off; original 30 fps timing kept (%s)", m->name, src);
+            else
+                LOG("[RED] %s: DM_FPS_TARGET=%s: runtime frame-rate patch supports 0, 30 or 60 fps; keeping original timing", m->name, e);
+        }
         if (!m->fps_startup_interval || m->native_fps_blocked) continue;
         const char *e = getenv("DM_FPS_TARGET");
         int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
@@ -685,10 +704,11 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
-    if (m->fps_startup_interval || m->liquid_render_period) {
-        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period;
+    if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode) {
+        int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0);
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode;
         uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
-        if (m->fps_state_off || (m->fps_startup_interval && m->liquid_render_period) ||
+        if (m->fps_state_off || n > 1 ||
             off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)
             die("%s: engine timing page out of range", m->name);
     }
@@ -1117,7 +1137,10 @@ static void map_image(module_t *m, const char *dir) {
     // (KERN_INVALID_ARGUMENT), which stopped the app at launch on an iPhone at the first such NRO (found in PR #94)
     if (z1) remap_at(m, base + m->patch_off, x1, z1, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (z2) remap_at(m, base + m->back_off, x2, z2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    m->base = (uint8_t *)base; install_key_page(m);
+    m->base = (uint8_t *)base;
+    if (front && !m->nro && m->key_page_off > m->file_image_len)
+        dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+    install_key_page(m);
 }
 static void mod_span_init(int n) { (void)n; }
 uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }
@@ -1221,7 +1244,10 @@ static void map_image(module_t *m, const char *dir) {
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
-        free(raw); install_key_page(m); undo_alias_cuts(m);
+        free(raw);
+        if (!m->nro && m->key_page_off > m->file_image_len)
+            dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+        install_key_page(m); undo_alias_cuts(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);

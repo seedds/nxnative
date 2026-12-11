@@ -473,6 +473,25 @@ class HmmaRewrite(unittest.TestCase):
         self.assertNotIn('_40', body)                                         # the translator's body is gone, the braces of its blocks too
         self.assertEqual(out.count('static inline __attribute__((always_inline))'), 1)   # spirv-cross's line before it stays, alone
 
+    def test_compute_loops_does_not_guard_hmma_body(self):
+        # Pure-HMMA kernel: compute_loops leaves dmsh_hmma16816_f16 and the kernel unguarded, while preserving both per-block f16 roundings
+        msl = hmma_msl(HEAD + HELPER + KERNEL.replace('kernel void check(', 'kernel void main0('))
+        guarded, sites = dmsh_rewrite.compute_loops(msl)
+        self.assertEqual(sites, [])
+        self.assertNotIn('dm_lg_go', guarded)
+        self.assertNotIn('dm_loop', guarded)
+        body = guarded[guarded.index('int dmsh_hmma16816_f16('):guarded.index('kernel void main0')]
+        for idx in (0, 1):
+            self.assertEqual(body.count(f'c0.thread_elements()[{idx}] = half(f0.thread_elements()[{idx}]);'), 2)
+            self.assertEqual(body.count(f'c1.thread_elements()[{idx}] = half(f1.thread_elements()[{idx}]);'), 2)
+        # Kernel with its own loop: only main0's loop is guarded, never dmsh_hmma16816_f16
+        seq = hmma_msl(HEAD + HELPER + SEQ_KERNEL.replace('kernel void check_seq(', 'kernel void main0('))
+        guarded_seq, seq_sites = dmsh_rewrite.compute_loops(seq)
+        self.assertEqual([(s['site'], s['function']) for s in seq_sites], [(1, 'main0')])
+        seq_body = guarded_seq[guarded_seq.index('int dmsh_hmma16816_f16('):guarded_seq.index('static uint pk')]
+        self.assertNotIn('dm_lg_go', seq_body)
+        self.assertNotIn('dm_loop', seq_body)
+
     def test_callers_get_their_matrices_and_shared_memory(self):
         out = hmma_msl(HEAD + HELPER + SEQ_KERNEL)
         kernel = out[out.index('kernel void check_seq'):]

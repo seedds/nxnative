@@ -2,7 +2,7 @@
 """One copy of a raw global memory lookup's search (dmsh_rewrite.py raw_noinline): the translator's dmsh_raw_find (GlobalToStorage GetRawFindFunction), as spirv-cross writes it, is
 marked noinline outside mesh stages; final mesh code keeps it inline, including composed code whose inputs were already rewritten. The access helpers that check the last entry and
 call it stay inline, and so does a function of the same shape without the name. The pass is idempotent, and with xcrun the rewritten shader compiles. test_dmsh_raw_last.py runs the
-translator's own lookups on the GPU in both forms. Final mesh code keeps nested subgroup helpers out of line and passes their read-only subgroup inputs by value."""
+translator's own lookups on the GPU in both forms. Constant-value subgroup shuffles and broadcasts are folded to their literal so Apple's M1/M2 mesh compiler never sees small-immediate simd_shuffle operands."""
 from pathlib import Path
 import re
 import shutil
@@ -13,7 +13,7 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
-from dmsh_rewrite import mesh_subgroup_noinline, raw_noinline   # noqa: E402
+from dmsh_rewrite import const_subgroup_shuffle, raw_noinline   # noqa: E402
 
 HEAD = '''#include <metal_stdlib>
 #include <simd/simd.h>
@@ -67,19 +67,12 @@ kernel void main0(const device _29& cp_s2 [[buffer(0)]], device uint* out [[buff
 '''
 SRC = HEAD + FIND + OTHER + helper('_63', 'dmsh_raw_find') + helper('_64', 'dmsh_raw_find') + helper('_71', '_70') + MAIN
 
-SUBGROUP_HELPERS = f'''
-{INLINE}
-int subgroup_leaf(thread uint& gl_SubgroupInvocationID, thread int& result)
-{{
-    result = int(gl_SubgroupInvocationID);
-    return result;
-}}
-
-{INLINE}
-int subgroup_caller(thread uint& gl_SubgroupInvocationID, thread uint4& gl_SubgroupLtMask, thread int& result)
-{{
-    return subgroup_leaf(gl_SubgroupInvocationID, result) + int(gl_SubgroupLtMask.x);
-}}
+SHUFFLE_DECL = '''
+template<typename T>
+inline T spvSubgroupShuffle(T value, ushort lane)
+{
+    return simd_shuffle(value, lane);
+}
 '''
 
 
@@ -113,19 +106,54 @@ class RawNoinline(unittest.TestCase):
         self.assertEqual(raw_noinline(plain), plain)
         self.assertEqual(raw_noinline(raw_noinline(SRC)), raw_noinline(SRC))
 
-    def test_mesh_subgroup_noinline(self):
-        one_line = '\nstatic inline __attribute__((always_inline)) float dm_zsnap(float z) { return z; }\n'
-        body = '\nstatic inline __attribute__((always_inline)) void dm_stage_body(uint gl_SubgroupInvocationID) {}\n'
-        unchanged = raw_noinline(SRC, stage='ms') + one_line + body
-        by_value = SUBGROUP_HELPERS.replace('thread uint& gl_SubgroupInvocationID', 'uint gl_SubgroupInvocationID')
-        by_value = by_value.replace('thread uint4& gl_SubgroupLtMask', 'uint4 gl_SubgroupLtMask')
-        src = unchanged + SUBGROUP_HELPERS
-        expected = unchanged + by_value.replace(INLINE, NOINLINE)
+    def test_const_subgroup_shuffle_folds_literals_only(self):
+        src = (
+            HEAD + SHUFFLE_DECL +
+            'kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]])\n{\n'
+            '    float a = spvSubgroupShuffle(2.8025969286496341418474591665798e-45, 0u);\n'
+            '    float b = spvSubgroupShuffle(0.0, uint(gid));\n'
+            '    int c = spvSubgroupShuffleXor(-1, uint(gid) ^ 1u);\n'
+            '    uint d = spvSubgroupShuffleUp(7u, 1u);\n'
+            '    bool e = spvSubgroupShuffleDown(true, ushort(gid));\n'
+            '    float f = spvSubgroupBroadcast(1.5f, 0u);\n'
+            '    int g = spvSubgroupBroadcastFirst((-2));\n'
+            '    float dyn = spvSubgroupShuffle(as_type<float>(gid), uint(gid));\n'
+            '    int side = spvSubgroupShuffle(2, ++gid);\n'
+            '    int call = spvSubgroupShuffle(2, foo(gid));\n'
+            '    out[gid] = uint(as_type<int>(a) + as_type<int>(b) + c + int(d) + int(e) + int(f) + g + as_type<int>(dyn) + side + call);\n'
+            '}\n'
+        )
+        out = const_subgroup_shuffle(src)
+        self.assertIn(SHUFFLE_DECL, out)   # template definition is untouched
+        self.assertIn('float a = 2.8025969286496341418474591665798e-45;', out)
+        self.assertIn('float b = 0.0;', out)
+        self.assertIn('int c = (-1);', out)
+        self.assertIn('uint d = 7u;', out)
+        self.assertIn('bool e = true;', out)
+        self.assertIn('float f = 1.5f;', out)
+        self.assertIn('int g = (-2);', out)
+        self.assertIn('float dyn = spvSubgroupShuffle(as_type<float>(gid), uint(gid));', out)
+        self.assertIn('int side = spvSubgroupShuffle(2, ++gid);', out)
+        self.assertIn('int call = spvSubgroupShuffle(2, foo(gid));', out)
+        self.assertEqual(const_subgroup_shuffle(out), out)   # idempotent
+        self.assertIs(const_subgroup_shuffle(SRC), SRC)      # unchanged fast path
 
-        out = mesh_subgroup_noinline(src)
-        self.assertEqual(out, expected)
-        self.assertEqual(mesh_subgroup_noinline(out), out)
-        self.assertEqual(mesh_subgroup_noinline(unchanged + SUBGROUP_HELPERS.replace(INLINE, NOINLINE)), expected)
+    @unittest.skipUnless(shutil.which('xcrun'), 'no xcrun')
+    def test_const_subgroup_shuffle_compiles(self):
+        src = (
+            HEAD + SHUFFLE_DECL +
+            'kernel void main0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]])\n{\n'
+            '    float a = spvSubgroupShuffle(2.8025969286496341418474591665798e-45, 0u);\n'
+            '    float b = spvSubgroupShuffle(as_type<float>(gid), ushort(gid));\n'
+            '    int c = -spvSubgroupShuffle(-1, 0u);\n'
+            '    out[gid] = uint(as_type<int>(a) + as_type<int>(b) + c);\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'shfl.metal'; p.write_text(const_subgroup_shuffle(src))
+            r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(p), '-o', str(Path(d) / 'shfl.air')], capture_output=True, text=True)
+            if 'unable to find utility' in r.stderr or 'missing Metal Toolchain' in r.stderr: self.skipTest('no Metal toolchain')
+            self.assertEqual(r.returncode, 0, r.stderr)
 
     @unittest.skipUnless(shutil.which('xcrun'), 'no xcrun')
     def test_compiles(self):

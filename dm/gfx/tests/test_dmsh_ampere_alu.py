@@ -5,7 +5,7 @@ F2I from a half, UP2UR, MEMBAR and ERRBAR). Needs DMSH_TEST_XLATE (the translato
 import math, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_ampere_mem import EXIT, PixelCovered, Translated, inst
+from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
 
 STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
 
@@ -394,6 +394,26 @@ class CompareFtz(Alu):
         ltu = ((self.FSETP[0] & ~(0xf << 12)) | (0x9 << 12), self.FSETP[1])
         self.assertNotIn('isnan(', self.kept(ltu, self.FSEL, srcs=(19, 20)))
 
+    def test_self_compare_folds_to_isnan_and_skips_ftz(self):
+        # FSETP.NEU.FTZ / FSETP.EQ.FTZ R19, R19 (clear bit 63 NegB from FSETP) fold to isnan(R19) / !isnan(R19) without FTZ or self-compare
+        fsetp_pos = (self.FSETP[0], self.FSETP[1] & ~(1 << 63))
+        self_neu = (fsetp_pos[0], (fsetp_pos[1] & ~(0xff << 32)) | (19 << 32))
+        msl_neu = self.kept(self_neu, self.FSEL, srcs=(19, 20))
+        self.assertNotIn(self.FLUSH, msl_neu)
+        self.assertIn('isnan(', msl_neu)
+        self.assertNotIn('==', msl_neu)
+        self_eq = ((self_neu[0] & ~(0xf << 12)) | (0x2 << 12), self_neu[1])
+        msl_eq = self.kept(self_eq, self.FSEL, srcs=(19, 20))
+        self.assertNotIn(self.FLUSH, msl_eq)
+        self.assertIn('isnan(', msl_eq)
+        self.assertNotIn('==', msl_eq)
+        # Copy-propagated self-compare: MOV R20, R19; FSETP.NEU.FTZ R19, R20
+        mov_20_19 = (0x000fe20000000f00, 0x0000001300147202)
+        msl_mov = self.kept(mov_20_19, fsetp_pos, self.FSEL, srcs=(19,))
+        self.assertNotIn(self.FLUSH, msl_mov)
+        self.assertIn('isnan(', msl_mov)
+        self.assertNotIn('==', msl_mov)
+
 
 class FmnmxConstZero(Alu):
     """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero."""
@@ -671,8 +691,10 @@ class Imma(Alu):
 
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
-    (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ
-    for general multiplies, arbitrary FADD chains, mismatched IPA forms, and stored 1/(2pi) products."""
+    (centre or exact EmitIpa pixel-offset form), while keeping directed .RZ for general multiplies, arbitrary FADD chains,
+    mismatched IPA forms and every 1/(2pi) product, the MUFU.SIN/COS pre-multiply included: games draw the same geometry with
+    several shaders and need the same rounding in each (OoT's debris pebbles drew white when a depth pre-pass kept .RZ and
+    its EQUAL colour pass did not)."""
     FMUL_TRIG_IMM_RZ = (0x000fe2000041c000, 0x3e22f98307067820)  # FMUL.FTZ.RZ R6, R7, 0x3e22f983
     FMUL_REG_RZ = (0x000fe2000041c000, 0x0000000807067220)       # FMUL.FTZ.RZ R6, R7, R8
     MUFU_SIN_R6 = (0x000fe20000000400, 0x0000000600067308)       # MUFU.SIN R6, R6
@@ -680,6 +702,7 @@ class NarrowFmulRz(Alu):
     MUFU_COS_R9_R6 = (0x000fe20000000000, 0x0000000600097308)    # MUFU.COS R9, R6
     FADD_R6_R8_R9 = (0x000fe20000010000, 0x0000000908067221)     # FADD.FTZ R6, R8, R9
     STORE_R8 = (STORE[0], 0x0000080809008388)                    # STS.U32 [R9 * 16 + 8], R8
+    MOV_R10_R6 = (0x000fe20000000f00, 0x00000006000a7202)        # MOV R10, R6: a copy nothing reads (dead until a later pass)
 
     # Fragment shader helpers (loc0 perspective, color0 RGBA in R0..R3)
     PS_SPH = struct.pack('<32I', *([0x000c5482] + [0] * 5 + [0x000000aa] + [0] * 11 + [0xf] + [0] * 13))
@@ -702,16 +725,24 @@ class NarrowFmulRz(Alu):
         self.assertIsNotNone(msl, log)
         return msl
 
-    def test_trig_premul_skips_software_rz(self):
+    def test_trig_premul_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
         self.assertIn('sin(', msl)
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
 
-    def test_trig_premul_shared_sin_cos_skips_software_rz(self):
+    def test_trig_premul_shared_sin_cos_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R8_R6, self.MUFU_COS_R9_R6, self.FADD_R6_R8_R9, srcs=(7,))
         self.assertIn('sin(', msl)
         self.assertIn('cos(', msl)
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
+
+    def test_trig_premul_rounds_the_same_with_a_dead_copy(self):
+        # the narrowing this replaced looked at the product's uses before dead code was removed: a leftover register copy made the same
+        # FMUL.RZ round toward zero in one shader and to nearest in another (OoT's debris, mesh shaders e6df2f14 and bc9d26e2)
+        plain = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
+        copied = self.kept(self.FMUL_TRIG_IMM_RZ, self.MOV_R10_R6, self.MUFU_SIN_R6, srcs=(7,))
+        self.assertIn('2139095039u', plain)
+        self.assertIn('2139095039u', copied)
 
     def test_trig_literal_stored_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, srcs=(7,))
@@ -762,7 +793,7 @@ class NarrowFmulRz(Alu):
                 + b''.join(inst(*waiting(i)) for i in (self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, stg_r6))
                 + inst(*EXIT))
         msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
         x = 1.25
         x_bits = struct.unpack('<I', struct.pack('<f', x))[0]
         out_bits = metal_kernel.run(msl, 'main0', [0, x_bits], 1, argument_buffer=True)[0]
@@ -837,6 +868,204 @@ class NarrowFmulRz(Alu):
                     self.assertEqual(len(vals), 256)
                     self.assertTrue(all(math.isfinite(v) for v in vals), f'non-finite pixel in {name}')
                     self.assertAlmostEqual(vals[8 * 16 + 8], expected, places=3)
+
+
+class AmpereFloat64(Alu):
+    """Ampere 64-bit float ALU (F2F 0x110, DADD 0x029, DMUL 0x028, DFMA 0x02b, DSETP 0x02a, FRND 0x113, F2I/I2F F64): TotK Switch 2 Edition (0400F2C0115B6001) hit 0x310
+    (F2F.F64.F32) in 185 shaders (issue #3696). Translated to FP64 IR and lowered to FP32 via DoubleToFloat for Metal; 32-bit F64 immediates supply the high double word."""
+    # Exact TotK Switch 2 Edition encodings from issue #3696: F2F.F64.F32 R38, R38 and F2F.F64.F32 R18, R19
+    TOTK_F2F_R38 = (0x000e220000201800, 0x0000002600267310)
+    TOTK_F2F_R18_R19 = (0x000e620000201800, 0x0000001300127310)
+
+    @staticmethod
+    def _alu(op9, form, rd=0, ra=0, rb=0, rc=0, imm=None, hi_extra=0):
+        lo = (op9 & 0x1ff) | ((form & 7) << 9) | (7 << 12) | ((rd & 0xff) << 16) | ((ra & 0xff) << 24)
+        if imm is not None:
+            lo |= (imm & 0xffffffff) << 32
+        else:
+            lo |= (rb & 0xff) << 32
+        hi = 0x000fe20000000000 | (rc & 0xff) | hi_extra
+        return (hi, lo)
+
+    @classmethod
+    def _f2f(cls, rd, rb=0, src_sz=2, dst_sz=3, form=1, imm=None, rnd=0):
+        op9 = 0x110 if (src_sz == 3 or dst_sz == 3) else 0x104
+        hi_extra = ((dst_sz & 3) << 11) | ((rnd & 3) << 14) | ((src_sz & 3) << 20)
+        return cls._alu(op9, form, rd=rd, rb=rb, imm=imm, hi_extra=hi_extra)
+
+    @classmethod
+    def _frnd64(cls, rd, rb, rnd=0):
+        return cls._alu(0x113, 1, rd=rd, rb=rb, hi_extra=(3 << 11) | ((rnd & 3) << 14) | (3 << 20))
+
+    @classmethod
+    def _f2i64(cls, rd, rb, src_sz=3, dst_sz=2, signed=True, rnd=3):
+        hi_extra = ((1 if signed else 0) << 8) | ((dst_sz & 3) << 11) | ((rnd & 3) << 14) | ((src_sz & 3) << 20)
+        return cls._alu(0x111, 1, rd=rd, rb=rb, hi_extra=hi_extra)
+
+    @classmethod
+    def _i2f64(cls, rd, rb, src_sz=2, dst_sz=3, signed=True, rnd=0):
+        hi_extra = ((1 if signed else 0) << 10) | ((dst_sz & 3) << 11) | ((rnd & 3) << 14) | ((src_sz & 3) << 20)
+        return cls._alu(0x112, 1, rd=rd, rb=rb, hi_extra=hi_extra)
+
+    def test_totk_f2f_f64_f32_encodings_translate_and_lower(self):
+        # Issue #3696 raw words: F2F.F64.F32 followed by F2F.F32.F64 to R6
+        for raw, src_r, pair_r in ((self.TOTK_F2F_R38, 38, 38), (self.TOTK_F2F_R18_R19, 19, 18)):
+            with self.subTest(src=src_r, pair=pair_r):
+                msl = self.kept(raw, self._f2f(6, pair_r, src_sz=3, dst_sz=2), srcs=(src_r,))
+                self.assertIn('FP64 lowered to FP32 (DoubleToFloat)', self.res.get('notes', []))
+                self.assertNotIn('double', msl)
+
+    def test_f2f_f32_f64_immediate_uses_high_word(self):
+        # F2F.F32.F64 R6, 0x40080000 (3.0 in IEEE-754 double high word): low word 0, high word 0x40080000
+        f2f_imm = self._f2f(6, form=4, imm=0x40080000, src_sz=3, dst_sz=2)
+        msl = self.kept(f2f_imm)
+        self.assertIn('FP64 lowered to FP32 (DoubleToFloat)', self.res.get('notes', []))
+        self.assertRegex(msl, r'int _\d+ = 0;\s+int _\d+ = 1074266112;')
+        self.assertNotIn('double', msl)
+
+    def test_f2f_half_double_conversions(self):
+        # F2F.F64.F16 R12, R7 -> F2F.F16.F64 R6, R12
+        msl = self.kept(self._f2f(12, 7, src_sz=1, dst_sz=3), self._f2f(6, 12, src_sz=3, dst_sz=1), srcs=(7,))
+        self.assertIn('FP64 lowered to FP32 (DoubleToFloat)', self.res.get('notes', []))
+        self.assertNotIn('double', msl)
+
+    def test_dadd_dmul_dfma_dsetp_translate_and_lower(self):
+        # Exact Jetson Orin hardware encodings for DADD R4, R4, R6 (slot C: rc=6, rb=0) and DMUL R4, R4, R6 (slot B: rb=6, rc=0)
+        dadd_orin = (0x0040520000000006, 0x0000000004047229)
+        dmul_orin = (0x0040520000000000, 0x0000000604047228)
+        dadd_imm = self._alu(0x029, 2, rd=4, ra=4, imm=0x3ff00000)   # DADD R4, R4, 1.0
+        dfma_rrr = self._alu(0x02b, 1, rd=4, ra=4, rb=6, rc=12)      # DFMA R4, R4, R6, R12
+        # DSETP.LT.AND P0, PT, R4, R6, PT (FComp.Lt = 1 at bits 76..79, BoolOp.And = 0 at 74..75, dst0=P0 at 81..83, dst1=PT at 84..86, accum=PT at 87..89)
+        dsetp = self._alu(0x02a, 1, ra=4, rb=6, hi_extra=(1 << 12) | (0 << 17) | (7 << 20) | (7 << 23))
+        sel_p0 = self._alu(0x007, 4, rd=6, ra=4, imm=0x3f800000, hi_extra=0 << 23)   # SEL R6, R4, 1.0f, P0
+        setup = (self._f2f(4, 10, src_sz=2, dst_sz=3), self._f2f(6, 11, src_sz=2, dst_sz=3), self._f2f(12, 14, src_sz=2, dst_sz=3))
+        for name, op in (('dadd_orin', dadd_orin), ('dadd_imm', dadd_imm), ('dmul_orin', dmul_orin), ('dfma_rrr', dfma_rrr)):
+            with self.subTest(op=name):
+                msl = self.kept(*setup, op, self._f2f(6, 4, src_sz=3, dst_sz=2), srcs=(10, 11, 14))
+                self.assertIn('FP64 lowered to FP32 (DoubleToFloat)', self.res.get('notes', []))
+                self.assertNotIn('double', msl)
+        msl = self.kept(*setup, dsetp, sel_p0, srcs=(10, 11, 14))
+        self.assertIn('FP64 lowered to FP32 (DoubleToFloat)', self.res.get('notes', []))
+        self.assertNotIn('double', msl)
+
+    def test_frnd64_f2i64_i2f64_double_forms(self):
+        # FRND.F64 (all four rounding modes), F2I.{S32,U32,S64}.F64, I2F.F64.{S32,U32,S64}
+        to_f64 = self._f2f(4, 10, src_sz=2, dst_sz=3)
+        to_f32 = self._f2f(6, 4, src_sz=3, dst_sz=2)
+        for rnd in range(4):
+            with self.subTest(frnd=rnd):
+                msl = self.kept(to_f64, self._frnd64(4, 4, rnd=rnd), to_f32, srcs=(10,))
+                self.assertNotIn('double', msl)
+        for dst_sz, signed in ((2, True), (2, False), (3, True)):
+            with self.subTest(f2i=(dst_sz, signed)):
+                msl = self.kept(to_f64, self._f2i64(6, 4, src_sz=3, dst_sz=dst_sz, signed=signed), srcs=(10,))
+                self.assertNotIn('double', msl)
+        for src_sz, signed in ((2, True), (2, False), (3, True)):
+            with self.subTest(i2f=(src_sz, signed)):
+                msl = self.kept(self._i2f64(4, 10, src_sz=src_sz, dst_sz=3, signed=signed), to_f32, srcs=(10, 11))
+                self.assertNotIn('double', msl)
+
+
+class I2f64(Alu):
+    """I2F from 64-bit integer (op9 0x112) in the other operand forms. The movie upscaler f5aa4f8bf92f407b of the Switch 2 Edition takes it at +0x900 from
+    c[1][0] (form 5, the game's instruction below with its destination moved to R6); the translator took a register pair only (form 1) and stopped the shader there"""
+    GAME_C1 = (0x000e300000309000, 0x0040000000067b12)        # I2F.F32.U64.RP R6, c[1][0]: bank 1 at bits 54..58, byte offset 0 at 38..53, unsigned (bit 74 clear)
+    C1 = (0x000e300000301000, 0x0040400000067b12)             # I2F.F32.U64 R6, c[1][0x100], round to nearest (vec4 16)
+    C1_SIGNED = (0x000e300000301400, 0x0040400000067b12)      # I2F.F32.S64 R6, c[1][0x100], signed (bit 74)
+    ULDC_C1 = (0x000fe20000000a00, 0x0040000000047ab9)        # ULDC.64 UR4, c[1][0]
+    UREG = (0x000e300000301000, 0x0000000400067d12)           # I2F.F32.U64 R6, UR4:UR5 (form 6)
+    IMMEDIATE = (0x000e200000301000, 0x0000000100067912)      # I2F.F32.U64 R6, 0x1 (form 4): a 32-bit immediate as a 64-bit source, not seen in any shader
+
+    def assert_translated(self, msl):
+        notes = ' '.join(self.res.get('notes', []))
+        self.assertNotIn('not implemented', msl + notes)
+        self.assertNotIn('Exception', msl + notes)
+        self.assertRegex(msl, r'\w+\[int\(\w+\)\] = ')   # the kept() sink: the result was written to Rd (or Rd:Rd+1)
+        return msl
+
+    def words_low_first(self, msl, word):
+        """Both words of the source are read, the low one first: top = (high word is zero) ? low : high"""
+        self.assertRegex(msl, rf'\? as_type<int>\([^;]*_m0\[{word}\]\.x\) : as_type<int>\([^;]*_m0\[{word}\]\.y\)')
+
+    def test_the_games_c1_words_translate(self):
+        msl = self.assert_translated(self.kept(self.GAME_C1))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 0)
+
+    def test_c1_words_translate(self):
+        msl = self.assert_translated(self.kept(self.C1))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 16)   # c[1][0x100] and c[1][0x104]: two words of the c1 binding
+        msl = self.assert_translated(self.kept(self.C1_SIGNED))
+        for word in ('x', 'y'):   # signed: the magnitude of the two's complement, both words
+            self.assertRegex(msl, rf'_m0\[16\]\.{word}\)')
+
+    def test_uniform_pair_translates(self):
+        msl = self.assert_translated(self.kept(self.ULDC_C1, self.UREG))
+        self.assertIn(1, [c['slot'] for c in self.res['cbufs']])
+        self.words_low_first(msl, 0)
+
+    def test_a_64_bit_immediate_is_refused(self):
+        """What a 32-bit immediate means as a 64-bit integer source is not known, so it is not guessed"""
+        with self.assertRaises(AssertionError) as raised:
+            self.kept(self.IMMEDIATE)
+        self.assertIn('I2F from a 64-bit immediate', str(raised.exception))
+
+
+def i2f32_bits(value, signed, rnd):
+    """The float32 bits of a 64-bit integer (two's complement when signed), rounded as rnd: 0 nearest (a tie to even), 1 down, 2 up, 3 toward zero. Whole numbers only"""
+    sign = 0x80000000 if signed and value >> 63 else 0
+    m = (1 << 64) - value if sign else value
+    if m == 0: return 0
+    e = m.bit_length() - 1
+    q, r = (m << (23 - e), 0) if e <= 23 else divmod(m, 1 << (e - 23))
+    if r:
+        half = 1 << (e - 24)
+        up = r > half or (r == half and q & 1) if rnd == 0 else (bool(sign) if rnd == 1 else not sign if rnd == 2 else False)
+        if up: q += 1
+    if q == 1 << 24: q >>= 1; e += 1
+    return sign | ((e + 127) << 23) | (q & 0x7fffff)
+
+
+class I2f64OnGpu(Alu):
+    """The conversion on this Mac's GPU: one thread loads a 64-bit integer from storage buffer 0, converts it and adds the float to word 0, which starts at 0"""
+    LDG64 = (HalfRed.LDG_R6[0] | 1 << 9, 0x0000083f08047981)   # LDG.E.64 R4, [R8.64 + 8]
+    RED = (FloatRed.RED_E[0], FloatRed.RED_E[1] | 7 << 12)     # RED.E.F32.FTZ.RN [R8.64], R6, not predicated
+    VALUES = (0x0000000001000001, 0x0000000001000003, 0x000000007fffffff, 0x0123456789abcdef, 0x8000000000000001, 0xffffffffffffffff)
+
+    def convert(self, value, signed, rnd):
+        import metal_kernel
+        i2f = (0x000fe20000000000 | (int(signed) << 10) | (2 << 11) | (rnd << 14) | (3 << 20), 0x112 | 1 << 9 | 7 << 12 | 6 << 16 | 4 << 32)   # I2F.F32.{U,S}64 R6, R4:R5
+        msl = self.translate(b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, self.LDG64)) + inst(*waiting(i2f)) + inst(*waiting(self.RED)) + inst(*EXIT),
+                             nvn2_cs=[0, 1, 0, 0x20, 0])
+        return metal_kernel.run(msl, 'main0', [0, 0, value & 0xffffffff, value >> 32], 1, argument_buffer=True)[0]
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_rounds_as_the_modes_say(self):
+        # Unsigned and signed, nearest and up (the movie upscaler's instruction rounds up). Unsigned 2^24 + 1 is a tie: nearest goes to the even 2^24, up to 2^24 + 2.
+        # Signed, the same words are negatives: 0x8000000000000001 is -(2^63 - 1), next to 2^63, whose next float below is 2^63 - 2^39: nearest -2^63, up (toward zero) -(2^63 - 2^39)
+        for signed in (False, True):
+            for rnd in (0, 2):
+                for value in self.VALUES:
+                    with self.subTest(signed=signed, rnd=rnd, value=hex(value)):
+                        self.assertEqual(self.convert(value, signed, rnd), i2f32_bits(value, signed, rnd))
+
+
+class DeferredWrites(Alu):
+    """Scoreboard writes deferred to the first wait (Translator.EmitOpsAmpere): how many shadow registers a block holds at once is unbounded. A guarded write holds two,
+    its value and the guard as it was at issue. Tears of the Kingdom Switch 2 Edition's movie upscaler shaders 32a8e9fb72b6396c, 37263a996082ba77, 738a7ae40b71def4 and
+    ab432a6f2ceb2edb hold 362 in their first block, and the translator previously stopped each at 256 with "more deferred register writes pending at once than shadow registers\""""
+
+    @staticmethod
+    def guarded_s2r(rd):   # @P0 S2R Rd, SR_TID.X: write barrier 0, waits on nothing (s2r_tid under P0 instead of PT)
+        hi, lo = s2r_tid(rd)
+        return (hi, lo & ~(7 << 12))
+
+    def test_more_writes_at_once_than_the_old_256_shadow_limit(self):
+        regs = [r for r in range(160) if r not in (5, 9)][:150]   # 150 registers, R6 among them; not R5 (P0 reads it) nor R9 (the store's index)
+        msl = self.translate(inst(*GuardedWrites.MOV_R5) + inst(*GuardedWrites.P0) + b''.join(inst(*self.guarded_s2r(r)) for r in regs) + inst(*waiting(STORE)) + inst(*EXIT), shared=0x1000)
+        self.assertEqual(msl.count('? 1065353216 : 0;'), 150)   # every deferred register keeps its guard as it was at issue
+        self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
 
 
 if __name__ == '__main__':

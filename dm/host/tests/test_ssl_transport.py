@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Online-mode nn::ssl test (t_ssl.m): make an ephemeral test CA and server certificate, serve TLS 1.2 on loopback, run t_ssl against it.
+"""Test local nn::ssl setup in offline and LAN modes and TLS 1.2 transport on loopback.
 
 The keys live in a private temporary folder and are deleted after the run; nothing reaches the keychain or the system trust settings.
 """
@@ -33,6 +33,11 @@ def main():
         command(["openssl", "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "server.pem", "-days", "1", "-extfile", "extensions.cnf"], folder)
         for key in root.glob("*.key"):
             key.chmod(0o600)
+        command(["openssl", "pkcs12", "-export", "-in", "server.pem", "-inkey", "server.key", "-out", "client.p12", "-passout", "pass:nxnative-test"], folder)
+        for mode in ("offline", "lan"):
+            result = subprocess.run([str(executable), str(root / "ca.pem"), mode, str(root / "client.p12")], timeout=15)
+            if result.returncode:
+                return result.returncode
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = tls.maximum_version = ssl.TLSVersion.TLSv1_2
         tls.set_alpn_protocols(["http/1.1", "h2"])

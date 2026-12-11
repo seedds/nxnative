@@ -16,6 +16,21 @@
 #define LINK_LATCH_SKIP_GAP 1.35 // callback interval past this share of a period after a latched present counts as a skipped tick (above 144 Hz virtual-tick 1.25; catches 25 and 33.3 ms slips)
 #define LINK_LATCH_SKIP_MAX 0.25 // gaps this long or longer (seconds) are pauses or stalls, not a skipped tick caused by the previous latched present
 
+// Actual display-link tick period (seconds) for a link requesting `rate` Hz (30, 60 or 120), with virtual-tick period `vperiod` (> 0 when counting ticks on a higher
+// non-multiple screen, link_range), on a screen whose refresh rate is `screen_hz` (0 = unknown) and variable-refresh flag is `screen_vrr`:
+// - virtual ticks active (vperiod > 0): counted ticks arrive every vperiod seconds;
+// - screen slower than rate (0 < screen_hz < rate, e.g. 48 / 47.95 / 50 Hz on a 60 Hz link): no screen refreshes faster than screen_hz, so ticks arrive every 1 / screen_hz s;
+// - fixed-rate non-multiple screen without virtual ticks (vperiod <= 0, !screen_vrr, screen_hz > rate, screen_hz % rate != 0, e.g. DM_LINK_VTICK=0 on 75 / 144 / 165 Hz):
+//   the system fires on every ceil(screen_hz / rate)-th physical refresh;
+// - otherwise: 1 / rate.
+static inline double nvn_link_tick_period(int rate, double vperiod, int screen_hz, int screen_vrr) {
+    if (vperiod > 0) return vperiod;
+    if (rate <= 0) return 0;
+    if (screen_hz > 0 && screen_hz < rate) return 1.0 / (double)screen_hz;
+    if (!screen_vrr && screen_hz > rate && screen_hz % rate) return (double)((screen_hz + rate - 1) / rate) / (double)screen_hz;
+    return 1.0 / (double)rate;
+}
+
 // Seconds the callback waits for the woken acquire's present (cb the callback's time, target_ts the update's targetTimestamp, by which the frame's GPU work must finish,
 // both CACurrentMediaTime seconds; period the link's; misses the latches in a row that timed out; woken the callbacks that woke an acquire so far, this one included;
 // drain_end: this callback ends a drain into the latch); 0 = take the queued frame at once.

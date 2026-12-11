@@ -39,20 +39,139 @@ static uint64_t func_next(const module_t *m, uint64_t off) {   // start of the f
     for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s > off && s < best) best = s; }
     return best;
 }
-// The functions whose code takes the address of a NUL-terminated string of main's read-only data (adrp + add) that holds needle: with whole, the string is needle; else the needle is anywhere
-// in it, and the address taken is the string's start. Up to max distinct functions into fns, in address order; returns how many
-static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *fns, int max) {
+static int str_addrs(const module_t *m, const char *needle, int whole, uint64_t *strs, int max) {
     const uint8_t *b = m->base, *ro = b + m->ro_off, *re = b + m->data_off; size_t len = strlen(needle);
-    uint64_t strs[16]; int ns = 0, nf = 0;
-    for (const uint8_t *p = ro; ns < 16 && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
+    int ns = 0;
+    for (const uint8_t *p = ro; ns < max && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
         const uint8_t *s = p; while (s > ro && s[-1]) s--;
         if (!whole || (s == p && p[len] == 0)) strs[ns++] = (uint64_t)(s - b);
     }
+    return ns;
+}
+static uint64_t adrp_page(uint64_t pc, uint32_t w) {
+    int64_t imm = (int64_t)(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2));
+    if (imm & (1 << 20)) imm -= 1 << 21;
+    return (pc & ~0xFFFull) + (uint64_t)(imm << 12);
+}
+static int is_branch_insn(uint32_t w) {
+    return (w & 0x7C000000) == 0x14000000 || (w & 0x7C000000) == 0x34000000 || (w & 0xFF000010) == 0x54000000 || (w & 0xFE000000) == 0xD6000000;
+}
+// Trace the global pointer slot loaded into reg before cbz_pc:
+//   direct: adrp xP, page; add xB, xP, #imm; ldr xR, [xB]   (or adrp xP, page; ldr xR, [xP, #imm])
+//   GOT:    adrp xP, page; ldr xB, [xP, #got]; ldr xR, [xB]
+// Returns the writable pointer slot inside main's data segment, or NULL if unrecognized / out of bounds.
+static void **oodle_printf_slot_at(const module_t *m, uint64_t lo, uint64_t cbz_pc, unsigned reg) {
+    const uint8_t *b = m->base;
+    uint64_t data_end = m->guest_size ? m->guest_size : m->size;
+    // Step 1: find ldr x<reg>, [x<base>, #off1] before cbz_pc
+    uint64_t ldr1_pc = 0, off1 = 0; unsigned base = 32;
+    for (uint64_t p = cbz_pc; p > lo && cbz_pc - p <= 24; ) {
+        p -= 4; uint32_t w; memcpy(&w, b + p, 4);
+        if (is_branch_insn(w)) return NULL;
+        if ((w & 0xFFC00000) == 0xF9400000 && (w & 31) == reg) { ldr1_pc = p; base = (w >> 5) & 31; off1 = ((uint64_t)((w >> 10) & 0xFFF)) * 8; break; }
+    }
+    if (base > 30) return NULL;
+    // Step 2: resolve x<base> before ldr1_pc (direct adrp+add, direct adrp+ldr, or GOT adrp+ldr+ldr)
+    uint64_t add_pc = 0, add_imm = 0, got_pc = 0, got_off = 0, adrp_pc = 0; unsigned preg = base; int kind = 0;
+    for (uint64_t p = ldr1_pc; p > lo && ldr1_pc - p <= 24; ) {
+        p -= 4; uint32_t w; memcpy(&w, b + p, 4);
+        if (is_branch_insn(w)) return NULL;
+        if ((w & 0x9F000000) == 0x90000000 && (w & 31) == base) { adrp_pc = p; kind = 1; break; }   // adrp x<base>, page (with off1)
+        if (!off1 && (w & 0xFFC00000) == 0x91000000 && (w & 31) == base) { add_pc = p; preg = (w >> 5) & 31; add_imm = (w >> 10) & 0xFFF; kind = 2; break; }   // add x<base>, x<preg>, #imm12
+        if (!off1 && (w & 0xFFC00000) == 0xF9400000 && (w & 31) == base) { got_pc = p; preg = (w >> 5) & 31; got_off = ((uint64_t)((w >> 10) & 0xFFF)) * 8; kind = 3; break; }   // GOT ldr
+    }
+    if (!kind || preg > 30) return NULL;
+    if (kind != 1) {
+        uint64_t start = kind == 2 ? add_pc : got_pc; int found_adrp = 0;
+        for (uint64_t p = start; p > lo && start - p <= 24; ) {
+            p -= 4; uint32_t w; memcpy(&w, b + p, 4);
+            if (is_branch_insn(w)) return NULL;
+            if ((w & 0x9F000000) == 0x90000000 && (w & 31) == preg) { adrp_pc = p; found_adrp = 1; break; }
+        }
+        if (!found_adrp) return NULL;
+    }
+    uint32_t aw; memcpy(&aw, b + adrp_pc, 4);
+    uint64_t page = adrp_page(adrp_pc, aw);
+    void **slot = NULL;
+    if (kind == 1 || kind == 2) {
+        uint64_t off = page + (kind == 1 ? off1 : add_imm);
+        if (off < m->data_off || off + 8 > data_end || (off & 7)) return NULL;
+        slot = (void **)(void *)(m->base + off);
+    } else {
+        uint64_t goff = page + got_off;
+        if (goff < m->ro_off || goff + 8 > data_end || (goff & 7)) return NULL;
+        memcpy(&slot, b + goff, sizeof slot);
+        uintptr_t sv = (uintptr_t)slot, lo_d = (uintptr_t)(m->base + m->data_off), hi_d = (uintptr_t)(m->base + data_end);
+        if (sv < lo_d || sv + 8 > hi_d || (sv & 7)) return NULL;
+    }
+    uintptr_t cur = 0; memcpy(&cur, slot, sizeof cur);
+    if (cur && (cur < (uintptr_t)m->base || cur >= (uintptr_t)(m->base + m->text_end) || (cur & 3))) return NULL;
+    return slot;
+}
+static int oodle_printf_scan(const module_t *m, uint64_t lo, uint64_t hi, const uint64_t *strs, int ns, void ***out_slot) {
+    const uint8_t *b = m->base; void **found = NULL; int matched = 0;
+    for (uint64_t pc = lo; pc + 4 <= hi; pc += 4) {
+        uint32_t w; memcpy(&w, b + pc, 4);
+        if ((w & 0x9F000000) != 0x90000000) continue;
+        uint64_t page = adrp_page(pc, w);
+        int hit = 0;
+        for (int k = 1; k < 8 && pc + 4 * k + 4 <= hi; k++) {
+            uint32_t w2; memcpy(&w2, b + pc + 4 * k, 4);
+            if ((w2 & 0xFF800000) != 0x91000000 || ((w2 >> 5) & 31) != (w & 31)) continue;
+            uint64_t a = page + ((w2 >> 10) & 0xFFF);
+            for (int s = 0; s < ns; s++) if (a == strs[s]) { hit = 1; break; }
+            break;
+        }
+        if (!hit) continue;
+        // Oodle's ooLogError checks `if (g_OodleCore_Printf)` with `cbz xR, skip` jumping past this __FILE__ load
+        for (uint64_t cp = pc; cp > lo && pc - cp <= 32; ) {
+            cp -= 4; uint32_t cw; memcpy(&cw, b + cp, 4);
+            if ((cw & 0xFF000000) != 0xB4000000) continue;   // cbz xR, rel19
+            int64_t rel = (int64_t)((cw >> 5) & 0x7FFFF); if (rel & (1 << 18)) rel -= 1 << 19;
+            uint64_t skip = cp + (uint64_t)(rel * 4);
+            if (skip <= pc || skip > hi) continue;
+            void **slot = oodle_printf_slot_at(m, lo, cp, cw & 31);
+            if (!slot) break;
+            if (found && found != slot) return -1;   // disagreeing slots: fail closed
+            found = slot; matched++;
+            break;
+        }
+    }
+    *out_slot = found;
+    return matched;
+}
+// Silence Oodle's default printf plugin (OodleCore_Printf_Default -> fputs(buf, stdout)) before invoking the decoder in tool mode.
+// DM_OODLE_SERVE runs before nnosInitialize() and before the game installs its own printf callback via OodleCore_Plugins_SetPrintf;
+// Oodle error paths (such as "OODLE ERROR : Legacy LZ Vtable not installed" on speculative non-Oodle streams) ignore verbosity=0 and
+// call OodleCore_Printf_Default, which enters sdk's stdout -> isatty -> SdkMutexType::Lock and aborts because TLS is uninitialized.
+static int oodle_silence_printf(const module_t *m, uint64_t fn_start) {
+    uint64_t strs[16]; int ns = str_addrs(m, "oodlelzcompressors.cpp", 0, strs, 16);
+    if (!ns) return 0;
+    uint64_t fn_end = func_next(m, fn_start);
+    void **slot = NULL;
+    int n = oodle_printf_scan(m, fn_start, fn_end, strs, ns, &slot);
+    if (n == 0) n = oodle_printf_scan(m, 0, m->text_end, strs, ns, &slot);
+    if (n <= 0 || !slot) {
+        LOG("DM_OODLE: Oodle printf plugin pointer not silenced (%s)", n < 0 ? "disagreeing sites" : "not found");
+        return 0;
+    }
+    void *prev = *slot;
+    *slot = NULL;
+    LOG("DM_OODLE: silenced Oodle printf plugin at main+%#llx (was main+%#llx, %d site%s)",
+        (unsigned long long)((uint8_t *)slot - m->base),
+        prev ? (unsigned long long)((uint8_t *)prev - m->base) : 0ull, n, n == 1 ? "" : "s");
+    return 1;
+}
+
+// The functions whose code takes the address of a NUL-terminated string of main's read-only data (adrp + add) that holds needle: with whole, the string is needle; else the needle is anywhere
+// in it, and the address taken is the string's start. Up to max distinct functions into fns, in address order; returns how many
+static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *fns, int max) {
+    const uint8_t *b = m->base;
+    uint64_t strs[16]; int ns = str_addrs(m, needle, whole, strs, 16), nf = 0;
     for (uint64_t pc = 0; ns && pc + 4 <= m->text_end; pc += 4) {
         uint32_t w; memcpy(&w, b + pc, 4);
         if ((w & 0x9F000000) != 0x90000000) continue;   // adrp xd, page
-        int64_t imm = (int64_t)(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)); if (imm & (1 << 20)) imm -= 1 << 21;
-        uint64_t page = (pc & ~0xFFFull) + (uint64_t)(imm << 12);
+        uint64_t page = adrp_page(pc, w);
         for (int k = 1; k < 8 && pc + 4 * k + 4 <= m->text_end; k++) {   // the add that completes it, within a few instructions
             uint32_t w2; memcpy(&w2, b + pc + 4 * k, 4);
             if ((w2 & 0xFF800000) != 0x91000000 || ((w2 >> 5) & 31) != (w & 31)) continue;   // add xd, xn = xd of the adrp, #imm
@@ -132,8 +251,8 @@ static void dec_find(const char *mode) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         void *p = module_sym(&g_mod[i], "LZ5_decompress_safe");
         if (p) { g_dec.name = "LZ5_decompress_safe"; g_dec.lz5 = (lz5_fn)p; g_dec.off = (uint64_t)((uint8_t *)p - g_mod[i].base); return; }
-        if ((g_dec.off = oodle_find(&g_mod[i]))) { g_dec.oodle = (oodle_fn)(void *)(g_mod[i].base + g_dec.off); g_dec.name = "OodleLZ_Decompress"; return; }
-        g_dec.off = lzd_find(&g_mod[i]); g_dec.name = "OodleLZDecoder_DecodeSome"; return;
+        if ((g_dec.off = oodle_find(&g_mod[i]))) { g_dec.oodle = (oodle_fn)(void *)(g_mod[i].base + g_dec.off); g_dec.name = "OodleLZ_Decompress"; oodle_silence_printf(&g_mod[i], g_dec.off); return; }
+        g_dec.off = lzd_find(&g_mod[i]); g_dec.name = "OodleLZDecoder_DecodeSome"; oodle_silence_printf(&g_mod[i], g_dec.off); return;
     }
     die("%s: no main module", mode);
 }

@@ -41,10 +41,6 @@ sys_resource	0x1400000
 # A 3D field whose camera the right stick tilts and turns: the 3D pad layout. It plays docked (1920x1080)
 pad_layout	full
 
-# ---- NVN ----
-# 2,077 vertex shaders (Unreal's particle vertex factories) pick one of several c2 table slots at run time (as the registered JP profile)
-tex_dyn_slots	on
-
 # ---- Shader split ----
 # the decoded shader code archives: the engine's global shaders and the game's material shaders
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

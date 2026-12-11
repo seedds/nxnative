@@ -14,10 +14,10 @@ import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 #   c2 C2_IMG + 8 r: images (nvnCommandBufferBindImage), slot r < C2_IMG_SLOTS
 #   c2 C2_SEPTEX + 8 r: separate textures (nvnCommandBufferBindSeparateTexture), reported as slot SEPTEX_SLOT0 + r, where the host binds them (hle_nvn.c, NVN_SEPTEX_SLOT0)
 #   c2 C2_SAMP + 8 r: separate samplers (nvnCommandBufferBindSeparateSampler), slot r < C2_SEP_SLOTS
-#   c0 base + 0x10 r: storage buffer r (64-bit address, 32-bit size), base C0_SSBO_<stage> (the hull / domain stages' bases were never seen)
+#   c0 base + 0x10 r: storage buffer r (64-bit address, 32-bit size), base C0_SSBO_<stage> (the hull stage's base was never seen)
 TEX_BASE, IMG_BASE, IMG_SLOTS, SEPTEX_BASE, SEPTEX_SLOT0, SAMP_BASE = abi.C2_TEX, abi.C2_IMG, abi.C2_IMG_SLOTS, abi.C2_SEPTEX, abi.SEPTEX_SLOT0, abi.C2_SAMP
 
-SSBO = {'vs': abi.C0_SSBO_VS, 'cs': abi.C0_SSBO_CS, 'gs': abi.C0_SSBO_GS, 'ps': abi.C0_SSBO_PS, 'ts': abi.C0_SSBO_TS, 'ms': abi.C0_SSBO_MS}
+SSBO = {'vs': abi.C0_SSBO_VS, 'ds': abi.C0_SSBO_DS, 'cs': abi.C0_SSBO_CS, 'gs': abi.C0_SSBO_GS, 'ps': abi.C0_SSBO_PS, 'ts': abi.C0_SSBO_TS, 'ms': abi.C0_SSBO_MS}
 
 def attributes(src):
     """The vertex attribute declarations, as matches of (type, name, location). Searched only in the lines from the first to the last: from any word of a 220 KB source the pattern costs 9 ms"""
@@ -145,15 +145,18 @@ def decode_ubo_tex(name):
     return (tb - 3, o0 * 4), (('id', o1) if ty == 3 else ('c2', o1 * 4) if ty and sb == 2 else (sb - 3, o1 * 4) if ty else (tb - 3, o0 * 4))
 
 def decode_ubo_samp_id(name):
-    """Handle type 2 (Ryujinx's SeparateSamplerId: the shader ORs the texture word with a second word shifted left by 20) with the texture in the driver table c2 and the second word, the sampler ID
-    itself, in the game's own uniform buffer (its bank the high 16 bits of slots, less one). The Witcher 3: fp_t_cb720898_2000005A, texture at c2 word 0x5A, sampler ID at c[10] word 0.
-    Returns the sampler word's (uniform slot, byte offset), or None. A texture in a uniform buffer with such a sampler, and arrays of them (the handle tables, nvn_mtl.m htab_snap), are
-    not decoded: no game is known to have one"""
+    """Scalar handle type 2 (Ryujinx's SeparateSamplerId): texture word OR (sampler ID << 20).
+
+    Return the texture's (uniform slot, byte offset), or None for a texture in c2,
+    followed by the sampler ID's (uniform slot, byte offset).
+    """
     m = re.fullmatch(r'[a-z]+_t\w*?_cb(\d+)_([0-9A-F]+)', name)
     if not m: return None
     slots, h = int(m.group(1)), int(m.group(2), 16)
-    sb = (slots >> 16) - 1
-    return (sb - 3, ((h >> 14) & 0x3fff) * 4) if h >> 28 == 2 and slots & 0xffff == 2 and 3 <= sb <= 16 else None
+    tb, sb = slots & 0xffff, (slots >> 16) - 1
+    if h >> 28 != 2 or not 2 <= tb <= 16 or not 3 <= sb <= 16: return None
+    texture = (tb - 3, (h & 0x3fff) * 4) if tb != 2 else None
+    return texture, (sb - 3, ((h >> 14) & 0x3fff) * 4)
 
 def decode_ubo_img(name):
     """An image whose handle the game keeps in its own uniform buffer (<stage>_i_cb<n>_<word>_<format>: Unreal Engine 5.4 on the Switch 2 keeps every image in c[3]). Returns (uniform slot, byte offset)"""
@@ -191,6 +194,23 @@ def c2_array(name, ty):
 def pool_fallback(name):
     """Ryujinx's array for a handle it traced to no slot: <stage>_<t|s|i...>_cb0_40000000, an image's with a trailing format suffix (cp_i3d_cb0_40000000_)"""
     return re.fullmatch(r'\w+?_cb0_4000000[01](?:_\w*)?', name) is not None
+
+
+def c2_slot_array(name, ty, res):
+    """A non-pooled fallback array (<stage>_<tb|s>_cb0_40000000, array<element, n> with n <= 32) whose handle the translator proved comes solely from c2's tables within slots 0..31
+    (BindlessElimination.IsC2SlotHandle → Program.cs c2_slots). Returns KIND_SAMP_C2D or KIND_TEX_C2D, or None when unproven."""
+    if not name.endswith('_cb0_40000000'): return None
+    m = re.fullmatch(r'array<(.+), (\d+)>', ty)
+    if not m: return None
+    el, n = m.group(1), int(m.group(2))
+    if not 1 <= n <= 32: return None
+    if el == 'sampler': want_samp = True
+    elif el.startswith('texture_buffer'): want_samp = False
+    else: return None
+    if any(t.get('cbuf_slot') == 0 and t.get('handle') == 0x40000000 and t.get('array') == n and t.get('c2_slots') is True and ((t.get('type') == 0) == want_samp)
+           for t in res.get('textures', ())):
+        return abi.KIND_SAMP_C2D if want_samp else abi.KIND_TEX_C2D
+    return None
 
 def pool_row_fetch(name):
     return name.endswith('_cb0_40000001')
@@ -553,8 +573,15 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, bank=n)
         elif sb := re.fullmatch(r'[a-z]+_s(\d+)', nm):
             e.update(kind=abi.KIND_SBUF, index=int(sb.group(1)))
-        elif ty == 'sampler' and nm.endswith('Smplr') and (si := decode_ubo_samp_id(nm[:-5])):   # a sampler ID itself in a uniform buffer word (handle type 2): the replay shifts it into a handle
-            e.update(kind=abi.KIND_SAMP_UBO, reg=si[0], off=si[1], raw_id=True)
+        elif not ty.startswith('array<') and (sep := decode_ubo_samp_id(nm.removesuffix('Smplr'))) and (ty == 'sampler' or sep[0] is not None):
+            texture, sampler = sep
+            if ty == 'sampler':
+                e.update(kind=abi.KIND_SAMP_UBO, reg=sampler[0], off=sampler[1], raw_id=True)
+                if texture is not None: e.update(sreg=texture[0], soff=texture[1])
+            elif texture is not None:
+                kind = abi.KIND_TBUF_UBO if 'texture_buffer' in ty else abi.KIND_TEX_UBO
+                e.update(kind=kind, reg=texture[0], off=texture[1], sreg=sampler[0], soff=sampler[1], raw_id=True)
+                if kind == abi.KIND_TBUF_UBO and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif u := decode_ubo_tex(nm[:-5] if nm.endswith('Smplr') else nm):   # bindless: the handle is in a uniform buffer (reg = uniform slot, off = byte offset)
             ut, us = u
             other = () if us[0] in ('id', 'c2') or us == ut else (ut, us)   # handle type 1: the word of the other half, which the host ORs in (the compiler puts texture and sampler words in either order)
@@ -568,6 +595,9 @@ def reflect(key, stage, msl, res):
             e.update(kind=abi.KIND_IMG_UBO, reg=decode_ubo_img(nm)[0], off=decode_ubo_img(nm)[1])   # pyright: ignore[reportOptionalSubscript]  (not None: tested above)
             if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
             if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif c2d := c2_slot_array(nm, ty, res):   # proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
+            e.update(kind=c2d)
+            if c2d == abi.KIND_TEX_C2D and 'texture_buffer' in ty and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif c2_array(nm, ty) is not None:   # an array of the driver table's handles (c2_array): the replay fills element k from the slot whose c2 word is at off + 8k
             off, soff = c2_array(nm, ty)   # pyright: ignore[reportGeneralTypeIssues]  (not None: tested above)
             e.update(kind=abi.KIND_SAMP_C2A if nm.endswith('Smplr') else abi.KIND_TEX_C2A, off=off, **({'soff': soff} if soff is not None else {}))
@@ -592,7 +622,7 @@ def reflect(key, stage, msl, res):
             if e.get('kind') == abi.KIND_TEX and e.get('reg') in res.get('fetch1d', ()):
                 e['fetch1d'] = True
                 if has_word(msl, nm + '.get_width('): e['fetch1d_size'] = True   # also size-queried: a texture buffer of more than 16384 elements reports 16384 there
-        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A):
+        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A, abi.KIND_TEX_C2D):
             if (x := buffer_image_bias(nm, res)) is not None and any(t.get('row_bias') and t.get('tbx') == x for t in res.get('textures', ())):
                 e['tbx'] = x
                 e['fetch1d'] = True
@@ -640,7 +670,7 @@ def gptr_sites(stage, res):
     if sorted(sites) != list(range(len(sites))) or len(sites) > abi.GPTR_MAX: raise ValueError(f'gptr sites {sorted(sites)} are not 0..n-1 within {abi.GPTR_MAX}')
     return [sites[k] for k in range(len(sites)) if sites[k][0] >= 0]
 
-DRV_FILL = {0: [(b, b + abi.C0_ROW * abi.C0_SSBO_SLOTS) for k, b in sorted(SSBO.items(), key=lambda kv: kv[1]) if k not in ('ts', 'ms')],   # c0: storage buffer address tables (vertex / compute / geometry / pixel; a task or mesh stage's: unfillable())
+DRV_FILL = {0: sorted({(b, b + abi.C0_ROW * abi.C0_SSBO_SLOTS) for k, b in SSBO.items() if k not in ('ts', 'ms')}),   # c0: storage buffer address tables (vertex / domain & compute / geometry / pixel; a task or mesh stage's: unfillable())
             2: [(TEX_BASE, SEPTEX_BASE), (IMG_BASE, IMG_BASE + abi.C2_ROW * IMG_SLOTS), (SEPTEX_BASE, SAMP_BASE), (SAMP_BASE, SAMP_BASE + abi.C2_ROW * abi.C2_SEP_SLOTS)]}   # c2: the handle tables above, all filled by the replay layer
 
 INDEX_BUILTINS = {'gl_SampleID': (0, abi.C0_SAMPLE_BYTES - 1)}   # a computed index's inputs known to be bounded: the sample index, below the sample count (at most the table's bytes)

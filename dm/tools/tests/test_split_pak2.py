@@ -69,6 +69,24 @@ class Pak2Test(unittest.TestCase):
             with self.subTest(error), self.assertRaisesRegex(SystemExit, error):
                 ss.pak2_shaders(damaged, '/pack')
 
+    def test_unrelated_pak2_containers_do_not_fail_scan(self):
+        cathode = b'PAK2' + struct.pack('<3I', 1048, 20, 4) + b'DATA/UI/AGGREGATE.GFX\0' + bytes(64)
+        cathode_same_v11 = b'PAK2' + struct.pack('<3I', 0x00010001, 20, 4) + b'DATA/UI/AGGREGATE.GFX\0' + bytes(64)
+        truncated_semc = archive([(resource(fixture.glslc([fixture.VS]), False), False)])[:-1]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload in (('chr_info.pak', cathode), ('collision.pak', cathode_same_v11)):
+                path = Path(tmp) / name
+                path.write_bytes(payload)
+                with self.subTest(name):
+                    _, keys, pairs, extra = ss.scan_file((str(path), name))
+                    self.assertEqual((keys, pairs, extra), ({}, set(), {}))
+            bad = Path(tmp) / 'damaged.pak2'
+            bad.write_bytes(truncated_semc)
+            _, keys, pairs, extra = ss.scan_file((str(bad), bad.name))
+            self.assertEqual((keys, pairs), ({}, set()))
+            self.assertEqual(extra[0], 'unreadable')
+            self.assertIn('index does not fit', extra[1])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7,6 +7,7 @@
 // and this write must be recorded as dirty (nvn_dirty_since returns 1 for a stamp taken before the page was set read-only).
 #include <stdatomic.h>
 static void t_before_store(const volatile void *object);
+static void t_after_unpin(const volatile void *object);
 // Observe the clock increment before its value reaches the page generation, at the real publication seam in both unprotect paths.
 #undef atomic_store
 #define atomic_store(object, desired) do { \
@@ -15,6 +16,13 @@ static void t_before_store(const volatile void *object);
     t_before_store(object_); \
     __c11_atomic_store(object_, desired_, __ATOMIC_SEQ_CST); \
 } while (0)
+#undef atomic_fetch_sub_explicit
+#define atomic_fetch_sub_explicit(object, operand, order) ({ \
+    __auto_type object_ = (object); \
+    __auto_type res_ = __c11_atomic_fetch_sub(object_, (operand), (order)); \
+    t_after_unpin(object_); \
+    res_; \
+})
 #define mprotect t_mprotect
 #include "../nvn/nvn_dirty.c"
 #undef mprotect
@@ -41,11 +49,19 @@ static uint8_t *g_publish_page;
 static const volatile void *g_publish_gen;
 static size_t g_publish_len;
 static uint64_t g_publish_stamp, g_observed_now;
+static const volatile void *g_unpin_pins;
+static uint8_t *g_unpin_protect_addr;
+static size_t g_unpin_protect_len;
 static void t_before_store(const volatile void *object) {
     if (!g_publish_armed || object != g_publish_gen) return;
     g_publish_armed = 0;
     g_observed_now = nvn_dirty_now();
     g_observed_clean = !nvn_dirty_since(g_publish_page, g_publish_len, g_publish_stamp);
+}
+static void t_after_unpin(const volatile void *object) {
+    if (!g_unpin_pins || object != g_unpin_pins) return;
+    g_unpin_pins = NULL;
+    nvn_dirty_protect(g_unpin_protect_addr, g_unpin_protect_len);
 }
 static void *thread_b(void *arg) { (void)arg; while (!atomic_load(&g_go)) usleep(200); prep_write(g_page, 16); atomic_store(&g_b_done, 1); return NULL; }
 int t_mprotect(void *a, size_t n, int prot) {
@@ -225,6 +241,41 @@ static void foreign_ro_on_none_page(size_t pg) {
     nvn_dirty_remove_range(m); munmap(m, pg);
 }
 
+// Race between on_fault / prep_write scanning shared ranges and a concurrent nvn_dirty_protect on an earlier slot:
+// after the scanner passes slot A (NONE), another thread protects slot A (PROT), and then the scanner unprotects slot B
+// (mprotect RW). Without a rescan when a concurrent protect ran, slot A stays PROT while the kernel page is RW, so every
+// later write to A goes unseen.
+static void fault_vs_concurrent_protect(size_t pg, int is_prep) {
+    if (pg <= 4096) return;
+    uint8_t *m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { perror("mmap"); g_fail++; return; }
+    uint8_t *hole = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (hole == MAP_FAILED) { perror("mmap"); munmap(m, 2 * pg); g_fail++; return; }
+
+    nvn_dirty_add_range(hole, pg);                       // occupies lower slot
+    uint8_t *b = m + 4096;
+    nvn_dirty_add_range(b, pg);                          // occupies higher slot
+    nvn_dirty_remove_range(hole); munmap(hole, pg);      // frees lower slot
+    nvn_dirty_protect(b, pg);                            // higher slot PROT, kernel r-
+
+    nvn_dirty_add_range(m, 4096);                        // reuses lower slot, starts NONE on shared page 0
+    range_t *ra = find_span((uintptr_t)m, 4096);
+    uint64_t stamp_a = nvn_dirty_now();
+    g_unpin_pins = &ra->pins;
+    g_unpin_protect_addr = m;
+    g_unpin_protect_len = 4096;
+
+    if (is_prep) prep_write(b, 16);
+    else EXPECT("fault vs concurrent protect claims fault", 1, on_fault(b, 1, NULL));
+
+    printf("concurrent protect during %s scan:\n", is_prep ? "prep_write" : "on_fault");
+    EXPECT("earlier slot protected mid-scan is released (state NONE)", PG_NONE, atomic_load(&ra->state[0]));
+    EXPECT("earlier slot protected mid-scan is stamped dirty", 1, nvn_dirty_since(m, 4096, stamp_a));
+    nvn_dirty_remove_range(m);
+    nvn_dirty_remove_range(b);
+    munmap(m, 2 * pg);
+}
+
 int main(void) {
     crash_install();
     size_t pg = (size_t)getpagesize();
@@ -255,5 +306,7 @@ int main(void) {
     open_shared_page(pg);
     gpu_written(pg);
     foreign_ro_on_none_page(pg);
+    fault_vs_concurrent_protect(pg, 0);
+    fault_vs_concurrent_protect(pg, 1);
     printf("t_dirty_race: %s\n", g_fail ? "FAILED" : "all passed"); return g_fail != 0;
 }

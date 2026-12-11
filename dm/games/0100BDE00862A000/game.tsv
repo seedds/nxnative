@@ -1,0 +1,35 @@
+# Mario Tennis Aces (Switch, update 3.1.1). See README.md for Mac verification.
+
+# ---- Identity ----
+title_id	0100BDE00862A000
+program_id	0100BDE00862A000
+
+# ---- App ----
+name	Mario Tennis Aces
+ipa	MarioTennisAces.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	3.1.1	main=52cc27e48904c4073907588df35c4347	subsdk0=303578054faefc2198114b62e408c498	sdk=e01ad5381c948c4ec3b0bb210b08d5c8
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	movie/oplay.webm
+zip_store	.bfsar:.bfsha:.narc:.nptl:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. nninitStartup sets a 3.14 GiB heap in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/model/=model /texture/=texture /snd/=snd /layout/=layout /effect/=effect /entrance/=entrance /audience/=audience /npc/=npc /gimmickparam/=gimmickparam /msg/=msg /movie/=movie /ssg_system/=ssgsystem /shader/=shader /json/=json /font/=font /ssg_develop/=ssgdevelop /gimmickmap/=gimmickmap
+shader_note	Mario Tennis Aces shaders

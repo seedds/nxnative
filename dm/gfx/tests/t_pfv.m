@@ -95,7 +95,7 @@ static int rt_view_slots_share(void) {
     R.rt.n = 2; R.rt.color[0] = &a; R.rt.color[1] = &b; R.rt.has_cview[1] = 1; R.rt.cview[1] = v;
     MTLRenderPassDescriptor *pd = [MTLRenderPassDescriptor renderPassDescriptor];
     mtl_sub_begin();
-    rt_view_upgrade_all(0);
+    rt_view_upgrade_all(0, 0);
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     attach(pd.colorAttachments[0], &a, NULL, 0, 1);
     attach(pd.colorAttachments[1], &b, &v, 1, 1);

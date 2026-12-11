@@ -1,0 +1,27 @@
+# SONIC PICO PARK 1.0.1a (Switch update v131072).
+title_id	0100A1A029580000
+program_id	0100A1A029580000
+name	SONIC PICO PARK
+ipa	SonicPicoPark.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.1a	main=c2ed0579c168169560ea2151975b35a4	subsdk0=f8d104d0506dd81b8ded236fe0f9e9f2	sdk=7c061c742df3aab3f0d5522ea5cb89a2
+package	v131072
+shader_versions	v131072
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resources. Unity allocates virtual address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Unity selects near-zero NVN depth. Use the matching vertex entry for offline pipeline bases.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	SONIC PICO PARK shaders

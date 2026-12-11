@@ -1,0 +1,350 @@
+import Foundation
+
+/// Reads local users (`<DM_SAVE>.users`), inspects save data, creates safe backups, and reads game logs.
+public struct LocalUserProfile: Identifiable, Hashable, Sendable {
+    public let slot: Int         // 1...8
+    public let nickname: String
+    public let saveDirURL: URL
+
+    public var id: Int { slot }
+
+    public init(slot: Int, nickname: String, saveDirURL: URL) {
+        self.slot = slot
+        self.nickname = nickname
+        self.saveDirURL = saveDirURL
+    }
+}
+
+public struct SaveSummary: Sendable, Equatable {
+    public let saveURL: URL
+    public let exists: Bool
+    public let totalBytes: Int64
+    public let fileCount: Int
+    public let lastModified: Date?
+    public let users: [LocalUserProfile]
+    public let hasDeviceSave: Bool
+    public let hasSyncState: Bool
+}
+
+public struct LogSnapshot: Sendable, Equatable {
+    public let fileURL: URL
+    public let exists: Bool
+    public let content: String
+    public let redLines: [String]
+    public let fileSize: Int64
+    public let modifiedAt: Date?
+}
+
+public enum SaveAndLogInspector {
+    /// Anchors a `DM_SAVE` override (or falls back to `defaultSaveURL`), resolving relative paths against `applicationSupportURL`.
+    public static func resolveSaveURL(
+        rawOverride: String?,
+        defaultSaveURL: URL,
+        applicationSupportURL: URL
+    ) -> URL {
+        guard let rawOverride, !rawOverride.isEmpty else {
+            return defaultSaveURL.standardizedFileURL
+        }
+        if rawOverride.hasPrefix("/") {
+            return URL(fileURLWithPath: rawOverride, isDirectory: true).standardizedFileURL
+        }
+        let baseDir = URL(fileURLWithPath: applicationSupportURL.standardizedFileURL.path, isDirectory: true)
+        return URL(fileURLWithPath: rawOverride, isDirectory: true, relativeTo: baseDir).standardizedFileURL
+    }
+
+    /// Resolves the active `DM_SAVE` base directory matching `dm/mac/launcher.c`:
+    /// inherited `DM_SAVE`, then player `env.txt`, then bundle `env.txt`, then the default `save/` directory.
+    /// Relative paths resolve against the game's Application Support directory (where the launcher anchors `DM_SAVE`).
+    public static func resolveSaveURL(
+        defaultSaveURL: URL,
+        applicationSupportURL: URL,
+        playerEnvURL: URL,
+        bundleEnvURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let rawOverride: String?
+        if let inherited = environment["DM_SAVE"], !inherited.isEmpty {
+            rawOverride = inherited
+        } else {
+            let envOverrides = PreferencesStore.mergedEnvOverrides(
+                playerEnvURL: playerEnvURL,
+                bundleEnvURL: bundleEnvURL
+            )
+            if let fromFile = envOverrides["DM_SAVE"], !fromFile.isEmpty {
+                rawOverride = fromFile
+            } else {
+                rawOverride = nil
+            }
+        }
+        return resolveSaveURL(
+            rawOverride: rawOverride,
+            defaultSaveURL: defaultSaveURL,
+            applicationSupportURL: applicationSupportURL
+        )
+    }
+
+    public static func resolveSaveURL(
+        for game: GameBundle,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        resolveSaveURL(
+            defaultSaveURL: game.saveURL,
+            applicationSupportURL: game.applicationSupportURL,
+            playerEnvURL: game.playerEnvURL,
+            bundleEnvURL: game.bundleEnvURL,
+            environment: environment
+        )
+    }
+
+    /// Parses `<DM_SAVE>.users` (`nxnative-users-1` / `nxnative-users-2`) matching `dm/host/hle_account_users.c`.
+    /// Missing, unreadable, or malformed registries fall back to User 1 (`Player`), matching `LauncherUsers.swift`.
+    public static func readLocalUsers(saveURL: URL) -> [LocalUserProfile] {
+        let saveURL = saveURL.standardizedFileURL
+        let usersFile = URL(fileURLWithPath: saveURL.path + ".users")
+        let fallback = [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: saveURL)]
+
+        guard let data = try? Data(contentsOf: usersFile) else {
+            return fallback
+        }
+        guard let parsed = parseUsersRegistry(data) else {
+            return fallback
+        }
+
+        var profiles: [LocalUserProfile] = []
+        for bit in 0..<8 where (parsed.mask & (1 << bit)) != 0 {
+            let slot = bit + 1
+            let defaultNick = slot == 1 ? "Player" : "Player \(slot)"
+            let dir = slot == 1
+                ? saveURL
+                : URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true)
+            profiles.append(LocalUserProfile(slot: slot, nickname: parsed.names[slot] ?? defaultNick, saveDirURL: dir))
+        }
+        return profiles
+    }
+
+    private static func isValidNickname(_ nick: String) -> Bool {
+        let bytes = Array(nick.utf8)
+        guard !bytes.isEmpty, bytes.count <= 32 else { return false }
+        if bytes.first == 0x20 || bytes.last == 0x20 { return false }
+        for b in bytes where b < 0x80 {
+            if b < 0x20 || b == 0x7F { return false }
+        }
+        return true
+    }
+
+    private static func parseUsersRegistry(_ data: Data) -> (mask: UInt32, names: [Int: String])? {
+        guard !data.isEmpty, data.count < 2048, !data.contains(0) else { return nil }
+        guard String(data: data, encoding: .utf8) != nil else { return nil }
+
+        let bytes = Array(data)
+        let nl: UInt8 = 0x0A
+        let cr: UInt8 = 0x0D
+
+        var pos = 0
+        let firstNL = bytes[pos...].firstIndex(of: nl) ?? bytes.endIndex
+        let headerRawLen = firstNL - pos
+        guard headerRawLen > 0, headerRawLen < 256 else { return nil }
+        var headerEnd = firstNL
+        while headerEnd > pos && bytes[headerEnd - 1] == cr { headerEnd -= 1 }
+        guard headerEnd > pos,
+              let headerLine = String(bytes: bytes[pos..<headerEnd], encoding: .utf8) else { return nil }
+
+        let version: Int
+        let rest: Substring
+        if headerLine.hasPrefix("nxnative-users-1 ") {
+            version = 1
+            rest = headerLine.dropFirst("nxnative-users-1 ".count)
+        } else if headerLine.hasPrefix("nxnative-users-2 ") {
+            version = 2
+            rest = headerLine.dropFirst("nxnative-users-2 ".count)
+        } else {
+            return nil
+        }
+
+        let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard tokens.count == 1 else { return nil }
+        var hexStr = tokens[0]
+        if hexStr.hasPrefix("0x") || hexStr.hasPrefix("0X") {
+            hexStr = hexStr.dropFirst(2)
+        }
+        guard !hexStr.isEmpty,
+              hexStr.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              let mask = UInt32(hexStr, radix: 16),
+              (mask & 1) != 0,
+              mask < (1 << 8) else {
+            return nil
+        }
+
+        var names: [Int: String] = [:]
+        var seenName: UInt32 = 0
+        pos = firstNL < bytes.endIndex ? firstNL + 1 : bytes.endIndex
+        while pos < bytes.endIndex {
+            let lineEnd = bytes[pos...].firstIndex(of: nl) ?? bytes.endIndex
+            let rawLen = lineEnd - pos
+            guard rawLen < 256 else { return nil }
+            var trimmedEnd = lineEnd
+            while trimmedEnd > pos && bytes[trimmedEnd - 1] == cr { trimmedEnd -= 1 }
+            let len = trimmedEnd - pos
+            guard len > 0, version >= 2,
+                  let line = String(bytes: bytes[pos..<trimmedEnd], encoding: .utf8) else { return nil }
+            pos = lineEnd < bytes.endIndex ? lineEnd + 1 : bytes.endIndex
+
+            let lineBytes = Array(line.utf8)
+            guard lineBytes.count > 7,
+                  line.hasPrefix("name "),
+                  lineBytes[5] >= 0x31 && lineBytes[5] <= 0x38,
+                  lineBytes[6] == 0x20 else { return nil }
+            let slot = Int(lineBytes[5] - 0x30)
+            let bit: UInt32 = 1 << UInt32(slot - 1)
+            guard (mask & bit) != 0, (seenName & bit) == 0 else { return nil }
+            guard let nick = String(bytes: lineBytes[7...], encoding: .utf8),
+                  isValidNickname(nick) else { return nil }
+            names[slot] = nick
+            seenName |= bit
+        }
+
+        return (mask: mask, names: names)
+    }
+
+    public static func inspectSaves(
+        for game: GameBundle,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> SaveSummary {
+        inspectSaves(saveURL: resolveSaveURL(for: game, environment: environment))
+    }
+
+    public static func inspectSaves(saveURL: URL) -> SaveSummary {
+        let saveURL = saveURL.standardizedFileURL
+        let fm = FileManager.default
+        let users = readLocalUsers(saveURL: saveURL)
+        let deviceSaveURL = URL(fileURLWithPath: saveURL.path + "_device", isDirectory: true)
+        let hasDevice = fm.fileExists(atPath: deviceSaveURL.path)
+        let hasSync = fm.fileExists(atPath: saveURL.path + ".sync")
+
+        var dirsToMeasure: [URL] = [saveURL]
+        for slot in 2...8 {
+            dirsToMeasure.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+        }
+        if hasDevice { dirsToMeasure.append(deviceSaveURL) }
+
+        var totalBytes: Int64 = 0
+        var fileCount = 0
+        var latestDate: Date?
+        var anyExists = false
+
+        for dir in dirsToMeasure where fm.fileExists(atPath: dir.path) {
+            anyExists = true
+            if let enumerator = fm.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for case let url as URL in enumerator {
+                    guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                          vals.isRegularFile == true else { continue }
+                    fileCount += 1
+                    totalBytes += Int64(vals.fileSize ?? 0)
+                    if let mod = vals.contentModificationDate {
+                        if latestDate == nil || mod > latestDate! {
+                            latestDate = mod
+                        }
+                    }
+                }
+            }
+        }
+
+        return SaveSummary(
+            saveURL: saveURL,
+            exists: anyExists,
+            totalBytes: totalBytes,
+            fileCount: fileCount,
+            lastModified: latestDate,
+            users: users,
+            hasDeviceSave: hasDevice,
+            hasSyncState: hasSync
+        )
+    }
+
+    /// Backs up all committed save directories (`<base>`, `<base>_user2..8`, `<base>_device`), `<base>.users`,
+    /// and any `.size` capacity records (`<base>.size`, `<base>_user2..8.size`, `<base>_device.size`)
+    /// into a timestamped backup directory inside `destinationFolder` per `docs/frontends.md`.
+    public static func backupSaves(
+        for game: GameBundle,
+        to destinationFolder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> URL {
+        try backupSaves(
+            titleID: game.titleID,
+            saveURL: resolveSaveURL(for: game, environment: environment),
+            to: destinationFolder
+        )
+    }
+
+    public static func backupSaves(titleID: String, saveURL: URL, to destinationFolder: URL) throws -> URL {
+        let saveURL = saveURL.standardizedFileURL
+        let fm = FileManager.default
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
+        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let backupRoot = destinationFolder.appendingPathComponent("\(titleID)-save-\(stamp)", isDirectory: true)
+        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+
+        var itemsToCopy: [URL] = [
+            saveURL,
+            URL(fileURLWithPath: saveURL.path + ".size"),
+            URL(fileURLWithPath: saveURL.path + ".users"),
+            URL(fileURLWithPath: saveURL.path + "_device", isDirectory: true),
+            URL(fileURLWithPath: saveURL.path + "_device.size")
+        ]
+        for slot in 2...8 {
+            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot).size"))
+        }
+
+        for item in itemsToCopy where fm.fileExists(atPath: item.path) {
+            let dest = backupRoot.appendingPathComponent(item.lastPathComponent)
+            try fm.copyItem(at: item, to: dest)
+        }
+        return backupRoot
+    }
+
+    /// Reads the tail of a game log file (default up to 512 KiB so large logs stay responsive in SwiftUI).
+    public static func readLog(at url: URL, maxBytes: Int = 512 * 1024) -> LogSnapshot {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path),
+              let attrs = try? fm.attributesOfItem(atPath: url.path) else {
+            return LogSnapshot(fileURL: url, exists: false, content: "", redLines: [], fileSize: 0, modifiedAt: nil)
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mod = attrs[.modificationDate] as? Date
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return LogSnapshot(fileURL: url, exists: true, content: "", redLines: [], fileSize: size, modifiedAt: mod)
+        }
+        defer { try? handle.close() }
+
+        var truncatedPrefix = ""
+        if size > Int64(maxBytes) {
+            try? handle.seek(toOffset: UInt64(size - Int64(maxBytes)))
+            truncatedPrefix = "... (showing last \(maxBytes / 1024) KiB of \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) ...\n"
+        }
+        let data = handle.readDataToEndOfFile()
+        var text = String(decoding: data, as: UTF8.self)
+        if !truncatedPrefix.isEmpty, let firstNL = text.firstIndex(of: "\n") {
+            text = truncatedPrefix + String(text[text.index(after: firstNL)...])
+        }
+        let reds = text
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { $0.contains("[RED]") }
+
+        return LogSnapshot(
+            fileURL: url,
+            exists: true,
+            content: text,
+            redLines: reds,
+            fileSize: size,
+            modifiedAt: mod
+        )
+    }
+}

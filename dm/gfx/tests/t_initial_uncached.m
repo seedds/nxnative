@@ -115,10 +115,54 @@ static void run3d(uint64_t serial, uint32_t tex_flags, int want) {
     }
     mtl_tex_release(&t);mtl_pool_del(mem);mtl_drain();free(mem);
 }
+static void sparse_cpu_alias(void) {
+    tex_t texture = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 9770};
+    texture.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8,
+                             .width = 12, .height = 12, .depth = 1, .levels = 3, .samples = 1,
+                             .flags = NVN_TEXTURE_FLAGS_SPARSE};
+    nvn_tex_layout(&texture.d, &texture.L);
+    size_t page = getpagesize(), bytes = (texture.L.size + page - 1) & ~(page - 1);
+    void *mem = NULL;
+    if (posix_memalign(&mem, page, bytes)) abort();
+    memset(mem, 0, bytes);
+    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = mem, .size = bytes,
+                   .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    texture.pool = &pool;
+    texture.mem = mem;
+    mtl_pool_add(mem, bytes);
+    mtl_tex_init(&texture);
+    mtl_sub_begin();
+    CHECK("empty sparse layout resolves before reuse", tex_mtl(&texture) != nil);
+    finish();
+
+    dm_guest_write_prepare(mem, texture.L.size);
+    for (unsigned lv = 0; lv < 3; lv++) {
+        unsigned w = 12u >> lv;
+        uint8_t linear[12 * 12 * 4];
+        for (unsigned i = 0; i < w * w; i++)
+            for (unsigned c = 0; c < 4; c++) linear[i * 4 + c] = colors[lv][c] >> 8;
+        CHECK("sparse texture swizzle succeeds", !nvn_swizzle(&texture.d, lv, 0, linear, w * 4, mem));
+    }
+    tex_t next = texture;
+    next.serial++;
+    mtl_tex_init(&next);
+    mtl_sub_begin();
+    id<MTLTexture> image = tex_mtl(&next);
+    CHECK("populated sparse layout resolves", image != nil);
+    finish();
+    expect(image, 0, "sparse sampled mip uses the CPU texels over the old alias");
+    mtl_tex_release(&next);
+    mtl_tex_release(&texture);
+    mtl_pool_del(mem);
+    mtl_drain();
+    free(mem);
+}
+
 int main(void){@autoreleasepool{mtl_init();
     const uint32_t uncached=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED,cached=NVN_MEMORY_POOL_FLAGS_CPU_CACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     run(NVN_FORMAT_RGBA_ASTC_6x6,9750,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9751,uncached,0,0);run(NVN_FORMAT_RGBA_ASTC_6x6,9752,cached,3,0);
     run(NVN_FORMAT_RGBA_ASTC_6x6,9753,uncached,1,NVN_TEXTURE_FLAGS_IMAGE);   // IMAGE on a block-compressed format: shaders cannot write it (Pokemon Pokopia's icons)
     run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9754,uncached,2,NVN_TEXTURE_FLAGS_SPARSE);
     run3d(9760,0,1);run3d(9761,NVN_TEXTURE_FLAGS_IMAGE,0);
+    if (DM_GAME_TEX_DIRTY_UPLOAD) sparse_cpu_alias();
     printf("t_initial_uncached: %d checks, %d failed\n",checks,failed);return failed!=0;}}

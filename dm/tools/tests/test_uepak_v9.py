@@ -147,6 +147,20 @@ class Version9(unittest.TestCase):
         _, shaders, _, _ = ss.scan_file(jobs[0])
         self.assertEqual([s[1] for s in shaders.values()], ['ps'])
 
+    def test_unscheduled_ue_containers_are_skipped_without_reading_whole(self):
+        # Non-inline UE games keep multi-GB .ucas and .pak files out of ue_legacy_jobs; scan_file must skip them instead of reading them whole.
+        record = shader_record()
+        frozen_pak(self.p, [('Game/ShaderArchive-Global.ushaderbytecode', record, False)])
+        toc = iostore.container(self.p.parent, self.p.with_suffix('.utoc').name,
+                                [(iostore.chunk_id(1, uepak.IO_EXPORT_BUNDLE_427), record)], version=2)
+        ucas = toc.with_suffix('.ucas')
+        part = toc.with_name(toc.stem + '_s1.ucas')
+        part.write_bytes(record)
+        for path in (self.p, toc, ucas, part):
+            with self.subTest(path=path.name):
+                _, shaders, _, _ = ss.scan_file((str(path), path.name))
+                self.assertEqual(shaders, {})
+
     def test_mixed_pak_supplies_both_shader_sources(self):
         cache = 'Engine/GlobalShaderCache-GLSL_SWITCH.bin'
         archive = 'ShaderArchive-Game.ushaderbytecode'

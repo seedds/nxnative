@@ -1,5 +1,8 @@
+using Ryujinx.Graphics.Shader.Instructions;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using System.Collections.Generic;
 
+using static Ryujinx.Graphics.Shader.Instructions.InstEmitAluHelper;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
 namespace Ryujinx.Graphics.Shader.Translation.Optimizations
@@ -8,7 +11,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         private const int AllOnes = ~0;
 
-        public static void RunPass(Operation operation)
+        public static bool RunPass(BasicBlock block, LinkedListNode<INode> node, Operation operation)
         {
             switch (operation.Inst)
             {
@@ -28,6 +31,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     break;
 
+                case Instruction.BitwiseNot:
+                    TryEliminateDoubleBitwiseNot(operation);
+                    break;
+
                 case Instruction.BitwiseOr:
                     TryEliminateBitwiseOr(operation);
                     break;
@@ -35,6 +42,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 case Instruction.CompareNotEqual:
                     TryEliminateCompareNotEqual(operation);
                     break;
+
+                case Instruction.FP32 | Instruction.CompareEqual:
+                case Instruction.FP32 | Instruction.CompareLessOrEqual:
+                case Instruction.FP32 | Instruction.CompareGreaterOrEqual:
+                case Instruction.FP32 | Instruction.CompareNotEqual:
+                case Instruction.FP32 | Instruction.CompareLess:
+                case Instruction.FP32 | Instruction.CompareGreater:
+                case Instruction.FP64 | Instruction.CompareEqual:
+                case Instruction.FP64 | Instruction.CompareLessOrEqual:
+                case Instruction.FP64 | Instruction.CompareGreaterOrEqual:
+                case Instruction.FP64 | Instruction.CompareNotEqual:
+                case Instruction.FP64 | Instruction.CompareLess:
+                case Instruction.FP64 | Instruction.CompareGreater:
+                    return TrySimplifySelfFloatCompare(block, node, operation);
 
                 case Instruction.ConditionalSelect:
                     TryEliminateConditionalSelect(operation);
@@ -55,6 +76,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     TryEliminateBinaryOpY(operation, 0);
                     break;
             }
+
+            return false;
         }
 
         private static void TryEliminateBitwiseAnd(Operation operation)
@@ -221,6 +244,45 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand source = operation.GetSource(srcIndex);
 
             operation.TurnIntoCopy(source);
+        }
+
+        private static void TryEliminateDoubleBitwiseNot(Operation operation)
+        {
+            Operand src = operation.GetSource(0);
+
+            if (src.AsgOp is Operation inner && inner.Inst == Instruction.BitwiseNot)
+            {
+                operation.TurnIntoCopy(inner.GetSource(0));
+            }
+        }
+
+        // nxnative: fold SSA float self-comparisons (e.g. after copy propagation of MOV R15, R14; FSETP.NEU R14, R15)
+        // to !IsNan(x) / false so Metal -fmetal-math-mode=relaxed never emits fcmp nsz arcp afn ord/uno on a single value.
+        private static bool TrySimplifySelfFloatCompare(BasicBlock block, LinkedListNode<INode> node, Operation operation)
+        {
+            Operand lhs = operation.GetSource(0);
+            Operand rhs = operation.GetSource(1);
+
+            if (!IsSameFloatOperand(lhs, rhs))
+            {
+                return false;
+            }
+
+            Instruction baseInst = operation.Inst & Instruction.Mask;
+
+            if (baseInst is Instruction.CompareNotEqual or Instruction.CompareLess or Instruction.CompareGreater)
+            {
+                operation.TurnIntoCopy(Const(0));
+                return true;
+            }
+
+            Instruction fpType = operation.Inst & ~Instruction.Mask;
+            Operand value = UnwrapForIsNan(lhs);
+            Operand isNan = Local();
+
+            block.Operations.AddBefore(node, new Operation(fpType | Instruction.IsNan, isNan, value));
+            operation.TurnInto(Instruction.BitwiseNot, isNan);
+            return true;
         }
 
         private static bool IsConstEqual(Operand operand, int comparand)

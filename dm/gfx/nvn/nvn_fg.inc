@@ -54,7 +54,7 @@ static void fg_ensure_heap(void) {
     hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2 * SNAP_MAX;
     g_fg_heap = [g_dev newCounterHeapWithDescriptor:hd error:&err];
     g_fg_tsbuf = [g_dev newBufferWithLength:8 options:MTLResourceStorageModePrivate];
-    if (g_fg_tsbuf) { [g_snap_res addAllocation:g_fg_tsbuf]; [g_snap_res commit]; }
+    if (g_fg_tsbuf) snap_res_add(g_fg_tsbuf);
     if (!g_fg_heap || !g_fg_tsbuf) {
         MLOG("frame generation: no timestamp heap (%s): GPU time not logged", err.description.UTF8String);
         g_fg_heap = nil;
@@ -110,7 +110,7 @@ static int fg_scale(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> src, id<MTLT
     if (!g_fg_uv[k]) {
         g_fg_uv[k] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
         if (!g_fg_uv[k]) return 0;
-        [g_snap_res addAllocation:g_fg_uv[k]]; [g_snap_res commit];
+        snap_res_add(g_fg_uv[k]);
     }
     float *uv = g_fg_uv[k].contents; float w = (float)src.width, h = (float)src.height;
     memset(uv, 0, sizeof(float) * PRESENT_UNIFORMS);
@@ -135,7 +135,7 @@ typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx,
 enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK, FGW_INTERP };
 static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_fgw_args; static int g_fgw_ok = -1;
 static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
-static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
+static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
 static id<MTLBuffer> g_fgw_params[SNAP_MAX];   // per ring slot: 8 fgw_params structs (zero CPU/GPU race)
 
 static int fgw_init(void) {
@@ -150,12 +150,13 @@ static int fgw_init(void) {
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 5; ad.maxBufferBindCount = 1;
     g_fgw_args = [g_dev newArgumentTableWithDescriptor:ad error:&err];
     if (!g_fgw_args) { MLOG("[RED] frame generation: no argument table (%s)", err.description.UTF8String); return g_fgw_ok = 0; }
+    __unsafe_unretained id<MTLAllocation> added[SNAP_MAX];
     for (int i = 0; i < SNAP_MAX; i++) {
         g_fgw_params[i] = [g_dev newBufferWithLength:sizeof(fgw_params) * 8 options:MTLResourceStorageModeShared];
         if (!g_fgw_params[i]) { RED_ONCE(185, "frame generation: no parameter buffer"); return g_fgw_ok = 0; }
-        [g_snap_res addAllocation:g_fgw_params[i]];
+        added[i] = g_fgw_params[i];
     }
-    [g_snap_res commit];
+    snap_res_add_many(added, SNAP_MAX);
     fg_ensure_heap();
     return g_fgw_ok = 1;
 }
@@ -163,9 +164,7 @@ static int fgw_init(void) {
 static id<MTLTexture> fgw_tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
-    if (t) [g_snap_res addAllocation:t];
-    return t;
+    return [g_dev newTextureWithDescriptor:d];
 }
 
 static int fgw_for(id<MTLTexture> col) {
@@ -185,12 +184,19 @@ static int fgw_for(id<MTLTexture> col) {
         if (!g_fgw_mv[l]) { RED_ONCE(185, "frame generation: no motion textures"); return 0; }
         lw = MAX((lw + 1) / 2, 1); lh = MAX((lh + 1) / 2, 1);
     }
+    int top = 0;
+    while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
+    g_fgw_mvt = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[top], g_fgw_lh[top]);
     g_fgw_mvf = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
     g_fgw_mvp = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
     g_fgw_conf = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[0], g_fgw_lh[0]);
     g_fgw_msel = fgw_tex(MTLPixelFormatRGBA32Float, MAX((col.width + 1) / 2, 1), MAX((col.height + 1) / 2, 1));
-    [g_snap_res commit];
-    if (!g_fgw_mvf || !g_fgw_mvp || !g_fgw_conf || !g_fgw_msel) { g_fgw_msel = nil; RED_ONCE(185, "frame generation: no scratch textures"); return 0; }
+    __unsafe_unretained id<MTLAllocation> added[FGW_LEVELS + 5];
+    int n_added = 0;
+    for (int l = 0; l < FGW_LEVELS; l++) added[n_added++] = g_fgw_mv[l];
+    added[n_added++] = g_fgw_mvt; added[n_added++] = g_fgw_mvf; added[n_added++] = g_fgw_mvp; added[n_added++] = g_fgw_conf; added[n_added++] = g_fgw_msel;
+    snap_res_add_many(added, n_added);
+    if (!g_fgw_mvt || !g_fgw_mvf || !g_fgw_mvp || !g_fgw_conf || !g_fgw_msel) { g_fgw_msel = nil; RED_ONCE(185, "frame generation: no scratch textures"); return 0; }
     MLOG("frame generation: synthesizer %lux%lu format %lu (motion %lux%lu, pick %lux%lu), ready in %.1f ms",
          (unsigned long)col.width, (unsigned long)col.height, (unsigned long)col.pixelFormat,
          (unsigned long)g_fgw_lw[0], (unsigned long)g_fgw_lh[0], (unsigned long)g_fgw_msel.width, (unsigned long)g_fgw_msel.height, (now_ns() - t0) / 1e6);
@@ -210,6 +216,8 @@ static void fgw_disp(id<MTL4ComputeCommandEncoder> ce, int ps, id<MTLTexture> t0
 static int fgw_pyramid(id<MTL4CommandBuffer> cb, int k, int write_start_ts) {
     id<MTLTexture> col = g_snap[k].tex;
     if (!fgw_for(col)) return 0;
+    __unsafe_unretained id<MTLAllocation> added[FGW_LEVELS];
+    int n_added = 0;
     for (int l = 0; l < FGW_LEVELS; l++) {
         id<MTLTexture> p = g_snap[k].pyr[l];
         if (!p || p.width != g_fgw_lw[l] || p.height != g_fgw_lh[l]) {
@@ -218,9 +226,10 @@ static int fgw_pyramid(id<MTL4CommandBuffer> cb, int k, int write_start_ts) {
             if (!p) { g_snap[k].pyr[l] = nil; RED_ONCE(185, "frame generation: no pyramid texture"); return 0; }
             atomic_fetch_add_explicit(&g_snap_bytes, p.allocatedSize, memory_order_relaxed);
             g_snap[k].pyr[l] = p;
+            added[n_added++] = p;
         }
     }
-    [g_snap_res commit];
+    if (n_added) snap_res_add_many(added, n_added);
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
     if (write_start_ts && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
@@ -244,7 +253,7 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
         d.storageMode = MTLStorageModePrivate; d.usage = want_u;
         g_snap[k].gen_old = gen;
         gen = [g_dev newTextureWithDescriptor:d]; if (!gen) { RED_ONCE(183, "frame generation: no output texture"); return; }
-        [g_snap_res addAllocation:gen]; [g_snap_res commit]; atomic_fetch_add_explicit(&g_snap_bytes, gen.allocatedSize, memory_order_relaxed);
+        snap_res_add(gen); atomic_fetch_add_explicit(&g_snap_bytes, gen.allocatedSize, memory_order_relaxed);
         if (!g_snap[k].gen_serial) { static _Atomic uint64_t n; g_snap[k].gen_serial = (1ull << 61) + (1ull << 40) + atomic_fetch_add(&n, 1) + 1; }
         serial_put(g_snap[k].gen_serial, gen); g_snap[k].gen = gen;
     }
@@ -253,14 +262,16 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
     int r_top = (int)MIN(4, MAX((int)g_fgw_lw[top] / 4, 2));
     fgw_params *pp = g_fgw_params[k].contents;
     for (int l = top; l >= 0; l--) {
-        pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = 0.005f, .gx = 0, .gy = 0};
+        pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = l == top ? 0.025f : 0.005f, .gx = 0, .gy = 0};
     }
     pp[6] = (fgw_params){.R = 0, .coarse = 0, .patch = 0, .sub = 30, .lambda = 0.6f, .zbias = 1.2f, .gx = 0, .gy = 0};
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
     if (!timed && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
     for (int l = top; l >= 0; l--) {
-        fgw_disp(ce, FGW_SEARCH, g_snap[k].pyr[l], g_snap[pk].pyr[l], g_fgw_mv[l == top ? l : l + 1], g_fgw_mv[l], k, l, g_fgw_lw[l], g_fgw_lh[l]);
+        id<MTLTexture> ctex = (l == top || l == top - 1) ? g_fgw_mvt : g_fgw_mv[l + 1];
+        fgw_disp(ce, FGW_SEARCH, g_snap[k].pyr[l], g_snap[pk].pyr[l], ctex, g_fgw_mv[l], k, l, g_fgw_lw[l], g_fgw_lh[l]);
+        if (l == top && top > 0) fgw_disp(ce, FGW_MEDIAN, g_fgw_mv[l], g_fgw_mvt, nil, nil, k, -1, g_fgw_lw[l], g_fgw_lh[l]);
     }
     fgw_disp(ce, FGW_MEDIAN, g_fgw_mv[0], g_fgw_mvf, nil, nil, k, -1, g_fgw_lw[0], g_fgw_lh[0]);
     fgw_disp(ce, FGW_CONF, g_snap[k].pyr[0], g_snap[pk].pyr[0], g_fgw_mvf, g_fgw_conf, k, 6, g_fgw_lw[0], g_fgw_lh[0]);

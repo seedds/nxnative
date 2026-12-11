@@ -103,6 +103,21 @@ int main(void) { @autoreleasepool {
     g_done = g_fence + 1; defer_drain();
     @autoreleasepool {} check(wb1 == nil && wb2 == nil, "completed fence releases the finalized network's scalers");
 
+    // A network can return to a supported input size while keeping the same textures.
+    float max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
+    NSUInteger min_width = (NSUInteger)ceil(out.width / (double)max_scale);
+    NSUInteger min_height = (NSUInteger)ceil(out.height / (double)max_scale);
+    p_dlss range = {.net = 0x20000};
+    check(!dlss_scaler_for(&range, col, dep, mot, out, nil, min_width - 1, min_height), "an unsupported scale uses the fallback even on the first frame");
+    dlss_scaler *in_range = dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height);
+    check(in_range && in_range->sc, "a supported scale on the same textures still creates a scaler");
+    if (in_range) {
+        in_range->fresh = 0;
+        check(!dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height - 1), "either axis can exceed the scale limit");
+        dlss_scaler *resumed = dlss_scaler_for(&range, col, dep, mot, out, nil, min_width, min_height);
+        check(resumed == in_range && resumed->fresh, "returning to the supported range reuses the scaler with reset history");
+    }
+
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;
 } }

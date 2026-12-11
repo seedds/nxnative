@@ -12,7 +12,11 @@ static int unexpected, checks, fails, g_net_on;
 int dm_net_enabled(void) { return g_net_on; }
 void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
 module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; unexpected++; }
+static void *expect_ev, *bound_ev; static int bound_ac = -1, bound_n;
+void hle_bind_system_event(void *g, int autoclear) {
+    if (expect_ev && g == expect_ev) { bound_ev = g; bound_ac = autoclear; bound_n++; return; }
+    (void)g; (void)autoclear; unexpected++;
+}
 // hle_codec_video.c: GameChat's camera images, recorded
 static int blanks_live, blank_w, blank_h; static uint32_t blank_next = 0x80000000u;
 uint32_t dm_native_image_blank(uint32_t w, uint32_t h) { blanks_live++; blank_w = (int)w; blank_h = (int)h; return ++blank_next; }
@@ -148,6 +152,22 @@ int main(void) {
     if (vwin) { uint64_t nw = vwin(NULL); CHECK(nw && dm_native_window_offscreen((const void *)(uintptr_t)nw), "the virtual camera's native window is the off-screen one"); }
     int other = 0;
     CHECK(!dm_native_window_offscreen(NULL) && !dm_native_window_offscreen(&other), "display or null native windows are not off-screen");
+    // GameChat's local camera mode event and mode query (CameraImageProcessingMode is 1 byte, uint8_t)
+    Result (*cam_mode_ev)(void *) = hook("_ZN2nn4chat50AttachToLocalCameraImageProcessingModeChangedEventEPNS_2os11SystemEventE");
+    Result (*cam_mode_get)(uint8_t *) = hook("_ZN2nn4chat33GetLocalCameraImageProcessingModeEPNS0_25CameraImageProcessingModeE");
+    if (cam_mode_ev) {
+        uint8_t ev_storage[0x40] = {0};
+        expect_ev = ev_storage; bound_ev = NULL; bound_ac = -1; bound_n = 0;
+        CHECK(cam_mode_ev(ev_storage) == RES_OK && bound_n == 1 && bound_ev == ev_storage && bound_ac == 0,
+              "local camera mode event binds manual-clear and succeeds");
+        expect_ev = NULL;
+    }
+    if (cam_mode_get) {
+        uint8_t mode_buf[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+        CHECK(cam_mode_get(mode_buf) == RES_OK && mode_buf[0] == 0 && mode_buf[1] == 0xbb && mode_buf[2] == 0xcc && mode_buf[3] == 0xdd,
+              "local camera mode writes 1-byte default without clobbering adjacent bytes");
+        CHECK(cam_mode_get(NULL) == RES_OK, "local camera mode tolerates null out pointer");
+    }
     aoc_checks();
     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
     printf("pctl: %d checks, %d failed\n", checks, fails);

@@ -1,0 +1,33 @@
+# Suika Game Planet 1.0.2 (Switch). Unity 6000.3.0b6 IL2CPP, Nintendo SDK 20.5.21, NVN 55.15.
+
+# ---- Identity ----
+title_id	0100D3D02477A000
+program_id	0100D3D02477A000
+name	Suika Game Planet
+ipa	SuikaGamePlanet.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=a13ec647cc5220575d1861c6b14cfd25	subsdk0=a870a783a09f57256d3630b73485398e	sdk=c668ae02ea221e429677aa61d3dab7c6
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bundle:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Opening gameplay reached +1.76 GiB in the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+shader_groups	/Data/=data
+shader_note	Suika Game Planet shaders
+# Match the near-zero NVN depth mode the game selects for pipeline prebuilds.
+depth_mode	zero

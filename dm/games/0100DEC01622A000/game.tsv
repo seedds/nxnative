@@ -1,0 +1,31 @@
+# Chicory: A Colorful Tale 1.0.4 (Switch). GameMaker, OpenGL ES, Nintendo SDK 13.3.0.
+
+# ---- Identity ----
+title_id	0100DEC01622A000
+program_id	0100DEC01622A000
+name	Chicory: A Colorful Tale
+ipa	ChicoryAColorfulTale.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=5d58ce70122f7024ca79114e036239b3	subsdk1=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# The host supplies EGL and OpenGL ES. subsdk1 is NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.csv:.dat:.ogg:.png:.win:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The 3.14 GiB startup heap fits the 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+shader_groups	/data/=data
+shader_note	Chicory: A Colorful Tale shaders

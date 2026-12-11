@@ -33,14 +33,14 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 
 ## Driving it on the Mac
 
-`python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the shaders, host, and Mac app. Quality mode with 1920×1080 temporal MetalFX runs cleanly on Apple silicon Macs.
+`python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the shaders, host, and Mac app. Quality mode with 1920×1080 temporal MetalFX runs cleanly on Apple silicon Macs. For repeatable Nomad garage captures from the title screen, pass `DM_KEYS='f2100:B~f15,f2400:B~f15,f3000:Plus~f20,f3300:T0.125x0.40~f9,f3330:A~f20,f4810:B~f15'`.
 
 **Measured on Apple M6 (16 GB, macOS 27.2.1, Xcode 27.2, Quality + 1920×1080 temporal MetalFX, standing Nomad save, chain `7c0c514fde33`):**
 - Frame time p50 `29.28 ms` (`34.2 fps`), GPU time p50 `28.87 ms` (min `25.82 ms`, `34.6–38.7 fps`), NVN submit+present CPU p50 `11.75 ms`, 0 new `[RED]` lines.
 
 ## Open
 
-- **Sustained 60 fps (`~16.7 ms`):** standing Nomad currently sits at `~28.9 ms` GPU p50 (`34.6 fps`). Active targets include G-buffer `fb_pool_depth` snapshots / pass splits (`6–7` full 1920×1080 D32S8 copies per frame), remaining compute/deferred shader hotspots, and CPU submit time.
+- **Sustained 60 fps (`~16.7 ms`):** standing Nomad currently sits at `~28.9 ms` GPU p50 (`34.6 fps`). Active targets include G-buffer `fb_pool_depth` snapshots / pass splits (`6–7` full 1920×1080 D32S8 copies per frame), three-/four-colour depth passes (`16.1 ms` median in the geometry ledger), the `8503e78f76f77003_b` compute dispatch (`3.6 ms`, `35×20×14` grid of `4×4×4` threads), and CPU submit time.
 - **First 3D frame after loading:** streaming still hits ~21,000 dirty-page faults and ~50–60 ms of GPU work on the first scene frame.
 - **iPhone/iPad:** not tested; guest virtual alias regions reach +38.66 GB (past the 4.375 GB iPhone alias layout in `game.tsv`).
 - **Base build (`v0`):** untested; `patches.py` is gated to `v262144` (`afd670b6ba27b9e68d268e601bf91acd`).

@@ -520,7 +520,7 @@ def control(k, out, fallback=None, base=None, *, say=print):
     # Pillow is optional; without it, the icon is skipped.
     if icon and icon[:4] == b'RIFF' and icon[8:12] == b'WEBP':
         try:
-            from PIL import Image
+            from PIL import Image  # pyright: ignore[reportMissingImports]
         except ImportError:
             say(f'{k.name}: WebP icon skipped (Pillow is not installed)')
             icon = None

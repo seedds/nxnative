@@ -153,7 +153,7 @@ def sources(roots):
                     yield source, None if ext == 'glsl' else ext, '/' + os.path.relpath(p, r)
                 elif fn in paired:
                     source, stage = paired[fn]
-                    yield source, stage, '/' + os.path.relpath(p, r)
+                    yield source, stage, '/' + os.path.relpath(p, r).replace(os.sep, '/')
 
 # NVIDIA's GLSL compiler accepts more than the GLSL ES 3.20 specification, and glslang does not; these fix-ups run on the preprocessed text (glslang -E, so macros are expanded):
 #   · the GLSL ES 1.0 texture functions (89 of Digimon's fragment shaders call textureCube; with -V glslang reads textureCube as Vulkan's texture type, so a macro cannot rename it);

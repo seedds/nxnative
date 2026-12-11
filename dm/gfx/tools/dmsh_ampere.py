@@ -30,6 +30,7 @@ def c1_segment(ctl, code):   # the c1 constant segment at the end of the code ar
 
 
 EARLY_FRAGMENT_TESTS = 0x5b   # a pixel shader's early fragment tests byte (see early_fragment_tests)
+STREAM_OUT_RAW = 0xa7         # nonzero: raw scalar varying bytes (Z-A, XC3); zero: vec4 attribute + start component + width (Scarlet S2; SDK 19.3.9 sdk+0x5c1e1c / sdk+0x5f7964)
 
 
 def early_fragment_tests(ctl):
@@ -41,7 +42,7 @@ def early_fragment_tests(ctl):
 
 
 def transform_feedback(ctl):
-    """Read the NVN2 layout whose entries name scalar varying components."""
+    """Read an NVN2 layout 1 transform feedback table (raw scalar varyings or packed vec4 attribute slices)."""
     if len(ctl) < 0xcc:
         return None
     start, end = struct.unpack_from('<II', ctl, 0xc4)
@@ -49,9 +50,11 @@ def transform_feedback(ctl):
         return None
     if not 0xcc <= start <= end - 4 or end > len(ctl):
         raise ValueError('transform feedback table extends outside its control section')
-    # SDK 19.3.11 Ounce reads the buffer count at +0x54. Layout 1 stores
-    # parallel arrays of strides, stream indices and scalar counts for those buffers.
+    # SDK 19.3.9 / 19.3.11 Ounce reads the buffer count at +0x54 and raw-scalar flag at +0xa7.
+    # Layout 1 stores parallel arrays of strides, stream indices and entry counts, then per-buffer
+    # attributes, start components and component counts.
     buffers = ctl[0x54]
+    raw_scalar = ctl[STREAM_OUT_RAW] != 0
     table = start + 4 + 4 * buffers
     if struct.unpack_from('<I', ctl, start)[0] != 1 or not 1 <= buffers <= 4 or table > end:
         raise ValueError(f'unsupported transform feedback layout ({buffers} buffers)')
@@ -60,11 +63,23 @@ def transform_feedback(ctl):
     counts = ctl[start + 4 + 3 * buffers:table]
     feedback = [[] for _ in range(4)]  # type: list[dict | list]
     for index, (stride, stream, count) in enumerate(zip(strides, streams, counts)):
-        if stream != 0 or not 1 <= count <= 128 or stride != count * 4 or table + 3 * count > end:
-            raise ValueError(f'unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} scalar outputs)')
+        if stream != 0 or not 1 <= count <= 128 or table + 3 * count > end:
+            raise ValueError(f'unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} outputs)')
         attributes = ctl[table:table + count]
-        if any(not 0x20 <= a < 0xa0 for a in attributes) or any(ctl[table + count:table + 2 * count]) or ctl[table + 2 * count:table + 3 * count] != b'\x01' * count:
-            raise ValueError('unsupported transform feedback varying table')
-        feedback[index] = {'stride': stride, 'outputs': [[(a - 0x20) // 4, a % 4, 1] for a in attributes]}
+        starts = ctl[table + count:table + 2 * count]
+        widths = ctl[table + 2 * count:table + 3 * count]
+        if raw_scalar:
+            if stride != count * 4:
+                raise ValueError(f'unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} scalar outputs)')
+            if any(not 0x20 <= a < 0xa0 for a in attributes) or any(starts) or widths != b'\x01' * count:
+                raise ValueError('unsupported transform feedback varying table')
+            outputs = [[(a - 0x20) // 4, a % 4, 1] for a in attributes]
+        else:
+            if any(not 0x20 <= a < 0x40 for a in attributes) or any(w < 1 or w > 4 or s + w > 4 for s, w in zip(starts, widths)):
+                raise ValueError('unsupported transform feedback varying table')
+            if sum(widths) * 4 != stride:
+                raise ValueError(f'unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {sum(widths)} scalar outputs)')
+            outputs = [[a - 0x20, s, w] for a, s, w in zip(attributes, starts, widths)]
+        feedback[index] = {'stride': stride, 'outputs': outputs}
         table += 3 * count
     return feedback

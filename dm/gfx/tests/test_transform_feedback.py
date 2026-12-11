@@ -81,6 +81,7 @@ class FeedbackTests(unittest.TestCase):
     def test_nvn2_feedback_reads_ordered_scalar_components(self):
         control = bytearray(0xe8)
         control[0x54] = 1
+        control[0xa7] = 1
         struct.pack_into('<II', control, 0xc4, 0xd8, 0xe6)
         struct.pack_into('<IHBB', control, 0xd8, 1, 8, 0, 2)
         control[0xe0:0xe6] = bytes([0x26, 0x21, 0, 0, 1, 1])
@@ -99,6 +100,7 @@ class FeedbackTests(unittest.TestCase):
     def test_nvn2_feedback_keeps_multi_buffer_strides_and_order(self):
         control = bytearray(0xf8)
         control[0x54] = 3
+        control[0xa7] = 1
         struct.pack_into('<II', control, 0xc4, 0xd8, 0xf7)
         struct.pack_into('<I3H6B', control, 0xd8, 1, 8, 4, 8, 0, 0, 0, 2, 1, 2)
         control[0xe8:0xf7] = bytes([0x26, 0x21, 0, 0, 1, 1, 0x20, 0, 1, 0x27, 0x24, 0, 0, 1, 1])
@@ -116,6 +118,29 @@ class FeedbackTests(unittest.TestCase):
         struct.pack_into('<I', control, 0xc8, 0xf6)
         with self.assertRaisesRegex(ValueError, 'buffer 2'):
             dmsh_ampere.transform_feedback(control)
+
+    def test_nvn2_feedback_reads_packed_attribute_slices(self):
+        control = bytearray(0xf8)
+        control[0x54] = 4
+        control[0xa7] = 0
+        struct.pack_into('<II', control, 0xc4, 0xd8, 0xf8)
+        struct.pack_into('<I4H8B', control, 0xd8, 1, 12, 12, 4, 4, 0, 0, 0, 0, 1, 1, 1, 1)
+        control[0xec:0xf8] = bytes([0x20, 0, 3, 0x21, 0, 3, 0x22, 1, 1, 0x23, 0, 1])
+        layout = dmsh_ampere.transform_feedback(control)
+        self.assertEqual(layout, [
+            {'stride': 12, 'outputs': [[0, 0, 3]]},
+            {'stride': 12, 'outputs': [[1, 0, 3]]},
+            {'stride': 4, 'outputs': [[2, 1, 1]]},
+            {'stride': 4, 'outputs': [[3, 0, 1]]},
+        ])
+        bad_stride = bytearray(control)
+        struct.pack_into('<H', bad_stride, 0xdc, 8)
+        with self.assertRaisesRegex(ValueError, 'stride 8, 3 scalar outputs'):
+            dmsh_ampere.transform_feedback(bad_stride)
+        bad_range = bytearray(control)
+        bad_range[0xf3] = 4   # start 1 + width 4 > 4
+        with self.assertRaisesRegex(ValueError, 'varying table'):
+            dmsh_ampere.transform_feedback(bad_range)
 
     @unittest.skipUnless(shutil.which('xcrun'), 'requires Metal compilers')
     def test_vertex_and_geometry_entries_compile_for_both_platforms(self):

@@ -136,6 +136,7 @@ def sources(roots):
             paired = paired_sources(d, fs)
             for fn in sorted(fs):
                 p = os.path.join(d, fn)
+                rel = os.path.relpath(p, r).replace(os.sep, '/')
                 low = fn.lower()
                 if low.endswith('.mvgl'):
                     try: a = mvgl.Archive(p)
@@ -143,17 +144,17 @@ def sources(roots):
                     for nm in sorted(a.files):
                         if not nm.endswith('.shad'): continue
                         st = 'vert' if nm.endswith('_vp.shad') else 'frag' if nm.endswith('_fp.shad') else None
-                        yield text_of(a.read(nm)), st, f'/{os.path.relpath(p, r)}:{nm}'
+                        yield text_of(a.read(nm)), st, f'/{rel}:{nm}'
                 elif low == 'game.win':
-                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{os.path.relpath(p, r)}:SHDR#{i}'
+                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{rel}:SHDR#{i}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]
                     if ext == 'glsl' and not is_standalone_glsl(source): continue
-                    yield source, None if ext == 'glsl' else ext, '/' + os.path.relpath(p, r)
+                    yield source, None if ext == 'glsl' else ext, '/' + rel
                 elif fn in paired:
                     source, stage = paired[fn]
-                    yield source, stage, '/' + os.path.relpath(p, r)
+                    yield source, stage, '/' + rel
 
 # NVIDIA's GLSL compiler accepts more than the GLSL ES 3.20 specification, and glslang does not; these fix-ups run on the preprocessed text (glslang -E, so macros are expanded):
 #   · the GLSL ES 1.0 texture functions (89 of Digimon's fragment shaders call textureCube; with -V glslang reads textureCube as Vulkan's texture type, so a macro cannot rename it);

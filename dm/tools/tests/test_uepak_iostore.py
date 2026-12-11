@@ -3,6 +3,7 @@ import contextlib
 import errno
 import io
 import json
+import ntpath
 import os
 from pathlib import Path
 import struct
@@ -605,6 +606,31 @@ class IoStore(unittest.TestCase):
         with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((d, label))):
             ss.ue_io_shaders(str(toc), 'Game.utoc', (0,), [])
         self.assertEqual(seen, [(raw, '/Game.utoc#Game/M_A.uasset')])
+
+    def test_pak_and_iostore_names_keep_slashes_under_windows_os_path(self):
+        class _WinOS:
+            sep = '\\'
+            path = ntpath
+            def __getattr__(self, name): return getattr(os, name)
+
+        win_os = _WinOS()
+        toc = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE), b'b')], version=5,
+                        directory=directory({0: 'HUD/T_A.uasset'}, '../../../Game/Content/L10N/ja/'))
+        parsed = uepak.Toc(str(toc))
+        with patch.object(uepak, 'os', win_os):
+            self.assertEqual(parsed.names(), {0: 'Game/Content/L10N/ja/HUD/T_A.uasset'})
+
+        class _StubPak:
+            mount = '../../../'
+            def read(self, name, decode=None): return b'payload'
+
+        key = str(self.romfs / 'pakchunk0-Switch.pak')
+        ss._PAKS[key] = _StubPak(); self.addCleanup(ss._PAKS.pop, key, None)
+        seen = []
+        with patch.object(ss, 'os', win_os), \
+             patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((d, label))):
+            ss.ue_legacy_shaders(key, 'pakchunk0-Switch.pak', ('Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin',), [])
+        self.assertEqual(seen, [(b'payload', '/pakchunk0-Switch.pak#Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin')])
 
 
 FAKE_HOST = """#!{python} -I

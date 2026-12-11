@@ -308,6 +308,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Metro 2033 Redux](0100D4900E82C000/README.md) | `0100D4900E82C000` | 1.0.0 (base) | 8.2.0 | 4A Engine | NVN | — |
 | [Metroid Dread](010093801237C000/README.md) | `010093801237C000` | 2.1.0 | 11.4.3 | MercurySteam's engine | NVN | — |
 | [Metroid Prime 4: Beyond](010019A01E2F2000/README.md) | `010019A01E2F2000` | 1.1.0 | 19.3.15 | Retro Studios' engine | NVN | — |
+| [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](040019A01E2F2001/README.md) | `040019A01E2F2001` | 1.1.0 (Switch 2) | 19.3.15 (Ounce) | Retro Studios' engine | NVN2 | — |
 | [Metroid Prime Remastered](010012101468C000/README.md) | `010012101468C000` | 1.0.0 (base) | 12.3.1 | Retro Studios' engine | NVN | — |
 | [Minecraft Dungeons](01006C100EC08000/README.md) | `01006C100EC08000` | 1.17.0.0 (Mac offline opening checked) | 7.7.0 | Unreal Engine 4.22 | NVN | [60 fps target](01006C100EC08000/README.md#frame-rate) |
 | [Minecraft Dungeons II](0100A7C01B792000/README.md) | `0100A7C01B792000` | 1.1.3.0 | 20.5.15 | Unreal Engine 5, Wwise, Havok | NVN | 60 fps target, [120 fps option](0100A7C01B792000/README.md#frame-rate) |

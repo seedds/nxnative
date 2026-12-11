@@ -3591,3 +3591,30 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `gl_shaders.py` marks the fragment depth output with a Metal function constant and records it in the GL shader table. `hle_gl.m` specializes the output away for pipelines with no depth attachment. The shader still computes its color normally, and pipelines with a depth attachment retain the output.
 - **Check:** `make -C dm/gfx/tests GAME=<id> gl-arguments` draws from a translated GLSL shader into both configurations, checks its color with no depth attachment, and verifies the written depth with a subsequent depth test.
 - **Found on:** [FINAL FANTASY VII](../../dm/games/0100A5B00BDC6000/README.md) ([issue #3499](https://github.com/seedds/nxnative/issues/3499)), `hq4x_p.glsl`.
+
+### Bounded SyncWait timeline (experimental)
+
+`DM_NVN_FENCE_TRACE=first-last:path` selects an inclusive presentation-frame
+range and exports a TSV after that range closes. It records one guest `SyncWait`
+identity across the initial poll and timed wait: begin and end, each wait entry
+and return, the shared-event return, the CPU completion work that follows it
+(`post_early`), the fallback condition wait, and the result. Only the wait side is
+traced. The commit path (`rx_commit` and `cb_commit` submissions, which can merge
+several guest submissions into one command buffer) and Metal feedback are not
+hooked, so the trace says where a wait spent its time, not which submission or GPU
+span it was waiting on.
+
+Storage is append-only and capped at 262,144 records. Overflow is counted. The
+export runs after the capture closes, without file writes inside the wait path.
+Closing a capture does not wait for the GPU: missing end records remain unknown.
+A wait can span frames; each event carries its observed frame and the latest and
+completed fence values at that moment. Timestamps are CPU raw-uptime nanoseconds.
+Locking and timestamp collection add diagnostic overhead, which the wait budget
+absorbs so a traced wait does not outlast the guest's timeout; this trace alone
+cannot establish a performance improvement.
+
+`make -C dm/gfx/tests GAME=040074A01BF12000 check_fence_trace_cpu` checks bounded
+storage, the cutoff boundary and wait budgets with tracing enabled. These
+synthetic checks do not establish physical iPhone or game behavior.
+
+Analyze an exported capture with `python3 dm/tools/analyze_fence_timeline.py fence-events.tsv --output analysis.json`. The report retains raw wait events, flags contradictory endpoints and reports each complete wait's CPU duration. A complete endpoint pair does not prove that intermediate events were retained.

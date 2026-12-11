@@ -29,7 +29,7 @@ typedef struct {
 typedef struct kbd_hid_dev {
     IOHIDDeviceRef dev;
     key_state st;
-    int shift_left, shift_right, cmd_left, cmd_right;
+    int shift_left, shift_right, ctrl_left, ctrl_right, opt_left, opt_right, cmd_left, cmd_right;
     char name[64];
     struct kbd_hid_dev *next;
 } kbd_hid_dev;
@@ -121,6 +121,10 @@ static void kbd_hid_publish_dev(const kbd_hid_dev *d, int p) {
 static void kbd_hid_process_key(kbd_hid_dev *d, uint32_t usage, int down) {
     if (usage == 0xE1) { d->shift_left = down; return; }
     if (usage == 0xE5) { d->shift_right = down; return; }
+    if (usage == 0xE0) { d->ctrl_left = down; return; }   // Control and Option, for chords
+    if (usage == 0xE4) { d->ctrl_right = down; return; }
+    if (usage == 0xE2) { d->opt_left = down; return; }
+    if (usage == 0xE6) { d->opt_right = down; return; }
     if (usage == 0xE3) { d->cmd_left = down; return; }
     if (usage == 0xE7) { d->cmd_right = down; return; }
     if (down && (d->cmd_left || d->cmd_right)) return;   // ignore Command shortcuts (⌘Q, ⌘⇧R, ⌃⌘F) so menu keys do not leak to the game
@@ -131,7 +135,8 @@ static void kbd_hid_process_key(kbd_hid_dev *d, uint32_t usage, int down) {
         if (down && phase == CP_OPEN) g_kbd_front.prompt_key(code == 36, code == 53);
         return;
     }
-    if (!key_state_event(&d->st, g_kbd_front.keys, (unsigned)code, down, d->shift_left || d->shift_right)) return;
+    if (!key_state_event(&d->st, g_kbd_front.keys, (unsigned)code, down,
+                         (d->shift_left || d->shift_right ? IM_MOD_SHIFT : 0) | (d->ctrl_left || d->ctrl_right ? IM_MOD_CTRL : 0) | (d->opt_left || d->opt_right ? IM_MOD_OPT : 0))) return;
     int p = g_kbd_front.slot_of(d);
     if (p < 0 && (!kbd_hid_should_join(down, d->st.held) || (p = g_kbd_front.join(d, d->name)) < 0)) return;
     if (down) g_kbd_front.on_activity();
@@ -225,7 +230,7 @@ static void kbd_hid_reread(void) {
 static void kbd_hid_release_keys(int clear_mods) {
     for (kbd_hid_dev *d = g_kbd_hid_devs; d; d = d->next) {
         key_state_clear(&d->st);
-        if (clear_mods) d->shift_left = d->shift_right = d->cmd_left = d->cmd_right = 0;
+        if (clear_mods) d->shift_left = d->shift_right = d->ctrl_left = d->ctrl_right = d->opt_left = d->opt_right = d->cmd_left = d->cmd_right = 0;
         int p = g_kbd_front.slot_of(d);
         if (p >= 0) g_kbd_front.publish(p, 0, 0, 0, 0, 0);
     }

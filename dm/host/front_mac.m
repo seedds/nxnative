@@ -431,6 +431,9 @@ static int fn_shortcut(NSEvent *e) {
     NSString *s = e.charactersIgnoringModifiers;
     return (e.modifierFlags & NSEventModifierFlagFunction) && s.length == 1 && [[NSCharacterSet letterCharacterSet] characterIsMember:[s characterAtIndex:0]];
 }
+static int key_mods(NSEventModifierFlags f) {   // an event's Shift, Control and Option, for a chord (input_map.h)
+    return (f & NSEventModifierFlagShift ? IM_MOD_SHIFT : 0) | (f & NSEventModifierFlagControl ? IM_MOD_CTRL : 0) | (f & NSEventModifierFlagOption ? IM_MOD_OPT : 0);
+}
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
 static void on_key(NSEvent *e, int down) {
@@ -447,7 +450,7 @@ static void on_key(NSEvent *e, int down) {
         }
         return;
     }
-    if (!key_state_event(&g_key_state, &g_keys, c, down, (e.modifierFlags & NSEventModifierFlagShift) != 0)) return;
+    if (!key_state_event(&g_key_state, &g_keys, c, down, key_mods(e.modifierFlags))) return;
     if (g_kbd_sep && g_kbd_slot < 0 && (!kbd_hid_should_join(down, g_key_state.held) || (g_kbd_slot = kbd_slot_join(&g_kbd_owner, "keyboard")) < 0)) return;
     if (down) cursor_hide_for_input();
     push();

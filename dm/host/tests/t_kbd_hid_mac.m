@@ -331,6 +331,18 @@ int main(void) {
         send_key(kb2, 0xE1, 0);
         assert(g_tax[0][2] == 0);
 
+        // A chord on a separate keyboard: Control+W is X, W alone still the left stick
+        key_map_parse(&g_tkeys, "X=ctrl+13");
+        send_key(kb2, 0xE0, 1);   // Left Control
+        send_key(kb2, 0x1A, 1);   // W
+        assert(g_tbtn[0] == DM_BTN_X && g_tax[0][1] == 0);
+        send_key(kb2, 0x1A, 0);
+        send_key(kb2, 0xE0, 0);
+        send_key(kb2, 0x1A, 1);
+        assert(g_tbtn[0] == 0 && g_tax[0][1] == DM_STICK_MAX);
+        send_key(kb2, 0x1A, 0);
+        key_map_default(&g_tkeys);
+
         // Controller prompt: kb2 holds W before prompt opens -> kbd_hid_release clears it
         send_key(kb2, 0x1A, 1);   // W -> LUp
         assert(g_tax[0][1] == DM_STICK_MAX);

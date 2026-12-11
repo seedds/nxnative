@@ -4,8 +4,11 @@
 // DM_KEYMAP=<name>=<key code>,... moves a function to another macOS virtual key code (NSEvent.keyCode, decimal 0..127), or "none" to leave it unbound.
 // Names match DM_KEYS (hle_hid.c): A..Down (16 buttons), LUp..LRight, RUp..RRight, SL, SR, Shake.
 // Modifier-only keycodes (54..63: Command, Shift, CapsLock, Option, Control, Function) are rejected because AppKit reports them via flagsChanged, not keyDown/keyUp.
-// One key holds one function: the function leaves its old key, and the target key's previous function is left unbound (so "A=40,B=38" swaps A and B).
-// Shift+arrow keys drive the right stick only while an arrow key retains its default D-pad assignment; explicit remaps take precedence.
+// A chord is shift+, ctrl+ or opt+ (control+, option+, alt+ read too) before a key code (RUp=shift+126, X=ctrl+38): an input of its own, so with that modifier held the
+// key presses the chord's function when one is bound (Shift's chord, then Control's, then Option's), else its own. A chord the system takes first (⌃← and ⌃→ switch
+// Spaces) never reaches the game.
+// One key or chord holds one function: the function leaves its old key or chord, and the target's previous function is left unbound (so "A=40,B=38" swaps A and B).
+// Shift+arrow keys drive the right stick only while an arrow key retains its default D-pad assignment; explicit remaps (a Shift+arrow chord too) take precedence.
 // key_state tracks each pressed physical key's bound function until key-up, so key repeats, mid-hold Shift changes, or two keys driving the same function never collide or stick.
 //
 // DM_PAD_MAP=<name>=<name>,... remaps the 16 standard controller buttons and assigns Switch 2 GL / GR back buttons (Pro Controller 2, Joy-Con 2 charging grip) after default mapping
@@ -30,8 +33,10 @@ enum {
 };
 enum { IM_PAD_GL = IM_BUTTONS, IM_PAD_GR, IM_PAD_N };   // source-only controller back buttons (DM_BTN_GL / DM_BTN_GR), unassigned (-1) by default
 #define IM_KEYS 128   // macOS virtual key codes are 0..127
+enum { IM_SHIFT, IM_CTRL, IM_OPT, IM_MODS };                         // a chord's modifier
+enum { IM_MOD_SHIFT = 1, IM_MOD_CTRL = 2, IM_MOD_OPT = 4 };          // the modifiers held as a key goes down (key_state_event), 1 << IM_SHIFT ...
 
-typedef struct { int8_t fn[IM_KEYS]; } key_map;         // function held by each virtual key code, -1 = none
+typedef struct { int8_t fn[IM_KEYS], chord[IM_MODS][IM_KEYS]; } key_map;   // function held by each virtual key code, and by each chord of a modifier and it, -1 = none
 typedef struct { uint8_t fn[IM_KEYS]; uint32_t held; } key_state;   // per-key pressed function + 1 (0 = released), and ORed held function bitmask
 typedef struct { int8_t to[IM_PAD_N]; } pad_map;        // destination button bit (0..15) for each default button (0..15) and GL / GR (16..17), -1 = none
 
@@ -57,7 +62,7 @@ static inline int im_pad_source(const char *s, size_t n) {
 static inline int key_code_modifier(unsigned code) { return code >= 54u && code <= 63u; }
 
 static inline void key_map_default(key_map *m) {
-    memset(m->fn, -1, sizeof m->fn);
+    memset(m->fn, -1, sizeof m->fn); memset(m->chord, -1, sizeof m->chord);
     static const struct { uint8_t code; int8_t fn; } d[] = {
         {38, 0}, {40, 1}, {32, 2}, {34, 3},                           // J K U I -> A B X Y
         {3, 4}, {5, 5},                                               // F G -> LS RS
@@ -93,12 +98,27 @@ static inline int im_parse(const char *spec, int (*lookup)(const char *, size_t)
     return bad;
 }
 
+static inline void im_key_clear(key_map *m, int f) {   // f leaves every key and chord
+    for (int c = 0; c < IM_KEYS; c++) {
+        if (m->fn[c] == f) m->fn[c] = -1;
+        for (int i = 0; i < IM_MODS; i++) if (m->chord[i][c] == f) m->chord[i][c] = -1;
+    }
+}
+
+// A chord's modifier before its key code ("shift+", "ctrl+", "opt+", any case; "control+", "option+", "alt+" too): IM_SHIFT ..., with v and n moved past it; -1 for none
+static inline int im_chord_mod(const char **v, size_t *n) {
+    static const struct { const char *name; int mod; } mods[] = {{"shift", IM_SHIFT}, {"ctrl", IM_CTRL}, {"control", IM_CTRL}, {"opt", IM_OPT}, {"option", IM_OPT}, {"alt", IM_OPT}};
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i++) {
+        size_t l = strlen(mods[i].name);
+        if (*n > l && (*v)[l] == '+' && !strncasecmp(*v, mods[i].name, l)) { *v += l + 1; *n -= l + 1; return mods[i].mod; }
+    }
+    return -1;
+}
+
 static inline int im_key_one(void *ctx, int f, const char *v, size_t n) {
     key_map *m = (key_map *)ctx;
-    if (n == 4 && !strncasecmp(v, "none", 4)) {
-        for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;
-        return 1;
-    }
+    if (n == 4 && !strncasecmp(v, "none", 4)) { im_key_clear(m, f); return 1; }
+    int mod = im_chord_mod(&v, &n);
     if (!n || n > 3) return 0;
     unsigned code = 0;
     for (size_t i = 0; i < n; i++) {
@@ -106,8 +126,8 @@ static inline int im_key_one(void *ctx, int f, const char *v, size_t n) {
         code = code * 10u + (unsigned)(v[i] - '0');
     }
     if (code >= IM_KEYS || key_code_modifier(code)) return 0;
-    for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;
-    m->fn[code] = (int8_t)f;
+    im_key_clear(m, f);
+    if (mod < 0) m->fn[code] = (int8_t)f; else m->chord[mod][code] = (int8_t)f;
     return 1;
 }
 
@@ -131,6 +151,7 @@ static inline int input_map_valid(const char *spec, int pad) {
 }
 
 static inline int key_map_fn(const key_map *m, unsigned code) { return code < IM_KEYS ? m->fn[code] : -1; }
+static inline int key_map_chord(const key_map *m, int mod, unsigned code) { return code < IM_KEYS && mod >= 0 && mod < IM_MODS ? m->chord[mod][code] : -1; }
 
 // Shift+arrow acts as the right stick only when the arrow key still carries its default D-pad assignment.
 static inline int im_shift_arrow_fn(unsigned code, int f) {
@@ -141,18 +162,25 @@ static inline int im_shift_arrow_fn(unsigned code, int f) {
     return f;
 }
 
+// The function a key pressed with mods (IM_MOD_*) held presses: a bound chord of a modifier held (Shift's, then Control's, then Option's), else the key's own,
+// which Shift turns into the right stick on an arrow that keeps its D-pad function
+static inline int key_map_resolve(const key_map *m, unsigned code, int mods) {
+    if (code >= IM_KEYS) return -1;
+    if (!key_code_modifier(code)) for (int i = 0; i < IM_MODS; i++) if ((mods >> i & 1) && m->chord[i][code] >= 0) return m->chord[i][code];
+    return mods & IM_MOD_SHIFT ? im_shift_arrow_fn(code, m->fn[code]) : m->fn[code];
+}
+
 static inline void key_state_clear(key_state *s) { memset(s, 0, sizeof *s); }
 
-// Applies one key-down or key-up event; returns 1 when the event changed a mapped key's state.
-static inline int key_state_event(key_state *s, const key_map *m, unsigned code, int down, int shift) {
+// Applies one key-down or key-up event, mods (IM_MOD_*) the modifiers held; returns 1 when the event changed a mapped key's state.
+static inline int key_state_event(key_state *s, const key_map *m, unsigned code, int down, int mods) {
     if (code >= IM_KEYS) return 0;
     if (!down) {
         if (!s->fn[code]) return 0;
         s->fn[code] = 0;
     } else {
         if (s->fn[code]) return 0;
-        int f = key_map_fn(m, code);
-        if (shift) f = im_shift_arrow_fn(code, f);
+        int f = key_map_resolve(m, code, mods);
         if (f < 0) return 0;
         s->fn[code] = (uint8_t)(f + 1);
     }

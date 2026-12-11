@@ -1,4 +1,4 @@
-// Mac front end button/key maps and physical key state (input_map.h): default map, DM_KEYMAP, modifier-keycode rejection,
+// Mac front end button/key maps and physical key state (input_map.h): default map, DM_KEYMAP, modifier-keycode rejection, chords (shift+, ctrl+, opt+),
 // per-key state tracking with Shift+arrow compatibility, DM_PAD_MAP, and silent launcher validation (input_map_valid).
 #include "../input_map.h"
 
@@ -80,6 +80,36 @@ int main(void) {
     CHECK(key_state_event(&st, &k, 123, 1, 0) == 1, "arrow explicitly bound to RLeft fires without Shift");
     key_state_sticks(st.held, &lx, &ly, &rx, &ry);
     CHECK(rx == -DM_STICK_MAX && key_state_buttons(st.held) == 0, "RLeft drives negative rx");
+
+    // Chords: shift+, ctrl+ or opt+ (control+, option+, alt+ too) and a key code is an input of its own; with that modifier held the chord's function wins, else the key's own
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "X=shift+38,Y=CTRL+38,L=option+38") == 0 && key_map_chord(&k, IM_SHIFT, 38) == 2 && key_map_chord(&k, IM_CTRL, 38) == 3
+          && key_map_chord(&k, IM_OPT, 38) == 6 && key_map_fn(&k, 38) == 0, "chords on J parse; J itself stays A");
+    CHECK(key_map_fn(&k, 32) == -1 && key_map_fn(&k, 34) == -1 && key_map_fn(&k, 12) == -1, "a function bound to a chord leaves its old key (U, I, Q)");
+    CHECK(key_map_parse(&k, "R=alt+40,ZL=control+40,ZR=opt+40") == 0 && key_map_chord(&k, IM_OPT, 40) == 9 && key_map_chord(&k, IM_CTRL, 40) == 8 && key_map_fn(&k, 14) == -1,
+          "alt+ and control+ read too; the chord's function before (R, off E for alt+K) is left unbound");
+    CHECK(key_map_parse(&k, "X=34") == 0 && key_map_chord(&k, IM_SHIFT, 38) == -1 && key_map_fn(&k, 34) == 2, "a function bound to a key leaves its chord");
+    CHECK(key_map_parse(&k, "Y=none") == 0 && key_map_chord(&k, IM_CTRL, 38) == -1, "none leaves a chord unbound too");
+    key_map_default(&k);
+    CHECK(key_map_parse(&k, "A=shift+56,A=ctrl+58,A=shift+55,A=shift+57,A=cmd+38,A=shift+,A=shift+128,A=shift+shift+38,A=shift-38,A=hyper+38") == 10 && key_map_fn(&k, 38) == 0,
+          "a chord of a modifier key, ⌘, Caps Lock, an unknown modifier or no key is malformed and changes nothing");
+    CHECK(input_map_valid("X=shift+38,RUp=ctrl+126,ZR=opt+49", 0) && !input_map_valid("X=shift+56", 0) && !input_map_valid("X=cmd+38", 0) && !input_map_valid("X=shift+", 0),
+          "launcher: chords valid, a modifier's chord, ⌘ and an empty chord not");
+
+    key_map_default(&k); key_map_parse(&k, "X=shift+38,Y=ctrl+38,ZR=opt+126,B=shift+125");
+    key_state_clear(&st);
+    CHECK(key_state_event(&st, &k, 38, 1, IM_MOD_SHIFT) == 1 && key_state_buttons(st.held) == DM_BTN_X, "Shift+J is X, not A");
+    CHECK(key_state_event(&st, &k, 38, 0, 0) == 1 && st.held == 0, "J's release after Shift's clears X");
+    CHECK(key_state_event(&st, &k, 38, 1, 0) == 1 && key_state_buttons(st.held) == DM_BTN_A && key_state_event(&st, &k, 38, 0, 0) == 1, "J alone is still A");
+    CHECK(key_state_event(&st, &k, 38, 1, IM_MOD_SHIFT | IM_MOD_CTRL) == 1 && key_state_buttons(st.held) == DM_BTN_X && key_state_event(&st, &k, 38, 0, 0) == 1, "Shift's chord before Control's");
+    CHECK(key_state_event(&st, &k, 38, 1, IM_MOD_CTRL) == 1 && key_state_buttons(st.held) == DM_BTN_Y && key_state_event(&st, &k, 38, 0, 0) == 1, "Control+J is Y");
+    CHECK(key_state_event(&st, &k, 38, 1, IM_MOD_OPT) == 1 && key_state_buttons(st.held) == DM_BTN_A && key_state_event(&st, &k, 38, 0, 0) == 1, "Option+J without its chord is J's own A");
+    CHECK(key_state_event(&st, &k, 126, 1, IM_MOD_OPT) == 1 && key_state_buttons(st.held) == DM_BTN_ZR && key_state_event(&st, &k, 126, 0, 0) == 1, "Option+Up is ZR");
+    CHECK(key_state_event(&st, &k, 126, 1, IM_MOD_CTRL) == 1 && key_state_buttons(st.held) == DM_BTN_UP && key_state_event(&st, &k, 126, 0, 0) == 1, "Control+Up without its chord is the D-pad, not the right stick");
+    CHECK(key_state_event(&st, &k, 125, 1, IM_MOD_SHIFT) == 1 && key_state_buttons(st.held) == DM_BTN_B && key_state_event(&st, &k, 125, 0, 0) == 1, "a Shift+arrow chord wins over the right stick");
+    CHECK(key_state_event(&st, &k, 126, 1, IM_MOD_SHIFT) == 1, "Shift+Up without its chord");
+    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
+    CHECK(key_state_buttons(st.held) == 0 && ry == DM_STICK_MAX && key_state_event(&st, &k, 126, 0, 0) == 1, "Shift+Up without its chord is still the right stick");
 
     // SL, SR, Shake, opposing stick cancel, clear, and out-of-range/unpressed releases
     key_map_default(&k); key_state_clear(&st);

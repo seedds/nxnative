@@ -1144,8 +1144,12 @@ class App(unittest.TestCase):
             self.assertEqual((r.get('DM_KEYMAP'), r.get('DM_PAD_MAP')), (None, None))
             self.assertIn('saved controls ignored (DM_SAVED_CHOICES=0)', text)
             self.assertEqual(subprocess.run(['defaults', 'read', domain, 'launcher.DM_KEYMAP'], capture_output=True, text=True).stdout.strip(), 'A=40,B=38,RUp=126,SL=18')
-            # Invalid values (including modifier-only keycode 56 and back buttons in DM_KEYMAP) are ignored whole; valid peer still applies
-            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=56', 'A=63', 'A=abc', 'A=LUp', 'GL=40'):
+            # Shift, Control and Option (56, 58..62) are valid saved DM_KEYMAP targets
+            save('DM_KEYMAP', '-string', 'ZR=56,ZL=59,L=58,R=60')
+            r, text = run()
+            self.assertEqual(r['DM_KEYMAP'], 'ZR=56,ZL=59,L=58,R=60')
+            # Invalid values (including Command 54/55, Caps Lock 57, fn 63, and back buttons in DM_KEYMAP) are ignored whole; valid peer still applies
+            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=54', 'A=55', 'A=57', 'A=63', 'A=abc', 'A=LUp', 'GL=40'):
                 with self.subTest(bad=bad):
                     save('DM_KEYMAP', '-string', bad)
                     r, text = run()

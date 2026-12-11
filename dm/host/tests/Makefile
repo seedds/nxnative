@@ -556,6 +556,8 @@ $(B)/t_svc_memory: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -o $@ t_svc_memory.c
 $(B)/t_svc_memory_aligned: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_ALIAS_ALIGN=0x100000000ull -o $@ t_svc_memory.c
+$(B)/t_svc_memory_39bit: $(MEM_DEPS) | $(B)
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_39BIT=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_unlimited: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_auto_nx: $(MEM_DEPS) | $(B)
@@ -571,8 +573,9 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
 $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c
 .PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
-memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned
+memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
 	$(B)/t_svc_memory
+	$(B)/t_svc_memory_39bit
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe

@@ -279,7 +279,7 @@ def header_one(g):
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
     if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
-    pp = g.get('portrait_pad', '')   # the standing phone's portrait pad: empty (the upstream layout) or spaced (the two-row 3D / single-row 2D layout)
+    pp = g.get('portrait_pad', 'spaced')   # the standing phone's portrait pad: spaced (the default, two rows for the unified gamepad) or empty (the first generation's single row, its own artwork wanted)
     if pp not in ('', 'spaced'): sys.exit(f'{g.id}: portrait_pad must be empty or spaced: {pp}')
     pm = g.get('perf_mode', 'follow')   # the performance mode reported (hle_oe.c): follow = the operation mode's (Boost docked, Normal handheld), boost = Boost always
     if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')

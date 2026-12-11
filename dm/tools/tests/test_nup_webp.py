@@ -4,7 +4,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from PIL import Image  # pyright: ignore[reportMissingImports]
+#from PIL import Image  # pyright: ignore[reportMissingImports]
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))

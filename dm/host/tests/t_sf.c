@@ -7,6 +7,7 @@
 #include "../hle_sf.c"
 #include "../hle_irs.c"
 #include "../hle_hid_sv.c"
+#include "../hle_bt_sv.c"
 
 static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
@@ -287,6 +288,49 @@ static void hid_service_checks(uint32_t *m) {
     CHECK(request(hid, m, 100) == RES_OK && m[6] == 0xf601u, "hid rejects unimplemented commands");
     h_sf_Close(hid);
 }
+
+static void bt_service_checks(uint32_t *m) {
+    uint32_t bt = 0, btm = 0, unserved = 0;
+    CHECK(h_sf_Connect(&bt, "bt") == RES_OK && bt, "bt has a direct service session");
+    CHECK(h_sf_Connect(&btm, "btm:u") == RES_OK && btm, "btm:u has a direct service session");
+    CHECK(h_sf_Connect(&unserved, "btm:sys") == 0xe15u && h_sf_Connect(&unserved, "btdrv") == 0xe15u,
+          "other bluetooth service names remain unserved");
+    if (bt) {
+        int ev_before = events;
+        CHECK(request(bt, m, 9) == RES_OK && m[6] == RES_OK, "bt RegisterBleEvent succeeds");
+        CHECK((m[1] >> 31) && m[2] == 2 && m[3] == (uint32_t)(0x1000 + ev_before + 1),
+              "bt RegisterBleEvent returns one copied event handle");
+        CHECK(request(bt, m, 0) == RES_OK && m[6] == 0xf601u, "bt rejects unimplemented commands");
+        h_sf_Close(bt);
+    }
+    if (!btm) return;
+
+    CHECK(request(btm, m, 0) == RES_OK && m[6] == RES_OK, "btm:u GetCore succeeds");
+    CHECK((m[1] >> 31) && m[2] == (1u << 5) && m[3] >= SF_H0, "btm:u GetCore returns one moved IBtmUserCore session");
+    uint32_t core = m[3];
+    CHECK(request(btm, m, 99) == RES_OK && m[6] == 0xf601u, "btm:u rejects unimplemented commands");
+    h_sf_Close(btm);
+
+    const unsigned ev_cmds[] = {0, 17, 21, 26, 33};
+    int ev_before = events;
+    for (size_t i = 0; i < sizeof ev_cmds / sizeof *ev_cmds; ++i) {
+        CHECK(request(core, m, ev_cmds[i]) == RES_OK && m[6] == RES_OK, "btm:uc acquires BLE event");
+        CHECK((m[1] >> 31) && m[2] == 2 && m[3] == (uint32_t)(0x1000 + ev_before + (int)i + 1),
+              "btm:uc returns one copied event handle");
+        CHECK((m[8] & 0xffu) == 1, "btm:uc sets acquired bool to true");
+    }
+    const unsigned ok_cmds[] = {4, 7, 9, 36, 37};
+    for (size_t i = 0; i < sizeof ok_cmds / sizeof *ok_cmds; ++i)
+        CHECK(request(core, m, ok_cmds[i]) == RES_OK && m[6] == RES_OK && !(m[1] >> 31), "btm:uc stop/register succeeds offline");
+    const unsigned zero_cmds[] = {5, 10, 20};
+    for (size_t i = 0; i < sizeof zero_cmds / sizeof *zero_cmds; ++i)
+        CHECK(request(core, m, zero_cmds[i]) == RES_OK && m[6] == RES_OK && (m[8] & 0xffu) == 0, "btm:uc list query reports zero entries");
+    const unsigned fail_cmds[] = {1, 2, 3, 6, 8, 18, 19};
+    for (size_t i = 0; i < sizeof fail_cmds / sizeof *fail_cmds; ++i)
+        CHECK(request(core, m, fail_cmds[i]) == RES_OK && m[6] == RES_FAIL, "btm:uc active radio command fails offline");
+    CHECK(request(core, m, 34) == RES_OK && m[6] == 0xf601u, "btm:uc rejects unimplemented post-connect commands");
+    h_sf_Close(core);
+}
 // The same on a domain session as the SDK's notif:a client sends it: the process ID in a special header when pid, one B descriptor (the buffer buf) when buf, the domain header for
 // object 1 at the first 16-byte boundary after them, then "SFCI"
 static Result domain_request(uint32_t h, uint32_t *m, unsigned cmd, int pid, void *buf, uint32_t size) {
@@ -398,6 +442,7 @@ int main(void) {
     CHECK(request(dup, m, 5) == RES_OK && m[6] == 0x7c4u, "the duplicate answers as the camera");
     CHECK(request(dup, m, 4) == RES_OK && m[6] == RES_OK, "finalizing the camera library: success");
     h_sf_Close(dup); h_sf_Close(cam); h_sf_Close(h);
+    bt_service_checks(m);
 
     // Shared ownership across duplicate handles (closing in both orders), per-slot domain flags, and concurrent close during an in-flight request
     {

@@ -171,7 +171,6 @@ The default-role run and its paired foreground run measured frame p95 of 17.11 a
 
 ## Open
 
-- Conditional rendering is still drawn unconditionally (`SetRenderEnableConditional` is the route's only `[RED]` warning); no visible fault was found from it in this route.
 - At 120 fps with **Dynamic resolution** on, the game's thresholds (the four cuts under [60 fps](#60-fps)) still aim at a 16 ms frame, so the resolution does not drop for frames over 8.3 ms ([120 fps](#120-fps)).
 - Two regulators (`main+0x89b580` and `main+0x8a4818`) write the clock's step override in 60 Hz units when a sound's time and the game's frames drift by more than 30 ms; at 120 fps that step would need halving. No state met here triggered them ([120 fps](#120-fps)).
 - iPhone performance remains scene-dependent; a constant 60 FPS across the full game has not been established. The current reconciliation's regression coverage is recorded in the geometry optimization review above.

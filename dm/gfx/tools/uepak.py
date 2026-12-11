@@ -123,7 +123,7 @@ class OodleHost:
         try:
             self.p.stdin.write(struct.pack('<QQ', len(comp), n)); self.p.stdin.write(comp); self.p.stdin.flush()
             got = struct.unpack('<Q', self.p.stdout.read(8))[0]
-        except (BrokenPipeError, struct.error): got = None
+        except (OSError, struct.error): got = None   # a host that has exited: BrokenPipeError on macOS, OSError EINVAL on Windows
         if got != n:
             self.err.seek(0)
             raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + self.err.read().decode(errors='replace')[-3000:])
@@ -131,7 +131,8 @@ class OodleHost:
         return self.p.stdout.read(n)
     def close(self):
         if self.p.poll() is None:
-            self.p.stdin.close()
+            try: self.p.stdin.close()
+            except OSError: pass
             try: self.p.wait(10)
             except Exception: self.p.kill()
 

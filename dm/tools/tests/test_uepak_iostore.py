@@ -1,5 +1,6 @@
 """IoStore shader resolution using synthetic TOCs, libraries and shader groups; no game files or keys."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -729,6 +730,44 @@ class OodleTables(unittest.TestCase):
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
             self.assertEqual(spawn.call_count, 1)
         self.stop()
+
+    def test_oodle_pipe_einval_reports_host_output_and_closes_cleanly(self):
+        # On Windows, writing/flushing/closing a pipe to an exited child raises OSError(EINVAL) rather than BrokenPipeError.
+        class DeadPipe:
+            closed = False
+            def write(self, data): return len(data)
+            def flush(self): raise OSError(errno.EINVAL, 'Invalid argument')
+            def close(self):
+                self.closed = True
+                raise OSError(errno.EINVAL, 'Invalid argument')
+        class FakeProc:
+            def __init__(self):
+                self.stdin, self.stdout, self.waited = DeadPipe(), io.BytesIO(b''), False
+            def poll(self): return None
+            def wait(self, timeout=None): self.waited = True; return 1
+            def kill(self): self.waited = True
+
+        # shader_split.oodle_ask + _oodle_close
+        proc = FakeProc()
+        err = io.BytesIO(b'windows oodle died\n')
+        ss._OODLE = (proc, err)
+        try:
+            self.assertEqual(ss.oodle_ask(b'x', 4), (None, True))
+            self.assertTrue(proc.waited)
+            self.assertTrue(proc.stdin.closed)
+            self.assertIn('windows oodle died', ss.oodle_said())
+        finally:
+            ss._OODLE = None
+
+        # uepak.OodleHost.__call__ + close
+        proc2 = FakeProc()
+        with patch('subprocess.Popen', return_value=proc2), patch('tempfile.TemporaryFile', return_value=io.BytesIO(b'uepak oodle died\n')):
+            host = uepak.OodleHost('host', 'mods')
+        with self.assertRaisesRegex(ValueError, r"the game's Oodle in the Mac host failed.*\n.*uepak oodle died"):
+            host(b'x', 4)
+        host.close()
+        self.assertTrue(proc2.waited)
+        self.assertTrue(proc2.stdin.closed)
 
     def test_a_package_that_does_not_read_costs_only_itself(self):
         bad = bytes(16) + self.table([self.real(), (struct.pack('<q', 0xb8c), 30650, 0)])

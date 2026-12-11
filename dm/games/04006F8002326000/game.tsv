@@ -1,0 +1,36 @@
+# Animal Crossing: New Horizons – Nintendo Switch 2 Edition (3.0.3, SDK 20.5.4 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	04006F8002326000
+program_id	04006F8002326000
+
+# ---- App ----
+name	Animal Crossing: New Horizons – Nintendo Switch 2 Edition
+ipa	AnimalCrossingNewHorizonsSwitch2Edition.ipa
+app_category	public.app-category.simulation-games
+# Match the original edition's layout: the D-pad calls the tool ring and the right stick moves the camera.
+pad_layout	full
+
+# ---- Versions ----
+# The supplied NUP stores 3.0.3 (v2228224) in its base package.
+build	v0	3.0.3	main=66053ddda16a4631bbdbda7286ba7d72	subsdk0=1ce57a8876cd4ca914e029ac1f9a5c99	sdk=cbf9c083bcbd54d99e044f519a6b16a7
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Movie/OpeningMovie.webm
+zip_store	.barslistpack:.bwav:.corr:.dicl:.pack:.srsizetable:.szs:.ux:.vtam:.webm:.xtx:.zs:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. nninitStartup sets an 8.94 GiB heap in the 9 GiB heap region.
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Model/=model /BDLI/=bdli /Sound/=sound /Layout/=layout /EventFlow/=eventflow /Param/=param /Swkbd/=swkbd /Bcsv/=bcsv /Stage/=stage /Message/=message /AnimationSequence/=animationsequenc /AnimationInfo/=animationinfo /System/=system /Rumble/=rumble /VTrigLib/=vtriglib /VTrigDict/=vtrigdict /Font/=font /Videogame/=videogame /Effect/=effect /Shader/=shader /ELink2/=elink2 /Env/=env /Movie/=movie /Pack/=pack
+shader_note	Animal Crossing: New Horizons shaders

@@ -1,0 +1,25 @@
+# Sonic Mania 1.04 for Nintendo Switch, SDK 4.5.0 and NVN 53.313.
+# Format and keys are in ../README.md.
+title_id	01009AA000FAA000
+program_id	01009AA000FAA000
+name	Sonic Mania
+ipa	SonicMania.ipa
+app_category	public.app-category.games
+
+build	v131072	1.04	main=03fd1524e17a841c71a697e4c0b04e16	subsdk0=d95547528dcd684e2813ec83d338a472	sdk=d95547528dcd684e2813ec83d338a472
+package	v131072
+shader_versions	v131072
+
+modules	main subsdk0 sdk
+romfs_marker	Data.rsdk
+zip_store	.rsdk:.metallib
+
+# The NPDM declares no system resource. The Mac boot used a 1.75 GiB heap within a 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/Shaders/=shaders
+shader_note	Sonic Mania shaders

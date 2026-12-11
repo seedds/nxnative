@@ -8,15 +8,16 @@ How to build and install a game: [README](../README.md#how-to-play).
 
 ## Vision Pro
 
-Pack with `--platform visionos`. The game is the same one the iPhone runs, in one system glass window on visionOS 27, not a VR view. The picture fills the glass, keeps its aspect while you resize it, and starts about 1.6 m wide. At Play the window's pixel size and the headset's refresh rate are taken, and that size stays for the rest of the session. M2 headsets go up to 100 Hz. M5 headsets also offer 90, 96 and 120.
+Pack with `--platform visionos`. The game is the same one the iPhone runs, in a window on visionOS 27, not a VR view. The picture fills the Play window and keeps its shape while you resize it. When the game starts, the window's pixel size becomes the game's resolution for the rest of the session; resizing later scales the picture.
 
-A tray on the side of the picture opens when you look at it. It has Play and Settings, and the one in use is highlighted. Settings pauses the game and opens its own window in front of the game. The game window stays as it is. Play closes that window and continues. Dim darkens the environment your other windows are in, and the Digital Crown sets how dark that gets.
+- **Play and Settings:** a tray on the left edge of the Play window. It shows two icons; look at it and it widens to show their names. The current one is highlighted.
+- **Settings** pauses the game and opens a Settings window in front of the Play window. Changes apply at once, so you can see them on the paused picture. **Run** (or **Play** in the tray, or closing the Settings window any other way) closes it and the game carries on.
+- **Dimming:** Off, Dim or Dark darkens the room around the windows. visionOS applies it while one of the game's windows is the one you are using.
+- **Curved screen** bends the picture inside the Play window, edges toward you, like a curved monitor. **Curvature** goes from gentle to the strongest wrap the window has room for (100 degrees, less for a very wide window, so the edges never come more than about 30 cm forward of the window). The curved picture moves, resizes and closes with the window. It is a copy of each frame, which costs a little latency; the flat window is the full-frame-rate path.
 
-Curved mode draws the picture on its own screen, where the glass window was, which costs a little latency, so the flat window stays the full-frame-rate path. The tray moves with that screen. The radius slider runs from a flat card to a wrap of about 800 mm, and starts at a gentle 1800 mm if you turn the curve on with the slider still at flat. Desk, TV and Cinema set the width (0.80 m, 1.60 m, about 3.2 m). Recenter puts the curved screen in front of you. Only recenter moves it. A size change on the flat window is applied when you press Play, so the window does not jump while the panel is open.
+Gaze-and-pinch and a direct touch reach the game's touchscreen, on the flat or the curved picture. Action play stays on a Bluetooth controller. The iPhone's on-screen pad is not drawn.
 
-Gaze-and-pinch and a direct touch reach the game's touchscreen. Action play stays on a Bluetooth controller. The iPhone's on-screen pad is not drawn.
-
-Nothing here was run on a headset.
+The windows, the tray, Settings, Run and the curved screen are tested in the visionOS simulator with a stand-in for the game ([dm/ios/tests/vision](../dm/ios/tests/vision/README.md)); the game itself runs only on a headset.
 
 ## Touch controls
 

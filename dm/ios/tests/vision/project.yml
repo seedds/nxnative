@@ -1,0 +1,80 @@
+# visionOS UI harness: the production Vision Swift sources (PlayerModel, both windows, the ornament, the curved screen) with a stub engine (Sources/VisionShellFront.m)
+# in place of front_vision.m, so the windows, the ornament and the pause wiring run in the visionOS simulator without a game. See README.md.
+name: VisionShell
+options:
+  deploymentTarget:
+    visionOS: "27.0"
+targets:
+  VisionShell:
+    type: application
+    platform: visionOS
+    sources:
+      - path: Sources
+      - path: ../../Sources/Vision/PlayerModel.swift
+      - path: ../../Sources/Vision/EngineBridge.swift
+      - path: ../../Sources/Vision/DmVisionApp.swift
+      - path: ../../Sources/Vision/ModeOrnament.swift
+      - path: ../../Sources/Vision/SettingsView.swift
+      - path: ../../Sources/Vision/CurvedScreen.swift
+      - path: ../../Sources/Vision/curve_geom.c
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: VisionShell
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nxnative.VisionShell
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) VISION_SHELL   # the in-window tray copy the UI test taps (DmVisionApp.swift)
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/Sources/VisionShell-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/../../Sources/Vision
+        CLANG_ENABLE_OBJC_ARC: YES
+        GCC_C_LANGUAGE_STANDARD: gnu11
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+  VisionShellTests:
+    type: bundle.unit-test
+    platform: visionOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: VisionShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nxnative.VisionShellTests
+        SWIFT_VERSION: "5.0"
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/VisionShell.app/VisionShell
+        BUNDLE_LOADER: $(TEST_HOST)
+        HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/../../Sources/Vision   # @testable import reads the app's bridging header
+        GENERATE_INFOPLIST_FILE: YES
+        DEVELOPMENT_TEAM: ""
+  VisionShellUITests:
+    type: bundle.ui-testing
+    platform: visionOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: VisionShell
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nxnative.VisionShellUITests
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: VisionShell
+        GENERATE_INFOPLIST_FILE: YES
+        DEVELOPMENT_TEAM: ""
+schemes:
+  VisionShell:
+    build:
+      targets:
+        VisionShell: all
+        VisionShellTests: [test]
+        VisionShellUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - VisionShellTests
+        - VisionShellUITests

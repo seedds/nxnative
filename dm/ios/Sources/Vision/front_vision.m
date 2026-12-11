@@ -1,5 +1,5 @@
-// visionOS front (front.h): one system glass window, the game's picture filling it, aspect locked. Curvature is a RealityKit mesh fed by a present-thread copy (present_mirror.h);
-// dimming is a mixed immersive space. Neither opens until Play, so the settings screen stays in the room the person left it in. This file is the visionOS target only.
+// visionOS front (front.h): the game's picture fills the Play window, aspect locked (DmVisionApp.swift). Curvature is a RealityKit mesh inside that window fed by a
+// present-thread copy (present_mirror.h, CurvedScreen.swift); dimming is the windows' surroundings effect. This file is the visionOS target only.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <Photos/Photos.h>
@@ -48,7 +48,7 @@ const char *front_ios_device_check(void);
 bool front_ios_hud_enabled_from_saved_choice(void);
 bool dm_show_launcher(void *view_controller, void (*done)(void));
 void dm_prewarm_upload_schedule(void);
-extern void vision_present_mirror(void *texture);   // DmVisionApp.swift
+extern void vision_present_mirror(void *texture);   // EngineBridge.swift
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
 
 int dm_thermal_now(void);
@@ -112,7 +112,7 @@ static CGFloat vision_point_scale(UITraitCollection *traits) {
     return scale >= 1 ? scale : 1;
 }
 static void vision_cache_pixels_of(UIView *v) {
-    if (g_drawable_locked || !v) return;   // Play froze the size the guest was told. The later control bar is not a new panel.
+    if (g_drawable_locked || !v) return;   // Play froze the size the guest was told. A later window resize does not change it.
     CGFloat scale = vision_point_scale(v.traitCollection);
     int w = (int)llround(v.bounds.size.width * scale), h = (int)llround(v.bounds.size.height * scale);
     if (w < 2 || h < 2) return;
@@ -270,7 +270,7 @@ static UILabel *g_fps;
     if (!dm_show_launcher((__bridge void *)self, launcher_done)) [self startGame];
     [self notifyAsk];
 }
-// The Metal view is made only after the launcher's switches. The drawable is locked from this full window, then Swift hears dm.vision.play and may shrink the glass to a control bar.
+// The Metal view is made only after the launcher's switches. The drawable is locked from the window, then Swift hears dm.vision.play and shows the ornament.
 - (void)startGame {
     if (g_game) return;
     [self displayLinkStart];
@@ -307,7 +307,7 @@ static UILabel *g_fps;
     const char *fps = getenv("DM_SHOW_FPS");
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
     [self.view layoutIfNeeded];
-    vision_lock_drawable();   // before the play note, so a saved curve shrinks the window only after this size is frozen
+    vision_lock_drawable();   // before the play note, so the guest's resolution is the window's at start, whatever the window does later
     pads_changed(nil);
     vision_note(@"dm.vision.play", nil);
     UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -1063,7 +1063,7 @@ void vision_picture_hidden(int hidden) {
     if (!g_game) return;
     g_game.alpha = hidden ? 0 : 1;
     g_game.userInteractionEnabled = !hidden;
-    // The glass plate stays. A black fill would leave a solid slab once the picture moves onto the mesh; clear shows the system glass of the control bar.
+    // Clear while curved: the mesh is drawn in front of this view, and a black fill would show as a slab behind its edges.
     if (g_host) g_host.view.backgroundColor = hidden ? UIColor.clearColor : UIColor.blackColor;
     if (hidden) { dm_touch_set(NULL, 0); for (int i = 0; i < 16; i++) g_fingers[i] = nil; }
 }

@@ -684,6 +684,20 @@ open "<NSP parent folder>/NxNative.xcworkspace"
 
 The window, the curve, dimming and the controls are described in [Vision Pro](playing.md#vision-pro). This repository does not sign the IPA or install it on a headset, and no headset run is part of the pack.
 
+The visionOS front is `dm/ios/Sources/Vision`:
+
+| File | Role |
+|---|---|
+| `DmVisionApp.swift` | The app: `Window("play")` with the game and its leading ornament, `Window("settings")` placed in front of it. No immersive space. |
+| `PlayerModel.swift` | The one `@Observable` model the App owns: the mode (Play or Settings), the pause, and the settings (dimming, curved screen, curvature), saved in `UserDefaults`. The mode follows the Settings window: its `onAppear` is Settings and its `onDisappear` (Run, the tray's Play, the window's close button) is Play. The guest clock is parked once on the way in and released once on the way out (`vision_settings_pause`, `DM_CLOCK_VISION_UI`). |
+| `ModeOrnament.swift` | Play and Settings, always tappable. The gaze expansion is a system hover effect (a `HoverEffectGroup` with a clip and an opacity effect): visionOS does not tell apps where people look, so no view state depends on hover. With the curve on, the tray moves out from the window edge by about 0.6 of the curve's edge depth, because the screen's forward edge would otherwise cover it. |
+| `SettingsView.swift` | Dimming, the curved screen, curvature and Run. |
+| `CurvedScreen.swift` | A RealityKit mesh inside the Play window (`RealityView`, at most 360 points of depth in front of the window plane), shaped by `curve_geom.c` and textured with each presented frame (`VisionMirror`). Touches on it go through the same hit test. Each mirrored frame holds its drawable and queue until the GPU finishes, so turning the curve off mid-frame is safe. 8-bit frames go into an sRGB queue, so the colours match the flat view. |
+| `EngineBridge.swift` | The Swift side of `vision_front.h`: the engine calls, the notifications `front_vision.m` posts, the game's view controller and the present-thread frame copy. |
+| `front_vision.m` | The engine side, the visionOS counterpart of `front_ios.m`: the launcher, the Metal view, input, audio and focus. |
+
+`dm/ios/tests/vision` builds those Swift files with a stub engine in place of `front_vision.m` and runs unit tests and an XCUITest in the visionOS simulator ([its README](../dm/ios/tests/vision/README.md)). The game itself does not run in the simulator. `python3 -m unittest dm/ios/tests/test_curve_geom.py` checks the curve on the Mac.
+
 Each game has its own generated project at `<NSP folder>/<title ID>_build/xcode/DmIOS.xcodeproj`. Its **Copy game resources** target phase (`dm/ios/tools/stage_resources.sh`) runs before code signing: it syncs the RomFS, the iOS shader libraries and the add-on content named in the project's `Gen/resources.env` to `DmIOS.app/romfs.img`, `DmIOS.app/msl/<b-chain, vk or gl>` and `DmIOS.app/aoc`. The rewritten game code is embedded by `Gen/embed.S` at link time. No keys are copied to the device. The project links `Sources`, `tools` and the host sources to the checkout it was prepared from (relinked on each preparation), so code edits apply to every prepared game. The prepared shaders do not follow a chain change: when the profile's `dmsh_chain.h` names another chain than the prepared shader folder (after a pull, or `dmsh_chain.py --header`), the phase stops and asks to prepare the game again.
 
 The project asks for the Increased Memory Limit capability (`Gen/DmIOS.entitlements`; without it iOS closes the bigger games, see the README). `DM_ENTITLEMENTS=<plist>` when preparing uses another entitlements file, and an empty `DM_ENTITLEMENTS=` none, for an account that cannot provision it. For both a prepared project and an unsigned IPA, a relative plist path is resolved from the directory where `build_ipa.sh` is invoked.

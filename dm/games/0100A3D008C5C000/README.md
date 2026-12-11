@@ -12,6 +12,8 @@ supplied version and derives a profile for an unregistered update. A verified
 copy of 4.0.0 is available on S790 (see [Files and builds](#files-and-builds)).
 [Pokémon Violet](../01008F6008C5E000/README.md) is its twin: the same `sdk`
 and `subsdk0` builds and the same shader tables, with a `main` of its own.
+The native Switch 2 Edition NUP (`0400A3D008C5C000`) uses the
+[NVN2 profile](../0400A3D008C5C000/README.md).
 
 ## Frame rate
 

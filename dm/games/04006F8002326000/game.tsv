@@ -1,0 +1,36 @@
+# Animal Crossing: New Horizons – Nintendo Switch 2 Edition (Switch 2 program, 3.0.3 = v2228224).
+# Nintendo EPD's engine (code name Park) on SDK 20.5.4 built for the Switch 2 (Ounce), NVN2. Modules main, subsdk0 (NintendoSDK_movie) and sdk.
+# The Switch 2 mode is the upgrade add-on, index 900 (01006F8002327384, mounted as aocup); it has no files. Happy Home Paradise is index 1000 (DLC01).
+
+# ---- Identity ----
+title_id	04006F8002326000
+program_id	04006F8002326000
+
+# ---- App ----
+name	Animal Crossing: New Horizons – Nintendo Switch 2 Edition
+ipa	AnimalCrossingNewHorizonsNintendoSwitch2Edition.ipa
+app_category	public.app-category.simulation-games
+
+# ---- Versions ----
+build	v0	3.0.3	main=66053ddda16a4631bbdbda7286ba7d72	subsdk0=1ce57a8876cd4ca914e029ac1f9a5c99	sdk=cbf9c083bcbd54d99e044f519a6b16a7
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Movie/OpeningMovie.webm
+zip_store	.barslistpack:.bwav:.corr:.dicl:.pack:.srsizetable:.szs:.ux:.vtam:.webm:.xtx:.zs:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the Switch 2's 9 GB pool
+app_pool	0x240000000
+# the NPDM declares no system resource: nninitStartup sets a heap
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Model/=model /BDLI/=bdli /Sound/=sound /Layout/=layout /EventFlow/=eventflow /Param/=param /Swkbd/=swkbd /Bcsv/=bcsv /Stage/=stage /Message/=message /AnimationSequence/=animationsequenc /AnimationInfo/=animationinfo /System/=system /Rumble/=rumble /VTrigLib/=vtriglib /VTrigDict/=vtrigdict /Font/=font /Videogame/=videogame /Effect/=effect /Shader/=shader /ELink2/=elink2 /Env/=env /Movie/=movie /Pack/=pack
+shader_note	Animal Crossing: New Horizons – Nintendo Switch 2 Edition shaders

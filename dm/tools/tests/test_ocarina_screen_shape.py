@@ -142,7 +142,21 @@ class UltrawidePanes(Arm64ScreenShape):
                 (False, b'MenuBG_00', 5, 3840, 2160, 3840),
                 (True, b'MenuBG_00', 5, 3840, 2160, 5040),
                 (True, b'TitleMenuBG_00', 1, 3840, 2160, 5040),
+                (False, b'MessageLog_01', 1, 3840, 2160, 3840),
+                (True, b'MessageLog_01', 1, 3840, 2160, 5040),
+                (True, b'MessageLog_01', 5, 3840, 2160, 5040),
+                (True, b'MessageLog_01', 4, 3840, 2160, 3840),  # text scissor
+                (True, b'MessageLog_01', 0, 3840, 2160, 3840),  # text list
                 (True, b'ShortCutBG_00', 5, 3840, 2160, 5040),
+                (True, b'SystemBG_00', 5, 3840, 2160, 5040),
+                (True, b'SystemBG_00', 1, 3840, 2160, 5040),
+                (True, b'GameOver_00', 5, 3840, 2160, 5040),
+                (True, b'GameOver_00', 5, 3140, 614, 3140),
+                (True, b'StaffRoll_00', 5, 3840, 2160, 5040),
+                (True, b'StaffRollEnd_00', 1, 3840, 2160, 5040),
+                (True, b'ChallengeMenu_01', 1, 4080, 2160, 5355),
+                (True, b'MiniGameFinish_00', 1, 3840, 480, 5040),
+                (True, b'MessageDialog_00', 1, 3840, 1200, 5040),
                 (True, b'EventFade_00', 1, 3840, 2160, 5040),
                 (True, b'MenuOverlay_00', 1, 3840, 658, 5040),
                 (True, b'SystemOverlay_00', 1, 3840, 200, 5040),
@@ -157,6 +171,19 @@ class UltrawidePanes(Arm64ScreenShape):
                 self.u.reg_write(self.arm.UC_ARM64_REG_S2, struct.unpack('<I', struct.pack('<f', width))[0])
                 self.u.emu_start(site, site + 4, count=256)
                 self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x58, 8)), (expected, height))
+
+        self.u.mem_write(name, b'MapMenu_00\0')
+        self.u.mem_write(rec + 0x2c, struct.pack('<2f4xI', 1200, 2160, 1 << 7))
+        self.u.reg_write(self.arm.UC_ARM64_REG_S0, struct.unpack('<I', struct.pack('<f', 2160))[0])
+        self.u.reg_write(self.arm.UC_ARM64_REG_S2, struct.unpack('<I', struct.pack('<f', 1200))[0])
+        for active, x, expected in ((False, -2040, -2040), (True, -2040, -2640), (True, 2040, 2640), (True, 0, 0)):
+            with self.subTest(active=active, x=x):
+                self.u.mem_write(self.state + 0xa0, struct.pack('<I', 2520 if active else 0))
+                self.u.mem_write(pane + 0x6c, struct.pack('<2f', x, 17))
+                self.u.emu_start(site, site + 4, count=256)
+                self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x58, 8)), (1200, 2160))
+                self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x6c, 8)), (expected, 17))
+
 
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')

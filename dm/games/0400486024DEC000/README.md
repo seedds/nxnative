@@ -39,6 +39,10 @@ The dungeon-minimap, full-screen capture, quick-item, loading-icon and Options-b
 
 On Mac, choose **Ultrawide (21:9)** under **Picture shape** (or set `DM_SCREEN_ASPECT=21:9`). This requires a rewritten v131072 build with `SCREEN_ASPECT_WIDE`. The display grows from 2560×1440 to 3360×1440, showing more of the 3D world to either side without changing the vertical field of view. The HUD stays centred at its original scale. The quick-item selector, transitions, and the title, pause and map menus' backgrounds fill the wider frame without stretching the UI. The title loop (`Dm_Title_0005.webm`) fills by cutting an equal amount from its top and bottom; the opening and other movies keep the original 16:9 picture.
 
+The Conversation Log widens its blurred scene capture and backdrop to the screen edges. The dialogue text, choices and scroll area keep their original size.
+
+The world map's left and right vignettes follow the wider frame edges, with the map art and icons in their original coordinates. System confirmation dialogs use their own Layout2 capture, blur, noise and shade. The 21:9 hook widens those panes together, keeping the dialog controls centred. Verified on Mac at 3360×1440 in the world map and Return to Title confirmation. The full-screen capture and fade panes in Game Over and the credits, the challenge-menu masks, and the dialogue and minigame fades use the same width handling. Those additional layouts were checked in the v131072 resources and the ARM64 hook tests.
+
 ## Files
 
 One [NUP container](../../../docs/development.md#the-packing-script-in-detail) of 25.6 GB: `scripts/pack_nup.py` unpacks it to `extract/v131072/`. The RomFS keeps most files as zstd with dictionaries from `Pack/ZsDic.pack.zs`. The movies are AV1.

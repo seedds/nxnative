@@ -515,6 +515,14 @@ def _ultrawide_panes():
         ('EventFade_00',    (1,),   ((3840, 2160),)),
         ('TitleMenuBG_00',  (1, 5), ((3840, 2160),)),
         ('MenuBG_00',       (1, 5), ((3840, 2160),)),
+        ('SystemBG_00',     (1, 5), ((3840, 2160),)),
+        ('GameOver_00',     (1, 5), ((3840, 2160),)),
+        ('StaffRoll_00',    (1, 5), ((3840, 2160),)),
+        ('StaffRollEnd_00', (1, 5), ((3840, 2160),)),
+        ('MessageDialog_00', (1,), ((3840, 1200),)),
+        ('MiniGameFinish_00', (1,), ((3840, 480),)),
+        ('ChallengeMenu_01', (1,), ((3840, 2160), (4080, 2160))),
+        ('MessageLog_01',   (1, 5), ((3840, 2160),)),  # capture, blurred backdrop and noise; not the text scissor
         ('MenuOverlay_00',  (1,),   ((3840, 658),)),
         ('SystemOverlay_00', (1,),  ((3840, 40), (3840, 100), (3840, 200))),
         ('PlusMenu_00',     (1,),   ((3840, 2160), (3840, 800))),
@@ -525,7 +533,12 @@ def _ultrawide_panes():
     # resource and x28 the pane record. x8..x10, x16/x17, s1 and nzcv are free.
     s.load(0x1c000001, 0x45700000)  # ldr s1,3840.0
     s.emit(0x1e212040)  # fcmp s2,s1
-    s.branch('end', 0x54000003)  # b.lo
+    s.branch('layout', 0x54000002)  # b.hs
+    s.emit(0xf842c38a)  # ldur x10,[x28,#0x2c] (authored width and height)
+    s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', 1200, 2160)))
+    s.emit(0xeb11015f)  # cmp x10,x17
+    s.branch('end', 0x54000001)  # b.ne
+    s.label('layout')
     s.emit(0xf9400f68, 0x5293b8a9, 0x72b02389, 0x5280326a, 0x72a0200a)  # UIL name; FNV-1a offset and prime
     s.label('hash')
     s.emit(0x38401511)  # ldrb w17,[x8],#1
@@ -548,6 +561,10 @@ def _ultrawide_panes():
         s.emit(0x7100011f | classes[-1] << 10)
         s.branch(next_rule, 0x54000001)
         s.label(f'sizes {i}')
+        if layout == 'MapMenu_00':
+            s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', 1200, 2160)))
+            s.emit(0xeb11015f)
+            s.branch('vignette', 0x54000000)
         for w, h in sizes:
             s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', w, h)))  # ldr x17,{width,height}
             s.emit(0xeb11015f)  # cmp x10,x17
@@ -556,6 +573,15 @@ def _ultrawide_panes():
     s.branch('end')
     s.label('widen')
     s.emit(0xbd40b601, 0x1e210842)  # s2 *= state +0xb4 (width scale)
+    s.branch('end')
+    s.label('vignette')
+    # Move the two edge gradients out by half the added canvas width (600 authored units).
+    s.emit(0xb9406e68, 0x1200790a)  # ldr w8,[x19,#0x6c]; and w10,w8,#0x7fffffff
+    s.load(0x18000011, struct.unpack('<I', struct.pack('<f', 2040))[0])
+    s.emit(0x6b11015f)
+    s.branch('end', 0x54000001)
+    s.load(0x18000011, struct.unpack('<I', struct.pack('<f', 2640))[0])
+    s.emit(0x33007a28, 0xb9006e68)  # replace the magnitude, then store translation X
     s.label('end')
     return s.finish()
 

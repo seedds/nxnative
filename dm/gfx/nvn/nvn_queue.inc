@@ -340,7 +340,7 @@ static inline void nq_bytes(nq_node *n, const void *bytes, size_t length) {
 }
 // Ops that need special handling in nq_record_one (control-flow rejection, wait/fence node cuts, event signals, AS descriptor snapshots, or CAP_K_PROG/CAP_K_TEX object snapshotting in cap_rec_fields).
 // All other canonical ops carry no snapshotted objects and can be copied in bulk during nq_flatten.
-_Static_assert(OP_COUNT_ == 65, "nvn_queue.inc: update NQ_SPECIAL_MASK for new ops");
+_Static_assert(OP_COUNT_ == 66, "nvn_queue.inc: update NQ_SPECIAL_MASK for new ops");
 static const uint64_t NQ_SPECIAL_MASK =
     (1ull << OP_END) | (1ull << OP_JUMP) | (1ull << OP_CALL) |
     (1ull << OP_WAIT_EVENT) | (1ull << OP_WAIT_SYNC) | (1ull << OP_FENCE_SYNC) |
@@ -350,7 +350,7 @@ static const uint64_t NQ_SPECIAL_MASK =
     (1ull << OP_COPY_B2T) | (1ull << OP_COPY_T2B) | (1ull << OP_COPY_T2T) |
     (1ull << OP_CLEAR_TEX) | (1ull << OP_DLSS);
 static inline int nq_is_plain_op(uint32_t op) {
-    return op < 64 ? !((NQ_SPECIAL_MASK >> op) & 1u) : (op == OP_DEPTH_BOUNDS);
+    return op < 64 ? !((NQ_SPECIAL_MASK >> op) & 1u) : (op == OP_DEPTH_BOUNDS || op == OP_REPORT_VALUE);
 }
 static void nq_signal_add(nq_node *n,nq_signal s) {
     if(!(n->signal_count&(n->signal_count-1))) { n->signals=realloc(n->signals,(n->signal_count?2*n->signal_count:1)*sizeof *n->signals); if(!n->signals) die("queue signals allocation failed"); } // NOLINT(bugprone-suspicious-realloc-usage): allocation failure aborts

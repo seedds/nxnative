@@ -2484,6 +2484,7 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
 // For visibility (kind 3), vis holds the slot list, or v = 1 marks a single buffer in vis and slot index in type. seg records the segment at encoding (sub_cut).
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
 static uint32_t g_seg;   // Index of the segment being encoded in this submission (0 until the first sub_cut)
+static int g_seg_work;   // Whether any GPU encoder has opened in the current segment (g_seg)
 static uint64_t g_cbgen; static int gsb_held(const void *mem, uint64_t size);   // main command buffers committed; whether storage overlaps what the one being encoded writes on the GPU (gsb_store)
 static int g_nrtmd, g_rtmd_flushing; static void rt_mirror_drain(void);
 static int rtmd_hits_range(uint64_t lo, uint64_t hi);
@@ -2575,18 +2576,19 @@ static void rc_query_operand(rc_report *r) {
     if (r->opaque_later) { r->known=0; r->opaque_later=0; }
     if (r->opaque_unreliable) r->unreliable=1;
 }
-static void rc_note(uint64_t addr, int kind) {
+static void rc_note_val(uint64_t addr, int kind, uint64_t val) {
     rc_report *r=rc_ensure(addr);
     r->conservative=kind==3;   // counter kinds the host does not implement; a samples-passed result is read once it has landed (rc_value)
     // A condition compares adjacent 16-byte records. Either operand can be the
     // query; track its unreported neighbor before later explicit buffer writers.
     // Existing entries keep their own report type, pending fence and known bytes.
     if (kind==2) { rc_query_operand(r); if (addr>=16) rc_query_operand(rc_ensure(addr-16)); rc_query_operand(rc_ensure(addr+16)); }
-    // Only timestamp and samples-passed reports have implemented counter values.
+    // Only timestamp, report-value, and samples-passed reports have implemented counter values.
     // Other counter kinds retain the conservative fallback after their placeholder lands.
-    r->value=0; r->known=kind==1 ? 255 : 0; r->readable=kind!=3;
+    r->value=val; r->known=kind==1 ? 255 : 0; r->readable=kind!=3;
     r->reported=r->report_dirty=1; r->report_fence=0; r->unreliable=r->opaque_unreliable=r->opaque_later=0; rc_touch(r);
 }
+static void rc_note(uint64_t addr, int kind) { rc_note_val(addr, kind, 0); }
 static int rc_gpu_unknown(rc_report *r, uint64_t done) {
     if (!r->gpu_domain || r->gpu_epoch==g_rc_gpu_epoch) return 0;
     // An unbounded shader writer may race a CPU-landed query. A fresh report or
@@ -2959,7 +2961,7 @@ static _Atomic int g_wt_pending;
 static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
 void mtl_sub_begin(void) {
-    mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+    mtl_init(); g_sub_serial++; g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
     treg_sparse_notes();   // the mappings made before this submission
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
@@ -3158,6 +3160,7 @@ static void gp_periodic_finish(void) {   // on the submit thread, before the nex
 }
 static id<MTL4CounterHeap> g_ts_heap; static int g_ts_pend = -1;   // ts_on; pend: the boundary the next encoder writes (ts_stamp)
 static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right after an encoder of the main command buffer is made
+    g_seg_work = 1;
     if (g_ts_pend >= 0) { NSUInteger slot = (NSUInteger)g_ts_pend; g_ts_pend = -1;
         if (kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g_ts_heap atIndex:slot];
         else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_ts_heap atIndex:slot]; }
@@ -4614,7 +4617,15 @@ static void vis_take(void) {
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { nvn_shadow_arm((uint64_t)(uintptr_t)val, 4); post((post_op){1, val, mode, v, 0, 0, NULL}); }
 static void ts_clk(void);
-void mtl_sub_counter(uint64_t addr, uint32_t type) { nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr); post((post_op){2, NULL, 0, 0, addr, type, NULL, g_seg}); ts_clk(); }
+static void mtl_sub_counter_val(uint64_t addr, uint32_t type, uint32_t v) {
+    // A bottom-of-pipe timestamp/value report recorded before any GPU work in the current
+    // segment executes at that segment's start boundary (b[g_seg] / c0), not its end.
+    uint32_t ts_type = (!g_seg_work && type == NVN_COUNTER_TYPE_TIMESTAMP) ? NVN_COUNTER_TYPE_TIMESTAMP_TOP : type;
+    nvn_shadow_arm(addr, 16); sbw_note(addr, 16, SBW_REPORT); hw_note(addr);
+    post((post_op){2, NULL, 0, v, addr, ts_type, NULL, g_seg}); ts_clk();
+}
+void mtl_sub_counter(uint64_t addr, uint32_t type) { mtl_sub_counter_val(addr, type, 0); }
+void mtl_sub_report_value(uint64_t addr, uint32_t v) { mtl_sub_counter_val(addr, NVN_COUNTER_TYPE_TIMESTAMP, v); }
 void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_report, sizeof g_cnt_report); memcpy(rst, g_cnt_reset, sizeof g_cnt_reset); }
 
 // Counter timestamps (NVN's raw unit: 614.4 MHz, ns on NVN2, nvn_timestamp.h) are taken from the guest clock (hle_os.c guest_ns, the same epoch as svc GetSystemTick / cntpct, whose ticks are 19.2 MHz, 31.25 MHz on the Switch 2: guest_ticks).
@@ -4990,7 +5001,7 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
             }
             if (ops[i].mode == VIS_REPORT) post_counter_publish(ops[i].addr, g_vis_acc, gpu_ticks());
         }
-        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off); post_counter_publish(ops[i].addr, 0, t); }   // a timestamp report's counter field is 0, as on the GPU (see rc_value)
+        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off); post_counter_publish(ops[i].addr, (uint64_t)ops[i].v, t); }   // counter field is 0 for timestamp reports, (uint64_t)v for ReportValue (see rc_value)
     }
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.
@@ -27008,7 +27019,7 @@ static int lc_keeps(uint32_t op) {
         case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE:
         case OP_TF_BIND: case OP_TF_STATE: case OP_RAST_DISCARD: case OP_PRIM_RESTART: case OP_BARRIER: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_RENDER_COND:
         case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF: return 1;
-        case OP_RESET_COUNTER: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_DISPATCH: case OP_COPY_T2T:
+        case OP_RESET_COUNTER: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_DISPATCH: case OP_COPY_T2T:
             return lc_sel_on();
         default: return 0;
     }
@@ -30704,7 +30715,7 @@ static void sub_cut_(int force) {
     int lim = cut_busy_limit();
     int can_hold = !force && lim > 0 && !g_cut_copy && (!seg_ts() || ts_on());
     if (can_hold && (!rec_on() || !rx_merge_on()) && rx_inflight() >= (uint64_t)lim) {
-        if (ts_on()) { ts_boundary(); g_seg++; }
+        if (ts_on()) { ts_boundary(); g_seg++; g_seg_work = 0; }
         g_cut_draw0 = g_stat_draw; return; }
     if (g_tf_enc) tf_pass_end();
     if (g_nrtmd) rt_mirror_drain();
@@ -30714,7 +30725,7 @@ static void sub_cut_(int force) {
     g_cut_copy = 0;
     cb_seal();   // before the segment's state list is taken
     uint64_t f = atomic_load(&g_cur_frame); gpu_tag_begin(f);
-    uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
+    uint32_t k = g_seg++; g_seg_work = 0; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
     if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); if (!g_sclk) MDIE("segment clock allocation failed"); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); if (k < SEG_CLK_N) sc->cm[sc->ncm++] = (uint16_t)k; }   // this command buffer ends with segment k (seg_idle_before, sub_place)
     cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1; cbs_fly_put(cbs_fence, cbs);
     DmCommitFB *o = [DmCommitFB new]; o->gpu_tag = f + 1;
@@ -31153,7 +31164,7 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
                 break;
             }
             case OP_BARRIER:
-            case OP_REPORT_COUNTER: case OP_RESET_COUNTER:
+            case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER:
             case OP_SIGNAL_EVENT: case OP_FENCE_SYNC: case OP_RENDER_COND:
             case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE:
             case OP_TF_BIND: case OP_BIND_AS: case OP_BEGIN: break;
@@ -31224,6 +31235,11 @@ void mtl_exec(const uint8_t *p) {
                         if (g_enc && !g_enc_has_vis) { PD("M %llu occlusion query counting starts at a report: render pass split here", g_stat_pass); rp_end(); } }
                     nvn_shadow_arm(ad, 16); hw_note(ad); vis_post(VIS_REPORT, ad); vis_need_scan(p + h.size); }   // written at completion, as a counter report
                 else mtl_sub_counter(ad, (uint32_t)t);
+                break; }
+            case OP_REPORT_VALUE: { const p_report_value *rv = a;
+                PD("Q report_value value=%u cmd=%p dst=%#llx", rv->value, p, (unsigned long long)rv->addr);
+                rc_note_val(rv->addr, 1, (uint64_t)rv->value);
+                mtl_sub_report_value(rv->addr, rv->value);
                 break; }
             case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
                 if (rc->mode >= 2) { g_rc_skip = rc->mode == 3; PD("E %llu render enable %d", g_stat_pass, rc->mode == 2); }

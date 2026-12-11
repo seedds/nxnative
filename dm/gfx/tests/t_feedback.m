@@ -1052,6 +1052,33 @@ static void cut_boundary_case(void) {
     CHECK(r0[1] && r1[1] > r0[1], "encode thread: two reports across a segment boundary read two times");
 }
 
+// ReportValue writes a 16-byte NVNcounterData { (uint64_t)value, timestamp } (matching NVN sdk's
+// SET_REPORT_SEMAPHORE_D = 0x0000f002). A pre-work report before the first encoder takes the
+// segment-start boundary, so bracketing GPU work in an uncut submission measures non-zero GPU
+// time, while an empty submission reads zero elapsed time.
+static void report_value_bracket_case(void) {
+    tex_t colour; target(&colour, 99815);
+    id<MTLBuffer> rep = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; res_add(rep);
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
+    mtl_sub_report_value((uint64_t)rep.contents, 0);
+    clear(MTLClearColorMake(0.25, 0.5, 0.75, 1)); rp_end();
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 0x10);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "report_value bracket submission completed");
+    uint64_t r0[2], r1[2]; memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 0 && r1[0] == 0x10, "ReportValue writes zero-extended 64-bit value (clearing upper 32 bits)");
+    CHECK(r0[1] && r1[1] > r0[1], "ReportValue before and after GPU work in one uncut submission reads start and end timestamps");
+
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    mtl_sub_report_value((uint64_t)rep.contents, 1);
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 2);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "empty report_value submission completed");
+    memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 1 && r1[0] == 2 && r0[1] && r1[1] == r0[1], "ReportValue pair with no GPU work in between reads equal timestamps");
+}
+
 // With Metal encoding on its own thread, submissions that reach it while the GPU still runs an earlier command buffer are held and go to the queue in one commit call (nvn_rec.h,
 // held submissions): their notes and signals follow it, and each one's reports still read its own part of the GPU time. Anything else for the queue recorded inside a later
 // submission (an upload batch, here a queue block) goes after the held ones and before that submission's own command buffer, as when each was committed on its own: the first
@@ -1838,6 +1865,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     reuse_tables_case();
     pool_depth_snapshot_case();
     cut_boundary_case();
+    report_value_bracket_case();
     merge_case();
     pass_split_queued_case();
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);

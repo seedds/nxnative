@@ -109,12 +109,17 @@ int main(void) {
     uint32_t sh_word = 0; memcpy(&sh_word, vbase + 2 * pg, 4);
     CHECK("GPU write at offset 0 survived next CPU sync", sh_word == 0xDEADBEEFu);
     CHECK("concurrent CPU write at offset 256 synced to shadow", vbase[2 * pg + 256] == 0x99);
-    // Event signal (ReportValue) into shadowed virtual address writes back to physical memory
+    // Event signal into shadowed virtual address writes back 4 bytes to physical memory
     mtl_sub_event((volatile uint32_t *)(vbase + 2 * pg + 512), NVN_EVENT_SIGNAL_MODE_WRITE, 0x12345678u);
+    // ReportValue into shadowed virtual address writes back 16-byte NVNcounterData { value, timestamp }
+    memset(p1_mem + 528, 0xff, 16);
+    mtl_sub_report_value((uint64_t)(uintptr_t)(vbase + 2 * pg + 528), 0x89abcdefu);
     uint64_t f2 = mtl_sub_commit();
     CHECK("event submission completed", mtl_wait(f2, 5000000000ull));
     uint32_t ev_word = 0; memcpy(&ev_word, p1_mem + 512, 4);
     CHECK("event writeback reached physical page", ev_word == 0x12345678u);
+    uint64_t rv_data[2] = {0, 0}; memcpy(rv_data, p1_mem + 528, 16);
+    CHECK("ReportValue 16-byte writeback reached physical page", rv_data[0] == 0x89abcdefull && rv_data[1] != 0);
 
     // A wide writeback starts and ends in partial pages, with an unchanged
     // whole page between them and GPU changes on both sides.

@@ -20,14 +20,14 @@ The first material pass already showed black triangles on the floor, arms and do
 
 ## Rendering
 
-- The game renders at docked 1280×720. Its dynamic resolution stays fixed at `1.00` because its internal GPU timer reads `0.0 ms` (`rs_showResolutionChanges 2` prints `GPU msec: 0.0 resolutionScale: 1.00`). Forcing a scale above 1.0 (`rs_enable 1`, `rs_forceFractionX`, `rs_forceFractionY`) does not raise the 1280×720 render size.
+- The game renders at docked 1280×720. Its internal GPU timer (`nvnCommandBufferReportValue`) previously read `0.0 ms`, leaving dynamic resolution inactive; with the general [`nvnCommandBufferReportValue` counter-report fix](../../../docs/reference/frame-rate.md#nvncommandbufferreportvalue-writes-16-byte-counter-reports-and-pre-work-timestamps), `rs_showResolutionChanges 2` reports live GPU time in the opening room on an Apple M6 Mac mini (median `6.10 ms`, matching host `GPU p50 6.17–6.31 ms`, 0 red lines). Dynamic resolution holds `1.00` at the game's default `rs_dropMilliseconds 33.0`, and scales smoothly down and back up (`0.25`–`1.00`) when tested with lowered thresholds (`rs_dropMilliseconds 3.0`, `rs_raiseMilliseconds 2.0`). Forcing a scale above 1.0 (`rs_enable 1`, `rs_forceFractionX`, `rs_forceFractionY`) does not raise the 1280×720 render size.
 - Passing `+set image_anisotropy 16 +set vt_maxAniso 16` with the host's sampler floor (`DM_NVN_ANISO`) off shows no measurable GPU or pixel difference in the stairwell on Mac, so the profile leaves both unset.
 
 ## Mac validation
 
 Update 1.4.1 played through the title screen and first level from a save on a 14-inch MacBook Pro (Apple M2 Pro, macOS 27.2.1): stairwell, landing, door prompt, and imp combat, with 0 red lines at 60.0 fps (p50 `16.65–16.68 ms`, p95 `17.05–17.27 ms`; GPU p50 `10.8–11.0 ms` fullscreen with 2× present upscale and `8.6–8.8 ms` in a 2560×1440 window).
 
-The first-run flow reached the agreement screen. The engine's `+map game/sp/intro/intro` command started the offline campaign on a separate save. The fixed build rendered the opening room at 1280×720 and wrote its first autosave. The live draws logged no missing shaders. The prewarm skipped one manifest entry from an earlier version.
+The normal first-run flow from an empty save (without `+map`) was also verified on the M6 Mac mini: logos → agreement (`A` checkbox, `Down`, `A` `CONTINUE`) → Adjust Brightness → Main Menu → `SELECT CAMPAIGN` (`NEW SLOT`) → `START CAMPAIGN` → difficulty → `The UAC` loading screen (`B`) → opening sarcophagus intro, with 0 red lines. The live draws logged no missing shaders. The prewarm skipped one manifest entry from an earlier version.
 
 On an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2, the standing opening view averaged **30.0 fps** over 300 frame intervals using the stock present interval (median `33.33 ms`, p95 `35.26 ms`; before the store fix, `30.0 fps`, median `33.32 ms`, p95 `33.80 ms`).
 
@@ -48,8 +48,8 @@ On an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2, the standing opening v
 - [id Tech's two-refresh floor in adaptive gameplay](../../../docs/reference/frame-rate.md#id-techs-two-refresh-floor-in-adaptive-gameplay).
 - [id Tech's adaptive game clock runs slow above 30 fps](../../../docs/reference/frame-rate.md#id-techs-adaptive-game-clock-runs-slow-above-30-fps).
 - [Sub-region `nvnTextureWriteTexels` re-upload and residency storms](../../../docs/reference/frame-rate.md#sub-region-nvntexturewritetexels-re-upload-and-residency-storms).
+- [`nvnCommandBufferReportValue` writes 16-byte counter reports and pre-work timestamps](../../../docs/reference/frame-rate.md#nvncommandbufferreportvalue-writes-16-byte-counter-reports-and-pre-work-timestamps).
 
 ## Open
 
-- The game's GPU timer reads `0.0 ms` (cause not yet traced), leaving dynamic resolution inactive.
-- The normal menu-to-campaign path after the agreement, later missions, multiplayer, and iOS remain untested.
+- Later missions, multiplayer, and iOS remain untested.

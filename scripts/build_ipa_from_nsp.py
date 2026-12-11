@@ -1125,6 +1125,32 @@ def build_folder(args, nsp_dir, gid):
     return work / 'programs' / f'{gid}_build' if getattr(args, 'in_programs', None) is not None else work
 
 
+def _path_inside(child, parent):
+    """Whether child resolves to parent or a path inside parent."""
+    if child is None or parent is None: return False
+    try:
+        Path(child).resolve().relative_to(Path(parent).resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _entry_present(path):
+    """Whether path exists on disk, including as a broken symlink."""
+    return path.exists() or path.is_symlink()
+
+
+def cleanable_build_folder(work, *, explicit_work=None, existing=False, prepare_xcode=False, romfs_mode='bundle', raw_input=None, out_ipa=None):
+    """Return work when a front end may safely delete it after the build, else None.
+    Withheld for explicit --work-dir, existing-build inputs, Xcode projects (current or prior), separate RomFS builds
+    (whose RomFS.img must stay for push_romfs.sh), inputs or outputs inside work, and workspaces with CLI Mac play data (<work>/run/)."""
+    if explicit_work is not None or existing or prepare_xcode or romfs_mode == 'separate': return None
+    w = Path(work)
+    if _path_inside(raw_input, w) or _path_inside(out_ipa, w): return None
+    if _entry_present(w / 'run') or _entry_present(w / 'xcode/DmIOS.xcodeproj'): return None
+    return w
+
+
 SCRATCH_PREFIX = 'nxnative-work-'   # task-owned subdirectories created inside a caller-provided WORK root
 
 
@@ -4627,9 +4653,13 @@ def _main(args, cleanup):
         spare_icon = kept_icon(Path(out_ipa), work)
         kept = spare_icon is not None
     icon, stand_in = app_icon(user_icon, spare_icon, game, base)
+    disposable_work = cleanable_build_folder(
+        work, explicit_work=explicit_work, existing=existing, prepare_xcode=prepare_xcode,
+        romfs_mode=romfs_mode, raw_input=raw_input, out_ipa=None if prepare_xcode else out_ipa,
+    )
     if (not mac or mac_pack) and getattr(args, 'in_programs', None) is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
         if stand_in: say(f'no game icon: the app keeps the icon it has ({Path(out_ipa).name})' if kept else f'no game icon: the app takes the fallback icon {spare_icon} (--fallback-icon / FALLBACK_ICON)')
-        say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, icon, work if work_dir(args) is None else None)
+        say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, icon, disposable_work)
     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
     control = languages_control(game, base)
     have = nacp.languages(control)
@@ -4754,7 +4784,7 @@ def _main(args, cleanup):
         if (out_ipa / 'Contents/MacOS/dmhost').is_file():
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
-                build_folder=work if explicit_work is None and not existing else None,
+                build_folder=disposable_work,
                 aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=spare_icon,
                 app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
                 package_version=args.package or PACKAGE, title_id=want, language=lang_in,

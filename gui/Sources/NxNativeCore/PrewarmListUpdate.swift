@@ -20,14 +20,35 @@ public enum PrewarmListUpdate: Equatable, Sendable {
         }
     }
 
-    /// Summary of an already-downloaded community prewarm list beside the game's save, matching `PrewarmManifestUpdate.installedSummary`.
-    public static func installedSummary(for game: GameBundle, envOverrides: [String: String] = [:]) -> String? {
-        let manifestURL: URL
-        if let customSave = envOverrides["DM_SAVE"], !customSave.isEmpty {
-            manifestURL = URL(fileURLWithPath: customSave).deletingLastPathComponent().appendingPathComponent("pso_manifest.tsv.gz")
+    /// Resolves the community prewarm manifest path beside the effective `DM_SAVE`, anchoring relative overrides to `game.applicationSupportURL`.
+    public static func manifestURL(
+        for game: GameBundle,
+        envOverrides: [String: String] = [:],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let rawOverride: String?
+        if let inherited = environment["DM_SAVE"], !inherited.isEmpty {
+            rawOverride = inherited
+        } else if let customSave = envOverrides["DM_SAVE"], !customSave.isEmpty {
+            rawOverride = customSave
         } else {
-            manifestURL = game.prewarmManifestURL
+            rawOverride = nil
         }
+        let saveURL = SaveAndLogInspector.resolveSaveURL(
+            rawOverride: rawOverride,
+            defaultSaveURL: game.saveURL,
+            applicationSupportURL: game.applicationSupportURL
+        )
+        return saveURL.deletingLastPathComponent().appendingPathComponent("pso_manifest.tsv.gz")
+    }
+
+    /// Summary of an already-downloaded community prewarm list beside the game's save, matching `PrewarmManifestUpdate.installedSummary`.
+    public static func installedSummary(
+        for game: GameBundle,
+        envOverrides: [String: String] = [:],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        let manifestURL = manifestURL(for: game, envOverrides: envOverrides, environment: environment)
         guard FileManager.default.fileExists(atPath: manifestURL.path) else { return nil }
         let count = game.preferences.prewarmManifestRows
         return count > 0 ? "Downloaded list active (\(count.formatted()) pipelines)." : "Downloaded prewarm list active."

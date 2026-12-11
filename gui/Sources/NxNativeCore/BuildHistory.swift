@@ -138,17 +138,26 @@ public struct BuildHistory: @unchecked Sendable {
         updateSharedBuildFolder(nil, titleID: tid)
     }
 
-    /// The game's build folder when it can be cleaned: it exists, and it is named as the script names one
-    /// (`<title ID>_build`). A folder given by hand as Work Dir is never deleted from here: it may hold other files.
+    /// The game's build folder when it can be cleaned: it exists, is authorized by the current record
+    /// (falling back to legacy `UserDefaults` only when no shared `last_build.json` exists), and passes
+    /// `BuildFolderCleaner` live-workspace and saved-mode checks.
     public func cleanableBuildFolder(titleID: String) -> URL? {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !tid.isEmpty else { return nil }
-        let path = readSharedBuildFolder(titleID: tid) ?? defaults.string(forKey: Self.folderPrefix + tid)
+        let path: String?
+        switch readSharedBuildFolderRecord(titleID: tid) {
+        case .present(let folder):
+            path = folder
+        case .noRecord:
+            path = defaults.string(forKey: Self.folderPrefix + tid)
+        }
         guard let path, !path.isEmpty else { return nil }
         let url = URL(fileURLWithPath: path)
         var isDir: ObjCBool = false
-        guard BuildFolderCleaner.isBuildFolderName(url.lastPathComponent),
-              FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
+              BuildFolderCleaner.isCleanable(url, savedConfig: load(titleID: tid)) else {
+            return nil
+        }
         return url
     }
 
@@ -166,11 +175,22 @@ public struct BuildHistory: @unchecked Sendable {
         return config
     }
 
+    private enum SharedBuildFolderRecord {
+        case noRecord
+        case present(String?)
+    }
+
     private func writeSharedFile(configData: Data, titleID: String) {
         guard let url = lastBuildURL(titleID: titleID),
               var dict = try? JSONSerialization.jsonObject(with: configData) as? [String: Any] else { return }
-        if let existingFolder = readSharedBuildFolder(titleID: titleID) ?? defaults.string(forKey: Self.folderPrefix + titleID),
-           !existingFolder.isEmpty {
+        let existingFolder: String?
+        switch readSharedBuildFolderRecord(titleID: titleID) {
+        case .present(let folder):
+            existingFolder = folder
+        case .noRecord:
+            existingFolder = defaults.string(forKey: Self.folderPrefix + titleID)
+        }
+        if let existingFolder, !existingFolder.isEmpty {
             dict[Self.buildFolderKey] = existingFolder
         }
         guard let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else { return }
@@ -178,13 +198,16 @@ public struct BuildHistory: @unchecked Sendable {
         try? out.write(to: url, options: .atomic)
     }
 
-    private func readSharedBuildFolder(titleID: String) -> String? {
+    private func readSharedBuildFolderRecord(titleID: String) -> SharedBuildFolderRecord {
         guard let url = lastBuildURL(titleID: titleID),
               let data = try? Data(contentsOf: url),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let folder = dict[Self.buildFolderKey] as? String,
-              !folder.isEmpty else { return nil }
-        return folder
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .noRecord
+        }
+        if let folder = dict[Self.buildFolderKey] as? String, !folder.isEmpty {
+            return .present(folder)
+        }
+        return .present(nil)
     }
 
     private func updateSharedBuildFolder(_ path: String?, titleID: String) {

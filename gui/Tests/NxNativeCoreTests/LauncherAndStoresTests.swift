@@ -260,6 +260,32 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(withNested.map(\.name), ["Deep Game", "Pinned Game", "Root Game"])
     }
 
+    func testGameBundleDiscoveryStopsAtDirectoryBoundaryWhenCancelled() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-discover-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let rootA = tmp.appendingPathComponent("RootA", isDirectory: true)
+        let rootB = tmp.appendingPathComponent("RootB", isDirectory: true)
+        let childA = rootA.appendingPathComponent("Sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: childA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
+
+        var cancelled = false
+        var visited: [String] = []
+        let found = GameBundle.discover(
+            in: [rootA, rootB],
+            maxDepth: 3,
+            onDirectoryVisit: { dir in
+                visited.append(dir.standardizedFileURL.path)
+                cancelled = true
+            },
+            isCancelled: { cancelled }
+        )
+        XCTAssertTrue(found.isEmpty)
+        XCTAssertEqual(visited, [rootA.standardizedFileURL.path])
+    }
+
     func testRepairActionSummariesAndRunner() {
         let metal = RepairAction.downloadMetalToolchain
         XCTAssertTrue(metal.isAutomated)

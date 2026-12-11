@@ -142,6 +142,69 @@ int main(void) { @autoreleasepool {
 
     for (int i = 0; i < 8; i++) { mtl_tex_release(&small[i].t); free(small[i].ref); }
     for (int i = 0; i < 3; i++) { mtl_tex_release(&big[i].t); free(big[i].ref); }
+
+    // Addressed pools below BIG_MIN (e.g. Unity's 16 MiB texture pools): until gmem_map is active (or on a gmem_skip segment), uploads must use temporary source buffers rather than wiring the whole pool.
+    {
+        const size_t SMALL_POOL = 16u << 20;
+        uint8_t *m0 = mmap(NULL, SMALL_POOL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *m1 = mmap(NULL, SMALL_POOL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *m2 = mmap(NULL, SMALL_POOL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m0 == MAP_FAILED || m1 == MAP_FAILED || m2 == MAP_FAILED) abort();
+        pool_t p0 = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = m0, .size = SMALL_POOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        pool_t p1 = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = m1, .size = SMALL_POOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        pool_t p2 = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = m2, .size = SMALL_POOL, .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        mtl_pool_add_flags(m0, SMALL_POOL, p0.flags); nvn_dirty_add_range(m0, SMALL_POOL); mtl_pool_addressed(m0, SMALL_POOL);
+        upl u0[2];
+        for (int i = 0; i < 2; i++) make(&u0[i], m0, &p0, (size_t)i << 20, 256, 128, 600 + i);
+        upload_all(u0, 2, &made, &batches);
+        pthread_mutex_lock(&g_mu);
+        int i0 = pool_held((uintptr_t)m0, SMALL_POOL);
+        int r0 = i0 >= 0 ? g_pools[i0].res : -1;
+        pthread_mutex_unlock(&g_mu);
+        CHECK("addressed <BIG_MIN pool without gmem_map uses temporary upload sources", made == 2);
+        CHECK("addressed <BIG_MIN pool without gmem_map stays non-resident after texture upload", r0 == 0);
+
+        // Once gmem_map is active, an addressed non-skipped pool skips temporary source buffers and wires once.
+        CHECK("gmem_map builds raw memory table", gmem_map() != nil);
+        mtl_pool_add_flags(m1, SMALL_POOL, p1.flags); nvn_dirty_add_range(m1, SMALL_POOL); mtl_pool_addressed(m1, SMALL_POOL);
+        upl u1;
+        make(&u1, m1, &p1, 0, 256, 128, 610);
+        upload_all(&u1, 1, &made, &batches);
+        pthread_mutex_lock(&g_mu);
+        int i1 = pool_held((uintptr_t)m1, SMALL_POOL);
+        int r1 = i1 >= 0 ? g_pools[i1].res : -1;
+        pthread_mutex_unlock(&g_mu);
+        CHECK("addressed <BIG_MIN pool with active gmem_map skips temporary upload source", made == 0);
+        CHECK("addressed <BIG_MIN pool with active gmem_map wires the pool", r1 == 1);
+
+        // A texture-only sparse segment excluded by gmem_map (gmem_skip) still uses temporary upload sources and stays non-resident.
+        mtl_pool_add_flags(m2, SMALL_POOL, p2.flags); nvn_dirty_add_range(m2, SMALL_POOL); mtl_pool_addressed(m2, SMALL_POOL);
+        vtex_add(99001, &p2, (uintptr_t)m2, (uintptr_t)m2 + SMALL_POOL);
+        CHECK("gmem_map rebuild skips texture-only virtual segment", gmem_map() != nil);
+        upl u2;
+        make(&u2, m2, &p2, 0, 256, 128, 620);
+        upload_all(&u2, 1, &made, &batches);
+        pthread_mutex_lock(&g_mu);
+        int i2 = pool_held((uintptr_t)m2, SMALL_POOL);
+        int r2 = i2 >= 0 ? g_pools[i2].res : -1;
+        int s2 = i2 >= 0 ? g_pools[i2].gmem_skip : -1;
+        pthread_mutex_unlock(&g_mu);
+        CHECK("gmem_skip segment uses temporary upload source even with active gmem_map", made == 1);
+        CHECK("gmem_skip segment stays non-resident after texture upload", r2 == 0 && s2 == 1);
+
+        vtex_del(99001);
+        for (int i = 0; i < 2; i++) { mtl_tex_release(&u0[i].t); free(u0[i].ref); }
+        mtl_tex_release(&u1.t); free(u1.ref);
+        mtl_tex_release(&u2.t); free(u2.ref);
+        mtl_drain();
+        mtl_alias_drop_pool(&p0); mtl_alias_drop_pool(&p1); mtl_alias_drop_pool(&p2);
+        nvn_dirty_remove_range(m0); mtl_pool_del(m0);
+        nvn_dirty_remove_range(m1); mtl_pool_del(m1);
+        nvn_dirty_remove_range(m2); mtl_pool_del(m2);
+        mtl_drain();
+        munmap(m0, SMALL_POOL); munmap(m1, SMALL_POOL); munmap(m2, SMALL_POOL);
+    }
+
     mtl_drain(); mtl_alias_drop_pool(&pool); nvn_dirty_remove_range(mem); mtl_pool_del(mem); mtl_drain(); munmap(mem, POOL_SIZE);
     printf("t_upload_src: %d checks, %d failed\n", checks, failed);
     return failed != 0;

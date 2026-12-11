@@ -1298,7 +1298,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | Key and value | Games | Binding | Why |
 |---|---|---|---|
 | `draw_barriers game` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game` → `host`, gap | what NVN specifies: a default for every game after `regress.py check` on the games |
-| `game_args +set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15` | [DOOM](../../dm/games/0100416004C00000/README.md) | `game`, at goal | the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds |
+| `game_args +set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15 +set com_adaptiveTickImmediateMode 1` | [DOOM](../../dm/games/0100416004C00000/README.md) | `game`, at goal | the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds |
 | `game_args --nn_thread_pool_max_size=16` | [Unrailed 2: Back on Track](../../dm/games/01006D00241E6000/README.md) | `game`, at goal | the engine option limits the number of large worker stacks so the game has room in its allocator |
 | `game_args -SwitchVirtualAddressSpaceSize=3584` | [Horizon Chase 2](../../dm/games/0100001019F6E000/README.md) | `game`, at goal | the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout |
 | `game_env DOTNET_GCRegionRange=40000000` | [Unrailed 2: Back on Track](../../dm/games/01006D00241E6000/README.md) | `game`, at goal | measured for the game's regions |

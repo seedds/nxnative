@@ -22,6 +22,8 @@ sys_resource	0x1000000
 # Leave address space for Unity's allocations alongside the SDK allocator.
 stdalloc_cap	0x40000000
 
+fps_target	60
+
 shader_groups	/Data/=data
 shader_note	Another Code: Recollection shaders
 # Unity sets the NVN near plane to zero during startup.

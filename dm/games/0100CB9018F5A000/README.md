@@ -18,12 +18,18 @@ The windowed Mac development host ran through that route in about 4 minutes 20 s
 
 ### Frame rate
 
-Measured on an Apple M4 Pro MacBook Pro with 48 GB of memory, macOS 27.2.1 and Xcode 27.2. The game presented at its native interval of two refreshes, with a 1536×864 crop and a 2560×1440 drawable. Each sample counts displayed frames by their presentation timestamps and excludes screenshot capture.
+The profile defaults to 60 FPS. Another Code sets Unity's `Application.targetFrameRate` to 30 and `QualitySettings.vSyncCount` to 2. The shared rewriter finds both settings through Unity's internal-call registrations. With `fps_target 60`, the host sets the target to 60 and the count to one refresh. The launcher offers 30 and 60 FPS. `DM_FPS_TARGET=0` restores the game's own settings. [Unity frame-rate controls](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
 
-| Scene | Sample | Displayed frames | Average FPS |
+The same windowed development host ran both rates on an M4 Pro MacBook Pro with 48 GB of memory, macOS 27.2.1 and Xcode 27.2. Both runs used a 1536×864 crop and a 2560×1440 drawable with audio and the Metal HUD enabled. The samples count distinct Metal presentation timestamps and exclude screenshot capture.
+
+| Scene | Sample | Native FPS | 60 FPS target |
 |---|---:|---:|---:|
-| Title prompt | 8 s | 240 | 30.0 |
-| Blood Edward Island opening cinematic | 10 s | 284 | 28.4 |
-| Forest path, Ashley standing after the movement tutorial appears | 15 s | 450 | 30.0 |
+| Title prompt | 8 s | 30.0 | 60.0 |
+| Blood Edward Island opening, same camera sequence | 10 s | 29.7–29.9 | 59.9 |
+| Forest path, Ashley standing after the movement tutorial | 15 s | 30.0 | 60.0 |
+
+The forest frame count rose from 450 to 900, and the median display interval fell from 33.33 to 16.67 ms. With Ashley standing in the same spot, a 0.8-second right-stick pan at 70% moved a cliff detail 95 pixels across the 1920×1080 image at the native rate and 97 pixels at 60 FPS. Two matching transitions in the island sequence were 14.40 seconds apart at 30 FPS and 14.42 seconds apart at 60 FPS. An earlier 10-second sample elsewhere in that cinematic averaged 28.4 FPS at the native setting.
+
+The 60 FPS run exited normally with zero red diagnostics. Audio reported 72 underruns in the first 2,000 callbacks and zero in the next 48,000. The native-rate repeat recorded 51 underruns in its first 2,000 callbacks.
 
 Later areas, the second story and iOS gameplay are untested. Final Mac app and iOS IPA builds were skipped.

@@ -1,0 +1,40 @@
+# Assassin's Creed Rogue for Switch, base v0: program 1 of Assassin's Creed The Rebel Collection.
+# See dm/games/README.md for the profile format.
+# Provisional: modules, RomFS marker, memory and shader groups are the survey's readings by
+# dm/games/profile_guess.py; the program booted and presented with them on the Mac.
+
+# ---- Identity ----
+title_id	010044700DEB0001
+program_id	010044700DEB0001
+
+# ---- App ----
+# a program of 010044700DEB0000, packed with it
+program_of	010044700DEB0000
+name	Assassin’s Creed® The Rebel Collection
+ipa	AssassinsCreedTheRebelCollection.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=3def0e36aa8c659218c86f040cba74e0	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+# Rogue's RomFS is the add-on's aoc/1.img; the marker is in that image
+romfs_marker	videos/secretfiles/Cross.bik
+zip_store	.bik:.metallib
+
+# ---- Memory ----
+# Survey values, the same partition as program 0; the Mac boot reported a 3.25 GB heap region with
+# 3.14 GB in use. mem_alias sizes the iPhone's alias region; the Mac's is 64 GB whatever this says.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/videos/=videos
+shader_note	Assassin’s Creed® The Rebel Collection shaders

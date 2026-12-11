@@ -12,6 +12,9 @@
   templates hold NVN control sections (+0x20 its length, 0x880) each followed directly by its code area (length at control +0x704).
 · Version 27 (Assassin's Creed III Remastered): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
   and 0xc0-byte name records. The blocks use the same version 1 u16 chunk sizes with type 0 (LZO1X). Material templates contain complete BNSH files.
+· Block containers have two revisions, both with type 0 LZO1X here: version 1 (u16 chunk sizes) and version 2 (Assassin's Creed Rogue's DataNX*.forge in The Rebel Collection: the same 17-byte
+  header but {u32 raw size, u32 stored size} per chunk). All 29,338 compressed version 2 chunks decoded to their declared sizes over 29,274 blocks in four archives (DataNX, DataNX_Abstergo,
+  DataNX_extra, DataNX_Homestead).
 Used by shader_split.py (forge_jobs, forge_shaders)."""
 import ctypes
 import ctypes.util
@@ -100,12 +103,13 @@ def blocks(d, off, size, what='entry', version=31):
     while (p := d.find(BLOCK, p, end)) >= 0:
         if p + 17 > end: raise ValueError(f'{what}: a block header at {p - off:#x} runs past the entry')
         ver, typ, _, _, n = struct.unpack_from('<HBHHH', d, p + 8)
-        if ver != 1 or typ not in types: raise ValueError(f'{what}: a block at {p - off:#x} of version {ver}, type {typ} (known: version 1, types {sorted(types)})')
-        q = p + 17 + 4 * n
+        if ver not in (1, 2) or typ not in types: raise ValueError(f'{what}: a block at {p - off:#x} of version {ver}, type {typ} (known: versions 1 and 2, types {sorted(types)})')
+        row, step = ('<HH', 4) if ver == 1 else ('<II', 8)   # version 2 (Rogue's DataNX*.forge): 32-bit chunk sizes, same 17-byte header
+        q = p + 17 + step * n
         if q > end: raise ValueError(f'{what}: the chunk table of the block at {p - off:#x} runs past the entry')
         chunks = []
         for i in range(n):
-            raw, stored = struct.unpack_from('<HH', d, p + 17 + 4 * i)
+            raw, stored = struct.unpack_from(row, d, p + 17 + step * i)
             if q + 4 + stored > end: raise ValueError(f'{what}: chunk {i} of the block at {p - off:#x} runs past the entry')
             chunks.append((raw, stored, q + 4)); q += 4 + stored
         out.append((typ, chunks)); p = q

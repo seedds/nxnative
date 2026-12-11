@@ -947,6 +947,7 @@ Each game's notes are in its profile folder, `dm/games/<id>/README.md`: what the
 | `nro_collect.py` | The NRO modules a game registers in its NRRs, found as loose files, among an indexed archive's current files (`data.arc`) or by a scan, written out for the rewriter with `nro.tsv`; online SDKs are listed as refused |
 | `nvn_slots_got.py` | Builds the NVN fetch table and call sites (GOT-indirect loaders) |
 | `loader_census.py` | Which of the functions a name loader fetches (glad's GL loader over `eglGetProcAddress`, NVN's C proc loader) the code really calls: the GOT slots or globals the loader stores, loaded by other code (followed through registers, relocated GOT entries and `csel`, for LÖVE's glad) |
+| `shader_info.py` | What is known about one built shader, in one command: stage, control size, thread group, bindings with kinds and registers, image atomics, driver reads, and lines of its Metal (`--msl`, `--grep`; `--ops` walks each image write back to its texture samples). It reads the profile's `shader_map.tsv` (`--map` for another: a packed Mac app carries it in `Resources/dm`) and the built library, a folder or its `.img` (`--lib`; an app's image, in `PlugIns/ShaderLibraries.bundle`, carries no Metal sources) |
 
 ### IL2CPP method lookup
 

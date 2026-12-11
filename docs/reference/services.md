@@ -461,6 +461,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_mii_sysdata` (host tests): both archives mount from the one stand-in directory, every file the game names reads in that layout, another archive is still "target not found". Switch Sports Resort on the Mac: the mount succeeds at boot, and the menus, table tennis and one-player Avioneta play as before. The crash itself needs two players, which a scripted run cannot be: a player's 11-minute session with the stand-in (2026-11-12), two-player Avioneta among it, did not crash.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md).
 
+### The Switch 2's Mii model archive under the Switch's ID
+
+- **Symptom:** at boot `[RED] fs mount system data MiiResource: the host has no 0400000000000802`; about 7 s later, as the title screen's demo race builds its Mii heads, `[RED] TextureBuilderGetStorageSize unknown format 0` and a guest crash reading address 0x4 (`pc=h_nvnMemoryPoolMap+0`, guest `main+0xcd9b5c`). Mario Kart 8 Deluxe's Switch 2 program (`0400152000022000`), 4.0.1.
+- **Cause:** that program mounts its Mii model data as system data 0400000000000802, the Switch's MiiModel ID with the Switch 2's prefix, where Nintendo Switch Sports Resort mounts 0400000000000849. The host's stand-in answered only 0100000000000802 and 0400000000000849, so the mount was refused. The demo race then set up Mii part textures (after `nn::mii::ParamCharInfoAccessor::GetHairType` / `GetNoseType`, `main+0xcd0718`) with no format and mapped a memory pool the empty resource never made.
+- **Fix:** `sysdata_dir` in `hle_fs.c` serves the same stand-in directory for 0400000000000802 too ([The Switch 2's Mii model archive](#the-switch-2s-mii-model-archive)). A console's own archive in `<DM_SYSTEM_DIR>/sysdata/0400000000000802/` still comes first.
+- **Check:** `t_mii_sysdata` (host tests): 0400000000000802 mounts and its Ounce texture and shape files read in the layout. On the game, the demo race runs and the menus follow, with blank Mii heads.
+- **Found on:** Mario Kart 8 Deluxe's Switch 2 program (`0400152000022000`), 4.0.1.
+
 ### A Mii part the stand-in leaves out
 
 - **Symptom:** a crash in an NVN texture call with a null texture where the game builds or draws a Mii model: `[dm] CRASH sig=11 addr=0xc pc=h_nvnTextureGetFlags+0`, `x0=0`. Nintendo Switch Sports Resort: two-player skate, on leaving the practice zone (a player's session, 2026-11-12, 193 s in), guest backtrace `main+0x49c58 main+0x3fbc9b0 main+0x3fbbb24 main+0x3fbb474`.

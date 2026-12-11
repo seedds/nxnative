@@ -26,7 +26,7 @@ typedef struct { uint16_t mtl; uint8_t kind, noalpha, rb; } ent;   // kind: 1 ex
 #define SXR(m) {m, 2, 1, 1}
 #define SV(m) {m, 2, 0, 2}    // substitute, components reversed
 
-static const ent T[0x9D] = {
+static const ent T[0xA3] = {
     [0x01] = E(R8Unorm), E(R8Snorm), E(R8Uint), E(R8Sint),
     [0x05] = E(R16Float), E(R16Unorm), E(R16Snorm), E(R16Uint), E(R16Sint),
     [0x0A] = E(R32Float), E(R32Uint), E(R32Sint),
@@ -72,6 +72,8 @@ static const ent T[0x9D] = {
     // 0x79–0x94 ASTC is computed by astc_off (two groups, LDR / sRGB, 14 each)
     [0x95] = S(B5G6R5Unorm), SX(BGR5A1Unorm), S(BGR5A1Unorm), S(A1BGR5Unorm),
     [0x99] = X(BGRA8Unorm), E(BGRA8Unorm), X(BGRA8Unorm_sRGB), E(BGRA8Unorm_sRGB),
+    // Switch 2 / NVN2 0xA2 (NVN_FORMAT_R64UI, UE5 PF_R64_UINT): 64-bit unsigned integer texel (8 bytes). Metal has no R64Uint pixel format and runs 64-bit texture atomics (texture2d<ulong>) on RG32Uint (nvn_mtl.m pf_atomic).
+    [0xA2] = S(RG32Uint),
 };
 
 // NVN ASTC order: 4x4 5x4 5x5 6x5 6x6 8x5 8x6 8x8 10x5 10x6 10x8 10x10 12x10 12x12; Metal skips one number between 6x6 and 8x5

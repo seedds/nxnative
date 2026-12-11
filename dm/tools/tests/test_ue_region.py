@@ -111,6 +111,15 @@ class FindTest(unittest.TestCase):
         self.assertIsNone(off); self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
 
+    def test_helper_called_by_branched_engine_function(self):
+        # The Elder Scrolls IV: Oblivion Remastered (UE 5): nninitStartup branches to the engine's startup function, which calls a small helper that rounds/stores the size and calls AllocateAddressRegion
+        helper = 0x1080
+        img = image([lambda a: bl(a, helper), RET])
+        put(img, helper, *at(helper, [lambda a: ADRP(8, a, VAR), lambda a: ADRP(0, a, VAR), ADDI(0, 0, VAR & 0xfff),
+            LDRX(9, 8, (VAR + 8 & 0xfff) // 8), 0x913ffd29, 0x9274cd21, STRX(1, 8, (VAR + 8 & 0xfff) // 8), lambda a: bl(a, PLT), RET]))
+        off, reg, call, why = find(img)
+        self.assertEqual((off, reg, call), (helper + 24, 1, helper + 28), why)
+
     def test_two_reservations_are_red(self):
         off, _, call, why = find(image(csel()[:-1] + csel()))
         self.assertIsNone(off); self.assertIsNone(call)

@@ -49,10 +49,23 @@ int main(void) {
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
     if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
     h_os_Close(nf);
-    int32_t bad[3] = {OS_FLOAT, 2, 44100};
-    if (!h_os_FmtSupported(name, bad)) FAIL("44.1 kHz format reported as supported");
+    int32_t f32[3] = {OS_PCM16, 2, 32000};
+    if (h_os_FmtSupported(name, f32)) FAIL("32 kHz format rejected");
+    char s32[0x350] = {0};
+    enum { CAP32 = 3200, FRAMES32 = 640 };   // 100 ms capacity, 20 ms blocks at 32 kHz
+    if (h_os_Open(s32, NULL, NULL, 0, name, f32, CAP32, 0, 0) || h_os_Format(s32)->rate != 32000) FAIL("32 kHz open");
+    static int16_t pcm32[2 * FRAMES32];
+    for (int i = 0; i < CAP32 / FRAMES32; i++) if (h_os_Write(s32, pcm32, FRAMES32) != FRAMES32) FAIL("32 kHz write %d", i);
+    if (h_os_Start(s32)) FAIL("32 kHz start");
+    uint64_t t32 = now_ns();
+    while (h_os_Free(s32) != CAP32 && now_ns() - t32 < 5000000000ull) usleep(2000);
+    uint64_t ms32 = (now_ns() - t32) / 1000000;
+    if (h_os_Free(s32) != CAP32 || ms32 < 60) FAIL("32 kHz 100 ms played in %llu ms (free %d)", (unsigned long long)ms32, h_os_Free(s32));
+    h_os_Close(s32);
+    int32_t bad[3] = {OS_FLOAT, 2, 12345};
+    if (!h_os_FmtSupported(name, bad)) FAIL("unsupported 12345 Hz format reported as supported");
     char other[0x350] = {0};
-    if (!h_os_Open(other, NULL, NULL, 0, name, bad, CAP, 0, 0) || h_os_State(other) != OS_NONE) FAIL("a 44.1 kHz stream opened");
+    if (!h_os_Open(other, NULL, NULL, 0, name, bad, CAP, 0, 0) || h_os_State(other) != OS_NONE) FAIL("an unsupported 12345 Hz stream opened");
 
     // interleaved float, as the game writes it (Xenoblade Chronicles 2's Switch 2 program; read as planar, all its sound came out an octave low): the block keeps the order, scaled to 16 bits and clamped
     static float pcm[2 * FRAMES];

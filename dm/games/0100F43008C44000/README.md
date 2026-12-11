@@ -18,6 +18,8 @@ Render conditions, which the host evaluates for every game: evaluating them chan
 
 ## Nintendo Switch 2 Edition
 
+A NUP with native Switch 2 program `0400F43008C44001` uses the [NVN2 profile](../0400F43008C44001/README.md).
+
 The 2.0.2 Switch 2 Edition NUP uses the same program `0100F43008C44000` and the existing profile. Its `main`, `rtld`, `sdk` and all 22 RomFS files match the Switch 1 base plus update byte for byte. The NPDM differs only in the ACID signature and public modulus. The NUP also carries the upgrade add-on `0100F43008C45001`, whose RomFS contains an empty `dummy` file. The packer writes `aoc/1.img` and the Mac host reports index 1 through the add-on content service at boot. The game's startup mount loop skips that index (`main+0x743fdc`). The shared executable uses the profile's [60 fps mode](#frame-rate). [ZA Recomp's upgrade add-on notes](https://github.com/Hexveil404/PokeZ-ARecomp/blob/pokemon-za/README.md#nintendo-switch-2-edition-and-nup)
 
 The Mac development build on 2026-12-07 compiled all 28,603 shaders and reached player control at Lumiose Station from a fresh save. A short walk verified movement. On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), the game averaged 60.0 fps on screen over 20 seconds standing on the platform. The game output was 1920×1080 in a 2560×1440 drawable, with a 16.67 ms median and p95 on-screen frame interval. The two zero-copy buffer allocations that required a retry succeeded on their first retry. Switch 2 console graphics parity and iOS remain unverified.

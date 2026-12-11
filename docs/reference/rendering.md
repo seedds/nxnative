@@ -2143,6 +2143,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Open:** the jitter's sign has not been checked by a measurement; on Hogwarts Legacy (Switch 2) all 16 combinations of the jitter's and the motion scale's signs looked alike, and its trails came from [motion vectors at the output's size](#dlss-motion-vectors-at-the-outputs-size). A game whose bias mask covers what it draws, not only a band, has not been run.
 - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): `gfxa::TaskDLSS`, 1024x576 to 2048x1152. [Star Fox](../../dm/games/0400E88025B1A000/README.md): the bias mask. Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`): the input range.
 
+### One out-of-range DLSS frame disables temporal scaling
+
+- **Symptom:** the log reports `DLSS: MetalFX makes no temporal scaler` at a scale just above 3×. Later frames with larger inputs and the same textures still use bilinear scaling.
+- **Cause:** `dlss_scaler_for` requested a maximum content scale of 3.03× on an Apple M6, whose MetalFX limit is 3×. MetalFX refused the descriptor and the host cached the failure by network and texture sizes. A standalone descriptor with the same colour, depth and motion formats succeeded at 3×.
+- **Fix:** check the content scale in both axes against the device's maximum before creating or replacing a scaler. Use the existing bilinear draw for an unsupported frame. Keep the scaler and reset its temporal history before the next supported frame.
+- **Check:** `check_t_dlss_scaler` covers an out-of-range first frame, a valid frame on the same textures and a return to the cached scaler after another out-of-range frame.
+- **Found on:** [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](../../dm/games/0400F43008C44001/README.md#rendering).
+
 ### DLSS motion vectors at the output's size
 
 - **Symptom:** behind a DLSS game's moving scenery, trails and smearing while the camera moves forward; a camera that only turns shows little of it, and a still picture is sharp. The log's `DLSS: MetalFX temporal scaler` line names a motion texture of the output's size (Hogwarts Legacy, Switch 2: colour and depth 960x540, motion 1920x1080, flags `0x8`).

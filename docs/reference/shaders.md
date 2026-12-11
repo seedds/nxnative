@@ -2038,6 +2038,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** use the existing empty Metal fragment function for the depth-only pipeline. For restart-enabled lists, accept the mesh path when an ordered CPU read proves the indices contain no marker. Draws with markers or unproven indices keep the assembly path. Pulling handles stream base alignment without a copy and still prepares zero padding when required.
 - **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md), the Hell on Earth depth prepass. `t_geometry_mesh` checks depth output, storage writes and samples-passed counts with no fragment shader, an unaligned stream base and restart enabled.
 
+### An NVN2 shader captures to more than one buffer
+
+- **Symptom:** `unsupported transform feedback layout (1 buffers, stream 12, stride 12, 0 scalar outputs): no capture entry point` while building Z-A's skinning shaders.
+- **Cause:** the reader treated the table's first word as the number of buffers and assumed the rest described a single buffer. SDK 19.3.11 Ounce reads the buffer count at control `+0x54` (`sdk+0x5bfb50`). Its decoder at `sdk+0x5c0130` checks the first word for layout 1, copies the arrays of strides, stream indices and scalar counts, and then copies each buffer's varying arrays. In the old reader, a second stride of 12 became a stream index of 12.
+- **Fix:** decode the metadata arrays using the header's buffer count, validate each buffer against the table end, and pass the scalar components in capture order to the existing writer. The 28 Z-A records use two to four buffers on stream zero.
+- **Check:** `test_transform_feedback.py` covers single-buffer and multi-buffer tables, reordered components and truncated metadata. `check_t_transform_feedback` reads back separate buffers from the GPU.
+- **Found on:** [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](../../dm/games/0400F43008C44001/README.md#rendering).
+
 ### An NVN2 geometry reader has no feedback capture entry
 
 - **Symptom:** `geometry feedback reader …_bgv has no capture entry` during a draw with active transform feedback. The blade effect's feedback buffer receives no geometry from that draw.

@@ -14,6 +14,7 @@
 #import "DuoHarnessRuntime.h"
 #import "DmRotation.h"
 #include "dm_input.h"
+#include "hle.h"
 #include <math.h>
 #include <stdio.h>
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)

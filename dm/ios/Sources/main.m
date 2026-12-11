@@ -297,6 +297,17 @@ static NSString *program_env(void) {
         NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
         if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
+    } else {
+        // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
+        NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];
+        NSString *param = [doc stringByAppendingPathComponent:@"launch_param.bin"];
+        setenv("DM_RESTART_OUT", record.fileSystemRepresentation, 1);
+        if (!rename(record.fileSystemRepresentation, param.fileSystemRepresentation)) {
+            setenv("DM_LAUNCH_PARAM", param.fileSystemRepresentation, 1);
+            setenv("DM_LAUNCHER", "0", 1);
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
+        }
     }
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;

@@ -3707,6 +3707,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Fix:** every SDK's driver runs the code of the GLSLC in the same SDK, so the host now reports at least the version the game's own `glslcGetVersion` returns (`hle_glslc.c` `dm_glslc_gpu_code`, `hle_nvn.c`). The host also advertises the translator's supported range for precompiled shaders ([Newest GPU code version reported by the driver](nvn-objects.md#newest-gpu-code-version-reported-by-the-driver)).
 - **Found on:** [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (SDK 8.2.1, Atlus's GFD engine, CRI middleware; one boot).
 
+### GameMaker custom shaders in game.win
+
+- **Symptom:** the launcher's GL capture builds successfully but another chapter compiles GLSL keys missing from the library.
+- **Cause:** GameMaker stores authored shaders in each `game.win` file's `SHDR` table. A boot capture sees the runner's built-in programs and only the data file it starts.
+- **Fix:** `gl_shaders.py` reads the GLSL ES vertex and fragment strings from the `SHDR` tables in Switch GameMaker data files. Their unmodified bytes match the runtime hashes. The existing boot capture supplies the runner's built-in shaders.
+- **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md). The custom stages matched separate captures of Chapters 2–5.
+
 ### GLSL ES 1.00 sources without a `#version` line
 
 - **Symptom:** `gl_shaders.py` failed on the captured sources: `ES shaders for SPIR-V require version 310 or higher`.

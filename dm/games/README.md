@@ -145,6 +145,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [DAVE THE DIVER](010097F018538000/README.md) | `010097F018538000` | 1.0.6.1267 | 20.5.29 | Unity 6000.0.52f1 IL2CPP, FMOD | NVN | [60 fps target](010097F018538000/README.md#frame-rate) |
 | [Dead Cells](0100646009FBE000/README.md) | `0100646009FBE000` | 1.25.0 | 13.3.5 | Heaps / HashLink (HL/C) | NVN | — |
 | [Deep Rock Galactic: Survivor](01003EC027CC8000/README.md) | `01003EC027CC8000` | 1.0.3 (Mac opening tested) | 21.4.11 | Unity 6000.4.12f1 IL2CPP, FMOD | NVN | [60 fps target](01003EC027CC8000/README.md#frame-rate) |
+| [DELTARUNE](0400303021AAC000/README.md) | `0400303021AAC000` | v655360 (Switch 2, Mac Chapter 1 opening tested) | 19.3.7 (Ounce) | GameMaker Studio 2 | OpenGL | — |
 | [Demon Slayer -Kimetsu no Yaiba- The Hinokami Chronicles 2](0100AD80208A8000/README.md) | `0100AD80208A8000` | 2.01 | 20.5.17 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](0100AD80208A8000/README.md#frame-rate) |
 | [Devil May Cry 3 Special Edition](01007B600D5BC000/README.md) | `01007B600D5BC000` | 1.0.1 | 8.2.0 | Capcom's DMC3 engine, FMOD | NVN | — |
 | [Devil May Cry 5](0400CA902660C000/README.md) | `0400CA902660C000` | 1.1.0 (Switch 2, Mac opening tested) | 21.4.3 (Ounce) | RE Engine, Havok, Wwise | NVN2 | — |

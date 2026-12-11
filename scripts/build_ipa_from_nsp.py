@@ -3589,6 +3589,11 @@ def layer_shader_content(root, api, repo=None):
                     h.update(f'err\0{rel}\0'.encode())
                 else:
                     h.update(f'gl\0{rel}\0'.encode()); h.update(fh.digest())
+            elif os.path.basename(low) == 'game.win':
+                import gl_shaders
+                for source, stage, index in gl_shaders.gamemaker_sources(p):
+                    h.update(f'gl\0{rel}\0{stage}\0{index}\0'.encode())
+                    h.update(hashlib.sha256(source).digest())
             elif low.endswith('.mvgl') and repo is not None:
                 if mvgl_mod is None: mvgl_mod = _load_mvgl(repo)
                 try: a = mvgl_mod.Archive(p)

@@ -828,6 +828,14 @@ static void test_egl_configs_dsa_pbo_and_state(void) {
     // Depth range clamping, glIsEnabled, glGetBooleanv and glMaxShaderCompilerThreadsARB.
     void (*depth_range)(GLdouble, GLdouble) = import("glDepthRange");
     void (*depth_rangef)(GLfloat, GLfloat) = import("glDepthRangef");
+    // Nintendo's GLEW only looks up glDepthRangef once its extension is advertised.
+    assert(strstr(h_glGetString(GL_EXTENSIONS), " GL_ARB_ES2_compatibility "));
+    assert(h_eglGetProcAddress("glDepthRangef") == (void *)depth_rangef);
+    GLint draw_buffer = -1;
+    h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_BACK);
+    h_glDrawBuffer(0); h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == 0);
+    h_glDrawBuffer(GL_FRONT); h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_FRONT);
+    h_glDrawBuffer(GL_BACK);
     uint32_t (*is_enabled)(GLenum) = import("glIsEnabled");
     void (*get_bool)(GLenum, uint8_t *) = import("glGetBooleanv");
     void (*max_threads)(GLuint) = import("glMaxShaderCompilerThreadsARB");
@@ -2360,6 +2368,8 @@ static void test_multiple_draw_buffers(void) {
     const GLenum reverse[] = {GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0};
     const GLfloat red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1};
     h_glDrawBuffers(2, reverse);
+    GLint draw_buffer = -1;
+    h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_COLOR_ATTACHMENT0 + 1);
     h_glClearBufferfv(GL_COLOR, 0, red); h_glClearBufferfv(GL_COLOR, 1, green);
     h_glColorMaski(0, 0, 1, 0, 0); h_glColorMaski(1, 0, 0, 0, 0);
     h_glEnable(GL_SCISSOR_TEST); h_glScissor(0, 0, 1, 1);

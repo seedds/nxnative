@@ -181,23 +181,28 @@ static uint32_t shared_svc(int svc, uint32_t handle, uintptr_t addr, size_t size
     return (uint32_t)regs[0];
 }
 static void readonly_shared_memory(void) {
-    uintptr_t addr = alias + 0x10000;
+    uintptr_t addr = stack + 0x10000;
     size_t size = sizeof readonly_bytes;
     assert(shared_svc(0x13, 0, addr, size, 1) == 0xe401u);
-    assert(shared_svc(0x13, 0x1042, addr, size, 3) != 0);
-    assert(!pages(1, addr, size));
+    assert(shared_svc(0x13, 0x1042, addr, size, 3) == 0xd801u);
+    assert(shared_svc(0x13, 0x1042, heap, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias - memory_getpagesize(), size, 1) == 0xdc01u);
+    assert(!pages(1, alias, size));
+    assert(!map(addr, alias, size));
     assert(shared_svc(0x13, 0x1042, addr, size, 1) == BAD);
-    assert(!pages(0, addr, size));
-    assert(!shared_svc(0x13, 0x1042, addr, size, 1));
-    expect(addr, addr, size, 6, 0, 1);
-    assert(!memcmp((void *)addr, readonly_bytes, size));
-    assert(pages(1, addr, size) == BAD && pages(0, addr, size) == BAD);
-    assert(shared_svc(0x13, 0x1042, addr, size, 1) == BAD);
-    assert(!shared_svc(0x14, 0x1042, addr, size, 0));
-    assert(query(addr).state == 0);
-    assert(!pages(1, addr, size));
-    assert(*(uint8_t *)addr == 0 && *(uint8_t *)(addr + size - 1) == 0);
-    assert(!pages(0, addr, size));
+    assert(!unmap(addr, alias, size));
+    const uintptr_t destinations[] = {addr, (uintptr_t)g_as};
+    for (size_t i = 0; i < sizeof destinations / sizeof *destinations; i++) {
+        uintptr_t dst = destinations[i];
+        assert(!shared_svc(0x13, 0x1042, dst, size, 1));
+        expect(dst, dst, size, 6, 0, 1);
+        assert(!memcmp((void *)dst, readonly_bytes, size));
+        assert(shared_svc(0x13, 0x1042, dst, size, 1) == BAD);
+        assert(!shared_svc(0x14, 0x1042, dst, size, 0));
+        assert(query(dst).state == 0);
+    }
+    assert(!pages(0, alias, size));
 }
 static void transfer_memory_setup(void) {
     uintptr_t addr = alias + 0x10000;

@@ -76,6 +76,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md) v0 (`1.4RC9`, SDK 8.2.0, [issue #3730](https://github.com/seedds/nxnative/issues/3730)), both on a derived profile and on a provisional profile during GLSLC capture.
 - **Check:** `make -C dm/host/tests GAME=010015100B514000 memory memory-tsan memory-profile` verifies the 2 GB Mac default, `DM_STACK_SIZE` compact-region override and exhaustion/reclaim behavior, `mem_alias_align` preservation, and `reserve_guest_as` entitled/unentitled/borderline/override iOS probe paths.
 
+### Shared memory maps in the ASLR region
+
+- **Symptom:** after creating `hid:ar`, the SDK calls `nn::os::MapSharedMemory` and aborts with `Result 0xdc01`.
+- **Cause:** the host only accepted the alias region. The SDK's address-space allocator requested free ASLR pages in the part the host reserves for stacks. Horizon allows shared mappings there and excludes the heap and physical-memory alias regions. [Atmosphère's shared-memory SVC](https://github.com/Atmosphere-NX/Atmosphere/blob/master/libraries/libmesosphere/source/svc/kern_svc_shared_memory.cpp) · [Address-region rules](https://github.com/Atmosphere-NX/Atmosphere/blob/master/libraries/libmesosphere/source/kern_k_page_table_base.cpp)
+- **Fix:** service shared memory maps only into free guest ASLR pages outside the heap and alias regions. The mapping table prevents collisions with live stacks and reports read-only `Shared` memory until unmap releases it.
+- **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md) (SDK 19.3.7, Ounce), during the statically linked JCMS client's HID initialization.
+
 ## Heap and application pool
 
 ### Provisional Unreal layout leaves no heap

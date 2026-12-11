@@ -632,7 +632,6 @@ static uint8_t g_seen[256];
 #define MAX_MAP 4096
 static struct { uint64_t base, size, src; uint32_t state; } g_map[MAX_MAP];
 enum { SHARED_MEMORY_STATE = 6, PROCESS_MEMORY_STATE = 0xF };   // ProcessMemory: an exlaunch plugin's view of module code (MapProcessMemory, hle_exl.c), which does not lock its source
-static unsigned g_shared_maps;   // under g_map_lock
 static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1603,42 +1602,33 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         regs[0] = 0; regs[1] = 0; return 0;
     }
-    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data, in free alias pages
+    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data in free ASLR pages
         const hle_readonly_shmem *memory = hle_get_readonly_shmem((uint32_t)regs[0]);
         uintptr_t addr = regs[1]; size_t size = regs[2], pg = (size_t)getpagesize();
+        if (g_flag.svc) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
         if (!memory) { regs[0] = 0xe401u; return 0; }
         if (addr & (pg - 1)) { regs[0] = 0xcc01u; return 0; }
         if (size != memory->size || !size || (size & (pg - 1))) { regs[0] = 0xca01u; return 0; }
         if (num == 0x13 && regs[3] != 1) { regs[0] = 0xd801u; return 0; }
-        if (!memory_contains((uintptr_t)g_alias, g_alias_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
+        // Horizon's Shared state uses the ASLR region and excludes the heap and physical-memory alias regions.
+        // Free pages in the stack region are also eligible. Occupied stacks are already in g_map.
+        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, addr, size) &&
+            !memory_contains((uintptr_t)g_stack, g_stack_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
         pthread_mutex_lock(&g_map_lock);
         int k = map_find(addr, size);
         uint32_t result = 0xd401u;
-        if (num == 0x13 && !k && g_nmap < MAX_MAP && alias_unmapped(addr - (uintptr_t)g_alias, size) == (int64_t)(size / 4096)) {
+        if (num == 0x13 && !k && g_nmap < MAX_MAP) {
             void *dst = (void *)addr;
             if (mprotect(dst, size, PROT_READ | PROT_WRITE)) die("MapSharedMemory writable mapping: errno=%d", errno);
             dm_guest_write_prepare(dst, size);
             memcpy(dst, memory->bytes, size);
             if (mprotect(dst, size, PROT_READ)) die("MapSharedMemory read-only protection: errno=%d", errno);
-            if (g_gf_n) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) {
-                    uint64_t bit = UINT64_C(1) << (i & 63);
-                    g_alias_rel[i >> 6] &= ~bit;
-                    g_alias_aged[i >> 6] &= ~bit;
-                }
-            }
             map_add(addr, size, (uintptr_t)memory, SHARED_MEMORY_STATE);
-            ++g_shared_maps;
             result = 0;
         } else if (num == 0x14 && k && g_map[k-1].state == SHARED_MEMORY_STATE && g_map[k-1].base == addr &&
                    g_map[k-1].size == size && g_map[k-1].src == (uintptr_t)memory) {
-            if (!guest_release(addr, addr + size, 1)) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) g_alias_exposed[i >> 6] |= UINT64_C(1) << (i & 63);
-            }
+            (void)guest_release(addr, addr + size, 0);
             map_del(k - 1);
-            --g_shared_maps;
             result = 0;
         }
         pthread_mutex_unlock(&g_map_lock);
@@ -1651,7 +1641,6 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
         }
         pthread_mutex_lock(&g_map_lock);
-        if (g_shared_maps && map_find(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xd401u; return 0; }
         // The SDK extends committed windows across borrowed stack sources
         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
         // only decommit can invalidate backing required for eventual copyback.

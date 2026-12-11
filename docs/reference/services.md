@@ -1969,6 +1969,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Note:** tested on the Mac with a program run by itself; the multi-program and iPhone paths have not run. `t_oe` checks the Mac's plans.
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (13.0.5: Options > Language > Yes).
 
+### Restart the current program with a launch parameter
+
+- **Symptom:** starting a chapter crashes with a null read in `nn::applet::CreateStorage` (`sdk+0x1bdb44`), through `nn::oe::RestartProgram`.
+- **Cause:** the unhooked SDK function sends its parameter through an application-manager proxy the host never opens. The game stays in the same program and supplies the chapter's command line through that parameter.
+- **Fix:** `RestartProgram` uses the existing graceful program handoff with the current program index. The Mac writes the parameter and replaces the host process. On iOS a single-program app records the parameter and asks the player to reopen it. The next launch consumes the record and lets the game pop the parameter. The existing multi-program record also carries restart parameters.
+- **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md). The Mac restart delivered all 75 bytes to Chapter 1. The iOS handoff remains unverified on a device.
+
 ### Offline HTML startup overflows a small guest stack
 
 - **Symptom:** opening Mario Kart 8 Deluxe's info screen crashes in `__chkstk_darwin`, called by `web_find` through `web_start` and `h_web_Offline` ([issue #2541](https://github.com/seedds/nxnative/issues/2541)).

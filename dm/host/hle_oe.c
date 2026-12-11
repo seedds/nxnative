@@ -9,6 +9,22 @@
 #include <errno.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
+static int write_launch_file(const char *path, const void *param, size_t n) {
+    char *tmp;
+    if (asprintf(&tmp, "%s.XXXXXX", path) < 0) return 0;
+    int fd = mkstemp(tmp), ok = 0;
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "wb");
+        if (f) {
+            ok = !n || fwrite(param, 1, n, f) == n;
+            if (fclose(f)) ok = 0;
+            if (ok) ok = rename(tmp, path) == 0;
+        } else close(fd);
+        if (!ok) unlink(tmp);
+    }
+    free(tmp);
+    return ok;
+}
 #if !TARGET_OS_IPHONE
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
@@ -231,9 +247,11 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         char *pp = NULL, *pe = NULL, *pv = NULL, *ou = NULL;
         if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xfff)) < 0) die("%s: out of memory", call);
         if (open_users && asprintf(&ou, "DM_OPEN_USERS=%x", open_users) < 0) die("%s: out of memory", call);
-        FILE *po = fopen(pp, "wb");
-        if (!po || (n && fwrite(param, n, 1, po) != 1)) LOG("[RED] %s: cannot write %s", call, pp);
-        if (po) fclose(po);
+        if (!write_launch_file(pp, param, n)) {
+            LOG("[RED] %s: cannot write %s", call, pp);
+            free(pp); free(pe); free(pv); free(ou);
+            return 0;
+        }
         free(pp); env[k++] = out->own[0] = pe; env[k++] = out->own[1] = pv;
         if (ou) env[k++] = out->own[2] = ou;
     }
@@ -287,10 +305,11 @@ static const char *prog_name(int index) {   // the profile's name of a program o
     (void)index; return NULL;
 }
 __attribute__((weak)) void front_program_handoff(int index, const char *name) { (void)index; (void)name; }   // front.h; the iOS front end has it
-// End this program and start program `index` with the parameters in its place (oe::ExecuteProgram), or the application's first program afresh (relaunch, oe::RequestToRelaunchApplication)
-static void oe_start(int index, const void *param, size_t n, int relaunch) {
+enum oe_start_kind { OE_EXECUTE, OE_RELAUNCH, OE_RESTART };
+static void oe_start(int index, const void *param, size_t n, enum oe_start_kind kind) {
+    int relaunch = kind == OE_RELAUNCH;
     if (relaunch) { index = 0; param = NULL; n = 0; }
-    const char *what = relaunch ? "oe::RequestToRelaunchApplication" : "oe::ExecuteProgram";
+    const char *what = relaunch ? "oe::RequestToRelaunchApplication" : kind == OE_RESTART ? "oe::RestartProgram" : "oe::ExecuteProgram";
     char hex[3 * 32 + 1] = "", call[192]; for (size_t i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, " %02x", ((const uint8_t *)param)[i]);
     if (relaunch) snprintf(call, sizeof call, "%s", what); else snprintf(call, sizeof call, "%s(%d, %zu bytes of parameters:%s)", what, index, n, hex);
     int cur = (int)(DM_GAME_PROGRAM_ID & 0xfff);
@@ -308,6 +327,12 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
         if (fp) fclose(fp);
         LOG("%s: program %d recorded, this program ends", call, ix);
         front_program_handoff(ix, prog_name(ix));
+    } else if (kind == OE_RESTART) {   // iOS, one program: the next opening consumes the restart parameter
+        const char *path = getenv("DM_RESTART_OUT");
+        if (path && *path && write_launch_file(path, param, n)) {
+            LOG("%s: restart recorded for the next app launch", call);
+            front_program_handoff(cur, NULL);
+        } else LOG("[RED] %s: cannot record the restart parameter", call);
     } else if (relaunch || index == cur) {   // the iPhone, an app of one program
         LOG("[RED] %s: this program cannot start itself again here; it ends", call);
         front_program_handoff(cur, prog_name(cur));
@@ -315,11 +340,15 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
     dm_host_shutdown(what);
     for (;;) pause();   // another thread is ending the host
 }
-void dm_oe_execute(int index, const void *param, size_t n) { oe_start(index, param, n, 0); }
+void dm_oe_execute(int index, const void *param, size_t n) { oe_start(index, param, n, OE_EXECUTE); }
 HLE_FORCE("_ZN2nn2oe14ExecuteProgramEiPKvm", "end this program and start another of the application (DM_PROGRAMS on the Mac); never returns", void, h_oe_ExecProgram, int index, const void *param, size_t n) { dm_oe_execute(index, param, n); }
+// DELTARUNE launches its chapters by restarting the current program with a command line.
+HLE_FORCE("_ZN2nn2oe14RestartProgramEPKvm", "restart the current program with its launch parameter; never returns", void, h_oe_RestartProgram, const void *param, size_t n) {
+    oe_start((int)(DM_GAME_PROGRAM_ID & 0xfff), param, n, OE_RESTART);
+}
 // Super Smash Bros. Ultimate 13.0.5 calls it after Options > Language > Yes ("the software will restart"), once the new language is saved. The SDK asks the am application proxy, which the
 // host never opens: applet::RequestToLaunchApplication read through the null proxy (sdk+0x804c8, SIGSEGV at address 0)
-HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, 1); }
+HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, OE_RELAUNCH); }
 // The SDK 3 entry point transfers a work buffer to the am capture applet. The host has no system recorder or application proxy, so leave the caller's buffer alone.
 HLE_FORCE("_ZN2nn2oe23EnableGamePlayRecordingEPvm", "start system video recording with a work buffer; the host has no system recording", void, h_oe_EnableGameplayRec, void *work, size_t size) { (void)work; (void)size; }
 HLE_FORCE("_ZN2nn2oe16DisableRecordingEv", "video recording switch; the host has no system recording", void, h_oe_DisableRec, void) {}

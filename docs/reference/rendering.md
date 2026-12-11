@@ -2996,6 +2996,20 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `t_gl_imports` (`test_doom3`): each listed extension as a whole name in `GL_EXTENSIONS` and `glGetStringi`, ARB names to their core entries, an ARB name of nothing still missing.
 - **Found on:** [DOOM 3](../../dm/games/010029D00E740000/README.md) (id Tech 4, BFG Edition renderer): its required list is `GL_ARB_multitexture`, `GL_ARB_texture_compression` or `GL_EXT_texture_compression_s3tc`, `GL_ARB_vertex_buffer_object`, `GL_ARB_map_buffer_range`, `GL_ARB_draw_elements_base_vertex`, `GL_ARB_vertex_array_object`, `GL_ARB_uniform_buffer_object`, `GL_ARB_buffer_storage`, `GL_ATI_separate_stencil` and `GL_ARB_fragment_program`, as its "not available" strings say; reported first in [issue #1180](https://github.com/seedds/nxnative/issues/1180).
 
+### Advertise GL's ES 2.0 compatibility entry points
+
+- **Symptom:** after `[gl] EGL context: OpenGL 4.5`, the game jumps to address 0 at `main+0x90b84`, before drawing a frame.
+- **Cause:** Nintendo's GLEW only initializes the `glDepthRangef` slot if it sees `GL_ARB_ES2_compatibility`. The host implements that entry point and the rest of its function group, but omitted the extension from its enumeration. The game's loader never looked up the function.
+- **Fix:** list `GL_ARB_ES2_compatibility` through the existing extension table. The runner now resolves `glDepthRangef` via EGL. [Khronos extension specification](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_ES2_compatibility.txt)
+- **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md) (SDK 19.3.7, Ounce).
+
+### Query the current GL draw buffer
+
+- **Symptom:** `[gl] [RED] glGetIntegerv(0xc01) not implemented (0)` when a renderer saves its current draw buffer.
+- **Cause:** the host had the draw-buffer setter but no query. The default framebuffer kept only an enabled bit, which erased the selected enum.
+- **Fix:** retain the selection on the default framebuffer, starting at `GL_BACK`. `GL_DRAW_BUFFER` and `GL_DRAW_BUFFER0` return that selection or the FBO's first attachment selector. The render path still uses the same window image for supported selectors.
+- **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md), during the first frame of its launcher.
+
 ### Underscored OpenGL imports
 
 - **Symptom:** `UNIMPL _glGetString` followed by a null read in the SDK at boot. LIMBO passes the null extension string to `strstr` from `main+0x14a5c`.

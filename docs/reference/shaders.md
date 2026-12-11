@@ -1327,11 +1327,11 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### `nn::ndve`'s movie enhancement file
 
-- **Symptom:** when an AV1 movie starts, `[RED] shader <key> is not in the shader map` for 11 compute shaders and `[RED] the dispatched program has no compute shader (or it is not mapped)`.
-- **Cause:** `Movie/Ndve/Ndve-Nvn2-vid_seq5.dat.zs` holds the compute networks (`roulibr`) that upscale the game's movies, in a wrapper the split did not read: `NDVE`, a header, an NDSR pack, then the networks, each control section with its code area right behind it. The pack's entries are 8 bytes, a shader taking two, so a data entry moves the next shader by 8. The walk went by 16 bytes and lost it.
-- **Fix:** `shader_split.py` reads the wrapper (`ndve_shaders`) and walks the pack by entry. On Ocarina of Time the walk also finds 3 more compute shaders in `agl_ndsr.pck`, whose records are the same; a profile gets them at its next split.
-- **Check:** `dm/tools/tests/test_split_ndve.py`.
-- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md).
+- **Symptom:** when a movie starts, `[RED] shader <key> is not in the shader map` for compute shaders (11 on Ocarina of Time; `108bc79f84256674` on Mario Kart 8 Deluxe Switch 2's 1P menu previews, leaving the preview box black) and `[RED] the dispatched program has no compute shader (or it is not mapped)`.
+- **Cause:** `NDVE` files (`Movie/Ndve/Ndve-Nvn2-vid_seq5.dat.zs`, `UI/cmn/rouleau/Ndve-Nvn2-Legacy-vid_seq4.dat`) wrap up to two consecutive NDSR packs followed by `roulibr` compute networks (`+0x08` u32 pack 0 length, 0 when absent; `+0x0c` u32 pack 1 length; `+0x10` u32 networks length; `+0x14` u32 count of 8-byte model records, validated by `nn::ndve` at `main+0x88e6ec` on Mario Kart 8 Deluxe Switch 2). Each NDSR pack's entries are 8 bytes, a shader taking two, so a data entry shifts the next shader by 8. Initially `shader_split.py` did not read `NDVE` at all; after adding `ndve_shaders`, it read only `+0x0c` and ignored `+0x08`, missing the second NDSR pack when both packs are present.
+- **Fix:** `shader_split.py` reads both NDSR packs (`+0x08` and `+0x0c`) and starts `roulibr_networks` after both (`0x18 + 8 * count + sz0 + sz1`), walking each pack by 8-byte entry. On Ocarina of Time (`sz0 == 0`) the output is unchanged; on Mario Kart 8 Deluxe Switch 2 it recovers the two shaders of pack 1 (including `108bc79f84256674`) and the 1P menu movie previews play at 60 fps.
+- **Check:** `dm/tools/tests/test_split_ndve.py` (including `test_two_ndsr_packs_and_networks`).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md); [Mario Kart 8 Deluxe (Switch 2)](../../dm/games/0400152000022000/README.md).
 
 ### roulibr networks without the NDVE wrapper
 

@@ -80,6 +80,7 @@ class FeedbackTests(unittest.TestCase):
 
     def test_nvn2_feedback_reads_ordered_scalar_components(self):
         control = bytearray(0xe8)
+        control[0x54] = 1
         struct.pack_into('<II', control, 0xc4, 0xd8, 0xe6)
         struct.pack_into('<IHBB', control, 0xd8, 1, 8, 0, 2)
         control[0xe0:0xe6] = bytes([0x26, 0x21, 0, 0, 1, 1])
@@ -94,6 +95,27 @@ class FeedbackTests(unittest.TestCase):
             dmsh_ampere.transform_feedback(control)
         struct.pack_into('<I', control, 0xc8, 0xd8)
         self.assertIsNone(dmsh_ampere.transform_feedback(control))
+
+    def test_nvn2_feedback_keeps_multi_buffer_strides_and_order(self):
+        control = bytearray(0xf8)
+        control[0x54] = 3
+        struct.pack_into('<II', control, 0xc4, 0xd8, 0xf7)
+        struct.pack_into('<I3H6B', control, 0xd8, 1, 8, 4, 8, 0, 0, 0, 2, 1, 2)
+        control[0xe8:0xf7] = bytes([0x26, 0x21, 0, 0, 1, 1, 0x20, 0, 1, 0x27, 0x24, 0, 0, 1, 1])
+        layout = dmsh_ampere.transform_feedback(control)
+        self.assertEqual(layout, [
+            {'stride': 8, 'outputs': [[1, 2, 1], [0, 1, 1]]},
+            {'stride': 4, 'outputs': [[0, 0, 1]]},
+            {'stride': 8, 'outputs': [[1, 3, 1], [1, 0, 1]]},
+            [],
+        ])
+        source = scope['vs_tf'](SOURCE, layout)
+        self.assertIn('dm_tf1[dm_tf.offset[1] / 4 + dm_linear * 1 + 0] = as_type<uint>(out.a.x)', source)
+        self.assertIn('dm_tf2[dm_tf.offset[2] / 4 + dm_linear * 2 + 1] = as_type<uint>(out.b.x)', source)
+
+        struct.pack_into('<I', control, 0xc8, 0xf6)
+        with self.assertRaisesRegex(ValueError, 'buffer 2'):
+            dmsh_ampere.transform_feedback(control)
 
     @unittest.skipUnless(shutil.which('xcrun'), 'requires Metal compilers')
     def test_vertex_and_geometry_entries_compile_for_both_platforms(self):

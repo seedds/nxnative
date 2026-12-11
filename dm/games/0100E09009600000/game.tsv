@@ -1,0 +1,35 @@
+# ibb & obb 1.0.0 (v0), Nintendo SDK 9.3.0, FMOD and NVN.
+# See README.md for the Mac co-op playtest.
+
+# ---- Identity ----
+title_id	0100E09009600000
+program_id	0100E09009600000
+
+# ---- App ----
+name	ibb & obb
+ipa	IbbObb.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=4948a42bbf8e9b62ada5341653b736ab	subsdk0=7040311f0662e3519cf01fdaca364112	sdk=230994acc1eb0f13878dd155361beff3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	audio/nx/io_w4l2.bank
+zip_store	.bank:.otf:.png:.metallib
+
+# ---- Memory ----
+# The Mac playtest logged a 3.14 GiB guest heap in this 3328 MiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/models/=models /levels/=levels /textures/=textures /shaders/=shaders /octarine/=octarine /decorationsets/=decorationsets /scripts/=scripts /audio/=audio /animations/=animations /menus/=menus /localization/=localization /test/=test /materials/=materials /levelmen/=levelmen /fonts/=fonts /constants/=constants /totem/=totem /videos/=videos
+shader_note	ibb & obb shaders

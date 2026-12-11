@@ -65,6 +65,9 @@ class TestNupWebP(unittest.TestCase):
         self.assertEqual(result, original)
 
     def test_webp_conversion(self):
+        if Image is None:
+            self.skipTest("Pillow is not installed")
+
         original = make_image("WEBP")
         result = self.extract(original)
 
@@ -76,6 +79,9 @@ class TestNupWebP(unittest.TestCase):
             self.assertEqual(image.mode, "RGB")
 
     def test_webp_transparency(self):
+        if Image is None:
+            self.skipTest("Pillow is not installed")
+
         image = Image.new("RGBA", (264, 352), (0, 0, 0, 0))
 
         buffer = io.BytesIO()

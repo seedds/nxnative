@@ -1,8 +1,9 @@
 // The curved picture, drawn inside the Play window: a RealityKit mesh (curve_geom.c) textured with the frames the game presents (VisionMirror).
 // It is part of the window's content, so it moves, resizes and closes with the window. Nothing is anchored to the room or the head.
-// The mesh sits at the back of the window's content, on the glass, and its edges come forward by at most PlayLayout.sceneDepth (less a few
-// millimetres for the touch slab). The window's content has that one depth flat and curved alike, so nothing of the curve is outside the
-// window's bounds and turning it on changes nothing about the scene.
+// The mesh's centre is exactly on the glass (the back of the window's content) and its edges come forward by at most PlayLayout.sceneDepth.
+// The window's content has that one depth flat and curved alike, so nothing of the visible curve is outside the window's bounds and turning it on
+// changes nothing about the scene. The placement is constant: the RealityView has a fixed frame (window width x height x PlayLayout.sceneDepth),
+// its content origin is the centre of that frame, and the back face (the glass) is therefore at z = -depth/2 in content-local space.
 import RealityKit
 import SwiftUI
 
@@ -23,26 +24,26 @@ struct CurvedScreen: View {
 
     var body: some View {
         GeometryReader3D { proxy in
-            // Read here, in the body, so a change to any of them runs the update below. proxy.size.depth is the window's depth proposal.
+            // Everything is known in advance relative to the window: its size in points and the fixed depth.
+            let widthM = Float(metrics.convert(proxy.size.width, to: .meters))
+            let heightM = Float(metrics.convert(proxy.size.height, to: .meters))
+            let depthM = Float(metrics.convert(PlayLayout.sceneDepth, to: .meters))
             let budget = Self.depthBudget(proposed: proxy.size.depth)
-            let size = CurvedScreenEntity.Size(
-                windowWidth: Float(metrics.convert(proxy.size.width, to: .meters)),
-                windowHeight: Float(metrics.convert(proxy.size.height, to: .meters)),
-                depth: Float(metrics.convert(budget, to: .meters)))
-            let frame = proxy.frame(in: .local)
+            let size = CurvedScreenEntity.Size(windowWidth: widthM, windowHeight: heightM, depth: depthM)
             let aspect = Float(model.pictureAspect), amount = Float(model.curveAmount), generation = model.frameGeneration
             RealityView { content in
                 content.add(screen.root)
                 screen.updates = content.subscribe(to: SceneEvents.Update.self) { _ in
                     MainActor.assumeIsolated { screen.sceneUpdated() }
                 }
-            } update: { content in
-                // The mesh centre goes on the window plane: the back of this view's depth, centred in its width and height.
-                let bounds = content.convert(frame, from: .local, to: .scene)
-                screen.root.position = SIMD3(bounds.center.x, bounds.center.y, bounds.min.z + CurvedScreenEntity.slab)
-                screen.noteBounds(bounds)
+            } update: { _ in
+                // The content origin is the centre of the fixed frame, so the glass (the back face) is at z = -depth/2.
+                screen.root.position = SIMD3(0, 0, -depthM / 2)
+                screen.notePlacement(z: -depthM / 2, width: widthM, height: heightM, depth: depthM)
                 screen.update(size: size, aspect: aspect, amount: amount, frameGeneration: generation)
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .frame(depth: PlayLayout.sceneDepth)
             .gesture(
                 SpatialEventGesture()
                     .targetedToEntity(screen.picture)
@@ -84,9 +85,10 @@ final class CurvedScreenEntity {
     @ObservationIgnored private var slots: [SpatialEventCollection.Event.ID: UInt32] = [:]
     @ObservationIgnored var updates: EventSubscription?
 
-    // The thickness of the touch slab behind the surface, in metres. The mesh root stands this far in front of the glass so the slab's back face
-    // is on the glass and nothing of the curve is behind it; the mesh's own depth budget is the window's depth less this.
+    // The thickness of the touch slab behind the surface, in metres. It is collision only (never drawn), so it may reach this far behind the glass
+    // while the visible mesh stays within the window's depth.
     static let slab: Float = 0.004
+
 
     // Where frames come from and where they go: the engine and the shared mirror in the app, stand-ins in the tests.
     @ObservationIgnored var frameProvider: () -> (width: Int, height: Int, hdr: Bool)? = { Engine.frame() }
@@ -100,7 +102,7 @@ final class CurvedScreenEntity {
     @ObservationIgnored private(set) var textureState = TextureState.none
     @ObservationIgnored private var wanted: (width: Int, height: Int, hdr: Bool)?
     static let updatesBeforeQueue = 5
-    @ObservationIgnored private var lastBounds = ""
+    @ObservationIgnored private var lastPlacement = ""
 
     init() {
         root.name = "curved"
@@ -116,7 +118,7 @@ final class CurvedScreenEntity {
         let width = min(size.windowWidth, size.windowHeight * a) * 1000
         let height = width / a
         // The slider's whole range is used: 1 is the strongest wrap this window's depth allows, not a fixed angle that a shallow depth clips.
-        let usable = max(size.depth - Self.slab, 0)
+        let usable = max(size.depth, 0)
         let fitted = min(max(amount, 0), 1) * dm_curve_amount_within(width, usable * 1000)
         let radius = dm_curve_radius_for(width, fitted)
         let key = "\(width)-\(height)-\(radius)"
@@ -165,8 +167,8 @@ final class CurvedScreenEntity {
             let mesh = try MeshResource.generate(from: [desc])
             if var model = picture.model { model.mesh = mesh; picture.model = model }
             else { picture.model = ModelComponent(mesh: mesh, materials: [UnlitMaterial(color: .black)]) }
-            // A slab a few millimetres deep behind the surface, so a pinch on any part of the picture lands on the entity. The root stands one slab
-            // in front of the glass, so the slab's back face is on the glass and nothing goes behind it, outside the window's bounds.
+            // A slab a few millimetres deep behind the surface, so a pinch on any part of the picture lands on the entity. Collision only: it is
+            // never drawn, and the visible surface (centre on the glass, edges forward) stays within the window's depth.
             var hull = positions
             hull.append(contentsOf: positions.map { $0 - SIMD3<Float>(0, 0, Self.slab) })
             picture.components.set(CollisionComponent(shapes: [ShapeResource.generateConvex(from: hull)], isStatic: true))
@@ -212,12 +214,12 @@ final class CurvedScreenEntity {
         requestTexture(frame, key: textureKey)
     }
 
-    // Logs the scene bounds the mesh was laid out in (metres, scene units) when they change: headset evidence of the window's depth, flat or curved.
-    func noteBounds(_ bounds: BoundingBox) {
-        let line = String(format: "%.3f x %.3f x %.3f m, back at z %.3f", bounds.extents.x, bounds.extents.y, bounds.extents.z, bounds.min.z)
-        guard line != lastBounds else { return }
-        lastBounds = line
-        Engine.log("curved: scene bounds " + line)
+    // Logs where the root was placed (content-local metres) when it changes.
+    func notePlacement(z: Float, width: Float, height: Float, depth: Float) {
+        let line = String(format: "curved: placed at z %.3f m, size %.3f x %.3f m, depth %.3f m", z, width, height, depth)
+        guard line != lastPlacement else { return }
+        lastPlacement = line
+        Engine.log(line)
     }
 
     func touch(_ value: EntityTargetValue<SpatialEventCollection>) {

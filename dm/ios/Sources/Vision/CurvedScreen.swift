@@ -6,6 +6,7 @@
 // its content origin is the centre of that frame, and the back face (the glass) is therefore at z = -depth/2 in content-local space.
 import RealityKit
 import SwiftUI
+import GameController   // its SwiftUI overlay provides handlesGameControllerEvents(matching:)
 
 struct CurvedScreen: View {
     let model: PlayerModel
@@ -44,6 +45,8 @@ struct CurvedScreen: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .frame(depth: PlayLayout.sceneDepth)
+            // Curved, the game view is hidden and this screen is what the person looks at: ask for gamepad input through the Game Controller framework here too.
+            .handlesGameControllerEvents(matching: .gamepad)
             .gesture(
                 SpatialEventGesture()
                     .targetedToEntity(screen.picture)

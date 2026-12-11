@@ -298,6 +298,11 @@ static UILabel *g_fps;
     DmVisionGameView *game = [[DmVisionGameView alloc] initWithFrame:self.view.bounds];
     game.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:game];
+    // visionOS turns gamepad presses into pinch events for the UI by default; this asks for them through the Game Controller framework instead, so the game gets them.
+    GCEventInteraction *padEvents = [GCEventInteraction new];
+    padEvents.handledEventTypes = GCUIEventTypeGamepad;
+    padEvents.receivesEventsInView = NO;
+    [game addInteraction:padEvents];
     g_game = game;
     g_layer = (CAMetalLayer *)game.layer;
     if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) g_layer.developerHUDProperties = @{@"mode": @"default"};
@@ -852,15 +857,153 @@ static void pad_read(GCExtendedGamepad *g) {
     stick_deadzone_stick_f(g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
     pad_apply(p, m, st[0], st[1], st[2], st[3]);
 }
+// PlayStation VR2 Sense controllers (visionOS 26+). Each hand is its own GCController (productCategory GCProductCategorySpatialController) with no extendedGamepad, only half a pad's
+// buttons and one stick, so the gamepad code above never sees them. They are read through physicalInputProfile and merged into ONE player under one slot key. Left hand: stick,
+// stick click, grip (L), trigger (ZL), Create (Minus), Triangle/Square (X/Y). Right hand: stick, stick click, grip (R), trigger (ZR), Menu (Plus), Circle/Cross (A/B). No D-pad exists.
+// The extended gamepad paths are unchanged. The system keeps their input away from the UI through the same GCEventInteraction / handlesGameControllerEvents opt-in (no separate
+// event type for spatial controllers exists in the SDK: GCUIEventTypes has only Gamepad and Stylus).
+static GCController *g_sense[2];   // [0] left hand, [1] right hand
+static const void *const g_sense_key = &g_sense;   // slot owner for the pair
+static const char *const k_sense_name = "PlayStation VR2 Sense";
+static int sense_is(GCController *c) {
+    return !c.extendedGamepad && [c.productCategory isEqualToString:GCProductCategorySpatialController];
+}
+// 0 left, 1 right, -1 unknown: from the element names the hand has (Left/Right Thumbstick), else from its name
+static int sense_side(GCController *c) {
+    GCPhysicalInputProfile *pr = c.physicalInputProfile;
+    int l = pr.elements[GCInputLeftThumbstick] || pr.elements[GCInputLeftThumbstickButton];
+    int r = pr.elements[GCInputRightThumbstick] || pr.elements[GCInputRightThumbstickButton];
+    if (l != r) return l ? 0 : 1;
+    NSString *n = [NSString stringWithFormat:@"%@ %@", c.vendorName ?: @"", c.productCategory ?: @""].lowercaseString;
+    int nl = [n containsString:@"left"] || [n containsString:@"(l)"], nr = [n containsString:@"right"] || [n containsString:@"(r)"];
+    return nl != nr ? (nl ? 0 : 1) : -1;
+}
+static GCControllerButtonInput *sense_btn(GCController *c, NSString *a, NSString *b) {
+    GCPhysicalInputProfile *pr = c.physicalInputProfile;
+    return pr.buttons[a] ?: (b ? pr.buttons[b] : nil);
+}
+static int sense_down(GCController *c, NSString *a, NSString *b) { return sense_btn(c, a, b).isPressed; }
+static int sense_pull(GCController *c, NSString *a, NSString *b) { return sense_btn(c, a, b).value > 0.25f; }
+// The face button's PlayStation shape, from its name or SF Symbol: 0 circle, 1 cross, 2 triangle, 3 square, -1 unknown
+static int sense_shape(GCControllerButtonInput *b) {
+    NSString *n = [NSString stringWithFormat:@"%@ %@", b.localizedName ?: @"", b.sfSymbolsName ?: @""].lowercaseString;
+    if ([n containsString:@"xmark"] || [n containsString:@"cross"]) return 1;
+    if ([n containsString:@"triangle"]) return 2;
+    if ([n containsString:@"square"]) return 3;
+    if ([n containsString:@"circle"]) return 0;
+    return -1;
+}
+// Left hand: Triangle X (top), Square Y (left). Right hand: Circle A (right), Cross B (bottom). Without names to go by, Button A / Button B are the first / second of the hand's pair.
+static uint64_t sense_face_bit(GCControllerButtonInput *b, int right, int second) {
+    switch (sense_shape(b)) {
+    case 0: return DM_BTN_A;
+    case 1: return DM_BTN_B;
+    case 2: return DM_BTN_X;
+    case 3: return DM_BTN_Y;
+    default: return right ? (second ? DM_BTN_B : DM_BTN_A) : (second ? DM_BTN_Y : DM_BTN_X);
+    }
+}
+static uint64_t sense_faces(GCController *c, int right) {
+    GCControllerButtonInput *a = sense_btn(c, GCInputButtonA, nil), *b = sense_btn(c, GCInputButtonB, nil);
+    return (a.isPressed ? sense_face_bit(a, right, 0) : 0) | (b.isPressed ? sense_face_bit(b, right, 1) : 0);
+}
+static void sense_stick(GCController *c, NSArray<NSString *> *names, float *x, float *y) {
+    GCPhysicalInputProfile *pr = c.physicalInputProfile;
+    *x = *y = 0;
+    for (NSString *n in names) {
+        GCControllerDirectionPad *d = pr.dpads[n];
+        if (d) { *x = d.xAxis.value; *y = d.yAxis.value; return; }
+        GCControllerAxisInput *ax = pr.axes[[n stringByAppendingString:@" X Axis"]], *ay = pr.axes[[n stringByAppendingString:@" Y Axis"]];
+        if (ax || ay) { *x = ax.value; *y = ay.value; return; }
+    }
+}
+static uint64_t sense_state(float st[4]) {
+    uint64_t m = 0; float lx = 0, ly = 0, rx = 0, ry = 0;
+    GCController *L = g_sense[0], *R = g_sense[1];
+    if (L) {
+        if (sense_down(L, GCInputGripButton, GCInputLeftShoulder)) m |= DM_BTN_L;
+        if (sense_pull(L, GCInputTrigger, GCInputLeftTrigger)) m |= DM_BTN_ZL;
+        if (sense_down(L, GCInputButtonMenu, GCInputButtonOptions)) m |= DM_BTN_MINUS;
+        if (sense_down(L, GCInputThumbstickButton, GCInputLeftThumbstickButton)) m |= DM_BTN_LS;
+        m |= sense_faces(L, 0);
+        sense_stick(L, @[GCInputLeftThumbstick, GCInputThumbstick], &lx, &ly);
+    }
+    if (R) {
+        if (sense_down(R, GCInputGripButton, GCInputRightShoulder)) m |= DM_BTN_R;
+        if (sense_pull(R, GCInputTrigger, GCInputRightTrigger)) m |= DM_BTN_ZR;
+        if (sense_down(R, GCInputButtonMenu, nil)) m |= DM_BTN_PLUS;
+        if (sense_down(R, GCInputThumbstickButton, GCInputRightThumbstickButton)) m |= DM_BTN_RS;
+        m |= sense_faces(R, 1);
+        sense_stick(R, @[GCInputRightThumbstick, GCInputThumbstick], &rx, &ry);
+    }
+    st[0] = lx; st[1] = ly; st[2] = rx; st[3] = ry;
+    return m;
+}
+static void sense_read(void) {
+    if (!g_layer || (!g_sense[0] && !g_sense[1])) return;
+    float v[4]; uint64_t m = sense_state(v);
+    int p = g_merge ? 0 : pad_slot_of(&g_slots, g_sense_key);
+    if (p < 0 && (!g_press_to_join || !pad_slot_ready(&g_slots, g_sense_key, m) || (p = pad_join(g_sense_key, k_sense_name)) < 0)) return;
+    if (cp_poll()) return;
+    int32_t st[4];
+    stick_deadzone_stick_f(v[0], v[1], stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+    stick_deadzone_stick_f(v[2], v[3], stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
+    pad_apply(p, m, st[0], st[1], st[2], st[3]);
+}
+// A (confirm) and B (cancel) of the controller prompt: Cross and Circle, as a gamepad's bottom and right buttons
+static void sense_ab(int *a, int *b) {
+    for (int s = 0; s < 2; s++) if (g_sense[s]) {
+        uint64_t m = sense_faces(g_sense[s], s);
+        if (m & DM_BTN_B) *a |= 1;
+        if (m & DM_BTN_A) *b |= 1;
+    }
+}
+// Called from pads_changed on every connect and disconnect: follows the set of Sense hands, and the pair's player slot
+static void sense_changed(GCController *gone) {
+    NSArray<GCController *> *now = GCController.controllers;
+    for (int s = 0; s < 2; s++) if (g_sense[s] && (g_sense[s] == gone || ![now containsObject:g_sense[s]])) {
+        LOG("controller '%s' (%s hand) disconnected", pad_name(g_sense[s]), s ? "right" : "left");
+        g_sense[s].physicalInputProfile.valueDidChangeHandler = nil; g_sense[s] = nil;
+    }
+    for (GCController *c in now) if (c != gone && sense_is(c) && c != g_sense[0] && c != g_sense[1]) {
+        int s = sense_side(c);
+        if (s < 0 || g_sense[s]) s = !g_sense[0] ? 0 : !g_sense[1] ? 1 : -1;   // unknown or taken: the free hand
+        if (s < 0) { LOG("controller '%s': both Sense hands are already in use, not used", pad_name(c)); continue; }
+        g_sense[s] = c;
+        NSArray<NSString *> *keys = [c.physicalInputProfile.elements.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        LOG("controller '%s' connected as the Sense %s hand (elements: %s)", pad_name(c), s ? "right" : "left", [keys componentsJoinedByString:@", "].UTF8String);
+        c.physicalInputProfile.valueDidChangeHandler = ^(GCPhysicalInputProfile *pr, GCControllerElement *el) { (void)pr; (void)el; sense_read(); };
+    }
+    int p = pad_slot_of(&g_slots, g_sense_key);
+    if (!g_sense[0] && !g_sense[1]) {
+        if (p >= 0) {
+            LOG("controller '%s' disconnected: player %d is free", k_sense_name, p + 1);
+            pad_slot_free(&g_slots, g_sense_key); dm_pad_set_player(p, 0, 0, 0, 0, 0);
+        }
+        return;
+    }
+    if (p < 0 && !g_merge) {
+        if (g_press_to_join) LOG("controller '%s' connected: press a button to play", k_sense_name);
+        else {
+            p = pad_slot_take(&g_slots, g_sense_key, k_sense_name);
+            if (p < 0) LOG("controller '%s' connected: all %d players are taken, not used", k_sense_name, DM_PLAYERS);
+            else { char nb[16]; npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)", k_sense_name, p + 1, nb); }
+        }
+    }
+    sense_read();
+}
 static void pads_release(void) {
     if (g_merge) { dm_pad_set_player(0, 0, 0, 0, 0, 0); return; }
+    { int sp = pad_slot_of(&g_slots, g_sense_key); if (sp >= 0) dm_pad_set_player(sp, 0, 0, 0, 0, 0); }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
 }
 static void pads_reread(void) {
     for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad);
+    sense_read();
 }
 static void pads_changed(GCController *gone) {
     NSArray<GCController *> *now = GCController.controllers;
+    sense_changed(gone);
     if (g_merge) {
         int any = 0;
         for (GCController *c in now) if (c.extendedGamepad && c != gone) {
@@ -869,7 +1012,7 @@ static void pads_changed(GCController *gone) {
             dm_motion_attach(c, 0); pad_read(c.extendedGamepad);
         }
         if (gone) { pad_lights(gone, -1); dm_motion_detach(gone, 0); }
-        if (!any) { dm_pad_set_player(0, 0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }
+        if (!any) { if (!g_sense[0] && !g_sense[1]) dm_pad_set_player(0, 0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }
         vision_note(@"dm.vision.pads", nil); cp_poll(); return;
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]])) {
@@ -935,12 +1078,14 @@ static void cp_buttons(int *a, int *b) {
         GCExtendedGamepad *g = c.extendedGamepad;
         if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; }
     }
+    sense_ab(a, b);
 }
 static int cp_waiting(void) {
     if (g_merge) return 0;
     int n = 0;
     for (GCController *c in GCController.controllers)
         if (c.extendedGamepad && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) n++;
+    if ((g_sense[0] || g_sense[1]) && pad_slot_of(&g_slots, g_sense_key) < 0) n++;
     return n;
 }
 static UILabel *cp_label(const char *text, CGFloat size, UIFontWeight w, CGFloat alpha) {
@@ -1069,7 +1214,7 @@ void vision_picture_hidden(int hidden) {
 }
 int vision_controller_connected(void) {
     for (GCController *c in GCController.controllers) if (c.extendedGamepad) return 1;
-    return 0;
+    return g_sense[0] || g_sense[1];
 }
 int vision_frame_desc(int *w, int *h, int *hdr) {
     if (!g_layer) return 0;

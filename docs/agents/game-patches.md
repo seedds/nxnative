@@ -672,7 +672,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `game`**, frame rate, kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09), checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09); the floor's two instructions read in the global main at main+0x8fc858 and main+0x8fc86c (2026-12-11): 60 fps intervals, dynamic-resolution constants and the game clock's floor. The game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09)
 - **`build` → `game`**, frame rate, kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09), checked: both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09): NieR's frame interval and dynamic-resolution floor at fixed addresses. The game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' addresses. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09)
 
-- **1.0.3 `main`** `3c10ec35…` ([patches.py:13](../../dm/games/010056B015FE8000/patches.py#L13))
+- **1.0.3 `main`** `3c10ec35…` ([patches.py:15](../../dm/games/010056B015FE8000/patches.py#L15))
   - cut `+0x591198`: 60 FPS present interval mode: 1 -> 0
   - cut `+0x9bad68`: 60 FPS NVN present interval: 2 -> 1
   - cut `+0x9bf528`: handheld lower bound follows preset minimum
@@ -681,8 +681,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9bf484`: dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (first load)
   - cut `+0x9bf4d4`: dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (second load)
   - cut `+0x9bf4f8`: dynamic resolution: good frame cost 30 -> 15 ms at 60 fps
-  - cut `+0x8fc858`: game clock floor: the comparison, 1 -> 0.5 of a 60 Hz frame an update (120 fps steps half a frame)
-  - cut `+0x8fc86c`: game clock floor: the step stored below it, 1.0 -> 0.5 (the same floor)
+  - cut `+0x8fc858`: game clock floor: the comparison, 1 -> 0.25 of a 60 Hz frame an update (120 fps steps half a frame)
+  - cut `+0x8fc86c`: game clock floor: the step stored below it, 1.0 -> 0.25 (the same floor)
   - launcher capabilities: DYNAMIC_RESOLUTION
   - host [hle_fpslock.c:65](../../dm/host/hle_fpslock.c#L65): frame interval and dynamic-resolution floor
 

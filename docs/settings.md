@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Touch when docked](#touch-when-docked), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
@@ -56,6 +56,10 @@ Hades II goes up to 300 %: it renders its whole picture, the HUD and text includ
 ### TV resolution
 
 Switch 2 games that query the display's resolution, while **Docked**. The output resolution the game is told its TV takes, as on a Switch 2 under System Settings › TV Output › Resolution: **Automatic**, the default, picks the largest of 720p, 1080p, 1440p and 4K that the screen holds; the others fix it there, all 16:9. Games that size their rendering from this query render fewer pixels at a lower tier (for example, Fire Emblem Fortune's Weave renders 960×540 into 1920×1080 at 1080p instead of 1280×720 into 2560×1440 at 1440p). Handheld mode keeps the Switch 2's own 1080p screen.
+
+### Touch when docked
+
+Mac, while **Docked**, off unless the game turns it on. A docked Switch has no touch screen within reach, so docked the game normally gets no touches and the mouse does nothing. Turned on, the left mouse button touches the game's screen in docked mode too, keeping the docked resolution: for games that are played by touch, such as the puzzles of Professor Layton and the New World of Steam, which turns it on and starts docked on the Mac (on the iPhone it starts handheld, for its Tap layout). Touches reach the game as a Switch never sends them, so a game may ignore them or misplace them; turn it off, or play **Handheld**, if taps miss.
 
 ### Upscaling
 
@@ -346,7 +350,7 @@ On the iPhone and iPad the gear starts at the top centre of the touch controls. 
 
 The menu holds **Console mode**, **Mute sound**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Tap** (no controls and every touch to the game, in handheld mode), **Touch controls** (**Size**, **Opacity**, **Swap A/B and X/Y**, **Left stick** / **D-pad** / **Right stick** / **L3 / R3** toggles, and **Reset** when changed; hidden in Tap or while a physical controller or keyboard is connected), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start (and **Reset to tested defaults** followed by **Play** clears touch-control customizations too); a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
-Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
+Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen (a profile with docked touch still takes the touches no control takes).
 
 ## Prewarm contributions
 
@@ -367,6 +371,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
+| Touch when docked (Mac) | `DM_TOUCH_DOCKED` | `1` on with the game's grid, `0` off, `panel` (the 1280x720 touch panel), `picture` (the pixels of the game's picture) |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Mute sound | `DM_AUDIO_MUTE` | `1` muted, `0` unmuted |
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |

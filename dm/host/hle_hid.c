@@ -1909,7 +1909,7 @@ HLE_FORCE("_ZN2nn3hid28ShowControllerFirmwareUpdateERKNS0_27ControllerFirmwareUp
 
 // Touch screen: TouchScreenState<N> = { int64 sampling number; int32 count; int32 reserved; TouchState[N] }, filled from the front end's touch points (hle_touch.c touch_fill_n:
 // the Mac's mouse, the iPhone touches no gamepad control takes, DM_KEYS taps) in handheld mode, as on the Switch, whose screen is out of reach when docked: a game may read touches
-// without checking the mode, so in console mode the state has no touch points. Super Mario Galaxy's pointer is the touch screen in handheld mode. hle_touch.c numbers
+// without checking the mode, so in console mode the state has no touch points unless the player turns on docked touch (touch_docked below). Super Mario Galaxy's pointer is the touch screen in handheld mode. hle_touch.c numbers
 // the states of both modes from its one count.
 // A read makes a sample only when 4 ms have passed since the newest one (or the mode changed) and otherwise copies the newest, as the Switch's touch resource does: it writes the
 // screen's LIFO every 4 ms (yuzu: GestureUpdatePeriod), so two reads within 4 ms see one sample and a Start / End edge sits in exactly one sampling number. The last 16 samples are kept
@@ -1923,7 +1923,7 @@ int touch_fill_n(void *out, int max, uint64_t now_ns, int points);
 #define TOUCH_HIST 16              // samples kept: the most GetTouchScreenStates<16> returns
 static pthread_mutex_t g_touch_mu = PTHREAD_MUTEX_INITIALIZER;   // guards the ring and the newest sample's time and mode; taken before hle_touch.c's g_tl
 static uint8_t g_touch_hist[TOUCH_HIST][0x290];   // TouchScreenState<16>: 0x10 + 0x28 * 16
-static int g_touch_kept, g_touch_newest, g_touch_points;   // samples kept (0-16), index of the newest, the points it was made with (1 handheld, 0 console)
+static int g_touch_kept, g_touch_newest, g_touch_points;   // samples kept (0-16), index of the newest, the points it was made with (touch_live: 0 none, 1 panel grid, 2 picture grid)
 static uint64_t g_touch_at, g_touch_started;   // now_ns() of the newest sample and of the first initialization
 static void touch_push(uint64_t now, int points) {
     int next = g_touch_kept ? (g_touch_newest + 1) % TOUCH_HIST : 0;
@@ -1931,22 +1931,44 @@ static void touch_push(uint64_t now, int points) {
     g_touch_newest = next; g_touch_at = now; g_touch_points = points;
     if (g_touch_kept < TOUCH_HIST) g_touch_kept++;
 }
+// Docked touch, read once: 0 off (the default: a docked Switch has no screen within reach, and a game may read touches without checking the mode), 1 on with the touch points on
+// the 1280x720 panel grid, 2 on with them in the pixels of the picture the game presents. DM_TOUCH_DOCKED: 0 off, 1 on with the profile's grid (touch_docked; the panel's when the
+// profile names none), panel, picture; unset, the profile's touch_docked (game.py DM_GAME_TOUCH_DOCKED / DM_GAME_TOUCH_GRID). It exists for a Mac player, who has a mouse in
+// either mode: the Mac launcher's Touch when docked sets it. Professor Layton and the New World of Steam (Unreal Engine 5, 1920x1080 docked) reads a docked touch as a pixel of
+// its picture, so on the panel grid its taps landed up and to the left of the pointer
+static _Atomic int g_touch_docked = -1;   // -1 until the first read
+static int touch_docked(void) {
+    _Atomic int *const mode = &g_touch_docked;
+    int m = atomic_load_explicit(mode, memory_order_relaxed);
+    if (m >= 0) return m;
+    const char *e = getenv("DM_TOUCH_DOCKED"); int grid = DM_GAME_TOUCH_GRID ? 2 : 1;
+    if (!e || !*e) m = DM_GAME_TOUCH_DOCKED ? grid : 0;
+    else if (!strcmp(e, "panel")) m = 1;
+    else if (!strcmp(e, "picture")) m = 2;
+    else if (!strcmp(e, "0") || !strcmp(e, "1")) m = *e == '1' ? grid : 0;
+    else { LOG("[RED] DM_TOUCH_DOCKED=%s: takes 0, 1, panel or picture; docked touch stays off", e); m = 0; }
+    int exp = -1;
+    if (atomic_compare_exchange_strong(mode, &exp, m) && m) LOG("touch: docked touch on, touch points %s", m == 2 ? "in the pixels of the presented picture" : "on the 1280x720 panel grid");
+    return atomic_load(mode);
+}
+// The points a touch screen sample is made with (hle_touch.c touch_fill_n): 1 in handheld mode, as on a Switch; in console mode docked touch's (0 unless the player turned it on)
+static int touch_live(void) { return dm_opmode() == 0 ? 1 : touch_docked(); }
 // Copy the newest min(want, kept) samples, newest first, into a TouchScreenState<N> array and return how many; a sample is made first when the grid or the mode asks for one
 static int touch_read(void *s, int N, int want) {
     keys_sync();   // DM_KEYS frame steps due in this frame (their touches), before the read
     size_t stride = 0x10 + 0x28 * (size_t)N;
     pthread_mutex_lock(&g_touch_mu);
     uint64_t now = now_ns();   // under the lock: read before it, another thread's newer sample would make now - g_touch_at wrap
-    int handheld = dm_opmode() == 0;
+    int points = touch_live();
     if (!g_touch_kept && g_touch_started) {
         // Horizon starts sampling at initialization. Brotato reads all 16 slots after its splash screens;
         // the history should already be full. Keep any latched finger edges for the newest sample.
         uint64_t elapsed = (now - g_touch_started) / TOUCH_GRID_NS;
         int older = elapsed < TOUCH_HIST ? (int)elapsed : TOUCH_HIST - 1;
         for (int i = older; i > 0; i--) touch_push(now - TOUCH_GRID_NS * (uint64_t)i, 0);
-        touch_push(now, handheld);
+        touch_push(now, points);
     }
-    if (!g_touch_kept || now - g_touch_at >= TOUCH_GRID_NS || g_touch_points != handheld) touch_push(now, handheld);
+    if (!g_touch_kept || now - g_touch_at >= TOUCH_GRID_NS || g_touch_points != points) touch_push(now, points);
     int cnt = want < g_touch_kept ? want : g_touch_kept;
     for (int i = 0; i < cnt; i++) {
         uint8_t *d = (uint8_t *)s + stride * (size_t)i;
@@ -1964,17 +1986,18 @@ HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEv", "connect to the hid touch scree
 // SDK 18 overload with two ints (Super Mario Galaxy); the SDK's own one opens the hid service and aborts in sm::Initialize
 HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEii", "connect to the hid touch screen (SDK 18 two-argument version); the host takes touch points from the front end", void, h_hid_InitTouch2, int a, int b) { (void)a; (void)b; h_hid_InitTouch(); }
 #define TOUCH(N) \
-    HLE_FORCE("_ZN2nn3hid19GetTouchScreenStateILm" #N "EEEvPNS0_16TouchScreenStateIXT_EEE", "touch screen current state (touch points only in handheld mode)", void, h_hid_Touch1_##N, void *s) { touch_read(s, N, 1); } \
-    HLE_FORCE("_ZN2nn3hid20GetTouchScreenStatesILm" #N "EEEiPNS0_16TouchScreenStateIXT_EEEi", "touch screen states: the newest min(n, 16) of a 16-sample history, newest first (touch points only in handheld mode)", int, h_hid_TouchN_##N, void *s, int n) { return n <= 0 ? 0 : touch_read(s, N, n > TOUCH_HIST ? TOUCH_HIST : n); }
+    HLE_FORCE("_ZN2nn3hid19GetTouchScreenStateILm" #N "EEEvPNS0_16TouchScreenStateIXT_EEE", "touch screen current state (touch points in handheld mode, or with docked touch on)", void, h_hid_Touch1_##N, void *s) { touch_read(s, N, 1); } \
+    HLE_FORCE("_ZN2nn3hid20GetTouchScreenStatesILm" #N "EEEiPNS0_16TouchScreenStateIXT_EEEi", "touch screen states: the newest min(n, 16) of a 16-sample history, newest first (touch points in handheld mode, or with docked touch on)", int, h_hid_TouchN_##N, void *s, int n) { return n <= 0 ? 0 : touch_read(s, N, n > TOUCH_HIST ? TOUCH_HIST : n); }
 TOUCH(1) TOUCH(2) TOUCH(3) TOUCH(4) TOUCH(5) TOUCH(6) TOUCH(7) TOUCH(8) TOUCH(9) TOUCH(10) TOUCH(11) TOUCH(12) TOUCH(13) TOUCH(14) TOUCH(15) TOUCH(16)
-// Gestures: recognized from the same touch points (hle_touch.c gesture_fill), so only in handheld mode too
+// Gestures: recognized from the same touch points (hle_touch.c gesture_fill), so only in handheld mode too, or with docked touch on (always on the panel grid: the recognizer's
+// distances are the panel's)
 int gesture_fill(void *out, int n, uint64_t now_ns);
 HLE_FORCE("_ZN2nn3hid17InitializeGestureEv", "connect to the hid gesture recognizer; the host recognizes gestures from the touch points", void, h_hid_InitGesture, void) {}
 // Two-argument overload (PRAGMATA, SDK 20.5.15): the SDK's own one opens the hid service and aborts in sm::Initialize (Result 0xe15), as the touch screen's above did
 HLE_FORCE("_ZN2nn3hid17InitializeGestureEii", "connect to the hid gesture recognizer (two-argument version); the host recognizes gestures from the touch points", void, h_hid_InitGesture2, int a, int b) { (void)a; (void)b; }
-HLE_FORCE("_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi", "gesture states, newest first (handheld mode: recognized from the touch points; console mode: none)", int, h_hid_Gestures, void *out, int n) {
+HLE_FORCE("_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi", "gesture states, newest first (handheld mode, or docked touch on: recognized from the touch points; otherwise none)", int, h_hid_Gestures, void *out, int n) {
     keys_sync();
-    return dm_opmode() == 0 ? gesture_fill(out, n, now_ns()) : 0;
+    return touch_live() ? gesture_fill(out, n, now_ns()) : 0;
 }
 
 // Six-axis details: the current state, at rest unless shaking, fusion off

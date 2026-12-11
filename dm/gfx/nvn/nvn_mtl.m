@@ -33164,6 +33164,7 @@ __attribute__((weak)) int front_screen_max_fps(void) { return 0; }   // front_ma
 __attribute__((weak)) int front_screen_capable_fps(void) { return front_screen_max_fps(); }   // front_mac.m: native rate before front_screen_match; iOS and unit tests follow front_screen_max_fps
 __attribute__((weak)) void front_screen_match(int fps) { (void)fps; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) void front_picture_shape(int w, int h) { (void)w; (void)h; }   // front_mac.m, front_ios.m; graphics unit tests have none
+__attribute__((weak)) void dm_touch_picture(int w, int h) { (void)w; (void)h; }   // hle_touch.c; graphics unit tests have none
 static CAFrameRateRange link_range(int mode) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_LINK_VTICK"); on = !(e && !strcmp(e, "0")); }
     int rate = mode == 3 ? 30 : mode == 2 ? 120 : 60, hz = on ? front_screen_max_fps() : 0;
@@ -33951,6 +33952,11 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         src = tex_made(t);
     }
     if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
+    // The size of the picture the game presents, for docked touch on the picture grid (hle_touch.c dm_touch_picture): the valid rectangle of its own texture (the crop of
+    // nvnWindowSetCrop, else the whole texture), taken here before a frame-generation snapshot (snap_take) replaces src with a copy at the shown size. Not present_shape:
+    // that is the layout's shape (1920x1080 whatever the texture, without a sized layer or DM_SCREEN_ASPECT)
+    // (present_crop_rect, the one definition of the valid rectangle: a crop outside the texture reports nothing, and the present fails on it as before)
+    { NSUInteger r[4]; if (present_crop_rect(src, crop, r)) dm_touch_picture((int)r[2], (int)r[3]); }
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();
     {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product

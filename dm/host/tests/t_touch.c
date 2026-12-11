@@ -9,9 +9,13 @@ int touch_fill(void *out, uint64_t now_ns);
 int touch_fill_n(void *out, int max, uint64_t now_ns, int points);
 static int fails, cases;
 typedef struct { int64_t dt; uint32_t attr; int32_t fid, x, y; } want_pt;
-static void expect(const char *what, uint64_t now, int64_t samp, int n, const want_pt *w) {
+void dm_touch_picture(int w, int h);
+// One read with the given points argument (1 the panel grid, 2 the presented picture's pixels), compared byte for byte with the hand-written state
+static void expect_pts(const char *what, uint64_t now, int64_t samp, int n, const want_pt *w, int points);
+static void expect(const char *what, uint64_t now, int64_t samp, int n, const want_pt *w) { expect_pts(what, now, samp, n, w, 1); }
+static void expect_pts(const char *what, uint64_t now, int64_t samp, int n, const want_pt *w, int points) {
     uint8_t got[0x290], exp[0x290]; memset(exp, 0, sizeof exp);
-    int r = touch_fill(got, now);
+    int r = touch_fill_n(got, 16, now, points);
     int32_t cnt = n; memcpy(exp, &samp, 8); memcpy(exp + 8, &cnt, 4);
     for (int i = 0; i < n; i++) {
         uint8_t *s = exp + 0x10 + 0x28 * i; int32_t d = 30;
@@ -63,6 +67,15 @@ int main(void) {
         int r = touch_fill_n(got, 16, T0 + 283333339, 0); cases++;
         if (r != 0 || memcmp(got, exp, sizeof exp)) { fails++; printf("\u2717 console mode: an empty state numbered 18\n"); } else printf("\u2713 console mode: an empty state numbered 18\n"); }
     expect("handheld after console mode: number 19, the Start kept (640, 360)", T0 + 300000006, 19, 1, (want_pt[]){{16666667, 1, 6, 640, 360}});
+    // 9 Docked touch on the picture grid (points 2): the panel grid until a present reports the picture's size, then its pixels; a size out of range is ignored; points 1 stays on the panel
+    expect_pts("picture grid before any present: the panel's (640, 360)", T0 + 316666673, 20, 1, (want_pt[]){{16666667, 0, 6, 640, 360}}, 2);
+    dm_touch_picture(1920, 1080);
+    expect_pts("picture grid at 1920x1080: (960, 540)", T0 + 333333340, 21, 1, (want_pt[]){{16666667, 0, 6, 960, 540}}, 2);
+    dm_touch_picture(0, 720); dm_touch_picture(20000, 1080);
+    expect_pts("a picture size out of range is ignored: still (960, 540)", T0 + 350000007, 22, 1, (want_pt[]){{16666667, 0, 6, 960, 540}}, 2);
+    expect("points 1 keeps the panel grid: (640, 360)", T0 + 366666674, 23, 1, (want_pt[]){{16666667, 0, 6, 640, 360}});
+    dm_touch g = {6, 0.999f, 0.999f}; dm_touch_set(&g, 1);
+    expect_pts("near the edge of the picture grid: (1918, 1078)", T0 + 383333341, 24, 1, (want_pt[]){{16666667, 0, 6, 1918, 1078}}, 2);
     printf("== %d checks, %d failed ==\n", cases, fails);
     return fails != 0;
 }

@@ -95,6 +95,6 @@ static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_arrange(UIView *view, DmLayout layout);
 void dm_gamepad_reset(void);
-void dm_gamepad_opmode_changed(void);   // the console mode changed (the in-game menu, a TV): the Tap layout exists only in handheld mode
+void dm_gamepad_opmode_changed(void);   // the console mode changed (the in-game menu, a TV): the Tap layout exists only in handheld mode (docked touch, where a profile has it, needs no Tap)
 
 NS_ASSUME_NONNULL_END

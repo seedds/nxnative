@@ -46,24 +46,33 @@ void dm_touch_set(const dm_touch *t, int n) {
 }
 void dm_touch_script(const dm_touch *t, int n) { touch_apply(t, n); }
 
+// The size of the picture the game presents (nvn_mtl.m present_enqueue reports it on every present: the crop of its window texture, else the whole texture), w | h << 32, 0 before the first present.
+// Docked touch on the picture grid (hle_hid.c touch_live, DM_TOUCH_DOCKED=picture) reports touch points in its pixels
+static _Atomic uint64_t g_picture;
+void dm_touch_picture(int w, int h) {
+    if (w > 0 && h > 0 && w <= 16384 && h <= 16384) atomic_store_explicit(&g_picture, (uint64_t)(uint32_t)w | (uint64_t)(uint32_t)h << 32, memory_order_relaxed);
+}
 static int32_t clampi(float v, int hi) { int32_t r = (int32_t)(v * (float)(hi + 1)); return r < 0 ? 0 : r > hi ? hi : r; }
 // Fill one TouchScreenState<max> (out is 0x10 + 0x28 · max bytes; max 1–16); now_ns is used for delta_time. Returns the number of touch points written.
 // Fingers beyond max are left for a later read (their Start / End is not used up). points 0 is a read in console mode, when the screen is out of reach: the state
 // has no touch points and the fingers are left as they are, but it takes the next sample number, so the numbers rise from sample to sample whatever the mode. Unity's
 // touch reader (Aokana main+0xd2bde0) takes a state only if its number is above the last one it took, empty states included
+// points 1 reports the fingers on the 1280x720 panel grid, as a Switch's screen does; points 2 in the pixels of the presented picture (dm_touch_picture; the panel grid before
+// the first present), for docked touch with DM_TOUCH_DOCKED=picture: Professor Layton and the New World of Steam (Unreal Engine 5) docked reads touch points as pixels of its 1920x1080 picture
 int touch_fill_n(void *out, int max, uint64_t now_ns, int points) {
     if (max < 1) max = 1; else if (max > 16) max = 16;
     uint8_t *o = out; memset(o, 0, 0x10 + 0x28 * (size_t)max);
     pthread_mutex_lock(&g_tl);
     int64_t samp = ++g_tsamp; int64_t dt = g_tlast_ns ? (int64_t)(now_ns - g_tlast_ns) : 0; g_tlast_ns = now_ns;
-    int k = 0;
+    int k = 0, gw = 1280, gh = 720;   // the grid: the panel's, or the presented picture's for points 2
+    if (points == 2) { uint64_t pic = atomic_load_explicit(&g_picture, memory_order_relaxed); if (pic) { gw = (int)(uint32_t)pic; gh = (int)(pic >> 32); } }
     for (int id = 0; points && id < 16 && k < max; id++) {
         if (g_f[id].st == F_EMPTY) continue;
         uint32_t attr = 0;
         if (!g_f[id].reported) { attr |= 1; g_f[id].reported = 1; }          // Start (reported for the first time this time)
         else if (g_f[id].st == F_LIFTED) attr |= 2;                         // End (Start already reported, already lifted)
         uint8_t *s = o + 0x10 + 0x28 * k++;
-        int32_t x = clampi(g_f[id].x, 1279), y = clampi(g_f[id].y, 719), d = 30, zero = 0, fid = id;
+        int32_t x = clampi(g_f[id].x, gw - 1), y = clampi(g_f[id].y, gh - 1), d = 30, zero = 0, fid = id;
         memcpy(s + 0x00, &dt, 8); memcpy(s + 0x08, &attr, 4); memcpy(s + 0x0c, &fid, 4);
         memcpy(s + 0x10, &x, 4); memcpy(s + 0x14, &y, 4); memcpy(s + 0x18, &d, 4); memcpy(s + 0x1c, &d, 4); memcpy(s + 0x20, &zero, 4);
         if (attr & 2) {                                                      // End has been reported: release; if the same id was pressed again in the meantime, turn it into a new press
@@ -73,7 +82,7 @@ int touch_fill_n(void *out, int max, uint64_t now_ns, int points) {
     }
     pthread_mutex_unlock(&g_tl);
     int32_t cnt = k; memcpy(o + 0, &samp, 8); memcpy(o + 8, &cnt, 4);
-    // DM_TOUCH_LOG=1 (acceptance diagnostics): each sample made with non-zero touch points logs one line -- sample number, touch count, and for each point finger_id / panel x,y / attributes (1 Start, 2 End); capped at 500 lines
+    // DM_TOUCH_LOG=1 (acceptance diagnostics): each sample made with non-zero touch points logs one line -- sample number, touch count, and for each point finger_id / x,y on the sample's grid (the panel's, or the picture's for points 2) / attributes (1 Start, 2 End); capped at 500 lines
     static int lg = -1, nl; if (lg < 0) lg = getenv("DM_TOUCH_LOG") != NULL;
     if (lg && k && nl < 500) {
         char b[256]; int m = snprintf(b, sizeof b, "touch read sample %lld points %d", (long long)samp, k);

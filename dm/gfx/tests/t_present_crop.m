@@ -26,6 +26,7 @@ static int failed, cases;
 static const uint8_t colors[4][4]={{255,0,0,255},{0,255,0,255},{0,0,255,255},{255,255,0,255}};
 #ifndef CROP_LEGACY_HEADER
 extern int g_shape_w,g_shape_h;   // t_host_stubs.c: the last shape the present reported to the front end
+extern int g_touch_pic_w,g_touch_pic_h;   // t_host_stubs.c: the last picture size the present reported to the touch screen (docked touch's picture grid)
 extern int g_layer_hdr,g_layer_hdr_calls;   // t_host_stubs.c: the HDR layer the present asked for (front_layer_hdr)
 #endif
 
@@ -799,8 +800,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         win_t w3={.ntex=1};w3.tex[0]=(NVNtexture *)&st;set((NVNwindow *)&w3,crop54[0],crop54[1],crop54[2],crop54[3]);
         mtl_present_progress(&before,&done);
         present(&queue,(NVNwindow *)&w3,0);display_ticket(w3.ticket[0],before);
-        h_nvnWindowFinalize((NVNwindow *)&w3);
         EXPECT("the shape reported to the front end is the layer's, width",1920,g_shape_w);EXPECT("the shape reported to the front end is the layer's, height",1080,g_shape_h);
+        // The touch screen's picture grid (docked touch, hle_touch.c dm_touch_picture) takes the texels presented: the crop's size, else the whole texture's, not the layout shape
+        EXPECT("the picture size reported to the touch screen is the crop's, width",crop54[2],g_touch_pic_w);EXPECT("the picture size reported to the touch screen is the crop's, height",crop54[3],g_touch_pic_h);
+        set((NVNwindow *)&w3,0,0,0,0);mtl_present_progress(&before,&done);present(&queue,(NVNwindow *)&w3,0);display_ticket(w3.ticket[0],before);
+        EXPECT("without a crop, the picture size reported to the touch screen is the texture's, width",TW,g_touch_pic_w);EXPECT("without a crop, the picture size reported to the touch screen is the texture's, height",TH,g_touch_pic_h);
+        h_nvnWindowFinalize((NVNwindow *)&w3);
         res_remove(sw);
     }
     {   // HDR: a PQ frame queued through nvnQueuePresentTexture while vi's last answer was HDR keeps the PQ decode when the game gets an SDR answer before the queue worker replays

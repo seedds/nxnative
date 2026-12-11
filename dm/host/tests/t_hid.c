@@ -923,9 +923,28 @@ static void touch_hist_clear(void) { g_touch_kept = 0; g_touch_started = 0; }
 static int64_t touch_num(const uint8_t *p) { int64_t v; memcpy(&v, p, 8); return v; }
 static int32_t touch_cnt(const uint8_t *p) { int32_t v; memcpy(&v, p + 8, 4); return v; }
 static int touch_guard(const uint8_t *buf, size_t from, size_t to) { for (size_t i = from; i < to; i++) if (buf[i] != 0xA5) return 0; return 1; }
+// Docked touch (touch_docked): DM_TOUCH_DOCKED, or the profile's touch_docked when unset, decides the points a console-mode sample asks for (0 none, 1 the panel grid,
+// 2 the picture's pixels; another value logs [RED] and leaves it off); handheld mode always asks for the panel grid. The switch is read once, so each case starts it afresh
+static void t_touch_docked(void) {
+    uint8_t s[0x10 + 0x28 * 16 + 64];
+    static const struct { const char *env; int want; } cases[] = {
+        {NULL, DM_GAME_TOUCH_DOCKED ? (DM_GAME_TOUCH_GRID ? 2 : 1) : 0}, {"0", 0}, {"1", DM_GAME_TOUCH_GRID ? 2 : 1}, {"panel", 1}, {"picture", 2}, {"", DM_GAME_TOUCH_DOCKED ? (DM_GAME_TOUCH_GRID ? 2 : 1) : 0}, {"on", 0}, {"PANEL", 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        if (cases[i].env) setenv("DM_TOUCH_DOCKED", cases[i].env, 1); else unsetenv("DM_TOUCH_DOCKED");
+        atomic_store(&g_touch_docked, -1); touch_hist_clear(); touch_stub_n = 1; touch_stub_attr[0] = 1;
+        g_mode = 1; motion_now += TOUCH_GRID_NS; h_hid_Touch1_16(s);
+        char what[120]; snprintf(what, sizeof what, "touch: docked, DM_TOUCH_DOCKED=%s asks for points %d", cases[i].env ? cases[i].env : "(unset: the profile's)", cases[i].want);
+        CHECK(touch_points == cases[i].want && touch_cnt(s) == (cases[i].want ? 1 : 0), what);
+        g_mode = 0; motion_now += TOUCH_GRID_NS; h_hid_Touch1_16(s);
+        CHECK(touch_points == 1, "touch: handheld asks for the panel grid whatever docked touch is");
+    }
+    unsetenv("DM_TOUCH_DOCKED"); atomic_store(&g_touch_docked, 0); touch_stub_n = 0; touch_stub_attr[0] = 0; g_mode = 1;
+}
 static void t_touch_sampling(void) {
     uint8_t s[0x10 + 0x28 * 16 + 64]; int64_t prev = 0, v;
     touch_hist_clear(); touch_stub_n = 0; memset(touch_stub_attr, 0, sizeof touch_stub_attr);
+    atomic_store(&g_touch_docked, 0);   // docked touch off, whatever the profile this test is built for (t_touch_docked covers it)
     const int modes[] = {1, 1, 0, 0, 1, 0};
     for (int i = 0; i < 6; i++) {
         g_mode = modes[i]; memset(s, 0, sizeof s);
@@ -2059,6 +2078,7 @@ int main(void) {
     t_pair_half_pause();
     t_six_ic_info();
     t_touch_sampling();
+    t_touch_docked();
     t_rec();
     {
         const uint32_t id = NPAD_NO1;

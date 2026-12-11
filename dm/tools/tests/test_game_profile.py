@@ -153,6 +153,21 @@ class MemMapLimit(unittest.TestCase):
             self.assertIn('.mem_map_limit = 0', text)
 
 
+class TouchDocked(MemMapLimit):
+    """touch_docked: off by default; panel / picture turn docked touch on with that grid, and a profile with it starts docked in the Mac launcher (DM_GAME_OPMODE_MAC)."""
+    def test_macros_and_validation(self):
+        for rows, docked, grid, mac in (('', 0, 0, 1), ('touch_docked\tpanel\n', 1, 0, 1), ('touch_docked\tpicture\n', 1, 1, 1),
+                                        ('op_mode\thandheld\n', 0, 0, 0), ('op_mode\thandheld\ntouch_docked\tpicture\n', 1, 1, 1)):
+            rc, text = self.header_text(rows)
+            self.assertEqual(rc, 0, text)
+            self.assertIn(f'#define DM_GAME_TOUCH_DOCKED {docked}', text)
+            self.assertIn(f'#define DM_GAME_TOUCH_GRID {grid}', text)
+            self.assertIn(f'#define DM_GAME_OPMODE_MAC {mac}', text)
+        rc, out = self.header_text('touch_docked\ton\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('touch_docked must be off, panel or picture: on', out)
+
+
 class ShaderCovers(unittest.TestCase):
     BASE = ('build\tv0\t1.0.0\tmain=' + 'a' * 32 + '\n'
             'build\tv65536\t1.1.0\tmain=' + 'b' * 32 + '\n'

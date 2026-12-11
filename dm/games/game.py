@@ -279,6 +279,8 @@ def header_one(g):
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
     if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
+    td = g.get('touch_docked', 'off')   # docked touch by default (hle_hid.c touch_docked; DM_TOUCH_DOCKED overrides): off, as a docked Switch has no screen within reach, or on with the touch points on the 1280x720 panel grid or in the pixels of the picture the game presents (Professor Layton and the New World of Steam, Unreal Engine 5, reads them so docked)
+    if td not in ('off', 'panel', 'picture'): sys.exit(f'{g.id}: touch_docked must be off, panel or picture: {td}')
     pm = g.get('perf_mode', 'follow')   # the performance mode reported (hle_oe.c): follow = the operation mode's (Boost docked, Normal handheld), boost = Boost always
     if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')
     dmo = g.get('depth_mode', 'gl')   # the NVN depth mode the game sets, for the pipeline archive made offline (dm/gfx/tools/pso_offline.py; the host follows the game at run time): gl / zero
@@ -331,6 +333,9 @@ def header_one(g):
          *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
          f'#define DM_GAME_PAD_LAYOUT {("simple", "full", "touch").index(pl)}',
          f'#define DM_GAME_OPMODE {int(om == "console")}',
+         f'#define DM_GAME_TOUCH_DOCKED {int(td != "off")}',
+         f'#define DM_GAME_TOUCH_GRID {int(td == "picture")}',
+         f'#define DM_GAME_OPMODE_MAC {int(om == "console" or td != "off")}',   # the Mac launcher's Console mode default (settings.tsv): docked for a game with docked touch, whose mouse works there at the docked resolution; the iPhone keeps op_mode, as its Tap layout is handheld only
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_TEX_FLUSH_UPLOAD {int(tfu == "on")}',
          f'#define DM_GAME_TEX_COPY_STAGING_BUILD "{sc[1] if sc else ""}"',

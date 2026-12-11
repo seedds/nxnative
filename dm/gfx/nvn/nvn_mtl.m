@@ -29818,7 +29818,7 @@ enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EX
 // A scaler is keyed by the textures' sizes, not by the input's: NVN2 reports a range of inputs (hle_nvn.c nvnDlssNetworkBuilderGetOptimalSettings), and a game with a dynamic resolution
 // renders a new size into the same textures as often as each frame. MetalFX's input content properties take that: the scaler's input is the textures' common size, its content scale
 // runs from that size's (the content filling them; no less than the device's least) up to the most the device takes, and each evaluation sets its own content size. Keyed by the input's size, every new size made
-// a scaler again (a Metal compile) and lost the history. An input whose scale falls outside the range (smaller than the device's most) makes one for its own scale, as before
+// a scaler again (a Metal compile) and lost the history. An input smaller than the device supports uses the bilinear draw for that frame and leaves the scaler cache intact.
 // DLSS's bias-current-colour mask is MetalFX's reactive mask: both run from 0 (the network's own history) to 1 (the current colour alone, history ignored), in the input's
 // pixels, so the scaler is made for the mask's format and takes its texture and corner (Star Fox: R8, 0 or 1, over a band at the top and bottom of its cinematics). A mask
 // format MetalFX makes no scaler for is dropped with a red line and the scaler made without it (mask 0 everywhere), rather than losing the scaler to the bilinear stand-in
@@ -29956,6 +29956,16 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     dlss_scaler *prev = NULL;
     for (int i = 0; i < DLSS_KEEP; i++)
         if (g_dlss[i].net == c->net && g_dlss[i].net && g_dlss[i].cur) { prev = &g_dlss[i]; break; }
+    static float max_scale;
+    if (max_scale <= 0) max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
+    if (max_scale > 0 && s_hi > max_scale) {
+        // A descriptor beyond MetalFX's limit fails even when the textures can hold a supported size next frame.
+        if (prev) prev->fresh = 1;
+        static int once;
+        if (!once++) MLOG("[RED] DLSS: input %lux%lu → %lux%lu needs %.2fx, beyond MetalFX's %.2fx limit; scaling that frame bilinearly",
+                          (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height, s_hi, max_scale);
+        return NULL;
+    }
     // Resolve the final descriptor before looking it up. A network changing
     // only its backing can reuse the history in its output-sized scaler.
     const int same_output = prev && !memcmp(prev->key, key, 5 * sizeof(*key)) &&
@@ -29982,7 +29992,7 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     NSError *err = nil;
     if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
     e->lo = MIN(s_lo, MAX(MIN((float)out.width / (float)bw, (float)out.height / (float)bh), [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev]));
-    e->hi = MAX(s_hi, [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev]);
+    e->hi = max_scale > 0 ? max_scale : s_hi;
     MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
     d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
     d.inputWidth = bw; d.inputHeight = bh; d.outputWidth = out.width; d.outputHeight = out.height;

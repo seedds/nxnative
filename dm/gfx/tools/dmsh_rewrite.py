@@ -75,16 +75,23 @@ def bit0_mask(msl):
     out = BIT0_BODY.sub(body, msl)
     return out if out != msl else msl
 
-TG_FENCE = 'atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14g/g14s and A14-A16 g13p/g14p/g15p; verified with metalfe-32023.922.4 / metal-tt 32023.922, macOS 27.2.1), Apple's GPU backend
+# emits no hardware fence instruction for atomic_thread_fence(mem_flags::mem_threadgroup, ..., thread_scope_simdgroup) (bit-for-bit identical to no fence), so a cross-lane load
+# in a warp can read an old word stored earlier in shared memory (Ocarina of Time agl_ndsr_vr_light fa3033d05c0a41d6 on M2 Pro, GitHub issue #3945: lanes 30-31 read stale data
+# from lane 3's 7th store across dmsh_tg_fence, flickering pixels at x mod 64 = 14, 15, y mod 8 = 1: 795 -> 8-9 with mem_device added; encoder time unchanged at 5.14 ms).
+# Adding mem_flags::mem_device (in spill order so tg_spill and dmsh_meshstage._device do not duplicate it) emits the 2-byte memory fence `f5 96` on AGX1 across compute, object
+# and mesh shaders, and compiles to bit-for-bit identical machine code (zero extra instructions) on M3+/A17+ (g15s-g17s, g16p-g18p).
+TG_FENCE = 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
 TG_FENCE_FN = re.compile(r'\bvoid dmsh_tg_fence\(\)\s*\{')   # tg_fence looks for the name 'dmsh_tg_fence' before it runs this: a change of the name here is one there too
 def tg_fence(src):
     """Warp-synchronous shared memory. Ampere code relies on lockstep warps and leaves the barrier out of small scans (Unreal's GPU radix sort downsweep d032ce5090303e01
     at 0x2eb0: STS / LDS [x-4] / STS / LDS [x-8]); for one thread the load and the earlier store do not alias, so Metal moves the load above the store and reads another
     lane's old value (Orbitals: Niagara's sorted index list wrong every frame, PR #1775). The translator calls dmsh_tg_fence() before each shared memory load that some path
     reaches from a shared memory store with no barrier between (SharedMemoryFence.cs). Its body there is a memory barrier at workgroup scope, which SPIRV-Cross prints as a
-    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on threadgroup memory, which is the order a warp needs and, not being
-    an execution barrier, safe in divergent code. A kernel whose arrays spill to device memory gets the device scope too (tg_spill, after this). The text rule before it put a
-    fence after every threadgroup store: 25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
+    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on device | threadgroup memory (see the note above TG_FENCE: mem_threadgroup alone
+    emits no instruction on AGX1, GitHub issue #3945), which is the order a warp needs and, not being an execution barrier, safe in divergent code. The flag order matches
+    tg_spill and dmsh_meshstage._device so spilled arrays do not duplicate mem_device. The text rule before SharedMemoryFence.cs put a fence after every threadgroup store:
+    25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
     if 'dmsh_tg_fence' not in src: return src   # every helper match needs its name; let the pattern check its declaration
     m = TG_FENCE_FN.search(src)
     if not m: return src

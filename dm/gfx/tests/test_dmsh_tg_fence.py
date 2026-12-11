@@ -81,6 +81,7 @@ class Rewrite(unittest.TestCase):
 
     def test_it_is_a_simdgroup_memory_fence_not_a_barrier(self):
         self.assertIn('thread_scope_simdgroup', FENCE)
+        self.assertIn('mem_flags::mem_device | mem_flags::mem_threadgroup', FENCE)   # AGX1 emits no fence instruction for mem_threadgroup alone (#3945)
         self.assertNotIn('barrier', FENCE)
         self.assertNotIn('threadgroup_barrier', tg_fence(SCAN % 64))
 
@@ -93,11 +94,16 @@ class Rewrite(unittest.TestCase):
         self.assertNotIn('dmsh_tg_fence();', src)
         self.assertEqual(helper_body(tg_fence(src)), FENCE)
 
-    def test_spilled_arrays_get_device_fences(self):   # tg_spill runs after tg_fence: an array past abi.TG_MAX moves to device memory, and so must the fence's scope
+    def test_spilled_arrays_keep_device_fences_without_duplication(self):   # tg_spill and dmsh_meshstage._device run after tg_fence and must not duplicate mem_device
+        import dmsh_meshstage
         n = abi.TG_MAX // 4 + 1024
         src, spill = tg_spill(tg_fence(SCAN % n))
         self.assertGreater(spill, abi.TG_MAX)
-        self.assertEqual(helper_body(src), 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);')
+        self.assertEqual(helper_body(src), FENCE)
+        self.assertNotIn('mem_device | mem_flags::mem_device', src)
+        m_src = dmsh_meshstage._device(tg_fence(SCAN % 64))
+        self.assertEqual(helper_body(m_src), FENCE)
+        self.assertNotIn('mem_device | mem_flags::mem_device', m_src)
 
     @unittest.skipUnless(shutil.which('xcrun') and subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'], capture_output=True).returncode == 0, 'no Metal compiler')
     def test_compiles(self):

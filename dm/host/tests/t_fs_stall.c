@@ -49,7 +49,8 @@ static int remove_entry(const char *path, const struct stat *sb, int type, struc
 
 static int g_logfd = -1;   // stderr, redirected to a temp file the test reads back and truncates
 static char *log_text(void) {
-    off_t n = lseek(g_logfd, 0, SEEK_END); char *b = calloc(1, (size_t)n + 1);
+    off_t n = lseek(g_logfd, 0, SEEK_END); if (n < 0) n = 0;   // a failed seek reads as an empty log, never a zero-size buffer
+    char *b = calloc(1, (size_t)n + 1);
     if (n > 0) { ssize_t k = pread(g_logfd, b, (size_t)n, 0); (void)k; }
     return b;
 }

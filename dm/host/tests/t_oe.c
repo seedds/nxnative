@@ -180,6 +180,7 @@ int main(void) {
     CHECK(h_oe_InactivityMode() == 2 && h_oe_InactivityExtQ(), "unsafe inactivity extension is mode 2");
     h_oe_InactivityExtSafe(0x100);
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "clearing the extension restores mode 0");
+    CHECK(!h_oe_TensorRt() && !h_oe_TensorRt(), "TensorRT: not supported, answered without the am session");
     CHECK(empty(), "empty queue at start: returns false and leaves the output alone");
     h_oe_FinishLogo();
     CHECK(empty(), "finishing absent startup logo does not notify without registration");

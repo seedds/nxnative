@@ -1586,3 +1586,11 @@ HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless: disconnects s
 HLE_FORCE("_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", "local wireless: network config of active room", Result, h_ldn_NetCfg, void *o) {
     return ldn_get_netcfg(&g_ldn, o);
 }
+// Super Smash Bros. Ultimate 13.0.5 calls this with 0 (Disabled) on entering Local Wireless once GetState is not None; without a
+// takeover the SDK's own body dereferences the ldn service object the host never opens (SIGSEGV at addr 0). The LAN carries no
+// Bluetooth controller bandwidth to trade, so the restriction has nothing to change here: accepted in every mode.
+HLE_FORCE("_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
+          "local wireless: wireless controller restriction accepted (nothing to restrict over the LAN)", Result, h_ldn_WcRestrict, int r) {
+    (void)r;
+    return RES_OK;
+}

@@ -239,9 +239,17 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
     return dm_net_lan_peer_interface(ip_n) != 0;
 }
 
+// ApplicationControlProperty::LocalCommunicationId[0] (control.nacp +0x30B0, little-endian u64):
+// Horizon resolves nn::ldn AutoLocalCommunicationId (-1) to this entry so cross-version titles
+// advertise and filter on their shared ID; falls back to DM_GAME_PROGRAM_ID when absent or zero.
+enum { NACP_LOCAL_COMM_ID = 0x30b0 };
+
 static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
     if (lcid != UINT64_MAX) return lcid;
     if (ctx->test_default_lcid) return ctx->test_default_lcid;
+    uint64_t nacp_lcid = 0;
+    if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid)
+        return nacp_lcid;
     return DM_GAME_PROGRAM_ID;
 }
 
@@ -1577,4 +1585,24 @@ HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless: disconnects s
 }
 HLE_FORCE("_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", "local wireless: network config of active room", Result, h_ldn_NetCfg, void *o) {
     return ldn_get_netcfg(&g_ldn, o);
+}
+
+// Experimental HLE for nn::ldn::SetWirelessControllerRestriction.
+// Prevents a null service dereference observed in Super Smash Bros. Ultimate.
+// The wireless controller restriction is not applied to host controllers.
+HLE_FORCE(
+    "_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
+    "local wireless: experimental controller restriction handling without the console service",
+    Result,
+    h_ldn_WirelessControllerRestriction,
+    int restriction
+) {
+    if (!dm_net_lan_isolated())
+        return RES_FAIL;
+
+    if (restriction != 0 && restriction != 1)
+        return LDN_RES_INVALID_ARG;
+
+    LOG("ldn: wireless controller restriction %d (experimental)", restriction);
+    return RES_OK;
 }

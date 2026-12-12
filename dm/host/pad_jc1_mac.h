@@ -102,6 +102,13 @@ static void jc1_handshake(jc1_dev *d) {
     jc1_step(d->id);
 }
 
+// Both accessories use the same MCU. These helpers use g_ring_lock; complete
+// mode changes are serialized by g_ring_api, never by the main run loop.
+static int ir_owns_locked(uint32_t token);
+static int ir_used_locked(uint32_t token);
+#include "pad_ringcon_mac.h"
+#include "pad_ir_mac.h"
+
 // GameController's controllers of these Joy-Cons, by product category ("Nintendo Switch Joy-Con (L)", "(R)", "(L/R)", as pad_apple.h): the sides each holds (bit 0 left, bit 1 right)
 static int jc1_gc_sides(GCController *c) {
     NSString *k = c.productCategory;
@@ -216,6 +223,8 @@ static void jc1_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
     jc1_dev *d = ctx;
     if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || len <= 0) return;
     size_t n = (size_t)len;
+    ir_report(d, r, n);
+    int ring_active = ring_report(d, r, n);
     if (report_id == 0x21) {   // a subcommand's reply: the IMU calibration, or a stick calibration block
         if (jc1_unit_cal(&d->unit, r, n)) {
             const jc1_cal *c = &d->unit.cal;
@@ -228,7 +237,7 @@ static void jc1_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
         }
         return;
     }
-    if (report_id != 0x30 || n < JC1_REPORT_LEN || r[0] != 0x30) return;   // nothing below reads a report shorter than 0x30's 49 bytes
+    if ((report_id != 0x30 && report_id != 0x31) || n < JC1_REPORT_LEN || r[0] != report_id) return;
     uint64_t now = now_ns();
     if (!d->said) {
         d->said = 1;
@@ -239,7 +248,7 @@ static void jc1_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
     d->buttons = jc1_joy_buttons(r, d->right);
     jc1_joy_stick(&d->stick, r, n, d->right, d->st);
     jc1_sample s[JC1_IMU_SAMPLES];
-    int k = jc1_input(&d->unit, r, n, !d->right, now, s);
+    int k = jc1_input_count(&d->unit, r, n, !d->right, now, s, ring_active && report_id == 0x30 ? 2 : 3);
     if (k > 0) { d->quiet_said = 0; if (d->unit.cal.have) d->wait = JC1_WAIT_NS; }   // streaming and calibrated: the watchdog's wait starts over
     if (g_jc1_log >= 3 && now - d->logged > 1000000000ull) {   // the chip's own counts, against the calibration's origin and the learned rest
         d->logged = now;
@@ -314,6 +323,8 @@ static void jc1_removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef
     while (*link && (*link)->hid != hid) link = &(*link)->next;
     if (!*link) return;
     jc1_dev *d = *link; *link = d->next;
+    ir_removed((uint32_t)d->id);
+    ring_removed(d->id);
     LOG("[jc1] %s Joy-Con gone", jc1_name(d));
     // Unregister while its buffer and context still exist; the main run loop serializes removal with its report callbacks, its handshake steps and the rumble tick. Its writes
     // still queued finish (or fail) before the device is closed
@@ -332,6 +343,10 @@ static void jc1_watchdog(void) {
     uint64_t now = now_ns();
     for (jc1_dev *d = g_jc1_devs; d; d = d->next) {
         if (d->steps) continue;
+        pthread_mutex_lock(&g_ring_lock);
+        int ir_busy = ir_owns_locked((uint32_t)d->id);
+        pthread_mutex_unlock(&g_ring_lock);
+        if (ir_busy) continue;   // an ordinary handshake would cancel IR mode
         if (jc1_quiet(&d->unit.stream, d->asked, d->wait, now)) {
             if (!d->quiet_said || g_jc1_log) LOG("[jc1] %s Joy-Con: no sensor data for %.0f s: asking for the sensor again", jc1_name(d), (double)d->wait / 1e9);
             d->quiet_said = 1;

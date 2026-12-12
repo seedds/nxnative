@@ -875,8 +875,14 @@ static void jc1pad_read(jc1_pad *d) {
     if (hq_blocks_input(g_hq.phase)) return;
     int p = jc1pad_player(d);
     uint64_t m; int32_t s[4]; if (!jc1_pad_state(d, &m, s)) return;
-    if (p < 0) {   // joins at its first button
-        if (!pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0) return;
+    if (p < 0) {   // An explicit DM_PAD_PRESS_TO_JOIN=0 also selects an original Joy-Con at connection.
+        const char *join = getenv("DM_PAD_PRESS_TO_JOIN");
+        int autojoin = join && !strcmp(join, "0");
+        // The first HID report schedules retirement of the same GameController
+        // device. Let that run before choosing a slot, so it cannot take two.
+        if (autojoin) for (GCController *c in GCController.controllers)
+            if (jc1_gc_unread(c) && pad_slot_of(&g_slots, (__bridge const void *)c) >= 0) return;
+        if ((!autojoin && !pad_slot_ready(&g_slots, d, m)) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_jc1_rumble);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers

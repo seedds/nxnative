@@ -128,8 +128,9 @@ final class VisionShellUITests: XCTestCase {
         }
     }
 
-    // The curve is laid out with one depth, PlayLayout.sceneDepth (200 pt), at any curvature, and the real tray does not move when the curve turns on or
-    // the curvature changes (on the headset the window jumped and its controls went when the depth followed the curve).
+    // The curve is laid out with one depth, PlayLayout.sceneDepth (200 pt), at any curvature (on the headset the window jumped and its controls went
+    // when the depth followed the curve). The real tray follows the curved screen's left edge, which moves right as the chord shrinks, so its x grows
+    // with the curvature and is unchanged at curvature 0; its y never changes.
     // The depth is read from the curve's own GeometryReader3D (CurvedScreen.swift shows it as play.curved.depth in this harness only). A flat window has
     // no curve to read, and onGeometryChange3D on its root content reports depth 0 in the simulator (the headset reports the real depth in its log:
     // "play window: content ... pt deep"), so flat is checked by the tray's position only.
@@ -150,7 +151,8 @@ final class VisionShellUITests: XCTestCase {
         for amount in ["0.0", "0.3", "1.0"] {
             let curved = read(["-vision.curved", "YES", "-vision.curveAmount", amount])
             XCTAssertEqual(curved.depth, 200, "curved at \(amount): the curve is laid out with PlayLayout.sceneDepth")
-            XCTAssertEqual(curved.tray.minX, flat.tray.minX, accuracy: 1, "tray x at \(amount)")
+            if amount == "0.0" { XCTAssertEqual(curved.tray.minX, flat.tray.minX, accuracy: 1, "tray x at \(amount)") }
+            else { XCTAssertGreaterThan(curved.tray.minX, flat.tray.minX + 1, "tray x follows the edge right at \(amount)") }
             XCTAssertEqual(curved.tray.minY, flat.tray.minY, accuracy: 1, "tray y at \(amount)")
         }
     }

@@ -87,7 +87,7 @@ private struct ModeButton: View {
     }
 }
 
-// Fixed measurements of the Play window, in points. None of them depends on the curve, the curvature or the mode.
+// Fixed measurements of the Play window, in points.
 enum PlayLayout {
     // The depth of the Play window's content, flat and curved alike (DmVisionApp.swift PlayWindow). The curved screen's edges come forward by at
     // most this much, so the window's bounds never change when the curve turns on or the curvature moves, and nothing stands outside them.
@@ -95,7 +95,26 @@ enum PlayLayout {
     // (the geometry's limit) on one 640 pt wide, 46 degrees on one 2000 pt wide. The window's content box is this deep and the curve's centre is on the
     // glass at its back.
     static let sceneDepth: CGFloat = 200
-    // The space between the tray and the window's left edge. The curved screen's forward edge, seen from a metre or two away, appears a little
-    // outside the window's edge; this keeps it off the tray. Constant, so the tray never moves with the curvature.
-    static let trayGap: CGFloat = 32
+    // The space between the tray and the screen's left edge: the trailing padding on the ornament (DmVisionApp.swift PlayWindow). 14 pt looks
+    // deliberate without crowding the window; the 32 pt it replaces left the flat tray a little too far out. Any system spacing visionOS adds
+    // round a leading ornament comes on top of it. Curved, the tray follows the curved screen's left edge (trayFollow), so the gap stays this.
+    static let trayGap: CGFloat = 14
+
+    // How far the curved screen's left edge moves from where it is flat, in points: dx to the right (inwards), dz forwards (toward the person).
+    // The tray is offset by the same amount, so it stays trayGap from that edge at every curvature instead of being overlapped by it.
+    // The maths is the mesh's own (curve_geom.c): the picture keeps its width W along the arc, so at arc A (dm_curve_arc_for_amount, limited by the
+    // depth as in CurvedScreenEntity.update) the radius is R = W / A and the left edge, dm_curve_map at u = 0, is at x = -R sin(A/2),
+    // z = R (1 - cos(A/2)). Flat it is at x = -W/2, z = 0, so dx = W/2 - R sin(A/2) and dz = R (1 - cos(A/2)), the edge depth dm_curve_depth_mm.
+    // Translation only: the tray keeps facing the person rather than turning with the edge's tangent.
+    static func trayFollow(windowWidth: CGFloat, windowHeight: CGFloat, aspect: Double, amount: Double,
+                           metrics: PhysicalMetricsConverter) -> (dx: CGFloat, dz: CGFloat) {
+        guard windowWidth > 0, windowHeight > 0 else { return (0, 0) }
+        let mmPerPoint = Float(metrics.convert(1, to: .meters)) * 1000   // points to the millimetres curve_geom.c works in
+        let a = aspect > 0.2 ? Float(aspect) : 16 / 9
+        // As CurvedScreenEntity.update: the picture fits the window, and the slider's 1 is the strongest wrap PlayLayout.sceneDepth allows.
+        let width = min(Float(windowWidth), Float(windowHeight) * a) * mmPerPoint
+        let fitted = min(max(Float(amount), 0), 1) * dm_curve_amount_within(width, Float(sceneDepth) * mmPerPoint)
+        let edge = dm_curve_map(0, 0.5, width, width / a, dm_curve_radius_for(width, fitted))
+        return (CGFloat((edge.x + width / 2) / mmPerPoint), CGFloat(edge.z / mmPerPoint))
+    }
 }

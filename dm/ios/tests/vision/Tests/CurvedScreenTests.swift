@@ -93,9 +93,9 @@ final class CurvedScreenTests: XCTestCase {
         XCTAssertEqual(CurvedScreen.depthBudget(proposed: .infinity), 0)
     }
 
-    // The tray is a plain leading ornament with a fixed gap: the layout has no curvature input at all.
-    func testTrayGapIsAConstant() {
-        XCTAssertEqual(PlayLayout.trayGap, 32)
+    // The tray's gap to the screen's left edge, flat and curved alike (curved, the tray follows the edge: PlayLayout.trayFollow).
+    func testTrayGap() {
+        XCTAssertEqual(PlayLayout.trayGap, 14)
     }
 
     // A new curved screen asks for its texture queue only after RealityKit has run a few scene updates with it in the scene. A queue made in the

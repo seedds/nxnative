@@ -46,7 +46,17 @@ struct PlayWindow: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.scenePhase) private var scenePhase
     @State private var shaper = WindowShaper()
+    @Environment(\.physicalMetrics) private var metrics
+    // The Play window's content size in points, for the tray to follow the curved screen's edge (PlayLayout.trayFollow).
+    @State private var contentSize = CGSize.zero
     private var curvedShowing: Bool { model.curved && model.gameRunning }
+    // Curved, how far the tray moves with the curved screen's left edge, forwards and right, keeping trayGap from it (PlayLayout.trayFollow).
+    // Flat, none. The curvature is not animated anywhere, so the tray is not either: it follows the slider as the mesh does.
+    private var trayFollow: (dx: CGFloat, dz: CGFloat) {
+        guard curvedShowing else { return (0, 0) }
+        return PlayLayout.trayFollow(windowWidth: contentSize.width, windowHeight: contentSize.height, aspect: model.pictureAspect,
+                                     amount: model.curveAmount, metrics: metrics)
+    }
 
     var body: some View {
         ZStack {
@@ -58,6 +68,7 @@ struct PlayWindow: View {
         // One depth for the window's content whatever the mode: turning the curve on must not change the scene's bounds (the window may move,
         // the controls may go, when content depth changes). Content is at the back, on the glass, and comes forward at most this far.
         .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+        .onGeometryChange3D(for: CGSize.self, of: { CGSize(width: $0.size.width, height: $0.size.height) }) { contentSize = $0 }
         .onGeometryChange3D(for: [Int].self, of: { [Int($0.size.width), Int($0.size.height), Int($0.size.depth)] }) { size in
             Engine.log("play window: content \(size[0]) x \(size[1]) pt, \(size[2]) pt deep, \(curvedShowing ? "curved" : "flat")")
         }
@@ -72,6 +83,8 @@ struct PlayWindow: View {
         #endif
         .ornament(visibility: model.gameRunning ? .visible : .hidden, attachmentAnchor: .scene(.leading), contentAlignment: .trailing) {
             ModeOrnament(model: model).padding(.trailing, PlayLayout.trayGap)
+                .offset(x: trayFollow.dx)
+                .offset(z: trayFollow.dz)
         }
         .preferredSurroundingsEffect(model.dimming.effect)
         .onChange(of: curvedShowing, initial: true) { _, on in Engine.showCurved(on) }

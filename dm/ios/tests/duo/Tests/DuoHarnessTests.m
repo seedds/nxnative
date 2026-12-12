@@ -2105,12 +2105,23 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
 
     // Drag menu gear onto the hidden face-A area (allowed while virtual controls are hidden).
+    // This pad is attached, so its safe area is the window's (DmGamepad safe in DmGamepad.m):
+    // a simulator whose window safe rect cuts into the synthetic bounds shifts the real
+    // controls and insets the gear's travel area by the gear radius (menuTravelArea), and
+    // dragMenu clamps the drop to that travel area. The zero-inset faceA point is reachable
+    // only where the pad fits inside the window safe rect, so expect the clamped drop.
+    CGRect safe = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(bounds, dm_game_safe_insets(bounds, pad.safeAreaInsets, layout.topSafeOnly)));
+    CGFloat u = MIN(bounds.size.height / 430.0, 1.3) * (dm_pad_scale() / 100.0);
+    CGFloat margin = MIN(15 * u, MIN(safe.size.width, safe.size.height) / 2);
+    CGRect travel = CGRectInset(safe, margin, margin);
+    CGPoint gear = CGPointMake(MIN(CGRectGetMaxX(travel), MAX(CGRectGetMinX(travel), faceA.x)),
+                               MIN(CGRectGetMaxY(travel), MAX(CGRectGetMinY(travel), faceA.y)));
     DuoMenuPan *pan = [DuoMenuPan new];
     pan.phase = UIGestureRecognizerStateEnded;
     pan.delta = CGPointMake(faceA.x - start.x, faceA.y - start.y);
     [pad dragMenu:pan];
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, gear.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, gear.y, 0.01);
 
     // Connect two controllers alongside the keyboard: both stay independent and keyboard still feeds dm_input_set.
     GCController *first = [GCController controllerWithExtendedGamepad];

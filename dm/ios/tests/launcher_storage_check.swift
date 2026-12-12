@@ -406,6 +406,7 @@ private func gzipTest(_ text: String) -> Data {
                "selecting User 1 clears account.user preference")
         unsetenv("DM_SAVE")
         failed += checkLauncherLayout(LauncherModel(mac.settings, defaults: d), defaults: d)
+        failed += checkLauncherPad()
         print("launcher storage: \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

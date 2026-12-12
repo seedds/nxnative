@@ -17,6 +17,20 @@ static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("missing symbo
 // Game arguments: argv[0] is fixed to "game", and whatever follows "--" is appended as is (on a real device nn::init takes them from the process argument area and hands them to the SDK through SetHostArgc/Argv)
 static char *g_argv[64] = {"game"}; static int g_argc = 1;
 
+// The screen-shape game arguments are added when the guest starts, not while the host loads: on iOS loading begins in the App's main(), before the launcher has set DM_SCREEN_ASPECT.
+static void add_screen_args(void) {
+    if (DM_GAME_SCREEN_ASPECT && *DM_GAME_SCREEN_ARGS) {   // a screen taller than 16:9 (DM_SCREEN_ASPECT, parsed as loader.c does): the profile's screen_aspect_args with the output height
+        const char *as = getenv("DM_SCREEN_ASPECT"); char *end = NULL; float a = as && *as ? strtof(as, &end) : 0.0f;
+        if (end && end != as && !*end && a >= 1.3f && a < 1.77f) {   // unset, 0 or auto: nothing is added, so a 16:9 run passes the same arguments as before
+            uint32_t oh = (uint32_t)(1920.0f / a / (float)DM_GAME_SCREEN_STEP + 0.5f) * DM_GAME_SCREEN_STEP;
+            char buf[256]; snprintf(buf, sizeof buf, DM_GAME_SCREEN_ARGS, oh);
+            char *s = strdup(buf);
+            for (char *t = strtok(s, " "); t && g_argc < 63; t = strtok(NULL, " ")) g_argv[g_argc++] = t;
+            LOG("game arguments for the screen shape %.3f: %s", a, buf);
+        }
+    }
+}
+
 static void guest_main(void) {
     guest_thread_init();
     guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
@@ -58,6 +72,7 @@ static void guest_main(void) {
     LOG(">>> nninitInitializeSdkModule"); ((fn0)req("nninitInitializeSdkModule"))();
     // The game arguments are in place before nninitStartup, as on hardware (nn::os takes them from the process argument area in nnosInitialize): Unreal Engine's nninitStartup
     // (Octopath Traveler 0, main+0x12afc) reads -SwitchVirtualAddressSpaceSize= and its other memory options there
+    add_screen_args();
     ((fnp)req("_ZN2nn2os11SetHostArgcEi"))((void *)(uint64_t)g_argc);
     ((fnp)req("_ZN2nn2os11SetHostArgvEPPc"))(g_argv);
     LOG(">>> nninitStartup"); ((fn0)req("nninitStartup"))();

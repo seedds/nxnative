@@ -697,7 +697,15 @@ void dm_fps_state_apply(void) {
         else if (t)
             LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
     }
-    if (!dm_fps_state) return;
+    if (!dm_fps_state) {
+        // A build without a state page can still render the taller shape through rewriter cuts alone (FINAL FANTASY RESONANCE: its r.SetRes sink, patches.py): report the
+        // picture's shape all the same, so the present pass shows a texture of that shape whole (present_shape matches it within 1 %; a 16:9 texture is unaffected)
+        const char *as = getenv("DM_SCREEN_ASPECT"); char *end = NULL; float a = as && *as ? strtof(as, &end) : 0.0f;
+        if (DM_GAME_SCREEN_ASPECT && end && end != as && !*end && a >= 1.3f && a < 1.77f) {
+            extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(1920, (uint32_t)(1920.0f / a / (float)DM_GAME_SCREEN_STEP + 0.5f) * DM_GAME_SCREEN_STEP);
+        }
+        return;
+    }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);

@@ -115,6 +115,11 @@ SWITCH_BINDING = [
      'why': 'the replay could find such draws itself, at the cost of a pass split each'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with: {DEFAULT_SOON}'}),
     ('pso_mtl4', '', {'what': 'MTL4Compiler pipelines on iOS', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with on an iPhone: {DEFAULT_SOON}'}),
+    # screen_aspect_args / screen_aspect_step before screen_aspect: classify matches a key by prefix
+    ('screen_aspect_args', '', {'what': 'game arguments that carry a taller screen\'s output height (DM_SCREEN_ASPECT)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the game's own command-line options for its window size (Unreal's -ResX= / -ResY=), by name"}),
+    ('screen_aspect_step', '', {'what': 'the row step of the output height under DM_SCREEN_ASPECT', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': "48 rows suits the games whose layouts are sized in steps; a game that takes any height from its arguments can follow the screen's own shape"}),
     ('screen_aspect', '', {'what': 'a picture of a taller screen\'s own shape (DM_SCREEN_ASPECT)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code"}),
     ('game_env', 'DOTNET_GCRegionRange=', {'what': ".NET's garbage-collector region range", 'now': 'game', 'goal': 'game', 'purpose': 'address space', 'why': "measured for the game's regions"}),

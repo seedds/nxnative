@@ -525,6 +525,21 @@ class HmmaRewrite(unittest.TestCase):
         src = HEAD + KERNEL.replace('dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr)', 'a0')
         self.assertEqual(hmma_msl(src), src)
 
+    @staticmethod
+    def helper_parameters():   # HELPER's parameters as it declares them, so the tests below follow the fixture's names
+        return re.split(r', (?=thread)', re.search(r'dmsh_hmma16816_f16\(([^)]*)\)', HELPER)[1])
+
+    def test_malformed_parameter_names_refused(self):
+        params = self.helper_parameters()
+        for old in (params[0], params[-1]):   # the first input and the threadgroup scratch
+            with self.subTest(parameter=old), self.assertRaisesRegex(ValueError, 'unexpected parameter'):
+                hmma_msl(HEAD + HELPER.replace(old, old + '!'))
+
+    def test_malformed_output_type_refused(self):
+        out = next(p for p in self.helper_parameters() if p.startswith('thread int& '))
+        with self.assertRaisesRegex(ValueError, 'unexpected parameter'):
+            hmma_msl(HEAD + HELPER.replace(out, out.replace('int& ', 'int ')))
+
     def test_unexpected_signature_refused(self):
         with self.assertRaises(ValueError):
             hmma_msl(HEAD + HELPER.replace('thread const int& _28, ', ''))

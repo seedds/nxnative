@@ -104,6 +104,10 @@ final class PlayerModel {
         syncSettings()
     }
 
+    // The Play window was closed or went to the background (true), or is back (false). The Settings window watches it and closes itself.
+    private(set) var playGone = false
+    func playWindowGone(_ gone: Bool) { if gone != playGone { playGone = gone } }
+
     func notePicture(width: Double, height: Double) {
         guard width > 1, height > 1 else { return }
         pictureAspect = width / height

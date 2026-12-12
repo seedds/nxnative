@@ -16,6 +16,7 @@ enum EngineNote {
     static let picture = Notification.Name("dm.vision.picture")    // userInfo w, h: the presented picture's shape
     static let hdr = Notification.Name("dm.vision.hdr")            // userInfo mode: the layer's format changed
     static let pads = Notification.Name("dm.vision.pads")          // a controller came or went
+    static let playClosed = Notification.Name("dm.vision.playClosed")   // the Play window's scene disconnected; the session is ending
 }
 
 @MainActor

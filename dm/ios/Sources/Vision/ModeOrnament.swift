@@ -99,9 +99,15 @@ enum PlayLayout {
     // deliberate without crowding the window; the 32 pt it replaces left the flat tray a little too far out. Any system spacing visionOS adds
     // round a leading ornament comes on top of it. Curved, the tray follows the curved screen's left edge (trayFollow), so the gap stays this.
     static let trayGap: CGFloat = 14
+    // visionOS floats an ornament a little in front of the place it is attached to, flat and curved alike, so the tray stood forward of the picture
+    // (the glass, the back of the content box: the flat view and the curve's centre are both there). Apple does not document how far; this is an
+    // estimate, taken off the content in z. Raise it if the tray still stands forward of the picture on the headset, lower it if it sinks behind.
+    static let trayStandoff: CGFloat = 20
 
     // How far the curved screen's left edge moves from where it is flat, in points: dx to the right (inwards), dz forwards (toward the person).
-    // The tray is offset by the same amount, so it stays trayGap from that edge at every curvature instead of being overlapped by it.
+    // The tray moves by the same amount, so it stays trayGap from that edge at every curvature instead of being overlapped by it. dx moves the
+    // ornament's attachment anchor, not its content: an .offset(x:) pushes the content out of the ornament's own frame, which clips it, and cut the
+    // tray's right side off in a straight line at the window's left edge. dz offsets the content (see trayStandoff).
     // The maths is the mesh's own (curve_geom.c): the picture keeps its width W along the arc, so at arc A (dm_curve_arc_for_amount, limited by the
     // depth as in CurvedScreenEntity.update) the radius is R = W / A and the left edge, dm_curve_map at u = 0, is at x = -R sin(A/2),
     // z = R (1 - cos(A/2)). Flat it is at x = -W/2, z = 0, so dx = W/2 - R sin(A/2) and dz = R (1 - cos(A/2)), the edge depth dm_curve_depth_mm.

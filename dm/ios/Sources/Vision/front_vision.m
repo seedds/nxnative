@@ -64,6 +64,7 @@ static void vision_audio_session(void);
 static void vision_input_resume(void);
 static void vision_spatial(AVAudioSession *s);
 static UIWindow *vision_app_window(void);
+static void vision_play_scene_watch(void);
 
 static CAMetalLayer *g_layer;
 static int g_drawable_locked;
@@ -243,6 +244,7 @@ static UILabel *g_fps;
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
     g_host = self;
+    vision_play_scene_watch();
     [self registerForTraitChanges:@[UITraitDisplayScale.class, UITraitImageDynamicRange.class, UITraitHDRHeadroomUsageLimit.class] withAction:@selector(windowTraitsChanged)];
     [self powerWatch];
     [self notifySetup];
@@ -789,6 +791,31 @@ static void save_sync_background(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (!save_sync_flush(20000)) LOG("front end: the save did not reach the cloud before the app was suspended; it goes after the next save or at the next start");
         dispatch_async(dispatch_get_main_queue(), end);
+    });
+}
+// The Play window's scene is gone (closed). The game is bound to that scene (g_host, g_game, g_layer, the display link, the launch-once flag in
+// viewDidAppear), so a second Play scene in this process would be a black window over a game that presents to the dead one, and the engine
+// stays suspended by the background step (vision_focus 1). With Play as the app's only window the system ends the process; with Settings open
+// it stays alive and the next launch reused it, which hung. So the session ends here, as termination does: Settings is told (dm.vision.playClosed),
+// the cloud save is flushed as the background step does, and the process exits (session_events.c ends the session at exit), so reopening is a
+// fresh start. The scene is told apart by its session id (g_scene_id, the Play scene's): Settings' own scene disconnecting is not this.
+static void vision_session_end(void) {
+    [UIApplication.sharedApplication beginBackgroundTaskWithName:@"end session" expirationHandler:^{ exit(0); }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!save_sync_flush(20000)) LOG("front end: the save did not reach the cloud before the session ended; it goes after the next save or at the next start");
+        exit(0);
+    });
+}
+static void vision_play_scene_watch(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            UIScene *scene = n.object;
+            if (!g_scene_id[0] || ![scene.session.persistentIdentifier isEqualToString:@(g_scene_id)]) return;
+            LOG("front end: the Play window's scene disconnected; ending the session");
+            vision_note(@"dm.vision.playClosed", nil);
+            vision_session_end();
+        }];
     });
 }
 static void motion_rearm_all(void) {

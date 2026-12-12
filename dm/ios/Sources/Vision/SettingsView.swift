@@ -62,7 +62,15 @@ struct SettingsView: View {
         .onAppear {
             Engine.log("settings: window appeared")
             model.settingsOpened()
+            if model.playGone { dismissWindow(id: SceneID.settings) }
         }
+        // The Play window closed with Settings open: nothing is left to set, and the app's last window must be able to go, so close from here.
+        .onChange(of: model.playGone) { _, gone in
+            if gone { Engine.log("settings: the Play window is gone, closing"); dismissWindow(id: SceneID.settings) }
+        }
+        // Closing the Play window fires no onDisappear there (its scene just goes). front_vision.m sees that scene, and only that one, disconnect and
+        // says so; the model's flag then closes this window (the onChange above). The session ends right after, so this is only tidiness.
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.playClosed)) { _ in model.playWindowGone(true) }
         .onDisappear {
             Engine.log("settings: window closed")
             model.settingsClosed()

@@ -18,6 +18,9 @@ struct CurvedScreen: View {
 
     // The depth the curve may use: what the window proposes, never more than maxDepth. Not a number or negative counts as none (the picture
     // stays flat).
+    // How far the picture stands in front of the window glass, in metres: on the glass itself the two z-fight.
+    static let glassLift: Float = 0.001
+
     static func depthBudget(proposed: CGFloat) -> CGFloat {
         guard proposed.isFinite, proposed > 0 else { return 0 }
         return min(proposed, maxDepth)
@@ -30,7 +33,8 @@ struct CurvedScreen: View {
             let heightM = Float(metrics.convert(proxy.size.height, to: .meters))
             let depthM = Float(metrics.convert(PlayLayout.sceneDepth, to: .meters))
             let budget = Self.depthBudget(proposed: proxy.size.depth)
-            let size = CurvedScreenEntity.Size(windowWidth: widthM, windowHeight: heightM, depth: depthM)
+            // The picture sits glassLift in front of the glass (no z-fighting with the window glass when flat), so the curve gets that much less depth.
+            let size = CurvedScreenEntity.Size(windowWidth: widthM, windowHeight: heightM, depth: depthM - Self.glassLift)
             let aspect = Float(model.pictureAspect), amount = Float(model.curveAmount), generation = model.frameGeneration
             RealityView { content in
                 content.add(screen.root)
@@ -39,8 +43,8 @@ struct CurvedScreen: View {
                 }
             } update: { _ in
                 // The content origin is the centre of the fixed frame, so the glass (the back face) is at z = -depth/2.
-                screen.root.position = SIMD3(0, 0, -depthM / 2)
-                screen.notePlacement(z: -depthM / 2, width: widthM, height: heightM, depth: depthM)
+                screen.root.position = SIMD3(0, 0, -depthM / 2 + Self.glassLift)
+                screen.notePlacement(z: -depthM / 2 + Self.glassLift, width: widthM, height: heightM, depth: depthM)
                 screen.update(size: size, aspect: aspect, amount: amount, frameGeneration: generation)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -118,6 +122,8 @@ final class CurvedScreenEntity {
         picture.name = "picture"
         root.addChild(picture)
         picture.components.set(InputTargetComponent(allowedInputTypes: .all))
+        // A .plain window has no glass, so no system floor shadow; the picture casts its own onto the room (follows the curve).
+        picture.components.set(GroundingShadowComponent(castsShadow: true))
     }
 
     func update(size: Size, aspect: Float, amount: Float, frameGeneration: Int) {
@@ -178,9 +184,23 @@ final class CurvedScreenEntity {
             else { picture.model = ModelComponent(mesh: mesh, materials: [UnlitMaterial(color: .black)]) }
             // A slab a few millimetres deep behind the surface, so a pinch on any part of the picture lands on the entity. Collision only: it is
             // never drawn, and the visible surface (centre on the glass, edges forward) stays within the window's depth.
-            var hull = positions
-            hull.append(contentsOf: positions.map { $0 - SIMD3<Float>(0, 0, Self.slab) })
-            picture.components.set(CollisionComponent(shapes: [ShapeResource.generateConvex(from: hull)], isStatic: true))
+            // One convex hull per run of 8 columns, not one for the whole arc: the hull of a curved surface is the solid between the arc and the chord
+            // joining its edges, so one hull was an invisible block filling everything in front of the picture up to the edges' depth. Once that was
+            // deep enough (about 70 % curvature) its front edge sat in the way of the gaze and pinch for the window's bar under the picture.
+            let run = 8
+            var shapes: [ShapeResource] = []
+            for first in Swift.stride(from: 0, to: cols, by: run) {   // Swift.: a local named stride is in scope
+                var hull: [SIMD3<Float>] = []
+                for row in 0...rows {
+                    for col in first...(first + run) {
+                        let p = positions[row * (cols + 1) + col]
+                        hull.append(p)
+                        hull.append(p - SIMD3<Float>(0, 0, Self.slab))
+                    }
+                }
+                shapes.append(ShapeResource.generateConvex(from: hull))
+            }
+            picture.components.set(CollisionComponent(shapes: shapes, isStatic: true))
         } catch {
             Engine.log("curved mesh: \(error.localizedDescription)")
         }

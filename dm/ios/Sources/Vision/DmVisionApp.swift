@@ -18,7 +18,7 @@ struct DmVisionApp: App {
         Window("Play", id: SceneID.play) {
             PlayWindow(model: model)
         }
-        .windowStyle(.plain)
+        // Default (glass) style: the glass is what gives a window its floor shadow; .plain had none.
         .defaultSize(width: 1280, height: 720)
 
         Window("Settings", id: SceneID.settings) {
@@ -60,7 +60,8 @@ struct PlayWindow: View {
 
     var body: some View {
         ZStack {
-            GameHostView { shaper.scene = $0 }
+            // A point in front of the window glass: on it, the two z-fight.
+            GameHostView { shaper.scene = $0 }.offset(z: 1)
             if curvedShowing {
                 CurvedScreen(model: model)
             }
@@ -81,10 +82,13 @@ struct PlayWindow: View {
             if model.gameRunning { ModeOrnament(model: model, idPrefix: "inwindow.").padding(12) }
         }
         #endif
-        .ornament(visibility: model.gameRunning ? .visible : .hidden, attachmentAnchor: .scene(.leading), contentAlignment: .trailing) {
+        // The anchor is the window's left edge (x = 0) moved right by the curve's dx, so the whole ornament frame moves, unclipped; dz and the
+        // standoff are the tray's depth: forward with the curve's edge, back by the distance visionOS floats an ornament in front of its anchor.
+        .ornament(visibility: model.gameRunning ? .visible : .hidden,
+                  attachmentAnchor: .scene(UnitPoint(x: contentSize.width > 0 ? trayFollow.dx / contentSize.width : 0, y: 0.5)),
+                  contentAlignment: .trailing) {
             ModeOrnament(model: model).padding(.trailing, PlayLayout.trayGap)
-                .offset(x: trayFollow.dx)
-                .offset(z: trayFollow.dz)
+                .offset(z: trayFollow.dz - PlayLayout.trayStandoff)
         }
         .preferredSurroundingsEffect(model.dimming.effect)
         .onChange(of: curvedShowing, initial: true) { _, on in Engine.showCurved(on) }
@@ -93,6 +97,8 @@ struct PlayWindow: View {
         .onChange(of: scenePhase) { _, phase in
             Engine.log("play window: \(phase)")
             Engine.focus(phase)
+            // Not playWindowGone here: Play can pass through the background while still open (opening Settings did, and Settings then closed
+            // itself as soon as it appeared). Only the window's own disappearance counts.
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.play)) { _ in
             model.gameStarted()
@@ -104,8 +110,11 @@ struct PlayWindow: View {
             model.notePicture(width: w, height: h)
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.hdr)) { _ in model.frameFormatChanged() }
+        .onAppear { model.playWindowGone(false) }
         .onDisappear {
-            // The game window closed: Settings has nothing left to sit in front of.
+            // The game window closed: Settings has nothing left to sit in front of. It also closes itself (playGone), which does not depend on this
+            // dying scene's dismissWindow still working: closing the Play window with Settings open left Settings behind, unclosable.
+            model.playWindowGone(true)
             dismissWindow(id: SceneID.settings)
             model.settingsClosed()
         }

@@ -32,6 +32,9 @@ int vision_frame_desc(int *w, int *h, int *hdr);
 // Replace the whole touch set. n = 0 lifts every finger. ids are 0..15. Ignored while the controller prompt is up.
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n);
 void vision_log(const char *line);
+// The frame-rate counter (DM_SHOW_FPS): 1 when it is shown. fps gets the latest rate, -1 before the first second has been counted. front_vision.m posts
+// dm.vision.fpsShown (userInfo on) when the setting changes and dm.vision.fps (userInfo fps) when the rate changes.
+int vision_fps_state(int *fps);
 // Park (1) or release (0) the guest clock and its sound for the Play button's pause (DM_CLOCK_VISION_UI). PlayerModel calls it once per transition.
 void vision_pause(int on);
 // The Settings window is open (1) or closed (0). It does not pause the game; it keeps the game in focus while the Play window behind it reports inactive. Once per transition.

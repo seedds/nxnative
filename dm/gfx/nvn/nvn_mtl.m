@@ -60,6 +60,9 @@ static dm_present_mirror_fn g_present_mirror;
 static id<MTLSharedEvent> g_mirror_ev;   // present_now signals it after each present while the hook is set (present_mirror.h)
 static uint64_t g_mirror_seq;            // present thread only
 void dm_present_mirror_set(dm_present_mirror_fn fn) { g_present_mirror = fn; }
+// The present observer (present_mirror.h). Mac and iOS never register one.
+static dm_present_observer_fn g_present_observer;
+void dm_present_observer_set(dm_present_observer_fn fn) { g_present_observer = fn; }
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
 #define NTEX 256
 // The NVN driver's constant segments c0 and c2 (byte offsets, slot counts) and the binding kinds of the shader reflection have one definition, which the shader build reads too (dmsh_build.py through dmsh_abi.py)
@@ -33473,6 +33476,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
+    if (g_present_observer) g_present_observer();
     if (!g_fg_owing) gpu_keep_note(period);
     if (bootprof() && (g_present_n == 1 || g_present_n % 120 == 0)) {
         if (g_present_n == 1) g_bp_first_present = bp_now() - g_bp_t0;

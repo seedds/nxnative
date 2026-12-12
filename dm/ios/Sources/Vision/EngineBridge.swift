@@ -17,6 +17,8 @@ enum EngineNote {
     static let hdr = Notification.Name("dm.vision.hdr")            // userInfo mode: the layer's format changed
     static let pads = Notification.Name("dm.vision.pads")          // a controller came or went
     static let playClosed = Notification.Name("dm.vision.playClosed")   // the Play window's scene disconnected; the session is ending
+    static let fps = Notification.Name("dm.vision.fps")            // userInfo fps: the frame-rate counter's rate changed (counted from the presents)
+    static let fpsShown = Notification.Name("dm.vision.fpsShown")  // userInfo on: the frame-rate counter (DM_SHOW_FPS) was turned on or off
 }
 
 @MainActor
@@ -28,6 +30,13 @@ final class EngineGuest: GuestControl {
 @MainActor
 enum Engine {
     // Curved: the flat picture keeps presenting (the mirror copies each frame) but is not shown, and touches come from the mesh instead.
+    // The frame-rate counter's setting and latest rate (front_vision.m), read when the Play window starts listening and on each counter note.
+    static func fpsState() -> (shown: Bool, fps: Int?) {
+        var fps: Int32 = -1
+        let shown = vision_fps_state(&fps) != 0
+        return (shown, fps >= 0 ? Int(fps) : nil)
+    }
+
     static func showCurved(_ on: Bool) {
         log("curved: \(on ? "on" : "off")")
         if !on { VisionMirror.shared.clear() }

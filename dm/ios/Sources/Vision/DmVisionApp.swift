@@ -52,6 +52,25 @@ struct PlayWindow: View {
     private var curvedShowing: Bool { model.curved && model.gameRunning }
     // Curved, how far the tray moves with the curved screen's left edge, forwards and right, keeping trayGap from it (PlayLayout.trayFollow).
     // Flat, none. The curvature is not animated anywhere, so the tray is not either: it follows the slider as the mesh does.
+    // Where the frame-rate counter sits, in points from the window's top-left corner (x, y) and in front of the glass (z), at the picture's top-left
+    // corner plus the old label's 16 pt padding. The picture fits the window like the curved mesh (CurvedScreenEntity.update: width
+    // min(window width, window height x aspect)), centred, so its corner is inset by half of what is left over; the window is kept at the picture's
+    // shape (WindowShaper), so that inset is normally none.
+    // Flat, the picture is GameHostView at z 1; curved (even at curvature 0) it is the mesh, glassLift (1 mm) in front of the glass. The counter stands
+    // fpsStandoff in front of that. Curved, the picture's left edge moves right by dx and forward by dz as the curve grows (trayFollow, as the tray),
+    // and the counter moves with it, translation only. z never passes PlayLayout.sceneDepth, the front of the window's content.
+    private static let fpsStandoff: CGFloat = 2
+    private var fpsPlacement: (x: CGFloat, y: CGFloat, z: CGFloat) {
+        let a = model.pictureAspect > 0.2 ? CGFloat(model.pictureAspect) : 16 / 9
+        let w = contentSize.width, h = contentSize.height
+        let pictureWidth = w > 0 && h > 0 ? min(w, h * a) : w
+        let insetX = max(0, (w - pictureWidth) / 2), insetY = max(0, (h - pictureWidth / a) / 2)
+        let follow = curvedShowing ? trayFollow : (dx: 0, dz: 0)
+        let glassLift = CGFloat(metrics.convert(Double(CurvedScreen.glassLift), from: .meters))
+        let base = curvedShowing ? glassLift : 1
+        return (insetX + follow.dx + 16, insetY + 16, min(base + follow.dz + Self.fpsStandoff, PlayLayout.sceneDepth))
+    }
+
     private var trayFollow: (dx: CGFloat, dz: CGFloat) {
         guard curvedShowing else { return (0, 0) }
         return PlayLayout.trayFollow(windowWidth: contentSize.width, windowHeight: contentSize.height, aspect: model.pictureAspect,
@@ -64,6 +83,24 @@ struct PlayWindow: View {
             GameHostView { shaper.scene = $0 }.offset(z: 1)
             if curvedShowing {
                 CurvedScreen(model: model)
+            }
+            // The frame-rate counter (DM_SHOW_FPS), after the curved screen, pinned to the picture's top-left corner (fpsPlacement).
+            if model.fpsShown {
+                let place = fpsPlacement
+                Text(model.fps.map { "\($0) fps" } ?? "-- fps")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(.leading, place.x)
+                    .padding(.top, place.y)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    // Curved, the ZStack is the RealityView's full depth and centres flat children in it (100 pt forward): measure z from the glass.
+                    .frame(depth: PlayLayout.sceneDepth, alignment: .back)
+                    .offset(z: place.z)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("play.fps")
             }
         }
         // One depth for the window's content whatever the mode: turning the curve on must not change the scene's bounds (the window may move,
@@ -110,7 +147,14 @@ struct PlayWindow: View {
             model.notePicture(width: w, height: h)
         }
         .onReceive(NotificationCenter.default.publisher(for: EngineNote.hdr)) { _ in model.frameFormatChanged() }
-        .onAppear { model.playWindowGone(false) }
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.fps)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
+        .onReceive(NotificationCenter.default.publisher(for: EngineNote.fpsShown)) { _ in let counter = Engine.fpsState(); model.noteFPS(shown: counter.shown, fps: counter.fps) }
+        .onAppear {
+            model.playWindowGone(false)
+            // The counter's setting may have been posted before this window listened.
+            let counter = Engine.fpsState()
+            model.noteFPS(shown: counter.shown, fps: counter.fps)
+        }
         .onDisappear {
             // The game window closed: Settings has nothing left to sit in front of. It also closes itself (playGone), which does not depend on this
             // dying scene's dismissWindow still working: closing the Play window with Settings open left Settings behind, unclosable.

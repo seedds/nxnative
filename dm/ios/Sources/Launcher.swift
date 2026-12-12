@@ -328,12 +328,35 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
         model.apply()
         LanPlay.finish()
         host = nil
+        #if os(visionOS)
+        // Embedded in the window (see below): take it out, then start the game.
+        h.willMove(toParent: nil)
+        h.view.removeFromSuperview()
+        h.removeFromParent()
+        done()
+        #else
         h.dismiss(animated: false) { done() }
+        #endif
     }
     let h = DmHostingController(rootView: view)
-    h.modalPresentationStyle = .fullScreen
     host = h
+    #if os(visionOS)
+    // A full-screen presentation covers the window's glass, and with it the floor shadow the Play window has. As a child view controller the
+    // launcher sits inside the glass window instead.
+    parent.addChild(h)
+    h.view.translatesAutoresizingMaskIntoConstraints = false
+    parent.view.addSubview(h.view)
+    NSLayoutConstraint.activate([
+        h.view.leadingAnchor.constraint(equalTo: parent.view.leadingAnchor),
+        h.view.trailingAnchor.constraint(equalTo: parent.view.trailingAnchor),
+        h.view.topAnchor.constraint(equalTo: parent.view.topAnchor),
+        h.view.bottomAnchor.constraint(equalTo: parent.view.bottomAnchor),
+    ])
+    h.didMove(toParent: parent)
+    #else
+    h.modalPresentationStyle = .fullScreen
     parent.present(h, animated: false)
+    #endif
     fputs("launcher: \(file.settings.count) settings shown\n", stderr)
     return true
 }

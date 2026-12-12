@@ -54,7 +54,6 @@ void mtl_present_edr(float potential, float live);   // nvn_mtl.h
 int dm_thermal_now(void);
 int dm_low_power_now(void);
 double dm_brightness_now(void);
-uint64_t mtl_present_count(void);
 static void pads_changed(GCController *gone);
 static void pads_release(void);
 static void pads_reread(void);
@@ -167,6 +166,29 @@ static void vision_note(NSString *name, NSDictionary *info) {
     });
 }
 
+// The frame-rate counter (DM_SHOW_FPS): a SwiftUI label in the Play window (DmVisionApp.swift PlayWindow), drawn in front of the curved mesh, which
+// covered the old UILabel. Event-driven: fps_presented runs on the present thread (nvn_mtl.m dm_present_observer_set) and, when a present crosses a
+// one-second boundary, posts the rate on the main queue (dm.vision.fps) if it changed. g_fps_on / g_fps_value are what the Swift side reads back
+// (vision_fps_state), so a note posted before the Play window listened is not lost.
+static _Atomic int g_fps_on;
+static _Atomic int g_fps_value = -1;   // -1 until the first second has been counted
+static double g_fps_t0;                 // present thread only: the start of the second being counted, and the presents counted in it
+static uint64_t g_fps_n;
+static int g_fps_last = -1;
+static void fps_presented(void) {
+    double now = CACurrentMediaTime();
+    g_fps_n++;
+    if (g_fps_t0 == 0) { g_fps_t0 = now; g_fps_n = 0; return; }
+    double dt = now - g_fps_t0;
+    if (dt < 1.0) return;
+    int fps = (int)llround((double)g_fps_n / dt);
+    g_fps_t0 = now; g_fps_n = 0;
+    if (fps == g_fps_last) return;
+    g_fps_last = fps;
+    atomic_store_explicit(&g_fps_value, fps, memory_order_relaxed);
+    if (atomic_load_explicit(&g_fps_on, memory_order_relaxed)) vision_note(@"dm.vision.fps", @{@"fps": @(fps)});   // hidden: nothing to tell
+}
+
 @interface DmVisionGameView : UIView
 @end
 @implementation DmVisionGameView
@@ -222,7 +244,6 @@ static int finger_slot(UITouch *t) {
 @end
 
 static void launcher_done(void) { [g_host startGame]; }
-static UILabel *g_fps;
 @interface DmVisionVC (Notify)
 - (void)notifySetup;
 - (void)notifyAsk;
@@ -311,8 +332,11 @@ static UILabel *g_fps;
     g_layer = (CAMetalLayer *)game.layer;
     if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) g_layer.developerHUDProperties = @{@"mode": @"default"};
     else if (front_ios_hud_enabled_from_saved_choice()) g_layer.developerHUDProperties = @{@"mode": @"disabled"};
+    LOG("front end: Metal performance HUD: DM_METAL_HUD=%s, layer developerHUDProperties=%s, MTL_HUD_ENABLED=%s", getenv("DM_METAL_HUD") ?: "(unset)",
+        g_layer.developerHUDProperties ? g_layer.developerHUDProperties.description.UTF8String : "(nil)", getenv("MTL_HUD_ENABLED") ?: "(unset)");
     dm_prewarm_upload_schedule();
     dm_haptics_apple_init();
+    dm_present_observer_set(fps_presented);
     const char *fps = getenv("DM_SHOW_FPS");
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
     [self.view layoutIfNeeded];
@@ -322,25 +346,10 @@ static UILabel *g_fps;
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     front_ios_boot();
 }
-- (void)showFPS:(BOOL)on {
-    if (on && !g_fps) {
-        UILabel *l = [UILabel new];
-        l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
-        l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
-        l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; l.layer.cornerRadius = 6; l.layer.masksToBounds = YES;
-        l.userInteractionEnabled = NO; l.text = @"-- fps";
-        l.frame = CGRectMake(16, 16, 72, 22);
-        l.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
-        __block uint64_t n0 = mtl_present_count(); __block double t0 = CACurrentMediaTime();
-        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-            (void)t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
-            if (now - t0 < 1.5) l.text = [NSString stringWithFormat:@"%.0f fps", (n - n0) / (now - t0)];
-            n0 = n; t0 = now;
-        }];
-        [self.view addSubview:l]; g_fps = l;
-        LOG("front end: frame-rate counter on");
-    }
-    g_fps.hidden = !on;
+- (void)showFPS:(BOOL)on {   // the SwiftUI counter in the Play window shows or hides (DmVisionApp.swift PlayWindow)
+    if (on && !atomic_load_explicit(&g_fps_on, memory_order_relaxed)) LOG("front end: frame-rate counter on");
+    atomic_store_explicit(&g_fps_on, on ? 1 : 0, memory_order_relaxed);
+    vision_note(@"dm.vision.fpsShown", @{@"on": @(on)});
 }
 - (void)displayLinkStart {
     if (g_link) return;
@@ -1269,6 +1278,10 @@ void vision_lock_drawable(void) {
     g_drawable_locked = 1;
     dm_fstep_settle();
     LOG("front end: drawable locked at %.0fx%.0f", px.width, px.height);
+}
+int vision_fps_state(int *fps) {   // the counter's setting, and its latest rate (-1 before the first second); the Play window reads it when it starts listening
+    if (fps) *fps = atomic_load_explicit(&g_fps_value, memory_order_relaxed);
+    return atomic_load_explicit(&g_fps_on, memory_order_relaxed);
 }
 void vision_mirror_set(int on) { dm_present_mirror_set(on ? vision_present_mirror : NULL); }
 void vision_picture_hidden(int hidden) {

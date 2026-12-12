@@ -53,6 +53,15 @@ final class PlayerModel {
     var pictureAspect: Double = 16.0 / 9.0
     // Bumped when the presented frame's format changes (HDR on or off), so the curved mesh makes a matching texture.
     private(set) var frameGeneration = 0
+    // The frame-rate counter (DM_SHOW_FPS): shown or not, and its latest rate in whole frames a second, nil before the first second is counted
+    // (front_vision.m vision_fps_state, dm.vision.fps / dm.vision.fpsShown).
+    private(set) var fpsShown = false
+    private(set) var fps: Int?
+
+    func noteFPS(shown: Bool, fps: Int?) {
+        if shown != fpsShown { fpsShown = shown }
+        if fps != self.fps { self.fps = fps }
+    }
 
     var dimming: Dimming { didSet { if dimming != oldValue { save() } } }
     var curved: Bool { didSet { if curved != oldValue { save() } } }

@@ -155,6 +155,7 @@ int vision_frame_desc(int *w, int *h, int *hdr) {
 }
 void vision_touch_replace(const uint32_t *ids, const float *x, const float *y, int n) { (void)ids; (void)x; (void)y; if (n > 0) g_touches++; state_refresh(); }
 void vision_log(const char *line) { shell_log(@(line)); }
+int vision_fps_state(int *fps) { if (fps) *fps = -1; return 0; }   // the harness has no counter
 void vision_settings_open(int on) { shell_log(on ? @"settings open" : @"settings closed"); }
 void vision_pause(int on) {
     shell_log(on ? @"pause" : @"resume");

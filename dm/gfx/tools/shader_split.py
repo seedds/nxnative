@@ -6522,6 +6522,81 @@ def bpak_shaders(path, label):
 
 KTGL_DATABIN = struct.pack('<4I', 1, 0x18, 1, 0)
 KTGL_TDPACK = b'tdpack\0\0'
+KTGL_LNK_MAGICS = (KTGL_TDPACK, G2S)
+
+
+def is_ktgl_lnk(head, ext):
+    return ext.lower() == '.lnk' and len(head) >= 16 and head[0:1] == b'b' and head[1:4].isdigit() and head[4:8] == b'\0\0\0\0'
+
+
+def ktgl_lnk_inflate(data, offset, stored_size, raw_size, where, limit=None):
+    """Inflate Team Ninja's 16-byte-aligned chunked zlib stream inside a .lnk archive."""
+    out = bytearray()
+    rel = 0
+    want = raw_size if limit is None else min(raw_size, limit)
+    while rel + 4 <= stored_size and len(out) < want:
+        hdr, = field(data, '<I', offset + rel, where)
+        rel += 4
+        if not hdr or hdr & 0xffff0000:
+            red(f'{where}: invalid lnk chunk header {hdr:#x}')
+        if hdr & 0x8000:
+            csize = hdr & 0x7fff
+            if not csize or rel + csize > stored_size:
+                red(f'{where}: invalid lnk compressed chunk size {csize:#x}')
+            z = zlib.decompressobj()
+            try:
+                chunk = z.decompress(data[offset + rel:offset + rel + csize], raw_size - len(out) + 1 if limit is None else want - len(out))
+            except zlib.error as error:
+                red(f'{where}: invalid lnk zlib chunk: {error}')
+            if limit is None and (not z.eof or z.unused_data):
+                red(f'{where}: incomplete or trailing data in lnk zlib chunk')
+            out += chunk
+            rel += csize
+        else:
+            if rel + hdr > stored_size:
+                red(f'{where}: invalid lnk raw chunk size {hdr:#x}')
+            out += data[offset + rel:offset + rel + hdr]
+            rel += hdr
+        rel = (rel + 15) & ~15
+    if limit is None and len(out) != raw_size:
+        red(f'{where}: invalid lnk inflated size ({len(out):#x} != {raw_size:#x})')
+    return bytes(out[:want]) if limit is not None else bytes(out)
+
+
+def ktgl_lnk_shaders(path, label):
+    """Read Team Ninja .lnk archives (DEAD OR ALIVE Xtreme 3 Scarlet). Only tdpack and G2S members hold GLSLC outputs."""
+    from romfs import mmap
+
+    found = []
+    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if len(data) < 0x20:
+            red(f'{label}: truncated lnk header')
+        _, count, archive_size, align = field(data, '<8s3Q', 0, label)
+        if archive_size != len(data) or not align or 0x20 + count * 32 > len(data):
+            red(f'{label}: invalid lnk header')
+        seen = set()
+        for i in range(count):
+            where = f'{label}#{i}'
+            offset, raw_size, stored_size, flags = field(data, '<4Q', 0x20 + i * 32, where)
+            if not raw_size:
+                continue
+            if not stored_size or offset + stored_size > len(data) or flags not in (0, 1):
+                red(f'{where}: invalid lnk member range or flags {flags}')
+            member = (offset, raw_size, stored_size, flags)
+            if member in seen:
+                continue
+            seen.add(member)
+            if flags == 0:
+                if data[offset:offset + min(stored_size, 8)] not in KTGL_LNK_MAGICS:
+                    continue
+                body = data[offset:offset + stored_size]
+            else:
+                if ktgl_lnk_inflate(data, offset, stored_size, raw_size, where, limit=8) not in KTGL_LNK_MAGICS:
+                    continue
+                body = ktgl_lnk_inflate(data, offset, stored_size, raw_size, where)
+            if GLSLC_MAGIC in body:   # tdpack also holds texture-only packages
+                found.extend(glslc_shaders(body, where))
+    return found
 
 
 def ktgl_databin_shaders(path, label):
@@ -6739,6 +6814,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head == KTGL_DATABIN and rel.rsplit('/', 1)[-1] in ('databin', 'patchbin'):
         found = ktgl_databin_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if is_ktgl_lnk(head, ext):
+        found = ktgl_lnk_shaders(path, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] in (IDRK, PDRK):
         idrk_shaders(path, '/' + rel, found)

@@ -1,0 +1,33 @@
+# DEAD OR ALIVE Xtreme 3 Scarlet 1.0.6, Team Ninja's KTGL, Nintendo SDK 6.4.2, NVN.
+
+# ---- Identity ----
+title_id	01009CC00C97C000
+program_id	01009CC00C97C000
+
+# ---- App ----
+name	DEAD OR ALIVE Xtreme 3 Scarlet
+ipa	DeadOrAliveXtreme3Scarlet.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.0.6	main=71102550c57d57db950d16f3eb5af72e	subsdk0=8d073b25b9abda677e6967cef9ef6070	subsdk1=16577266bb9797abf6029f85025f6d35	sdk=184751379007f9c50fc96ba4d26a5dca
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# main imports GLSLC (subsdk0), NintendoSDK_movie (subsdk1) and nnSdk (sdk).
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	00/data_00.lnk
+zip_store	.lnk:.mp4:.xhs:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.00 GiB heap within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/00/=00
+shader_note	DEAD OR ALIVE Xtreme 3 Scarlet shaders

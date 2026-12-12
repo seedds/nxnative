@@ -616,6 +616,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the splitter reads both layouts from the spacing of the initial records. It recognizes compact external names by their terminated path and the all-ones offset in the descriptor before it. It accounts for the update's payload alignment and scans `tdpack` members that contain GLSLC magic. GLSLC uses the GPU section table before falling back to signatures.
 - **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md) 1.0.4, [NINJA GAIDEN Σ2](../../dm/games/0100696014F4A000/README.md) 1.0.2, and [NINJA GAIDEN 3: Razor's Edge](../../dm/games/01002AF014F4C000/README.md) 1.0.1. Their base archives contribute 1,283, 260, and 306 distinct stages respectively. The update archives add no shaders.
 
+### Team Ninja's `.lnk` archives
+
+- **Symptom:** the shader split finds only the shaders in `main`, run-time GLSLC captures, and 23 uncompressed outputs in `/00/data_00.lnk` (304 total), while boot and gameplay report `[RED] shader … is not in the shader map` for dozens of missing keys.
+- **Cause:** Team Ninja's `.lnk` archives start with an 8-byte `bNNN\0\0\0\0` tag, 64-bit member count, archive size, and alignment (`0x800`), followed by 32-byte `{offset, raw_size, stored_size, flags}` records. Compressed members (`flags = 1`) store 16-byte-aligned chunks prefixed by a `u32` header (`0x8000 | len` for a zlib stream, or `len` for a raw chunk). Compressed `tdpack\0\0` and `_S2G3000` (G2S) members hold 256 more GLSLC outputs that a raw scan misses.
+- **Fix:** `ktgl_lnk_shaders` in `shader_split.py` validates the `.lnk` header and member table, probes only the first chunk of compressed members to skip non-shader assets, inflates matching `tdpack` and G2S members, and passes those containing `GLSLC` magic to `glslc_shaders`. `dm/tools/tests/test_split_ktgl_lnk.py` checks compressed/raw chunks, member filtering, and malformed archive rejection.
+- **Found on:** [DEAD OR ALIVE Xtreme 3 Scarlet](../../dm/games/01009CC00C97C000/README.md) 1.0.6: 304 → 551 distinct shaders (270 from `/00/data_00.lnk`, 274 in `main`, 7 from run-time GLSLC capture), covering every shader seen in boot and gameplay and all 138 shader keys in its prewarm list.
+
 ### Team Ninja's sized chunked zlib `.ZL_` files
 
 - **Symptom:** `[RED] shader … is not in the shader map` for a handful of keys (4 in the first level) that appear only once a level loads, after a clean title screen and menus; players reported some levels' floors drawing wrong.

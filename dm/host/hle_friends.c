@@ -18,8 +18,10 @@ HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", 
 HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result always fails (cut)", Result, h_fr_AcResult, const void *self) { (void)self; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends12AsyncContext6CancelEv", "async context has nothing to cancel (cut)", Result, h_fr_AcCancel, void *self) { (void)self; return RES_OK; }
 // Lists / profiles / play history
-HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty (cut)", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
-    (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL;
+// Horizon's GetFriendList reads the local friend cache offline and succeeds with zero entries when the user has no friends.
+// Double Dragon & Kunio-kun: Retro Brawler Bundle aborts on a failed GetFriendList during start-up (main+0x3439674, main+0x3439728).
+HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
+    (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_OK;
 }
 HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsureNoUid, void *ctx) { (void)ctx; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPb", "friend list unavailable (cut)", Result, h_fr_ListAvailNoUid, uint8_t *out) { if (out) *out = 0; return RES_OK; }

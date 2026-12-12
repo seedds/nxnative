@@ -118,8 +118,16 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `friends::GetFriendList` or `err::ShowNetworkServiceError` enters the SDK's service path despite the host's offline replacements.
 - **Cause:** the account-ID list overloads (with and without `Uid`) and the error overload taking `nn::Result` were not registered. The existing hooks cover `Friend` objects and an `ErrorCode` pair, which have different exported names and argument layouts.
-- **Fix:** both account-ID list overloads follow the host's offline policy. They return `RES_FAIL`, set the count to zero, and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
+- **Fix:** both account-ID list overloads are taken over alongside the `Friend` overloads in `hle_offline.c` (originally returning `RES_FAIL`, now `RES_OK` with zero entries; see [`friends::GetFriendList` succeeds empty offline](#friendsgetfriendlist-succeeds-empty-offline)). They set the count to zero and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
 - **Found on:** Super Kirby Clash 1.0.1, SDK 7.4.0, in [PikaMan80's patch for issue #987](https://github.com/seedds/nxnative/issues/987).
+
+### `friends::GetFriendList` succeeds empty offline
+
+- **Symptom:** `CRASH sig=5` (`AbortObserver called`) during start-up right after save commits, under `nn::diag::detail::AbortImpl` called right after `nn::friends::GetFriendList` (`main+0x3439674`).
+- **Cause:** Horizon's `nn::friends::GetFriendList` reads the local friend cache offline and returns `ResultSuccess` with `*outCount = 0` when the user has no friends. The host's offline takeovers (`hle_friends.c`, `hle_offline.c`) returned `RES_FAIL`, and the game wraps `GetFriendList` in `NN_ABORT_UNLESS_RESULT_SUCCESS`.
+- **Fix:** all four `nn::friends::GetFriendList` overloads (`Friend` and `NetworkServiceAccountId`, with and without `Uid`) return `RES_OK`, set `*count = 0`, and leave the output array untouched (`hle_friends.c`, `hle_offline.c`). Bound to the SDK symbols with no title or build gate.
+- **Check:** `make -C dm/host/tests GAME=010015100B514000 build/t_friends build/t_server_environment`, then running both binaries, resolves all four registered overloads and checks `RES_OK`, zero count, null-output handling, and untouched client storage.
+- **Found on:** [Double Dragon & Kunio-kun: Retro Brawler Bundle](../../dm/games/0100C0E00F0AC000/README.md) (1.0.0, SDK 6.4.2).
 
 ### SDK 6's `account::OpenPreselectedUser` returns a Result
 

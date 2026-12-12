@@ -14,9 +14,14 @@ ipa	SuperMarioPartyJamboree.ipa
 app_category	public.app-category.board-games
 
 # ---- Versions ----
+# 2.3.0 of the Nintendo Switch 2 Edition (a KaiDump of the cartridge, game_switch1/): this main starts the Switch 2 program (Jamboree TV) with oe::ExecuteProgram and reads the add-on list
+build	v0	2.3.0	main=a48358d03301b958fbf997bf3cb2dc86	subsdk0=ff2b1a8f14147dc58034940e78a104ef	sdk=fcd139127b9c99988c2613230db18e26
 build	v458752	2.3.0	main=d70ce1726c979e45ed4200e9c2b23b2a	subsdk0=ff2b1a8f14147dc58034940e78a104ef	sdk=fcd139127b9c99988c2613230db18e26
 package	v458752
 shader_versions	v458752
+
+# the Switch 2 Edition's other program: Jamboree TV, started with oe::ExecuteProgram(1)
+programs	1=0400965017338001
 
 # ---- Files ----
 # load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)

@@ -4,11 +4,14 @@ Update 2.3.0 (`v458752`), SDK 17.5.9. NintendoWare Bezel Engine 2.9 on NVN, by N
 
 On the Mac (headless, docked): from a fresh save the opening movie with sound, the title, the player count and character setup, the Party Plaza with Toad's tour, the island map, and Mario Party on Mega Wiggler's Tree Party with CPU opponents: the turn-order roll, the dice block, moving on the board, the item shop, the 4-player minigame Snag the Flags (rules, practice and the match), its results, the save and turn 2. 60 fps on the board (frame time p99 about 18 ms), no crash, no `[RED]` line beyond those below. A shorter test than usual, at the user's request: one board, one minigame. Not tested on the iPhone: no IPA was built.
 
+**Nintendo Switch 2 Edition + Jamboree TV:** program 0 of the Edition is a build of this program of its own, registered as `v0` 2.3.0 (`main a48358d03301b958…`; not the retail 1.0.0, also `v0`, nor the 2.3.0 update's `d70ce172…`). It imports `oe::ExecuteProgram` and the add-on calls the update's `main` lacks, shows the Edition's title screen with the choice of Jamboree and Jamboree TV, and starts Jamboree TV, program 1 [`0400965017338001`](../0400965017338001/README.md). With `programs 1=0400965017338001` the build packs both into one app that starts here, with the Edition's name and icon ([A Switch 2 Edition packed from its Switch 1 program has the Switch 1 name](../../../docs/reference/packing.md#a-switch-2-edition-packed-from-its-switch-1-program-has-the-switch-1-name)); Jamboree TV's way back starts this program again. Its RomFS is the whole game's (1,562 files, 5.3 GB), 49,391 shaders, all built. On the Mac (M4 Pro, macOS 27.3, 2026-12-12) the user played the cartridge's files packed so: the title screen, Jamboree, Jamboree TV and back.
+
 ## What it needs
 
 | Setting | Where | Why |
 |---|---|---|
 | `sys_resource 0`, 4 GB layout (`mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`), `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | the game's heap path: a 3.14 GB heap, 32 MB of it malloc's and the rest Bezel's. Its virtual-memory path needs about 5.2 GB of alias region; see [Memory](#memory) |
+| `programs 1=0400965017338001` | `game.tsv` | the Switch 2 Edition's Jamboree TV, started with `oe::ExecuteProgram(1)` |
 | `depth_mode zero` | `game.tsv` | the game sets near = 0, so the prebuilt pipeline bases take the `main0_z` vertex entries; without it the NSP script's prebuild did not match and the first start built all 20,541 bases again |
 | `modules main subsdk0 sdk` | `game.tsv` | `subsdk0` is NintendoSDK_movie |
 | `romfs_marker boot.nbinit` | `game.tsv` | Bezel's boot file at the RomFS root |
@@ -57,5 +60,5 @@ General changes first needed here; each applies to every game:
 
 - **Current (2026-11-05):** the translator deletes 6 bindless accesses in 3 shaders (3 pixel; texture2D 6), whose results read 0: `061eb3acaed2678b` `99e839ad6339f567` `d9bc8141191909f2`. The cause is not traced, and whether a route reaches them is not known. [Losses a shader build reports](../../../docs/reference/shaders.md#losses-a-shader-build-reports).
 - Only one board and one minigame were played; the other boards, modes (Koopathlon, Bowser Kaboom Squad, Rhythm Kitchen, …) and most minigame NROs were not loaded. Motion minigames were turned off at the prompt.
-- Only the 2.3.0 build (`v458752`) is registered.
+- Registered: the 2.3.0 update (`v458752`) and the Switch 2 Edition's program 0 (`v0` 2.3.0). The retail 1.0.0 (`main 0451231f…`) is not.
 - iPhone: not built, not installed, not tested.

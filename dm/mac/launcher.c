@@ -121,7 +121,7 @@ static void saved_control(CFStringRef domain, const char *env, int pad) {
     if (!key) return;
     CFPropertyListRef v = CFPreferencesCopyAppValue(key, domain); CFRelease(key);
     if (!v) return;
-    char s[1024];
+    static char s[KM_FORMAT_MAX];   // the controller mapping in full is longer than the others
     if (CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8))
         fprintf(stderr, "launcher: saved choice for %s ignored: not a string of at most %zu bytes\n", env, sizeof s - 1);
     else if (!input_map_valid(s, pad))

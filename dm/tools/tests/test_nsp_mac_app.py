@@ -219,9 +219,9 @@ class PackReuse(unittest.TestCase):
             'font/nintendo_ext.ttf': b'font', 'aoc/1/data': b'dlc', 'pso/gpu.mtl4a': b'archive',
             'pso/prebuilt.tsv': b'prebuilt', 'pso/rest_pairs.tsv': b'rest', 'pso/archive.tsv': b'index',
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
-            'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher',
-            'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
-            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
+            'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher', 'source/keymap_bridge.c': b'bridge', 'source/pad_bridge.m': b'pads bridge', 'host/pad_apple.h': b'pad mapping', 'host/motion_pro.h': b'pad motion', 'host/motion_fusion.h': b'motion fusion',
+            'host/romfs_image.h': b'validator', 'host/input_map.h': b'keys', 'host/keymap_mouse.h': b'mouse', 'host/keymap_presets.h': b'presets', 'host/pad_map.h': b'pads', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
+            'source/Launcher.swift': b'window', 'source/ControllerTest.swift': b'test', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
@@ -401,7 +401,8 @@ class PackReuse(unittest.TestCase):
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
                  'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'pso/gpu-prewarm-00.mtl4a', 'pso/gpu-prewarm-00.keys', 'pso/prewarm.tsv', 'env.txt', 'icon.jpg', 'source/launcher.c',
-                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'tools/nso_syms.py', 'source/Launcher.swift', 'source/ControllerTest.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'host/keymap_mouse.h', 'host/keymap_presets.h', 'host/pad_map.h', 'host/pad_apple.h', 'host/motion_pro.h', 'host/motion_fusion.h', 'source/keymap_bridge.c', 'source/pad_bridge.m',   # the keyboard map the launcher checks and the settings window edits
                  'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m', 'host/hle_account_users.c', 'host/account_users.h',   # the cloud-save and local-account code the launcher links
                  'host/input_map.h', 'host/dm_input.h']   # the host's input-map parser shared with the launcher
         names += ['profile/' + n for n in pack_app.TABLES]
@@ -470,7 +471,7 @@ class PackReuse(unittest.TestCase):
         events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
         self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
-            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
+            'Launcher.swift', 'ControllerTest.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -1238,6 +1239,42 @@ class App(unittest.TestCase):
             subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '9'], check=True)
             r = run(DM_SAVE_SYNC='0')
             self.assertNotIn('DM_USER', r)
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_saved_keymap(self):
+        """launcher.DM_KEYMAP: a saved choice that is no launcher.json row, checked by the host's own parser (input_map.h) instead of DMSettings; in the same order as the other
+        saved choices (the launch environment and the env files win) and with the same DM_SAVED_CHOICES=0"""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain
+        a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Keys.app'); a.icon = None; a.bundle_id = domain
+        with mock.patch.object(pack_app, 'sign', lambda *x: None), mock.patch('sys.stdout'): pack_app.pack(a)
+        app = Path(a.out); log = self.tmp / f'home/Library/Logs/nxnative/{TID}.log'
+
+        def run(**env):
+            p = self.launch(app=app, **env); out = p.communicate(timeout=30)[0].decode()
+            self.assertEqual(p.returncode, 7, out)
+            return self.host_run(), log.read_text()
+
+        def save(*value): subprocess.run(['defaults', 'write', domain, 'launcher.DM_KEYMAP', *value], check=True)
+        try:
+            save('-string', 'A=space RUP=up')
+            r, text = run()   # from Finder or the Dock
+            self.assertEqual(r['DM_KEYMAP'], 'A=space RUP=up')
+            self.assertIn('launcher: env DM_KEYMAP=A=space RUP=up (saved choice)', text)
+            r, text = run(DM_KEYMAP='B=j')   # a launch override wins and is not saved
+            self.assertEqual(r['DM_KEYMAP'], 'B=j')
+            self.assertIn('not used: DM_KEYMAP=B=j is set', text)
+            r, _ = run(DM_SAVED_CHOICES='0')
+            self.assertNotIn('DM_KEYMAP', r)
+            save('-string', 'A=space FOO=j')   # an entry the host would leave out: the whole value is ignored
+            r, text = run()
+            self.assertNotIn('DM_KEYMAP', r)
+            self.assertIn('saved choice DM_KEYMAP=A=space FOO=j ignored: the host does not take it', text)
+            save('-string', 'A=40,B=38')   # PR #386's form
+            self.assertEqual(run()[0]['DM_KEYMAP'], 'A=40,B=38')
+            save('-int', '3')   # not a string
+            self.assertNotIn('DM_KEYMAP', run()[0])
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)

@@ -1,0 +1,35 @@
+# The Rise of the Golden Idol 1.5.0, Unity 2022.3.38f1 IL2CPP, Nintendo SDK 18.3.2.
+
+# ---- Identity ----
+title_id	01009F301D746000
+program_id	01009F301D746000
+
+# ---- App ----
+name	The Rise of the Golden Idol
+ipa	TheRiseOfTheGoldenIdol.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.5.0	main=16da2ffee892055b3cdeac601f48c0d8	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 32 MiB of system resources.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+# Leave room for later allocations in the 4.375 GiB fallback alias region.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Rise of the Golden Idol shaders

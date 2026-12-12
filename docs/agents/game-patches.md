@@ -56,6 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
 | `game` → `engine` | Mario Tennis Aces 60 fps render scheduler | frame rate | blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives | checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds | 1 | [Mario Tennis Aces](../../dm/games/0100BDE00862A000/README.md) | Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing |
+| `build` → `game` | screen shape for the Switch 2 edition | rendering | blocked: these functions have only been checked in the 1.4.3 Switch 2 executable | judgement | 1 | [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md) | the active sizes, camera and UI layout are specific to this program |
 | `build` → `game` | screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT) | rendering | blocked: the stubs have no function-matched form yet | judgement | 1 | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) | the output size is the host's, but where the game takes its sizes, its cameras and its layouts are this build's code |
 | `build` → `game` | Select the native 60 fps timing mode for one-player races | frame rate | blocked: the selector is an inline site outside the unwind ranges in 1.41; the base has the equivalent selection in a separate leaf without an unwind range | checked: the selector and native timing table in base and 1.41; the race startup reads the requested row to set Unreal, the race interval and the race scale | 1 | [Sonic Racing: CrossWorlds](../../dm/games/01006E001823C000/README.md) | Sonic chooses its simulation and Unreal rates together. The shared Unreal override alone leaves the 30 Hz race step and speeds up the countdown. |
 | `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
@@ -150,6 +151,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
+| [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](#the-legend-of-zelda-tears-of-the-kingdom--nintendo-switch-2-edition) | 0 | 0 | 18 | 0 | 0 | `build` → `game` |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
@@ -1137,6 +1139,38 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `-0x232f5c`, `-0x93b74`, `-0x915d4`, `-0x4ed88`, `+0x24`, `+0x34`, `+0x4c`, `+0x6aee4`, `+0x33abc4`, `+0x33ac40`, `+0x683304` from the anchor (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); launcher capabilities on matching builds: FRAME_STEP_VARIABLE
 
+### The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition
+
+[The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), `0400F2C0115B6001`, [patches.py](../../dm/games/0400F2C0115B6001/patches.py).
+
+- **`build` → `game`**, rendering, blocked: these functions have only been checked in the 1.4.3 Switch 2 executable, judgement: screen shape for the Switch 2 edition. The active sizes, camera and UI layout are specific to this program
+
+- **1.4.3 `main`** `6fc84352…` ([patches.py:254](../../dm/games/0400F2C0115B6001/patches.py#L254))
+  <details><summary>18 frame-step sites</summary>
+
+  - frame step `+0x28615c`: menu scissor canvas height
+  - frame step `+0x37b89c`: extend the 1920-wide HUD canvas
+  - frame step `+0x610480`: handheld display height limit
+  - frame step `+0x6c23f4`: full-screen capture height
+  - frame step `+0x6c2440`: scroll mask capture size
+  - frame step `+0x6c2b80`: scroll mask source rectangle
+  - frame step `+0x6c2ddc`: scroll mask capture fallback size
+  - frame step `+0x6e0714`: field camera vertical angle, preserving horizontal framing
+  - frame step `+0x6e0748`: field camera aspect
+  - frame step `+0x7c1ff4`: world markers in the taller HUD space
+  - frame step `+0x7d5cd0`: save thumbnail framing
+  - frame step `+0x8c96d0`: inventory character preview aspect and vertical angle
+  - frame step `+0xd53b2c`: 1920-wide scene size
+  - frame step `+0xd53b3c`: 2560-wide scene size
+  - frame step `+0x1120be8`: projected menu texture height
+  - frame step `+0x1124744`: anchor HUD groups and fill menu backgrounds
+  - frame step `+0x11248d4`: anchor HUD groups and fill menu backgrounds
+  - frame step `+0x1124960`: anchor HUD groups and fill menu backgrounds
+
+  </details>
+
+  - launcher capabilities: SCREEN_ASPECT
+
 ### Tomodachi Life: Living the Dream
 
 [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md), `010051F0207B2000`, [patches.py](../../dm/games/010051F0207B2000/patches.py).
@@ -1327,12 +1361,12 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `vconv_range on` | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | `game` → `host`, gap | the same vertices as the whole range, for less work; DM_NVN_VCONV_CHECK checks it: a default for every game after `regress.py check` on the games |
 | `game_args +set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` | [DOOM: Eternal](../../dm/games/0100B1A00D8CE000/README.md), [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md) | `game`, at goal | the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds |
 | `perf_mode boost` | [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md), [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) | `game`, at goal | a combination a Switch 1 never reports: a choice per game |
-| `screen_aspect on` | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md), [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game`, at goal | the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code |
 | `snowdrop_pools 2048 512 1280` | [Mario + Rabbids Kingdom Battle](../../dm/games/010067300059A000/README.md), [Mario + Rabbids® Sparks of Hope](../../dm/games/0100317013770000/README.md) | `game`, at goal | the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit |
 | `stdalloc_cap 0xA0000000` | [Cubic Cosmos](../../dm/games/01000500296CA000/README.md), [Shadowrun Returns](../../dm/games/0100371013B3E000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0xc0000000` | [Digimon Story Time Stranger](../../dm/games/010062E01FE0C000/README.md), [Unrailed!](../../dm/games/010042C011476000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `fps_hold off` | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md), [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md), [TowerFall](../../dm/games/0100A1C00359C000/README.md) | `game`, at goal | the game's pacing |
 | `game_env DOTNET_GCRegionRange=60000000` | [Absolum](../../dm/games/0100A83022A22000/README.md), [MARVEL Cosmic Invasion](../../dm/games/010059D020C26000/README.md), [Timespinner](../../dm/games/0100DD300CF3A000/README.md) | `game`, at goal | measured for the game's regions |
+| `screen_aspect on` | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md), [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md), [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md) | `game`, at goal | the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code |
 | `shader_key_skip 0x7d0+0x18` | [EA SPORTS FC 25](../../dm/games/010054E01D878000/README.md), [EA SPORTS FC 26](../../dm/games/01004FF021942000/README.md), [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
 | `stdalloc_cap 0xa0000000` | [Absolum](../../dm/games/0100A83022A22000/README.md), [Love Is All Around 2](../../dm/games/0100D2C024D06000/README.md), [MARVEL Cosmic Invasion](../../dm/games/010059D020C26000/README.md), [Timespinner](../../dm/games/0100DD300CF3A000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `alloc_big_align on` | [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md), [13 Sentinels: Aegis Rim (Asia)](../../dm/games/01008D7016438000/README.md), [13 Sentinels: Aegis Rim (Japan)](../../dm/games/010045C014650000/README.md), [Unicorn Overlord](../../dm/games/010069401ADB8000/README.md), [Unicorn Overlord (Asia)](../../dm/games/010054B01AD92000/README.md) | `game` → `host`, gap | the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game |

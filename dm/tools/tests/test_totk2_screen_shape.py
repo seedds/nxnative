@@ -109,7 +109,7 @@ class Shape(unittest.TestCase):
         state = (ctypes.c_float * 64).in_dll(dll, 'state')
         buf = ctypes.create_string_buffer(4096)
 
-        def call(site, angle=0):
+        def call(site, angle: float = 0.0):
             fn = getattr(dll, f'site{site:x}')
             fn.restype = ctypes.c_float
             return fn(buf, ctypes.c_float(angle))

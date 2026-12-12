@@ -38,12 +38,23 @@ def _anchors():
             ops.append(0xf2800009 | i << 21 | (match >> (16 * i) & 65535) << 5)  # movk x9
         return [*ops, CMPR(reg, 9), *_when_equal(action)]
 
-    def rule(prefix, offset, value, action):
+    def rule(name, offset, value, action):
         # Require the expected pane dimension or authored position too.
-        code.extend(name_is(8, prefix, [
+        check = [
             0xb940000a | offset // 4 << 10, *_constant(9, _float(value)),  # ldr w10,[x0,#offset]
             0x6b09015f, *_when_equal([*action, 0xd65f03c0]),                # cmp w10,w9
-        ]))
+        ]
+        # Several menus reuse the first eight bytes. Match the remaining
+        # chunks of the inline name before adjusting an inventory group.
+        for i in reversed(range(8, len(name), 8)):
+            chunk = name[i:i+8]
+            load = [LDRX(10, 0, (0xb0 + i) // 8)]
+            if len(chunk) < 7:
+                # Include the terminator, ignoring uninitialized bytes after it.
+                bits = 8 * (len(chunk) + 1)
+                load.append(0xd340014a | (bits - 1) << 10)  # ubfx x10,x10,#0,#bits
+            check = [*load, *name_is(10, chunk.ljust(8, '\0'), check)]
+        code.extend(name_is(8, name[:8], check))
 
     # The host's edge shift is in 720 units. This game's layout is 1080.
     def shift(up):
@@ -51,8 +62,20 @@ def _anchors():
                 0xbd408c01, 0x1e202820 if up else 0x1e203820, 0xbd008c00]  # global y +/- s0
 
     background = [0xbd408600, 0xbd408401, 0x1e200821, 0xbd008401]  # sy *= layout scale
-    rule('Pa_Heart', 0x8c, 465, shift(True))
+    rule('Pa_HeartGauge_00', 0x8c, 465, shift(True))
     rule('A_Align_', 0x8c, -477, shift(False))
+    rule('N_HeartPos_00', 0x54, 30, shift(True))
+    # Move the action window's placement area with the grid. Moving the
+    # parent too would apply the shift twice and cover the tab bar.
+    rule('N_Header_00', 0x8c, 527, shift(True))
+    rule('N_Slide_00', 0x54, 60, shift(True))
+    rule('N_DisplayArea_00', 0x54, 936, shift(True))
+    rule('W_BaseFB_00', 0x54, 984, background)
+    rule('W_BaseLine_00', 0x54, 1067, background)
+    rule('Pa_HeartGauge_00', 0x8c, 478, shift(True))
+    rule('N_Align_01', 0x8c, 492, shift(True))
+    rule('N_DisplayPlayerStatus_00', 0x54, 60, shift(True))
+    rule('N_Info_00', 0x50, 50, shift(False))
     rule('N_Footer', 0x8c, -540, shift(False))
 
     def full_width(action):
@@ -60,7 +83,7 @@ def _anchors():
         return [0xb940500a, *_constant(9, _float(1920)), 0x6b09015f, *_when_equal(action)]
 
     rule('W_SideBG', 0x54, 1080, background)
-    for name in ('P_BG_00\0', 'P_BG_01\0', 'P_Grid_0', 'P_Bar_00', 'P_Captur', 'P_ColorC'):
+    for name in ('P_BG_00\0', 'P_BG_01\0', 'P_Grid_0', 'P_Bar_00', 'P_Captur', 'P_ColorC', 'P_SystemBG_00'):
         rule(name, 0x54, 1080, full_width(background))
 
     # The opening fade is a plain 1920x1080 picture under N_In_00.
@@ -122,15 +145,49 @@ def screen_shape(ctx):
             *ops,
         ]
 
+    def half_angle():
+        # atanf(tanf(angle / 2) * (16:9) / aspect), with s0 in and out.
+        return [
+            lambda pc: BL(pc, 0x2c98810),
+            lambda pc: ADRP(16, pc, ctx.state),
+            0xbd405e01, 0x1e210800,
+            lambda pc: BL(pc, 0x2c98820),
+        ]
+
     hook(0x6e0714, 0x1e210808, perspective([
         0x1e204100,                         # fmov s0, s8 (half angle)
-        lambda pc: BL(pc, 0x2c98810),       # tanf
-        lambda pc: ADRP(16, pc, ctx.state),
-        0xbd405e01, 0x1e210800,             # multiply tangent by (16:9) / aspect
-        lambda pc: BL(pc, 0x2c98820),       # atanf
+        *half_angle(),
         0x1e204008, 0x1e202800,             # s8 = half angle, s0 = full angle
     ]), 'field camera vertical angle, preserving horizontal framing')
     hook(0x6e0748, 0xbd414260, perspective([0xbd405a00]), 'field camera aspect')
+
+    # Inventory preview: the fixed 30 degree lens is read anew before the
+    # original camera setter. The game supplies the model position and shift.
+    hook(0x8c96d0, 0xbd4c5100, [
+        0xbd405a01, 0xbd00b261,             # aspect = shape
+        0x1e2c1001, 0x1e210800,             # halve vertical angle
+        *half_angle(),
+        0x1e202800, 0xaa1303e0,             # double it, restore x0 for setFovY
+    ], 'inventory character preview aspect and vertical angle')
+
+    # The capture source packs the scene into a 1280x720 texture. Keep the
+    # original central composition in the fixed 512x288 save slot JPEG, so
+    # old and new saves need the same layout. Do not affect album captures.
+    # x4 points at the local scale. Replace the shared zero offset (x5)
+    # with a local pair in this branch's unused first eight stack bytes.
+    caption = [
+        0xb942b668, *_constant(9, _float(288)), 0x6b09011f,
+        *_when_equal([
+            0xbd408601, 0xbd400480, 0x1e210800, 0xbd000480,  # scale.y *= layout scale
+            0xbd42b662, 0x1e2e1000, 0x1e213800, 0x1e220800,
+            0x1e2c1001, 0x1e210800,                          # 288 * (1 - scale) / 2
+            0x910003e5, 0xb90000bf, 0xbd0004a0,              # x5 = {0, offset.y}
+        ]),
+    ]
+    hook(0x7d5cd0, 0xaa1603e2, [
+        0xb9446268, 0x53017d08, CBNZW(8, 0, 4 * (1 + len(caption))),  # kind 0 or 1
+        *caption,
+    ], 'save thumbnail framing')
 
     # The main orthographic layout has (+1/960, +1/540) on the diagonal.
     # Do not rescale an already adjusted layout or a texture-space projection.
@@ -146,6 +203,31 @@ def screen_shape(ctx):
     hook(0x7c1ff4, 0x52a880e8, [
         0x53017e28, 0x1e230103, 0x1e260068,  # lsr w8,w17,#1; ucvtf s3,w8; fmov w8,s3
     ], 'world markers in the taller HUD space')
+
+    # Clipping and projective texture coordinates both read the authored
+    # canvas dimensions independently of the orthographic matrix. Matching
+    # only the latter cuts off borders and clamps the paused scene at its
+    # top and bottom. Keep the layout object itself unchanged.
+    def canvas(width_reg, height_reg):
+        return [
+            STP_PRE(10, 11, 31, -16),
+            0x1e26000a | width_reg << 5, *_constant(11, _float(1920)), 0x6b0b015f,
+            *_when_equal([
+                0x1e26000a | height_reg << 5, *_constant(11, _float(1080)), 0x6b0b015f,
+                *_when_equal([0x1e230220 | height_reg]),  # ucvtf sN, w17
+            ]),
+            LDP_POST(10, 11, 31, 16),
+        ]
+
+    hook(0x28615c, 0x2d450921, canvas(1, 2), 'menu scissor canvas height', save=True)
+    hook(0x1120be8, 0x2d450101, canvas(1, 0), 'projected menu texture height', save=True)
+
+    # A scrolling mask first copies the background under it. Size the
+    # offscreen target and project its source rectangle in the same units,
+    # or the mask repeats adjacent text (notably in the Continue list).
+    hook(0x6c2440, 0x2d451122, canvas(2, 4), 'scroll mask capture size', save=True)
+    hook(0x6c2ddc, 0x2d451122, canvas(2, 4), 'scroll mask capture fallback size', save=True)
+    hook(0x6c2b80, 0x2d454106, canvas(6, 16), 'scroll mask source rectangle', save=True)
 
     # The initial layout and subsequent dirty walks share these three exits.
     # Each finishes the same matrix store, with x0 still pointing to the pane.

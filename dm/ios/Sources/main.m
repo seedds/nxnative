@@ -179,12 +179,14 @@ static bool boot_switches(NSString *doc, NSString *res) {
             }
         }
     }
-    // The RomFS overlay, first match wins: the code variant's (its code needs those files), then what an env file or the launch set, then the mod folders the NSP script packed
+    // The RomFS overlay, first match wins: the code variant's (its code needs those files), then Documents/res_overlay or what an env file or the launch set, then the mod folders the NSP script packed
     // (--romfs-overlay → <App>/mods/<NNN>, in its priority order), which a player's own overlay can still replace
     NSMutableArray<NSString *> *overlay = [NSMutableArray array];
     if (variantText) { [overlay addObject:variantRom]; fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n"); }
-    const char *extra = getenv("DM_ROMFS_OVERLAY");
-    if (extra && *extra) [overlay addObject:@(extra)];
+    // A folder of edited game files in Documents (res_overlay): the app's container path changes at each install, so an absolute DM_ROMFS_OVERLAY in env.txt goes stale; the folder replaces that value while it exists
+    { NSString *ov = [doc stringByAppendingPathComponent:@"res_overlay"]; BOOL isdir = NO;
+      if ([fm fileExistsAtPath:ov isDirectory:&isdir] && isdir) { [overlay addObject:ov]; fprintf(stderr, "boot: game file overlay %s\n", ov.fileSystemRepresentation); }
+      else { const char *extra = getenv("DM_ROMFS_OVERLAY"); if (extra && *extra) [overlay addObject:@(extra)]; } }
     NSString *mods = [res stringByAppendingPathComponent:@"mods"];
     for (NSString *name in [[fm contentsOfDirectoryAtPath:mods error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
         BOOL directory = NO; NSString *mod = [mods stringByAppendingPathComponent:name];

@@ -37,6 +37,7 @@ static inline void dm_audio_input_platform_info(char name[0x100], char uid[0x100
 int dm_audio_input_available(void);
 void dm_audio_input_device_name(char out[DM_AUDIO_INPUT_NAME_SIZE]);
 dm_audio_input_stream *dm_audio_input_open(int format, int channels, int rate, int capacity_frames);
+dm_audio_input_stream *dm_audio_input_open_muted(int format, int channels, int rate, int capacity_frames);   // a stream with no capture behind it (a muted microphone)
 void dm_audio_input_close(dm_audio_input_stream *stream);
 int dm_audio_input_start(dm_audio_input_stream *stream);
 void dm_audio_input_stop(dm_audio_input_stream *stream);

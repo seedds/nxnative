@@ -1473,16 +1473,20 @@ static void *istream_worker(void *p) {
     }
     return NULL;
 }
+// A Switch 2 lists its built-in microphone as RawAudioIn whether or not anything is plugged in; Pikmin 4's Switch 2 program aborts when the list lacks it (main+0x3f7ed64).
+#define RAW_AUDIO_IN "RawAudioIn"
+static int is_dev_name(const char *n) { return !strncmp(n, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE) || !strncmp(n, RAW_AUDIO_IN, DM_AUDIO_INPUT_NAME_SIZE); }
 static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int frames, int threshold, int has_event) {
     if (!g || !dev || !fmt || objmap_get(g)) return RES_FAIL;
     if (has_event && (!ev || threshold < 0 || threshold > frames)) return RES_FAIL;
-    if (strncmp(dev, DM_AUDIO_INPUT_DEVICE, sizeof DM_AUDIO_INPUT_DEVICE)) return RES_FAIL;
+    if (!is_dev_name(dev)) return RES_FAIL;
     os_format f; memcpy(&f, fmt, sizeof f);
     if (!is_format_ok(&f) || frames <= 0) {
         LOG("audio input: OpenInputStream failed (format=%d channels=%d rate=%d capacity=%d)", f.format, f.channels, f.rate, frames);
         return RES_FAIL;
     }
-    dm_audio_input_stream *stream = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, DM_AUDIO_INPUT_CHANNELS, RATE, frames);
+    int muted = !dm_audio_input_available() && !strncmp(dev, RAW_AUDIO_IN, DM_AUDIO_INPUT_NAME_SIZE);   // the built-in microphone, muted: opens, never fills
+    dm_audio_input_stream *stream = (muted ? dm_audio_input_open_muted : dm_audio_input_open)(DM_AUDIO_INPUT_PCM16, DM_AUDIO_INPUT_CHANNELS, RATE, frames);
     if (!stream) {
         LOG("audio input: OpenInputStream failed (format=%d channels=%d rate=%d capacity=%d)", f.format, f.channels, f.rate, frames);
         return RES_FAIL;
@@ -1510,10 +1514,12 @@ static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int f
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list an input device without prompting; the Mac launcher requests permission before play", int, h_is_List, void *names, int n) {
-    if (!names || n <= 0 || !dm_audio_input_available()) return 0;
-    dm_audio_input_device_name(names);
-    LOG("audio input: ListVirtualInputDevices returns 1 virtual device");
-    return 1;
+    if (!names || n <= 0) return 0;
+    char *out = names; int k = 0;
+    memset(out, 0, DM_AUDIO_INPUT_NAME_SIZE); memcpy(out, RAW_AUDIO_IN, sizeof RAW_AUDIO_IN); k++;
+    if (k < n && dm_audio_input_available()) dm_audio_input_device_name(out + DM_AUDIO_INPUT_NAME_SIZE * k++);
+    static int once; if (!once++) LOG("audio input: ListVirtualInputDevices returns %d device(s)%s", k, dm_audio_input_available() ? "" : " (microphone off: RawAudioIn only)");
+    return k;
 }
 HLE_FORCE("_ZN2nn5audio28GetDefaultVirtualInputDeviceEPNS0_15AudioDeviceNameE", "connect to auddmg:u; the host default virtual input device name when available", void, h_is_DefaultDev, char *name) {
     if (!name) return;
@@ -1527,15 +1533,16 @@ HLE_FORCE("_ZN2nn5audio26GetTrueRawAudioInputDeviceEPNS0_15AudioDeviceNameE", "r
 }
 HLE_FORCE("_ZN2nn5audio31GetVirtualInputDevicePropertiesEPNS0_23VirtualDevicePropertiesERKNS0_15AudioDeviceNameE", "connect to auddmg:u; the host virtual input device properties when available",
           Result, h_is_Props, vdev_props *p, const char *name) {
-    if (!p || !name || !dm_audio_input_available() || strncmp(name, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE)) return RES_FAIL;
+    int raw = name && !strncmp(name, RAW_AUDIO_IN, DM_AUDIO_INPUT_NAME_SIZE);   // the built-in microphone has properties with the Mac microphone off too
+    if (!p || !name || !(raw || (dm_audio_input_available() && is_dev_name(name)))) return RES_FAIL;
     memset(p, 0, sizeof *p);
-    dm_audio_input_device_name(p->name);
+    memcpy(p->name, name, strnlen(name, DM_AUDIO_INPUT_NAME_SIZE - 1));
     p->min_ns = OS_MIN_NS;
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio41IsVirtualInputDeviceStreamFormatSupportedERKNS0_15AudioDeviceNameERKNS0_12StreamFormatE", "connect to auddmg:u; 48 kHz mono/stereo PCM16/float when the microphone is available",
           bool, h_is_FmtSupported, const char *name, const void *fmt) {
-    if (!name || !fmt || !dm_audio_input_available() || strncmp(name, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE)) return false;
+    if (!name || !fmt || !dm_audio_input_available() || !is_dev_name(name)) return false;
     os_format f; memcpy(&f, fmt, sizeof f);
     return is_format_ok(&f);
 }

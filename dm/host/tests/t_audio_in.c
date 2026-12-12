@@ -269,8 +269,29 @@ int main(void) {
     if (h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1)) FAIL("IsVirtualInputDeviceStreamFormatSupported true with DM_MIC=0");
     if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) succeeded with DM_MIC=0");
 
+    // The built-in microphone RawAudioIn is listed, has properties and opens with DM_MIC=0, as a muted stream that never fills.
+    char vlist[2][DM_AUDIO_INPUT_NAME_SIZE];
+    memset(vlist, 0xaa, sizeof vlist);
+    if (h_is_List(vlist, 2) != 1 || strcmp(vlist[0], "RawAudioIn") || vlist[0][0x40]) FAIL("ListVirtualInputDevices with DM_MIC=0: not RawAudioIn alone");
+    if (h_is_List(vlist, 0) != 0 || h_is_List(NULL, 2) != 0) FAIL("ListVirtualInputDevices invalid args");
+    memset(&vprops, 0xbb, sizeof vprops);
+    if (h_is_Props(&vprops, "RawAudioIn") != RES_OK || strcmp(vprops.name, "RawAudioIn") || vprops.min_ns != OS_MIN_NS || vprops.word_108 != 0)
+        FAIL("GetVirtualInputDeviceProperties(RawAudioIn) with DM_MIC=0");
+    if (h_is_Open(is_g1, NULL, 0, "RawAudioIn", &fmt_pcm16_2, 16) != RES_OK || h_is_Start(is_g1) != RES_OK || h_is_State(is_g1) != DM_AUDIO_INPUT_STARTED)
+        FAIL("muted RawAudioIn open/start");
+    feed(four, 4, 48000.0);
+    int16_t muted_pcm[8];
+    if (h_is_Filled(is_g1) != 0 || h_is_Read(is_g1, muted_pcm, 4) != 0) FAIL("muted RawAudioIn filled");
+    h_is_Stop(is_g1);
+    if (h_is_State(is_g1) == DM_AUDIO_INPUT_STARTED) FAIL("muted RawAudioIn stop");
+    h_is_Close(is_g1);
+    if (h_is_Open(is_g1, NULL, 0, "OtherDevice", &fmt_pcm16_2, 16) == RES_OK) FAIL("unknown device opened with DM_MIC=0");
+
     // Enabled: virtual device discovery, properties, and format checks.
     assert(setenv("DM_MIC", "1", 1) == 0);
+    memset(vlist, 0xaa, sizeof vlist);
+    if (h_is_List(vlist, 2) != 2 || strcmp(vlist[0], "RawAudioIn") || strcmp(vlist[1], DM_AUDIO_INPUT_DEVICE)) FAIL("ListVirtualInputDevices with DM_MIC=1");
+    if (h_is_List(vlist, 1) != 1 || strcmp(vlist[0], "RawAudioIn")) FAIL("ListVirtualInputDevices with room for one");
     memset(dev_name, 0xaa, sizeof dev_name);
     h_is_DefaultDev(dev_name);
     if (strcmp(dev_name, DM_AUDIO_INPUT_DEVICE) || dev_name[0x40]) FAIL("GetDefaultVirtualInputDevice output");

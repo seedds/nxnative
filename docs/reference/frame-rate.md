@@ -1152,6 +1152,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** Batman: Arkham Knight (`0100ACD0163D0000`; profile not present here), reported in [PR #321](https://github.com/seedds/nxnative/pull/321). The author's gameplay measurements have not been independently reproduced here.
 - **Check:** on an M4 Pro, three runs of one million misses with 6,442 consecutive serials and the same mutex took 1,693–1,707 ms with the callback-free CFSet and 9.6–10.0 ms with `nvn_hmap`. `t_cpu_tex` checks membership, duplicates, release, late dirty-page marking, pool cleanup and lookup cost without a GPU; `--metal` also records a texture-to-buffer copy and descriptor registration, writes before or after recording, finalizes and overwrites the API object, and verifies the pixels on replay. The PR's unconditional deletion failed four pixel checks; preserving retired classification passes them.
 
+### Queue snapshot lookups use fixed-width keys
+
+- **Symptom:** looking up a program or texture snapshot took 105 instructions per hit and 118 per miss in a synthetic queue-key test.
+- **Cause:** the queue always uses two 64-bit words, but the generic lookup takes the key length from the map at runtime.
+- **Fix:** `nq_snapshot_object` uses `nvn_hm_get16` to give the compiler a constant length for hashing and comparison. Insertion, probing and other users of the map stay unchanged.
+- **Found on:** Apple M5, synthetic CPU test with 1,024 entries in 2,048 slots. The same test took 60 instructions per hit and 65 per miss after the change. Gameplay impact is unmeasured.
+- **Check:** `t_hmap` compares both lookup paths with an independent model, including keys that differ only in the second word.
+
 ### Geometry boundaries submit prepared work early
 
 - **Symptom:** several milliseconds of CPU translation and geometry preparation separate one frame's GPU end from the next frame's GPU start, even though the frame already contains complete geometry passes.

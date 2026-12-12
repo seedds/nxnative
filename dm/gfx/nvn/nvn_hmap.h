@@ -31,6 +31,15 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
         if (!memcmp(m->keys + (size_t)i * m->klen, k, m->klen)) return m->vals[i];
     }
 }
+// The queue snapshots use a pair of words. Keep the width constant for the hash, probe stride and equality check.
+static inline void *nvn_hm_get16(const nvn_hmap *m, const void *k) {
+    if (!m->n) return NULL;
+    if (m->klen != 16) abort();
+    for (uint32_t i = (uint32_t)nvn_hm_hash(k, 16) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+        if (!m->vals[i]) return NULL;
+        if (!memcmp(m->keys + (size_t)i * 16, k, 16)) return m->vals[i];
+    }
+}
 static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v);
 static inline void nvn_hm_grow(nvn_hmap *m) {
     nvn_hmap o = *m;

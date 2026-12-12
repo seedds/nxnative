@@ -1995,15 +1995,43 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
             }
         }
         NSString *path = [dir stringByAppendingPathComponent:dest];
-        if ([u.path.stringByStandardizingPath.lowercaseString isEqualToString:path.stringByStandardizingPath.lowercaseString]) continue;   // already the folder's own file
-        if ([fm fileExistsAtPath:path]) {
+        NSURL *destURL = [NSURL fileURLWithPath:path];
+        NSURL *resolvedSrc = u.URLByResolvingSymlinksInPath ?: u;
+        NSURL *resolvedDst = destURL.URLByResolvingSymlinksInPath ?: destURL;
+        BOOL destExists = [fm fileExistsAtPath:path];
+        if (destExists) {
+            id srcID = nil, dstID = nil;
+            [resolvedSrc getResourceValue:&srcID forKey:NSURLFileResourceIdentifierKey error:nil];
+            [resolvedDst getResourceValue:&dstID forKey:NSURLFileResourceIdentifierKey error:nil];
+            BOOL sameFile = (srcID && dstID)
+                ? [srcID isEqual:dstID]
+                : [resolvedSrc.URLByStandardizingPath isEqual:resolvedDst.URLByStandardizingPath];
+            if (sameFile) continue;   // already the folder's own file
             if (![self ask:[NSString stringWithFormat:@"Replace %@?", dest] info:[NSString stringWithFormat:@"The current one is kept as %@.bak (an older %@.bak is replaced).", dest, dest] yes:@"Replace"]) continue;
-            NSString *bak = [path stringByAppendingString:@".bak"];
-            [fm removeItemAtPath:bak error:nil];
-            [fm moveItemAtPath:path toPath:bak error:nil];
         }
         NSError *e = nil;
-        if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:path] error:&e]) any = YES;
+        NSURL *dirURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+        NSURL *stagingDir = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:dirURL create:YES error:&e];
+        if (!stagingDir) {
+            LOG("[RED] cheats: cannot create staging folder for %s: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
+            continue;
+        }
+        NSURL *stagedURL = [stagingDir URLByAppendingPathComponent:dest];
+        if (!stagedURL) {
+            [fm removeItemAtURL:stagingDir error:nil];
+            LOG("[RED] cheats: cannot stage %s into the cheats folder", u.path.UTF8String);
+            continue;
+        }
+        BOOL ok = [fm copyItemAtURL:resolvedSrc toURL:stagedURL error:&e];
+        if (ok) {
+            if (destExists) {
+                ok = [fm replaceItemAtURL:destURL withItemAtURL:stagedURL backupItemName:[dest stringByAppendingString:@".bak"] options:NSFileManagerItemReplacementWithoutDeletingBackupItem resultingItemURL:nil error:&e];
+            } else {
+                ok = [fm moveItemAtURL:stagedURL toURL:destURL error:&e];
+            }
+        }
+        [fm removeItemAtURL:stagingDir error:nil];
+        if (ok) any = YES;
         else LOG("[RED] cheats: cannot copy %s into the cheats folder: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
     }
     if (any) { dm_cheats_reload(); _detailsFor = -1; [self refresh]; [self fillDetails]; }

@@ -1038,6 +1038,50 @@ class Programs(Base):
         self.assertEqual(self.names(self.out() / 'romfs_programs/1.img'), {'System', 'System/RegionLangMask.txt'})
         with self.assertRaisesRegex(pack_nup.Error, r'no program 5; it holds 0 \(0100F00000010000\), 1 \(0400F00000010001\)'): pack_nup.scan(self.open(), 5)
 
+    def test_expect_title_id_and_program_selection_in_main(self):
+        write_nup(self.path, edition())
+        def run_to_profile(*opts):
+            args = nsp.parse_args([str(self.path), '--platform', 'mac-app', *opts])
+            seen = []
+            def fake_by_title(app_id, own):
+                seen.append(app_id)
+                raise Stop()
+            with mock.patch.object(nsp, 'find_repo', return_value=REPO), \
+                 mock.patch.object(nsp, 'PROGRAM_INDEX', 0), \
+                 mock.patch.object(nsp, 'TITLE_ID', ''), \
+                 mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+                 mock.patch.object(nsp, 'check_native_python'), \
+                 mock.patch.object(nsp.gamemod, 'by_title', side_effect=fake_by_title), \
+                 mock.patch.object(nsp, 'say'):
+                with self.assertRaises(Stop):
+                    nsp.main(args)
+            return seen[0]
+
+        # Automatic selection resolves S2; expecting S1 rejects before packing
+        with self.assertRaisesRegex(nsp.BuildError, f'{S2:016X} does not match expected {S1:016X}'):
+            run_to_profile('--expect-title-id', f'{S1:016X}')
+        # Explicit --program 0 resolves S1 and satisfies --expect-title-id S1
+        self.assertEqual(run_to_profile('--program', '0', '--expect-title-id', f'{S1:016X}'), S1)
+        # Automatic selection satisfies --expect-title-id S2
+        self.assertEqual(run_to_profile('--expect-title-id', f'{S2:016X}'), S2)
+        # Invalid --expect-title-id or negative --program fail fast
+        with self.assertRaisesRegex(nsp.BuildError, '--expect-title-id'):
+            run_to_profile('--expect-title-id', 'not-a-tid')
+        with self.assertRaisesRegex(nsp.BuildError, '--program'):
+            run_to_profile('--program', '-1')
+
+        # Nested child builds spawned by other_programs clear expect_title_id
+        seen_children = []
+        class FakeProfile:
+            title_id = S1
+            def get(self, key, default=''): return '1=0400F00000010001' if key == 'programs' else default
+            def pairs(self, key): return [('1', '0400F00000010001')] if key == 'programs' else []
+        parent_args = nsp.parse_args([str(self.path), '--platform', 'mac-app', '--expect-title-id', f'{S1:016X}'])
+        with mock.patch.object(nsp, 'main', side_effect=lambda sub: seen_children.append((sub.program, sub.expect_title_id)) or {'tid': S2}), \
+             mock.patch.object(nsp, 'say'):
+            nsp.other_programs(parent_args, FakeProfile(), app=S1)
+        self.assertEqual(seen_children, [(1, None)])
+
     def test_both_programs_with_updates(self):   # updates of one version for both programs, as Horizon patches an application's programs together; the other program at its newest no higher
         write_nup(self.path, edition(s1_updates=[(VER - 1, 's1old'), (VER, 's1new')], s2_updates=[(VER, 's2new'), (VER + 1, 's2newest')]))
         n = self.open(); app, base, vers, _ = pack_nup.scan(n)

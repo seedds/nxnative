@@ -125,4 +125,20 @@ final class BuildQueueTests: XCTestCase {
         XCTAssertTrue(queue.enqueue(r1))
         XCTAssertFalse(queue.enqueue(r2))
     }
+
+    func testBuilderQueueDistinguishesProgramIndex() {
+        var queue = BuildQueue()
+        var autoCfg = BuildJobConfig()
+        autoCfg.inputPath = "/Volumes/One/Edition.nup"
+        var p0Cfg = autoCfg
+        p0Cfg.program = 0
+        var p1Cfg = autoCfg
+        p1Cfg.program = 1
+
+        XCTAssertTrue(queue.enqueue(.fromBuilder(autoCfg)))
+        XCTAssertTrue(queue.enqueue(.fromBuilder(p0Cfg)))
+        XCTAssertTrue(queue.enqueue(.fromBuilder(p1Cfg)))
+        XCTAssertFalse(queue.enqueue(.fromBuilder(p0Cfg)))
+        XCTAssertEqual(queue.pending.count, 3)
+    }
 }

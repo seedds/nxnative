@@ -3911,6 +3911,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             say(f'==== program {n}')
             sub = types.SimpleNamespace(**vars(args))
             sub.program = n
+            sub.expect_title_id = None
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
             sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
@@ -4066,7 +4067,7 @@ def last_build_path(app):
 def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_root_path=None, build_folder=None, aoc_dir=None,
                     icon_path=None, fallback_icon_path=None, app_name='', bundle_id='', package_version='', title_id='', language='',
                     exefs_patches='', seen_shaders=False, prebake=True, motion=True, keep_extracted=False, allow_damaged=False,
-                    allow_other_metal=False, allow_shader_regressions=False):
+                    allow_other_metal=False, allow_shader_regressions=False, program=None):
     """Write the last Mac app build's config atomically to Application Support (never inside the .app bundle). Best-effort: never fails a build."""
     payload = {
         'inputPath': str(input_path),
@@ -4092,6 +4093,8 @@ def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_roo
         'allowOtherMetal': bool(allow_other_metal),
         'allowShaderRegressions': bool(allow_shader_regressions),
     }
+    if program is not None and not isinstance(program, bool):
+        payload['program'] = int(program)
     if build_folder:
         payload['buildFolder'] = str(build_folder)
     path = last_build_path(app)
@@ -4120,6 +4123,7 @@ def parse_args(argv):
     ap.add_argument('-k', '--keys', help='path of prod.keys, not needed for a dump folder, NUP or existing build folder (default: the PROD_KEYS setting, else asked)')
     ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP without embedded DLC')
     ap.add_argument('--title-id', help='the game to pack when the folder holds several (a cartridge dump with two games): its title ID, 16 hex digits (default: the TITLE_ID setting)')
+    ap.add_argument('--expect-title-id', help='require the resolved program title ID to equal this 16-hex-digit ID before building (used by in-place app rebuilds)')
     ap.add_argument('-p', '--package', help='version packed into the IPA, e.g. v327680 / v0 (default: the newest in the folder)')
     ap.add_argument('-o', '--out', help='output IPA, or app with --platform mac-app (default: <the profile\'s ipa>, or <game name>.app, in the NSP folder); an existing folder that is not an .app, or a path ending in /, puts that default name in that folder')
     ap.add_argument('--app-name', help='app name on the home screen (default: the game name in the base NSP)')
@@ -4370,6 +4374,8 @@ def _main(args, cleanup):
     PROG.mode = progress_mode(args.progress or PROGRESS)
     global ALLOW_DAMAGED; ALLOW_DAMAGED = args.allow_damaged or ALLOW_DAMAGED
     global PROGRAM_INDEX; PROGRAM_INDEX = args.program if args.program is not None else PROGRAM_INDEX
+    if PROGRAM_INDEX < 0: raise BuildError(f'--program / PROGRAM_INDEX must be a non-negative integer: {PROGRAM_INDEX}')
+    explicit_program = PROGRAM_INDEX if args.program is not None or PROGRAM_INDEX else None
     global ALLOW_SHADER_REGRESSIONS; ALLOW_SHADER_REGRESSIONS = args.allow_shader_regressions or ALLOW_SHADER_REGRESSIONS
     global ALLOW_OTHER_METAL; ALLOW_OTHER_METAL = args.allow_other_metal or ALLOW_OTHER_METAL
     here = Path(globals().get('__file__') or sys.argv[0]).resolve()
@@ -4463,10 +4469,16 @@ def _main(args, cleanup):
     if overlay_spec: say(f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
+    expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
+    if expect_raw and not re.fullmatch(r'[0-9A-Fa-f]{16}', expect_raw): raise BuildError(f'--expect-title-id takes a title ID, 16 hex digits: {expect_raw}')
+    expect_tid = int(expect_raw, 16) if expect_raw else None
     if PROGRAM_INDEX and (dump == 'folder' or existing):
         raise BuildError(f'--program / PROGRAM_INDEX picks a program from a multi-program application\'s NSPs or NUP; {"an existing build folder" if existing else "a dump folder"} is read as one program\'s files')
     if nup:
-        app, fam = scan_nup(nup, int(want, 16) if want else None, PROGRAM_INDEX if args.program is not None or PROGRAM_INDEX else None)
+        app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program)
+        if expect_tid is not None and app != expect_tid:
+            fam['nup'].close()
+            raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         if aoc_dir is not None and fam['dlc']:
             fam['nup'].close()
             raise BuildError(f'--aoc-dir requires a NUP without embedded DLC: {nup.name} lists {len(fam["dlc"])} DLC')
@@ -4481,9 +4493,13 @@ def _main(args, cleanup):
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
         app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)
+        if expect_tid is not None and app != expect_tid:
+            raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
     elif existing:
         app, fam = scan_existing_build(nsp_dir, int(want, 16) if want else None)
+        if expect_tid is not None and app != expect_tid:
+            raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         say(f'an existing build folder: {app:016X}, {len(fam["updates"])} extracted version(s)')
     else:
         with package_reader(repo, keys, env) as packages:
@@ -4491,6 +4507,8 @@ def _main(args, cleanup):
             packages.check_keys(fam)
         if PROGRAM_INDEX:   # one program of a multi-program application, packed as a game of its own: its title ID names the profile and the build folder
             app += PROGRAM_INDEX; say(f'program {PROGRAM_INDEX} of the application: title ID {app:016X}')
+        if expect_tid is not None and app != expect_tid:
+            raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         fam = decompress_nsz(nsp_dir, app, fam, keys, env, work_dir(args) or (root / f'{app:016X}_build' if root else None))
     force =args.provisional or PROVISIONAL   # a provisional profile even when dm/games has one (testing the guesses)
     own = own_profile_folders(args, nsp_dir, app)   # this script's own provisional and derived profiles: never taken as registered ones, wherever DM_GAMES_DIR puts them
@@ -4788,13 +4806,13 @@ def _main(args, cleanup):
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
                 build_folder=disposable_work,
-                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=spare_icon,
+                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=None if kept else spare_icon,
                 app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
                 package_version=args.package or PACKAGE, title_id=want, language=lang_in,
                 exefs_patches=exefs_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
                 keep_extracted=KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted,
                 allow_damaged=ALLOW_DAMAGED, allow_other_metal=ALLOW_OTHER_METAL,
-                allow_shader_regressions=ALLOW_SHADER_REGRESSIONS,
+                allow_shader_regressions=ALLOW_SHADER_REGRESSIONS, program=explicit_program,
             )
         rmtree(work / 'tmp')
         say(f'done: {out_ipa} ({tree_size(out_ipa)[1] / 2**30:.1f} GB); '

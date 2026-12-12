@@ -10,13 +10,23 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
     public let remember: BuildJobConfig?
     /// The app a Rebuild writes over, in place; nil for a build from the builder.
     public let appPath: String?
+    /// Expected 16-hex title ID for an in-place rebuild (`--expect-title-id`); never persisted in build history.
+    public let expectedTitleID: String?
 
-    public init(id: UUID = UUID(), title: String, config: BuildJobConfig, remember: BuildJobConfig? = nil, appPath: String? = nil) {
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        config: BuildJobConfig,
+        remember: BuildJobConfig? = nil,
+        appPath: String? = nil,
+        expectedTitleID: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.config = config
         self.remember = remember
         self.appPath = appPath
+        self.expectedTitleID = expectedTitleID
     }
 
     private static let packageExtensions: Set<String> = ["nup", "nsp", "xci", "nsz", "xcz"]
@@ -37,7 +47,7 @@ public struct QueuedBuild: Identifiable, Equatable, Sendable {
         let c = config
         let trim: (String) -> String = { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let output = trim(c.outputPath)
-        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), trim(c.packageVersion)]
+        var parts = ["build", trim(c.inputPath), output, trim(c.workDir), c.platform.rawValue, trim(c.titleID), c.program.map(String.init) ?? "", trim(c.packageVersion)]
         if c.platform == .macApp && Self.usesImplicitMacProductName(outputPath: output) {
             parts.append(Self.normalizedMacAppName(c.appName))
         }

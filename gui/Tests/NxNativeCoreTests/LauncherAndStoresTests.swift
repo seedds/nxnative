@@ -423,4 +423,201 @@ final class LauncherAndStoresTests: XCTestCase {
         try "# BUILD_ID\tZZZZZZZZZZZZZZZZ0000000000000000\n".write(to: badFixups, atomically: true, encoding: .utf8)
         XCTAssertNil(GameBundle.readBuildID(from: badFixups))
     }
+
+    func testCheatsDuplicateMatchingMatchesHostContract() {
+        let duplicateText = """
+        [X]
+        04000000 00123460 00000001
+
+        [X]
+        04000000 00123464 00000002
+
+        [Other]
+        04000000 00123468 00000003
+        """
+
+        // Single plain "X" enables only the first entry (host t_cheats.c contract)
+        let firstOnly = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X"])
+        XCTAssertEqual(firstOnly.map(\.enabled), [true, false, false])
+
+        // Explicit "X #2" enables only the second entry
+        let secondOnly = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X #2"])
+        XCTAssertEqual(secondOnly.map(\.enabled), [false, true, false])
+
+        // Two legacy plain "X" lines enable both
+        let both = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X", "X"])
+        XCTAssertEqual(both.map(\.enabled), [true, true, false])
+
+        // Toggling an unrelated entry preserves only the first "X"
+        let rewrittenKeys = firstOnly.filter { $0.kind == .cheat && $0.enabled }.map(\.id) + ["Other"]
+        let afterToggle = CheatsStore.parseCheatText(duplicateText, enabledKeys: rewrittenKeys)
+        XCTAssertEqual(afterToggle.map(\.enabled), [true, false, true])
+
+        // Masters and labels are never consumed by plain-name matching
+        let withLabelAndMaster = """
+        {X}
+        04000000 00123450 00000001
+
+        [Y]
+
+        [X]
+        04000000 00123460 00000002
+
+        [Y]
+        04000000 00123464 00000003
+        """
+        let matched = CheatsStore.parseCheatText(withLabelAndMaster, enabledKeys: ["X", "Y"])
+        XCTAssertEqual(matched.map(\.kind), [.master, .label, .cheat, .cheat])
+        XCTAssertEqual(matched.map(\.enabled), [true, false, true, true])
+    }
+
+    func testCheatsNestedStateLocationPrecedenceAndEffectiveRoot() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheats-root-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let tid = "010015100B514000"
+        let bid = "B424BE150A8E7D78"
+
+        // Nested Atmosphère definition reads/writes <root>/<BUILD_ID>.enabled
+        let nestedDir = tmp.appendingPathComponent("atmosphere/contents/\(tid)/cheats", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedTxt = nestedDir.appendingPathComponent("\(bid.lowercased()).txt")
+        try "[One]\n04000000 00123460 00000001\n\n[Two]\n04000000 00123464 00000002\n"
+            .write(to: nestedTxt, atomically: true, encoding: .utf8)
+        let rootEnabled = tmp.appendingPathComponent("\(bid).enabled")
+        try "Two\n".write(to: rootEnabled, atomically: true, encoding: .utf8)
+
+        let nestedOverview = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        XCTAssertEqual(nestedOverview.buildFiles.count, 1)
+        let nestedBuild = try XCTUnwrap(nestedOverview.buildFiles.first)
+        XCTAssertEqual(nestedBuild.enabledFileURL.standardizedFileURL, rootEnabled.standardizedFileURL)
+        XCTAssertEqual(nestedBuild.entries.map(\.enabled), [false, true])
+
+        // Flat definition wins over nested duplicate for the same build ID
+        let flatTxt = tmp.appendingPathComponent("\(bid).txt")
+        try "[FlatCheat]\n04000000 00123460 00000001\n".write(to: flatTxt, atomically: true, encoding: .utf8)
+        let flatWins = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        XCTAssertEqual(flatWins.buildFiles.count, 1)
+        XCTAssertEqual(flatWins.buildFiles[0].fileURL.standardizedFileURL, flatTxt.standardizedFileURL)
+        XCTAssertEqual(flatWins.buildFiles[0].entries.map(\.displayName), ["FlatCheat"])
+
+        // Effective cheats root resolution: DM_CHEATS > DM_ROOT/cheats > default, relative to Application Support
+        let appSupport = tmp.appendingPathComponent("AppSupport/\(tid)", isDirectory: true)
+        let defaultCheats = appSupport.appendingPathComponent("cheats", isDirectory: true)
+        let playerEnv = appSupport.appendingPathComponent("env.txt")
+        let bundleEnv = tmp.appendingPathComponent("bundle/env.txt")
+        try fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: bundleEnv.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: [:]
+            ),
+            defaultCheats.standardizedFileURL
+        )
+
+        try "DM_CHEATS=rel/cheats\n".write(to: bundleEnv, atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_ROOT": "/custom/root"]
+            ),
+            appSupport.appendingPathComponent("rel/cheats", isDirectory: true).standardizedFileURL
+        )
+
+        // Empty DM_CHEATS= in player env.txt overrides bundle DM_CHEATS and falls through to DM_ROOT/cheats
+        try "DM_CHEATS=\n".write(to: playerEnv, atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_ROOT": "altroot"]
+            ),
+            appSupport.appendingPathComponent("altroot/cheats", isDirectory: true).standardizedFileURL
+        )
+
+        // Inherited DM_CHEATS wins over env files
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_CHEATS": "/abs/cheats"]
+            ),
+            URL(fileURLWithPath: "/abs/cheats", isDirectory: true).standardizedFileURL
+        )
+    }
+
+    func testCheatImportPreservesActiveAndBackupOnFailureAndSelfImport() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheat-import-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let cheatsDir = tmp.appendingPathComponent("cheats", isDirectory: true)
+        let incomingDir = tmp.appendingPathComponent("incoming", isDirectory: true)
+        try fm.createDirectory(at: incomingDir, withIntermediateDirectories: true)
+
+        let firstSource = incomingDir.appendingPathComponent("B424BE150A8E7D78.txt")
+        try "v1".write(to: firstSource, atomically: true, encoding: .utf8)
+
+        // 1. First installation
+        let installed = try CheatsStore.importCheatFile(from: firstSource, into: cheatsDir)
+        let backup = cheatsDir.appendingPathComponent("B424BE150A8E7D78.txt.bak")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v1")
+        XCTAssertFalse(fm.fileExists(atPath: backup.path))
+
+        // 2. Valid replacement moves v1 to .bak and installs v2
+        let secondSource = incomingDir.appendingPathComponent("v2.txt")
+        try "v2".write(to: secondSource, atomically: true, encoding: .utf8)
+        _ = try CheatsStore.importCheatFile(from: secondSource, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 3. Self-import (direct and via symlink) is a no-op; active and backup remain intact
+        _ = try CheatsStore.importCheatFile(from: installed, into: cheatsDir)
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        let symlink = incomingDir.appendingPathComponent("B424BE150A8E7D78.txt.link")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: installed)
+        _ = try CheatsStore.importCheatFile(from: symlink, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 4. Missing source throws without removing active copy or older backup
+        let missing = incomingDir.appendingPathComponent("B424BE150A8E7D78.missing.txt")
+        XCTAssertThrowsError(try CheatsStore.importCheatFile(from: missing, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78"))
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 5. Restoring from .bak works cleanly (v1 active, v2 becomes .bak)
+        _ = try CheatsStore.importCheatFile(from: backup, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v1")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v2")
+    }
+
+    func testLogSnapshotFilteredTextFastPathAndFilters() {
+        let content = "line 1\n[RED] error alpha\nline 3\n[RED] Error Beta\n"
+        let snap = LogSnapshot(
+            fileURL: URL(fileURLWithPath: "/tmp/test.log"),
+            exists: true,
+            content: content,
+            redLines: ["[RED] error alpha", "[RED] Error Beta"],
+            fileSize: Int64(content.utf8.count),
+            modifiedAt: nil
+        )
+        XCTAssertEqual(snap.filteredText(redOnly: false, search: ""), content)
+        XCTAssertEqual(snap.filteredText(redOnly: true, search: ""), "[RED] error alpha\n[RED] Error Beta")
+        XCTAssertEqual(snap.filteredText(redOnly: false, search: "beta"), "[RED] Error Beta")
+        XCTAssertEqual(snap.filteredText(redOnly: true, search: "alpha"), "[RED] error alpha")
+    }
 }

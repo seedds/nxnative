@@ -1948,12 +1948,21 @@ class LastBuildRecordTest(unittest.TestCase):
                 self.assertFalse(data['prebakePipelines'])
                 self.assertFalse(data['enableMotion'])
 
-                # Explicit work_dir omits cleanable buildFolder
+                # Explicit work_dir omits cleanable buildFolder; omitted program is not written
                 nsp.save_last_build(tid, Path('/Volumes/Games/Game.nup'), work_dir_path=Path('/tmp/custom_work'))
                 data2 = json.loads(dest.read_text(encoding='utf-8'))
                 self.assertEqual(data2['inputPath'], '/Volumes/Games/Game.nup')
                 self.assertEqual(data2['workDir'], '/tmp/custom_work')
                 self.assertNotIn('buildFolder', data2)
+                self.assertNotIn('program', data2)
+
+                # Explicit program 0 and nonzero selections are preserved
+                nsp.save_last_build(tid, Path('/Volumes/Games/Edition.nup'), program=0)
+                data0 = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data0['program'], 0)
+                nsp.save_last_build(tid, Path('/Volumes/Games/Edition.nup'), program=2)
+                data_two = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data_two['program'], 2)
 
 
 class RuntimeCompilerBundleTest(unittest.TestCase):

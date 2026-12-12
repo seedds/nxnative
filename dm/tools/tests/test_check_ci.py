@@ -20,16 +20,59 @@ SPEC.loader.exec_module(check_ci)
 class JobSelection(unittest.TestCase):
     def test_docs_only_runs_docs_job_only(self):
         self.assertEqual(check_ci.select_jobs(['docs/agents/06-dev-loop.md', 'docs/reference/audio.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['AGENTS.md', 'dm/games/README.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/README.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/README.md']), ['docs'])
+
+    def test_root_readme_and_docs_tables_run_focused_checks(self):
+        plan = check_ci.select_tool_tests(['README.md'])
+        self.assertEqual(plan.mode, 'focused')
+        self.assertEqual(
+            plan.files,
+            ['dm/tools/tests/test_ci_toolchain.py', 'dm/tools/tests/test_docs.py', 'dm/tools/tests/test_env_switches.py'],
+        )
+        self.assertFalse(plan.warm_metal)
+        self.assertEqual(check_ci.select_jobs(['README.md'], tool_plan=plan), ['tool-tests'])
+
+        env_plan = check_ci.select_tool_tests(['docs/env_switches.tsv'])
+        self.assertEqual(env_plan.mode, 'focused')
+        self.assertEqual(env_plan.files, ['dm/tools/tests/test_env_switches.py', 'dm/tools/tests/test_launcher_settings.py'])
+
+        schema_plan = check_ci.select_tool_tests(['docs/launcher.schema.json'])
+        self.assertEqual(schema_plan.files, ['dm/tools/tests/test_launcher_settings.py'])
 
     def test_python_tool_runs_lint_python_and_tool_tests(self):
         self.assertEqual(check_ci.select_jobs(['scripts/check_ci.py']), ['lint-python', 'tool-tests'])
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/dmsh_pull.py']), ['lint-python', 'tool-tests'])
 
-    def test_own_compilers_also_triggers_build(self):
+        # Provably leaf scripts/tools narrow to the tests referencing them (+ env switch check), without Metal warmup.
+        script_plan = check_ci.select_tool_tests(['scripts/check_ci.py'])
+        self.assertEqual(script_plan.mode, 'focused')
+        self.assertEqual(
+            script_plan.files,
+            ['dm/tools/tests/test_check_ci.py', 'dm/tools/tests/test_env_switches.py'],
+        )
+        self.assertFalse(script_plan.warm_metal)
+
+        # Shared non-gfx dm/tools modules still skip the 111 dm/gfx/tests shader suites.
+        non_gfx_tool = check_ci.select_tool_tests(['dm/tools/ue_cvar.py'])
+        self.assertEqual(non_gfx_tool.mode, 'focused')
+        self.assertGreater(len(non_gfx_tool.files), 50)
+        self.assertTrue(all(not f.startswith('dm/gfx/tests/') for f in non_gfx_tool.files))
+
+        # Modules reachable from dm/gfx/{tools,tests} or under dm/gfx/tools fall back to full tool-tests.
+        self.assertEqual(check_ci.select_tool_tests(['dm/tools/romfs.py']).mode, 'full')
+        self.assertEqual(check_ci.select_tool_tests(['dm/gfx/tools/dmsh_pull.py']).mode, 'full')
+
+    def test_own_compilers_and_host_msl_trigger_build(self):
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/own_compilers.py']), ['lint-python', 'tool-tests', 'build'])
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/own_compilers.py'], fast=True), ['lint-python', 'tool-tests'])
+        self.assertEqual(
+            check_ci.select_jobs(['dm/gfx/tools/host_msl.py']),
+            ['lint-python', 'tool-tests', 'host-tests', 'sanitizers', 'build'],
+        )
 
-    def test_host_c_change_triggers_full_c_pipeline(self):
+    def test_host_c_change_triggers_full_c_pipeline_and_focused_tool_tests(self):
         self.assertEqual(
             check_ci.select_jobs(['dm/host/hle_hid.c']),
             ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build'],
@@ -42,27 +85,149 @@ class JobSelection(unittest.TestCase):
             check_ci.select_jobs(['dm/host/hle_hid.c'], full=True),
             ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build'],
         )
+        plan = check_ci.select_tool_tests(['dm/host/hle_thread.c'])
+        self.assertEqual(plan.mode, 'focused')
+        self.assertEqual(
+            plan.files,
+            [
+                'dm/tools/tests/test_architecture.py',
+                'dm/tools/tests/test_docs.py',
+                'dm/tools/tests/test_env_switches.py',
+                'dm/tools/tests/test_usage.py',
+            ],
+        )
+        self.assertFalse(plan.warm_metal)
+        self.assertEqual(check_ci.select_tool_tests(['dm/host/hle_thread.c'], full=True).mode, 'full')
 
-    def test_gfx_objc_change_triggers_c_pipeline(self):
+        romfs_h = check_ci.select_tool_tests(['dm/host/romfs_image.h'])
+        self.assertEqual(romfs_h.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_romfs_image.py', romfs_h.files)
+        self.assertIn('dm/tools/tests/test_shader_lib.py', romfs_h.files)
+
+    def test_gfx_objc_change_triggers_c_pipeline_and_area_tests(self):
         self.assertEqual(
             check_ci.select_jobs(['dm/gfx/nvn/nvn_mtl.m']),
             ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build'],
         )
+        nvn_plan = check_ci.select_tool_tests(['dm/gfx/nvn/nvn_mtl.m'])
+        self.assertEqual(nvn_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_residency_naming.py', nvn_plan.files)
+        self.assertIn('dm/tools/tests/test_dmsh_abi.py', nvn_plan.files)
+        self.assertTrue(all(not f.startswith('dm/gfx/tests/test_dmsh_') for f in nvn_plan.files))
 
-    def test_ios_change_triggers_ios_build(self):
-        self.assertEqual(check_ci.select_jobs(['dm/ios/Launcher.swift']), ['tool-tests', 'build', 'ios-build'])
-        self.assertEqual(check_ci.select_jobs(['dm/ios/tools/build_smoke.py']), ['lint-python', 'tool-tests', 'build', 'ios-build'])
+        rt_plan = check_ci.select_tool_tests(['dm/gfx/nvn/hle_nvn.c'])
+        self.assertIn('dm/gfx/tests/test_nvn_rt_api.py', rt_plan.files)
+        self.assertIn('dm/gfx/tests/test_nvn_rt_program.py', rt_plan.files)
+
+        ndve_plan = check_ci.select_tool_tests(['dm/gfx/msl/ndve_engine.metal'])
+        self.assertIn('dm/gfx/tests/test_ndve_engine.py', ndve_plan.files)
+        self.assertIn('dm/tools/tests/test_host_msl.py', ndve_plan.files)
+
+        # Shader-chain ABI/version headers always fall back to full tool-tests.
+        self.assertEqual(check_ci.select_tool_tests(['dm/gfx/nvn/dmsh_chain.h']).mode, 'full')
+        self.assertEqual(check_ci.select_tool_tests(['dm/gfx/nvn/dmsh_abi.h']).mode, 'full')
+
+    def test_ios_and_mac_changes(self):
+        self.assertEqual(check_ci.select_jobs(['dm/ios/Launcher.swift']), ['tool-tests', 'ios-build'])
+        self.assertEqual(check_ci.select_jobs(['dm/ios/tools/build_smoke.py']), ['lint-python', 'tool-tests', 'ios-build'])
+        self.assertEqual(check_ci.select_jobs(['dm/ios/tests/test_pack_ipa.py']), ['lint-python', 'tool-tests'])
+        self.assertEqual(check_ci.select_tool_tests(['dm/ios/Launcher.swift']).mode, 'focused')
+        self.assertEqual(check_ci.select_tool_tests(['dm/ios/tools/ios_metal.py']).mode, 'full')
+
+        self.assertEqual(
+            check_ci.select_jobs(['dm/mac/min_os.mk']),
+            ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build'],
+        )
+        self.assertEqual(check_ci.select_tool_tests(['dm/mac/min_os.mk']).mode, 'full')
+        self.assertEqual(check_ci.select_tool_tests(['dm/mac/pack_app.py']).mode, 'focused')
 
     def test_gui_only_change_runs_gui_only(self):
         self.assertEqual(check_ci.select_jobs(['gui/build_app.sh', 'gui/Sources/App.swift']), ['gui'])
 
     def test_game_profile_selection(self):
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/game.tsv']), ['tool-tests', 'build'])
-        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/README.md']), ['tool-tests'])
-        self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/README.md']), ['tool-tests'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/game.tsv']), ['tool-tests'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/README.md']), ['docs'])
+        self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/README.md']), ['docs'])
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/pso_manifest.tsv.gz']), [])
         self.assertEqual(check_ci.select_jobs(['dm/games/01009970122E4000/pso_manifest.tsv.gz']), [])
         self.assertEqual(check_ci.select_jobs(['dm/games/010015100B514000/pso_manifest.tsv']), ['tool-tests'])
+
+        # Ordinary game port: focused profile + docs checks and header validation, no Metal warmup.
+        port_files = [
+            'dm/games/01009F301D746000/README.md',
+            'dm/games/01009F301D746000/game.tsv',
+            'dm/games/README.md',
+            'docs/agents/game-patches.md',
+        ]
+        plan = check_ci.select_tool_tests(port_files)
+        self.assertEqual(plan.mode, 'focused')
+        self.assertEqual(plan.profile_headers, ['01009F301D746000'])
+        self.assertEqual(
+            plan.files,
+            [
+                'dm/tools/tests/test_architecture.py',
+                'dm/tools/tests/test_docs.py',
+                'dm/tools/tests/test_game_profile.py',
+                'dm/tools/tests/test_patches.py',
+            ],
+        )
+        self.assertFalse(plan.warm_metal)
+        self.assertFalse(plan.include_kpka)
+
+        # Deleted game.tsv omits header generation but still runs profile/docs/patches checks.
+        del_plan = check_ci.select_tool_tests(['dm/games/0100000000FFFFFF/game.tsv'])
+        self.assertEqual(del_plan.mode, 'focused')
+        self.assertEqual(del_plan.profile_headers, [])
+        self.assertIn('dm/tools/tests/test_docs.py', del_plan.files)
+
+        # Game patches dynamically pick up game-specific tests referencing that ID.
+        oot_plan = check_ci.select_tool_tests(['dm/games/0400486024DEC000/patches.py'])
+        self.assertEqual(oot_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_patches.py', oot_plan.files)
+        self.assertIn('dm/tools/tests/test_frame_ratio_stub.py', oot_plan.files)
+        self.assertIn('dm/tools/tests/test_ocarina_drs.py', oot_plan.files)
+
+        # Plain pso_manifest.tsv still runs test_game_profile.py to reject uncompressed manifests.
+        plain_plan = check_ci.select_tool_tests(['dm/games/010015100B514000/pso_manifest.tsv'])
+        self.assertEqual(plain_plan.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_game_profile.py', plain_plan.files)
+
+        # Profile table files map to their dedicated suites.
+        self.assertEqual(check_ci.select_tool_tests(['dm/games/010015100B514000/smoke.tsv']).files, ['dm/tools/tests/test_regress.py'])
+        self.assertEqual(check_ci.select_tool_tests(['dm/games/01007EF00011E000/bench.tsv']).files, ['dm/tools/tests/test_bench.py'])
+        self.assertEqual(check_ci.select_tool_tests(['dm/games/01007EF00011E000/usage.tsv']).files, ['dm/tools/tests/test_usage.py'])
+
+    def test_test_only_edits_use_reverse_import_closure(self):
+        single = check_ci.select_tool_tests(['dm/tools/tests/test_check_ci.py'])
+        self.assertEqual(single.mode, 'focused')
+        self.assertEqual(single.files, ['dm/tools/tests/test_check_ci.py', 'dm/tools/tests/test_run_tool_tests.py'])
+        self.assertFalse(single.warm_metal)
+
+        shared = check_ci.select_tool_tests(['dm/tools/tests/test_nso_match.py'])
+        self.assertEqual(shared.mode, 'focused')
+        self.assertIn('dm/tools/tests/test_exclusive_windows.py', shared.files)
+        self.assertIn('dm/tools/tests/test_jump_solver.py', shared.files)
+        self.assertIn('dm/tools/tests/test_nro_header.py', shared.files)
+        self.assertIn('dm/tools/tests/test_run_tool_tests.py', shared.files)
+
+        # Python gfx test edits do not trigger C host-tests/sanitizers/build.
+        self.assertEqual(check_ci.select_jobs(['dm/gfx/tests/test_dmsh_hmma.py']), ['lint-python', 'tool-tests'])
+        hmma = check_ci.select_tool_tests(['dm/gfx/tests/test_dmsh_hmma.py'])
+        self.assertEqual(hmma.mode, 'focused')
+        self.assertIn('dm/gfx/tests/test_dmsh_hmma.py', hmma.files)
+        self.assertIn('dm/gfx/tests/test_dmsh_ldsm_barriers.py', hmma.files)
+        self.assertTrue(hmma.warm_metal)
+
+        kpka = check_ci.select_tool_tests(['dm/gfx/tests/test_kpka.py'])
+        self.assertTrue(kpka.include_kpka)
+
+    def test_workflow_and_config_edits_stay_narrow(self):
+        self.assertEqual(check_ci.select_jobs(['.github/workflows/lint-python.yml']), ['lint-python', 'tool-tests'])
+        self.assertEqual(check_ci.select_tool_tests(['.github/workflows/lint-python.yml']).files, ['dm/tools/tests/test_lint_python.py'])
+        self.assertEqual(check_ci.select_jobs(['.clang-tidy']), ['tool-tests', 'lint-c'])
+        self.assertEqual(check_ci.select_tool_tests(['.clang-tidy']).files, ['dm/tools/tests/test_lint_c.py'])
+        self.assertEqual(check_ci.select_tool_tests(['dm/tools/impact_map.tsv']).files, ['dm/tools/tests/test_usage.py'])
 
     def test_fast_lint_c_files_only_for_pure_sources(self):
         self.assertEqual(check_ci.fast_lint_c_files(['dm/host/hle_hid.c', 'docs/development.md']), ['dm/host/hle_hid.c'])
@@ -72,11 +237,14 @@ class JobSelection(unittest.TestCase):
 
 class WorkflowParsing(unittest.TestCase):
     def test_parses_real_tests_yml_and_gfx_makefile(self):
-        game, profiles, cpu_gfx = check_ci.parse_tests_yml(check_ci.TESTS_YML.read_text())
+        yml_text = check_ci.TESTS_YML.read_text()
+        game, profiles, cpu_gfx = check_ci.parse_tests_yml(yml_text)
+        covered = check_ci.parse_covered_gfx_targets(yml_text)
         self.assertEqual(len(game), 16)
         self.assertEqual(len(profiles), 3)
         self.assertIn('t_yaz0', cpu_gfx)
         self.assertIn('t_gfx_suspend', cpu_gfx)
+        self.assertTrue(set(cpu_gfx).issubset(covered))
 
         all_targets = check_ci.parse_gfx_test_targets(check_ci.GFX_TESTS_MK.read_text())
         self.assertTrue(set(cpu_gfx).issubset(set(all_targets)))
@@ -94,8 +262,9 @@ class WorkflowParsing(unittest.TestCase):
             tool_python='/venv/bin/python3',
         )
         self.assertEqual(steps[0].cmd, ['swift', 'test', '--package-path', 'gui'])
-        self.assertEqual(steps[1].cmd, ['/bin/bash', './gui/build_app.sh'])
-        self.assertEqual(steps[1].env, {'MAKE_DMG': '0'})
+        self.assertEqual(steps[1].cmd, ['/venv/bin/python3', '-m', 'unittest', 'dm/tools/tests/test_gui_app.py'])
+        self.assertEqual(steps[2].cmd, ['/bin/bash', './gui/build_app.sh'])
+        self.assertEqual(steps[2].env, {'MAKE_DMG': '0'})
 
         py_steps = check_ci.build_job_steps(
             'lint-python',
@@ -110,6 +279,7 @@ class WorkflowParsing(unittest.TestCase):
         )
         self.assertEqual(py_steps[0].cmd, ['/venv/bin/python3', 'dm/tools/lint_python.py', '--against', 'origin/main'])
 
+        # Full tool-tests mode (explicit --jobs / default None plan).
         tool_steps = check_ci.build_job_steps(
             'tool-tests',
             game=check_ci.DEFAULT_GAME,
@@ -132,8 +302,39 @@ class WorkflowParsing(unittest.TestCase):
         self.assertEqual(runner.env['DM_GAME'], check_ci.DEFAULT_GAME)
         self.assertTrue(runner.env['DOTNET_ROLL_FORWARD'])
 
-        build_steps = check_ci.build_job_steps(
-            'build',
+        # Focused tool-tests mode (game.tsv + README): validates header, skips Metal warmup and test_kpka.
+        focused_plan = check_ci.ToolTestPlan(
+            mode='focused',
+            files=['dm/tools/tests/test_docs.py', 'dm/tools/tests/test_game_profile.py'],
+            profile_headers=['01009F301D746000'],
+            include_kpka=False,
+            warm_metal=False,
+        )
+        focused_steps = check_ci.build_job_steps(
+            'tool-tests',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            tool_plan=focused_plan,
+        )
+        self.assertEqual(len(focused_steps), 2)
+        self.assertEqual(
+            focused_steps[0].cmd,
+            ['/venv/bin/python3', 'dm/games/game.py', 'header', '01009F301D746000', '<tmp>/01009F301D746000_game.h'],
+        )
+        self.assertEqual(
+            focused_steps[1].cmd,
+            ['/venv/bin/python3', 'dm/tools/run_tool_tests.py', '-j', '4', 'dm/tools/tests/test_docs.py', 'dm/tools/tests/test_game_profile.py'],
+        )
+
+        # lint-c passes per-TU --cache-dir.
+        lint_c_steps = check_ci.build_job_steps(
+            'lint-c',
             game=check_ci.DEFAULT_GAME,
             profiles=check_ci.DEFAULT_BUILD_PROFILES,
             cpu_gfx=['t_yaz0'],
@@ -143,8 +344,65 @@ class WorkflowParsing(unittest.TestCase):
             lint_python='/venv/bin/python3',
             tool_python='/venv/bin/python3',
         )
+        self.assertIn('--cache-dir', lint_c_steps[1].cmd)
+        self.assertIn('dm/host/gen/lint-c-cache', lint_c_steps[1].cmd)
+
+        # host-tests runs CPU-only gfx tests in parallel via --run-bins.
+        host_steps = check_ci.build_job_steps(
+            'host-tests',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0', 't_dirty_reuse'],
+            all_gfx_targets=['t_yaz0', 't_dirty_reuse', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            use_ccache=True,
+        )
+        run_bins = next(s for s in host_steps if '--run-bins' in s.cmd)
+        self.assertIn('t_yaz0', run_bins.cmd)
+        self.assertIn('t_dirty_reuse', run_bins.cmd)
+        build_cpu = next(s for s in host_steps if s.label.startswith('Build 2 CPU-only'))
+        self.assertIn('CCACHE=ccache', build_cpu.cmd)
+
+        # build compiles remaining gfx targets with DEBUG= when host-tests/sanitizers run, and omits compile_check when ios-build runs.
+        build_steps = check_ci.build_job_steps(
+            'build',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            covered_gfx_targets={'t_yaz0'},
+            selected_jobs={'host-tests', 'sanitizers', 'build'},
+            use_ccache=True,
+        )
+        gfx_compile = next(s for s in build_steps if 'gfx tests' in s.label)
+        self.assertIn('DEBUG=', gfx_compile.cmd)
+        self.assertIn('CCACHE=ccache', gfx_compile.cmd)
+        self.assertIn('t_nvn', gfx_compile.cmd)
+        self.assertNotIn('t_yaz0', gfx_compile.cmd)
         ios_compile = next(s for s in build_steps if 'dm/ios/tools/compile_check.py' in s.cmd)
         self.assertEqual(ios_compile.env, {'GAME': check_ci.DEFAULT_GAME})
+
+        build_with_ios = check_ci.build_job_steps(
+            'build',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0', 't_nvn'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+            selected_jobs={'build', 'ios-build'},
+            use_ccache=False,
+        )
+        self.assertFalse(any('dm/ios/tools/compile_check.py' in s.cmd for s in build_with_ios))
 
         ios_steps = check_ci.build_job_steps(
             'ios-build',
@@ -158,6 +416,18 @@ class WorkflowParsing(unittest.TestCase):
             tool_python='/venv/bin/python3',
         )
         self.assertEqual(ios_steps[0].env, {'GAME': check_ci.DEFAULT_GAME})
+
+    def test_run_parallel_bins_reports_pass_and_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ok = root / 't_ok'
+            bad = root / 't_bad'
+            ok.write_text('#!/bin/sh\necho ok\n')
+            bad.write_text('#!/bin/sh\necho boom\nexit 1\n')
+            ok.chmod(0o755)
+            bad.chmod(0o755)
+            self.assertEqual(check_ci.run_parallel_bins(['t_ok'], cwd=root, parallel=2), 0)
+            self.assertEqual(check_ci.run_parallel_bins(['t_ok', 't_bad'], cwd=root, parallel=2), 1)
 
 
 class PrePushHook(unittest.TestCase):

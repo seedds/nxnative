@@ -1834,10 +1834,25 @@ def trinity_refresh_matched(patched):
     return False
 
 
+def _stage_program0(game):
+    """The flattened base RomFS of the version folder game as romfs_programs/0.img: a clone of RomFS.img (APFS copy-on-write), made again only when the image or the clone is not what the 0.img.staged mark names."""
+    source = rfs.source(game)
+    prog0 = game / pack_nup.PROGRAMS / '0.img'
+    staged_mark = prog0.with_name('0.img.staged')
+    source_id = romfs_image.file_identity(source)
+    prog0.parent.mkdir(parents=True, exist_ok=True)
+    if not (prog0.is_file() and reused(staged_mark, fingerprint(source_id, romfs_image.file_identity(prog0))) is not None):
+        part = prog0.with_name('0.img.part')
+        part.unlink(missing_ok=True)
+        pack_dump.clone(Path(source), part)
+        os.replace(part, prog0)
+        staged_mark.write_text(f'{fingerprint(source_id, romfs_image.file_identity(prog0))}\n')
+
+
 def stage_upgrade_split(game, app, dlc_roms):
     """Switch 2 Edition upgrade packs (Breath of the Wild 04007EF00011E001) ship program 0's Switch 1 RomFS separately from program 1's .nrr stub and mount the upgrade add-on (aoc/3.img,
     System/AoCUpgradeVersion.txt) only when content:/System/Version.txt is absent. Single-program NUPs that flatten program 0 into program 1's RomFS.img while leaving the upgrade add-on in
-    aoc/ break that check. Reconstruct the native split without touching RomFS.img: clone RomFS.img to romfs_programs/0.img (APFS copy-on-write) and build a .nrr-only RomFS.upgrade_stub.img."""
+    aoc/ break that check. Reconstruct the native split without touching RomFS.img: clone RomFS.img to romfs_programs/0.img (APFS copy-on-write, a clone stage_address_table_split makes too) and build a .nrr-only RomFS.upgrade_stub.img."""
     if not (app & 0xfff) or not dlc_roms:
         return None
     source = rfs.source(game)
@@ -1861,13 +1876,7 @@ def stage_upgrade_split(game, app, dlc_roms):
         return None
 
     source_id = romfs_image.file_identity(source)
-    prog0.parent.mkdir(parents=True, exist_ok=True)
-    if not (prog0.is_file() and reused(staged_mark, fingerprint(source_id, romfs_image.file_identity(prog0))) is not None):
-        part = prog0.with_name('0.img.part')
-        part.unlink(missing_ok=True)
-        pack_dump.clone(Path(source), part)
-        os.replace(part, prog0)
-        staged_mark.write_text(f'{fingerprint(source_id, romfs_image.file_identity(prog0))}\n')
+    _stage_program0(game)
 
     stub = game / 'RomFS.upgrade_stub.img'
     stub_key = stub.with_suffix('.key')
@@ -1884,6 +1893,53 @@ def stage_upgrade_split(game, app, dlc_roms):
             os.replace(part, stub)
         stub_key.write_text(f'{fingerprint(key_in, romfs_image.file_identity(stub))}\n')
     say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and .nrr-only program {app & 0xfff} stub ({stub.name})')
+    return rfs.Path(stub)
+
+
+def stage_address_table_split(game, app, dlc_roms, marker):
+    """Switch 2 Edition upgrade packs (Super Mario Bros. Wonder 040015100B514001, 1.2.1) look up content:/System/AddressTable at main+0x86b7b8: found, the game returns and mounts nothing else;
+    missing (0x202), it mounts program 0's RomFS as conorig: (nn::fs::MountRom) and the upgrade add-on as aocup:, and reads each file from aocup: first.
+    Its own program RomFS is the profile's romfs_marker alone (System/RegionLangMask.txt), with no .nrr.
+    A NUP flattened into one program keeps Switch 1's System/AddressTable/Product.120.Nin_NX_NVN.atbl.byml.zs and System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs in program 1's RomFS.img
+    while the upgrade add-on stays apart in aoc/ (1.img: System/AocUpgradeVersion.txt, the Product.121.Nin_Ounce_NVN2 address table and heap sizes), so the game mounts no add-on,
+    reads no Switch 2 heap sizes, makes no engine heap and crashes on a null this in a constructor at main+0x866688.
+    Stage the same split without touching RomFS.img: the flattened image cloned to romfs_programs/0.img and a marker-only RomFS.upgrade_stub.img for the packagers; the shader split keeps
+    reading the flattened image, where the Effect, Lib and Layout archives the Switch 2 program asks for are. Returns the stub, or None when nothing is to split."""
+    if not (app & 0xfff) or not dlc_roms or not marker:
+        return None
+    source = rfs.source(game)
+    if not rfs.is_image(source):
+        return None
+    prog0 = game / pack_nup.PROGRAMS / '0.img'
+    if prog0.exists() and not prog0.with_name('0.img.staged').is_file():
+        return None
+    if not (source / 'System/AddressTable').is_dir() or not (source / marker).is_file():
+        return None
+    if (source / 'System/AocUpgradeVersion.txt').is_file():   # the add-on was merged into the base: nothing apart to mount
+        return None
+    def apart(d):   # the add-on root d is the upgrade add-on and holds a file under System/AddressTable or System/HeapSize that the flattened image lacks
+        if not (rfs.Path(d) / 'System/AocUpgradeVersion.txt').is_file():
+            return False
+        return any(p.is_file() and not (source / sub / p.name).is_file() for sub in ('System/AddressTable', 'System/HeapSize') if (rfs.Path(d) / sub).is_dir() for p in (rfs.Path(d) / sub).iterdir())
+    if not any(apart(d) for d in dlc_roms):
+        return None
+
+    _stage_program0(game)
+    stub = game / 'RomFS.upgrade_stub.img'
+    stub_key = stub.with_suffix('.key')
+    source_id = romfs_image.file_identity(source)
+    data = (source / marker).read_bytes()
+    key_in = fingerprint('upgrade-stub-v2', source_id, marker, hashlib.sha256(data).hexdigest())
+    if not (stub.is_file() and reused(stub_key, fingerprint(key_in, romfs_image.file_identity(stub))) is not None):
+        with tempfile.TemporaryDirectory(prefix='upgrade-stub-', dir=game) as tmp:
+            root = Path(tmp) / 'romfs'
+            (root / marker).parent.mkdir(parents=True)
+            (root / marker).write_bytes(data)
+            part = Path(tmp) / stub.name
+            romfs_image.pack(root, part)
+            os.replace(part, stub)
+        stub_key.write_text(f'{fingerprint(key_in, romfs_image.file_identity(stub))}\n')
+    say(f'Switch 2 Edition upgrade pack: staged flattened base RomFS as {pack_nup.PROGRAMS}/0.img and program {app & 0xfff} stub of {marker} alone ({stub.name})')
     return rfs.Path(stub)
 
 
@@ -4653,7 +4709,12 @@ def _main(args, cleanup):
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if not p.name.startswith('._') and (p.is_dir() or p.suffix.lower() == '.img')) if aoc else []
     upgrade_stub = stage_upgrade_split(game, app, dlc_roms)
+    keep_base = False
+    if upgrade_stub is None and g:   # the second shape: the shader split keeps the flattened image
+        upgrade_stub = stage_address_table_split(game, app, dlc_roms, g.get('romfs_marker', ''))   # a profile may have no marker: nothing to split
+        keep_base = upgrade_stub is not None
     game_romfs = upgrade_stub or rfs.source(game)
+    split_romfs = rfs.source(game) if keep_base else game_romfs   # the flattened image stays what the shader split reads: the Effect, Lib and Layout archives the Switch 2 program asks for are in it
     if provisional and upgrade_stub is not None:
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
@@ -4765,7 +4826,7 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [game_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
+        pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
         ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))

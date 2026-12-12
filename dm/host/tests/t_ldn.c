@@ -144,6 +144,8 @@ static void check_offline_hooks(void) {
         CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
         CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
         CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
+        CHECK(h_ldn_WcRestrict(0) == RES_OK && h_ldn_WcRestrict(1) == RES_OK,
+              "SetWirelessControllerRestriction succeeds without an ldn service (Super Smash Bros. Ultimate calls it entering Local Wireless)");
         h_ldn_Fini();
     }
     CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");
@@ -286,8 +288,9 @@ static void check_loopback_room(void) {
     CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta1) == LDN_STA,
           "pre-create Deny policy rejects Station 1");
     CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK, "AP switches policy to Accept");
-    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
-          "Station 1 connects and receives SyncNetwork");
+    // Station 1 joins with ConnectPrivate (Super Smash Bros. Ultimate's Rooms List): NetworkConfig + the host's SecurityParameter.
+    CHECK(ldn_connect_private(&sta1, &cfg, &sp, &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
+          "Station 1 joins with ConnectPrivate (room found by config and session ID) and receives SyncNetwork");
     CHECK(wait_for_nodes(&ap, 2), "AP sees 2 connected nodes after Station 1 joins");
 
     ldn_node_update sta1_upd[8] = {0};

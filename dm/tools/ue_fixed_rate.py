@@ -111,6 +111,15 @@ def engine_global(img, text_end, ro_off, data_off, rel):
             if (u & 0xFFE0FFE0) == 0xAA0003E0: return value(k, (u >> 16) & 31, depth + 1)   # mov xr, xs
             return None
         return None
+    def same_slot_page(i, r, lo):
+        """The page of the nearest adrp xr before i that the next instruction uses as [xr, #lo] (ldr or str, 64-bit), or None. For a store reached by a branch: Pikmin 4's
+        Switch 2 program 2.0.0 sets x22 at main+0x1549484 (adrp, then ldr x8, [x22, #0xd38]) and stores GEngine at main+0x1549a6c, past a loop that also writes x22"""
+        for k in range(i - 4, max(0, i - BACK_REACH), -4):
+            u = word(k)
+            if not is_adrp(u) or u & 31 != r: continue
+            n = word(k + 4)
+            if (n & 0xFFC00000) in (0xF9400000, 0xF9000000) and (n >> 5) & 31 == r and ((n >> 10) & 0xFFF) * 8 == lo: return adrp_page(u, k)
+        return None
     found = {}
     for ref in key_refs(img, text_end, ro_off, data_off):
         for k in range(ref + 4, min(text_end, ref + STORE_REACH), 4):
@@ -122,6 +131,7 @@ def engine_global(img, text_end, ro_off, data_off, rel):
             if at is None or any(writes(word(q)) == r for q in range(k + 4, at, 4)): continue
             if not any((word(q) & 0xFFFFFC1F) == 0xD63F0000 for q in range(at + 4, min(text_end, at + 4 * CALL_REACH), 4)): continue   # blr
             b = value(k, r)
+            if b is None: b = same_slot_page(k, r, lo)
             if b is not None and b + lo >= data_off and (b + lo) % 8 == 0: found.setdefault(b + lo, []).append(k)   # in data or the bss (past the file image)
             break
     return found

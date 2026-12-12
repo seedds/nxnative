@@ -226,6 +226,7 @@ static void launcher_done(void) { [g_root startGame]; }
     if (mute) dm_audio_mute_set(atoi(mute) != 0);
     front_ios_boot();
 }
+static UIWindow *g_tv;   // the TV scene's window while one shows the picture (tv_attach)
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; if (!self.game) return;
@@ -253,10 +254,11 @@ static void launcher_done(void) { [g_root startGame]; }
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
     dm_gamepad_arrange(self.pad, layout);
-    if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
+    if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + and the gear (dm_gamepad_top_row_y)
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
-        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
+        CGFloat rowY = layout.separated ? dm_gamepad_top_row_y(self.pad) : CGRectGetMinY(s) + 22 * u;
+        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(rowY - 11), 64, 22);
     }
 }
 - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
@@ -323,7 +325,7 @@ void dm_rotation_set(const char *value) {
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = UIColor.blackColor; }
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; for (UIView *v in self.view.subviews) v.frame = dm_aspect_fit(self.view.bounds, g_picture_aspect); }
 @end
-static UIWindow *g_tv; static int g_tv_mode_was = -1;
+static int g_tv_mode_was = -1;   // the console mode to go back to when the TV is unplugged
 static void tv_attach(void) {
     DmGameView *v = g_root.game; if (!g_tv || !v || v.superview == g_tv.rootViewController.view) return;
     // at most 1080p: the game renders 1080p docked, and a 4K drawable only adds an upscale and a 4K stream (an AirPlay TV showed black, the GPU went from 15 to 60 ms a frame).

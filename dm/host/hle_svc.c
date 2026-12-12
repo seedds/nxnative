@@ -501,6 +501,33 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
     return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
+#if !TARGET_OS_IPHONE
+// mem_39bit: a game that keeps tags at bit 39 and above of its pointers (Crysis 3 Remastered's lock-free lists keep `pointer & 0x7fffffffff` beside a counter,
+// 124 sites in main) cuts every address past 2^39. The console's 64 GB alias region cannot fit below 2^39 on macOS 27, so the block takes the largest alias
+// region of 32, 16, 8, 4 and 2 GB (no more than `want`, no less than `floor`) that a reservation below 2^39 can hold. XNU places a hinted reservation at the
+// first free range at or above the hint, so the hint walks down from 2^39 a GB at a time and a reservation that ends past 2^39 is given back.
+// MAP_FAILED when none fits: the caller reserves as usual and says so.
+static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, size_t floor, size_t *alias_out) {
+    const uint64_t top = UINT64_C(1) << 39, gb = UINT64_C(1) << 30;
+    size_t sizes[] = {want, (size_t)32 << 30, (size_t)16 << 30, (size_t)8 << 30, (size_t)4 << 30, (size_t)2 << 30, floor};
+    size_t tried = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        size_t a = sizes[k];
+        if (a > want || a < floor || (tried && a >= tried)) continue;
+        tried = a;
+        uint64_t total = (uint64_t)front + a + padding;
+        if (total >= top - 4 * gb) continue;
+        for (uint64_t hint = (top - total) & ~(gb - 1); hint >= 4 * gb; hint -= gb) {
+            uint8_t *p = mmap((void *)(uintptr_t)hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) continue;
+            if ((uint64_t)(uintptr_t)p + total <= top) { *alias_out = a; return p; }
+            munmap(p, total);
+        }
+    }
+    return MAP_FAILED;
+}
+#endif
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
     size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
@@ -523,7 +550,17 @@ static void mem_init_once(void) {
 #else
     int expand_stack = 0, expand_alias = 0;
 #endif
-    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+    g_as = MAP_FAILED;
+    int below_39 = 0;
+#if !TARGET_OS_IPHONE
+    if (DM_GAME_MEM_39BIT) {
+        size_t floor = DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias;
+        g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
+        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross 2^39, where the game cuts its pointers", floor / 1073741824.0);
+        else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
+    }
+#endif
+    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) {
@@ -568,7 +605,7 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
-    if (alias != base_alias)
+    if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
     if (stack != base_stack)

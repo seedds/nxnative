@@ -26,7 +26,7 @@ frame_ratio = (   # after the ADRP of the state page into x16; the ADRP into x17
     0x1e230200,   # ucvtf s0,w16
     0x1e201908,   # fdiv s8,s8,s0          / the unit
     0x1e201828)   # orig: fdiv s8,s1,s0
-def frame_step_at(ctx, at):
+def frame_step_at(ctx, at, rs=None):   # rs: the render-scale stub for this build's view-size update (render_scale, whose sites 1.1.3 moves)
     here, emit, fs_site, fs_put, FS_STATE_OFF, base = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state, ctx.base
     site = base + at
     fs_site(site, '2818201e')   # fdiv s8,s1,s0
@@ -39,12 +39,16 @@ def frame_step_at(ctx, at):
     fs_put(site, [B(site, start)], 'frame ratio: the host\'s step × base rate / its unit (state +0x38: 120 = ticks of 1/120 s, else 60) instead of base rate / the game\'s frame rate (state page target fps; 0 = the game\'s ratio)')
     ctx.capabilities.add('FRAME_STEP_120')   # takes its step in ticks of 1/120 s: the loader writes 120 at +0x38, and 40 fps (3 ticks) is offered
     dynamic_resolution(ctx)
-    render_scale(ctx)
+    (rs or render_scale)(ctx)
     screen_shape(ctx)
-# The division's place in each build's function: +0xe4 on v131072; +0x108 on v0 (1.0.0, main+0x6b5900, 0x9a8 bytes), whose function loads three more globals into x21, x23 and x24
-# before it and saves x23 to x25 for them. The rest is the same: s1 the base rate, s0 written again on every path before it is read, neither x16 nor x17 used
+# The division's place in each build's function: +0xe4 on v131072; +0x108 on 1.0.0 (main+0x6b5900, 0x9a8 bytes: the base package beside the v131072 update, which packs as v0
+# only when chosen alone; not a registered build) and on 1.1.3 (the registered v0, main b2881798, main+0x6a3f30, 0x9a8 bytes), whose functions load three more globals into x21,
+# x23 and x24 before it and save x25 for them (1.1.3's differs from 1.0.0's in six address and field offsets). The rest is the same: s1 the base rate, s0 written again on every
+# path before it is read, neither x16 nor x17 used. 1.1.3 keeps v131072's dynamic resolution, view-size update and display setup, so it takes render scale and screen shape as
+# well, with the view-size update's two sites 8 bytes earlier
 def frame_step(ctx): frame_step_at(ctx, 0xe4)
 def frame_step_v0(ctx): frame_step_at(ctx, 0x108)
+def frame_step_113(ctx): frame_step_at(ctx, 0x108, render_scale_113)
 
 # The game's dynamic resolution (game__gfx__DynamicResolutionParam: LoadThreshold, ReduceCounterMax, IncreaseCounterMax and a list of levels, each a ResolutionReduceScale and a
 # Priority; on v131072 levels 0..9 at 0.75..0.333 of 2048x1152, 1536x864 to 683x384). Its update (main+0x805aa0) reads the frame's GPU load (about 0.2 ms a unit) into +0x8, subtracts
@@ -190,6 +194,30 @@ screen_shape_functions = {
     'layout pane array': {'size': 0x1d0, 'fingerprints': ['cbf1ceccfe3fca0e81ff2f0c4013e728f16c16de2ee4fc928ec2e9f848d2be8f']},   # main+0x1525d60
     'pane constructor': {'size': 0xfbc, 'fingerprints': ['48ccdf26b4c9a8212e6f4b169b89bb834b3c32f8804bb07a172f37b52f8535ef']},   # main+0x1529620
     'movie draw': {'size': 0x158, 'fingerprints': ['cc1ca04feb1ca4e553a6c7a4f36f99b13f56977185eea8ef5cd8dd3dbbdcdbcd']},  # main+0x3b5c710
+}
+
+# 1.1.3 (main b2881798): the same eighteen functions at their 1.1.3 addresses, each matched once. Their code is v131072's with a global loaded at another in-page offset, a
+# block the compiler laid out elsewhere or a callee that changed; every stub site is the same word at the same offset, so each site's free registers are v131072's. Five keep
+# v131072's fingerprint. The HUD helper's layouts are 1.1.1's byte for byte (all 999 UI files of the RomFS), and it verifies each pane it edits
+screen_shape_functions_113 = {
+    'graphics init': {'size': 0x570, 'fingerprints': ['dbd8aaf654540519a23a34ab46fc576df0c6b0df6da7886132701203a2117901']},   # main+0x11da720
+    'scene app init': {'size': 0x273c, 'fingerprints': ['043cfc4ce33ffba9f68a19a2561db7a5510f8ba2cef8b74745dc82df753c03e6']},   # main+0x31c7800
+    'base scene defaults': {'size': 0x3cc, 'fingerprints': ['0048c00e0791d7464581dc6b8a5c1d2080270616b06ea51ab813068fcf996108']},   # main+0x106ce50
+    'display mgr defaults': {'size': 0x4e0, 'fingerprints': ['871e4f9e24b2007d3a9ddbb061b6d1a3709c05f623b356daba35fe1dfeb2004c']},   # main+0x368c2e0, v131072's
+    'base res read': {'size': 0x1a0, 'fingerprints': ['c49c68fad34b6fce5c0dc0f519f5ddda261ad56778917dc2a711553a10cf4db1']},   # main+0xe3ca20, v131072's
+    'display target a': {'size': 0x58, 'fingerprints': ['125411e6b2df56ae4e8c0f9c16f134b4ed9247aca4e426c72b406b1f838bfbb9']},   # main+0xd1def0, v131072's
+    'display target b': {'size': 0x1a8, 'fingerprints': ['212c9a344038bdcf99e4a462ecbe1bb58a2b6374d364debd0d0a0664e1dc1175']},   # main+0xead980, v131072's
+    'display target c': {'size': 0x188, 'fingerprints': ['378221aea7d67f03a6d574704e36b359fe15682d40a86229259a353c2deb7fc5']},   # main+0xf91a00
+    'layout ortho': {'size': 0x7b0, 'fingerprints': ['eeb2f16ee02859876779e5bc91f72b25b4f6b3bb13d983cdcfe48995d19f3a67']},   # main+0x14f4720
+    'layout view ortho': {'size': 0x62c, 'fingerprints': ['10605ddb8896689412a1926192eee5783b0e84eeefae45ceda6d46a70f1809d8']},   # main+0x8412a0
+    'perspective proj': {'size': 0xb8, 'fingerprints': ['a8298cf318343c1b90129214a61ccaec09091e98a9139af3a2cae51c9af4cdb6']},   # main+0x345ec20
+    'camera update': {'size': 0x1648, 'fingerprints': ['cd3ad74123553502667069e391e06e813878a835e5d2ca9f239ca4f58c4222d6']},   # main+0x37d6e0
+    'device proj': {'size': 0x3b0, 'fingerprints': ['abcd05a917ec2e1f8a9398496bc1b6c7b146c3174884deac13e38cac0d8596b1']},   # main+0x29f0d0
+    'layout calc matrix': {'size': 0x208, 'fingerprints': ['37bd72815700bc0843a1efdf38b92c3b8f4411a8d5fa4501c458a23d35ca66e9']},   # main+0x14bd420
+    'pane global matrix': {'size': 0x46c, 'fingerprints': ['4eba5ac4bdf9d227e40612fa426d39fbe1abaf00fc069d5d6ba382809b5c5a5c']},   # main+0x1500540, v131072's
+    'layout pane array': {'size': 0x1d0, 'fingerprints': ['52f3e288f492837351af867e332ec2e258b34fe903ef410ea3de0369742bad6d']},   # main+0x14f9800
+    'pane constructor': {'size': 0xfbc, 'fingerprints': ['43e7e29c9fc1e09bc76e2d7f338ad78d60fbaacffe0ad2f08d689ab97358bc65']},   # main+0x14fd0c0
+    'movie draw': {'size': 0x158, 'fingerprints': ['75954eb04eb31fd020ea9cfe1e13cb6f0ff491d8a76f2a9df3993a89021a2693']},   # main+0x3b3e050
 }
 
 
@@ -436,7 +464,9 @@ def dynamic_resolution(ctx):
 # Two stubs: at the update's answer (+0xce4, ubfx of its status byte) a host scale in (0.0, 1.0) whose last stored value (state +0x290, private area after drs_controller) does not
 # match [x20+0xe5c] makes any non-1 status 0 so that frame recomputes the sizes (and re-applies if [x20+0xe5c] is ever reset); at the store (+0xd48) the freshly computed s0 is
 # multiplied by the host's scale and recorded at state +0x290. The level stub above returns level 0 under such a scale, so the size is fixed; 1.0 (the loader's default) runs the
-# game's own code. Registers and flags are preserved except x8 (the status read next) and s0 (stored, dead after +0xd48: reloaded at +0xd84)
+# game's own code. Registers and flags are preserved except x8 (the status read next) and s0 (stored, dead after +0xd48: reloaded at +0xd84).
+# 1.1.3 (main+0x31a72a0, 0xfc4 bytes) has the same function with its argument kept on the stack instead of in w22, and x22 where x23 was: eight bytes less before
+# these sites, the same words at +0xcdc and +0xd40 there (render_scale_113)
 def _bcond(frm, to, cond): return 0x54000000 | (((to - frm) >> 2) & 0x7ffff) << 5 | cond
 def _cbz_w(frm, to, rt): return 0x34000000 | (((to - frm) >> 2) & 0x7ffff) << 5 | rt
 
@@ -486,11 +516,11 @@ def render_scale_store_body(state_adrp):   # 16 words; state_adrp is word 2 (ADR
         0xacc17ffe)                       # ldp q30,q31,[sp],#32
 
 
-def render_scale(ctx):
+def _render_scale(ctx, status_off, store_off):   # at a build's two offsets (render_scale, render_scale_113)
     here, emit = ctx.here, ctx.emit
     fn = ctx.others.get('render scale')
     if fn is None: return   # not found in this build (a red line from the locator): the game's own sizes
-    status, store = fn + 0xce4, fn + 0xd48
+    status, store = fn + status_off, fn + store_off
     ctx.site(status, '089c60d3')   # ubfx x8,x0,#32,#8: the update's status byte
     s = here()
     for w in render_scale_status_body(ADRP(16, s + 4 * 4, ctx.state)): emit(w)
@@ -503,18 +533,32 @@ def render_scale(ctx):
     ctx.put(store, [B(store, s)], 'final 3D view scale x the host render scale below 1.0 (1.0 = the game\'s own)')
     ctx.render_scale = 1
 
+
+def render_scale(ctx): _render_scale(ctx, 0xce4, 0xd48)
+def render_scale_113(ctx): _render_scale(ctx, 0xcdc, 0xd40)
+
 MATCH_FRAME_STEP = {'main': [
     {'name': 'frame ratio from the host\'s step', 'size': 0x9b4, 'fingerprints': ['6ae2aff5344d14568e4dbaf93455e2d8278384bf892ed6c6eca87fef98fbcd1d'], 'stub': frame_step,   # v131072 main+0x6e6be0
      'others': {'dynamic resolution': {'size': 0x294, 'fingerprints': ['7af6ceb0aedf8e0c17dc08ce17fcd6a7cba6d394a0d09e3b504c6d668dc418e7']},   # v131072 main+0x8065e0
                 'dynamic resolution update': {'size': 0xb24, 'fingerprints': ['5a423697838976baf286cffa5e2ceef0d4e037abbcd9d371e90e9e702d61b3d4']},   # main+0x805aa0
                 'render scale': {'size': 0xfc8, 'fingerprints': ['2c1804f08798ceee012ae30a1ba6b177a6b6a61ce732185bad28e9989d05e165']},   # main+0x31d3200, the 3D view size update
                 **screen_shape_functions}},
-    # v0 (1.0.0): the same frame ratio and dynamic resolution, their data addresses moved (the level function's blocks laid out differently, the same fields and constants, a leaf,
-    # called twice from the update; the update stores the load at +0x8 and keeps the level at +0x174). Its view-size update and display setup differ from v131072's, so there is
-    # no render scale or screen shape on it. Without this the game's own dynamic resolution runs and drops the 3D views toward its floor (game note, Dynamic resolution)
-    {'name': 'frame ratio from the host\'s step', 'size': 0x9a8, 'fingerprints': ['777177e79e876b03bb01e602619c9fbde6b80741d9a256fca0dddb3cabb760d8'], 'stub': frame_step_v0,   # v0 main+0x6b5900
-     'others': {'dynamic resolution': {'size': 0x2a8, 'fingerprints': ['92b72f56e192953782067be61941ecccc148cdc86b5775cc568c3f999877d478']},   # v0 main+0x7e8920
-                'dynamic resolution update': {'size': 0xb30, 'fingerprints': ['07ef7eb8ba36414cd381174d378c640288e3b82b81fe58ca230f5889556f933b']}}},   # v0 main+0x7e7de0
+    # v0 (1.0.0: the base package beside the v131072 update, not the registered v0, which is 1.1.3): the same frame ratio and dynamic resolution, their data addresses moved (the
+    # level function's blocks laid out differently, the same fields and constants, a leaf, called twice from the update; the update stores the load at +0x8 and keeps the level
+    # at +0x174). Its view-size update and display setup differ from v131072's, so there is no render scale or screen shape on it. Without this the game's own dynamic resolution
+    # runs and drops the 3D views toward its floor (game note, Dynamic resolution)
+    {'name': 'frame ratio from the host\'s step', 'size': 0x9a8, 'fingerprints': ['777177e79e876b03bb01e602619c9fbde6b80741d9a256fca0dddb3cabb760d8'], 'stub': frame_step_v0,   # 1.0.0 main+0x6b5900
+     'others': {'dynamic resolution': {'size': 0x2a8, 'fingerprints': ['92b72f56e192953782067be61941ecccc148cdc86b5775cc568c3f999877d478']},   # 1.0.0 main+0x7e8920
+                'dynamic resolution update': {'size': 0xb30, 'fingerprints': ['07ef7eb8ba36414cd381174d378c640288e3b82b81fe58ca230f5889556f933b']}}},   # 1.0.0 main+0x7e7de0
+    # 1.1.3 (the registered v0: a NUP's base package is v0 whatever its header says, and the 1.1.3 NUP is one package holding the whole game): the frame ratio in 1.0.0's shape
+    # (main+0x6a3f30, the division at +0x108); dynamic resolution as on both (the level function a leaf reading the same thirteen fields, called twice from the update; the
+    # update reads and writes the controller's fields as v131072's does); render scale and screen shape as on v131072 (screen_shape_functions_113), the view-size update's sites
+    # at +0xcdc and +0xd40. main is the only module 1.1.3 rebuilt: its subsdk0 and sdk are v131072's
+    {'name': 'frame ratio from the host\'s step', 'size': 0x9a8, 'fingerprints': ['23677e7ee39aca7b3a14c5c268cc257ed7e1c3d0b13ed3d36e4793e974b8205a'], 'stub': frame_step_113,   # 1.1.3 main+0x6a3f30
+     'others': {'dynamic resolution': {'size': 0x294, 'fingerprints': ['e57a4cc7f7b784c1b9eb29b0e5c7691633274d9653f134cf5b8e2bfe7ce8cbe9']},   # 1.1.3 main+0x7e27c0
+                'dynamic resolution update': {'size': 0xb28, 'fingerprints': ['624642659753b8add92149d62849355a41f961c1affc9a7a6928d1dbd9f223c1']},   # 1.1.3 main+0x7e1c80
+                'render scale': {'size': 0xfc4, 'fingerprints': ['811df75f5d1c7aadce274751b16e96422355854a8bc783041d5efd39dd83fd83']},   # 1.1.3 main+0x31a72a0
+                **screen_shape_functions_113}},
 ]}
 
 # The movie player's pictures per frame. Once a frame the player's update (main+0x3b5ca60 on v131072) adds the frame's time (the time object's +0x18, the frame ratio / 60 s, times
@@ -549,10 +593,10 @@ MATCH_CUTS = {'main': [
      'cuts': [(452, '88b79c1a', '48008052', movie_pictures + ' (cinc w8, w28, ge → mov w8, #2; as v131072 main+0x3b5d084)')]},
     {'name': movie_cap, 'size': 368, 'fingerprints': ['6a29b27559214b3b89cc31a5b85f14bda4a55685f1ae4fe486d53eda66855867'],   # v131072 main+0x3b5ca60, the update
      'cuts': [(192, '092040b9', '69008052', movie_cap + ' (ldr w9, [x0, #0x20] → mov w9, #3; as v131072 main+0x3b5cb20)')]},
-    {'name': movie_frame, 'functions': [
-        {'size': 344, 'fingerprints': ['cc1ca04feb1ca4e553a6c7a4f36f99b13f56977185eea8ef5cd8dd3dbbdcdbcd'],   # v131072 main+0x3b5c710, the draw
+    {'name': movie_frame, 'functions': [   # the draws' own code is the same on 1.1.3 (main+0x3b3e050, main+0x3b3e1b0), the same two cuts at the same offsets
+        {'size': 344, 'fingerprints': ['cc1ca04feb1ca4e553a6c7a4f36f99b13f56977185eea8ef5cd8dd3dbbdcdbcd', '75954eb04eb31fd020ea9cfe1e13cb6f0ff491d8a76f2a9df3993a89021a2693'],   # v131072 main+0x3b5c710 and 1.1.3 main+0x3b3e050, the draw
          'cuts': [(180, '88fa42b908050011', '880a40f9080d40b9', movie_frame + ' (ldr w8, [x20, #0x2f8]; add w8, w8, #1 → ldr x8, [x20, #0x10]; ldr w8, [x8, #0xc]; as v131072 main+0x3b5c7c4)')]},
-        {'size': 196, 'fingerprints': ['8fe123ca6fcd016cd9c718e5e66035c807b27f63408861235765e47b4ec34da3'],   # v131072 main+0x3b5c870, the first draw
+        {'size': 196, 'fingerprints': ['8fe123ca6fcd016cd9c718e5e66035c807b27f63408861235765e47b4ec34da3', '637b17648c1cc54da7e90269d0c5b492aa3a92fe7d4b1c21e4daaf732187317c'],   # v131072 main+0x3b5c870 and 1.1.3 main+0x3b3e1b0, the first draw
          'cuts': [(152, '88fa42b908050011', '880a40f9080d40b9', movie_frame + ' (the same; as v131072 main+0x3b5c908)')]},
     ]},
 ]}
@@ -560,16 +604,16 @@ MATCH_CUTS = {'main': [
 BINDING = [
     {'what': 'movie pictures a frame: up to 2', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own movie player constructor, found by its function's fingerprint on any build that keeps the function; no other game has it: the fingerprint matches no function in the mains of Donkey Kong Bananza, Splatoon Raiders, Pokopia, Mario Tennis Fever, Switch Sports, Yoshi and the Mysterious Book, Mario Golf, Xenoblade Chronicles 2 or Super Mario 3D All-Stars, and Breath of the Wild's and Tears of the Kingdom's movies go through subsdk0's movie::Decoder, not a player in main",
-     'checked': 'v131072 main: one function with this fingerprint, the constructor, its one caller, the update and the advance read by disassembly; the limit and the count read in play with DM_PROBE, the opening movie timed at a 30 fps frame step without and with the cut (2026-11-12)'},
+     'checked': 'v131072 main: one function with this fingerprint, the constructor, its one caller, the update and the advance read by disassembly; the limit and the count read in play with DM_PROBE, the opening movie timed at a 30 fps frame step without and with the cut (2026-11-12); 1.1.3 main (b2881798): the same fingerprint, one function (main+0x3b3e800), the cut placed by the rewriter (2026-12-12)'},
     {'what': 'movie update cap: 3 pictures a frame', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own movie player update, found by its function's fingerprint on any build that keeps the function; it goes with the player's two-picture cut and has no wider binding",
-     'checked': 'v131072 main: one function with this fingerprint, the cap\'s only read of the limit, the pool and input slots the limit sizes and the advance read by disassembly; the opening with frames forced to three vsyncs at cap 2, limit 3 with pool 4 (decode error) and cap 3 (2026-11-16)'},
+     'checked': 'v131072 main: one function with this fingerprint, the cap\'s only read of the limit, the pool and input slots the limit sizes and the advance read by disassembly; the opening with frames forced to three vsyncs at cap 2, limit 3 with pool 4 (decode error) and cap 3 (2026-11-16); 1.1.3 main: the same fingerprint, one function (main+0x3b3e3a0), the cut placed by the rewriter (2026-12-12)'},
     {'what': 'movie frame: the pictures the player has taken', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own movie draw functions, found by their functions' fingerprints on any build that keeps them; it is the counter the same game's player keeps, so it goes with the player's two-picture cut and has no wider binding",
-     'checked': 'v131072 main: one function with each fingerprint, each with one caller, the event update that reads the frame (vtable +0x78), the timeline and sound syncs and the player\'s +0xc read by disassembly; the opening timed with frames forced to two vsyncs (2026-11-16)'},
+     'checked': 'v131072 main: one function with each fingerprint, each with one caller, the event update that reads the frame (vtable +0x78), the timeline and sound syncs and the player\'s +0xc read by disassembly; the opening timed with frames forced to two vsyncs (2026-11-16); 1.1.3 main: one function with each fingerprint (main+0x3b3e050, main+0x3b3e1b0), their code v131072\'s (the matcher\'s normalized body), both cuts placed at the same offsets (2026-12-12)'},
     {'what': 'frame ratio from the host\'s step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own frame-ratio division, found by its function's fingerprint on any build that keeps the function",
-     'checked': 'v131072 and v0 mains: one function with each fingerprint, the sites (+0xe4, +0x108) and free registers read by disassembly (2026-11-08, v0 2026-11-27); the stub in ticks of 1/120 s (state +0x38) run natively at 2 / 3 / 4 ticks and without a unit (test_frame_ratio_stub.py) and disassembled in the rewritten main (2026-11-14)'},
+     'checked': 'v131072 and v0 mains: one function with each fingerprint, the sites (+0xe4, +0x108) and free registers read by disassembly (2026-11-08, v0 2026-11-27); the stub in ticks of 1/120 s (state +0x38) run natively at 2 / 3 / 4 ticks and without a unit (test_frame_ratio_stub.py) and disassembled in the rewritten main (2026-11-14); 1.1.3 main: one function (main+0x6a3f30), the division at +0x108, each of s0\'s 22 later uses written first and x16 / x17 never used, found by a register scan (2026-12-12)'},
     {'what': 'dynamic resolution: full size, or a climb on the load measured at each level', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own dynamic-resolution level function and update, found by their functions' fingerprints on any build that keeps both; switchable (DM_DYNAMIC_RESOLUTION)",
      'checked': 'v131072 and v0 mains: one function with each fingerprint (the level function a leaf, x2..x11 / x16 / x17 / s0..s2 free), its callers, the update and the controller fields (+0x8, +0x10, +0x174, +0x1a0) read by disassembly, the fields read in play (2026-11-08, v0 2026-11-27); the climb run natively against a model of the update and in play to full size (2026-11-09); 30 fps threshold scaling checked in test_ocarina_drs.py and in play at 30 fps on an M2 Air (PR #1954, 2026-11-16)'},

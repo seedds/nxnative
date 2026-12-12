@@ -1,6 +1,6 @@
 # The Legend of Zelda: Ocarina of Time (`0400486024DEC000`)
 
-A Switch 2 game: update 1.1.1 (v131072), SDK 22.2.8 (`Ounce`). Nintendo EPD's engine (sead, agl, gsys, Havok, CRIWARE; project `Owl`, with Tears of the Kingdom's file layout) on NVN2. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`; the rewriter's patches are a frame-step stub and one cut ([`patches.py`](patches.py)). Status: plays on the Mac through the title, the opening, a new file's first scene, Link's house and Kokiri Forest, with saves, at about 59 fps with the picture close to console video.
+A Switch 2 game: updates 1.1.1 (v131072) and 1.1.3 ([Update 1.1.3](#update-113)), SDK 22.2.8 (`Ounce`). Nintendo EPD's engine (sead, agl, gsys, Havok, CRIWARE; project `Owl`, with Tears of the Kingdom's file layout) on NVN2. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`; the rewriter's patches are a frame-step stub and one cut ([`patches.py`](patches.py)). Status: plays on the Mac through the title, the opening, a new file's first scene, Link's house and Kokiri Forest, with saves, at about 59 fps with the picture close to console video.
 
 ## What it needs
 
@@ -40,6 +40,22 @@ The dungeon-minimap, full-screen capture, quick-item, loading-icon and Options-b
 ## Files
 
 One [NUP container](../../../docs/development.md#the-packing-script-in-detail) of 25.6 GB: `scripts/pack_nup.py` unpacks it to `extract/v131072/`. The RomFS keeps most files as zstd with dictionaries from `Pack/ZsDic.pack.zs`. The movies are AV1.
+
+## Update 1.1.3
+
+The 1.1.3 NUP (26.3 GB) is one base package holding the whole updated game, its header at `v262144`; a NUP's base package is `v0` whatever its header says, so it is registered as `v0 1.1.3` ([`game.tsv`](game.tsv)). It rebuilt `main` only (`b2881798…`): its `subsdk0` and `sdk` are 1.1.1's. Every fix of the 1.1.1 build reaches it by function match ([`patches.py`](patches.py): a third frame-step rule, and second fingerprints on the movie draws), checked against the 1.1.3 module on 2026-12-12:
+
+- The 25 functions the profile names were each found once. Seven keep 1.1.1's fingerprint; five have 1.1.1's own code with a callee that changed; ten changed inside, by a global loaded at another in-page offset or a block the compiler laid out elsewhere; three changed more. The frame ratio is 1.0.0's function again (0x9a8 bytes, the division at `+0x108`, `main+0x6a3f30`); the camera update's blocks were laid out anew; the view-size update keeps its argument on the stack, which puts render scale's two sites 8 bytes earlier (`+0xcdc`, `+0xd40`).
+- Every stub site is the same word at the same offset as on 1.1.1, and from none of them does a path read a register its stub clobbers before writing it (a forward scan of every path from each of the 22 sites the stubs return to, run on the 1.1.1 module too as the control; the dynamic-resolution stub replaces a whole function). The dynamic-resolution level function is still a leaf reading the same thirteen fields, and its update reads and writes the controller's 52 fields as on 1.1.1.
+- The rewriter on the 1.1.3 `main` places the same 27 fixes by reason as on the 1.1.1 app (the four movie cuts and 23 frame-step sites), with no red line. On the 1.0.0 base of the 1.1.1 NUP and on the 1.1.1 module the matched rules are what they were.
+- The data: all 999 `UI/` files, the HUD helper's layouts among them ([Screen shape](#screen-shape-dm_screen_aspect-current)), are 1.1.1's byte for byte, as are five of the six `Shader/` files and the movie. Of 8,384 `Pack/` files in both, 8,364 are the same; 20 actor packs changed (enemies, a shop NPC, a Kakariko door, the temporary save area), and one is new. Three heap sizes moved by 25 KiB each, and the address and size tables are renumbered.
+
+Played on the Mac on 2026-12-12 (an M2 Pro, 32 GB, macOS 27.2.1; host `bab0ce3da91c`, chain `7752ec7001b4`; fullscreen with the MetalFX upscaler and present upscaling, a 40 fps cap, a scratch save holding a copy of a saved game; the shots read by a vision model and measured by pixels):
+
+- The title and its movie at 60 fps, the cap lifted for the movie. A saved game loaded; game time was 0.999 of real time in its first minute and 1.000 in each of the four after. The frame step held 4 ticks (30 fps) in 87 % of these frames and 3 (40 fps) in 13 %: each probe to 3 ticks failed, with the GPU at p50 23-27 ms a frame (frame time p50 33.2-33.4 ms).
+- At `DM_SCREEN_ASPECT=1.333` ([Screen shape](#screen-shape-dm_screen_aspect-current); the log: `screen shape 1.333: output 1920x1440, layout 1280x960`): the title movie in a 2560x1440 band with 240 pure black rows above and below; the 3D view filling the frame as the 16:9 picture at the same scale with 240 more rows above and below (against the 16:9 shot of the same view, 77 % of the pixels within 12 of 255, against 52 % for the rows aligned at the top); the hearts at 88 px from the top, the control hint 69 px from the bottom and the minimap 190 px from the right and 59 px from the bottom, each where it is at 16:9; walked and turned with the camera following, shadows clean and no line across the ground; the map page and the items page with their top bar at the top row, their guide row at the bottom and their art at its 16:9 size. Game time 0.975 of real time in the minute of the load and the walk, then 1.000 and 0.998.
+- Each window: one red line, the slow residency commit of the first frames (111 to 132 ms), and no unimplemented line. Not checked: what a still cannot show (a view whose angle flickers for a frame, edges that pop between frames), anything past the first minutes of play, and other Macs.
+- Open: the prewarm rows the app packs are 1.1.1's. 4,459 of them name shader keys 1.1.3 does not have, and in one run 1.1.3's own shaders got 8 bases from the plain compiler (1.5 s, around its first gameplay frame); another run's exit added 12 pipelines to the archive.
 
 ## Shaders
 
@@ -194,7 +210,7 @@ The field names, file layout and memory offsets below were checked on v131072 (`
 
 Run headless, `DM_CTL` at a control file. The work folder has `boot.sh <secs> <log>` (with a guard that kills the host past 12.5 GB wired or 16 GB of swap; do not run without it), `ctl.sh`, `seq.sh`, `snap.sh`, `keys.sh <logs>` (adds and builds the keys the logs ask for), `white.py` (share of near-white pixels in a shot) and `run/save_ref` (autosaves in Kokiri Forest).
 
-From an empty save: at about 45 s `A` (title), `A` (New Game), then the movie. From `save_ref`: at about 58 s `A~0.2`, 5 s later `A~0.2` (Load), 30 s later three `A~0.1` 3 s apart, then 12 s to the bridge outside Link's house. There `LUp~3.5`, `A~0.2` (Climb Down) and `LDown~4` three or four times reach the village floor.
+From an empty save: at about 45 s `A` (title), `A` (New Game), then the movie. From `save_ref`: at about 58 s `A~0.2`, 5 s later `A~0.2` (Load), 30 s later three `A~0.1` 3 s apart, then 12 s to the bridge outside Link's house. There `LUp~3.5`, `A~0.2` (Climb Down) and `LDown~4` three or four times reach the village floor. From a saved game on 1.1.3: `A~0.2` at 25, 31, 36, 41 and 46 s loads it (the world is up at 52 s); `Minus~0.15` opens the map page and `Plus~0.15` the items page, each closed by `B~0.2`, and both pause the game. A packed app's launcher takes `DM_SCREEN_ASPECT`, as any switch, from its environment and never from a trailing argument ([Saved choices](../../../docs/frontends.md#saved-choices)).
 
 ## Reported iPhone 18 Pro install and gameplay
 

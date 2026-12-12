@@ -114,7 +114,29 @@ static void test_freed_small_blocks(void) {
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);
 }
 
+// GCreateMalloc can call OnMallocInitialized one slot past GetDescriptiveName.
+static void initialized(void *self) { *(int *)self = 1; }
+static void test_ue4_tail(void) {
+    void *guest[2 + 19] = {0};
+    guest[2 + 18] = initialized;
+    fill((const uint8_t *)(guest + 2), UE4_24, "test");
+    assert(g_vtable.slots[3] == (void *)m_Malloc);
+    assert(g_vtable.slots[5] == (void *)m_Free);
+    assert(g_vtable.slots[18] == (void *)initialized);
+    int called = 0;
+    ((void (*)(void *))g_vtable.slots[18])(&called);
+    assert(called == 1);
+    malloc_destroy_zone(g_zone);
+
+    // With no callback this word is the next table's zero offset to top.
+    guest[2 + 18] = NULL;
+    fill((const uint8_t *)(guest + 2), UE4_24, "test");
+    assert(!g_vtable.slots[18]);
+    malloc_destroy_zone(g_zone);
+}
+
 int main(void) {
+    test_ue4_tail();
     enum { span = 65536, count = 16 };
     uint8_t *blocks[count];
     g_zone = malloc_create_zone(0, 0);

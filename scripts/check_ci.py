@@ -894,7 +894,7 @@ def build_job_steps(
             Step(f'Build {len(cpu_gfx)} CPU-only gfx tests', ['make', f'GAME={game}', j, *ccache_args, *cpu_gfx], cwd=gfx_dir),
             Step(
                 f'Run {len(cpu_gfx)} CPU-only gfx tests (parallel)',
-                [sys.executable, 'scripts/check_ci.py', '--run-bins', '-j', str(parallel), '--bin-dir', 'dm/gfx/tests', *cpu_gfx],
+                [sys.executable, 'scripts/check_ci.py', '-j', str(parallel), '--bin-dir', 'dm/gfx/tests', '--run-bins', *cpu_gfx],
             ),
             Step('OpenGL imports and EGL CPU checks', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', *ccache_args, 'gl-imports-cpu']),
         ]

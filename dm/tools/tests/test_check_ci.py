@@ -361,8 +361,10 @@ class WorkflowParsing(unittest.TestCase):
             use_ccache=True,
         )
         run_bins = next(s for s in host_steps if '--run-bins' in s.cmd)
-        self.assertIn('t_yaz0', run_bins.cmd)
-        self.assertIn('t_dirty_reuse', run_bins.cmd)
+        parsed = check_ci.parse_args(run_bins.cmd[2:])
+        self.assertEqual(parsed.parallel, 4)
+        self.assertEqual(parsed.bin_dir, 'dm/gfx/tests')
+        self.assertEqual(parsed.run_bins, ['t_yaz0', 't_dirty_reuse'])
         build_cpu = next(s for s in host_steps if s.label.startswith('Build 2 CPU-only'))
         self.assertIn('CCACHE=ccache', build_cpu.cmd)
 
@@ -428,6 +430,7 @@ class WorkflowParsing(unittest.TestCase):
             bad.chmod(0o755)
             self.assertEqual(check_ci.run_parallel_bins(['t_ok'], cwd=root, parallel=2), 0)
             self.assertEqual(check_ci.run_parallel_bins(['t_ok', 't_bad'], cwd=root, parallel=2), 1)
+            self.assertEqual(check_ci.main(['-j', '2', '--bin-dir', str(root), '--run-bins', 't_ok']), 0)
 
 
 class PrePushHook(unittest.TestCase):

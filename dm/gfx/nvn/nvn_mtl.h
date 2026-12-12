@@ -122,6 +122,7 @@ void mtl_ext_tex_release(uint64_t serial);
 uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_val, const int crop[4], int origin_ll);   // crop: x, y, w, h of the texture to show (NULL = all of it)
 void mtl_present_layer(uint32_t w, uint32_t h);   // a sized vi layer (hle_vi.c): the picture's shape instead of the display's 16:9
 void mtl_present_screen(uint32_t w, uint32_t h);   // a screen taller than 16:9 (loader.c, DM_SCREEN_ASPECT): the picture's shape for a texture of that shape
+void mtl_present_picture(uint32_t w, uint32_t h);   // the picture at a window's origin inside a window that holds every shape (loader.c DM_SCREEN_ASPECT_UNION): its shape, whatever the texture's; 0 = none
 void mtl_set_fstep_fine(int on);                   // late frames at a 30 fps cap's hold 2 are shown on the 60 Hz link at frame latency 2 (hle_nvn.c fstep_tick)
 void mtl_set_vrr_fps(int fps);                     // active Switch 2 VRR rate from vi::SetLayerExtendedSwapInterval (0 = none; hle_nvn.c)
 void mtl_set_present_cap_fps(int fps);             // active host frame-rate cap (0 = uncapped; hle_nvn.c)

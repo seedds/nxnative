@@ -32639,15 +32639,36 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh) 
 // (vi::CreateLayer with a size, hle_vi.c). A screen of another shape than 16:9 (DM_SCREEN_ASPECT, loader.c) counts only for a crop or a texture of its shape: only builds with
 // screen-shape stubs render it. Breath of the Wild presents a whole texture of the taller shape; a game that keeps larger window textures and moves its crop presents a crop of it.
 static _Atomic uint64_t g_layer_shape, g_screen_shape;   // w | h << 32, 0 = none
+// The picture's rectangle at the texture's origin, when the window holds more than one shape (loader.c DM_SCREEN_ASPECT_UNION): the drawable shows that
+// rectangle at its own shape, whatever the texture's. 0: the picture is the whole texture (the shape rules below)
+static _Atomic uint64_t g_picture_shape;
 void mtl_present_layer(uint32_t w, uint32_t h) { atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }
 void mtl_present_screen(uint32_t w, uint32_t h) { atomic_store(&g_screen_shape, (uint64_t)w | (uint64_t)h << 32); }
+void mtl_present_picture(uint32_t w, uint32_t h) { atomic_store(&g_picture_shape, (uint64_t)w | (uint64_t)h << 32); }
 static void present_shape(id<MTLTexture> src, const int crop[4], double *w, double *h) {
+    uint64_t p = atomic_load(&g_picture_shape);
+    if (p) { *w = (double)(uint32_t)p; *h = (double)(p >> 32); return; }   // the picture the state page names, inside a window that holds every shape
     uint64_t v = atomic_load(&g_screen_shape);
     double sr = v ? (double)(uint32_t)v / (double)(v >> 32) : 0;
     if (v && crop && crop[2] > 0 && crop[3] > 0 && fabs(((double)crop[2] / crop[3]) / sr - 1) < 0.01) { *w = crop[2]; *h = crop[3]; return; }
     if (v && fabs(((double)src.width / src.height) / sr - 1) < 0.01) { *w = src.width; *h = src.height; return; }
     v = atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
+}
+// The uniform fit, for the window that holds every shape: the picture's whole rectangle at its own shape, centred, the rest bars. present_viewport's
+// 1 % fill would stretch a picture whose shape differs from the drawable's by up to 1 % -- 1920x888 on a 19.5:9 phone is 0.49 % -- and the picture path
+// never stretches.
+static MTLViewport present_uniform_fit(double pw, double ph, double dw, double dh) {
+    double s = fmin(dw / pw, dh / ph), w = round(pw * s), h = round(ph * s);
+    return (MTLViewport){floor((dw - w) / 2), floor((dh - h) / 2), w, h, 0, 1};
+}
+static MTLViewport present_picture_fit(id<MTLTexture> src, const int crop[4], NSUInteger r[4], double dw, double dh) {
+    if (atomic_load(&g_picture_shape) && (r[2] || r[3])) {   // the union profile's picture: its rectangle, never the round-off fill
+        double w = r[2], h = r[3];
+        return present_uniform_fit(w, h, dw, dh);
+    }
+    double w, h; present_shape(src, crop, &w, &h);
+    return present_viewport(w, h, dw, dh);   // every other game keeps present_viewport's own fit
 }
 // The valid source rectangle of a present (x, y, width, height; the crop of nvnWindowSetCrop, zero = the whole texture); 0 when it lies outside the texture
 static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]) {
@@ -32661,9 +32682,8 @@ static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r
 }
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
-    double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
+    double dw = dst.width, dh = dst.height;
+    MTLViewport vp = present_picture_fit(src, crop, r, dw, dh);
     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
     if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
@@ -33074,16 +33094,16 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     int route = present_route(src.pixelFormat, dst.pixelFormat);   // from the window's format: after MetalFX the picture is in the scaler's output format
     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
-    double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
+    double dw = dst.width, dh = dst.height;
+    MTLViewport vp = present_picture_fit(src, crop, r, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = t_present_origin_ll, wrote = 0;
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
+    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present,
+        direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
     if (wrote) return PRESENT_METALFX;
     if (up && fx == &g_fx_present) { static int once; if (!once++)
         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",

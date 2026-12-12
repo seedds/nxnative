@@ -128,6 +128,13 @@ int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
 void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
 int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
+// The picture's area changed shape while the game runs (a phone turned): loader.c writes it into the frame step state page the screen-shape stubs read every
+// frame. Needs a build whose window holds every shape (DM_SCREEN_ASPECT_UNION); 0 or outside the profile's range: 16:9
+void dm_screen_shape(float aspect);
+// The same, with the pixels of the view the picture is shown in: the picture's output is capped to them (the shape's 1920-wide space is a coordinate
+// space; a standing phone's 1880x2040 picture was drawn into a 1206x1311 view). 0, 0: no cap
+void dm_screen_shape_px(float aspect, uint32_t px_w, uint32_t px_h);
+int dm_screen_shape_watch_tick(void);   // loader.c: one per-present pass over the shape request record
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
@@ -139,7 +146,7 @@ unsigned dm_account_pushed_users(void);   // hle_account.c: bitmask snapshotted 
 static inline void dm_applet_leave_(const char *const *name) { (void)name; dm_applet_leave(); }
 #define DM_APPLET(name) const char *const dm_applet_ __attribute__((cleanup(dm_applet_leave_))) = (name); dm_applet_enter(dm_applet_)
 // Audio pause / resume following the lifecycle (called by the front end on going to background / returning to foreground)
-extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_hz() != 0, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped; NULL when the build has none
+extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_state): +0 float target fps, +4 movie flag (dm_movie_hz() != 0, written by the host at each present: Tears of the Kingdom's step stub caps its first, undecided steps by it), +0x10 float render scale, +0x18 double game seconds stepped, +0x48 the screen shape's output height, +0x4c the layout height, +0x50 its float, +0x54 the conversion sites (one bit each), +0x58 the ratio and +0x5c its field-of-view factor, +0x64 the output width, +0x68 / +0x6c the window that holds every shape (0 = none; dm_screen_shape), +0x80 the HUD's edge parameters, +0x1c4 the UI dock (the fraction of the 16:9 layout band the interface moves down while the game's text keyboard is up: the profile's adapter writes it, hle_touch.c subtracts it and the adapter's projection and clip derive their units from it; 0 = none), +0x1c8 the fraction the projection carries now, +0x1cc the picture's aspect at the game's start, +0x1f0 the dock's hold stamp, +0x274 the language list's stamp, +0x278 the keyboard's present stamp (the adapter's own fields; view.s's header has the full table), +0xa8 the present counter, +0xb0 / +0xb8 the keyboard key and touch panel stamps, +0x200 the single shape request record a turn asks for (its sequence; width, height, layout int/float, ratio and FOV at +0x204..+0x218, applied at +0x21c; the frame's first read copies it into +0x48..+0x64); NULL when the build has none
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
 int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing (the fastest video decoder that handed out a picture in the last half second), 0 when none: the frame step follows it
 void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none

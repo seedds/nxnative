@@ -114,6 +114,8 @@ void dm_switch2_rumble(const dm_haptic_state *state) { (void)state; }
 int front_ios_boot_ok(void) { return 1; }
 void front_ios_boot(void) {}
 bool dm_show_launcher(void *viewController, void (*done)(void)) { (void)viewController; (void)done; return false; }
+void dm_screen_shape_px(float aspect, uint32_t px_w, uint32_t px_h) { (void)aspect; (void)px_w; (void)px_h; }   // the host's loader.c is not linked here
+void dm_session_events_end_boot_failed(void) {}   // front_ios.m: the session stream's main.m is not linked here
 
 uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 1; }
@@ -145,4 +147,3 @@ void dm_lan_discovery_start(void) {}
 void dm_lan_discovery_stop(void) {}
 int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
 int front_web_touch(void) { return 0; }
-void dm_session_events_end_boot_failed(void) {}

@@ -551,6 +551,20 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("size that rounds down a hair is centred on the rounded size: y",145,(int)vp.originY);EXPECT("  height",1944,(int)vp.height);
         }
         EXPECT("empty content is not upscaled",0,fx_wanted((MTLViewport){0,0,2868,1320,0,1},0,720));
+        // A turn's first frame: the picture is the queued frame's crop (1880x2040) in the lying-down drawable; present_picture_fit is uniform
+        {   MTLTextureDescriptor *td2=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            td2.storageMode=MTLStorageModePrivate;td2.usage=MTLTextureUsageShaderRead;
+            id<MTLTexture> pic=[g_dev newTextureWithDescriptor:td2];res_add(pic);res_commit();
+            mtl_present_picture(1880,2040);
+            int cropPic[4]={0,0,1880,2040};NSUInteger q[4]={0,0,1880,2040};
+            MTLViewport vp=present_picture_fit(pic,cropPic,q,2868,1320);
+            EXPECT("Fit letterboxes the queued picture",1320,(int)vp.height);EXPECT("Fit narrows the queued picture",1216,(int)vp.width);
+            mtl_present_picture(1920,888);   // 2.1622 against the drawable's 2.1727: 0.49 %, inside present_viewport's 1 % fill; the picture path never stretches
+            int cropWide[4]={0,0,1920,888};NSUInteger qWide[4]={0,0,1920,888};
+            vp=present_picture_fit(pic,cropWide,qWide,2868,1320);
+            EXPECT("Fit keeps the wide picture's shape: height",1320,(int)vp.height);EXPECT("  width",2854,(int)vp.width);EXPECT("  x",7,(int)vp.originX);
+            mtl_present_picture(0,0);res_remove(pic);
+        }
     }
     if([MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) {   // the present pass through MetalFX into an offscreen canvas (present_offscreen_m4, as DM_NVN_SHOT_OUT uses it)
         g_fx_mode=1;
@@ -783,6 +797,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         mtl_present_screen(2207,1000);present_shape(sw,wide,&sa,&sb);EXPECT("DM_SCREEN_ASPECT: a matching wider crop gives its width",64,(int)sa);EXPECT("DM_SCREEN_ASPECT: a matching wider crop gives its height",29,(int)sb);
         present_shape(sw,tallc,&sa,&sb);EXPECT("DM_SCREEN_ASPECT: a non-matching crop stays 16:9",1080,(int)sb);
         mtl_present_screen(4,3);present_shape(sw,tallc,&sa,&sb);EXPECT("DM_SCREEN_ASPECT: a matching taller crop gives its width",48,(int)sa);EXPECT("DM_SCREEN_ASPECT: a matching taller crop gives its height",36,(int)sb);
+        // A window that holds every shape (loader.c DM_SCREEN_ASPECT_UNION): the picture is the state page's rectangle, whatever the texture's shape
+        mtl_present_screen(1920,1344);
+        mtl_present_picture(1920,888);present_shape(tall,NULL,&sa,&sb);EXPECT("a window that holds every shape: the picture's width",1920,(int)sa);EXPECT("a window that holds every shape: the picture's height",888,(int)sb);
+        mtl_present_picture(1880,2040);present_shape(tall,NULL,&sa,&sb);EXPECT("a phone that turned: the picture follows",2040,(int)sb);
+        mtl_present_picture(0,0);present_shape(tall,NULL,&sa,&sb);EXPECT("no picture rectangle: the shape rules above stand",1344,(int)sb);
         mtl_present_screen(5,4);
         for(int m4=0;m4<2;m4++) {
             MTLTextureDescriptor *od=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:40 height:32 mipmapped:NO];od.storageMode=MTLStorageModeShared;od.usage=MTLTextureUsageRenderTarget;

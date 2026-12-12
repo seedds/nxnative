@@ -1625,7 +1625,8 @@ obs += region_obs
 # +0x20 u32 step in vsyncs, or in the unit at +0x38 (host; 0 = not decided yet), +0x24 u32 a step the game fixes itself (BotW's VFR override; 0 = none), +0x28 u32 AoC's vsyncs per update, marked by
 # its first stub (0 = off), +0x30 u64 units stepped (the stubs; logged by the host to check the game's speed), +0x38 u32 the step's unit in ticks a second: 120 for a stub that
 # declares the FRAME_STEP_120 capability (Ocarina of Time's ratio stub; written by the loader, fixed for the run), 0 = vsyncs of 1/60 s, +0x40 u32 1 = the game's own dynamic resolution runs, 0 = its
-# stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability).
+# stub holds full resolution (DM_DYNAMIC_RESOLUTION, written by the loader; the stub declares the DYNAMIC_RESOLUTION capability), +0x44 f32 k = 1 / grass distance - 1 (DM_GRASS_DISTANCE, written
+# by the loader; 0 = the game's own distance; TOTK Switch 2 Edition's grass stubs, which declare GRASS_DISTANCE).
 # With FRAME_STEP_VARIABLE the host publishes one aligned u64 at +0x300 (low f32: elapsed interval in 30 Hz units,
 # high u32: its carried whole-vsync count, zero pair selects the integer path). The guest latches the ratio at +0x30c,
 # may keep per-frame accounting at +0x308, and accumulates fractional seconds consumed at +0x18.

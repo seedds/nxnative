@@ -715,6 +715,13 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
+    // Grass distance, for builds whose stubs read it (the GRASS_DISTANCE capability: Tears of the Kingdom Switch 2 Edition 1.4.3's grass loads): DM_GRASS_DISTANCE 1 (the default),
+    // 1.5 or 2 times as far. State +0x44 holds k = 1 / distance - 1, which the stubs apply as f + f*k to the view's LOD factor the grass divides its distances by: 0 leaves it
+    const char *gd = getenv("DM_GRASS_DISTANCE"); float gk = 0.0f;
+    if (gd && *gd) { char *end; float d = strtof(gd, &end);
+        if (end == gd || *end || !(d >= 1.0f && d <= 2.0f)) LOG("[RED] DM_GRASS_DISTANCE=%s: must be 1 to 2; keeping the game's grass distance", gd);
+        else { gk = 1.0f / d - 1.0f; if (gk != 0.0f) LOG("%s: grass drawn %.2f times as far (DM_GRASS_DISTANCE)", g_fps_mod, d); } }
+    memcpy(dm_fps_state + 0x44, &gk, sizeof gk);
     // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9

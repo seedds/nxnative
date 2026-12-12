@@ -1,5 +1,7 @@
 # The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition (0400F2C0115B6001): the rewriter's patches of this game's own code. dm/tools/patch_nso.py loads every
 # profile's patches.py; MATCH_FRAME_STEP as described there ("Registered patches")
+import struct
+
 from nso_asm import ADRP, B
 
 # The game's dynamic resolution. Once a frame its controller (main+0x6b8580, 1.4.3) asks a level function (main+0x6b90c0, a leaf; its only two callers are in the controller) which
@@ -82,6 +84,66 @@ def stub(ctx):   # the rule's stubs: the level function's answer, then the views
     render_scale(ctx)
 
 
+# Grass distance (DM_GRASS_DISTANCE: state +0x44, a float k the loader writes: 0 by default, -1/3 for grass 1.5 times as far, -0.5 for twice as far). The grass code (blade
+# patch selection, cell builders, the far grass fade rings) and two other vegetation systems divide their distances by the view's LOD factor f = [view+0x4c] (views: an array
+# of 0xa8-byte elements at manager+0x198, count at +0x190), clamped to at least 0.2454 after the load. totkrecomp scales f where the grass code loads it on Switch 1 1.4.3
+# (valentderah/totk-pc-recomp PR #1697, 23 sites). The 25 loads of 1.4.3 below were found by the view array (base from +0x198, stride 0xa8), the clamp after the load and a madd
+# with a #0xa8 register; the same tests find 22 of those 23 Switch 1 sites plus the two vegetation loads. Each load branches to a stub that repeats it and computes f + f*k in one
+# fmadd, keeping all of v31 (the 32-bit load into s31 clears its upper bits) and x16 on the stack. No flags change (main+0xea5bdc is followed by a b.ls on flags set before the load), and an unset field (0) leaves a finite f as the game loaded it
+grass_build = '6fc84352f8ff29908d3e708f11be183a'
+grass_sites = (   # main offset, the original load
+    (0x0175858, 0xbd404d40),   # ldr s0,[x10,#0x4c]
+    (0x0db1690, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x0e9c2bc, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x0e9e96c, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x0ea102c, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x0ea36c8, 0xbd404d41),   # ldr s1,[x10,#0x4c]
+    (0x0ea3f4c, 0xbd404d41),   # ldr s1,[x10,#0x4c]
+    (0x0ea5638, 0xbd404d40),   # ldr s0,[x10,#0x4c]
+    (0x0ea596c, 0xbd404d08),   # ldr s8,[x8,#0x4c]
+    (0x0ea5bdc, 0xbd404d44),   # ldr s4,[x10,#0x4c]
+    (0x0ea702c, 0xbd404d23),   # ldr s3,[x9,#0x4c]
+    (0x0ea7850, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x1f902f8, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f90494, 0xbd404d60),   # ldr s0,[x11,#0x4c]
+    (0x1f90fcc, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f9116c, 0xbd404d40),   # ldr s0,[x10,#0x4c]
+    (0x1f91a88, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x1f91f60, 0xbd404d60),   # ldr s0,[x11,#0x4c]
+    (0x1f9282c, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f929d8, 0xbd404d00),   # ldr s0,[x8,#0x4c]
+    (0x1f9441c, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f944f0, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f945c4, 0xbd404d01),   # ldr s1,[x8,#0x4c]
+    (0x1f94a64, 0xbd404d05),   # ldr s5,[x8,#0x4c]
+    (0x1f94ce4, 0xbd404d60))   # ldr s0,[x11,#0x4c]
+grass_keep = (0x3c9e0fff,   # str q31,[sp,#-32]!
+              0xf9000bf0)   # str x16,[sp,#16]       then the ADRP of the state page into x16
+
+
+def grass_apply(load):   # after the ADRP: f + f*k into the load's register, then the kept registers back
+    t = load & 0x1f
+    return (0xbd40461f,                                  # ldr s31,[x16,#0x44]    k
+            0x1f1f0000 | t << 10 | t << 5 | t,           # fmadd st,st,s31,st     f + f*k
+            0xf9400bf0,                                  # ldr x16,[sp,#16]
+            0x3cc207ff)                                  # ldr q31,[sp],#32
+
+
+def grass_distance(ctx):
+    if not ctx.state: return   # no state page (the frame step rule did not match): no setting
+    for site, load in grass_sites:
+        ctx.site(site, struct.pack('<I', load).hex())
+        start = ctx.here()
+        for w in (load, *grass_keep): ctx.emit(w)
+        ctx.emit(ADRP(16, ctx.here(), ctx.state))
+        for w in grass_apply(load): ctx.emit(w)
+        ctx.emit(B(ctx.here(), site + 4))
+        ctx.put(site, [B(site, start)], 'grass distance: the view\'s LOD factor the grass divides its distances by, as f + f*k (state +0x44, 0 = the game\'s own distance)')
+    ctx.capabilities.add('GRASS_DISTANCE')
+
+
+STUBS = {grass_build: grass_distance}
+
 MATCH_FRAME_STEP = {'main': [
     {'name': 'dynamic resolution and render scale', 'size': 0x3bc, 'fingerprints': ['325b197a1019d34c7c489e7d263c76330b2b476d31fc2dbe145cdd906063239c'], 'stub': stub,   # 1.4.3 main+0x6b90c0
      'others': {'render scale': {'size': 0x200, 'fingerprints': ['90b0b76045273c57fe4f708a08eb38a68337fce962272ca0a48a8bf65d62a329']}}},   # main+0x868214, the view-size function
@@ -90,6 +152,12 @@ MATCH_FRAME_STEP = {'main': [
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
+    {'what': 'grass distance: grass and other vegetation drawn up to 1.5 or 2 times as far (DM_GRASS_DISTANCE)', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
+     'why': "the 25 loads of the view's LOD factor in the grass and vegetation code, each checked against its original instruction on the 1.4.3 build",
+     'kept': 'the loads sit in 24 functions; finding each by its function on other builds would take a rule per function, and 1.4.3 is the only Switch 2 build',
+     'checked': '1.4.3 main: the 25 loads found by the view array, the clamp after the load and the stride, read by disassembly (no load into s31, no base x16 / x17, flags live across '
+                'main+0xea5bdc); a recording replayed in lockstep with DM_GRASS_DISTANCE 1, 1.5 and 2 on one build: the same game to frame 6650, in the field only grass pixels differ, '
+                'the grass edge moves further out, 1.5 between the two (2026-12-12); the stubs run on ARM64 in test_totk_sw2_grass.py'},
     {'what': 'render scale: the 3D views at a fraction of the game\'s own size (DM_RENDER_SCALE)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own view-size function, found by its function's fingerprint on any build that keeps it, as the dynamic-resolution rule's other function; the level "
             "function's stub above answers no tier under a scale below 1.0",

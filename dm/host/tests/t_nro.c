@@ -17,7 +17,7 @@ static void fps_40(void) {
     _Alignas(8) uint8_t page[0x100] = {0};
     module_t m = {.base = page, .size = sizeof page};   // a stub in vsyncs (Tears of the Kingdom's, Breath of the Wild's)
     strcpy(m.name, "main");
-    unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION"); unsetenv("DM_SCREEN_ASPECT");
+    unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION"); unsetenv("DM_SCREEN_ASPECT"); unsetenv("DM_GRASS_DISTANCE");
     install_fps_state(&m);
     setenv("DM_FPS_TARGET", "40", 1); dm_fps_state_apply();
     assert(page_target(page) == 30 && page_unit(page) == 0);   // no tick stub: 30, the page stays in vsyncs
@@ -187,8 +187,29 @@ static void rtld_manual_lookup(void) {
     *first = NULL;
 }
 
+// Grass distance (loader.c, DM_GRASS_DISTANCE): state +0x44 holds k = 1 / distance - 1, the float the grass stubs add as f + f*k (Tears of the Kingdom Switch 2 Edition's
+// patches.py): 0 when unset, at 1 and for any value outside 1..2; -0.5 at 2 and 1 / 1.5 - 1 at 1.5; the fields beside it are left alone
+static float page_f(const uint8_t *page, unsigned off) { float v; memcpy(&v, page + off, 4); return v; }
+static void grass_distance(void) {
+    _Alignas(8) uint8_t page[0x100]; memset(page, 0x5a, sizeof page);
+    module_t m = {.base = page, .size = sizeof page}; strcpy(m.name, "main");
+    unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION"); unsetenv("DM_SCREEN_ASPECT"); unsetenv("DM_FPS_TARGET"); unsetenv("DM_GRASS_DISTANCE");
+    install_fps_state(&m);
+    dm_fps_state_apply(); assert(page_f(page, 0x44) == 0.0f);   // unset: the game's own distance
+    uint8_t keep48[4]; memcpy(keep48, page + 0x48, 4);
+    const struct { const char *v; float k; } cases[] = {{"2", -0.5f}, {"1.5", 1.0f / 1.5f - 1.0f}, {"1", 0.0f}, {"3", 0.0f}, {"0.5", 0.0f}, {"x", 0.0f}, {"2x", 0.0f}};
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        setenv("DM_GRASS_DISTANCE", cases[i].v, 1); dm_fps_state_apply();
+        float k = page_f(page, 0x44); assert(memcmp(&k, &cases[i].k, 4) == 0);
+        uint32_t dyn; memcpy(&dyn, page + 0x40, 4); assert(dyn == 0);   // Dynamic resolution's field beside it
+        assert(!memcmp(page + 0x48, keep48, 4));
+    }
+    unsetenv("DM_GRASS_DISTANCE"); dm_fps_state = NULL; g_fps_mod = NULL;
+    puts("grass distance: state +0x44 = 1 / distance - 1 at 1.5 and 2, 0 unset or out of range: OK");
+}
 int main(void) {
     fps_40();
+    grass_distance();
     fps_variable();
     alias_cuts();
     fps_cut_mode_test();

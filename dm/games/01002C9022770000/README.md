@@ -30,6 +30,15 @@ Choose **New Game** and **Normal** at the title. Plus pauses each opening cutsce
 
 The registered Mac host also rendered 1,000 frames with its default 64 GiB alias region and the restored 11.27 GiB reservation. It logged one 266 ms first-use residency commit for the same pool. The Mac app passed on-disk signature and resource checks. This Mac's execution policy blocked the ad-hoc launcher before it could start the host.
 
+## Historical Mac coverage: updates 1.0.4 and 1.0.7
+
+The international 1.0.4 (`v196608`) and 1.0.7 (`v393216`) module IDs were recorded for [PR #1002](https://github.com/seedds/nxnative/pull/1002). Update 1.0.6 remains the default package and the profile's declared shader version. The other two updates are not listed as covered by the 1.0.6 shaders; build their shaders from the selected update.
+
+- **1.0.4:** historical owner play on Apple M1; the archived log reached frame 669,900 while saves were still completing. Its [recorded PSO manifest](https://github.com/jonareyess/nxnative/blob/51a70a1fa672de736d16b5a09ccc788b09972cab/dm/games/01002C9022770000/pso_manifest.tsv) came from that build and is not shipped as a seed for 1.0.6.
+- **1.0.7:** the November 14, 2026 comparison on Apple M1 against `1df3182f88c0` built 6,602 shaders on each side. Both runs loaded the same indoor save for 70 seconds without a new error, hang or crash. The [recorded smoke route](https://github.com/jonareyess/nxnative/blob/51a70a1fa672de736d16b5a09ccc788b09972cab/dm/games/01002C9022770000/smoke.tsv) depends on a local copy of the save; it is not the default route for 1.0.6. The similar frame rates do not establish a GPU-time or peak-memory improvement.
+
+These are historical Mac results, not validation against the current chain. The private-scratch pass is not part of this profile change. A fresh build and Mac run for each update, plus iPhone and iPad testing, remain open.
+
 ## iOS build
 
 The unsigned iPhone and iPad IPA built with Xcode 27.2. Its arm64 payload contains the reduced allocator instruction, the shader library, the RomFS image and the 98 DLC images. The archive and payload checks ran on the Mac.
@@ -41,4 +50,4 @@ The unsigned iPhone and iPad IPA built with Xcode 27.2. Its arm64 payload contai
 ## Open
 
 - iPhone and iPad hardware testing of this international build still needs a run (the [Asian release](../01001E9023920000/README.md#iphone-playtest) 1.0.6.1 played through battles and areas past Rolent on an iPhone 18 Pro Max in the same 3.375 GiB alias layout).
-- Only update 1.0.6 is registered here. The base game (`v0`), international update 1.0.7 (`v393216`, [#877](https://github.com/seedds/nxnative/issues/877)) and DLC activation remain unchecked.
+- The base game (`v0`) and DLC activation on the 1.0.6 build remain unchecked.

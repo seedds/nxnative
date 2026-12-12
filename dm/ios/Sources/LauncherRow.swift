@@ -249,8 +249,8 @@ struct SettingLine: View, Equatable {
         self.s = s
         let v = m.values[s.env] ?? s.def
         value = v
-        options = offeredOptions(s, current: v)
-        fixedBy = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : nil
+        options = offeredOptions(s, current: v).map { [$0[0], s.displayOption($0)] }   // [value, label in the launcher's language]
+        fixedBy = m.fixed.contains(s.env) ? launcherString(m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : nil
         handheld = s.base != nil && m.handheld
         set = { [weak m] in m?.values[s.env] = $0 }
     }
@@ -276,28 +276,28 @@ struct SettingLine: View, Equatable {
     }
     private var defaultLabel: String {
         switch s.kind {
-        case "choice": return options.first { $0[0] == s.def }?[1] ?? s.options?.first { $0[0] == s.def }?[1] ?? s.def
+        case "choice": return options.first { $0[0] == s.def }?[1] ?? s.options?.first { $0[0] == s.def }.map { s.displayOption($0) } ?? s.def
         case "range": return LauncherModel.rangeLabel(s, Double(s.def) ?? 0, handheld: handheld)
-        default: return s.def == s.onValue ? "On" : "Off"
+        default: return launcherString(s.def == s.onValue ? "On" : "Off")
         }
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            RowLabel(icon: Symbols.rows[s.env] ?? "gearshape", changed: changed, changedHelp: "Changed. Tested default: \(defaultLabel)") {
+            RowLabel(icon: Symbols.rows[s.env] ?? "gearshape", changed: changed, changedHelp: String(format: launcherString("Changed. Tested default: %@"), defaultLabel)) {
                 HStack(spacing: 6) {
-                    Text(s.label).opacity(fixedBy == nil ? 1 : 0.5)
-                    if !s.note.isEmpty { InfoButton(title: s.label, text: s.note) }
+                    Text(s.displayLabel()).opacity(fixedBy == nil ? 1 : 0.5)
+                    if !s.note.isEmpty { InfoButton(title: s.displayLabel(), text: s.displayNote()) }
                     if changed, resets {
-                        Button("Reset") { set(s.def) }
+                        Button(launcherString("Reset")) { set(s.def) }
                             #if os(macOS)
                             .buttonStyle(.link)
-                            .help("Tested default: \(defaultLabel)")
+                            .help(String(format: launcherString("Tested default: %@"), defaultLabel))
                             #else
                             .buttonStyle(.plain).foregroundStyle(.tint)
                             #endif
                             .font(.callout)
-                            .accessibilityLabel("Reset \(s.label) to its tested default, \(defaultLabel)")
+                            .accessibilityLabel(String(format: launcherString("Reset %1$@ to its tested default, %2$@"), s.displayLabel(), defaultLabel))
                             .transition(.opacity)
                     }
                 }
@@ -315,12 +315,12 @@ struct SettingLine: View, Equatable {
             if fixedBy != nil, !options.contains(where: { $0[0] == value }) {
                 Text(value).foregroundStyle(.secondary).lineLimit(1)
             } else if segmented {
-                SlidingChoice(title: s.label, options: options, value: value, set: set)
+                SlidingChoice(title: s.displayLabel(), options: options, value: value, set: set)
             } else {
                 #if os(macOS)
-                MenuChoice(title: s.label, options: options, value: value, set: set)
+                MenuChoice(title: s.displayLabel(), options: options, value: value, set: set)
                 #else
-                Picker(s.label, selection: Binding(get: { value }, set: set)) {
+                Picker(s.displayLabel(), selection: Binding(get: { value }, set: set)) {
                     ForEach(options, id: \.[0]) { Text($0[1]).tag($0[0]) }
                 }
                 .labelsHidden()
@@ -338,7 +338,7 @@ struct SettingLine: View, Equatable {
                 HStack(spacing: 10) {
                     Slider(value: binding, in: bounds) { held = $0 ? differs : nil }
                         .frame(width: s.base == nil ? 140 : 115)
-                        .accessibilityLabel(s.label)
+                        .accessibilityLabel(s.displayLabel())
                         .accessibilityValue(label)
                     Text(label).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
                 }
@@ -346,7 +346,7 @@ struct SettingLine: View, Equatable {
                 Text(text).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
             }
         default:
-            Toggle(s.label, isOn: Binding(get: { value == s.onValue }, set: { set($0 ? s.onValue : s.offValue) }))
+            Toggle(s.displayLabel(), isOn: Binding(get: { value == s.onValue }, set: { set($0 ? s.onValue : s.offValue) }))
                 .labelsHidden().toggleStyle(.switch)
                 #if os(macOS)
                 .controlSize(.mini)
@@ -390,7 +390,7 @@ struct InfoButton: View {
             .presentationCompactAdaptation(.popover)
         }
         #endif
-        .accessibilityLabel("About \(title)")
+        .accessibilityLabel(String(format: launcherString("About %@"), title))
     }
 }
 
@@ -691,10 +691,10 @@ struct AdvancedNavRow: View {
         Button(action: open) {
             HStack(spacing: 10) {
                 RowSymbol(name: "slider.horizontal.3").foregroundStyle(changed > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).frame(width: 20)
-                Text("Advanced settings")
+                Text(launcherString("Advanced settings"))
                 Spacer(minLength: 8)
                 if changed > 0 {
-                    Text(changed == 1 ? "1 changed" : "\(changed) changed")
+                    Text(changed == 1 ? launcherString("1 changed") : String(format: launcherString("%@ changed"), changed.formatted()))
                         .foregroundStyle(.secondary)
                         .contentTransition(.numericText(value: Double(changed)))
                 }
@@ -708,7 +708,7 @@ struct AdvancedNavRow: View {
         }
         .buttonStyle(PressRow())
         .animation(.snappy(duration: 0.2), value: changed)
-        .accessibilityHint("Opens advanced settings")
+        .accessibilityHint(launcherString("Opens advanced settings"))
     }
 }
 
@@ -768,15 +768,15 @@ struct LanPeersRow: View {
     @State private var text = ""
 
     private var locked: Bool { m.fixed.contains("DM_LAN_PEERS") }
-    private var fixedBy: String? { locked ? (m.fromLaunch.contains("DM_LAN_PEERS") ? "Set at launch" : "Set by an env file") : nil }
+    private var fixedBy: String? { locked ? launcherString(m.fromLaunch.contains("DM_LAN_PEERS") ? "Set at launch" : "Set by an env file") : nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            RowLabel(icon: "person.2", changed: !locked && !text.isEmpty, changedHelp: "Custom LAN peer addresses set") {
+            RowLabel(icon: "person.2", changed: !locked && !text.isEmpty, changedHelp: launcherString("Custom LAN peer addresses set")) {
                 HStack(spacing: 6) {
-                    Text("Players on this network").opacity(locked ? 0.5 : 1)
-                    InfoButton(title: "Players on this network",
-                               text: "Addresses of the other players, separated by commas, when they do not appear on their own. Each must be on this Wi-Fi or Ethernet.")
+                    Text(launcherString("Players on this network")).opacity(locked ? 0.5 : 1)
+                    InfoButton(title: launcherString("Players on this network"),
+                               text: launcherString("Addresses of the other players, separated by commas, when they do not appear on their own. Each must be on this Wi-Fi or Ethernet."))
                 }
                 if let fixedBy { Text(fixedBy).font(.footnote).foregroundStyle(.secondary) }
             }
@@ -802,30 +802,30 @@ struct LanPeersRow: View {
 /// Prewarm manifest update row on the main page (PrewarmUpload.swift PrewarmManifestUpdate), styled to match the card layout.
 struct PrewarmManifestRow: View {
     @State private var updating = false
-    @State private var status = PrewarmManifestUpdate.installedSummary() ?? PrewarmManifestUpdate.defaultDetail
+    @State private var status = PrewarmManifestUpdate.installedSummary() ?? launcherString(PrewarmManifestUpdate.defaultDetail)
 
     var body: some View {
         HStack(spacing: 12) {
             RowLabel(icon: "arrow.down.circle") {
-                Text(PrewarmManifestUpdate.label)
+                Text(launcherString(PrewarmManifestUpdate.label))
                 Text(status).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             if updating { ProgressView().controlSize(.small) }
-            Button("Update") {
+            Button(launcherString("Update")) {
                 updating = true
-                status = "Checking GitHub…"
+                status = launcherString("Checking GitHub…")
                 PrewarmManifestUpdate.update { result in
                     updating = false
                     switch result {
                     case .updated(let n):
-                        status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
+                        status = String(format: launcherString("Updated (%@ pipelines). New pipelines prepare on next launch."), n.formatted())
                     case .upToDate(let n):
-                        status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
+                        status = n > 0 ? String(format: launcherString("Already up to date (%@ pipelines)."), n.formatted()) : launcherString("Already up to date.")
                     case .notFound:
-                        status = "No online prewarm list for this game yet."
+                        status = launcherString("No online prewarm list for this game yet.")
                     case .failed(let message):
-                        status = "Update failed: \(message)"
+                        status = String(format: launcherString("Update failed: %@"), message)
                     }
                 }
             }
@@ -842,12 +842,12 @@ struct PrewarmUploadRow: View {
         HStack(spacing: 12) {
             RowLabel(icon: "arrow.up.circle") {
                 HStack(spacing: 6) {
-                    Text(PrewarmUpload.label)
-                    InfoButton(title: PrewarmUpload.label, text: PrewarmUpload.detail)
+                    Text(launcherString(PrewarmUpload.label))
+                    InfoButton(title: launcherString(PrewarmUpload.label), text: launcherString(PrewarmUpload.detail))
                 }
             }
             Spacer(minLength: 8)
-            Toggle(PrewarmUpload.label, isOn: Binding(get: { enabled }, set: { PrewarmUpload.setEnabled($0) }))
+            Toggle(launcherString(PrewarmUpload.label), isOn: Binding(get: { enabled }, set: { PrewarmUpload.setEnabled($0) }))
                 .labelsHidden().toggleStyle(.switch)
                 #if os(macOS)
                 .controlSize(.mini)
@@ -893,10 +893,10 @@ enum EnvFiles {
 
     static func shown(_ path: String) -> String {
         #if os(macOS)
-        if let res = Bundle.main.resourcePath, path.hasPrefix(res + "/") { return "Packed into the app (Contents/Resources" + path.dropFirst(res.count) + ")" }
+        if let res = Bundle.main.resourcePath, path.hasPrefix(res + "/") { return String(format: launcherString("Packed into the app (%@)"), "Contents/Resources" + path.dropFirst(res.count)) }
         return path.hasPrefix(NSHomeDirectory() + "/") ? "~" + path.dropFirst(NSHomeDirectory().count) : path
         #else
-        if let res = Bundle.main.resourcePath, path.hasPrefix(res + "/") { return "Packed into the app (dm/env.txt)" }
+        if let res = Bundle.main.resourcePath, path.hasPrefix(res + "/") { return String(format: launcherString("Packed into the app (%@)"), "dm/env.txt") }
         return "Documents/env.txt"
         #endif
     }
@@ -915,24 +915,24 @@ struct AdvancedSettingsContent: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(sections.enumerated()), id: \.element) { i, section in
                 let rows = m.rows(in: section, basic: false)
-                Text(section).font(.headline).padding(.leading, 10).padding(.top, i == 0 ? 4 : 24).padding(.bottom, 8)
+                Text(rows.first?.displaySection() ?? section).font(.headline).padding(.leading, 10).padding(.top, i == 0 ? 4 : 24).padding(.bottom, 8)
                 Box {
                     ForEach(rows) { SettingLine($0, m).equatable() }
                     if peersInControls && section == "Controls" { LanPeersRow(m: m) }
                 }
             }
             if showPeers && !peersInControls {
-                Text("Network").font(.headline).padding(.leading, 10).padding(.top, sections.isEmpty ? 4 : 24).padding(.bottom, 8)
+                Text(launcherString("Network")).font(.headline).padding(.leading, 10).padding(.top, sections.isEmpty ? 4 : 24).padding(.bottom, 8)
                 Box { LanPeersRow(m: m) }
             }
             if !files.isEmpty {
-                Text(files.count == 1 ? "Env file" : "Env files").font(.headline).padding(.leading, 10).padding(.top, 24).padding(.bottom, 8)
+                Text(launcherString(files.count == 1 ? "Env file" : "Env files")).font(.headline).padding(.leading, 10).padding(.top, 24).padding(.bottom, 8)
                 ForEach(Array(files.enumerated()), id: \.offset) { i, file in
                     Box {
                         ForEach(file.lines, id: \.key) { line in
                             HStack(spacing: 8) {
                                 Text(line.key).font(.system(.body, design: .monospaced)).lineLimit(1).layoutPriority(1)
-                                if let name = m.settings.first(where: { $0.env == line.key })?.label { Text(name).foregroundStyle(.secondary).lineLimit(1) }
+                                if let name = m.settings.first(where: { $0.env == line.key })?.displayLabel() { Text(name).foregroundStyle(.secondary).lineLimit(1) }
                                 Spacer(minLength: 12)
                                 Text(line.value).font(.system(.body, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                     #if os(macOS)
@@ -949,17 +949,17 @@ struct AdvancedSettingsContent: View {
                             #endif
                         #if os(macOS)
                         Spacer(minLength: 8)
-                        Button("Show in Finder") { NSWorkspace.shared.selectFile(file.path, inFileViewerRootedAtPath: "") }.buttonStyle(.link)
+                        Button(launcherString("Show in Finder")) { NSWorkspace.shared.selectFile(file.path, inFileViewerRootedAtPath: "") }.buttonStyle(.link)
                         #endif
                     }
                     .font(.footnote)
                     .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, i == files.count - 1 ? 0 : 12)
                 }
             }
-            Button("Reset to Tested Defaults") { m.reset() }
+            Button(launcherString("Reset to Tested Defaults")) { m.reset() }
                 #if os(macOS)
                 .controlSize(.small)
-                .help("Every setting goes back to what this game was tested with. Your choices are forgotten when you press Play.")
+                .help(launcherString("Every setting goes back to what this game was tested with. Your choices are forgotten when you press Play."))
                 #else
                 .buttonStyle(.bordered)
                 #endif

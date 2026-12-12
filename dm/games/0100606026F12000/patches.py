@@ -1,5 +1,5 @@
 # FINAL FANTASY RESONANCE (0100606026F12000): the rewriter's patches of this game's own builds (dm/tools/patch_nso.py, "Registered patches"). v65536 (1.0.1) main only.
-# Screen shape (DM_SCREEN_ASPECT): a screen taller than 16:9, such as the iPhone Duo's inner screen (1920x1344 at 1.43, 1920x1350 at 1.422 with screen_aspect_step 2).
+# Screen shape (DM_SCREEN_ASPECT): a screen taller than 16:9, such as the iPhone Duo's inner screen (1920x1342 at 1.43, 1920x1350 at 1.422 with screen_aspect_step 2).
 # Every stub is gated (see below): a 16:9 run executes the game's own instructions at every site. Where the picture size comes from, and what was checked: README.md, Screen shape.
 import struct
 from nso_asm import B, BL, ADRP, LDRX
@@ -52,7 +52,7 @@ def tall(emit, here, ref, ra, rb, not_tall):
 # 1. The r.SetRes sink (FSystemResolution, main+0x33a74b0): parses the cvar string (0x33a6940) into X [x29+0x1c] / Y [x29+0x18] /
 # window mode, stores GSystemResolution (0x8c29440) and hands (X, Y) to the window listeners (vtable +0x68 at 0x33a75e8 ->
 # main+0x5250f0, which writes the window-size globals). A probe showed 1920x1080 arriving here at frame 5. When tall, the parsed Y
-# becomes X*H/W (1920 -> 1344 at 1.43), so the listeners write the same tall size back and the gate stays on; the rest runs as written.
+# becomes X*H/W (1920 -> 1342 at 1.43), so the listeners write the same tall size back and the gate stays on; the rest runs as written.
 def sink(emit, here, label, ref):
     emit(0xb9400fe8)                                   # ldr w8,[sp,#0xc]          the original instruction
     tall(emit, here, ref, 10, 11, 'back')

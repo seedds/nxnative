@@ -61,7 +61,7 @@ Status: brought up on the Mac: the first-boot brightness screen, the title, a ne
 
 ## Screen shape (DM_SCREEN_ASPECT)
 
-Under `DM_SCREEN_ASPECT` (*Picture shape*) a v65536 `main` renders a picture of the screen's shape instead of 16:9: 1920 wide, the height of the ratio in steps of 2 rows (`screen_aspect_step 2`): 1920x1344 at 1.43, 1920x1350 at 1.422, the shape `auto` reads off the iPhone Duo's inner screen. The 3D view keeps 16:9's horizontal angle and shows more above and below, the HUD and menus sit at the real edges (Unreal's own anchors), and the movies stay 16:9 in a centred band with black strips. Docked only. Without `DM_SCREEN_ASPECT` (or at `0`) every patched site runs the game's own instructions.
+Under `DM_SCREEN_ASPECT` (*Picture shape*) a v65536 `main` renders a picture of the screen's shape instead of 16:9: 1920 wide, the height of the ratio in steps of 2 rows (`screen_aspect_step 2`): 1920x1342 at 1.43 (1920x1344 at the host's default 48-row step), 1920x1350 at 1.422, the shape `auto` reads off the iPhone Duo's inner screen. The 3D view keeps 16:9's horizontal angle and shows more above and below, the HUD and menus sit at the real edges (Unreal's own anchors), and the movies stay 16:9 in a centred band with black strips. Docked only. Without `DM_SCREEN_ASPECT` (or at `0`) every patched site runs the game's own instructions.
 
 Status: tested on the Mac (headless, docked). On an iPhone Duo, play is in progress: the title and early play look right, with no bars, and the thin lines an earlier phone build showed are gone. Not verified yet: equipment, item, map and shop screens (not reached in the first chapter), later movies and the late game, the outer screen, handheld size, performance and heat on the phone.
 

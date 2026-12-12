@@ -179,6 +179,8 @@ Share your game's `pso_user.tsv` in the pinned [prewarm lists discussion](https:
 
 [How it works](docs/development.md) · [Game notes](dm/games/README.md#games) · [Bring-up and debugging](docs/agents/README.md) · [Front ends](docs/frontends.md) · [Contributing](CONTRIBUTING.md)
 
+FINAL FANTASY RESONANCE on the iPhone Duo's inner screen, a picture of the screen's shape with no bars (docked; tested on the Mac, testing on the phone in progress): [docs/ffr-duo/](docs/ffr-duo/README.md).
+
 ## Acknowledgements
 
 This project is built on other people's work ([licenses](dm/third_party/README.md)):

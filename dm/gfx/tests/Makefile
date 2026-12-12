@@ -483,6 +483,10 @@ check_t_present_crop: t_present_crop
 	DM_PRESENT_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_present_crop
 	DM_PRESENT_SNAP=1 DM_NVN_ENC_THREAD=0 ./t_present_crop
 	DM_PRESENT_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_present_crop
+# Push-constant diagnostic through the production argument encoder.
+t_push_capture: $(OBJ_DIR)/t/t_push_capture.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_push_capture: RUN_ENV = MTL_DEBUG_LAYER=1
 $(OBJ_DIR)/t/t_present_rescue.m.o: ../../host/front_mac_present.h
 t_present_rescue: $(OBJ_DIR)/t/t_present_rescue.m.o $(OBJ_DIR)/t/t_present_rescue_focus.c.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

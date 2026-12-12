@@ -474,6 +474,8 @@ t_readback: $(OBJ_DIR)/t/t_readback.m.o $(MTL_T_NOHLE_OBJ)
 check_t_readback: t_readback
 	DM_NVN_FAST_WAKE=1 MTL_DEBUG_LAYER=1 ./t_readback
 	DM_NVN_FAST_WAKE=0 MTL_DEBUG_LAYER=1 ./t_readback
+t_texsnap: $(OBJ_DIR)/t/t_texsnap.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_present_crop: $(OBJ_DIR)/t/t_present_crop.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_present_crop

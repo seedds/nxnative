@@ -286,8 +286,9 @@ static void check_loopback_room(void) {
     CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta1) == LDN_STA,
           "pre-create Deny policy rejects Station 1");
     CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK, "AP switches policy to Accept");
-    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
-          "Station 1 connects and receives SyncNetwork");
+    // Station 1 joins with ConnectPrivate (Super Smash Bros. Ultimate's Rooms List): NetworkConfig + the host's SecurityParameter.
+    CHECK(ldn_connect_private(&sta1, &cfg, &sp, &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
+          "Station 1 joins with ConnectPrivate (room found by config and session ID) and receives SyncNetwork");
     CHECK(wait_for_nodes(&ap, 2), "AP sees 2 connected nodes after Station 1 joins");
 
     ldn_node_update sta1_upd[8] = {0};

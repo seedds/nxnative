@@ -1542,11 +1542,41 @@ HLE_FORCE("_ZN2nn3ldn7ConnectERKNS0_11NetworkInfoERKNS0_14SecurityConfigERKNS0_1
     (void)sec; (void)opt;
     return ldn_connect(&g_ldn, ni, user, version);
 }
+// ConnectPrivate names the room by its NetworkConfig (LocalCommunicationId, scene) and SecurityParameter (session ID)
+// instead of a scanned NetworkInfo. Super Smash Bros. Ultimate 13.0.5 joins a room from its Rooms List this way; a
+// failure here sends it back to hosting a room of its own. The LAN protocol has no private join, so this scans for the
+// room the arguments name and joins it with Connect. The session ID picks the room; when no room carries it (the host
+// created it without a SecurityParameter) and exactly one room matches the ID and scene, that one is joined.
+static Result ldn_connect_private(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_secprm *secprm, const ldn_usercfg *user, int version) {
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    if (!cfg || !secprm || !user) return LDN_RES_INVALID_ARG;
+    enum { CAP = 8 };
+    static ldn_netinfo found[CAP];   // ~1.1 KB each: off the guest stack; the guest calls Connect from one thread
+    ldn_filter f;
+    memset(&f, 0, sizeof f);
+    f.id.intent = cfg->intent;
+    f.network_type = 2;
+    f.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_NETTYPE;
+    int n = 0;
+    Result r = ldn_scan(ctx, found, &n, CAP, &f, 1);
+    if (r != RES_OK) {
+        LOG("ldn: private connect: scan failed (%#x)", r);
+        return LDN_RES_CONNECT_FAILED;
+    }
+    int pick = -1;
+    for (int i = 0; i < n; i++)
+        if (found[i].id.session.high == secprm->session.high && found[i].id.session.low == secprm->session.low) { pick = i; break; }
+    if (pick < 0 && n == 1) pick = 0;
+    LOG("ldn: private connect: %d room(s) for lcid %016llx scene %u, %s", n, (unsigned long long)cfg->intent.lcid,
+        cfg->intent.scene_id, pick < 0 ? "none carries the session ID" : "joining");
+    if (pick < 0) return LDN_RES_CONNECT_FAILED;
+    return ldn_connect(ctx, &found[pick], user, version);
+}
 HLE_FORCE("_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE",
-          "local wireless private connect (unsupported by ldn_mitm LAN protocol)",
-          Result, h_ldn_ConnectP, const void *a, const void *b, const void *c, const void *d, int v, int o) {
-    (void)a; (void)b; (void)c; (void)d; (void)v; (void)o;
-    return RES_FAIL;
+          "local wireless private connect: scans for the room the config and session ID name, then joins it like Connect",
+          Result, h_ldn_ConnectP, const void *cfg, const void *sec, const void *secprm, const void *user, int version, int opt) {
+    (void)sec; (void)opt;
+    return ldn_connect_private(&g_ldn, cfg, secprm, user, version);
 }
 HLE_FORCE("_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE", "local wireless: current NetworkInfo", Result, h_ldn_NetInfo, void *o) {
     return ldn_get_netinfo(&g_ldn, o, NULL, 0);

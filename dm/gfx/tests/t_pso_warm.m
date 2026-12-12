@@ -27,7 +27,8 @@ static int fixtures(NSString *dir) {
         "  out.set_vertex(1, MeshVertex{float4( 3, -1, 0.5, 1)}); out.set_index(1, 1);\n"
         "  out.set_vertex(2, MeshVertex{float4(-1,  3, 0.5, 1)}); out.set_index(2, 2);\n"
         "}\n"
-        "[[mesh]] void ms_z(Triangle out, const object_data Block &b [[payload]]) { out.set_primitive_count(0); }\n";
+        "[[mesh]] void ms_z(Triangle out, const object_data Block &b [[payload]]) { out.set_primitive_count(0); }\n"
+        "kernel void cs(device uint *o [[buffer(0)]]) { o[0] = 42; }\n";
     NSString *metal = [dir stringByAppendingPathComponent:@"fixture.metal"];
     NSString *library = [dir stringByAppendingPathComponent:@"warm-vs.metallib"];
     if (![source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
@@ -38,13 +39,14 @@ static int fixtures(NSString *dir) {
     [compiler waitUntilExit]; if (compiler.terminationStatus) return 0;
     if (![NSFileManager.defaultManager copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:@"warm-fs.metallib"] error:nil]) return 0;
     if (![NSFileManager.defaultManager copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:@"warm-ms.metallib"] error:nil]) return 0;
-    for (NSString *stage in @[@"vs", @"fs", @"ms"]) {
+    if (![NSFileManager.defaultManager copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:@"warm-cs.metallib"] error:nil]) return 0;
+    for (NSString *stage in @[@"vs", @"fs", @"ms", @"cs"]) {
         NSMutableDictionary *reflection = [@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": stage, @"entry_z": stage, @"bindings": @[], @"vertex_inputs": @[]} mutableCopy];
         if ([stage isEqualToString:@"ms"]) { reflection[@"mesh_stage"] = @{@"kind": @"ms", @"threads": @1}; reflection[@"entry_z"] = @"ms_z"; reflection[@"entry_object"] = @"ms_o"; }
         NSData *json = [NSJSONSerialization dataWithJSONObject:reflection options:0 error:nil];
         if (![json writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"warm-%@.json", stage]] atomically:YES]) return 0;
     }
-    g_msl_dir = dir; g_shmap = @{@"warm-vs": @"vertex", @"warm-fs": @"pixel", @"warm-fs2": @"pixel", @"warm-other": @"pixel", @"warm-ms": @"mesh"}.mutableCopy;
+    g_msl_dir = dir; g_shmap = @{@"warm-vs": @"vertex", @"warm-fs": @"pixel", @"warm-fs2": @"pixel", @"warm-other": @"pixel", @"warm-ms": @"mesh", @"warm-cs": @"compute"}.mutableCopy;
     return 1;
 }
 
@@ -426,8 +428,153 @@ static void budget_stop_case(NSString *dir) {
     g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
 }
 
-int main(void) { @autoreleasepool {
+static NSString *compile_only_manifest(NSString *dir) {
+    pso_key k0 = {0}, k1 = {0}, k_depth = {0};
+    k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
+    k1 = k0; k1.chmask = 2;   // distinct color write mask sharing k0's Metal 4 base
+    k_depth.dfmt = MTLPixelFormatDepth32Float; k_depth.samples = 1;
+    NvShader *vs = [NvShader new], *ms = [NvShader new], *fs = [NvShader new];
+    strcpy(vs->key, "warm-vs"); strcpy(ms->key, "warm-ms"); ms->stage = 4; strcpy(fs->key, "warm-fs"); fs->stage = 1;
+    pso_skey sk_depth = {0}, sk_ms = {0}; char h_depth[sizeof(pso_skey) * 2 + 1], h_ms[sizeof(pso_skey) * 2 + 1];
+    pso_skey_from(&k_depth, vs, nil, 0, NULL, &sk_depth); pso_skey_hex(&sk_depth, h_depth);
+    pso_key km = {0}; km.cfmt[0] = MTLPixelFormatRGBA8Unorm; km.samples = 1; km.chmask = 15;
+    pso_skey_from(&km, ms, fs, 0, NULL, &sk_ms); pso_skey_hex(&sk_ms, h_ms);
+    NSString *manifest = [dir stringByAppendingPathComponent:@"compile_only.tsv"];
+    NSString *text = [NSString stringWithFormat:@"%@%@R\t%s\nC\twarm-cs\nM\t-\t%s\n", row(&k0, 0), row(&k1, 0), h_depth, h_ms];
+    EXPECT("compile-only manifest written", 1, [text writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    return manifest;
+}
+
+static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch) {
+    setenv("DM_PSO_ARCHIVE", arch.UTF8String, 1);
+    setenv("DM_PSO_PREPARE", "1", 1);
+    setenv("DM_PSO_PREBUILD", "0", 1);
+    setenv("DM_NVN_PREDICT", "0", 1);
+    unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
+    mtl_init();
+    g_msl_dir = dir;
+    g_shmap = @{@"warm-vs": @"vertex", @"warm-fs": @"pixel", @"warm-ms": @"mesh", @"warm-cs": @"compute"}.mutableCopy;
+    NSString *manifest = compile_only_manifest(dir);
+    setenv("DM_PSO_MANIFEST", manifest.UTF8String, 1);
+    if (!strcmp(mode, "--compile-only-cold")) {
+        setenv("DM_PSO_WARM_MAX", "1", 1);   // compile-only must ignore DM_PSO_WARM_MAX so chain changes compile every row
+        warm_start();
+        EXPECT("cold compile-only: active", 1, atomic_load(&g_warm_compile_only));
+        EXPECT("cold compile-only: ignores DM_PSO_WARM_MAX", 0, atomic_load(&g_warm_capped));
+        EXPECT("cold compile-only: compiles 1 R base + 1 C + 1 M (deduping 2 R color variants)", 3, atomic_load(&g_warm_compiled));
+        EXPECT("cold compile-only: 0 initial archive hits", 0, atomic_load(&g_warm_arch_hits));
+        EXPECT("cold compile-only: 0 specializations during prepare", 0, g_pb_spec);
+        EXPECT("cold compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
+        warm_claim();
+        EXPECT("cold compile-only: hydrates only the non-archiveable depth-only R row", 1, g_pso.n == 1 && g_warm_claim_rps == 1 && g_warm_claim_cps == 0);
+        EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 3);
+        // Same-session draws must hit the adopted archive with 0 recompiles and 0 draws-that-waited.
+        uint64_t pb_built0 = g_pb_built, cps_built0 = g_cps_built, mtk_built0 = g_mtk_built;
+        uint64_t pw_before = 0; for (int i = 0; i < 5; i++) pw_before += g_pw_n[i];
+        NvShader *vs = shader_get(@"warm-vs", 0), *fs = shader_get(@"warm-fs", 1), *cs = shader_get(@"warm-cs", 5), *ms = shader_get(@"warm-ms", 4);
+        EXPECT("cold compile-only: shaders load on demand", 1, vs && fs && cs && ms);
+        if (vs && fs && cs && ms) {
+            state_reset(); memset(g_pass.cfmt, 0, sizeof g_pass.cfmt);
+            g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.dfmt = g_pass.sfmt = 0; g_pass.samples = 1;
+            S.chmask.mask = 15;
+            NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
+            id<MTLRenderPipelineState> r0 = pso_get(pr, nil);
+            S.chmask.mask = 2;
+            id<MTLRenderPipelineState> r1 = pso_get(pr, nil);
+            id<MTLComputePipelineState> cp = dispatch_pso(cs);
+            S.chmask.mask = 15;
+            g_mtk.ms = ms;
+            id<MTLRenderPipelineState> mp = mtk_pso(pr);
+            g_mtk.ms = nil;
+            uint64_t pw_after = 0; for (int i = 0; i < 5; i++) pw_after += g_pw_n[i];
+            EXPECT("cold compile-only: same-session draws succeed", 1, r0 && r1 && cp && mp);
+            EXPECT("cold compile-only: 0 recompiles on same-session R/C/M draws", 1, g_pb_built == pb_built0 && g_cps_built == cps_built0 && g_mtk_built == mtk_built0);
+            EXPECT("cold compile-only: archived R draws count 0 waits", pw_before, pw_after);
+            if (r0 && r1 && mp) {
+                uint8_t p0[4], p1[4], pm[4];
+                pixels(r0, 0, p0); pixels(r1, 0, p1); pixels(mp, 1, pm);
+                EXPECT("cold compile-only: R variant 0 renders expected pixels", 1, abs((int)p0[0] - 128) <= 1 && abs((int)p0[1] - 64) <= 1 && p0[2] == 255);
+                EXPECT("cold compile-only: R variant 1 honors channel mask", 1, p1[0] == 255 && abs((int)p1[1] - 64) <= 1 && p1[2] == 0);
+                EXPECT("cold compile-only: M pipeline renders expected pixels", 1, abs((int)pm[0] - 128) <= 1 && abs((int)pm[1] - 64) <= 1 && pm[2] == 255);
+            }
+        }
+    } else if (!strcmp(mode, "--compile-only-warm")) {
+        // Plant an extra obsolete indexed archive file beside the live files from cold run so arch_sweep retires only it.
+        NSArray<NSString *> *live = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil]
+            filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
+        EXPECT("warm compile-only: cold run left live archive files", 1, live.count >= 1);
+        NSString *obs = [arch stringByAppendingPathComponent:@"99999-1.mtl4a"];
+        if (live.count) {
+            EXPECT("warm compile-only: copied obsolete fixture", 1,
+                   [NSFileManager.defaultManager copyItemAtPath:[arch stringByAppendingPathComponent:live[0]] toPath:obs error:nil]);
+            uint64_t dead_key = 0xdeadbeefcafebabeull;
+            NSData *dk = [NSData dataWithBytes:&dead_key length:sizeof dead_key];
+            EXPECT("warm compile-only: wrote obsolete index", 1, arch_keys_write(arch_keys_path(obs), dk, 1));
+        }
+        atomic_store(&g_sweep_pairs, 1);
+        warm_start();
+        EXPECT("warm compile-only: active", 1, atomic_load(&g_warm_compile_only));
+        EXPECT("warm compile-only: 0 bases compiled", 0, atomic_load(&g_warm_compiled));
+        EXPECT("warm compile-only: all 4 archiveable rows hit g_arch_ix", 4, atomic_load(&g_warm_arch_hits));
+        EXPECT("warm compile-only: 0 MTL4Archive state instantiations", 0, atomic_load(&g_arch_asks));
+        EXPECT("warm compile-only: 0 specializations", 0, g_pb_spec);
+        EXPECT("warm compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
+        EXPECT("warm compile-only: triggers arch_sweep", 1, atomic_load(&g_sweep_warm));
+        EXPECT("warm compile-only: arch_sweep retired unused obsolete file", 0, [NSFileManager.defaultManager fileExistsAtPath:obs]);
+        for (NSString *lf in live)
+            EXPECT("warm compile-only: arch_sweep preserved live file", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:lf]]);
+    } else if (!strcmp(mode, "--compile-only-compact")) {
+        // Force compaction over the plain run files from the earlier run, verifying compile-only recaptures and replaces them.
+        pso4_init();
+        NSArray<NSString *> *run_files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil]
+            filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a' AND NOT self BEGINSWITH 'p'"]];
+        EXPECT("compact compile-only: has plain run file", 1, run_files.count >= 1);
+        if (run_files.count) {
+            NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            for (NSString *n in run_files) [paths addObject:[arch stringByAppendingPathComponent:n]];
+            g_compact_files = paths; g_compact_enabled = 1;
+            g_compact_state = calloc(paths.count + 1, 1);
+            for (NSUInteger i = 0; i < paths.count; i++) g_compact_state[i] = 1;
+            warm_load_begin();
+            g_warm_t0 = bp_now();
+            atomic_store(&g_warm_compile_only, 1);
+            atomic_store(&g_warm_running, 1);
+            long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
+            warm_prepare(tasks, lines);
+            warm_finish();
+            EXPECT("compact compile-only: recaptured compacted entries", 1, atomic_load(&g_compacted) >= 1);
+            EXPECT("compact compile-only: no compaction failure", 0, atomic_load(&g_compact_bad));
+            EXPECT("compact compile-only: removed old compacted file", 0, [NSFileManager.defaultManager fileExistsAtPath:paths[0]]);
+            uint64_t cps_built0 = g_cps_built;
+            NvShader *cs = shader_get(@"warm-cs", 5);
+            EXPECT("compact compile-only: compute shader serves from newly adopted compacted archive with 0 compiles",
+                   1, cs && dispatch_pso(cs) != nil && g_cps_built == cps_built0);
+        }
+    }
+    printf("t_pso_warm %s: %d checks, %d failed\n", mode, checks, failed);
+    return failed != 0;
+}
+
+static void run_compile_only_suite(const char *self_path, NSString *dir) {
+    char arch_tmpl[] = "/tmp/t_pso_warm_arch.XXXXXX";
+    if (!mkdtemp(arch_tmpl)) { EXPECT("compile-only archive dir", 1, 0); return; }
+    NSString *arch = @(arch_tmpl);
+    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-compact"]) {
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:@(self_path)];
+        t.arguments = @[mode, dir, arch];
+        NSError *err = nil;
+        int ok = [t launchAndReturnError:&err];
+        if (ok) [t waitUntilExit];
+        EXPECT(mode.UTF8String, 0, ok ? t.terminationStatus : 1);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:arch error:nil];
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
     alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
+    if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
+        return run_compile_only_sub(argv[1], @(argv[2]), @(argv[3]));
     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
     unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
     char dir[] = "/tmp/t_pso_warm.XXXXXX"; if (!mkdtemp(dir)) return 1;
@@ -440,6 +587,7 @@ int main(void) { @autoreleasepool {
     native_mesh(@(dir));
     geometry_reader(@(dir));
     budget_stop_case(@(dir));
+    if (g_comp4) run_compile_only_suite(argv[0], @(dir));
     const char *mode = getenv("DM_PSO_MTL4");
     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];

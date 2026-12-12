@@ -502,6 +502,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Super Mario Odyssey](0100000000010000/README.md) | `0100000000010000` | 1.4.1 | 7.3.2 | Nintendo EPD (sead / agl, NintendoWare) | NVN | — |
 | [Super Mario Party](010036B0034E4000/README.md) | `010036B0034E4000` | 1.1.0 | 9.4.0 | NintendoWare Bezel Engine 1.21.1 | NVN | — |
 | [Super Mario Party Jamboree](0100965017338000/README.md) | `0100965017338000` | 2.3.0 | 17.5.9 | NintendoWare Bezel Engine 2.9 | NVN | — |
+| [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](0400965017338001/README.md) | `0400965017338001` | 2.3.0 (Switch 2) | 20.5.8 (Ounce) | NintendoWare Bezel Engine | NVN2 | — |
 | [Super Mario RPG](0100BC0018138000/README.md) | `0100BC0018138000` | 1.0.1 | 14.3.1 | Unity 2021.3.15f1 IL2CPP, CRIWARE | NVN | — |
 | [Super Monkey Ball Banana Mania](010001701248C000/README.md) | `010001701248C000` | 1.0.4 | 10.4.1 | Unity 2020.2.7f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Super Monkey Ball Banana Rumble](010031F019294000/README.md) | `010031F019294000` | 2.20 | 17.5.8 | Unity 2022.3.30f1 IL2CPP, CRIWARE, FMOD | NVN | — |

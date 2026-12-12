@@ -1,0 +1,38 @@
+# Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV (Switch 2 program 0400965017338001).
+# NintendoWare Bezel Engine, NVN2. The program has its own RomFS (the Switch 1 game's file names plus the Ounce NROs); the Jamboree TV add-on 0100965017339001 carries the Switch 2 layouts and menus.
+
+# ---- Identity ----
+title_id	0400965017338001
+program_id	0400965017338001
+
+# ---- App ----
+name	Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV
+ipa	SuperMarioPartyJamboreeNintendoSwitch2EditionJam.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	2.3.0	main=9b24b82ed6bb296c0ad0293955a21918	subsdk0=62988894e74a605089b4c739446db717	subsdk1=4b9dd356dad4295dcf167714028b2af9	subsdk2=69523a18c7f944b20a4c07f81d33e46f	subsdk3=e42bae5cffbc0f6d0a4a87f17f8b3c85	sdk=011e95e94e00581cafef5462a750e32a
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# code modules rewritten and loaded (load order; rtld is replaced by the host)
+modules	main subsdk0 subsdk1 subsdk2 subsdk3 sdk
+romfs_marker	movie/flow/op/movie/bq_op.mp4
+zip_store	.bea:.bfstm:.mp4:.metallib
+
+# ---- Memory ----
+# no system resource, so the game takes its plain-heap path (as in the Switch 1 profile) and asks for a heap of the pool less what is used: 8.94 GB of the 9 GB pool.
+# With the NPDM's 16 MB the game takes its virtual-address path and Bezel's StandardAllocator asks for a 56 GB region; with the Switch 1 pool (3.14 GB heap) the Jamboree TV menu reads a file into a null buffer
+mem_reserve	0x280000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+sys_resource	0
+
+# ---- Shader split ----
+shader_groups	/Archive/=archive /stream/=stream /nro/=nro /movie/=movie /.nrr/=nrr
+shader_note	Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV shaders
+# the game calls nvnDeviceSetDepthMode with near = 0 before the first pipelines are made
+depth_mode	zero

@@ -892,19 +892,25 @@ class ShiftedMeta(Base):
 
     def test_records_decide_before_the_rule(self):
         """nup PR #32's rule misses a shifted block with no type 0 or 7 record, and takes a SPEC block with a type 0 record or a type 7 record of another size than 32 for a shifted one:
-        where the NACP (0x4000 bytes) or the icon (a JPEG or PNG) is decides first, the rule only when they cannot"""
+        where the NACP (0x4000 bytes) or the icon (a JPEG, PNG, or WebP) is decides first, the rule only when they cannot"""
         nacp_ = control_nacp('Test Game', 'テス', '1.2.3')
         png = b'\x89PNG\r\n\x1a\n icon'
+        webp = b'RIFF\x00\x00\x00\x00WEBP icon'
+        self.assertFalse(pack_nup.image(b'RIFF\x00\x00\x00\x00WAVE'))
+        self.assertFalse(pack_nup.image(b'RIFF'))
         for what, recs, shifted_, icon in (
                 ('shifted, no type 0 or 7 (an update with no NPDM)', [(1, nacp_), (2, ICON), (3, b'1.2.3')], True, ICON),
                 ('shifted, no type 0 or 7, icon only', [(2, png), (3, b'1.2.3'), (4, b'TG')], True, png),
+                ('shifted, no type 0 or 7, WebP icon only', [(2, webp), (3, b'1.2.3'), (4, b'TG')], True, webp),
                 ('shifted, a NACP of the wrong size: the icon decides', [(1, b'short'), (2, ICON), (3, b'1.2.3')], True, ICON),
                 ('SPEC, with a packer\'s own type 0', [(0, b'vendor'), (2, nacp_), (3, ICON)], False, ICON),
                 ('SPEC, a 64-character build ID at type 7', [(1, npdm(TID)), (2, nacp_), (3, ICON), (7, b'ab' * 32)], False, ICON),
                 ('SPEC, no NACP, a 20-byte build ID: the icon decides', [(1, npdm(TID)), (3, ICON), (7, bytes(20))], False, ICON),
+                ('SPEC, no NACP, a 20-byte build ID: WebP icon decides', [(1, npdm(TID)), (3, webp), (7, bytes(20))], False, webp),
                 ('SPEC, an NPDM of 0x4000 bytes is no NACP', [(1, npdm(TID) + bytes(0x4000 - 0x100)), (2, nacp_), (3, ICON), (7, bytes(20))], False, ICON),
                 ('neither place holds a NACP or an icon: the rule', [(0, npdm(TID)), (3, b'TG')], True, None),
                 ('shifted, no NACP, an icon of 0x4000 bytes is no NACP', [(0, npdm(TID)), (2, ICON + bytes(0x4000 - len(ICON))), (3, b'1.2.3')], True, ICON + bytes(0x4000 - len(ICON))),
+                ('shifted, no NACP, a WebP icon of 0x4000 bytes is no NACP', [(0, npdm(TID)), (2, webp + bytes(0x4000 - len(webp))), (3, b'1.2.3')], True, webp + bytes(0x4000 - len(webp))),
                 ('SPEC, no NACP, an icon of 0x4000 bytes', [(1, npdm(TID)), (3, ICON + bytes(0x4000 - len(ICON))), (4, b'1.2.3')], False, ICON + bytes(0x4000 - len(ICON)))):
             with self.subTest(what):
                 said = self.pack(tlv(recs))

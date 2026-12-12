@@ -1,6 +1,6 @@
 # The Legend of Zelda: Ocarina of Time (`0400486024DEC000`)
 
-A Switch 2 game: update 1.1.1 (v131072), SDK 22.2.8 (`Ounce`). Nintendo EPD's engine (sead, agl, gsys, Havok, CRIWARE; project `Owl`, with Tears of the Kingdom's file layout) on NVN2. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`; the rewriter's patches are a frame-step stub and one cut ([`patches.py`](patches.py)). Status: plays on the Mac through the title, the opening, a new file's first scene, Link's house and Kokiri Forest, with saves, at about 59 fps with the picture close to console video.
+A Switch 2 game: updates 1.1.1 (v131072) and 1.1.3 ([Update 1.1.3](#update-113)), SDK 22.2.8 (`Ounce`). Nintendo EPD's engine (sead, agl, gsys, Havok, CRIWARE; project `Owl`, with Tears of the Kingdom's file layout) on NVN2. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`; the rewriter's patches are a frame-step stub and one cut ([`patches.py`](patches.py)). Status: plays on the Mac through the title, the opening, a new file's first scene, Link's house and Kokiri Forest, with saves, at about 59 fps with the picture close to console video.
 
 ## What it needs
 
@@ -40,6 +40,17 @@ The dungeon-minimap, full-screen capture, quick-item, loading-icon and Options-b
 ## Files
 
 One [NUP container](../../../docs/development.md#the-packing-script-in-detail) of 25.6 GB: `scripts/pack_nup.py` unpacks it to `extract/v131072/`. The RomFS keeps most files as zstd with dictionaries from `Pack/ZsDic.pack.zs`. The movies are AV1.
+
+## Update 1.1.3
+
+The 1.1.3 NUP (26.3 GB) is one base package holding the whole updated game, its header at `v262144`; a NUP's base package is `v0` whatever its header says, so it is registered as `v0 1.1.3` ([`game.tsv`](game.tsv)). It rebuilt `main` only (`b2881798…`): its `subsdk0` and `sdk` are 1.1.1's. Every fix of the 1.1.1 build reaches it by function match ([`patches.py`](patches.py): a third frame-step rule, and second fingerprints on the movie draws), checked against the 1.1.3 module on 2026-12-12:
+
+- The 25 functions the profile names were each found once. Seven keep 1.1.1's fingerprint; five have 1.1.1's own code with a callee that changed; ten changed inside, by a global loaded at another in-page offset or a block the compiler laid out elsewhere; three changed more. The frame ratio is 1.0.0's function again (0x9a8 bytes, the division at `+0x108`, `main+0x6a3f30`); the camera update's blocks were laid out anew; the view-size update keeps its argument on the stack, which puts render scale's two sites 8 bytes earlier (`+0xcdc`, `+0xd40`).
+- Every stub site is the same word at the same offset as on 1.1.1, and from none of them does a path read a register its stub clobbers before writing it (a forward scan of every path from each of the 22 sites the stubs return to, run on the 1.1.1 module too as the control; the dynamic-resolution stub replaces a whole function). The dynamic-resolution level function is still a leaf reading the same thirteen fields, and its update reads and writes the controller's 52 fields as on 1.1.1.
+- The rewriter on the 1.1.3 `main` places the same 27 fixes by reason as on the 1.1.1 app (the four movie cuts and 23 frame-step sites), with no red line. On the 1.0.0 base of the 1.1.1 NUP and on the 1.1.1 module the matched rules are what they were.
+- The data: all 999 `UI/` files, the HUD helper's layouts among them ([Screen shape](#screen-shape-dm_screen_aspect-current)), are 1.1.1's byte for byte, as are five of the six `Shader/` files and the movie. Of 8,384 `Pack/` files in both, 8,364 are the same; 20 actor packs changed (enemies, a shop NPC, a Kakariko door, the temporary save area), and one is new. Three heap sizes moved by 25 KiB each, and the address and size tables are renumbered.
+
+Open, when this was written (2026-12-12): the 1.1.3 app on the Mac in play, its game time against real time and its screen shape. Everything above was read from the module.
 
 ## Shaders
 

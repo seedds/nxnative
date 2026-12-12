@@ -1,4 +1,4 @@
-# The Legend of Zelda: Ocarina of Time (Switch 2, update v131072)
+# The Legend of Zelda: Ocarina of Time (Switch 2: the v131072 NUP's update 1.1.1, and the 1.1.3 NUP)
 # Nintendo EPD's engine (sead / agl / gsys, Phive; project Owl, the Tears of the Kingdom engine's file layout), SDK 22.2.8 built for the Switch 2 (Ounce), NVN2 (Ampere shaders); modules main + subsdk0 (movie) + sdk.
 # Packed from a NUP container (scripts/pack_nup.py). Shaders: Shader/*.Nin_Ounce_NVN2.bfsha.zs (BNSH with Ampere code).
 
@@ -14,6 +14,9 @@ pad_layout	full
 
 # ---- Versions ----
 build	v131072	1.1.1	main=e0f3ccfaf50065ae4ea01eb5aeb13b1a	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
+# v0 is the 1.1.3 NUP: one base package holding the whole updated game (its header says v262144), and a NUP's base package is v0 whatever its header says.
+# 1.1.3 rebuilt main only; its subsdk0 and sdk are v131072's. The v131072 NUP's own base (1.0.0, main 33fa6c2c) packs as v0 too when chosen alone, and is not registered
+build	v0	1.1.3	main=b28817987aebb30dd74f48b5868d0847	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
 package	v131072
 shader_versions	v131072
 

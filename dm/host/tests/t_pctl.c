@@ -168,6 +168,34 @@ int main(void) {
               "local camera mode writes 1-byte default without clobbering adjacent bytes");
         CHECK(cam_mode_get(NULL) == RES_OK, "local camera mode tolerates null out pointer");
     }
+    // GameChat's local camera zoom, the camera play support applet and the members' audio streams, with no camera and no chat
+    Result (*zoom_ev)(void *) = hook("_ZN2nn4chat48AttachToLocalCameraZoomMagnificationChangedEventEPNS_2os11SystemEventE");
+    float (*zoom_get)(void) = hook("_ZN2nn4chat31GetLocalCameraZoomMagnificationEv");
+    Result (*zoom_set)(float) = hook("_ZN2nn4chat31SetLocalCameraZoomMagnificationEf");
+    Result (*play_support)(int, unsigned) = hook("_ZN2nn4chat21ShowCameraPlaySupportENS0_25CameraImageProcessingModeEb");
+    Result (*read_audio)(size_t *, void *, size_t, const void *) = hook("_ZN2nn4chat15ReadAudioStreamEPmPvmRKNS_7account23NetworkServiceAccountIdE");
+    Result (*stop_audio)(const void *) = hook("_ZN2nn4chat24StopAudioStreamRecordingERKNS_7account23NetworkServiceAccountIdE");
+    void (*audio_buf_end)(void) = hook("_ZN2nn4chat28DestroyAudioStreamWorkBufferEv");
+    if (zoom_ev) {
+        uint8_t ev_storage[0x40] = {0};
+        expect_ev = ev_storage; bound_ev = NULL; bound_ac = -1; bound_n = 0;
+        CHECK(zoom_ev(ev_storage) == RES_OK && bound_n == 1 && bound_ev == ev_storage && bound_ac == 0, "local camera zoom event binds manual-clear and succeeds");
+        expect_ev = NULL;
+    }
+    if (zoom_get && zoom_set) {
+        CHECK(zoom_get() == 1.0f, "local camera zoom starts at 1.0");
+        CHECK(zoom_set(2.5f) == RES_OK && zoom_get() == 2.5f, "local camera zoom returns what the game set");
+        CHECK(zoom_set(1.0f) == RES_OK && zoom_get() == 1.0f, "local camera zoom set back");
+    }
+    if (play_support) CHECK(play_support(0, 1) == RES_OK, "camera play support applet: not shown, success");
+    uint64_t member[2] = {1, 2}; uint8_t audio[64]; size_t got = 99;
+    if (read_audio) {
+        memset(audio, 0x5a, sizeof audio);
+        CHECK(read_audio(&got, audio, sizeof audio, member) == RES_OK && got == 0 && audio[0] == 0x5a && audio[63] == 0x5a, "member audio stream: nothing read, buffer untouched");
+        CHECK(read_audio(NULL, audio, sizeof audio, member) == RES_OK, "member audio stream tolerates a null size");
+    }
+    if (stop_audio) CHECK(stop_audio(member) == RES_OK, "member audio recording stop succeeds");
+    if (audio_buf_end) audio_buf_end();
     aoc_checks();
     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
     printf("pctl: %d checks, %d failed\n", checks, fails);

@@ -43,7 +43,7 @@ int main(void) { @autoreleasepool {
 
     // 1. One frame's scale, completed: its scaler now has input and output textures of its own
     mtl_sub_begin();
-    CHECK(up_mfx_encode(named), "the first scale is drawn by MetalFX");
+    CHECK(up_mfx_encode(named, NULL), "the first scale is drawn by MetalFX");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the first submission completes");
     int slot = -1; for (int i = 0; i < UP_MFX_SCALERS; i++) if (g_up_mfx[i].out) slot = i;
     CHECK(slot >= 0 && g_up_mfx[slot].in && g_up_mfx[slot].out, "the scaler keeps both input and output textures of its own");

@@ -64,6 +64,7 @@ static enum pad_hid_layout pad_hid_layout_for(int nin, int vid, int pid, const u
         has[PH_Z] && has[PH_RZ] && !has[PH_BRAKE] && !has[PH_ACCEL]) return PAD_HID_X360;
     if (vid == 0x0f0d && pid == 0x00f0) return PAD_HID_SWITCH_WIRED;   // the PS4-mode HORI Fighting Stick Alpha also declares 14 button usages
     if (vid == 0x0e6f && pid == 0x0185) return PAD_HID_SWITCH_WIRED;   // PDP Wired Fight Pad Pro (#3290): reporter measured 1 Y, 2 B, 3 A, 4 X, 5 L, 6 R; matched by verified ID as other PDP pads differ
+    if (vid == 0x20d6 && pid == 0xa711) return PAD_HID_SWITCH_WIRED;   // PowerA Core (Plus) Wired Controller: played with DM_HID_MAP=Y=1,B=2,A=3,X=4,L=5,R=6,ZL=7,ZR=8,MINUS=9,PLUS=10,LS=11,RS=12, the Switch wired order
     return PAD_HID_DEFAULT;
 }
 

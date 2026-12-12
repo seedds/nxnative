@@ -1022,6 +1022,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `dm/gfx/tests/test_dmsh_rt_compile.py` (`test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested`).
 - **Found on:** [Persona 3 Reload](../../dm/games/040091C0232EE000/README.md#found-on-this-game) (issue #3960) and [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
+### Ray-tracing modules from two RTCore builds
+
+- **Symptom:** the full shader build logs `[RED] RT library skipped: link fingerprint mismatch` and counts `RT failed 1`; at run time the game aborts on `FATAL [RED] shader-group handle requires an initialized RT program and output` after `the universal rt_library_b library did not load`.
+- **Cause:** a game ships ray-tracing modules compiled by two RTCore builds, whose opaque fingerprints differ. `make_job` (`dmsh_rt_build.py`) links one fingerprint into the one universal library and refuses the mix, so the whole library was skipped.
+- **Fix:** general, in `dm/gfx/tools/dmsh_rt_build.py` (`one_fingerprint`) and `dmsh_build.py` (`plan_rt`, chain bumped). The library is built from the largest same-fingerprint group (a tie goes to the lower fingerprint); the build names the modules it left out in `[RED] RT library: N modules of another RTCore build left out`, and a partial build that asks for one of them stops. `make_job` stays strict. If the game asks for a left-out module, the host stops with `module … key … is absent/different in rt_library_b`.
+- **Check:** `dm/gfx/tests/test_dmsh_rt_build.py` (`test_one_fingerprint_*`) and `test_dmsh_rt_compile.py` (`test_another_rtcore_build_is_left_out_unless_requested`). On Super Mario Party Jamboree's 12 modules the library takes the 9 of one build and leaves out the three `_sdk20` ones; the game never asked for those in play.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV (`0400965017338001`): `libbexgfx`'s visibility-buffer `_sdk20` set beside the rest.
+
 ### A closest-hit shader that hands on its acceleration structure address carry
 
 - **Symptom:** the full shader build logs `[RED] RT library skipped: …` or, building `rt_library` alone, `[RED] rt_library: InvalidOperationException: Unsupported native current-hit access: AS-derived boundary slot 256 is live in a successor`; at run time the game aborts on `FATAL [RED] shader-group handle requires an initialized RT program and output` after `the universal rt_library_b library did not load`.

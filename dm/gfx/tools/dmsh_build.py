@@ -1199,7 +1199,13 @@ def plan_rt():
     if not BUILD_RT: return None, None
     try: records = [dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)]
     except ValueError as e: sys.exit(f'[RED] RT library inputs: {e}')
-    try: return dmsh_rt_build.make_job(records), None
+    try:
+        records, left = dmsh_rt_build.one_fingerprint(records)
+        if left:
+            named = ' '.join(f'{k:016x}' for k in left)
+            if want and not want.isdisjoint(named.split()): sys.exit(f'[RED] RT library inputs: another RTCore build than the library\'s: {named}')
+            print(f'[RED] RT library: {len(left)} modules of another RTCore build left out (the host stops if the game asks for one): {named}', flush=True)
+        return dmsh_rt_build.make_job(records), None
     except ValueError as e:
         if want: sys.exit(f'[RED] RT library inputs: {e}')
         print(f'[RED] RT library skipped: {e}', flush=True)

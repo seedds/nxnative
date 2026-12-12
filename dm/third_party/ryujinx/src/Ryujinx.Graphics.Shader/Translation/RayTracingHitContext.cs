@@ -368,7 +368,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly int _instance;
             private bool _changed;
             public readonly Dictionary<INode, int> Replacements = new();
-            public readonly HashSet<INode> Deleted = new(), DeadCone = new();
+            public readonly HashSet<INode> Deleted = new(), DeadCone = new(), CarryFalse = new();
             public readonly SortedSet<int> RemovedSlots = new();
 
             public Analysis(Graph graph, ClosestEntrySeed seed)
@@ -428,6 +428,38 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
                 throw Unsupported("pointer analysis did not converge");
             }
+            private static bool IsPredicateSlot(int slot) => slot is >= 255 and < 262;
+            private Operand Uncopied(Operand value)
+            {
+                while (value.Type == OperandType.LocalVariable && _graph.Definitions.TryGetValue(value, out INode d) &&
+                       d is Operation { Inst: Instruction.Copy, SourcesCount: 1 } copy) value = copy.GetSource(0);
+                return value;
+            }
+            private Operation Defined(Operand value) =>
+                value.Type == OperandType.LocalVariable && _graph.Definitions.TryGetValue(value, out INode d) ? d as Operation : null;
+            // u32 compare of an AS-derived low word against one of its addends: an address add's carry out
+            private bool IsCarryCompare(Operand value, HashSet<Operand> taint) =>
+                Defined(Uncopied(value)) is { Inst: Instruction.CompareLessU32, SourcesCount: 2 } compare &&
+                (taint.Contains(compare.GetSource(0)) || taint.Contains(compare.GetSource(1)));
+            // a sum of 0/1 carry selects and zeros, as a 64-bit add's high limb takes them
+            private bool IsCarrySum(Operand value, HashSet<Operand> taint, int depth = 0)
+            {
+                value = Uncopied(value);
+                if (value.Type == OperandType.Constant) return value.Value == 0;
+                if (depth > 8 || Defined(value) is not Operation op) return false;
+                if (op.Inst == Instruction.Add && op.SourcesCount == 2)
+                    return IsCarrySum(op.GetSource(0), taint, depth + 1) && IsCarrySum(op.GetSource(1), taint, depth + 1);
+                return op.Inst == Instruction.ConditionalSelect && op.SourcesCount == 3 &&
+                    IsConstant(op.GetSource(1), 1) && IsConstant(op.GetSource(2), 0) && IsCarryCompare(op.GetSource(0), taint);
+            }
+            private bool IsAddressCarry(Operand value, HashSet<Operand> taint)
+            {
+                value = Uncopied(value);
+                if (IsCarryCompare(value, taint)) return true;
+                return Defined(value) is { Inst: Instruction.CompareNotEqual, SourcesCount: 2 } nonzero &&
+                    IsConstant(Uncopied(nonzero.GetSource(1)), 0) && IsCarrySum(nonzero.GetSource(0), taint) &&
+                    taint.Contains(Uncopied(nonzero.GetSource(0)));
+            }
             private Wide? Address(Operation operation) => operation.SourcesCount >= 2 &&
                 _pairs.TryGetValue((_expressions.Get(operation.GetSource(0)), _expressions.Get(operation.GetSource(1))), out Wide value) ? value : null;
 
@@ -470,7 +502,18 @@ namespace Ryujinx.Graphics.Shader.Translation
                     if (node.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory } store &&
                         store.SourcesCount == 3 && taint.Contains(store.GetSource(2)) && TryStateSlot(store, stateMemory, out int slot))
                     {
-                        if (liveSuccessorInputs.Contains(slot)) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
+                        if (liveSuccessorInputs.Contains(slot))
+                        {
+                            // A predicate left holding the carry out of the record address's low word
+                            // (root + 0x180 + 64 * index) is false on the console: an acceleration structure's
+                            // instance records do not cross a 4 GB boundary. A successor that saves and
+                            // restores every predicate (Jamboree's raygen continuation packs P1 into a register)
+                            // reads it, so the store keeps that value rather than the opaque address's.
+                            if (!IsPredicateSlot(slot) || !IsAddressCarry(store.GetSource(2), taint))
+                                throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
+                            Deleted.Add(store); CarryFalse.Add(store);
+                            continue;
+                        }
                         Deleted.Add(store); RemovedSlots.Add(slot);
                     }
                 }
@@ -548,7 +591,13 @@ namespace Ryujinx.Graphics.Shader.Translation
             int matrices = analysis.Replacements.Count - ids;
             foreach (var (block, node) in entry.Nodes)
             {
-                if (analysis.Deleted.Contains(node.Value)) Optimizer.RemoveNode(block, node);
+                if (analysis.CarryFalse.Contains(node.Value))
+                {
+                    Operation old = (Operation)node.Value;
+                    foreach (Operand source in Sources(old)) if (source.Type == OperandType.LocalVariable) source.UseOps.Remove(old);
+                    node.Value = new Operation(Instruction.Store, StorageKind.LocalMemory, null, old.GetSource(0), old.GetSource(1), Const(0));
+                }
+                else if (analysis.Deleted.Contains(node.Value)) Optimizer.RemoveNode(block, node);
                 else if (analysis.Replacements.TryGetValue(node.Value, out int word))
                 {
                     Operation old = (Operation)node.Value;

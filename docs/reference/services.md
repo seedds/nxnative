@@ -2363,6 +2363,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** hooked as "no chat" (`hle_misc.c`): a zero Uid, `GetRoomInfo` fails (with `RES_FAIL`, the chat library's real result not being known), the sharing and virtual camera calls succeed and keep nothing, the camera streaming calls succeed and stream nothing, the next-image requests fail, no audio levels.
 - **The virtual camera's window:** a picture a game renders itself for GameChat to send as the player's camera. Star Fox's virtual-camera path (`main+0xba5405c`–`0xba540a0`) passes `GetVirtualCameraNativeWindowHandle`'s answer to window creation without checking for `0` (a `0` handle sends its window thread into `nn::vi::CreateLayer` and onto the main display), and the host otherwise presents every `NVNwindow` onto the screen. The handle is now the host's off-screen native window (`dm_native_window_offscreen` in `hle_misc.c`): an NVN window on it rotates active textures without pacing, replaces any prior sync ownership cleanly (`nvn_sync_set_acq_fence`), drops its presents without counting them as game frames (`hle_nvn.c`), and finalizes cleanly. `t_pctl` checks the handle and `t_nvn` checks the window. On Star Fox's Avatar Settings screen with no GameChat session (`GetChattingUid` zero), that path is not entered (checked live on the Mac).
 - **Found on:** [Star Fox](../../dm/games/0400E88025B1A000/README.md): 33 `nn::chat` imports.
+- **The local camera's zoom and the members' audio streams:** `CRASH sig=11 addr=0 pc=sdk+0x639208` in `nn::chat::AttachToLocalCameraZoomMagnificationChangedEvent` (SDK 20), at boot from `main+0x237060`. Hooked the same way: the zoom event is bound manual-clear and never signaled, the zoom getter returns what the game last set (1.0 at start), the camera play support applet is not shown, `ReadAudioStream` reads nothing, and stopping a member's audio recording or releasing the audio work buffer succeeds. `t_pctl` checks them. Found on Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0; only 2.4.0 imports `ShowCameraPlaySupport`).
 
 ### The camera through the graphics system
 
@@ -2384,6 +2385,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Cause:** the SDK asks the `am` session at vtable +0x238, and the host never opens that session (`oe::Initialize` is taken over).
 - **Fix:** hooked: no limit; the host's language is `DM_LANG` alone (`hle_oe.c`).
 - **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md).
+
+### Whether TensorRT is supported
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=sdk+0x51882c` (SDK 20), a null call in `nn::oe::IsTensorRtSupported` early in the boot.
+- **Cause:** as for the language selection above, the SDK asks the `am` session the host never opens.
+- **Fix:** hooked: not supported (`hle_oe.c`). The host has no TensorRT runtime, so a game takes its path without it. `t_oe` checks the answer.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0, SDK 20).
 
 ### Application GPU scheduling time
 

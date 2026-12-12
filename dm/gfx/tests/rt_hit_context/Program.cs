@@ -124,6 +124,25 @@ static class Program
         Check(Lower(escaping).RemovedBoundarySlots.SequenceEqual(new[] { 18, 19 }), "proven dead scratch boundary stores disappear");
         Fixture live = new(); var liveRecord = live.Record(); live.Sink(live.Load(live.Plus(liveRecord, 8))); live.Boundary(18, liveRecord.Low);
         Fixture reader = new(); reader.Sink(reader.Imports[18]); Reject(live, "live pointer output", Successors(reader));
+        // P1 (slot 256) left holding the record address's carry, read by a successor that saves every predicate
+        Fixture predicateSaver = new(); predicateSaver.Sink(predicateSaver.Add(Instruction.ConditionalSelect, predicateSaver.Imports[256], Const(2), Const(0)));
+        Fixture carryOut = new(); var carryRecord = carryOut.Record(); carryOut.Sink(carryOut.Load(carryOut.Plus(carryRecord, 8)));
+        Operand carryLow = carryOut.Add(Instruction.Add, carryRecord.Low, Const(0x40));
+        Operand carryBit = carryOut.Add(Instruction.ConditionalSelect, carryOut.Add(Instruction.CompareLessU32, carryLow, carryRecord.Low), Const(1), Const(0));
+        Operand carrySum = carryOut.Add(Instruction.Add, Const(0), carryBit);
+        carryOut.Boundary(256, carryOut.Add(Instruction.Copy, carryOut.Add(Instruction.CompareNotEqual, carrySum, Const(0))));
+        Check(Lower(carryOut, Successors(predicateSaver)).InstanceIdLoads == 1, "a live predicate holding the address carry is accepted");
+        Check(carryOut.Block.Operations.OfType<Operation>().Count(x => x.Inst == Instruction.Store && x.StorageKind == StorageKind.LocalMemory &&
+            x.GetSource(1).Value == 256 && x.GetSource(2).Type == OperandType.Constant && x.GetSource(2).Value == 0) == 1, "the address carry is stored as false");
+        Check(!carryOut.Block.Operations.OfType<Operation>().Any(x => x.Inst == Instruction.CompareLessU32 && x.GetSource(0) == carryLow), "the carry's address cone disappears");
+        Fixture nullCheck = new(); var nullRecord = nullCheck.Record();
+        nullCheck.Boundary(256, nullCheck.Add(Instruction.CompareNotEqual, nullRecord.Low, Const(0)));
+        Reject(nullCheck, "a live predicate that tests the address itself", Successors(predicateSaver));
+        Fixture registerReader = new(); registerReader.Sink(registerReader.Imports[20]);
+        Fixture carryRegister = new(); var registerRecord = carryRegister.Record();
+        Operand registerLow = carryRegister.Add(Instruction.Add, registerRecord.Low, Const(0x40));
+        carryRegister.Boundary(20, carryRegister.Add(Instruction.ConditionalSelect, carryRegister.Add(Instruction.CompareLessU32, registerLow, registerRecord.Low), Const(1), Const(0)));
+        Reject(carryRegister, "an address carry live in a register slot", Successors(registerReader));
         const int FaultMemory = 5;
         Fixture faultExit = new();
         faultExit.Effect(Instruction.Store, StorageKind.LocalMemory, Const(FaultMemory), Const(0), Const(1));

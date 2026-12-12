@@ -172,6 +172,7 @@ class Shape(unittest.TestCase):
             call(0x7c1ff4)
             self.assertEqual(read(8), h/2)
             shift = (h - 1080) / 2
+            slide = (540, 539.4375, 537.96875, 535.890625, 533.5, 531.109375, 529.03125, 527.5625, 527)
             for name, width, rows, y, delta, sy in [
                 ('Pa_HeartGauge_00', 642, 403, 465, shift, 1),
                 ('Pa_HeartGauge_00', 642, 403, 478, shift, 1),
@@ -179,7 +180,8 @@ class Shape(unittest.TestCase):
                 ('A_Align_00', 1500, 70, -477, -shift, 1),
                 ('A_Align_00', 1500, 70, 0, 0, 1),
                 ('N_Footer_00', 30, 40, -540, -shift, 1),
-                ('N_Header_00', 30, 40, 527, shift, 1),
+                *(('N_Header_00', 30, 40, y, shift, 1) for y in (*slide, *reversed(slide))),
+                ('N_Header_00', 30, 60, 527, 0, 1),
                 ('N_Header_00x', 30, 40, 527, 0, 1),
                 ('N_Slide_00', 45, 60, 0, shift, 1),
                 ('N_Slide_01', 45, 60, 0, 0, 1),

@@ -65,9 +65,11 @@ def _anchors():
     rule('Pa_HeartGauge_00', 0x8c, 465, shift(True))
     rule('A_Align_', 0x8c, -477, shift(False))
     rule('N_HeartPos_00', 0x54, 30, shift(True))
+    # The System submenu header slides from y=540 to 527. Match its fixed
+    # height so the edge shift applies throughout the slide in both directions.
+    rule('N_Header_00', 0x54, 40, shift(True))
     # Move the action window's placement area with the grid. Moving the
     # parent too would apply the shift twice and cover the tab bar.
-    rule('N_Header_00', 0x8c, 527, shift(True))
     rule('N_Slide_00', 0x54, 60, shift(True))
     rule('N_DisplayArea_00', 0x54, 936, shift(True))
     rule('W_BaseFB_00', 0x54, 984, background)

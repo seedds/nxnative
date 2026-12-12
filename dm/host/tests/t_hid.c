@@ -640,15 +640,15 @@ static void t_script(void) {
 }
 
 // DM_REC (GitHub issue #313): player 1's physical input written as DM_KEYS steps, read back by the DM_KEYS parser and played on the scripted path at the game's reads (keys_sync);
-// the game's view of every frame (buttons with their press latch, the shake, sticks, the touchscreen) is the same in the recording and the replay, to the recorder's stick and touch
-// steps, also for input that arrived after a frame's read
+// the game's view of every frame (buttons with their press latch, the shake, sticks, the touchscreen) is the same in the recording and the replay, sticks exactly and the touch
+// to the recorder's touch steps, also for input that arrived after a frame's read
 typedef struct { uint64_t btn; int32_t q[4]; int touch; int32_t tx, ty; } frame_view;
 enum { REC_FRAMES = 64, REC_END = 62 };
 static frame_view rec_live[REC_FRAMES], rec_replay[REC_FRAMES];
 static frame_view game_reads(void) {   // what the game reads in this frame (and consumes: the press latches, a new touch)
     NpadState s; fill(&s, 0, STYLE_FULLKEY);
     frame_view v = {(s.buttons & 0xffff) | ((atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE)};
-    int32_t a[4] = {s.lx, s.ly, s.rx, s.ry}; for (int i = 0; i < 4; i++) v.q[i] = (int32_t)lrint(a[i] * 100.0 / DM_STICK_MAX);
+    v.q[0] = s.lx; v.q[1] = s.ly; v.q[2] = s.rx; v.q[3] = s.ry;
     if ((v.touch = touch_down || touch_new)) { v.tx = (int32_t)lrintf(touch_x * 1000); v.ty = (int32_t)lrintf(touch_y * 1000); }
     touch_new = 0;
     return v;
@@ -664,7 +664,7 @@ static void t_rec(void) {
     CHECK(rec_open(path), "DM_REC opens its file");
     live_to(10); dm_input_set(DM_BTN_A, 0, 0, 0, 0);                         // the keyboard's A
     live_to(12); dm_pad_set(0, 16384, -8192, 0, 0);                          // the controller's left stick half right, a quarter down
-    live_to(13); dm_pad_set(0, 16400, -8200, 0, 0);                          // drift within a step: no new step
+    live_to(13); dm_pad_set(0, 16400, -8200, 0, 0);                          // a small move: a new step, the game read the new value
     live_to(15); dm_input_set(0, 0, 0, 0, 0);
     live_to(20); dm_pad_set(0, 0, 0, 0, 0);
     live_to(22); dm_input_set(DM_BTN_B, 0, 0, 0, 0); dm_input_set(0, 0, 0, 0, 0);   // B tapped between two reads: the latch hands it to frame 22's read, recorded there
@@ -673,6 +673,8 @@ static void t_rec(void) {
     live_to(31); dm_touch_set(&(dm_touch){0, .3f, .75f}, 1);
     live_to(32); dm_touch_set(&(dm_touch){0, .302f, .75f}, 1);               // moved within a step
     live_to(33); dm_touch_set(NULL, 0);
+    live_to(35); dm_pad_set(0, 40, -3, 0, 0);                                // a deflection far below a hundredth of full tilt: recorded and replayed as it is
+    live_to(37); dm_pad_set(0, 0, 0, 0, 0);
     live_to(40); dm_input_set(DM_BTN_ZR | DM_BTN_SHAKE, 0, 0, 0, 0);
     live_to(41); script_set(DM_BTN_X, 0, 0, 0, 0); dm_touch_script(&(dm_touch){0, .5f, .5f}, 1);   // scripted input (DM_KEYS, DM_CTL) is never recorded
                  game_reads(); script_set(0, 0, 0, 0, 0); dm_touch_script(NULL, 0);
@@ -685,18 +687,32 @@ static void t_rec(void) {
     dm_input_set(0, 0, 0, 0, 0); game_reads();
 
     char text[1024] = {0}; FILE *f = fopen(path, "r"); size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0; if (f) fclose(f); text[n] = 0; unlink(path);
-    const char *want = "f10:A~f2,\nf12:A+L0.50/-0.25~f3,\nf15:L0.50/-0.25~f5,\nf22:B~f1,\nf30:T0.250x0.750~f1,\nf31:T0.300x0.750~f2,\nf40:ZR+Shake~f5,\nf51:X~f4,\nf60:Y~f2,\n";
+    const char *want = "f10:A~f2,\nf12:A+L0.500015/-0.250008~f1,\nf13:A+L0.500504/-0.250252~f2,\nf15:L0.500504/-0.250252~f5,\nf22:B~f1,\nf30:T0.250x0.750~f1,\nf31:T0.300x0.750~f2,\nf35:L0.001221/-0.000092~f2,\nf40:ZR+Shake~f5,\nf51:X~f4,\nf60:Y~f2,\n";
     CHECK(!strcmp(text, want), "DM_REC writes the expected DM_KEYS steps");
     if (strcmp(text, want)) fprintf(stderr, "recorded:\n%s", text);
 
     keys_parse(text);
-    CHECK(g_nsteps == 9, "the DM_KEYS parser reads every recorded step");
-    if (g_nsteps == 9) {
-        CHECK(g_steps[1].frame && g_steps[1].at == 12 && g_steps[1].fhold && g_steps[1].hold == 3 && g_steps[1].btn == DM_BTN_A && g_steps[1].lx == 16384 && g_steps[1].ly == -8192,
+    CHECK(g_nsteps == 11, "the DM_KEYS parser reads every recorded step");
+    if (g_nsteps == 11) {
+        CHECK(g_steps[1].frame && g_steps[1].at == 12 && g_steps[1].fhold && g_steps[1].hold == 1 && g_steps[1].btn == DM_BTN_A && g_steps[1].lx == 16384 && g_steps[1].ly == -8192,
               "a recorded step reads back as its frame, frame hold, buttons and stick");
-        CHECK(g_steps[4].tap && g_steps[4].tx == .25f && g_steps[4].ty == .75f && g_steps[6].btn == (DM_BTN_ZR | DM_BTN_SHAKE), "touches and the shake read back");
+        CHECK(g_steps[2].lx == 16400 && g_steps[2].ly == -8200, "a small stick move reads back to the same axis values");
+        CHECK(g_steps[5].tap && g_steps[5].tx == .25f && g_steps[5].ty == .75f && g_steps[8].btn == (DM_BTN_ZR | DM_BTN_SHAKE), "touches and the shake read back");
+        CHECK(g_steps[7].lx == 40 && g_steps[7].ly == -3, "a deflection far below a hundredth of full tilt reads back exactly");
     }
     CHECK(keys_framed(), "a recording is all frame steps held in frames: it is played at the game's reads");
+    {   // every axis value, written as the recorder writes it, reads back as the same value (the left stick's x and y, the right stick's y)
+        int wrong = 0, first = 0; char keys[160], line[200];
+        for (int32_t v = -DM_STICK_MAX; v <= DM_STICK_MAX; v++) {
+            if (!v) continue;
+            rec_state rs = {0}; rs.q[0] = v; rs.q[1] = -v; rs.q[3] = v; rec_keys(&rs, keys, sizeof keys);
+            snprintf(line, sizeof line, "f1:%s~f1,", keys); g_nsteps = 0; keys_parse(line);
+            if (g_nsteps != 1 || g_steps[0].lx != v || g_steps[0].ly != -v || g_steps[0].rx || g_steps[0].ry != v) { if (!wrong++) first = v; }
+        }
+        CHECK(!wrong, "every stick value the recorder writes reads back exactly");
+        if (wrong) fprintf(stderr, "%d stick values read back differently, the first %d\n", wrong, first);
+        g_nsteps = 0; keys_parse(text);
+    }
     touch_downs = 0; g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1);
     for (test_frame = 0; test_frame <= REC_END; test_frame++) rec_replay[test_frame] = game_reads();
     CHECK(touch_downs == 1, "a recorded drag replays as one finger that moves, not as taps");
@@ -704,7 +720,7 @@ static void t_rec(void) {
     int bad = -1;
     for (int i = 0; i < REC_END && bad < 0; i++) {
         const frame_view *a = &rec_live[i], *b = &rec_replay[i]; int same = a->btn == b->btn && a->touch == b->touch;
-        for (int k = 0; k < 4; k++) same &= abs(a->q[k] - b->q[k]) < REC_STICK_STEP;
+        for (int k = 0; k < 4; k++) same &= a->q[k] == b->q[k];
         if (a->touch) same &= abs(a->tx - b->tx) < REC_TOUCH_STEP && abs(a->ty - b->ty) < REC_TOUCH_STEP;
         if (!same) bad = i;
     }

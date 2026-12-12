@@ -144,6 +144,8 @@ static void check_offline_hooks(void) {
         CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
         CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
         CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
+        CHECK(h_ldn_WcRestrict(0) == RES_OK && h_ldn_WcRestrict(1) == RES_OK,
+              "SetWirelessControllerRestriction succeeds without an ldn service (Super Smash Bros. Ultimate calls it entering Local Wireless)");
         h_ldn_Fini();
     }
     CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");

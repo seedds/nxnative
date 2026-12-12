@@ -2385,6 +2385,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** hooked: no limit; the host's language is `DM_LANG` alone (`hle_oe.c`).
 - **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md).
 
+### Whether TensorRT is supported
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=sdk+0x51882c` (SDK 20), a null call in `nn::oe::IsTensorRtSupported` early in the boot.
+- **Cause:** as for the language selection above, the SDK asks the `am` session the host never opens.
+- **Fix:** hooked: not supported (`hle_oe.c`). The host has no TensorRT runtime, so a game takes its path without it. `t_oe` checks the answer.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition (`0400965017338001`, 2.3.0 and 2.4.0, SDK 20).
+
 ### Application GPU scheduling time
 
 - **Symptom:** a null read in `nn::os::SdkMutexType::Lock`, at `sdk+0x151fb0`, called from `nn::gs::sdk::QueryApplicationGpuTimeSpan` after the first rendered frame.

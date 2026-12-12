@@ -48,7 +48,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(OTHERS['movie draw']['size'], 0x158)
         sites, capabilities = record_hooks(FUNCTIONS)
         self.assertEqual(sites[FUNCTIONS['movie draw'] + 0x64], '69a241a9')
-        self.assertEqual(len(sites), 23)   # frame step, DRS, two render-scale hooks, and 19 aspect hooks
+        self.assertEqual(len(sites), 25)   # frame step, DRS, two render-scale hooks, 19 aspect hooks and the credits clip (2)
         self.assertEqual(capabilities, {'DYNAMIC_RESOLUTION', 'FRAME_STEP_120', 'SCREEN_ASPECT'})
 
     def test_any_missing_aspect_match_leaves_all_aspect_hooks_out(self):

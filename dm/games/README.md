@@ -415,6 +415,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Resident Evil Requiem](0400A58024718000/README.md) | `0400A58024718000` | v0 (NUP, Mac opening tested) | 20.5.15 (Ounce) | RE Engine, Havok, Wwise | NVN2 | — |
 | [Réussir : Code de la route](0100EA300DE6E000/README.md) | `0100EA300DE6E000` | 1.0.1 | 7.3.2 | Unity 2018.3.9f1 IL2CPP, FMOD | NVN | — |
 | [Return of the Obra Dinn](010032E00E6E2000/README.md) | `010032E00E6E2000` | 1.0.1 | 8.2.0 | Unity 2017.4.28f1 IL2CPP | NVN | — |
+| [Return to Monkey Island](010021101831E000/README.md) | `010021101831E000` | 1.1.1a (Mac opening verified) | 14.3.0 | Terrible Toybox's engine (Zipline), FMOD | Vulkan | — |
 | [Rhythm Heaven Groove](0100D9F01D474000/README.md) | `0100D9F01D474000` | 1.0.0 (base) | 21.4.0 | Nintendo's own 2D engine | NVN | — |
 | [Ring Fit Adventure](01002FF008C24000/README.md) | `01002FF008C24000` | 1.2.0 (Mac boot only) | 9.3.0 | Nintendo's sead / agl / gsys | NVN | — |
 | [Risk of Rain](0100AAA00ACBE000/README.md) | `0100AAA00ACBE000` | 1.0.3 | 4.5.0 | — | NVN | — |

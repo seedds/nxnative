@@ -1,0 +1,24 @@
+# Return to Monkey Island 1.1.1a (Switch), Terrible Toybox's engine (Zipline) on Vulkan 1.2, FMOD, SDK 14.3.0.
+# Format: see dm/games/README.md
+
+title_id	010021101831E000
+program_id	010021101831E000
+name	Return to Monkey Island
+ipa	ReturnToMonkeyIsland.ipa
+app_category	public.app-category.adventure-games
+
+build	v458752	1.1.1a	main=c4bbbd8b4a7480d6dfb119e59d51905d	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v458752
+shader_versions	v458752
+
+# The host answers the Vulkan loader. The Switch OpenGL and Vulkan drivers (subsdk0, subsdk1) stay unloaded.
+modules	main sdk
+romfs_marker	Weird.ggpack7b
+zip_store	.ggpack1a:.ggpack5a:.ggpack5b:.ggpack7a:.ggpack7b:.ggpack7c:.ggpack7d:.ggpack7e:.ggpack7f:.ggpack7g:.ggpack7h:.metallib
+
+# The NPDM declares no system resource. The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

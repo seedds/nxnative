@@ -1586,3 +1586,23 @@ HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless: disconnects s
 HLE_FORCE("_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", "local wireless: network config of active room", Result, h_ldn_NetCfg, void *o) {
     return ldn_get_netcfg(&g_ldn, o);
 }
+
+// Experimental HLE for nn::ldn::SetWirelessControllerRestriction.
+// Prevents a null service dereference observed in Super Smash Bros. Ultimate.
+// The wireless controller restriction is not applied to host controllers.
+HLE_FORCE(
+    "_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
+    "local wireless: experimental controller restriction handling without the console service",
+    Result,
+    h_ldn_WirelessControllerRestriction,
+    int restriction
+) {
+    if (!dm_net_lan_isolated())
+        return RES_FAIL;
+
+    if (restriction != 0 && restriction != 1)
+        return LDN_RES_INVALID_ARG;
+
+    LOG("ldn: wireless controller restriction %d (experimental)", restriction);
+    return RES_OK;
+}

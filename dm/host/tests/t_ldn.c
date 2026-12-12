@@ -128,9 +128,26 @@ static void check_offline_hooks(void) {
         "_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE",
         "_ZN2nn3ldn6RejectENS0_11Ipv4AddressE",
         "_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE",
+"_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) (void)hook(names[i]);
 
+    // Wireless controller restriction is handled without the Switch wireless service.
+    g_test_mode = DM_NET_LAN;
+    CHECK(h_ldn_WirelessControllerRestriction(0) == RES_OK,
+          "wireless controller restriction 0");
+    CHECK(h_ldn_WirelessControllerRestriction(1) == RES_OK,
+          "wireless controller restriction 1");
+    CHECK(h_ldn_WirelessControllerRestriction(2) == LDN_RES_INVALID_ARG,
+          "invalid wireless controller restriction");
+
+    g_test_mode = DM_NET_OFF;
+    CHECK(h_ldn_WirelessControllerRestriction(0) == RES_FAIL,
+          "wireless controller restriction offline");
+
+    g_test_mode = DM_NET_ONLINE;
+    CHECK(h_ldn_WirelessControllerRestriction(0) == RES_FAIL,
+          "wireless controller restriction online");
     const dm_net_mode_t non_lan[] = {DM_NET_OFF, DM_NET_ONLINE};
     for (size_t i = 0; i < 2; i++) {
         g_test_mode = non_lan[i];

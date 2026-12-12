@@ -42,6 +42,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
+| `build` → `game` | render size 1920x1200 (render height and width, swap chain, the 3D targets' size table and its lookup) | rendering | gap | checked: 1.8.0 (v524288) main: the 13 rows' original bytes read from the unpatched main, and on the Mac, 2026-12-12, in the first level: 105 targets of 1920x1200 in a pass dump (960x600, 480x300 and 240x150 below them), menu and HUD over the whole frame, frame p50 16.66 ms with the 60 fps limits lifted, no [RED] line | 1 | [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md) | the game's own size constants in its code and one table in its data; a stub that sizes them by the host's render scale (DM_RENDER_SCALE, as Hades II's does) would let the player choose and could be found by function match on the game's updates: not written, because it could not be run where this change was prepared |
 | `build` → `game` | render thread minimum frame time 0.022 s → 0.008 s (a 45 fps limit beside sys_maxfps) | frame rate | gap | checked: 1.8.0 (v524288) main on the Mac, 2026-12-12: with sys_maxfps raised to 60 by a local config overlay the first level held 60 fps (frame p50 16.67 ms); the stock configs keep 30 fps | 1 | [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md) | the engine's own render-thread limiter constant, set in a constructor; a function-matched rule could carry it over the game's updates |
 | `build` → `game` | task ring push and pop barriers | race | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | a data race in the game's own task ring |
 | `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
@@ -79,7 +80,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Crysis Remastered](#crysis-remastered) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
+| [Crysis Remastered](#crysis-remastered) | 15 | 0 | 0 | 0 | 0 | `build` → `game` ×2 |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
@@ -376,10 +377,24 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md), `0100E66010ADE000`, [patches.py](../../dm/games/0100E66010ADE000/patches.py).
 
 - **`build` → `game`**, frame rate, gap, checked: 1.8.0 (v524288) main on the Mac, 2026-12-12: with sys_maxfps raised to 60 by a local config overlay the first level held 60 fps (frame p50 16.67 ms); the stock configs keep 30 fps: render thread minimum frame time 0.022 s → 0.008 s (a 45 fps limit beside sys_maxfps). The engine's own render-thread limiter constant, set in a constructor; a function-matched rule could carry it over the game's updates
+- **`build` → `game`**, rendering, gap, checked: 1.8.0 (v524288) main: the 13 rows' original bytes read from the unpatched main, and on the Mac, 2026-12-12, in the first level: 105 targets of 1920x1200 in a pass dump (960x600, 480x300 and 240x150 below them), menu and HUD over the whole frame, frame p50 16.66 ms with the 60 fps limits lifted, no [RED] line: render size 1920x1200 (render height and width, swap chain, the 3D targets' size table and its lookup). The game's own size constants in its code and one table in its data; a stub that sizes them by the host's render scale (DM_RENDER_SCALE, as Hades II's does) would let the player choose and could be found by function match on the game's updates: not written, because it could not be run where this change was prepared
 
 - **1.8.0 `main`** `45ce2b66…` ([patches.py:7](../../dm/games/0100E66010ADE000/patches.py#L7))
   - cut `+0x2847f48`: render thread minimum frame time 0.022 s → 0.008 s (mov w8, low half)
   - cut `+0x2847f4c`: render thread minimum frame time 0.022 s → 0.008 s (movk w8, high half)
+  - cut `+0x2844298`: render height at start: 900 → 1200 (mov w8)
+  - cut `+0x28442a0`: render height at start: 720 → 1200 (mov w9)
+  - cut `+0x2835d54`: render height on a mode change: 720 → 1200 (mov w8)
+  - cut `+0x2835d58`: render height on a mode change: 900 → 1200 (mov w9)
+  - cut `+0x283b080`: render width for a height other than 720: 1440 → 1920 (mov w8)
+  - cut `+0x2849540`: swap chain width 1440 → 1920 (mov w20)
+  - cut `+0x2849544`: swap chain height 900 → 1200 (mov w23)
+  - cut `+0x2849a3c`: swap chain width 1440 → 1920 (mov w1)
+  - cut `+0x2849a40`: swap chain height 900 → 1200 (mov w2)
+  - cut `+0x2849c00`: swap chain width 1440 → 1920 (mov w1)
+  - cut `+0x2849c04`: swap chain height 900 → 1200 (mov w2)
+  - cut `+0x2d33878`: size table entry 0: 1440x900 → 1920x1200 (data)
+  - cut `+0x283b284`: size table lookup: height 1200, not 900, selects entry 0 (cmp w10)
 
 ### Cyberpunk 2077
 

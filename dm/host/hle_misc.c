@@ -331,3 +331,14 @@ HLE_FORCE("_ZN2nn4chat28RequestNextRemoteCameraImageEPNS_2gs16NativeSyncHandleEP
           Result, h_chat_RemoteNext, void *sync, void *type, int i, void *sync2, const void *id) { (void)sync; (void)type; (void)i; (void)sync2; (void)id; return RES_FAIL; }
 HLE_FORCE("_ZN2nn4chat46BeginFullScreenWithLocalCameraAvailableSectionEb", "GameChat full-screen section begun: no chat to tell", Result, h_chat_FullBegin, unsigned on) { (void)on; return RES_OK; }
 HLE_FORCE("_ZN2nn4chat44EndFullScreenWithLocalCameraAvailableSectionEv", "GameChat full-screen section ended", void, h_chat_FullEnd, void) {}
+// Super Mario Party Jamboree's Switch 2 program binds the zoom event at boot (sdk+0x639208 read the null service object, from main+0x237060)
+static _Atomic float g_chat_zoom = 1.0f;
+HLE_FORCE("_ZN2nn4chat48AttachToLocalCameraZoomMagnificationChangedEventEPNS_2os11SystemEventE", "GameChat local camera zoom event: bound, never signaled (no camera)", Result, h_chat_ZoomEvent,
+          void *ev) { hle_bind_system_event(ev, 0); return RES_OK; }
+HLE_FORCE("_ZN2nn4chat31GetLocalCameraZoomMagnificationEv", "GameChat local camera zoom: what the game last set (1.0 at start)", float, h_chat_GetZoom, void) { return g_chat_zoom; }
+HLE_FORCE("_ZN2nn4chat31SetLocalCameraZoomMagnificationEf", "GameChat local camera zoom: kept for the getter (no camera)", Result, h_chat_SetZoom, float z) { g_chat_zoom = z; return RES_OK; }
+HLE_FORCE("_ZN2nn4chat21ShowCameraPlaySupportENS0_25CameraImageProcessingModeEb", "GameChat camera play support applet: not shown", Result, h_chat_ShowPlay, int mode, unsigned b) { (void)mode; (void)b; return RES_OK; }
+HLE_FORCE("_ZN2nn4chat15ReadAudioStreamEPmPvmRKNS_7account23NetworkServiceAccountIdE", "GameChat member audio stream: no members, nothing read", Result, h_chat_ReadAudio,
+          size_t *out, void *buf, size_t n, const void *id) { (void)buf; (void)n; (void)id; if (out) *out = 0; return RES_OK; }
+HLE_FORCE("_ZN2nn4chat24StopAudioStreamRecordingERKNS_7account23NetworkServiceAccountIdE", "GameChat member audio recording stopped (no members)", Result, h_chat_StopAudio, const void *id) { (void)id; return RES_OK; }
+HLE_FORCE("_ZN2nn4chat28DestroyAudioStreamWorkBufferEv", "GameChat audio stream work buffer: none to release", void, h_chat_AudioBufEnd, void) {}

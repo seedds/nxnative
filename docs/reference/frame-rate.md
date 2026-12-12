@@ -648,7 +648,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Symptom:** The game holds at 15 fps on the Mac with a 60 Hz present tick, NVN interval 4 and GPU work well under 33 ms.
 - **Cause:** The game pairs NVN interval N with `vi::SetLayerExtendedSwapInterval(layer, N, 120)`. VI treated every extended interval as a VRR request. With VRR off the host paced four 60 Hz ticks instead of four 120 Hz ticks.
 - **Fix:** Keep the fixed layer request independently of the variable rate. When the numerator matches the NVN interval and represents whole 60 Hz ticks, convert it for the pacer and display link. Keep the original NVN interval for readback. Clear the fixed request on replacement, explicit clear or layer destruction. The tests in `t_vi_history` and `t_nvn` cover the state changes, ordinary and mismatched intervals, and the periods for 4/120 and 2/120.
-- **Found on:** FINAL FANTASY VII REMAKE INTERGRADE 1.0.1 on Switch 2, with a 4/120 second interval.
+- **Found on:** [FINAL FANTASY VII REMAKE INTERGRADE](../../dm/games/040093D0233B0000/README.md#frame-rate) 1.0.1 on Switch 2, with a 4/120 second interval.
 
 ### One frame per tick of a 120 Hz display link
 

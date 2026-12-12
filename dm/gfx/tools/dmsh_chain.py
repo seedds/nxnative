@@ -11,7 +11,7 @@
 #       dmsh_chain.py --inputs            print the digest of the current game profile's inputs (DM_GAME), as b-<V>/inputs.tsv records it
 #       dmsh_chain.py --xlate-source-sha  print the digest of dmsh_xlate's own sources and vendored Ryujinx inputs (stamped into dmsh_xlate by native_tools.sh)
 #       (checking the tools against dmsh_chain.lock, and rewriting it, is tool_lock.py's: the checks decide no output, so they are outside V and the shaders' cache keys)
-# Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default 1 / 1), DMSH_SCONST (dmsh_wide.constant_reads, default fp; non-default options yield a different V, which the host will not load)
+# Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default 1 / 1), DMSH_SCONST (dmsh_wide.constant_reads, default fp), DMSH_NO_R2 (1: no goto-flag specialization; non-default options yield a different V, which the host will not load)
 from typing import Any
 import gzip, os, sys, ast, hashlib
 from pathlib import Path
@@ -83,8 +83,9 @@ SPIRV_CROSS = os.environ.get('SPIRV_CROSS', os.path.join(HERE, 'spirv_cross_bin/
 def storage_constant_mode():
     return os.environ.get('DMSH_SCONST', 'fp')
 
-def options():
-    return 'debug=%s reduced=%s sconst=%s' % (os.environ.get('XLATE_DEBUG', '1') != '0', os.environ.get('XLATE_REDUCED', '1') == '1', storage_constant_mode())
+def options():   # DMSH_NO_R2=1: the translator skips goto-flag specialization (TranslationFlags.NoGotoFlagSpecialization), a rollback switch; named only when set
+    return 'debug=%s reduced=%s sconst=%s' % (os.environ.get('XLATE_DEBUG', '1') != '0', os.environ.get('XLATE_REDUCED', '1') == '1', storage_constant_mode()) + (
+        ' r2=off' if os.environ.get('DMSH_NO_R2') == '1' else '')
 
 def version():
     h = hashlib.sha256()

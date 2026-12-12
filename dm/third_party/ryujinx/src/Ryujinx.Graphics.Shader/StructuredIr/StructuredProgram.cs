@@ -18,7 +18,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             ShaderDefinitions definitions,
             ResourceManager resourceManager,
             TargetLanguage targetLanguage,
-            bool debugMode)
+            bool debugMode,
+            bool gotoFlagSpecialization = true)
         {
             StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode);
 
@@ -77,6 +78,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
                 // nxnative: SPIR-V has no else-if construct; keep nested Else { If } blocks instead of flattening to ElseIf for GLSL syntax.
                 AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv);
+
+                if (gotoFlagSpecialization)
+                {
+                    GotoFlagSpecialization.Apply(context);
+                }
 
                 context.LeaveFunction();
             }

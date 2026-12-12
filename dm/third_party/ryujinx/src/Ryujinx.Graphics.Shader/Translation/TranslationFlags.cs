@@ -30,5 +30,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // Offline Metal: hoist constant storage-buffer stores made only by a compute dispatch's first invocation out of the shader IR so the host writes them
         // before the dispatch (Apple GPUs start workgroups in arbitrary order). Runs on StructuredIr before SPIR-V emission and storage-bounds lowering
         MetalFirstStore = 1 << 8,
+        // nxnative (T-179): skip GotoFlagSpecialization (StructuredIr), the rollback switch for that pass; dmsh_xlate sets it from DMSH_NO_R2=1, which
+        // dmsh_chain.options() puts in the chain version, so libraries built with and without it never share a cache key or a stamp
+        NoGotoFlagSpecialization = 1 << 9,
     }
 }

@@ -62,12 +62,17 @@ def gzip_bytes(data):
     return gzip.compress(data, compresslevel=6, mtime=0)
 
 
+def read_rows(text):
+    """game.tsv's rows as trimmed (column, ...), blank lines and # comments out: the format's one reading rule."""
+    return [tuple(c.strip() for c in line.split('\t'))
+            for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+
+
 class Game:
     def __init__(self, d):
         self.dir = Path(d).resolve(); self.id = self.dir.name; self.rows = []
-        for line in (self.dir / 'game.tsv').read_text(encoding='utf-8').splitlines():
-            if not line.strip() or line.lstrip().startswith('#'): continue
-            c = line.split('\t'); self.rows.append((c[0].strip(), [v.strip() for v in c[1:]]))
+        for r in read_rows((self.dir / 'game.tsv').read_text(encoding='utf-8')):
+            self.rows.append((r[0], list(r[1:])))   # (key, [values])
 
     def values(self, key):   # every row of this key (keys such as build repeat)
         return [v for k, v in self.rows if k == key]

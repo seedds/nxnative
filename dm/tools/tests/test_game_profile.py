@@ -251,5 +251,24 @@ class SnowdropPools(unittest.TestCase):
             self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text, gid)
 
 
+class ReadRows(unittest.TestCase):
+    """game.py owns game.tsv's reading rule (trimmed columns, blank lines and # comments out) so a tool that writes a profile reads it back the same way"""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import game
+        self.game = game
+
+    def test_trimmed_and_skipped(self):
+        self.assertEqual(self.game.read_rows('name\tTest \n\nbuild\t1.0.0\tv1  \n'), [('name', 'Test'), ('build', '1.0.0', 'v1')])
+        self.assertEqual(self.game.read_rows('# a header\n\t# indented comment\nmodules\tmain\nonly_key\n'), [('modules', 'main'), ('only_key',)])
+
+    def test_a_profile_reads_the_same_way(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir(); (Path(d, ID) / 'game.tsv').write_text(TSV + 'name\t Spaced \n', encoding='utf-8')
+            rows = self.game.Game(Path(d, ID)).rows
+            self.assertIn(('name', ['Spaced']), rows)   # Game.rows is read_rows' rows split at the key
+
+
 if __name__ == '__main__':
     unittest.main()

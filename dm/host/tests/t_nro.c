@@ -200,7 +200,7 @@ static void grass_distance(void) {
     const struct { const char *v; float k; } cases[] = {{"2", -0.5f}, {"1.5", 1.0f / 1.5f - 1.0f}, {"1", 0.0f}, {"3", 0.0f}, {"0.5", 0.0f}, {"x", 0.0f}, {"2x", 0.0f}};
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         setenv("DM_GRASS_DISTANCE", cases[i].v, 1); dm_fps_state_apply();
-        float k = page_f(page, 0x44); assert(memcmp(&k, &cases[i].k, 4) == 0);
+        assert(page_f(page, 0x44) == cases[i].k);
         uint32_t dyn; memcpy(&dyn, page + 0x40, 4); assert(dyn == 0);   // Dynamic resolution's field beside it
         assert(!memcmp(page + 0x48, keep48, 4));
     }

@@ -1022,6 +1022,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `dm/gfx/tests/test_dmsh_rt_compile.py` (`test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested`).
 - **Found on:** [Persona 3 Reload](../../dm/games/040091C0232EE000/README.md#found-on-this-game) (issue #3960) and [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
+### A closest-hit shader that hands on its acceleration structure address carry
+
+- **Symptom:** the full shader build logs `[RED] RT library skipped: …` or, building `rt_library` alone, `[RED] rt_library: InvalidOperationException: Unsupported native current-hit access: AS-derived boundary slot 256 is live in a successor`; at run time the game aborts on `FATAL [RED] shader-group handle requires an initialized RT program and output` after `the universal rt_library_b library did not load`.
+- **Cause:** the closest-hit entry adds an offset to the acceleration structure's 64-bit root address and leaves the add's carry in `P1` (boundary slot 256: `NativeFunctionState` maps `P0..P6` to slots 255–261). A ray-generation successor reads `P1` as an input, but only stores it back to its own boundary slot and packs it into a `P2R` word whose bit for `P1` it never tests. `RayTracingHitContext.Lower` removes the AS address cone from the closest-hit entry and refused any removed slot a successor reads.
+- **Fix:** general, in the translator (`RayTracingHitContext.cs`, chain bumped). A removed boundary slot that is a predicate and whose stored value is exactly the carry compare of an add on the AS root is written as false instead: an acceleration structure is aligned, so the add never carries on the console. Any other AS-derived value a successor reads (a register slot, a predicate that is not that carry) is still refused with the same message.
+- **Check:** `dm/gfx/tests/rt_hit_context` (`dotnet run -c Release`; 57 checks, three new: the carry accepted and written as false, a non-carry predicate refused, the carry in a register slot refused). The change only reaches modules that failed before, so other games' shader output is unchanged.
+- **Found on:** Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV (`0400965017338001`): the `libbexgfx` visibility-buffer and multi-bounce modules in the add-on's `libbex~libbexgfx~libexgfx_resident.ounce.bea`.
+
 ### Unreal Engine 5.6 IoStore shader libraries
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`, the split's log ending in `shaders: 0`, and no `UE shader decode` step, on a game whose container holds shader libraries and whose pak names `GlobalShaderCache-`: from 2026-11-04 until [issue #1277](https://github.com/seedds/nxnative/issues/1277) was fixed, such a pak counted as inline.

@@ -38,6 +38,24 @@ static void *import(const char *name) {
     return fn;
 }
 
+static void test_rg16_upload(void) {
+    assert(!S.unpack_swap);
+    int cv;
+    int format = fmt_pick(GL_RG16, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
+    assert(format == F_RG16 && cv == CV_COPY && g_fmt[format].pf == MTLPixelFormatRG16Unorm);
+    size_t pitch;
+    uint8_t rgba[] = {0xff, 0x80, 0x11, 0x33, 0x40, 0x00, 0xff, 0xff};
+    uint16_t expected[] = {0xffff, 0x8080, 0x4040, 0};
+    void *data = pixels_convert(rgba, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, format, cv, &pitch);
+    assert(pitch == sizeof expected && !memcmp(data, expected, pitch));
+    free(data);
+
+    uint16_t rg[] = {0xf123, 0x4401, 0xcafe, 0x00fe};
+    data = pixels_convert(rg, 2, 1, GL_RG, GL_UNSIGNED_SHORT, format, cv, &pitch);
+    assert(pitch == sizeof rg && !memcmp(data, rg, pitch));
+    free(data);
+}
+
 // ---------- Vertex arrays: GL 4.3's separate format and binding (glVertexAttribFormat / glVertexAttribBinding / glBindVertexBuffer, Fire Emblem: Shadow
 // Dragon), glVertexAttribPointer and glVertexAttribDivisor as GL's shorthand for them, and a binding's literal stride 0 ----------
 static void (*gen_vao)(GLsizei, GLuint *), (*bind_vao)(GLuint), (*gen_buf)(GLsizei, GLuint *), (*bind_buf)(GLenum, GLuint), (*del_buf)(GLsizei, const GLuint *);
@@ -810,6 +828,14 @@ static void test_egl_configs_dsa_pbo_and_state(void) {
     // Depth range clamping, glIsEnabled, glGetBooleanv and glMaxShaderCompilerThreadsARB.
     void (*depth_range)(GLdouble, GLdouble) = import("glDepthRange");
     void (*depth_rangef)(GLfloat, GLfloat) = import("glDepthRangef");
+    // Nintendo's GLEW only looks up glDepthRangef once its extension is advertised.
+    assert(strstr(h_glGetString(GL_EXTENSIONS), " GL_ARB_ES2_compatibility "));
+    assert(h_eglGetProcAddress("glDepthRangef") == (void *)depth_rangef);
+    GLint draw_buffer = -1;
+    h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_BACK);
+    h_glDrawBuffer(0); h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == 0);
+    h_glDrawBuffer(GL_FRONT); h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_FRONT);
+    h_glDrawBuffer(GL_BACK);
     uint32_t (*is_enabled)(GLenum) = import("glIsEnabled");
     void (*get_bool)(GLenum, uint8_t *) = import("glGetBooleanv");
     void (*max_threads)(GLuint) = import("glMaxShaderCompilerThreadsARB");
@@ -939,7 +965,14 @@ static void test_egl_client_api(void) {
     get_integer(GL_MAJOR_VERSION, &n); assert(n == major);
     get_integer(GL_MINOR_VERSION, &n); assert(n == minor);
     get_integer(GL_MAX_TEXTURE_SIZE, &n); assert(n >= 2048);
-    get_integer(0x8dfa, &n); assert(n == 1);   // GL_SHADER_COMPILER
+    get_integer(GL_SHADER_COMPILER, &n); assert(n == 1);
+    get_integer(GL_NUM_SHADER_BINARY_FORMATS, &n); assert(n == 0);
+    n = -1;
+    get_integer(GL_SHADER_BINARY_FORMATS, &n); assert(n == -1);
+    void (*shader_binary)(GLsizei, const GLuint *, GLenum, const void *, GLsizei) = import("glShaderBinary");
+    assert(h_eglGetProcAddress("glShaderBinary") == (void *)shader_binary);
+    shader_binary(0, NULL, 0, NULL, 0);
+    assert(h_glGetError() == GL_INVALID_ENUM);
     assert(!strcmp(get_string(GL_SHADING_LANGUAGE_VERSION), "OpenGL ES GLSL ES 3.00"));
     GLuint fbo;
     uint32_t (*is_framebuffer)(GLuint) = import("glIsFramebuffer");
@@ -2335,6 +2368,8 @@ static void test_multiple_draw_buffers(void) {
     const GLenum reverse[] = {GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0};
     const GLfloat red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1};
     h_glDrawBuffers(2, reverse);
+    GLint draw_buffer = -1;
+    h_glGetIntegerv(0x0c01, &draw_buffer); assert(draw_buffer == GL_COLOR_ATTACHMENT0 + 1);
     h_glClearBufferfv(GL_COLOR, 0, red); h_glClearBufferfv(GL_COLOR, 1, green);
     h_glColorMaski(0, 0, 1, 0, 0); h_glColorMaski(1, 0, 0, 0, 0);
     h_glEnable(GL_SCISSOR_TEST); h_glScissor(0, 0, 1, 1);
@@ -3284,6 +3319,11 @@ int main(int argc, char **argv) {
             assert(h_eglGetProcAddress(sec[i].name) == sec[i].fn); count++;
         }
     assert(count > 100);
+    test_rg16_upload();
+    assert(import("_glGetString") == import("glGetString"));
+    assert(import("_glShaderSource") == import("glShaderSource"));
+    assert(!hle_implements("_glMissingFunctionForTest"));
+    assert(!hle_implements("_eglGetProcAddress"));
     assert((void *)resolve_import(NULL, "eglGetProcAddress") == (void *)h_eglGetProcAddress_bs);
     assert(!h_eglGetProcAddress(NULL));
     assert(!h_eglGetProcAddress("not_a_GL_function"));

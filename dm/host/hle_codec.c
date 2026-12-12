@@ -424,7 +424,7 @@ HLE_FORCE("_ZN2nn5codec30HardwareOpusMultiStreamDecoder10SetContextEPKvm", "hwop
 typedef struct opus_req { struct opus_req *next; size_t n; int samples; uint8_t data[]; } opus_req;   // a waiting packet, then (decoded) its PCM
 typedef struct opus_mgr opus_mgr;
 typedef struct { opus_mgr *m; hw_opus_single *dec; opus_req *wait, *wait_tail, *done, *done_tail; int nwait, ndone; } opus_dec;
-struct opus_mgr { pthread_mutex_t lock; void *event; int io_total, io_used, ndec, cap; opus_dec **dec; };
+struct opus_mgr { pthread_mutex_t lock; void *event; int io_total, io_used, dec_total, ndec, cap; opus_dec **dec; };
 static opus_mgr *opus_mgr_of(const void *gm) { opus_mgr *m = *(opus_mgr *const *)gm; if (!m) die("Opus decoder manager %p was not initialized by the host", gm); return m; }
 static opus_dec *opus_dec_of(const void *gd) { opus_dec *d = objmap_get(OPUS_MGR_KEY(gd)); if (!d) die("Opus decoder %p was not initialized by the host", gd); return d; }
 static hw_opus_single *opus_mgr_dec_single(const void *gd) { opus_dec *d = objmap_get(OPUS_MGR_KEY(gd)); return d ? d->dec : NULL; }
@@ -439,7 +439,7 @@ HLE_FORCE("_ZN2nn5codec36InitializeHardwareOpusDecoderManagerEPNS0_30HardwareOpu
           void *gm, void *event, int rate, int ch, int64_t frame, int decoders, int io, void *buf, size_t size) {
     (void)rate; (void)ch; (void)frame; (void)buf; (void)size;
     opus_mgr *m = calloc(1, sizeof *m); if (!m) die("Opus manager calloc");
-    pthread_mutex_init(&m->lock, NULL); m->event = event; m->io_total = io; m->cap = decoders > 0 ? decoders : 1;
+    pthread_mutex_init(&m->lock, NULL); m->event = event; m->io_total = io; m->dec_total = decoders > 0 ? decoders : 1; m->cap = m->dec_total;
     if (!(m->dec = calloc((size_t)m->cap, sizeof *m->dec))) die("Opus manager calloc");
     hle_bind_system_event(event, 1);   // the SDK creates it; the game destroys it after FinalizeHardwareOpusDecoderManager (main+0xad27c4)
     *(opus_mgr **)gm = m;
@@ -450,8 +450,23 @@ HLE_FORCE("_ZN2nn5codec34FinalizeHardwareOpusDecoderManagerEPNS0_30HardwareOpusD
     for (int i = 0; i < m->ndec; i++) if (m->dec[i]) m->dec[i]->m = NULL;
     *(opus_mgr **)gm = NULL; pthread_mutex_destroy(&m->lock); free(m->dec); free(m);
 }
+HLE_FORCE("_ZN2nn5codec47GetHardwareOpusDecoderManagerTotalIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrTotalIo, const void *gm) {
+    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_total; pthread_mutex_unlock(&m->lock); return n;
+}
 HLE_FORCE("_ZN2nn5codec46GetHardwareOpusDecoderManagerFreeIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrFreeIo, const void *gm) {
     opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_total - m->io_used; pthread_mutex_unlock(&m->lock); return n;
+}
+HLE_FORCE("_ZN2nn5codec47GetHardwareOpusDecoderManagerUsingIoBufferCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrUsingIo, const void *gm) {
+    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->io_used; pthread_mutex_unlock(&m->lock); return n;
+}
+HLE_FORCE("_ZN2nn5codec54GetHardwareOpusDecoderManagerTotalDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrTotalDec, const void *gm) {
+    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total; pthread_mutex_unlock(&m->lock); return n;
+}
+HLE_FORCE("_ZN2nn5codec53GetHardwareOpusDecoderManagerFreeDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrFreeDec, const void *gm) {
+    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->dec_total > m->ndec ? m->dec_total - m->ndec : 0; pthread_mutex_unlock(&m->lock); return n;
+}
+HLE_FORCE("_ZN2nn5codec54GetHardwareOpusDecoderManagerUsingDecoderResourceCountEPKNS0_30HardwareOpusDecoderManagerTypeE", "hwopus service; host manager state", int, h_codec_HwOpusMgrUsingDec, const void *gm) {
+    opus_mgr *m = opus_mgr_of(gm); pthread_mutex_lock(&m->lock); int n = m->ndec; pthread_mutex_unlock(&m->lock); return n;
 }
 HLE_FORCE("_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiNS_8TimeSpanEPNS0_30HardwareOpusDecoderManagerTypeE",
           "hwopus service; host libopus decoder (manager form)", int, h_codec_HwOpusMgrDecInit, void *gd, int rate, int ch, int64_t frame, void *gm) {

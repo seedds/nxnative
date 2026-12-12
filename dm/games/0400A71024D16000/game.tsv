@@ -1,0 +1,39 @@
+# The Elder Scrolls IV: Oblivion Remastered (Switch 2, base v0, display version 0.1)
+# Unreal Engine 5 + Creation/Gamebryo, Havok, Wwise, Bink 2, NintendoSDK_movie, SDK 21.4.2 (Ounce), NVN2. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0400A71024D16000
+program_id	0400A71024D16000
+
+# ---- App ----
+name	The Elder Scrolls IV: Oblivion Remastered
+ipa	TheElderScrollsIVOblivionRemastered.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v0	0.1	main=8324128ff6f70e218946a5f8c9a99fc9	subsdk0=caf9437bacb2aa161d837d5886f19ae8	sdk=daa31832ca979cdfbe07b3b09488d8e0
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies NintendoSDK_DLSS (subsdk1) via MetalFX and C / libc (subsdk2).
+modules	main subsdk0 sdk
+romfs_marker	Altar/Content/Paks/Altar-Switch2.ucas
+zip_store	.bk2:.bsa:.esm:.esp:.mp3:.mp4:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 40 MiB of system resource. Unreal's 62 GiB engine reservation and
+# FMallocBinned3 are handled by the shared Unreal matchers; alias usage reached +2.50 GiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2800000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot.
+depth_mode	zero
+# The game caps itself at 30 fps via Unreal's t.MaxFPS; the shared Unreal CVar matcher raises it to 60 fps.
+fps_target	60
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	The Elder Scrolls IV: Oblivion Remastered shaders

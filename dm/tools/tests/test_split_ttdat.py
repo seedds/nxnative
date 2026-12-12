@@ -21,7 +21,7 @@ def archive(payload, raw=None, compact=False, kind=-13):
     count, at = 2, 0x100
     # Records deliberately differ from name order. The name record's hint is
     # zero, so only the full-path hash can find the shader.
-    encoded = at if kind == -11 else at | (9 << 56)
+    encoded = at | (9 << 56) if kind == -13 else at
     records = struct.pack('>QIIQII', 8, 4, 4, encoded, len(payload), len(payload) if raw is None else raw)
     if kind == -11:
         hashes = struct.pack('>II', 0xfd7a75d2, 0x3105ba42)
@@ -96,7 +96,7 @@ class Ttdat(unittest.TestCase):
             self.assertEqual(list(keys), [ss.skey(ctl, code)])
             self.assertEqual((rel, pairs, extra), ('DLC.DAT', set(), {}))
 
-    def test_layout_11_rfpk_shader_reaches_the_splitter(self):
+    def test_layout_11_and_12_rfpk_shaders_reach_the_splitter(self):
         ctl, code = fz.VS
         raw = ctl + code
         end = len(raw) & ~3
@@ -108,16 +108,25 @@ class Ttdat(unittest.TestCase):
         packed.append(0xfc + len(raw) - end)
         packed.extend(raw[end:])
         payload = struct.pack('<4sII', b'RFPK', len(packed), len(raw)) + packed
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'GAME.DAT'
-            path.write_bytes(archive(payload, raw=len(raw), kind=-11))
-            self.assertFalse(ttdat.needs_oodle(path))
-            jobs, taken = ss.ttdat_jobs([(str(path), path.name)])
-            self.assertEqual(taken, {str(path)})
-            self.assertEqual(len(jobs), 1)
-            rel, keys, pairs, extra = ss.scan_file(jobs[0])
-            self.assertEqual(list(keys), [ss.skey(ctl, code)])
-            self.assertEqual((rel, pairs, extra), ('GAME.DAT', set(), {}))
+        for kind in (-11, -12):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'GAME.DAT'
+                path.write_bytes(archive(payload, raw=len(raw), kind=kind))
+                self.assertFalse(ttdat.needs_oodle(path))
+                jobs, taken = ss.ttdat_jobs([(str(path), path.name)])
+                self.assertEqual(taken, {str(path)})
+                self.assertEqual(len(jobs), 1)
+                rel, keys, pairs, extra = ss.scan_file(jobs[0])
+                self.assertEqual(list(keys), [ss.skey(ctl, code)])
+                self.assertEqual((rel, pairs, extra), ('GAME.DAT', set(), {}))
+
+    def test_layout_12_does_not_mask_high_offset_bits(self):
+        data = bytearray(archive(b'bytes', kind=-12))
+        off = struct.unpack_from('<I', data)[0]
+        names = struct.unpack_from('>I', data, off + 28)[0]
+        record = off + 32 + names + 4 + 48 + 8 + 16
+        data[record] = 1
+        with self.assertRaisesRegex(ValueError, 'range'): self.entries(data)
 
     def test_rfpk_overlapping_matches_and_bounds(self):
         packed = b'\xe0ABCD\x04\x00E\x80\x00\x03\xc0\x00\x00\x00\xfexy'

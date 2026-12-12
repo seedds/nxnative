@@ -79,3 +79,19 @@ class VariantStartup(unittest.TestCase):
         result = self.boot()
         self.assertEqual(result.returncode, 1)
         self.assertIn('missing its settings or game data', result.stderr)
+
+    def test_packed_mods_follow_the_variant_and_a_set_overlay(self):
+        (self.variant / 'romfs').mkdir(parents=True)
+        (self.variant / 'env.txt').write_text('DM_FPS_TARGET=0\n')
+        for name in ('001', '000'): (self.app / 'mods' / name).mkdir(parents=True)
+        (self.app / 'mods/.DS_Store').write_text('')
+        result = self.boot(DM_ROMFS_OVERLAY='/other-mod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mods = self.app / 'mods'
+        self.assertIn(f'DM_ROMFS_OVERLAY={self.variant / "romfs"}:/other-mod:{mods / "000"}:{mods / "001"}', result.stdout.splitlines())
+
+    def test_packed_mods_alone(self):
+        (self.app / 'mods/000').mkdir(parents=True)
+        result = self.boot()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'DM_ROMFS_OVERLAY={self.app / "mods/000"}', result.stdout.splitlines())

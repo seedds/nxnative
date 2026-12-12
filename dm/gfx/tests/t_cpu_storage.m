@@ -25,6 +25,41 @@ static void fill(tex_t *t, void *mem, uint8_t v) {
     CHECK("fixture swizzle succeeds", !nvn_swizzle(&t->d, 0, 0, linear, w * 4, mem));
     free(linear);
 }
+static void gpu_read_region(id<MTLTexture> image, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h, unsigned d, size_t row, size_t img, uint8_t *out_buf) {
+    static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
+    id<MTLTexture> src = image.parentTexture ?: image;
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:img * d options:MTLResourceStorageModeShared];
+    if (!src || !buf) { fprintf(stderr, "gpu_read_region: no buffer\n"); return; }
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    int is3d = src.textureType == MTLTextureType3D;
+    for (unsigned i = 0; i < d; i++)
+        [be copyFromTexture:src sourceSlice:is3d ? 0 : slice + i sourceLevel:level sourceOrigin:MTLOriginMake(x, y, is3d ? z + i : 0)
+                 sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:(size_t)i * img destinationBytesPerRow:row destinationBytesPerImage:img];
+    [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK("gpu region readback completes", cb.status == MTLCommandBufferStatusCompleted);
+    memcpy(out_buf, buf.contents, img * d);
+}
+static void direct_write_rect(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const uint8_t *src, size_t row, int bw, int bh, int bpb) {
+    uint32_t row_bytes, rows, slices, gbpb; uint64_t base; unsigned th, td;
+    CHECK("direct_write_rect geom ok", !nvn_deswizzle_geom(&t->d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &gbpb) && (int)gbpb == bpb);
+    uint32_t x0 = (uint32_t)(r->xoffset / bw) * (uint32_t)bpb, y0 = (uint32_t)(r->yoffset / bh);
+    size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
+    uint32_t lb = nvn_tex_level_gobs(&t->d, level) * 64u; if (lb < row_bytes) lb = row_bytes;
+    uint32_t x1 = x0 + (uint32_t)wb - 1, y1 = y0 + (uint32_t)hb - 1;
+    uint32_t bh_g = 1u << th, bd_g = 1u << td;
+    uint64_t gobs_x = (lb + 63u) / 64u;
+    uint64_t block = 512ull * bh_g * bd_g;
+    uint64_t min_off = base + (y0 / (8u * bh_g)) * gobs_x * block + (x0 / 64u) * block + ((y0 % (8u * bh_g)) / 8u) * 512ull;
+    uint64_t max_off = base + (y1 / (8u * bh_g)) * gobs_x * block + (x1 / 64u) * block + ((y1 % (8u * bh_g)) / 8u + 1u) * 512ull;
+    if (max_off > t->L.size) max_off = t->L.size;
+    dm_guest_write_prepare(t->mem + min_off, (size_t)(max_off - min_off));
+    for (size_t y = 0; y < hb; y++)
+        for (size_t x = 0; x < wb;) {
+            uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;
+            memcpy(t->mem + base + nvn_bl_offset(bx, y0 + (uint32_t)y, 0, lb, rows, th, td, nvn_gob_order(&t->d)), src + y * row + x, n);
+            x += n;
+        }
+}
 static uint8_t first_red(id<MTLTexture> image) {   // the red of texel (3, 5), read through a blit: the texture is private
     static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
     id<MTLBuffer> out = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
@@ -348,6 +383,472 @@ int main(void) {
                   g_gsb_stores == before_store && mtl_tex_gpu_owned(bcc.serial) && mtl_tex_cpu_rewritten(&bcc) == MTL_REWRITE_GPU);
             mtl_tex_release(&bcc);
             teardown(&f);
+        }
+
+        // Misaligned 64x64 RGBA8 (16 KB, zero whole 16 KB host pages) previously written by the GPU, then explicitly written by the CPU (WriteTexels / packaged data)
+        // on a sibling texture over the same offset (FINAL FANTASY TACTICS - The Ivalice Chronicles, GitHub issue #3876): explicit CPU storage writes clear g_gws so
+        // reused storage uploads fresh CPU pixels instead of falling through to a stale GPU alias.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t dst = texture_at(&f, 7101, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t slo = (uintptr_t)dst.mem, shi = slo + dst.L.size, wa, we;
+            whole_pages(slo, shi, &wa, &we);
+            CHECK("fixture: misaligned 64x64 RGBA8 spans zero whole host pages", dst.L.size == 0x4000 && we <= wa);
+            mtl_tex_init(&dst);
+            gpu_clear(&dst, 0.2f);
+            CHECK("misaligned 64x64 GPU target is GPU-owned", first_red(resolve(&dst)) == 51 && gws_owned(slo, shi));
+            mtl_tex_release(&dst);
+
+            tex_t stage = texture_at(&f, 7102, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            tex_t writer = texture_at(&f, 7103, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            mtl_tex_init(&stage); mtl_tex_init(&writer);
+            dm_guest_write_prepare(writer.mem, writer.L.size);
+            fill(&writer, writer.mem, 200);
+            mtl_tex_storage_cpu_written(&writer);
+            mtl_tex_cpu_written(&writer);
+            mtl_tex_release(&writer);
+            CHECK("explicit CPU write on a sibling texture clears zero-whole-page GPU ownership", !gws_owned(slo, shi));
+            CHECK("tex_cpu_content takes the sibling staging texture from storage", tex_cpu_content(&stage));
+            CHECK("and mtl_tex_cpu_rewritten uploads it instead of leaving it to the GPU", mtl_tex_cpu_rewritten(&stage) == MTL_REWRITE_UPLOADED);
+            CHECK("resolving the sibling staging texture sees the new CPU pixels", first_red(resolve(&stage)) == 200);
+            mtl_tex_release(&stage);
+
+            // Cutting the middle out of a larger GPU-written span clears only the written sub-range and keeps both outer remnants GPU-owned.
+            large = texture_at(&f, 7104, 0x80000, LARGE, NVN_FORMAT_RGBA8, 0);
+            tex_t mid = texture_at(&f, 7105, 0x80000 + 0x10200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t llo = (uintptr_t)large.mem, lhi = llo + large.L.size, mlo = (uintptr_t)mid.mem, mhi = mlo + mid.L.size;
+            mtl_tex_gpu_written(&large);
+            mtl_tex_storage_cpu_written(&mid);
+            CHECK("middle cut clears the written sub-range while keeping both outer GPU remnants",
+                  !gws_owned(mlo, mhi) && gws_owned(llo, mlo) && gws_owned(mhi, lhi));
+            mtl_tex_release(&mid); mtl_tex_release(&large);
+            teardown(&f);
+        }
+
+        // Deferred rt_mirror batching, deduplication, and buffer-copy hazard ordering:
+        // consecutive render passes into CPU-visible targets share one batched compute encoder on drain,
+        // repeated writes to the same (serial, level, slice) deduplicate to one gsb_store,
+        // unrelated buffer copies do not drain early, and an overlapping buffer copy drains first in order.
+        {
+            setup(&f, 7095, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t cube = texture_at(&f, 7096, 0x40000, 64, NVN_FORMAT_RGBA8, 0);
+            cube.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cube.d.depth = 6; cube.d.levels = 5;
+            nvn_tex_layout(&cube.d, &cube.L);
+            mtl_tex_init(&cube);
+            uint64_t stores0 = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            uint64_t enc0 = g_cm_enc;
+            for (int round = 0; round < 2; round++) {
+                for (unsigned m = 0; m < 5; m++) {
+                    view_t v = {.set_levels = 1, .base_level = m, .nlevels = 1, .set_layers = 1, .min_layer = 0, .nlayers = 1};
+                    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &cube; R.rt.cview[0] = v; R.rt.has_cview[0] = 1;
+                    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(round == 0 ? 0.2 : (m + 1) / 8.0, 0.5, 0.25, 1.0);
+                    CHECK("batched rt_mirror render pass opens", rp_begin() != nil);
+                    rp_end();
+                }
+            }
+            CHECK("10 consecutive passes open 0 intermediate compute encoders and deduplicate to 5 deferred mirrors",
+                  g_cm_enc == enc0 + 10 && g_nrtmd == 5 && g_gsb_stores == stores0);
+            finish();
+            CHECK("commit drains all 5 deferred mirrors in 1 compute encoder with 5 deduplicated gsb_stores",
+                  g_nrtmd == 0 && g_gsb_stores == stores0 + 5 && g_cm_enc == enc0 + 11);
+            int mips_ok = 1;
+            for (unsigned m = 0; m < 5; m++) {
+                uint32_t side = 64u >> m;
+                uint8_t *lin = malloc(side * side * 4);
+                mips_ok &= !nvn_deswizzle(&cube.d, m, 0, cube.mem, lin, side * 4);
+                uint8_t wr = (uint8_t)lrintf(((m + 1) / 8.0f) * 255.f);
+                mips_ok &= abs(lin[0] - wr) <= 1 && abs(lin[1] - 128) <= 1 && abs(lin[2] - 64) <= 1 && lin[3] == 255;
+                free(lin);
+            }
+            CHECK("every mip level in guest storage holds the second pass's exact colour", mips_ok);
+
+            // Hazard ordering: an unrelated copy keeps g_rtmd deferred, while a copy reading the texture's storage drains first.
+            tex_t tA = texture_at(&f, 7097, 0x80000, SIZE, NVN_FORMAT_RGBA8, 0);
+            mtl_tex_init(&tA);
+            uint64_t src_unrel = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xa0000);
+            uint64_t dst_unrel = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xb0000);
+            uint64_t dst_snap  = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xc0000);
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &tA; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.2, 0.4, 0.6, 1.0);
+            CHECK("hazard pass 1 opens", rp_begin() != nil); rp_end();
+            CHECK("pass 1 mirrors lazily into g_rtmd", g_nrtmd == 1);
+            sub_copy(src_unrel, dst_unrel, 256, 0);
+            CHECK("unrelated buffer copy leaves g_rtmd deferred", g_nrtmd == 1);
+            sub_copy((uint64_t)(uintptr_t)tA.mem, dst_snap, tA.L.size, 0);
+            CHECK("buffer copy reading texture storage drains g_rtmd first", g_nrtmd == 0);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &tA; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.8, 0.6, 0.4, 1.0);
+            CHECK("hazard pass 2 opens", rp_begin() != nil); rp_end();
+            finish();
+            uint8_t snap_lin[SIZE * SIZE * 4], final_lin[SIZE * SIZE * 4];
+            int ok_snap = !nvn_deswizzle(&tA.d, 0, 0, (const uint8_t *)f.mem + 0xc0000, snap_lin, SIZE * 4);
+            int ok_final = !nvn_deswizzle(&tA.d, 0, 0, tA.mem, final_lin, SIZE * 4);
+            CHECK("overlapping copy captured pass 1 pixels while storage holds pass 2 pixels",
+                  ok_snap && ok_final && abs(snap_lin[0] - 51) <= 1 && abs(snap_lin[1] - 102) <= 1
+                  && abs(final_lin[0] - 204) <= 1 && abs(final_lin[1] - 153) <= 1);
+            mtl_tex_release(&cube); mtl_tex_release(&tA);
+            teardown(&f);
+        }
+
+        // Contiguous-slice coalescing and single-barrier batched drain (rt_mirror_defer / rt_mirror_drain):
+        // six faces of two 2-mip cubemaps attached out of order coalesce to 4 deferred runs (1 per cubemap mip)
+        // and drain in 1 compute encoder with 1 intra-encoder barrier instead of 47.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t cubeA = texture_at(&f, 7101, 0x40000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeA.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeA.d.depth = 6; cubeA.d.levels = 2;
+            nvn_tex_layout(&cubeA.d, &cubeA.L); mtl_tex_init(&cubeA);
+            tex_t cubeB = texture_at(&f, 7102, 0x60000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeB.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeB.d.depth = 6; cubeB.d.levels = 2;
+            nvn_tex_layout(&cubeB.d, &cubeB.L); mtl_tex_init(&cubeB);
+            CHECK("coalesced cubemaps fit in the pool", cubeA.off + cubeA.L.size <= cubeB.off && cubeB.off + cubeB.L.size <= POOL);
+
+            static const unsigned face_order[6] = {5, 2, 0, 4, 1, 3};
+            uint64_t stores0 = g_gsb_stores, bar0 = g_blit_barriers, enc0 = g_cm_enc;
+            mtl_sub_begin();
+            tex_t *cubes[2] = {&cubeA, &cubeB};
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    state_reset(); memset(&R, 0, sizeof R);
+                    R.has_rt = 1; R.rt.n = 6;
+                    for (int a = 0; a < 6; a++) {
+                        unsigned face = face_order[a];
+                        R.rt.color[a] = cubes[ci];
+                        R.rt.has_cview[a] = 1;
+                        R.rt.cview[a] = (view_t){.base_level = lv, .nlevels = 1, .set_levels = 1, .min_layer = face, .nlayers = 1, .set_layers = 1};
+                        R.clear_c[a] = 1;
+                        R.cc[a] = MTLClearColorMake((double)(ci * 64 + lv * 16 + face * 2 + 10) / 255.0,
+                                                    (double)(face * 30 + 20) / 255.0,
+                                                    (double)(lv * 80 + ci * 40 + 30) / 255.0, 1.0);
+                    }
+                    CHECK("cubemap 6-face pass opens", rp_begin() != nil);
+                    rp_end();
+                }
+            }
+            CHECK("4 six-face passes coalesce to 4 deferred runs (n=6 each)", g_nrtmd == 4 && g_rtmd[0].n == 6 && g_rtmd[3].n == 6);
+            CHECK("no copy encoder opened before commit", g_blit == nil && g_cm_enc == enc0 + 4);
+            finish();
+            CHECK("commit drains 4 coalesced runs with 1 compute encoder and 1 barrier",
+                  g_nrtmd == 0 && g_gsb_stores == stores0 + 4 && g_cm_enc == enc0 + 5 && g_blit_barriers == bar0 + 1);
+            int all_ok = 1;
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    uint32_t side = 32u >> lv;
+                    uint8_t *lin = malloc((size_t)side * side * 4);
+                    for (unsigned face = 0; face < 6; face++) {
+                        all_ok &= !nvn_deswizzle(&cubes[ci]->d, lv, face, cubes[ci]->mem, lin, side * 4);
+                        uint8_t wr = (uint8_t)(ci * 64 + lv * 16 + face * 2 + 10);
+                        uint8_t wg = (uint8_t)(face * 30 + 20);
+                        uint8_t wb = (uint8_t)(lv * 80 + ci * 40 + 30);
+                        for (uint32_t px = 0; px < side * side; px++) {
+                            if (abs(lin[px * 4 + 0] - wr) > 1 || abs(lin[px * 4 + 1] - wg) > 1
+                                || abs(lin[px * 4 + 2] - wb) > 1 || lin[px * 4 + 3] != 255) { all_ok = 0; break; }
+                        }
+                    }
+                    free(lin);
+                }
+            }
+            CHECK("all 24 coalesced cubemap faces match byte-for-byte in guest storage", all_ok);
+
+            // Inline update overlapping deferred rt_mirror drains first so the newer inline write wins.
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &cubeA;
+            R.rt.has_cview[0] = 1; R.rt.cview[0] = (view_t){.base_level = 0, .nlevels = 1, .set_levels = 1, .min_layer = 0, .nlayers = 1, .set_layers = 1};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+            CHECK("inline-update hazard pass opens", rp_begin() != nil); rp_end();
+            uint8_t pat[16]; memset(pat, 0xA5, sizeof pat);
+            mtl_sub_update(pat, (uint64_t)(uintptr_t)cubeA.mem, sizeof pat);
+            CHECK("overlapping inline update drained g_rtmd first", g_nrtmd == 0);
+            finish();
+            CHECK("inline update bytes survive after commit", memcmp(cubeA.mem, pat, sizeof pat) == 0);
+
+            mtl_tex_release(&cubeA); mtl_tex_release(&cubeB);
+            teardown(&f);
+        }
+
+        // WriteTexels direct sub-region staging (mtl_tex_write_subregion): 2D uncompressed + multi-mip, overlapping tile ordering,
+        // 2DArray compressed BC7, 3D sub-slices, un-submitted and submitted ReadTexels, mid-submission own-thread write,
+        // direct CPU store fallback, and pool drop with pending patches.
+        {
+            setup(&f, 7090, CACHED, NVN_FORMAT_RG8, 0);
+            tex_t t2d = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7091, .pool = &f.pool, .off = 0, .mem = f.mem};
+            t2d.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RG8, .width = 128, .height = 128, .depth = 1, .levels = 2, .samples = 1};
+            nvn_tex_layout(&t2d.d, &t2d.L);
+            uint8_t *lin0 = malloc(128 * 128 * 2), *lin1 = malloc(64 * 64 * 2);
+            memset(lin0, 0x33, 128 * 128 * 2); memset(lin1, 0x44, 64 * 64 * 2);
+            CHECK("wt 2D mip0 swizzle", !nvn_swizzle(&t2d.d, 0, 0, lin0, 128 * 2, t2d.mem));
+            CHECK("wt 2D mip1 swizzle", !nvn_swizzle(&t2d.d, 1, 0, lin1, 64 * 2, t2d.mem));
+            mtl_tex_init(&t2d); mtl_tex_cpu_written(&t2d);
+            id<MTLTexture> mt = resolve(&t2d);
+            CHECK("wt 2D initial upload succeeds", mt != nil);
+            uint64_t reup0 = g_pkg_reuploads, wtb0 = 0, wtn0 = 0; mtl_wt_stats(&wtb0, &wtn0);
+
+            // Overlapping patches inside the same 64x64 tile: first writes 0x11, second overwrites sub-rect with 0x22.
+            uint8_t p1[8 * 4 * 2], p2[4 * 2 * 2], pm1[4 * 4 * 2];
+            memset(p1, 0x11, sizeof p1); memset(p2, 0x22, sizeof p2); memset(pm1, 0x77, sizeof pm1);
+            NVNcopyRegion r1 = {8, 8, 0, 8, 4, 1}, r2 = {10, 9, 0, 4, 2, 1}, rm1 = {4, 4, 0, 4, 4, 1};
+            CHECK("wt 2D first patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r1, p1, 16, sizeof p1, 1, 1, 2) == 1);
+            CHECK("wt 2D overlapping second patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r2, p2, 8, sizeof p2, 1, 1, 2) == 1);
+            CHECK("wt 2D mip1 patch staged", mtl_tex_write_subregion(&t2d, 1, 0, &rm1, pm1, 8, sizeof pm1, 1, 1, 2) == 1);
+
+            // ReadTexels BEFORE any submission must flush pending patches and return the exact patched pixels.
+            uint8_t rb0[16 * 8 * 2] = {0}, rb1[8 * 8 * 2] = {0};
+            NVNcopyRegion rr0 = {6, 6, 0, 16, 8, 1}, rr1 = {2, 2, 0, 8, 8, 1};
+            mtl_read_texels(&t2d, 0, 0, &rr0, rb0, 32, sizeof rb0);
+            mtl_read_texels(&t2d, 1, 0, &rr1, rb1, 16, sizeof rb1);
+            int ok2d = 1;
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 16; x++) {
+                int gx = 6 + x, gy = 6 + y;
+                uint8_t want = (gx >= 10 && gx < 14 && gy >= 9 && gy < 11) ? 0x22 : (gx >= 8 && gx < 16 && gy >= 8 && gy < 12) ? 0x11 : 0x33;
+                if (rb0[(y * 16 + x) * 2] != want || rb0[(y * 16 + x) * 2 + 1] != want) ok2d = 0;
+            }
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) {
+                int gx = 2 + x, gy = 2 + y;
+                uint8_t want = (gx >= 4 && gx < 8 && gy >= 4 && gy < 8) ? 0x77 : 0x44;
+                if (rb1[(y * 8 + x) * 2] != want || rb1[(y * 8 + x) * 2 + 1] != want) ok2d = 0;
+            }
+            CHECK("wt 2D un-submitted ReadTexels sees overlapping mip0 and mip1 patches in order", ok2d);
+
+            // Stage another patch, resolve through normal submission (mtl_sub_begin flush), and verify zero full re-uploads.
+            uint8_t p3[2] = {0x99, 0xAA}; NVNcopyRegion r3 = {1, 1, 0, 1, 1, 1};
+            CHECK("wt 2D 1x1 patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p3, 2, 2, 1, 1, 2) == 1);
+            mt = resolve(&t2d);
+            uint64_t wtb1 = 0, wtn1 = 0; mtl_wt_stats(&wtb1, &wtn1);
+            CHECK("wt 2D caused zero full re-uploads", g_pkg_reuploads == reup0);
+            CHECK("wt 2D recorded sub-region blits", wtb1 == wtb0 + 4 && wtn1 > wtn0);
+            uint8_t px1[2] = {0}, gpx[2] = {0}, grb0[16 * 8 * 2] = {0}, grb1[8 * 8 * 2] = {0};
+            mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            gpu_read_region(mt, 0, 0, 6, 6, 0, 16, 8, 1, 32, sizeof grb0, grb0);
+            gpu_read_region(mt, 1, 0, 2, 2, 0, 8, 8, 1, 16, sizeof grb1, grb1);
+            CHECK("wt 2D submitted 1x1 patch matches in storage and GPU texture", px1[0] == 0x99 && px1[1] == 0xAA && gpx[0] == 0x99 && gpx[1] == 0xAA);
+            CHECK("wt 2D submitted overlapping mip0 and mip1 patches match GPU texture", memcmp(grb0, rb0, sizeof grb0) == 0 && memcmp(grb1, rb1, sizeof grb1) == 0);
+
+            // Same-thread mid-submission write flushes when resolved within the open submission.
+            mtl_sub_begin();
+            CHECK("wt 2D resolves before mid-submission write", tex_mtl(&t2d) != nil);
+            uint8_t p4[2] = {0xBC, 0xDE};
+            CHECK("wt 2D mid-submission write staged", mtl_tex_write_subregion(&t2d, 0, 0, &r3, p4, 2, 2, 1, 1, 2) == 1);
+            mt = tex_mtl(&t2d);
+            CHECK("wt 2D re-resolves after mid-submission write", mt != nil);
+            finish();
+            memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            memset(gpx, 0, sizeof gpx); gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            CHECK("wt 2D mid-submission own-thread patch landed in storage and GPU texture", px1[0] == 0xBC && px1[1] == 0xDE && gpx[0] == 0xBC && gpx[1] == 0xDE);
+
+            // Queued staged patch on mip0 + direct CPU write on mip1 before submission: whole re-upload in wt_flush_list picks up both.
+            uint8_t pm0_q[4 * 4 * 2], pm1_d[4 * 4 * 2];
+            memset(pm0_q, 0x61, sizeof pm0_q); memset(pm1_d, 0x82, sizeof pm1_d);
+            NVNcopyRegion rm0_q = {20, 20, 0, 4, 4, 1}, rm1_d = {12, 12, 0, 4, 4, 1};
+            CHECK("wt 2D queued mip0 patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &rm0_q, pm0_q, 8, sizeof pm0_q, 1, 1, 2) == 1);
+            direct_write_rect(&t2d, 1, 0, &rm1_d, pm1_d, 8, 1, 1, 2);
+            mt = resolve(&t2d);
+            uint8_t gm0_q[4 * 4 * 2] = {0}, gm1_d[4 * 4 * 2] = {0};
+            gpu_read_region(mt, 0, 0, 20, 20, 0, 4, 4, 1, 8, sizeof gm0_q, gm0_q);
+            gpu_read_region(mt, 1, 0, 12, 12, 0, 4, 4, 1, 8, sizeof gm1_d, gm1_d);
+            CHECK("wt 2D queued mip0 + direct mip1 before submit both land on GPU texture", memcmp(gm0_q, pm0_q, sizeof gm0_q) == 0 && memcmp(gm1_d, pm1_d, sizeof gm1_d) == 0);
+
+            // Queued staged patch followed by overlapping direct CPU write before submission: newer direct write wins (not clobbered by older queued blit).
+            uint8_t po[4 * 4 * 2], pn[4 * 4 * 2], pa[2 * 2 * 2];
+            memset(po, 0x3A, sizeof po); memset(pn, 0x9C, sizeof pn); memset(pa, 0xE5, sizeof pa);
+            NVNcopyRegion ro = {32, 32, 0, 4, 4, 1}, ra = {33, 33, 0, 2, 2, 1};
+            CHECK("wt 2D older queued patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &ro, po, 8, sizeof po, 1, 1, 2) == 1);
+            direct_write_rect(&t2d, 0, 0, &ro, pn, 8, 1, 1, 2);
+            CHECK("wt 2D post-direct staged patch staged", mtl_tex_write_subregion(&t2d, 0, 0, &ra, pa, 4, sizeof pa, 1, 1, 2) == 1);
+            mt = resolve(&t2d);
+            uint8_t go[4 * 4 * 2] = {0};
+            gpu_read_region(mt, 0, 0, 32, 32, 0, 4, 4, 1, 8, sizeof go, go);
+            int ord_ok = 1;
+            for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+                uint8_t want = (x >= 1 && x < 3 && y >= 1 && y < 3) ? 0xE5 : 0x9C;
+                if (go[(y * 4 + x) * 2] != want || go[(y * 4 + x) * 2 + 1] != want) ord_ok = 0;
+            }
+            CHECK("wt 2D queued + overlapping direct + queued preserves exact write order on GPU", ord_ok);
+
+            // Direct CPU store into guest storage triggers a full re-upload and replaces prior content.
+            memset(lin0, 0x55, 128 * 128 * 2);
+            dm_guest_write_prepare(t2d.mem, t2d.L.size);
+            CHECK("wt 2D direct CPU overwrite swizzle", !nvn_swizzle(&t2d.d, 0, 0, lin0, 128 * 2, t2d.mem));
+            uint64_t reup_ov = g_pkg_reuploads;
+            mt = resolve(&t2d);
+            CHECK("wt 2D direct CPU write triggered full re-upload", g_pkg_reuploads == reup_ov + 1);
+            memset(px1, 0, sizeof px1); mtl_read_texels(&t2d, 0, 0, &r3, px1, 2, 2);
+            memset(gpx, 0, sizeof gpx); gpu_read_region(mt, 0, 0, 1, 1, 0, 1, 1, 1, 2, 2, gpx);
+            CHECK("wt 2D direct CPU write value visible in storage and GPU texture after re-upload", px1[0] == 0x55 && px1[1] == 0x55 && gpx[0] == 0x55 && gpx[1] == 0x55);
+
+            // 2DArray BC7 compressed 16x16 sub-region on slice 1 (like id Tech 6 MegaTexture cache).
+            tex_t tbc = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7092, .pool = &f.pool, .off = 0x40000, .mem = (uint8_t *)f.mem + 0x40000};
+            tbc.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_BPTC_UNORM, .width = 32, .height = 32, .depth = 3, .levels = 1, .samples = 1};
+            nvn_tex_layout(&tbc.d, &tbc.L);
+            mtl_tex_init(&tbc); mtl_tex_cpu_written(&tbc);
+            CHECK("wt BC7 2DArray initial upload succeeds", resolve(&tbc) != nil);
+            uint64_t reup_bc = g_pkg_reuploads;
+            uint8_t bc_pat[4 * 4 * 16];
+            for (size_t i = 0; i < sizeof bc_pat; i++) bc_pat[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+            NVNcopyRegion rbc = {16, 0, 1, 16, 16, 1};
+            CHECK("wt BC7 2DArray 16x16 slice-1 patch staged", mtl_tex_write_subregion(&tbc, 0, 0, &rbc, bc_pat, 64, sizeof bc_pat, 4, 4, 16) == 1);
+            id<MTLTexture> mt_bc = resolve(&tbc);
+            CHECK("wt BC7 2DArray caused zero full re-uploads", g_pkg_reuploads == reup_bc);
+            uint8_t bc_out[4 * 4 * 16] = {0}, bc_gpu[4 * 4 * 16] = {0}, bc_z0[4 * 4 * 16]; memset(bc_z0, 0xFF, sizeof bc_z0);
+            NVNcopyRegion rbc0 = {16, 0, 0, 16, 16, 1};
+            mtl_read_texels(&tbc, 0, 0, &rbc, bc_out, 64, sizeof bc_out);
+            gpu_read_region(mt_bc, 0, 1, 16, 0, 0, 16, 16, 1, 64, sizeof bc_gpu, bc_gpu);
+            mtl_read_texels(&tbc, 0, 0, &rbc0, bc_z0, 64, sizeof bc_z0);
+            int bc_zero = 1; for (size_t i = 0; i < sizeof bc_z0; i++) if (bc_z0[i]) bc_zero = 0;
+            CHECK("wt BC7 2DArray slice-1 blocks match byte-for-byte in storage and GPU", memcmp(bc_out, bc_pat, sizeof bc_pat) == 0 && memcmp(bc_gpu, bc_pat, sizeof bc_pat) == 0);
+            CHECK("wt BC7 2DArray untouched slice-0 remains zero", bc_zero);
+
+            // 3D RGBA8 sub-slices.
+            tex_t t3d = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7093, .pool = &f.pool, .off = 0x80000, .mem = (uint8_t *)f.mem + 0x80000};
+            t3d.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_3D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 8, .levels = 1, .samples = 1};
+            nvn_tex_layout(&t3d.d, &t3d.L);
+            mtl_tex_init(&t3d); mtl_tex_cpu_written(&t3d);
+            CHECK("wt 3D initial upload succeeds", resolve(&t3d) != nil);
+            uint8_t p3d[4 * 4 * 4 * 2]; memset(p3d, 0x6A, sizeof p3d);
+            NVNcopyRegion r3d = {4, 4, 2, 4, 4, 2};
+            CHECK("wt 3D 2-slice patch staged", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
+            id<MTLTexture> mt_3d = resolve(&t3d);
+            uint8_t o3d[4 * 4 * 4 * 2] = {0}, g3d[4 * 4 * 4 * 2] = {0};
+            mtl_read_texels(&t3d, 0, 0, &r3d, o3d, 16, 64);
+            gpu_read_region(mt_3d, 0, 0, 4, 4, 2, 4, 4, 2, 16, 64, g3d);
+            CHECK("wt 3D 2-slice patch readback matches in storage and GPU", memcmp(o3d, p3d, sizeof p3d) == 0 && memcmp(g3d, p3d, sizeof p3d) == 0);
+
+            // Pending patches dropped cleanly on pool finalization (wt_drop_pool).
+            CHECK("wt pending patch staged before pool drop", mtl_tex_write_subregion(&t3d, 0, 0, &r3d, p3d, 16, 64, 1, 1, 4) == 1);
+            mtl_tex_release(&t2d); mtl_tex_release(&tbc); mtl_tex_release(&t3d);
+            free(lin0); free(lin1);
+            teardown(&f);
+            mtl_sub_begin(); finish();
+            CHECK("wt pool drop left queue clean", !atomic_load_explicit(&g_wt_pending, memory_order_acquire));
+            CHECK("wt pool drop released all RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
+        }
+
+        // GitHub issue #3971: 1024x1024 RGBA8 texture with small + large staged WriteTexels, followed by direct CPU stores
+        // (disjoint page, same 16 KB host page with partial overlap, post-reupload alias reuse, >WT_PATCH_MAX fallback,
+        // and 4 KB-misaligned edge-page neighbor writes).
+        {
+            const size_t BIG_POOL = 8u << 20;
+            void *bmem = NULL;
+            if (posix_memalign(&bmem, getpagesize(), BIG_POOL)) abort();
+            memset(bmem, 0, BIG_POOL);
+            pool_t bpool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = bmem, .size = BIG_POOL, .flags = CACHED};
+            mtl_pool_add(bmem, BIG_POOL);
+            nvn_dirty_add_range(bmem, BIG_POOL);
+
+            tex_t big = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7094, .pool = &bpool, .off = 0, .mem = bmem};
+            big.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&big.d, &big.L);
+            const size_t NPIX = 1024u * 1024u;
+            uint8_t *model = malloc(NPIX * 4), *gpu_fb = malloc(NPIX * 4), *cpu_fb = malloc(NPIX * 4);
+            for (size_t i = 0; i < NPIX; i++) { model[i * 4] = 0x10; model[i * 4 + 1] = 0x20; model[i * 4 + 2] = 0x30; model[i * 4 + 3] = 0xFF; }
+            CHECK("wt 1024 initial swizzle", !nvn_swizzle(&big.d, 0, 0, model, 1024 * 4, big.mem));
+            mtl_tex_init(&big); mtl_tex_cpu_written(&big);
+            id<MTLTexture> mt = resolve(&big);
+            CHECK("wt 1024 initial upload succeeds", mt != nil);
+            uint64_t reup0 = g_pkg_reuploads;
+
+            // Small (16x16) and large (512x512 = 1 MiB = WT_PATCH_MAX) staged WriteTexels.
+            uint8_t *sm = malloc(16 * 16 * 4), *lg = malloc(512 * 512 * 4);
+            for (size_t i = 0; i < 16 * 16; i++) { sm[i * 4] = 0xA1; sm[i * 4 + 1] = 0xA2; sm[i * 4 + 2] = 0xA3; sm[i * 4 + 3] = 0xFF; }
+            for (size_t i = 0; i < 512 * 512; i++) { lg[i * 4] = 0xB1; lg[i * 4 + 1] = 0xB2; lg[i * 4 + 2] = 0xB3; lg[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rsm = {8, 8, 0, 16, 16, 1}, rlg = {256, 256, 0, 512, 512, 1};
+            CHECK("wt 1024 small rect staged", mtl_tex_write_subregion(&big, 0, 0, &rsm, sm, 16 * 4, 16 * 16 * 4, 1, 1, 4) == 1);
+            CHECK("wt 1024 1 MiB large rect staged", mtl_tex_write_subregion(&big, 0, 0, &rlg, lg, 512 * 4, 512 * 512 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 16; y++) memcpy(model + ((size_t)(8 + y) * 1024 + 8) * 4, sm + (size_t)y * 16 * 4, 16 * 4);
+            for (int y = 0; y < 512; y++) memcpy(model + ((size_t)(256 + y) * 1024 + 256) * 4, lg + (size_t)y * 512 * 4, 512 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 staged rects caused zero full re-uploads", g_pkg_reuploads == reup0);
+
+            // (a) Direct CPU write on a disjoint 16 KB page -> triggers re-upload; both staged rects must survive.
+            uint8_t *dr1 = malloc(64 * 64 * 4);
+            for (size_t i = 0; i < 64 * 64; i++) { dr1[i * 4] = 0xC1; dr1[i * 4 + 1] = 0xC2; dr1[i * 4 + 2] = 0xC3; dr1[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rdr1 = {768, 832, 0, 64, 64, 1};
+            direct_write_rect(&big, 0, 0, &rdr1, dr1, 64 * 4, 1, 1, 4);
+            for (int y = 0; y < 64; y++) memcpy(model + ((size_t)(832 + y) * 1024 + 768) * 4, dr1 + (size_t)y * 64 * 4, 64 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 disjoint direct write triggered re-upload", g_pkg_reuploads == reup0 + 1);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            NVNcopyRegion rfull = {0, 0, 0, 1024, 1024, 1};
+            mtl_read_texels(&big, 0, 0, &rfull, cpu_fb, 1024 * 4, NPIX * 4);
+            CHECK("wt 1024 after disjoint direct write: GPU texture matches full model (staged rects preserved)", memcmp(gpu_fb, model, NPIX * 4) == 0);
+            CHECK("wt 1024 after disjoint direct write: ReadTexels matches full model", memcmp(cpu_fb, model, NPIX * 4) == 0);
+
+            // (b) Direct CPU write in the EXACT SAME 16 KB host page as rsm (partially overlapping rsm at x=[16,32), y=[8,24)).
+            uint8_t *dr2 = malloc(16 * 16 * 4);
+            for (size_t i = 0; i < 16 * 16; i++) { dr2[i * 4] = 0xD1; dr2[i * 4 + 1] = 0xD2; dr2[i * 4 + 2] = 0xD3; dr2[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rdr2 = {16, 8, 0, 16, 16, 1};
+            direct_write_rect(&big, 0, 0, &rdr2, dr2, 16 * 4, 1, 1, 4);
+            for (int y = 0; y < 16; y++) memcpy(model + ((size_t)(8 + y) * 1024 + 16) * 4, dr2 + (size_t)y * 16 * 4, 16 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 same-host-page direct write triggered re-upload", g_pkg_reuploads == reup0 + 2);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            CHECK("wt 1024 after same-host-page direct write: non-overlapping half of rsm + dr2 + rlg all match", memcmp(gpu_fb, model, NPIX * 4) == 0);
+
+            // (c) Reuse cached RW alias after pkg_upload re-protected t->mem PROT_READ, then trim and re-create alias.
+            uint8_t *post = malloc(8 * 8 * 4);
+            for (size_t i = 0; i < 8 * 8; i++) { post[i * 4] = 0xE1; post[i * 4 + 1] = 0xE2; post[i * 4 + 2] = 0xE3; post[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rpost = {0, 0, 0, 8, 8, 1};
+            CHECK("wt 1024 post-reupload staged write succeeds with cached alias", mtl_tex_write_subregion(&big, 0, 0, &rpost, post, 8 * 4, 8 * 8 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 8; y++) memcpy(model + (size_t)y * 1024 * 4, post + (size_t)y * 8 * 4, 8 * 4);
+            mt = resolve(&big);
+            CHECK("wt 1024 post-reupload staged write caused zero full re-uploads", g_pkg_reuploads == reup0 + 2);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 8, 8, 1, 8 * 4, 8 * 8 * 4, gpu_fb);
+            CHECK("wt 1024 post-reupload staged write landed on GPU", memcmp(gpu_fb, post, 8 * 8 * 4) == 0);
+
+            wt_trim(1);
+            CHECK("wt_trim(1) unmapped idle RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
+            NVNcopyRegion rpost2 = {0, 8, 0, 8, 8, 1};
+            CHECK("wt 1024 staged write after wt_trim(1) remaps alias", mtl_tex_write_subregion(&big, 0, 0, &rpost2, post, 8 * 4, 8 * 8 * 4, 1, 1, 4) == 1);
+            for (int y = 0; y < 8; y++) memcpy(model + (size_t)(8 + y) * 1024 * 4, post + (size_t)y * 8 * 4, 8 * 4);
+            // Queued rpost2 followed by >WT_PATCH_MAX fallback overlapping it: fallback returns 0, direct write wins in exact order.
+            uint8_t *over = malloc(512 * 520 * 4);
+            for (size_t i = 0; i < 512 * 520; i++) { over[i * 4] = 0x71; over[i * 4 + 1] = 0x72; over[i * 4 + 2] = 0x73; over[i * 4 + 3] = 0xFF; }
+            NVNcopyRegion rover = {0, 0, 0, 512, 520, 1};
+            CHECK("wt 1024 >WT_PATCH_MAX falls back cleanly", mtl_tex_write_subregion(&big, 0, 0, &rover, over, 512 * 4, 512 * 520 * 4, 1, 1, 4) == 0);
+            direct_write_rect(&big, 0, 0, &rover, over, 512 * 4, 1, 1, 4);
+            for (int y = 0; y < 520; y++) memcpy(model + (size_t)y * 1024 * 4, over + (size_t)y * 512 * 4, 512 * 4);
+            mt = resolve(&big);
+            gpu_read_region(mt, 0, 0, 0, 0, 0, 1024, 1024, 1, 1024 * 4, NPIX * 4, gpu_fb);
+            CHECK("wt 1024 >WT_PATCH_MAX fallback after queued patch preserves exact order + untouched rects", memcmp(gpu_fb, model, NPIX * 4) == 0);
+
+            // (d) 4 KB-misaligned texture sharing its first 16 KB host page with a neighbor.
+            tex_t mis = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 7095, .pool = &bpool, .off = 0x501000, .mem = (uint8_t *)bmem + 0x501000};
+            mis.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 128, .height = 128, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&mis.d, &mis.L);
+            fill(&mis, mis.mem, 0x22);
+            mtl_tex_init(&mis); mtl_tex_cpu_written(&mis);
+            id<MTLTexture> mt_mis = resolve(&mis);
+            CHECK("wt misaligned initial upload succeeds", mt_mis != nil);
+            uint64_t reup_mis = g_pkg_reuploads;
+            uint8_t mis_p[4 * 4 * 4]; memset(mis_p, 0xCC, sizeof mis_p);
+            NVNcopyRegion rmis = {0, 0, 0, 4, 4, 1};
+            CHECK("wt misaligned edge-page patch staged", mtl_tex_write_subregion(&mis, 0, 0, &rmis, mis_p, 16, sizeof mis_p, 1, 1, 4) == 1);
+            mt_mis = resolve(&mis);
+            CHECK("wt misaligned staged patch caused zero re-uploads", g_pkg_reuploads == reup_mis);
+            // Neighbor writes into [0x500000, 0x501000) in the same 16 KB host page -> safe re-upload preserves mis_p and refreshes edge snapshot.
+            dm_guest_write_prepare((uint8_t *)bmem + 0x500000, 64);
+            memset((uint8_t *)bmem + 0x500000, 0x42, 64);
+            mt_mis = resolve(&mis);
+            uint8_t mis_g[4 * 4 * 4] = {0};
+            gpu_read_region(mt_mis, 0, 0, 0, 0, 0, 4, 4, 1, 16, sizeof mis_g, mis_g);
+            CHECK("wt misaligned neighbor write preserves staged edge patch", memcmp(mis_g, mis_p, sizeof mis_p) == 0);
+            uint64_t reup_mis2 = g_pkg_reuploads;
+            dm_guest_write_prepare((uint8_t *)bmem + 0x500000, 64);
+            memset((uint8_t *)bmem + 0x500000, 0x43, 64);
+            resolve(&mis);
+            CHECK("wt misaligned subsequent neighbor write skipped by refreshed edge snapshot", g_pkg_reuploads == reup_mis2);
+
+            free(model); free(gpu_fb); free(cpu_fb); free(sm); free(lg); free(dr1); free(dr2); free(post); free(over);
+            mtl_tex_release(&big); mtl_tex_release(&mis);
+            mtl_alias_drop_pool(&bpool);
+            nvn_dirty_remove_range(bmem);
+            mtl_pool_del(bmem);
+            mtl_drain();
+            free(bmem);
+            CHECK("wt 1024 teardown released all RW aliases", atomic_load_explicit(&g_wt_alias_va, memory_order_acquire) == 0);
         }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);

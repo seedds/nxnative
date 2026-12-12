@@ -38,6 +38,12 @@ static nvn_hmap g_by_serial = {.klen = 8};     // Serial → MTLTexture / NvPkg 
 static nvn_hmap g_by_serial_held = {.klen = sizeof(uintptr_t)};
 // The same count for the ghost table (g_ghost, finalized serials a replayed record still resolves; tex_put and the upgrade's in-place replacement write it)
 static nvn_hmap g_ghost_held = {.klen = sizeof(uintptr_t)};
+// The ghost table by object: address → CFMutableSetRef of the ghost serials whose entry is that object or a view of it (the entry's object and each parent texture, as count_add
+// walks them; not the backing buffer, which drop_entries_naming_locked never matches). Kept by the ghost table's writers (tex_put_locked, ghost_del_locked, own_rename_locked),
+// beside g_ghost_held, so drop_entries_naming_locked finds the ghost entries naming a set of objects in lookups. It walked the ghost table's whole capacity instead, with two
+// Objective-C messages per entry: FINAL FANTASY RESONANCE (iPad Pro M4, Unreal's transient textures made again every frame in a town) spent 82 % of the submit thread there
+// (alias_take_over for each new shared texture) and ran at about 20 fps. Values are serials as pointers (a serial is never 0). Under g_smu
+static nvn_hmap g_ghost_names = {.klen = sizeof(uintptr_t)};
 // Texture serials owned by a live NVN texture object (TextureInitialize until Finalize or re-initialization, hle_nvn.c). Command records and texture pool registrations snapshot the
 // texture object (tex_snap in hle_nvn.c, mtl_reg_tex), so replay can resolve a texture the game has already finalized: Breath of the Wild records each frame's transient render targets
 // (the HUD captures, the 640x360 half-resolution buffers) and finalizes their objects before it submits. Those serials went back into g_by_serial and stayed there for good, as no second
@@ -69,6 +75,29 @@ static ghost_use *g_ghost_lru, *g_ghost_mru;  // the list, least recently used f
 // Deferred command descriptors and persistent bindings retain a texture serial independently of the guest descriptor and the bounded recently-finalized cache
 typedef struct { unsigned refs; void *object; } tex_pin;
 static nvn_hmap g_tex_pins = {.klen = 8}, g_tex_pin_objects = {.klen = sizeof(uintptr_t)};
+
+// Active g_treg buffer-texture roots (treg_t.view_tbuf_root): retired buffer textures stay in g_alias without g_ghost entries, so alias_take_over uses this refcount to spare
+// still-registered buffer textures while reclaiming dead transient ones whose descriptor slots were overwritten. Own leaf lock (safe under g_rmu or g_smu, never nests other locks).
+static os_unfair_lock g_treg_held_lk = OS_UNFAIR_LOCK_INIT;
+static nvn_hmap g_treg_held = {.klen = sizeof(uintptr_t)};
+void own_treg_hold(const void *o, int d) {
+    if (!o) return;
+    uintptr_t k = (uintptr_t)o;
+    os_unfair_lock_lock(&g_treg_held_lk);
+    uintptr_t n = (uintptr_t)nvn_hm_get(&g_treg_held, &k);
+    if (d > 0) nvn_hm_put(&g_treg_held, &k, (void *)(n + 1));
+    else if (n > 1) nvn_hm_put(&g_treg_held, &k, (void *)(n - 1));
+    else if (n) nvn_hm_del(&g_treg_held, &k);
+    os_unfair_lock_unlock(&g_treg_held_lk);
+}
+static int treg_table_holds(const void *o) {
+    if (!o) return 0;
+    uintptr_t k = (uintptr_t)o;
+    os_unfair_lock_lock(&g_treg_held_lk);
+    int r = nvn_hm_get(&g_treg_held, &k) != NULL;
+    os_unfair_lock_unlock(&g_treg_held_lk);
+    return r;
+}
 
 int serial_table_holds(const void *o) { uintptr_t k = (uintptr_t)o; return nvn_hm_get(&g_by_serial_held, &k) != NULL; }
 int entry_holds(const void *o) { uintptr_t k = (uintptr_t)o; return serial_table_holds(o) || (g_ghost_held.n && nvn_hm_get(&g_ghost_held, &k)); }
@@ -141,6 +170,20 @@ static void count_add(nvn_hmap *m, const void *o, int d) {
 }
 static void held_add(const void *o, int d) { count_add(&g_by_serial_held, o, d); }
 static void ghost_held_add(const void *o, int d) { count_add(&g_ghost_held, o, d); }
+static id view_parent(id o);
+static void ghost_name_one(const void *o, uint64_t k, int add) {
+    uintptr_t key = (uintptr_t)o; CFMutableSetRef s = nvn_hm_get(&g_ghost_names, &key);
+    if (add) {
+        if (!s) { s = CFSetCreateMutable(NULL, 0, NULL); if (!s) ODIE("the ghost table's index by object"); nvn_hm_put(&g_ghost_names, &key, (void *)s); }
+        // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): g_ghost_names owns s until ghost_name_one removes and releases it.
+        CFSetAddValue(s, (const void *)(uintptr_t)k);
+    } else if (s) {
+        CFSetRemoveValue(s, (const void *)(uintptr_t)k);
+        if (!CFSetGetCount(s)) { nvn_hm_del(&g_ghost_names, &key); CFRelease(s); }
+    }
+}
+// Ghost serial k's entry names o (add) or no longer does: o and each texture it is a view of (g_ghost_names). Called while o is still retained by the caller
+static void ghost_name(uint64_t k, const void *o, int add) { for (id x = (__bridge id)o; x; x = view_parent(x)) ghost_name_one((__bridge const void *)x, k, add); }
 
 // The sharing table. Textures shared by storage (non-packaged): key = memory pool + offset + texture description. An NVN texture object is only a descriptor; an object rebuilt over the
 // same storage with the same description is the same texture; SMBW rebuilds its transient render targets on new objects every frame and never Finalizes them, so building one per serial
@@ -278,13 +321,16 @@ static uint32_t alias_take_over(const alias_key *nk, uint64_t frame, uint64_t su
             if (!memcmp(k, nk, sizeof *k)) continue;
             g_alias_looks++;
             void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
-            if (alias_recent_locked(k, frame, sub) || serial_table_holds(val)) continue;
+            // Buffer textures are zero-copy views over the pool's MTLBuffer with no private copy, so overlapping buffer textures still registered in g_treg legitimately coexist
+            // while dead transient ones whose descriptor slots were overwritten remain reclaimable once idle.
+            if (alias_recent_locked(k, frame, sub) || serial_table_holds(val) ||
+                (nk->d.target == NVN_TEXTURE_TARGET_BUFFER && k->d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds(val))) continue;
             ks[n++] = *k;
         }
     }
     if (!n) return 0;
     uint32_t nsers = 0;
-    if (g_ghost_held.n) {
+    if (g_ghost_names.n) {
         CFMutableSetRef gone = CFSetCreateMutable(NULL, (CFIndex)n, NULL);
         if (!gone) ODIE("the taken-over shared textures");
         for (uint32_t j = 0; j < n; j++) {
@@ -298,8 +344,16 @@ static uint32_t alias_take_over(const alias_key *nk, uint64_t frame, uint64_t su
         }
         CFRelease(gone);
     }
-    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
-    if (!nsers) own_note(0);
+    int dropped_held_buf = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER) {
+            void *val = nvn_hm_get(&g_alias, &ks[j]);
+            if (val && treg_table_holds(val)) dropped_held_buf = 1;
+        }
+        alias_del(&ks[j]);
+    }
+    if (dropped_held_buf) own_epoch();   // retired buffer-texture registrations live in g_alias without g_ghost entries
+    else if (!nsers) own_note(0);
     g_alias_taken += n;
     return n;
 }
@@ -399,7 +453,7 @@ static void ghost_used(uint64_t k) {   // a lookup or a put of k's ghost entry: 
 static void ghost_del_locked(uint64_t k) {   // k's ghost entry goes with its place in the list; the serial resolves anew (a note)
     ghost_use *u = nvn_hm_del(&g_ghost_use, &k); if (u) { use_unlink(u); free(u); }
     id old = hm_get_id(&g_ghost, &k); if (!old) return;
-    ghost_held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_ghost, &k); own_note(k);
+    ghost_held_add((__bridge void *)old, -1); ghost_name(k, (__bridge void *)old, 0); obj_drop(old); hm_del_id(&g_ghost, &k); own_note(k);
 }
 // Idle entries past NGHOST go, least recently used first, at most `budget` of them; the first entry in use ends the walk (every one after it was used later)
 static void ghost_trim(unsigned budget) {
@@ -435,10 +489,12 @@ static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are ext
     nvn_hmap *m = k >= (1ull << 62) || nvn_hm_get(&g_tex_live, &k) ? &g_by_serial : &g_ghost;
     id old = hm_get_id(m, &k);
     if (old) count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)old, -1);
+    if (old && m == &g_ghost) ghost_name(k, (__bridge void *)old, 0);
     if (old) obj_drop(old);
     else if (m == &g_ghost) g_ghost_puts++;
     hm_put_id(m, &k, o); tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) tex_pin_set(pin, o); own_note(k);
     count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)o, 1);
+    if (m == &g_ghost) ghost_name(k, (__bridge void *)o, 1);
     if (m == &g_ghost) { ghost_used(k); ghost_trim(2); }   // two per put: idle entries drain faster than new ones come
 }
 void tex_put(uint64_t k, id o) { pthread_mutex_lock(&g_smu); tex_put_locked(k, o); pthread_mutex_unlock(&g_smu); }
@@ -458,6 +514,18 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o) {
     if (cur) { alias_seen(k, frame, now); o = cur; }
     else { alias_take_over(k, frame, now); alias_put(k, o, frame, now); }
     tex_put_locked(serial, o);
+    pthread_mutex_unlock(&g_smu); return o;
+}
+id own_alias_take_retired(const alias_key *k) {
+    pthread_mutex_lock(&g_smu);
+    id o = hm_get_id(&g_alias, k); if (o) alias_seen(k, own_hook_frame(), own_hook_submission());
+    pthread_mutex_unlock(&g_smu); return o;
+}
+id own_alias_publish_retired(const alias_key *k, id o) {
+    pthread_mutex_lock(&g_smu);
+    uint64_t frame = own_hook_frame(), now = own_hook_submission(); id cur = hm_get_id(&g_alias, k);
+    if (cur) { alias_seen(k, frame, now); o = cur; }
+    else { alias_take_over(k, frame, now); alias_put(k, o, frame, now); }
     pthread_mutex_unlock(&g_smu); return o;
 }
 
@@ -502,6 +570,7 @@ int own_rename_locked(id from, id to, uint64_t serial) {
         uint64_t k; memcpy(&k, tables[j]->keys + (size_t)i * tables[j]->klen, sizeof k);
         tables[j]->vals[i] = (void *)CFBridgingRetain(repl);
         nvn_hmap *cnt = j == 0 ? &g_by_serial_held : &g_ghost_held; count_add(cnt, old, -1); count_add(cnt, (__bridge void *)repl, 1);   // the count moves with the name
+        if (j == 1) { ghost_name(k, old, 0); ghost_name(k, (__bridge void *)repl, 1); }   // and so does the index by object
         CFRelease(old); named |= k == serial;
     }
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) { tex_pin *pin = g_tex_pins.vals[i]; if (pin->object == (__bridge void *)from) tex_pin_set(pin, to); }
@@ -534,27 +603,53 @@ int own_upgrade(id from, id to, uint64_t serial, id put) {
 // writes leave alone (a smaller resolution's target in a dynamic-resolution buffer, PR #1453): it is read every frame. Its serial entries go with it, live and ghost, and the next use
 // makes it again (tex_mtl_), as after a finalize; a pin (a queued descriptor or a saved binding) keeps it. Caller holds g_smu
 // The serial entries that name an object of `gone` or a view of one (an sRGB / linear twin) go, each a note: live ones when `live`, finalized ones (ghost) when `ghost`; collected
-// first, as a removal shifts the table's entries. The held counts say how many entries name them (count_add counts a view's parents too), so a table none of them is held in is not
-// walked, and a walk ends once it has found them all (a pin counts there too and is no entry: then the walk goes to the end). *serials (malloc'ed, the caller frees it; NULL when none)
-// lists them, *nserials of them. A pin keeps its object. Caller holds g_smu
+// first, as a removal shifts the table's entries. For the live table, the held counts say how many entries name them (count_add counts a view's parents too), so a live table none
+// of them is held in is not walked, and a walk ends once it has found them all (a pin counts there too and is no entry: then the walk goes to the end). For the ghost table,
+// g_ghost_names indexes entries by object directly. *serials (malloc'ed, the caller frees it; NULL when none) lists them, *nserials of them. A pin keeps its object. Caller holds g_smu
 typedef struct { nvn_hmap *m; uintptr_t n; } held_sum_ctx;
 static void held_sum_one(const void *v, void *c) { held_sum_ctx *x = c; uintptr_t k = (uintptr_t)v; x->n += (uintptr_t)nvn_hm_get(x->m, &k); }
 static uintptr_t held_sum(nvn_hmap *m, CFSetRef set) { held_sum_ctx c = {m, 0}; if (m->n) CFSetApplyFunction(set, held_sum_one, &c); return c.n; }
-static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint64_t **serials, uint32_t *nserials) {
-    nvn_hmap *tables[] = {&g_by_serial, &g_ghost}, *held[] = {&g_by_serial_held, &g_ghost_held}; int want[] = {live, ghost};
-    uint64_t *ks = NULL; uint32_t nk = 0, kcap = 0, nlive = 0;
-    for (unsigned t = 0; t < 2; t++) {
-        uintptr_t named = want[t] && tables[t]->n ? held_sum(held[t], gone) : 0, found = 0;
-        for (uint32_t i = 0; named && found < named && i < tables[t]->cap; i++) {
-            void *o = tables[t]->vals[i]; if (!o) continue;
-            int hit = 0; for (id x = (__bridge id)o; x && !hit; x = view_parent(x)) hit = CFSetContainsValue(gone, (__bridge const void *)x);
-            if (!hit) continue;
-            for (id x = (__bridge id)o; x; x = view_parent(x)) found += CFSetContainsValue(gone, (__bridge const void *)x);   // as the held counts count it
-            if (nk == kcap) { kcap = kcap ? kcap * 2 : 64; uint64_t *n = realloc(ks, kcap * sizeof *ks); if (!n) ODIE("the released textures' serials"); ks = n; }
-            memcpy(&ks[nk++], tables[t]->keys + (size_t)i * tables[t]->klen, sizeof *ks);
+// The ghost serials naming an object of `gone` (g_ghost_names), each once, appended to *ks
+typedef struct { CFMutableSetRef out; } ghost_named_ctx;
+static void ghost_named_one(const void *v, void *c) { CFSetAddValue(((ghost_named_ctx *)c)->out, v); }
+static void ghost_named_obj(const void *o, void *c) {
+    uintptr_t key = (uintptr_t)o; CFSetRef s = nvn_hm_get(&g_ghost_names, &key);
+    if (!s) return;
+    ghost_named_ctx *ctx = c;
+    if (!ctx->out) { ctx->out = CFSetCreateMutable(NULL, 0, NULL); if (!ctx->out) ODIE("the ghost serials naming released textures"); }
+    CFSetApplyFunction(s, ghost_named_one, ctx);
+}
+static void ghost_named_collect(CFSetRef gone, uint64_t **ks, uint32_t *nk, uint32_t *kcap) {
+    ghost_named_ctx c = {NULL};
+    CFSetApplyFunction(gone, ghost_named_obj, &c);
+    if (!c.out) return;
+    CFIndex m = CFSetGetCount(c.out);
+    if (m) {
+        const void **vs = malloc((size_t)m * sizeof *vs); if (!vs) ODIE("the ghost serials naming released textures");
+        CFSetGetValues(c.out, vs);
+        if (*nk + (uint32_t)m > *kcap) {
+            uint32_t cap = *kcap ? *kcap : 64; while (cap < *nk + (uint32_t)m) cap *= 2;
+            uint64_t *n = realloc(*ks, cap * sizeof **ks); if (!n) ODIE("the released textures' serials");
+            *ks = n; *kcap = cap;
         }
-        if (!t) nlive = nk;
+        for (CFIndex i = 0; i < m; i++) (*ks)[(*nk)++] = (uint64_t)(uintptr_t)vs[i];
+        free(vs);
     }
+    CFRelease(c.out);
+}
+static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint64_t **serials, uint32_t *nserials) {
+    uint64_t *ks = NULL; uint32_t nk = 0, kcap = 0;
+    uintptr_t named = live && g_by_serial.n ? held_sum(&g_by_serial_held, gone) : 0, found = 0;
+    for (uint32_t i = 0; named && found < named && i < g_by_serial.cap; i++) {
+        void *o = g_by_serial.vals[i]; if (!o) continue;
+        int hit = 0; for (id x = (__bridge id)o; x && !hit; x = view_parent(x)) hit = CFSetContainsValue(gone, (__bridge const void *)x);
+        if (!hit) continue;
+        for (id x = (__bridge id)o; x; x = view_parent(x)) found += CFSetContainsValue(gone, (__bridge const void *)x);   // as the held counts count it
+        if (nk == kcap) { kcap = kcap ? kcap * 2 : 64; uint64_t *n = realloc(ks, kcap * sizeof *ks); if (!n) ODIE("the released textures' serials"); ks = n; }
+        memcpy(&ks[nk++], g_by_serial.keys + (size_t)i * g_by_serial.klen, sizeof *ks);
+    }
+    uint32_t nlive = nk;
+    if (ghost && g_ghost_names.n) ghost_named_collect(gone, &ks, &nk, &kcap);
     for (uint32_t i = 0; i < nk; i++) { if (i < nlive) live_del_locked(ks[i]); else ghost_del_locked(ks[i]); }   // each a note
     *serials = ks; *nserials = nk;
 }
@@ -780,7 +875,7 @@ own_alias_unheld own_alias_unheld_locked(void) {
     CFMutableSetRef sized = CFSetCreateMutable(NULL, 0, NULL);   // the textures counted
     for (uint32_t i = 0; i < g_alias.cap; i++) {
         void *v = g_alias.vals[i]; id o = (__bridge id)v;
-        if (!v || entry_holds(v) || tex_object_pinned(o)) continue;
+        if (!v || entry_holds(v) || tex_object_pinned(o) || treg_table_holds(v)) continue;
         s.entries++;
         alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
         uintptr_t packed = (uintptr_t)nvn_hm_get(&g_alias_seen, &k);
@@ -832,7 +927,12 @@ void own_drop_object(id obj) {
         alias_key *nk = realloc(ks, (n + 1) * sizeof *nk); if (!nk) ODIE("the dropped shared keys");
         ks = nk; memcpy(&ks[n++], g_alias.keys + (size_t)i * g_alias.klen, sizeof *ks);
     }
-    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
+    int dropped_held_buf = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds((__bridge const void *)obj)) dropped_held_buf = 1;
+        alias_del(&ks[j]);
+    }
+    if (dropped_held_buf) own_epoch();
     free(ks);
     pthread_mutex_unlock(&g_smu);
 }
@@ -863,6 +963,23 @@ int own_check_locked(char *why, size_t n) {
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) { tex_pin *pin = g_tex_pins.vals[i]; if (pin && pin->object) expect_one(live, (__bridge id)pin->object); }
     for (uint32_t i = 0; i < g_ghost.cap; i++) if (g_ghost.vals[i]) expect_one(ghost, (__bridge id)g_ghost.vals[i]);
     int ok = counts_match("live", live, &g_by_serial_held, why, n) && counts_match("ghost", ghost, &g_ghost_held, why, n);
+    // The ghost table's index by object (g_ghost_names): each entry is listed under its object and each texture that is a view of, and under nothing else
+    uint64_t want_names = 0, have_names = 0;
+    for (uint32_t i = 0; ok && i < g_ghost.cap; i++) {
+        if (!g_ghost.vals[i]) continue;
+        uint64_t k; memcpy(&k, g_ghost.keys + (size_t)i * 8, 8);
+        for (id x = (__bridge id)g_ghost.vals[i]; ok && x; x = view_parent(x)) {
+            uintptr_t key = (uintptr_t)(__bridge void *)x; CFSetRef s = nvn_hm_get(&g_ghost_names, &key); want_names++;
+            if (!s || !CFSetContainsValue(s, (const void *)(uintptr_t)k)) { snprintf(why, n, "ghost index: serial %llu is not listed under %#lx", (unsigned long long)k, (unsigned long)key); ok = 0; }
+        }
+    }
+    for (uint32_t i = 0; ok && i < g_ghost_names.cap; i++) {
+        CFSetRef s = g_ghost_names.vals[i]; if (!s) continue;
+        CFIndex m = CFSetGetCount(s);
+        if (!m) { uintptr_t key; memcpy(&key, g_ghost_names.keys + (size_t)i * g_ghost_names.klen, sizeof key); snprintf(why, n, "ghost index: %#lx has an empty set of serials", (unsigned long)key); ok = 0; break; }
+        have_names += (uint64_t)m;
+    }
+    if (ok && have_names != want_names) { snprintf(why, n, "ghost index: %llu listings, the ghost table names %llu", (unsigned long long)have_names, (unsigned long long)want_names); ok = 0; }
     // Each ghost serial has one place in the list of use and each place a ghost serial (a place left behind would evict a later entry of the serial, one missing would keep its
     // entry for good), the list's links agree both ways, and its uses go from oldest to newest (ghost_trim stops at the first entry in use)
     uint32_t places = 0; const ghost_use *prev = NULL;

@@ -95,6 +95,40 @@ class RunToolTests(unittest.TestCase):
             rc = run_tool_tests.run_all([str(t)], jobs=1, stream=buf)
             self.assertEqual(rc, 0, buf.getvalue())
 
+    def test_continue_on_error_returns_zero_and_emits_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'test_bad.py'
+            bad.write_text('import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertEqual(1, 2)\n')
+            buf = io.StringIO()
+            rc = run_tool_tests.run_all([str(bad)], jobs=1, gha=True, stream=buf, continue_on_error=True)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn(f'::warning::{bad} failed', out)
+            self.assertNotIn('::error::', out)
+
+    def test_platform_buckets_partition_all_default_files(self):
+        all_files = run_tool_tests.default_files()
+        portable = run_tool_tests.filter_bucket(all_files, 'portable')
+        macos = run_tool_tests.filter_bucket(all_files, 'macos')
+        self.assertEqual(set(portable) & set(macos), set())
+        self.assertEqual(set(portable) | set(macos), set(all_files))
+        self.assertGreater(len(portable), 50)
+        self.assertGreater(len(macos), 50)
+        self.assertIn('dm/tools/tests/test_docs.py', portable)
+        self.assertIn('dm/tools/tests/test_nsp_work_dir.py', portable)
+        for path in (
+            'dm/tools/tests/test_nsp_mac_app.py',
+            'dm/ios/tests/test_launcher_storage.py',
+            'dm/ios/tests/test_pack_ipa.py',
+            'dm/tools/tests/test_easf.py',
+            'dm/tools/tests/test_make_shared_fonts.py',
+            'dm/tools/tests/test_rpf6.py',
+            'dm/tools/tests/test_split_datnx.py',
+            'dm/tools/tests/test_tree_tar.py',
+            'dm/tools/tests/test_uepak_iostore.py',
+        ):
+            self.assertIn(path, macos)
+
 
 if __name__ == '__main__':
     unittest.main()

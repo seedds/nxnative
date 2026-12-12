@@ -1,0 +1,36 @@
+# River City Girls 2 1.1.2 (Switch v458752). Unity 2019.4.39f1 IL2CPP, FMOD, SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	0100026016320000
+program_id	0100026016320000
+
+# ---- App ----
+name	River City Girls 2
+ipa	RiverCityGirls2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.1.2	main=42dfbb34b8236148a93b9c493e59f3b2	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.bank:.bundle:.dat:.mp4:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# Unity reserves address regions within the 4.38 GiB alias space.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# main.npdm declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	River City Girls 2 shaders
+# Match the game's depth mode when prebuilding pipelines.
+depth_mode	zero

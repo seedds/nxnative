@@ -1,0 +1,39 @@
+# PICROSS S CAPCOM CLASSICS edition, Switch update 1.0.3.
+# Unity 6000.0.52f1 IL2CPP, FMOD, Nintendo SDK 20.5.14, NVN 55.15.
+
+# ---- Identity ----
+title_id	01009AD023F90000
+program_id	01009AD023F90000
+
+# ---- App ----
+name	PICROSS S CAPCOM CLASSICS edition
+ipa	PicrossSCapcomClassicsEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=f1d6626d46ba5d08af0849eb1df96b8e	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets15.assets.resS
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity's startup address regions
+# reached +1.45 GiB in the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	PICROSS S CAPCOM CLASSICS edition shaders
+
+# ---- Graphics ----
+# Match the near-zero NVN depth mode the game selects for pipeline prebuilds.
+depth_mode	zero

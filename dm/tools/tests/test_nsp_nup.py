@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import lz4.block
+
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -44,7 +46,7 @@ def tlv(recs):
     return b''.join(struct.pack('<HHI', t, 0, len(v)) + v for t, v in recs)
 
 
-def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
+def write_nup(path, packages, *, update_flags=0, raw_romfs=False, program_exefs=None):
     """packages: [(kind, title ID, version, {'exefs': {name: bytes}, 'romfs': {path: bytes}}, meta bytes)] → a NUP file, every file of 200 bytes or more zstd-compressed"""
     dirs, files, slots, pool = [], [], [], bytearray()
     def walk(name, tree):   # tree: {name: bytes or dict}; dirs pre-order, children contiguous and sorted
@@ -68,6 +70,12 @@ def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
         t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
+        if program_exefs is not None and 'program' in sub:
+            directory = sub['program']
+            for component in (str(program_exefs), 'exefs'):
+                _, first, count = dirs[directory]
+                directory = next(i for kind, i in slots[first:first + count] if kind == 'd' and dirs[i][0] == component)
+            sub['exefs'] = directory
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
     def name(s):
         b = s.encode(); off = len(pool); pool.extend(b); return off, len(b)
@@ -379,6 +387,62 @@ class Head(Base):
         write_nup(self.path, [(0, TID, 0, {'exefs': version()['exefs'], 'romfs': {'short': b'abc'}}, b'')])
         n = self.open(); k = n.packages[0]
         self.assertEqual(n.head(n.child(k.romfs, b'short')), b'abc')
+
+
+class Lz4b(Base):
+    def setUp(self):
+        super().setUp()
+        self.first = b'A' * 4096
+        self.second = b'raw tail'
+        compressed = lz4.block.compress(self.first, store_size=False)
+        self.raw = self.first + self.second
+        self.payload = (
+            struct.pack('<4sIII3Q', b'LZ4B', 12, 2, 0, 40, 40 + len(compressed), 40 + len(compressed) + len(self.second))
+            + compressed + self.second
+        )
+
+    def archive(self, payload, digest):
+        control = npdm(TID)
+        exefs = {'main': b'code', 'main.npdm': (len(control), hashlib.sha256(control).digest(), control, 0)}
+        tree = {'exefs': exefs, 'romfs': {'lz4b.bin': (len(self.raw), digest, payload, 2)}}
+        write_nup(self.path, [(0, TID, 0, tree, b'')])
+        return pack_nup.Nup(self.path)
+
+    def test_prefix_verify_and_extract_mixed_blocks(self):
+        with self.archive(self.payload, hashlib.sha256(self.raw).digest()) as n:
+            app, base, _, _ = pack_nup.scan(n)
+            idx = n.child(base.romfs, b'lz4b.bin')
+            self.assertEqual(n.head(idx), self.first[:32])
+            self.assertEqual(n.head(idx, len(self.first) + 3), self.first + self.second[:3])
+            self.assertEqual(n.head(idx, len(self.raw) + 1), self.raw)
+            with mock.patch.object(pack_nup, 'zstd', None):
+                self.assertEqual(pack_nup.verify(n, say=lambda _: None), 0)
+            out = self.dir / 'packed'
+            pack_nup.pack_version(n, base, base, app, out, say=lambda _: None)
+            self.assertEqual((romfs.Path(out / 'RomFS.img') / 'lz4b.bin').read_bytes(), self.raw)
+
+    def test_refuses_invalid_lz4b_members(self):
+        digest = hashlib.sha256(self.raw).digest()
+        invalid = [
+            (self.payload[:12], digest, 'truncated LZ4B header'),
+            (self.payload[:32], digest, 'truncated LZ4B offset table'),
+            (self.payload[:-1], digest, 'invalid LZ4B extent bounds'),
+            (self.payload, b'\0' * 32, 'SHA-256'),
+        ]
+        for fmt, offset, value, error in (
+            ('<I', 4, 17, 'invalid LZ4B header'),
+            ('<I', 8, 1, 'invalid LZ4B block count'),
+            ('<Q', 24, 40, 'invalid LZ4B block 0 bounds'),
+            ('<Q', 24, 41, 'LZ4 block'),
+        ):
+            payload = bytearray(self.payload)
+            struct.pack_into(fmt, payload, offset, value)
+            invalid.append((payload, digest, error))
+        for payload, sha, error in invalid:
+            with self.subTest(error=error), self.archive(payload, sha) as n:
+                idx = n.child(n.packages[0].romfs, b'lz4b.bin')
+                with self.assertRaisesRegex(pack_nup.Error, error):
+                    n.read(idx)
 
 
 NEW = 0x0400000000123000   # a title no profile has
@@ -828,19 +892,25 @@ class ShiftedMeta(Base):
 
     def test_records_decide_before_the_rule(self):
         """nup PR #32's rule misses a shifted block with no type 0 or 7 record, and takes a SPEC block with a type 0 record or a type 7 record of another size than 32 for a shifted one:
-        where the NACP (0x4000 bytes) or the icon (a JPEG or PNG) is decides first, the rule only when they cannot"""
+        where the NACP (0x4000 bytes) or the icon (a JPEG, PNG, or WebP) is decides first, the rule only when they cannot"""
         nacp_ = control_nacp('Test Game', 'テス', '1.2.3')
         png = b'\x89PNG\r\n\x1a\n icon'
+        webp = b'RIFF\x00\x00\x00\x00WEBP icon'
+        self.assertFalse(pack_nup.image(b'RIFF\x00\x00\x00\x00WAVE'))
+        self.assertFalse(pack_nup.image(b'RIFF'))
         for what, recs, shifted_, icon in (
                 ('shifted, no type 0 or 7 (an update with no NPDM)', [(1, nacp_), (2, ICON), (3, b'1.2.3')], True, ICON),
                 ('shifted, no type 0 or 7, icon only', [(2, png), (3, b'1.2.3'), (4, b'TG')], True, png),
+                ('shifted, no type 0 or 7, WebP icon only', [(2, webp), (3, b'1.2.3'), (4, b'TG')], True, webp),
                 ('shifted, a NACP of the wrong size: the icon decides', [(1, b'short'), (2, ICON), (3, b'1.2.3')], True, ICON),
                 ('SPEC, with a packer\'s own type 0', [(0, b'vendor'), (2, nacp_), (3, ICON)], False, ICON),
                 ('SPEC, a 64-character build ID at type 7', [(1, npdm(TID)), (2, nacp_), (3, ICON), (7, b'ab' * 32)], False, ICON),
                 ('SPEC, no NACP, a 20-byte build ID: the icon decides', [(1, npdm(TID)), (3, ICON), (7, bytes(20))], False, ICON),
+                ('SPEC, no NACP, a 20-byte build ID: WebP icon decides', [(1, npdm(TID)), (3, webp), (7, bytes(20))], False, webp),
                 ('SPEC, an NPDM of 0x4000 bytes is no NACP', [(1, npdm(TID) + bytes(0x4000 - 0x100)), (2, nacp_), (3, ICON), (7, bytes(20))], False, ICON),
                 ('neither place holds a NACP or an icon: the rule', [(0, npdm(TID)), (3, b'TG')], True, None),
                 ('shifted, no NACP, an icon of 0x4000 bytes is no NACP', [(0, npdm(TID)), (2, ICON + bytes(0x4000 - len(ICON))), (3, b'1.2.3')], True, ICON + bytes(0x4000 - len(ICON))),
+                ('shifted, no NACP, a WebP icon of 0x4000 bytes is no NACP', [(0, npdm(TID)), (2, webp + bytes(0x4000 - len(webp))), (3, b'1.2.3')], True, webp + bytes(0x4000 - len(webp))),
                 ('SPEC, no NACP, an icon of 0x4000 bytes', [(1, npdm(TID)), (3, ICON + bytes(0x4000 - len(ICON))), (4, b'1.2.3')], False, ICON + bytes(0x4000 - len(ICON)))):
             with self.subTest(what):
                 said = self.pack(tlv(recs))
@@ -929,6 +999,23 @@ class Programs(Base):
 
     def names(self, img): return set(romfs_image.read_index(img))
 
+    def test_romfs_beside_indexed_program_exefs(self):
+        tree = {'program': {'0': {'exefs': version(tid=S1)['exefs'], 'romfs': {'other.bin': b'other'}},
+                            '1': {'exefs': version(tid=S2)['exefs'], 'romfs': {'dummy.bin': b'own'}}}}
+        write_nup(self.path, [(1, S2, VER, tree, program_nacp()),
+                              (2, S1 + 0x1009, 0, {'romfs': {'upgrade.bin': b'upgrade'}}, b'')],
+                  update_flags=pack_nup.STANDALONE, raw_romfs=True, program_exefs=1)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        update = vers[VER]
+        self.assertEqual((app, base, pack_nup.romfs_bytes(n, update, base)), (S2, None, 3))
+        survey = self.dir / 'survey'
+        self.assertEqual(nsp.survey_nup(n, update, base, survey), 1)
+        self.assertIn('/dummy.bin\t3\t', (survey / 'romfs_manifest.tsv').read_text())
+        pack_nup.pack_version(n, update, base, app, self.out(), say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), {'dummy.bin'})
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertEqual(self.names(self.out() / 'aoc/9.img'), {'upgrade.bin'})
+
     def test_switch_2_program_by_default_with_the_other_beside_it(self):
         write_nup(self.path, edition())
         n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
@@ -950,6 +1037,50 @@ class Programs(Base):
         self.assertIn('data/s1', self.names(self.out() / 'RomFS.img'))
         self.assertEqual(self.names(self.out() / 'romfs_programs/1.img'), {'System', 'System/RegionLangMask.txt'})
         with self.assertRaisesRegex(pack_nup.Error, r'no program 5; it holds 0 \(0100F00000010000\), 1 \(0400F00000010001\)'): pack_nup.scan(self.open(), 5)
+
+    def test_expect_title_id_and_program_selection_in_main(self):
+        write_nup(self.path, edition())
+        def run_to_profile(*opts):
+            args = nsp.parse_args([str(self.path), '--platform', 'mac-app', *opts])
+            seen = []
+            def fake_by_title(app_id, own):
+                seen.append(app_id)
+                raise Stop()
+            with mock.patch.object(nsp, 'find_repo', return_value=REPO), \
+                 mock.patch.object(nsp, 'PROGRAM_INDEX', 0), \
+                 mock.patch.object(nsp, 'TITLE_ID', ''), \
+                 mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+                 mock.patch.object(nsp, 'check_native_python'), \
+                 mock.patch.object(nsp.gamemod, 'by_title', side_effect=fake_by_title), \
+                 mock.patch.object(nsp, 'say'):
+                with self.assertRaises(Stop):
+                    nsp.main(args)
+            return seen[0]
+
+        # Automatic selection resolves S2; expecting S1 rejects before packing
+        with self.assertRaisesRegex(nsp.BuildError, f'{S2:016X} does not match expected {S1:016X}'):
+            run_to_profile('--expect-title-id', f'{S1:016X}')
+        # Explicit --program 0 resolves S1 and satisfies --expect-title-id S1
+        self.assertEqual(run_to_profile('--program', '0', '--expect-title-id', f'{S1:016X}'), S1)
+        # Automatic selection satisfies --expect-title-id S2
+        self.assertEqual(run_to_profile('--expect-title-id', f'{S2:016X}'), S2)
+        # Invalid --expect-title-id or negative --program fail fast
+        with self.assertRaisesRegex(nsp.BuildError, '--expect-title-id'):
+            run_to_profile('--expect-title-id', 'not-a-tid')
+        with self.assertRaisesRegex(nsp.BuildError, '--program'):
+            run_to_profile('--program', '-1')
+
+        # Nested child builds spawned by other_programs clear expect_title_id
+        seen_children = []
+        class FakeProfile:
+            title_id = S1
+            def get(self, key, default=''): return '1=0400F00000010001' if key == 'programs' else default
+            def pairs(self, key): return [('1', '0400F00000010001')] if key == 'programs' else []
+        parent_args = nsp.parse_args([str(self.path), '--platform', 'mac-app', '--expect-title-id', f'{S1:016X}'])
+        with mock.patch.object(nsp, 'main', side_effect=lambda sub: seen_children.append((sub.program, sub.expect_title_id)) or {'tid': S2}), \
+             mock.patch.object(nsp, 'say'):
+            nsp.other_programs(parent_args, FakeProfile(), app=S1)
+        self.assertEqual(seen_children, [(1, None)])
 
     def test_both_programs_with_updates(self):   # updates of one version for both programs, as Horizon patches an application's programs together; the other program at its newest no higher
         write_nup(self.path, edition(s1_updates=[(VER - 1, 's1old'), (VER, 's1new')], s2_updates=[(VER, 's2new'), (VER + 1, 's2newest')]))

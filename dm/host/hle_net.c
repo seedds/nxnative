@@ -129,12 +129,13 @@ typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLPRI = 2, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20,
        SK_EBADF = 9, SK_EAGAIN = 35, SK_EINVAL = 22, SK_EMSGSIZE = 40, SK_EOPNOTSUPP = 45, SK_EADDRINUSE = 48, SK_ENOTCONN = 57,
        SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1,
+       SK_SOCK_NONBLOCK = 0x20000000, SK_SOCK_CLOEXEC = 0x10000000,   // in a socket() type, above its low four bits, as dm_net_socket reads them
        SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024 };
 typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port; size_t size; uint8_t data[]; } sk_packet;
 static struct {
     uint64_t count, generation; int used, flags, fdflags;
     uint32_t addr, peer_addr; uint16_t port, peer_port;
-    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf;
+    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf, ip_tos, ip_ttl, mcast_ttl, mcast_loop;
     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
 } g_efd[EFD_MAX];
 static uint64_t g_sk_generation;
@@ -146,7 +147,7 @@ static int efd_used(int fd) { return sk_kind_locked(fd) == SK_EFD; }
 static int sk_new_locked(int kind) {
     for (int i = 0; i < EFD_MAX; i++) if (!g_efd[i].used) {
         memset(&g_efd[i], 0, sizeof g_efd[i]); g_efd[i].used = kind; g_efd[i].generation = ++g_sk_generation;
-        g_efd[i].rcvbuf = g_efd[i].sndbuf = SK_DEFAULT_BUF; return i;
+        g_efd[i].rcvbuf = g_efd[i].sndbuf = SK_DEFAULT_BUF; g_efd[i].ip_ttl = 64; g_efd[i].mcast_ttl = 1; g_efd[i].mcast_loop = 1; return i;
     }
     return -24;   // EMFILE
 }
@@ -156,10 +157,15 @@ static int efd_create(uint64_t v, int flags) {
     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
     pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
 }
+// The type's SOCK_NONBLOCK and SOCK_CLOEXEC bits set O_NONBLOCK and FD_CLOEXEC from creation, as Fcntl(F_SETFL / F_SETFD) would. DOOM (2016) creates its lobby's
+// UDP socket as SOCK_DGRAM | SOCK_NONBLOCK (main+0xa74f0); refused as an unknown type, it warned and retried 24 times a second from its title screen on.
 int dm_sk_socket(int family, int type, int protocol) {
     if (dm_net_enabled()) return dm_net_socket(family, type, protocol);
-    if (family != 2 || type != 2 || (protocol && protocol != 17)) return sk_fail();
-    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP); pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
+    unsigned base = (unsigned)type & 0xf, flags = (unsigned)type & ~0xfu;
+    if (family != 2 || base != 2 || (protocol && protocol != 17) || (flags & ~(unsigned)(SK_SOCK_NONBLOCK | SK_SOCK_CLOEXEC))) return sk_fail();
+    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP);
+    if (fd >= 0) { g_efd[fd].flags = flags & SK_SOCK_NONBLOCK ? SK_NONBLOCK : 0; g_efd[fd].fdflags = flags & SK_SOCK_CLOEXEC ? 1 : 0; }
+    pthread_mutex_unlock(&g_efd_m); return fd < 0 ? sk_error(-fd) : fd;
 }
 int dm_sk_close(int fd) {
     if (sk_net(fd)) return dm_net_close(fd);
@@ -187,11 +193,12 @@ static int efd_write(int fd, uint64_t v) {
     if (ok) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
     pthread_mutex_unlock(&g_efd_m); return ok ? 0 : sk_error(SK_EBADF);
 }
-// sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order. sin_len may be zero in hand-written game code.
+// sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order.
+// The internal sin_len byte is ignored, matching Horizon's bsd service (FreeBSD's getsockaddr takes the caller's length argument) and hle_net_backend.c.
 static int sk_addr_read(const void *a, unsigned n, uint32_t *addr, uint16_t *port) {
     if (!a || n < 16) return sk_error(SK_EINVAL);
     const uint8_t *b = a;
-    if (b[1] != 2 || (b[0] && b[0] != 16)) return sk_error(SK_EINVAL);
+    if (b[1] != 2) return sk_error(SK_EINVAL);
     *port = (uint16_t)((unsigned)b[2] << 8 | b[3]);
     *addr = (uint32_t)b[4] << 24 | (uint32_t)b[5] << 16 | (uint32_t)b[6] << 8 | b[7];
     if (*addr && (*addr >> 24) != 127) return sk_fail();
@@ -284,6 +291,26 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
             if (v <= 0) err = SK_EINVAL;
             else { if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX; if (option == 0x1001) g_efd[fd].sndbuf = v; else g_efd[fd].rcvbuf = v; }
         } else err = 42;   // ENOPROTOOPT
+    } else if (level == 0) {
+        // Basic IPPROTO_IP options (IP_TOS, IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP) used by UE4 FUdpSocketBuilder on local UDP sockets.
+        int v = 0;
+        if (option == 3 || option == 4) {
+            if (size < sizeof(int)) err = SK_EINVAL;
+            else {
+                memcpy(&v, value, sizeof v);
+                if (option == 4 && (v < 0 || v > 255)) err = SK_EINVAL;
+                else if (option == 3) g_efd[fd].ip_tos = v;
+                else g_efd[fd].ip_ttl = v;
+            }
+        } else if (option == 10 || option == 11) {
+            if (size == 1) v = *(const uint8_t *)value;
+            else if (size >= sizeof(int)) memcpy(&v, value, sizeof v);
+            else err = SK_EINVAL;
+            if (!err) {
+                if (option == 10) { if (v < 0 || v > 255) err = SK_EINVAL; else g_efd[fd].mcast_ttl = v; }
+                else g_efd[fd].mcast_loop = !!v;
+            }
+        } else err = 42;
     } else err = 42;
     pthread_mutex_unlock(&g_efd_m); return err ? sk_error(err) : 0;
 }
@@ -292,7 +319,17 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     if (!value || !size) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int err = 0, v = 0;
     if (!sk_udp_locked(fd)) err = SK_EBADF;
-    else if (level != 0xffff) err = 42;
+    else if (level == 0) {
+        if (option == 3 || option == 4) {
+            if (*size < sizeof v) err = SK_EINVAL;
+            else { v = option == 3 ? g_efd[fd].ip_tos : g_efd[fd].ip_ttl; memcpy(value, &v, sizeof v); *size = sizeof v; }
+        } else if (option == 10 || option == 11) {
+            v = option == 10 ? g_efd[fd].mcast_ttl : g_efd[fd].mcast_loop;
+            if (*size == 1) { *(uint8_t *)value = (uint8_t)v; *size = 1; }
+            else if (*size >= sizeof v) { memcpy(value, &v, sizeof v); *size = sizeof v; }
+            else err = SK_EINVAL;
+        } else err = 42;
+    } else if (level != 0xffff) err = 42;
     else if ((option == 0x1006 || option == 0x1005) && *size >= 16) {
         int64_t ns = option == 0x1006 ? g_efd[fd].recv_timeout : g_efd[fd].send_timeout;
         int64_t tv[2] = {ns / 1000000000, ns % 1000000000 / 1000}; memcpy(value, tv, sizeof tv); *size = sizeof tv;

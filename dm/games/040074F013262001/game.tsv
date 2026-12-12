@@ -1,0 +1,35 @@
+# Xenoblade Chronicles 3 – Nintendo Switch 2 Edition 3.0.0 (SDK 21.4.4, Monolith's engine, NVN2).
+
+# ---- Identity ----
+title_id	040074F013262001
+program_id	040074F013262001
+
+# ---- App ----
+name	Xenoblade Chronicles 3 – Nintendo Switch 2 Edition
+ipa	XenobladeChronicles3NintendoSwitch2Edition.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v786432	3.0.0	main=d93b70bcb9347c11c815f29b6f18bda0	subsdk0=593524e167fecd3c7a42a184c9da3963	subsdk3=07e685d1c23a77a389fd205288ae904c	sdk=41d4de4a3b78214ad20c896960df0e5e
+package	v786432
+shader_versions	v786432
+
+# ---- Files ----
+# The loaded modules and the host supply the imports from the other two subsdks.
+modules	main subsdk0 subsdk3 sdk
+# The program's own RomFS contains only this file. It reads the game archives from the upgrade add-on.
+romfs_marker	dummy.bin
+zip_store	.metallib
+
+# ---- Memory ----
+# The NPDM declares 96 MiB of system resource and the Switch 2 SDK uses the 9 GiB application pool.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x6000000
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Xenoblade Chronicles 3 – Nintendo Switch 2 Edition shaders

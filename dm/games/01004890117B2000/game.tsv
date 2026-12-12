@@ -1,0 +1,35 @@
+# A Short Hike 1.9.21.1, Unity 2019.4.29f1 IL2CPP, Nintendo SDK 12.3.9, NVN.
+
+# ---- Identity ----
+title_id	01004890117B2000
+program_id	01004890117B2000
+
+# ---- App ----
+name	A Short Hike
+ipa	AShortHike.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v524288	1.9.21.1	main=a09a7fe78f579b4ca7f97b8a8b9c27cf	subsdk0=be1ee79a9968a35a6b63fc8f1036a6d4	sdk=e8cdceb1e77a8465fe20f21928e8d296
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets2.assets
+zip_store	.assets:.bundle:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. Unity uses SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	A Short Hike shaders
+
+# NVN initialization selects near-zero depth for the offline pipeline bases.
+depth_mode	zero

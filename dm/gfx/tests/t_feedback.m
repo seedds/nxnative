@@ -380,11 +380,12 @@ static void tile_case(const char *dir) {
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source; S.tex[1][0] = tid; S.chmask.mask = 0xffffffffu;
     S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
     uint64_t copies = g_fb_count, waits = g_fb_tile_wait, tiles = g_fb_tile_draws;
+    int tp0 = g_fb_tp_n;
     clear(MTLClearColorMake(1, 0, 0, 1));
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1 && g_fb_tile_wait == waits + 1 && g_fb_tseq != g_draw_seq, "while its pipeline builds, the draw takes a snapshot");
-    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n && g_fb_tp[0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
-    CHECK(g_fb_tp_n == 1 && g_fb_tp[0].done && g_fb_tp[0].ps, "the tile-reading pipeline is built in the background");
+    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n > tp0 && g_fb_tp[tp0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    CHECK(g_fb_tp_n == tp0 + 1 && g_fb_tp[tp0].done && g_fb_tp[tp0].ps, "the tile-reading pipeline is built in the background");
     g_fb_bar++;   // a game barrier: a snapshot would have to be taken again
     clear(MTLClearColorMake(1, 0, 0, 1));
     id first = g_enc;
@@ -401,7 +402,7 @@ static void tile_case(const char *dir) {
     g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc;
     id<MTLRenderPipelineState> ps = pso_get(pr, nil);
     g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz);
-    CHECK(ps == g_fb_tp[0].ps, "the draw's pipeline is the one built in the background");
+    CHECK(ps == g_fb_tp[tp0].ps, "the draw's pipeline is the one built in the background");
     if (ps) { enc_r_pso(g_enc, ps); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, zero.gpuAddress, 0); enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
     rp_end();
     enc_b_copy_texture_buffer(blit(), attachment, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), result, 0, 256, 1024);
@@ -430,7 +431,7 @@ static void tile_case(const char *dir) {
     g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc;
     id<MTLRenderPipelineState> eps = pso_get(pr, nil);
     g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz);
-    CHECK(eps == g_fb_tp[0].ps, "its pipeline is the one built for the open-pass case");
+    CHECK(eps == g_fb_tp[tp0].ps, "its pipeline is the one built for the open-pass case");
     udc_note_draw(pr, 1);   // the draw path's note that this draw writes attachment 0: a pass that loaded it and wrote nothing stores nothing
     if (eps && g_enc) { enc_r_pso(g_enc, eps); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1}); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, zero.gpuAddress, 0); enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
     rp_end();
@@ -1052,6 +1053,33 @@ static void cut_boundary_case(void) {
     CHECK(r0[1] && r1[1] > r0[1], "encode thread: two reports across a segment boundary read two times");
 }
 
+// ReportValue writes a 16-byte NVNcounterData { (uint64_t)value, timestamp } (matching NVN sdk's
+// SET_REPORT_SEMAPHORE_D = 0x0000f002). A pre-work report before the first encoder takes the
+// segment-start boundary, so bracketing GPU work in an uncut submission measures non-zero GPU
+// time, while an empty submission reads zero elapsed time.
+static void report_value_bracket_case(void) {
+    tex_t colour; target(&colour, 99815);
+    id<MTLBuffer> rep = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; res_add(rep);
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
+    mtl_sub_report_value((uint64_t)rep.contents, 0);
+    clear(MTLClearColorMake(0.25, 0.5, 0.75, 1)); rp_end();
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 0x10);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "report_value bracket submission completed");
+    uint64_t r0[2], r1[2]; memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 0 && r1[0] == 0x10, "ReportValue writes zero-extended 64-bit value (clearing upper 32 bits)");
+    CHECK(r0[1] && r1[1] > r0[1], "ReportValue before and after GPU work in one uncut submission reads start and end timestamps");
+
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    mtl_sub_report_value((uint64_t)rep.contents, 1);
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 2);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "empty report_value submission completed");
+    memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 1 && r1[0] == 2 && r0[1] && r1[1] == r0[1], "ReportValue pair with no GPU work in between reads equal timestamps");
+}
+
 // With Metal encoding on its own thread, submissions that reach it while the GPU still runs an earlier command buffer are held and go to the queue in one commit call (nvn_rec.h,
 // held submissions): their notes and signals follow it, and each one's reports still read its own part of the GPU time. Anything else for the queue recorded inside a later
 // submission (an upload batch, here a queue block) goes after the held ones and before that submission's own command buffer, as when each was committed on its own: the first
@@ -1259,6 +1287,7 @@ static void depth_snap_case(NvProg *pr) {
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;   // the pass that draw opens
     fb_prepare(pr);
     CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == first && g_fb_dsnaps == copies + 1, "the next such draw reuses the copy without ending the pass");
+    fbd_written(dtex);   // simulate that draw writing depth before the barrier (real draws call fbd_note_draw)
     g_fb_bar++;
     fb_prepare(pr);
     CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 2, "a game barrier makes the next one take a fresh copy");
@@ -1279,7 +1308,7 @@ static void depth_snap_case(NvProg *pr) {
 // draw; a cache-invalidating barrier (0x10) or an unbarriered depth clear invalidates the snapshot so a read-only draw ends the pass and sees the newly written depth.
 static void depth_readonly_reuse_case(NvProg *pr) {
     int before = failed; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
-    tex_t output, depth; target(&output, 99924); target(&depth, 99925); mtl_reg_tex(653, &depth, NULL);
+    tex_t output, depth; target(&output, 99924); id<MTLTexture> dtex = target(&depth, 99925); mtl_reg_tex(653, &depth, NULL);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &output; S.tex[1][0] = 653; S.chmask.mask = 0xffffffffu; S.ds.dt = 1; S.ds.dw = 1;
     clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
@@ -1311,7 +1340,7 @@ static void depth_readonly_reuse_case(NvProg *pr) {
     CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 1,
           "after a cache-invalidating barrier, a read-only depth reader ends the pass instead of reusing the stale snapshot");
     // An unbarriered depth clear invalidates the live snapshot so a later read-only draw splits rather than reading pre-clear data.
-    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1;
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; fbd_written(dtex);
     fb_prepare(pr);
     CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 2, "fresh depth writer takes a new live snapshot");
     { uint8_t clr_ops[64] = {0}; op_hdr h = {OP_CLEAR_DS, 8 + sizeof(p_clear_ds)}; p_clear_ds cd = {.depth = 1.0f, .depth_mask = 1};
@@ -1323,14 +1352,14 @@ static void depth_readonly_reuse_case(NvProg *pr) {
     // Repeated read-after-write ping-pong at the same barrier (with non-sampling depth writers in between) promotes on the second split to a live snapshot so later draws stay in one pass.
     g_fb_bar++; g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
-    fb_prepare(pr);   // non-sampling depth writer
+    fb_prepare(pr); fbd_written(dtex);   // non-sampling depth writer
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
     fb_prepare(pr);   // split #1 at this barrier: no live snapshot yet, reads directly
     CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 3 && g_fb_dsnaps == copies + 2,
           "first read-after-write split at a barrier still reads directly without copying");
     g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
-    fb_prepare(pr);   // non-sampling depth writer in next pass (same barrier, no 0x10)
+    fb_prepare(pr); fbd_written(dtex);   // non-sampling depth writer in next pass (same barrier, no 0x10)
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
     fb_prepare(pr);   // split #2 at same barrier: promotes to a live snapshot
     CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsnaps == copies + 3,
@@ -1837,6 +1866,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     reuse_tables_case();
     pool_depth_snapshot_case();
     cut_boundary_case();
+    report_value_bracket_case();
     merge_case();
     pass_split_queued_case();
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);

@@ -322,6 +322,77 @@ int main(void) { @autoreleasepool {
     cap_lines = cap_skipped = 0;
     cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
     EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
+
+    // Pair-grouping boundaries (#3561): live launches reset same-pair R bucketing at file boundaries and every WARM_PAIR_WINDOW
+    // accepted rows so late community-manifest state variants cannot hoist ahead of pso_user.tsv or early-game shaders.
+    {
+        g_shmap[@"2222222222222222"] = @"vertex";
+        pso_skey ra1 = {0}, ra2 = {0}, ra3 = {0};
+        strcpy(ra1.vs, "1111111111111111_b"); ra1.vs_stage = 0;
+        strcpy(ra1.fs, "cccccccccccccccc_b"); ra1.fs_stage = 1;
+        ra1.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; ra1.k.samples = 1; ra1.k.chmask = 0xf;
+        ra2 = ra1; ra2.k.chmask = 0x7;
+        ra3 = ra1; ra3.k.chmask = 0x3;
+        char ha1[sizeof(pso_skey) * 2 + 1], ha2[sizeof(pso_skey) * 2 + 1], ha3[sizeof(pso_skey) * 2 + 1];
+        pso_skey_hex(&ra1, ha1); pso_skey_hex(&ra2, ha2); pso_skey_hex(&ra3, ha3);
+
+        NSString *u_pair = [dir stringByAppendingPathComponent:@"pair_user.tsv"];
+        NSString *s_pair = [dir stringByAppendingPathComponent:@"pair_seed.tsv"];
+        put(dir, @"pair_user.tsv", [NSString stringWithFormat:@"R\t%s\nC\t4444444444444444_b\n", ha1]);
+        put(dir, @"pair_seed.tsv", [NSString stringWithFormat:@"R\t%s\nR\t%s\n", ha1, ha2]);   // ha1 duplicate + ha2 new variant
+
+        g_pre_tool = 0;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[u_pair, s_pair], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("live warm_parse_cap keeps exact-row dedup across files", 3, cap_lines);
+        EXPECT_EQ("live warm_parse_cap does not hoist seed R variants into pso_user.tsv tasks", 1,
+                  cap_tasks.count == 3 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 1 &&
+                  cap_tasks[1]->kind == 2 && [cap_tasks[1]->key isEqualToString:@"4444444444444444_b"] &&
+                  cap_tasks[2]->kind == 1 && cap_tasks[2]->rs.count == 1);
+
+        g_pre_tool = 1;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[u_pair, s_pair], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("offline prebuild tool keeps cross-file pair grouping", 1,
+                  cap_lines == 3 && cap_tasks.count == 2 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 2 &&
+                  cap_tasks[1]->kind == 2);
+        g_pre_tool = 0;
+
+        // Within one file: rows within WARM_PAIR_WINDOW coalesce, while a row past the window starts a new task.
+        NSMutableString *win_txt = [NSMutableString stringWithFormat:@"R\t%s\nR\t%s\n", ha1, ha2];
+        pso_skey rb = {0};
+        strcpy(rb.vs, "2222222222222222_b"); rb.vs_stage = 0;
+        strcpy(rb.fs, "cccccccccccccccc_b"); rb.fs_stage = 1;
+        rb.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; rb.k.samples = 1; rb.k.chmask = 0xf;
+        char hb[sizeof(pso_skey) * 2 + 1];
+        for (int i = 0; i < WARM_PAIR_WINDOW - 2; i++) {
+            rb.k.stream[0].stride = (uint32_t)(i + 1) * 4;
+            pso_skey_hex(&rb, hb);
+            [win_txt appendFormat:@"R\t%s\n", hb];
+        }
+        [win_txt appendFormat:@"R\t%s\n", ha3];
+        NSString *win_tsv = [dir stringByAppendingPathComponent:@"pair_win.tsv"];
+        put(dir, @"pair_win.tsv", win_txt);
+
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[win_tsv], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("live warm_parse_cap accepts all rows across pair window", WARM_PAIR_WINDOW + 1, cap_lines);
+        EXPECT_EQ("live warm_parse_cap groups same-window R rows and splits past WARM_PAIR_WINDOW", 1,
+                  cap_tasks.count == 3 &&
+                  cap_tasks[0]->kind == 1 && [cap_tasks[0]->vkey isEqualToString:@"1111111111111111_b"] && cap_tasks[0]->rs.count == 2 &&
+                  cap_tasks[1]->kind == 1 && [cap_tasks[1]->vkey isEqualToString:@"2222222222222222_b"] && (long)cap_tasks[1]->rs.count == WARM_PAIR_WINDOW - 2 &&
+                  cap_tasks[2]->kind == 1 && [cap_tasks[2]->vkey isEqualToString:@"1111111111111111_b"] && cap_tasks[2]->rs.count == 1);
+
+        g_pre_tool = 1;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[win_tsv], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("offline prebuild tool keeps whole-manifest pair grouping past WARM_PAIR_WINDOW", 1,
+                  cap_lines == WARM_PAIR_WINDOW + 1 && cap_tasks.count == 2 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 3);
+        g_pre_tool = 0;
+    }
     unsetenv("DM_PSO_WARM_MAX");
 
     // Memory headroom and OS pressure budget checks (independent of DM_PSO_WARM_MAX)
@@ -344,6 +415,17 @@ int main(void) { @autoreleasepool {
     g_test_avail_bytes = 800ull << 20;
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
+
+    // Pure warm_budget_floor() contract across macOS (25% spend) and iOS (12.5% spend up to a 7 GiB reserve, 25% above 9.33 GiB).
+    EXPECT_EQ("warm_budget_floor returns 0 for 0 headroom", 0, (long long)warm_budget_floor(0, 1));
+    EXPECT_EQ("macOS warm_budget_floor uses 75% at 8 GiB", (long long)(6ull << 30), (long long)warm_budget_floor(8ull << 30, 0));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 800 MiB", (long long)(700ull << 20), (long long)warm_budget_floor(800ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 1.2 GiB (1050 MiB > 1 GiB)", (long long)(1050ull << 20), (long long)warm_budget_floor(1200ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor clamps 1.05 GiB to 1 GiB floor", (long long)(1ull << 30), (long long)warm_budget_floor(1075ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 87.5% at 6 GiB (768 MiB spend)", (long long)((6ull << 30) - (768ull << 20)), (long long)warm_budget_floor(6ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 7 GiB at 8 GiB (1 GiB spend)", (long long)(7ull << 30), (long long)warm_budget_floor(8ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor holds 7 GiB reserve at 9 GiB", (long long)(7ull << 30), (long long)warm_budget_floor(9ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor restores 75% (3 GiB spend) at 12 GiB", (long long)(9ull << 30), (long long)warm_budget_floor(12ull << 30, 1));
 
     // macOS default pressure level (2 = critical only) ignores warn and trips on critical.
     g_test_avail_bytes = 4ull << 30;
@@ -449,12 +531,14 @@ int main(void) { @autoreleasepool {
         uint64_t trimmed = pbase_trim_archived();
         os_unfair_lock_lock(&g_pbase_lock);
         int arch_gone = hm_get_id(&g_pbase, &bk_arch) == nil;
+        int arch_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_arch) != NULL;
         int comp_kept = hm_get_id(&g_pbase, &bk_comp) == o_comp;
         uint32_t arch_left = g_pbase_arch.n;
         hm_rel(nvn_hm_del(&g_pbase, &bk_comp));
+        nvn_hm_del(&g_pbase_trimmed, &bk_arch);
         os_unfair_lock_unlock(&g_pbase_lock);
-        EXPECT_EQ("pbase_trim_archived drops archived base and keeps freshly compiled base", 1,
-                  trimmed == 1 && arch_gone && comp_kept && arch_left == 0);
+        EXPECT_EQ("pbase_trim_archived drops archived base, records it as trimmed, and keeps freshly compiled base", 1,
+                  trimmed == 1 && arch_gone && arch_trimmed && comp_kept && arch_left == 0);
     }
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.

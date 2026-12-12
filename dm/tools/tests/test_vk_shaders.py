@@ -90,6 +90,26 @@ class UcfbShaders(unittest.TestCase):
             self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
             self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
 
+    def test_spirv_sources_normalizes_windows_separators(self):
+        shader = spirv_with_bindings([(1, 0, 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sub').mkdir()
+            (root / 'sub/a.spv').write_bytes(shader)
+            real_os = vs.os
+            class _WinPath:
+                @staticmethod
+                def relpath(p, start_dir): return real_os.path.relpath(p, start_dir).replace('/', '\\')
+                def __getattr__(self, name): return getattr(real_os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                def __getattr__(self, name): return getattr(real_os, name)
+
+            with patch.object(vs, 'os', _WinOS()):
+                got = list(vs.spirv_sources([str(root)]))
+            self.assertEqual(got, [(hashlib.sha256(shader).hexdigest()[:16], '/sub/a.spv', shader)])
+
 
 @unittest.skipUnless(shutil.which('xcrun'), 'GRO shader decoding uses the Xcode C++ compiler')
 class GroShaders(unittest.TestCase):

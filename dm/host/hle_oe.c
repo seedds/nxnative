@@ -9,6 +9,22 @@
 #include <errno.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
+static int write_launch_file(const char *path, const void *param, size_t n) {
+    char *tmp;
+    if (asprintf(&tmp, "%s.XXXXXX", path) < 0) return 0;
+    int fd = mkstemp(tmp), ok = 0;
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "wb");
+        if (f) {
+            ok = !n || fwrite(param, 1, n, f) == n;
+            if (fclose(f)) ok = 0;
+            if (ok) ok = rename(tmp, path) == 0;
+        } else close(fd);
+        if (!ok) unlink(tmp);
+    }
+    free(tmp);
+    return ok;
+}
 #if !TARGET_OS_IPHONE
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
@@ -20,8 +36,8 @@ int dm_opmode(void) {
     return m;
 }
 // ---------- System notification queue (AppletMessage): front end state changes → fetched by the game every frame with TryPopNotificationMessage ----------
-// Message numbers the host sends: 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
-enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
+// Message numbers the host sends: 4 exit (the player quit while the game holds the exit lock), 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
+enum { MSG_EXIT = 4, MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
@@ -51,6 +67,71 @@ static void mq_push(uint32_t m) {
     g_mq[(g_mqh + g_mqn++) % MQ] = m;
     mq_ev_sync();
     pthread_mutex_unlock(&g_mq_lock);
+}
+// ---------- Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection) ----------
+// A game inside this section asks Horizon not to end it at once when the player closes the software: Horizon sends AppletMessage 4 (ExitRequest)
+// and waits until the game leaves the section (to flush in-memory saves or state) or 15 s pass. Kingdom Hearts II Final Mix buffers saves in memory
+// between periodic flushes and writes them on message 4 (GitHub issue #4008). The front end asks dm_oe_request_exit before quitting:
+// 0 = no exit lock held (quit now); 1 = message 4 queued (once) and done() runs when depth drops to 0. The front end owns the 15 s timeout.
+static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_exit_depth;               // nesting depth of Enter/LeaveExitRequestHandlingSection (clamped at 0)
+static int g_exit_asked;               // message 4 has been queued for the player's quit
+static void (*g_exit_done)(void);      // front end continuation, called once when depth returns to 0 after a request
+static uint64_t g_exit_t0;
+static int g_exit_logs;
+static void oe_exit_section(int delta) {
+    void (*done)(void) = NULL;
+    uint64_t elapsed = 0;
+    int depth = 0, log_this = 0, underflow = 0;
+    pthread_mutex_lock(&g_exit_lock);
+    if (delta > 0) {
+        g_exit_depth += delta;
+        depth = g_exit_depth;
+        log_this = g_exit_logs < 8;
+        if (log_this) g_exit_logs++;
+    } else if (g_exit_depth > 0) {
+        g_exit_depth += delta;
+        if (g_exit_depth < 0) g_exit_depth = 0;
+        depth = g_exit_depth;
+        log_this = g_exit_logs < 8;
+        if (log_this) g_exit_logs++;
+        if (g_exit_depth == 0 && g_exit_asked && g_exit_done) {
+            done = g_exit_done;
+            g_exit_done = NULL;
+            elapsed = now_ns() - g_exit_t0;
+        }
+    } else {
+        underflow = 1;
+    }
+    pthread_mutex_unlock(&g_exit_lock);
+    if (underflow) LOG("oe: LeaveExitRequestHandlingSection called at depth 0 (ignored)");
+    else if (log_this) LOG("oe: exit request handling section %s (depth %d)", delta > 0 ? "entered" : "left", depth);
+    if (done) {
+        LOG("oe: the game left the exit request handling section %.2f s after the exit request: quitting", elapsed / 1e9);
+        done();
+    }
+}
+HLE_FORCE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", "exit request handling section (LockExit): a quit sends message 4 and waits for the game to leave it", void, h_oe_EnterExit, void) { oe_exit_section(+1); }
+HLE_FORCE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", "exit request handling section (UnlockExit): after a quit's message 4, leaving it ends the program", void, h_oe_LeaveExit, void) { oe_exit_section(-1); }
+int dm_oe_request_exit(void (*done)(void)) {
+    int push = 0;
+    pthread_mutex_lock(&g_exit_lock);
+    if (g_exit_depth <= 0) {
+        pthread_mutex_unlock(&g_exit_lock);
+        return 0;
+    }
+    if (!g_exit_asked) {
+        g_exit_asked = 1;
+        g_exit_done = done;
+        g_exit_t0 = now_ns();
+        push = 1;
+    }
+    pthread_mutex_unlock(&g_exit_lock);
+    if (push) {
+        LOG("oe: quit requested while the game holds the exit lock: message 4 (Exit) queued, waiting for the game to leave the section");
+        mq_push(MSG_EXIT);
+    }
+    return 1;
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
     int old = dm_opmode(); if (old == m) return;
@@ -231,9 +312,11 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         char *pp = NULL, *pe = NULL, *pv = NULL, *ou = NULL;
         if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xfff)) < 0) die("%s: out of memory", call);
         if (open_users && asprintf(&ou, "DM_OPEN_USERS=%x", open_users) < 0) die("%s: out of memory", call);
-        FILE *po = fopen(pp, "wb");
-        if (!po || (n && fwrite(param, n, 1, po) != 1)) LOG("[RED] %s: cannot write %s", call, pp);
-        if (po) fclose(po);
+        if (!write_launch_file(pp, param, n)) {
+            LOG("[RED] %s: cannot write %s", call, pp);
+            free(pp); free(pe); free(pv); free(ou);
+            return 0;
+        }
         free(pp); env[k++] = out->own[0] = pe; env[k++] = out->own[1] = pv;
         if (ou) env[k++] = out->own[2] = ou;
     }
@@ -287,10 +370,11 @@ static const char *prog_name(int index) {   // the profile's name of a program o
     (void)index; return NULL;
 }
 __attribute__((weak)) void front_program_handoff(int index, const char *name) { (void)index; (void)name; }   // front.h; the iOS front end has it
-// End this program and start program `index` with the parameters in its place (oe::ExecuteProgram), or the application's first program afresh (relaunch, oe::RequestToRelaunchApplication)
-static void oe_start(int index, const void *param, size_t n, int relaunch) {
+enum oe_start_kind { OE_EXECUTE, OE_RELAUNCH, OE_RESTART };
+static void oe_start(int index, const void *param, size_t n, enum oe_start_kind kind) {
+    int relaunch = kind == OE_RELAUNCH;
     if (relaunch) { index = 0; param = NULL; n = 0; }
-    const char *what = relaunch ? "oe::RequestToRelaunchApplication" : "oe::ExecuteProgram";
+    const char *what = relaunch ? "oe::RequestToRelaunchApplication" : kind == OE_RESTART ? "oe::RestartProgram" : "oe::ExecuteProgram";
     char hex[3 * 32 + 1] = "", call[192]; for (size_t i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, " %02x", ((const uint8_t *)param)[i]);
     if (relaunch) snprintf(call, sizeof call, "%s", what); else snprintf(call, sizeof call, "%s(%d, %zu bytes of parameters:%s)", what, index, n, hex);
     int cur = (int)(DM_GAME_PROGRAM_ID & 0xfff);
@@ -308,6 +392,12 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
         if (fp) fclose(fp);
         LOG("%s: program %d recorded, this program ends", call, ix);
         front_program_handoff(ix, prog_name(ix));
+    } else if (kind == OE_RESTART) {   // iOS, one program: the next opening consumes the restart parameter
+        const char *path = getenv("DM_RESTART_OUT");
+        if (path && *path && write_launch_file(path, param, n)) {
+            LOG("%s: restart recorded for the next app launch", call);
+            front_program_handoff(cur, NULL);
+        } else LOG("[RED] %s: cannot record the restart parameter", call);
     } else if (relaunch || index == cur) {   // the iPhone, an app of one program
         LOG("[RED] %s: this program cannot start itself again here; it ends", call);
         front_program_handoff(cur, prog_name(cur));
@@ -315,11 +405,15 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
     dm_host_shutdown(what);
     for (;;) pause();   // another thread is ending the host
 }
-void dm_oe_execute(int index, const void *param, size_t n) { oe_start(index, param, n, 0); }
+void dm_oe_execute(int index, const void *param, size_t n) { oe_start(index, param, n, OE_EXECUTE); }
 HLE_FORCE("_ZN2nn2oe14ExecuteProgramEiPKvm", "end this program and start another of the application (DM_PROGRAMS on the Mac); never returns", void, h_oe_ExecProgram, int index, const void *param, size_t n) { dm_oe_execute(index, param, n); }
+// DELTARUNE launches its chapters by restarting the current program with a command line.
+HLE_FORCE("_ZN2nn2oe14RestartProgramEPKvm", "restart the current program with its launch parameter; never returns", void, h_oe_RestartProgram, const void *param, size_t n) {
+    oe_start((int)(DM_GAME_PROGRAM_ID & 0xfff), param, n, OE_RESTART);
+}
 // Super Smash Bros. Ultimate 13.0.5 calls it after Options > Language > Yes ("the software will restart"), once the new language is saved. The SDK asks the am application proxy, which the
 // host never opens: applet::RequestToLaunchApplication read through the null proxy (sdk+0x804c8, SIGSEGV at address 0)
-HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, 1); }
+HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, OE_RELAUNCH); }
 // The SDK 3 entry point transfers a work buffer to the am capture applet. The host has no system recorder or application proxy, so leave the caller's buffer alone.
 HLE_FORCE("_ZN2nn2oe23EnableGamePlayRecordingEPvm", "start system video recording with a work buffer; the host has no system recording", void, h_oe_EnableGameplayRec, void *work, size_t size) { (void)work; (void)size; }
 HLE_FORCE("_ZN2nn2oe16DisableRecordingEv", "video recording switch; the host has no system recording", void, h_oe_DisableRec, void) {}
@@ -377,8 +471,16 @@ HLE_FORCE("_ZN2nn2gs3sdk26SetGraphicsFrameLengthModeENS1_23GraphicsFrameLengthMo
           void, h_gs_FrameLength, int mode) {
     static int last = -1; if (mode != last) { LOG("gs: graphics frame length mode %d (0 auto, 1 30 fps, 2 60 fps, 3 120 fps)", mode); last = mode; }
 }
-HLE_FORCE("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", "default display resolution: 1920x1080 docked, 1280x720 handheld", void, h_oe_DefRes, int *w, int *h) {
-    int con = opmode() == 1; if (w) *w = con ? 1920 : 1280; if (h) *h = con ? 1080 : 720;
+// A Switch 2 game docked reads the TV's resolution here, as the console reports it: the tier QueryDisplayBufferMaxResolution and ListDisplays give (hle_vi.c: DM_DISPLAY_RES, else the
+// largest the host display holds). Hogwarts Legacy (Switch 2) sizes its DLSS output from it: with 1920x1080 it rendered 960x540, with 2560x1440 1280x720, as Digital Foundry measured
+// on a 1440p TV. Handheld, and every Switch 1 game, keeps 1280x720 and 1920x1080.
+HLE_FORCE("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", "default display resolution: docked 1920x1080 (a Switch 2 game: the TV tier, hle_vi.c), handheld 1280x720", void, h_oe_DefRes, int *w, int *h) {
+    int con = opmode() == 1, tw = 1920, th = 1080;
+    if (con && dm_sdk_ounce() && dm_vi_docked_res(&tw, &th)) {
+        static atomic_int once;
+        if (!atomic_exchange(&once, 1)) LOG("oe::GetDefaultDisplayResolution: %dx%d (docked, the Switch 2 TV tier)", tw, th);
+    }
+    if (w) *w = con ? tw : 1280; if (h) *h = con ? th : 720;
 }
 HLE_FORCE("_ZN2nn2oe38GetDefaultDisplayResolutionChangeEventEPNS_2os11SystemEventE", "default display resolution change event: bound, never signaled (the operation mode notification carries the change)",
           void, h_oe_DefResEv, void *ev) { hle_bind_system_event(ev, 0); }

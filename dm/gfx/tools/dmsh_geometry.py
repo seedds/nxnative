@@ -49,11 +49,11 @@ def reader(src):
     viewports is not implemented.
     Unknown expressions are rejected rather than losing their culling effect.
     """
-    builtin = 'gl_BuiltIn_5253'
+    builtin = 'gl_ViewportMask'
     if builtin not in src:
         return src
     store = re.compile(r'\bspvArrayCopyFromStackToStack\(\s*' + builtin
-                       + r'\s*,\s*as_type<int>\((\w+)\)\.elements\s*\);')
+                       + r'\s*,\s*as_type<int>\((\w+)\)(?:\.elements)?\s*\);')
     lowered, n = store.subn(r'dm_gs_viewport_mask = as_type<uint>(\1);', src)
     if not n or builtin in lowered or 'dm_gs_viewport_mask' in src:
         raise ValueError('geometry reader: unsupported viewport-mask expression')

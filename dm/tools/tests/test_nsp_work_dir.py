@@ -45,6 +45,7 @@ class WorkDir(unittest.TestCase):
         said, seen = [], {}
         def stop(env, *a): seen.update(env); raise Stop()
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
+             mock.patch.object(nsp, 'package_reader'), \
              mock.patch.object(nsp, 'decompress_nsz', return_value=fam) as nsz, mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
              mock.patch.object(nsp, 'WORK_DIR', setting), mock.patch.object(nsp, 'BUILD_ROOT', root), mock.patch.object(nsp, 'check_prereqs', side_effect=stop), \
              mock.patch.object(nsp, 'say', side_effect=said.append):
@@ -177,6 +178,7 @@ class ScratchWork(unittest.TestCase):
         args = nsp.parse_args([str(self.nsps), '-k', str(self.tmp / 'prod.keys')])
         said = []
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
+             mock.patch.object(nsp, 'package_reader'), \
              mock.patch.object(nsp, 'decompress_nsz', return_value=fam), mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
              mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'check_prereqs', side_effect=on_prereqs), \
              mock.patch.object(nsp, 'say', side_effect=said.append):

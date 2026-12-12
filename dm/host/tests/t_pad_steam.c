@@ -1,6 +1,6 @@
 // Valve's first Steam Controller's reports and commands (pad_steam.h): its buttons by position, the triggers past half or through their click, the left pad as the d-pad
 // only when clicked, the joystick and the left pad sharing one pair of fields, the right pad as the right stick while touched, a receiver's connect events, the command
-// bytes, Steam's list of the controllers it turns into its virtual pad, and Steam's user client; the bits and the left pad's place DM_HID_LOG logs
+// bytes, Steam's list of the controllers it turns into its virtual pad, and Steam's user client; DM_PAD_LETTERS: the buttons by its letters; the bits and the left pad's place DM_HID_LOG logs
 #include <assert.h>
 #include <stdio.h>
 #include "../pad_steam.h"
@@ -29,6 +29,7 @@ static int ble(const uint8_t *pkt, size_t n) {
 static uint64_t ble_press(uint32_t b) { uint8_t pkt[] = {PAD_STEAM_BLE_STATE | PAD_STEAM_BLE_BUTTONS, 0, (uint8_t)b, (uint8_t)(b >> 8), (uint8_t)(b >> 16)}; assert(ble(pkt, sizeof pkt)); return m; }
 
 int main(void) {
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     // not a state report: the battery (as a wired controller sent it), a receiver's event, a short or foreign report
     static const uint8_t battery[16] = {0x01, 0x00, 0x04, 0x0b, 0x9f, 0x17, 0, 0, 0, 0, 0, 0, 0x88, 0x14, 0x64};
     assert(!pad_steam_state(&p, battery, sizeof battery, &m, s));
@@ -41,6 +42,13 @@ int main(void) {
     assert(press(PAD_STEAM_STICK_CLICK) == DM_BTN_LS && press(PAD_STEAM_RPAD_CLICK | PAD_STEAM_RPAD_TOUCH) == DM_BTN_RS);
     assert(press(PAD_STEAM_LT) == DM_BTN_ZL && press(PAD_STEAM_RT) == DM_BTN_ZR);   // pulled through the click
     assert(press(PAD_STEAM_STEAM | PAD_STEAM_LGRIP | PAD_STEAM_RGRIP) == 0);          // no Switch button
+    // DM_PAD_LETTERS: by its letters, an Xbox pad's; the rest as before
+    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
+    assert(press(PAD_STEAM_A) == DM_BTN_A && press(PAD_STEAM_B) == DM_BTN_B && press(PAD_STEAM_X) == DM_BTN_X && press(PAD_STEAM_Y) == DM_BTN_Y);
+    assert(press(PAD_STEAM_LB | PAD_STEAM_START) == (DM_BTN_L | DM_BTN_PLUS));
+    assert(press(PAD_STEAM_LPAD_TOUCH | PAD_STEAM_LPAD_CLICK | PAD_STEAM_LPAD_UP) == DM_BTN_UP);
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
+    assert(press(PAD_STEAM_A) == DM_BTN_B);
     // analog triggers press ZL / ZR from half on
     state(0, 127, 127, 0, 0, 0, 0); pad_steam_state(&p, r, sizeof r, &m, s); assert(m == 0);
     state(0, 128, 255, 0, 0, 0, 0); pad_steam_state(&p, r, sizeof r, &m, s); assert(m == (DM_BTN_ZL | DM_BTN_ZR));
@@ -130,6 +138,9 @@ int main(void) {
     assert(!pad_steam_ble_state(&p, first, sizeof first, &m, s) && p.seg == 1);
     assert(!pad_steam_ble_state(&p, first, sizeof first, &m, s) && p.seg == 1);   // segment 0 again: a new packet
     assert(ble_press(PAD_STEAM_Y) == DM_BTN_X);
+    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
+    assert(ble_press(PAD_STEAM_A) == DM_BTN_A && ble_press(PAD_STEAM_B) == DM_BTN_B && ble_press(PAD_STEAM_X) == DM_BTN_X && ble_press(PAD_STEAM_Y) == DM_BTN_Y);
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     // commands in segments of feature report 3: the same bytes, the header's last flag on the final one
     uint8_t seg[4][PAD_STEAM_BLE_LEN];
     pad_steam_cmd(c, PAD_STEAM_CMD_CLEAR_MAPPINGS);

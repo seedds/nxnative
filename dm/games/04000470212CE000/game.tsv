@@ -1,0 +1,36 @@
+# Kunitsu-Gami: Path of the Goddess (Switch 2), Capcom's RE Engine on SDK 20.5.1 and NVN2.
+
+# ---- Identity ----
+title_id	04000470212CE000
+program_id	04000470212CE000
+
+# ---- App ----
+name	Kunitsu-Gami: Path of the Goddess
+ipa	KunitsuGamiPathOfTheGoddess.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	4.1.0	main=a005c266c548652af68725ad9e521d62	sdk=fe9eb710b634853c5ba65640f77e14b7
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The loaded modules supply main's imports with the host's hooks; subsdk0 (C / libc) and subsdk1 (DLSS / NGX) are not loaded.
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup requests an 8.85 GiB heap (SetHeapSize 0x236600000) and reserves no alias regions through gameplay; keep a 9 GiB heap beside the 4.38 GiB alias region and 256 MiB stacks.
+mem_reserve	0x378000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Kunitsu-Gami: Path of the Goddess shaders
+
+# ---- Graphics ----
+depth_mode	zero

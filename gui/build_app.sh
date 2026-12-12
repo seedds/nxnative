@@ -2,12 +2,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="NxNative"
 DIST_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date -u +%Y%m%d%H%M)}"
 APP_VERSION="${APP_VERSION:-1.0.${BUILD_NUMBER}}"
 MAKE_DMG="${MAKE_DMG:-0}"
+BUNDLE_REPO="${BUNDLE_REPO:-1}"
 
 SWIFT_ARGS=()
 for arg in "$@"; do
@@ -36,6 +38,19 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 # Build AppIcon.icns directly via make_icon.swift
 swift "$SCRIPT_DIR/make_icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
+# Bundle the build-required repository files as a single compressed archive so users
+# do not need a separate GitHub clone and ad-hoc codesign never modifies native tools.
+if [[ "$BUNDLE_REPO" == "1" ]]; then
+    python3 "$SCRIPT_DIR/bundle_repo.py" \
+        "$REPO_ROOT" \
+        "$APP_BUNDLE/Contents/Resources/nxnative-repo.tar.gz" \
+        "$APP_BUNDLE/Contents/Resources/nxnative-repo.stamp"
+fi
+
+# The privacy usage strings a packed game app carries (dm/mac/pack_app.py info_plist; NSMicrophoneUsageDescription when the game takes audio input).
+# A game started from here runs as this app's child, so macOS holds this app responsible for its Bluetooth (DM_SW2), microphone (DM_MIC) and
+# local network (DM_NETWORK=lan) requests and reads the strings from this Info.plist, not the game's: without the Bluetooth or microphone
+# string, macOS ends the game at its first request for it (docs/frontends.md, Privacy permissions on Mac; dm/tools/tests/test_gui_app.py).
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -63,6 +78,16 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <string>public.app-category.games</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Games started from nxnative connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Games started from nxnative use the microphone for in-game audio input.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Games started from nxnative find other players on this Wi-Fi for local play.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_http._tcp</string>
+    </array>
 </dict>
 </plist>
 EOF

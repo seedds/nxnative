@@ -1,0 +1,32 @@
+# EA SPORTS FC 25, Frostbite, Nintendo SDK 17.5.0.
+
+title_id	010054E01D878000
+program_id	010054E01D878000
+
+name	EA SPORTS FC 25
+ipa	EaSportsFc25.ipa
+app_category	public.app-category.games
+
+build	v1703936	1.7e.e73a	main=39296bb1fd4a3f20e9e091c5a96bf397	sdk=849bbf194a39b4092420bfebf4e97323
+package	v1703936
+shader_versions	v1703936
+fps_target	60
+
+# The NVN renderer is an NRO collected from the RomFS at rewrite time.
+modules	main sdk
+romfs_marker	Data/NX/superbundlelayout/installpackage_07/cas_01.cas
+zip_store	.cas:.nro:.nrs:.metallib
+
+# The Mac match used this 6 GiB layout with 4.25 GiB of alias space, a 1.25 GiB heap region,
+# and 256 MiB each for the prefix and stacks. The game asks for a 1.22 GiB heap.
+mem_reserve	0x180000000
+mem_alias	0x110000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x600000
+
+depth_mode	zero
+shader_groups	/Data/=data /Patch/=patch
+shader_note	EA SPORTS FC 25 shaders
+# The renderer shares control sections across shaders that differ only in these GLSLC compile bytes.
+shader_key_skip	0x7d0+0x18

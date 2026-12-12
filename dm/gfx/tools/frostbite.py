@@ -119,7 +119,7 @@ def cas_path(romfs, cid, chunks):
     """The cas file a cas id names"""
     pi, n = struct.unpack_from('>IH', cid, 2)
     if pi not in chunks: raise ValueError(f'cas id {cid.hex()}: no install chunk has persistentIndex {pi:#x}')
-    return os.path.join(romfs, 'Patch' if cid[1] else 'Data', 'NX', chunks[pi], f'cas_{n:02d}.cas')
+    return os.path.join(romfs, 'Patch' if cid[1] else 'Data', 'NX', *(p for p in chunks[pi].split('/') if p), f'cas_{n:02d}.cas')
 
 
 def manifest(d, off):

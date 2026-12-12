@@ -1,0 +1,30 @@
+# Deep Rock Galactic: Survivor 1.0.3 (Switch v196608). Unity 6000.4.12f1 IL2CPP, FMOD, Nintendo SDK 21.4.11, NVN.
+title_id	01003EC027CC8000
+program_id	01003EC027CC8000
+name	Deep Rock Galactic: Survivor
+ipa	DeepRockGalacticSurvivor.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=84ca95b165e778e31a812f5e361d5845	subsdk0=ad9ab2f4d3a3f5beff99d002777afa57	sdk=f1dac4718472539c213a4892547608a5
+package	v196608
+shader_versions	v196608
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Match the depth mode the game sets before drawing when building pipeline bases.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Deep Rock Galactic: Survivor shaders
+
+# Use the shared Unity NVN pacing rule to accept each fresh vblank at 60 Hz.
+fps_target	60

@@ -57,6 +57,7 @@ typedef struct event { int signaled; int refs; } event_t;
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
+    uint32_t init_fpcr, init_fpsr;   // Creator's FPU status captured at CreateThread (Horizon's KThreadContext::CloneFpuStatus), restored before dm_thread_enter
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
     int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
@@ -441,6 +442,9 @@ static void *thread_main(void *p) {
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
+#endif
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -597,7 +601,7 @@ static void hitch_log(const hitch_t *h) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;
             if (m) { q += (size_t)snprintf(w + q, n - q, " %s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base)); g++; }
             else if (k > 5) continue;
-            else if (dladdr((void *)a, &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
+            else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
             else q += (size_t)snprintf(w + q, n - q, " %#llx", (unsigned long long)a);
         }
     }
@@ -879,7 +883,7 @@ void svc_thread_dump(void) {
                     for (int k = 0; k < npc && p < (int)sizeof line - 80; k++) {
                         uint64_t pc = pcs[k];
                         Dl_info di = {0}; module_t *m = module_of((void *)pc);
-                        int have = !m && dladdr((void *)pc, &di);
+                        int have = !m && dladdr((void *)(k && pc ? pc - 1 : pc), &di);
                         if (m) p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
                         else if (have && di.dli_sname && strcmp(di.dli_sname, "<redacted>") != 0) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));
                         else if (have && di.dli_fname && *di.dli_fname) { const char *sl = strrchr(di.dli_fname, '/'); const char *im = (sl && sl[1]) ? sl + 1 : di.dli_fname; p += snprintf(line + p, sizeof line - p, " %s+%#lx(%#llx)", im, (unsigned long)(pc - (uint64_t)di.dli_fbase), (unsigned long long)pc); }
@@ -1198,7 +1202,7 @@ int svc_thread(int num, uint64_t *regs) {
     if (me) { me->yield_pending = 0; me->hand_epoch++; }   // the handoff is complete: threads this one made runnable no longer hold it
     return r;
 }
-// A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: what writes such a word is not known (issue #872), so the first eight are logged
+// A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: log the first eight
 // with the address, the word, the thread that waited and the return address of the SVC that met it (called without G)
 static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32_t owner, const char *role, uint32_t thread, const char *from, uint64_t lr, const char *answer) {
     static _Atomic int n;
@@ -1215,9 +1219,18 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
+#if defined(__aarch64__)
+        // Horizon's svcCreateThread clones the creator's FPCR and FPSR onto the new thread (KThreadContext::CloneFpuStatus);
+        // Darwin's pthread_create starts every thread with FPCR = 0, dropping flush-to-zero (FZ) on worker threads spawned after main sets it.
+        uint64_t init_fpcr = 0, init_fpsr = 0;
+        __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(init_fpcr), "=r"(init_fpsr));
+#endif
         thr_t *t = calloc(1, sizeof *t);
         pthread_cond_init(&t->cv, NULL); pthread_cond_init(&t->pcv, NULL);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
+#if defined(__aarch64__)
+        t->init_fpcr = (uint32_t)init_fpcr; t->init_fpsr = (uint32_t)init_fpsr;
+#endif
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
         t->prio = (int)regs[4]; t->core = (int)regs[5] >= 0 ? (int)regs[5] : 0; t->mask = 1ull << t->core;
@@ -1351,8 +1364,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (ld32(addr) == (owner | WAITERS_BIT)) {
             // Horizon (KConditionVariable::WaitForAddress) waits only behind the thread the owner handle names, looked up without the current-thread pseudo handle: a handle that names
             // no thread (0, a closed handle, another object's) answers InvalidHandle at once, with no wait; what the caller does next is its own code's choice. The host used to block
-            // on the tag match alone, so a lock word with owner 0 and the waiters bit (0x40000000) held its caller until some thread released that address
-            // (Digimon Story Time Stranger's PoseWorker threads on an iPhone, issue #872)
+            // on the tag match alone, so a lock word whose owner handle named no thread held its caller until some thread released that address
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
             if (!o) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];

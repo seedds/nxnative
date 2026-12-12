@@ -8,7 +8,7 @@ Base game 1.0.0 (v0) and update 1.0.0a (v65536), SDK 13.3.0, HAL Laboratory's en
 |---|---|---|
 | `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | no system resource; the game sets a 3.14 GB heap in the 3.25 GB heap region |
 | `modules main subsdk0 sdk` | `game.tsv` | the game demuxes its WebM with NintendoSDK_movie; the host decodes VP9 video and Vorbis audio |
-| BaseSystem initialization before dependent Info setup | [`patches.py`](patches.py) | the game's parallel initialization caches a manager before the job that creates it finishes; see below |
+| BaseSystem initialization before dependent Info setup | `dm/tools/engine_patches.py` | engine-wide HAL Basil rule: the game's parallel initialization caches a manager before the job that creates it finishes; see below |
 | 60 fps scene defaults | [`basil_defaults.tsv`](basil_defaults.tsv) | selects the game's one-refresh fixed-rate mode and gives its variable-rate mode a 60 fps target |
 
 All 4,503 shaders are built for the Mac.
@@ -33,7 +33,7 @@ The fault is Basil's integer member-load instruction: `Scn.Step.Info.RewardGet.M
 
 This is a dependency in the game's own code. The existing movie Stop/destructor fences do not order these jobs, and `DM_PREEMPT=1` still reproduced the crash. Shared decoder/event code is left alone. Logging before the source read can hide the race by changing timing; it is not a fix.
 
-The function-matched game patch wraps the native `Parallel.Manager.Add` binding. After the original Add, only the exact `Scn.Step.Modules` / `InitializeBaseSystem` task invokes the game's own `ExecuteAndWait`, using its original VM-call context. The caller then queues Info and Decor for its existing parallel batch. Other classes and methods retain their original queue behavior. Complete-function fingerprints locate Add, ExecuteAndWait and the task runner that proves the instance/type-name layout; a missing or ambiguous function installs no patch. There are no fixed addresses or game checks in the host, no sleep, movie skip or null guard. The binding is **game**, at its loosest correct scope: other Basil games do not establish this initialization dependency.
+The engine-wide function-matched patch in `dm/tools/engine_patches.py` wraps the native `Parallel.Manager.Add` binding. After the original Add, only the exact `Scn.Step.Modules` / `InitializeBaseSystem` task invokes the game's own `ExecuteAndWait`, using its original VM-call context. The caller then queues Info and Decor for its existing parallel batch. Other classes and methods retain their original queue behavior. Complete-function fingerprints locate Add, ExecuteAndWait and the task runner that proves the instance/type-name layout; a missing or ambiguous function installs no patch. There are no fixed addresses or game checks in the host, no sleep, movie skip or null guard. The binding is **engine**, at its loosest correct scope: both Kirby's Dream Buffet and [Kirby and the Forgotten Land](../01004D300C5AE000/README.md#audio) (`#450`, `#3803`) exhibit this same `Scn.Step.Modules.Initialize()` dependency race across two HAL Basil engine builds.
 
 The extra queue wait occurs during module initialization. The short name predicate also runs for other Add calls; its CPU cost is estimated negligible, while the change in scene-loading time from ordering the dependent jobs has not been measured.
 

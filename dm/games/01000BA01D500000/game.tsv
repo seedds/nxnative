@@ -1,0 +1,40 @@
+# Touhou Mystia's Izakaya 1.0.2 (Switch, v131072), Unity 2021.3.28f1 IL2CPP, SDK 16.2.4, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01000BA01D500000
+program_id	01000BA01D500000
+
+# ---- App ----
+name	Touhou Mystia's Izakaya
+ipa	TouhouMystiasIzakaya.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=232b28fed05ed8195bb1d9fe4bb4d11d	subsdk0=091bc184412bfb0ec5e395eafa4f7dd1	sdk=12f161039300861f1054371f0e36b8c9
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/LaunchMode.txt
+zip_store	.assets:.bundle:.dat:.resource:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves address regions in the alias space.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave alias space for Unity's later regions when loading the title menu and opening scene.
+stdalloc_cap	0x80000000
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Touhou Mystia's Izakaya shaders

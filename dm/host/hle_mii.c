@@ -251,7 +251,7 @@ static int mii_write(const char *dir, const char *name, int parts, size_t size) 
     if (!ok) LOG("[RED] mii: cannot write the Mii model stand-in %s", p);
     return ok;
 }
-// One stand-in serves both archives, the Switch's MiiModel (0100000000000802) and the Switch 2's (0400000000000849), whose files have the same layout (Nintendo Switch Sports Resort's
+// One stand-in serves all three Mii model archives, the Switch's MiiModel (0100000000000802) and the Switch 2's MiiModel / MiiResource (0400000000000802 and 0400000000000849), whose files have the same layout (Nintendo Switch Sports Resort's
 // accessors, main+0x1cdcd80..+0x1cdd0c4: 11 texture part kinds from +0x64 in 0x1c-byte entries, 12 shape kinds from +0x6c in 0x58-byte entries, hair transforms at +0x12704, faceline
 // at +0x14c24); the Switch 2's adds its own texture sets, OunceTexture{Low,Mid,High}{Linear,SRGB}.dat, and a game reads only the files it names. Written once per process (the query
 // and the mount both ask, for either archive), so a host with another layout never leaves old files behind; again only if the directory changes (a test's DM_TEMP)

@@ -31,6 +31,7 @@ struct GameDetailView: View {
     @State private var envSaveFeedback: String?
 
     @State private var cheatsOverview: CheatsOverview?
+    @State private var cheatImportError: String?
     @State private var saveSummary: SaveSummary?
     @State private var backupMessage: String?
 
@@ -38,10 +39,11 @@ struct GameDetailView: View {
     @State private var showingPreviousLog = false
     @State private var logRedOnly = false
     @State private var logSearch = ""
-    @State private var showNoSavedBuild = false
+    @State private var missingSourcePath: String?
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
+    @State private var copiedBuildID: String?
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
@@ -77,12 +79,40 @@ struct GameDetailView: View {
         }
         .onAppear { reloadAll() }
         .onChange(of: game.id) { _, _ in reloadAll() }
-        .alert("No saved build settings", isPresented: $showNoSavedBuild) {
-            Button("OK", role: .cancel) {}
+        .alert("Saved source not found", isPresented: Binding(
+            get: { missingSourcePath != nil },
+            set: { if !$0 { missingSourcePath = nil } }
+        )) {
+            Button("Choose Source…") {
+                missingSourcePath = nil
+                if pickSourceAndRebuild() {
+                    onBack()
+                }
+            }
+            Button("Cancel", role: .cancel) { missingSourcePath = nil }
         } message: {
-            Text("\(game.name) was not built from this app yet. Build it once from the builder (Input: its NUP file or NSP folder); after that, Rebuild uses the same settings.")
+            Text("\(game.name)'s saved source path does not exist:\n\(missingSourcePath ?? "")\n\nConnect the drive or choose its new location.")
         }
-        .onChange(of: showingPreviousLog) { _, _ in reloadLog() }
+        .alert("Could Not Import Cheat File", isPresented: Binding(
+            get: { cheatImportError != nil },
+            set: { if !$0 { cheatImportError = nil } }
+        )) {
+            Button("OK", role: .cancel) { cheatImportError = nil }
+        } message: {
+            Text(cheatImportError ?? "")
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab == .logs {
+                reloadLog()
+            }
+        }
+        .onChange(of: showingPreviousLog) { _, _ in
+            if selectedTab == .logs {
+                reloadLog()
+            } else {
+                logSnapshot = nil
+            }
+        }
     }
 
     // MARK: - Header
@@ -108,6 +138,19 @@ struct GameDetailView: View {
                     Text("v\(game.version)")
                     Text("·")
                     Text(game.titleID).textSelection(.enabled)
+                    if let buildID = game.buildID {
+                        Text("·")
+                        HStack(spacing: 4) {
+                            Text("build \(buildID)").textSelection(.enabled)
+                            Button {
+                                copyBuildID(buildID)
+                            } label: {
+                                Image(systemName: copiedBuildID == buildID ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.plain)
+                            .help(copiedBuildID == buildID ? "Copied" : "Copy build ID (\(buildID))")
+                        }
+                    }
                     if let chain = game.chain {
                         Text("·")
                         Text("chain \(chain)")
@@ -146,6 +189,8 @@ struct GameDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
+                    let rebuilding = state.isRebuilding(game)
+                    let queued = state.isRebuildQueued(game)
                     Button {
                         state.launchGame(game, showNativeLauncher: false)
                     } label: {
@@ -154,14 +199,20 @@ struct GameDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(rebuilding)
 
-                    let rebuilding = state.isRebuilding(game)
-                    let queued = state.isRebuildQueued(game)
                     Button {
-                        if state.rebuild(game) {
+                        switch state.rebuild(game) {
+                        case .queued:
                             onBack()   // the builder card shows the progress
-                        } else {
-                            showNoSavedBuild = true
+                        case .running:
+                            break
+                        case .noSavedBuild:
+                            if pickSourceAndRebuild() {
+                                onBack()
+                            }
+                        case .missingInput(let path):
+                            missingSourcePath = path
                         }
                     } label: {
                         Label(rebuilding ? "Rebuilding…" : queued ? "Rebuild (queued)" : state.isBuildBusy ? "Queue Rebuild" : "Rebuild",
@@ -169,13 +220,14 @@ struct GameDetailView: View {
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
                     .disabled(rebuilding || queued)
-                    .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
-                          ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
+                    .help(state.savedBuild(for: game).map { "Rebuild over this app with its saved build settings (input \($0.inputPath))" }
+                          ?? "Choose this game's source folder or .nup file and rebuild over this app in place")
 
                     Menu {
                         Button("Launch with Native Settings Window") {
                             state.launchGame(game, showNativeLauncher: true)
                         }
+                        .disabled(rebuilding)
                         Button("Reveal .app in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
                         }
@@ -269,7 +321,7 @@ struct GameDetailView: View {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
                             Picker("", selection: $selectedUserSlot) {
-                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
@@ -502,7 +554,7 @@ struct GameDetailView: View {
                     Toggle("Cheats Enabled (Master Switch)", isOn: Binding(
                         get: { !overview.masterSwitchOff },
                         set: { enabled in
-                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: game.cheatsURL, titleID: game.titleID)
+                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: overview.folderURL, titleID: game.titleID)
                             reloadCheats()
                         }
                     ))
@@ -518,13 +570,61 @@ struct GameDetailView: View {
                 }
 
                 Button {
-                    openOrCreateDirectory(game.cheatsURL)
+                    openOrCreateDirectory(effectiveCheatsFolder)
                 } label: {
                     Label("Open Cheats Folder", systemImage: "folder")
                 }
             }
             .padding(.horizontal, 20)
             .padding(.top, 14)
+
+            if !game.programBuildIDs.isEmpty {
+                HStack(spacing: 10) {
+                    if game.programBuildIDs.count == 1, let buildID = game.buildID {
+                        Text("This game: v\(game.version) · build \(buildID)")
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            copyBuildID(buildID)
+                        } label: {
+                            Label(copiedBuildID == buildID ? "Copied" : "Copy Build ID",
+                                  systemImage: copiedBuildID == buildID ? "checkmark" : "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("This game: v\(game.version) · \(game.programBuildIDs.count) programs")
+                                .font(.callout.monospaced())
+                            HStack(spacing: 8) {
+                                ForEach(game.programBuildIDs, id: \.self) { bid in
+                                    HStack(spacing: 4) {
+                                        Text(bid)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                        Button {
+                                            copyBuildID(bid)
+                                        } label: {
+                                            Image(systemName: copiedBuildID == bid ? "checkmark" : "doc.on.doc")
+                                                .font(.caption)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(copiedBuildID == bid ? "Copied" : "Copy build ID (\(bid))")
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.quaternary, in: Capsule())
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 20)
+            }
 
             if cheatsOverview?.safeModeFlagPresent == true {
                 HStack(spacing: 8) {
@@ -538,17 +638,41 @@ struct GameDetailView: View {
             }
 
             if let overview = cheatsOverview, !overview.buildFiles.isEmpty {
+                let sortedFiles = overview.buildFiles.sorted { lhs, rhs in
+                    let lm = game.matchesCheatBuildID(lhs.buildID)
+                    let rm = game.matchesCheatBuildID(rhs.buildID)
+                    if lm != rm { return lm }
+                    return lhs.buildID.localizedCaseInsensitiveCompare(rhs.buildID) == .orderedAscending
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        ForEach(overview.buildFiles) { buildFile in
+                        ForEach(sortedFiles) { buildFile in
+                            let knownBuild = !game.programBuildIDs.isEmpty
+                            let isThisGame = knownBuild && game.matchesCheatBuildID(buildFile.buildID)
                             GroupBox {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    HStack {
+                                    HStack(spacing: 8) {
                                         Text("Build \(buildFile.buildID)")
                                             .font(.headline.monospaced())
+                                        if knownBuild {
+                                            Text(isThisGame ? "This game" : "Another version")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    (isThisGame ? Color.green : Color.orange).opacity(0.16),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(isThisGame ? .green : .orange)
+                                        }
                                         Spacer()
                                         let enabledCount = buildFile.entries.filter { $0.kind == .cheat && $0.enabled }.count
                                         Text("\(enabledCount) active")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if knownBuild && !isThisGame {
+                                        Text("Addresses in this file are for another version and will not load for this game.")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -591,10 +715,11 @@ struct GameDetailView: View {
                     .padding(.bottom, 20)
                 }
             } else {
+                let fileHint = game.buildID.map { "\($0).txt" } ?? "<build ID>.txt"
                 ContentUnavailableView(
                     "No Cheat Files",
                     systemImage: "wand.and.stars",
-                    description: Text("Import an Atmosphère <build ID>.txt cheat file or drop files into ~/Library/Application Support/nxnative/\(game.titleID)/cheats/.")
+                    description: Text("Import an Atmosphère \(fileHint) cheat file or drop files into \(effectiveCheatsFolder.path).")
                 )
             }
         }
@@ -632,7 +757,7 @@ struct GameDetailView: View {
                             .disabled(saveSummary?.exists != true)
 
                             Button {
-                                openOrCreateDirectory(game.saveURL)
+                                openOrCreateDirectory(SaveAndLogInspector.resolveSaveURL(for: game))
                             } label: {
                                 Label("Reveal Save Folder", systemImage: "folder")
                             }
@@ -797,7 +922,7 @@ struct GameDetailView: View {
                     Toggle(isOn: Binding(get: { prewarmUpload }, set: { prewarmUpload = $0; game.preferences.prewarmUpload = $0 })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Contribute prewarm lists automatically")
-                            Text("Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.")
+                            Text("Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -810,10 +935,15 @@ struct GameDetailView: View {
     }
 
     private func reloadAll() {
+        cheatImportError = nil
         reloadSettings()
         reloadCheats()
         saveSummary = SaveAndLogInspector.inspectSaves(for: game)
-        reloadLog()
+        if selectedTab == .logs {
+            reloadLog()
+        } else {
+            logSnapshot = nil
+        }
     }
 
     private func reloadSettings() {
@@ -842,8 +972,13 @@ struct GameDetailView: View {
         envSaveFeedback = nil
     }
 
+    private var effectiveCheatsFolder: URL {
+        cheatsOverview?.folderURL ?? CheatsStore.resolveCheatsFolder(for: game)
+    }
+
     private func reloadCheats() {
-        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: game.cheatsURL, titleID: game.titleID)
+        let folder = CheatsStore.resolveCheatsFolder(for: game)
+        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: folder, titleID: game.titleID)
     }
 
     private func reloadLog() {
@@ -852,13 +987,7 @@ struct GameDetailView: View {
     }
 
     private func filteredLogText(_ snap: LogSnapshot) -> String {
-        var lines = logRedOnly
-            ? snap.redLines
-            : snap.content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        if !logSearch.isEmpty {
-            lines = lines.filter { $0.localizedCaseInsensitiveContains(logSearch) }
-        }
-        return lines.joined(separator: "\n")
+        snap.filteredText(redOnly: logRedOnly, search: logSearch)
     }
 
     private func toggleCheat(buildFile: CheatBuildFile, entry: CheatEntry, enabled: Bool) {
@@ -874,6 +1003,18 @@ struct GameDetailView: View {
         reloadCheats()
     }
 
+    private func copyBuildID(_ buildID: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(buildID, forType: .string)
+        copiedBuildID = buildID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBuildID == buildID {
+                copiedBuildID = nil
+            }
+        }
+    }
+
     private func importCheatFile() {
         let panel = NSOpenPanel()
         panel.title = "Import Atmosphère Cheat File (.txt)"
@@ -881,8 +1022,13 @@ struct GameDetailView: View {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.plainText]
         if panel.runModal() == .OK, let url = panel.url {
-            _ = try? CheatsStore.importCheatFile(from: url, into: game.cheatsURL)
-            reloadCheats()
+            do {
+                _ = try CheatsStore.importCheatFile(from: url, into: effectiveCheatsFolder)
+                cheatImportError = nil
+                reloadCheats()
+            } catch {
+                cheatImportError = error.localizedDescription
+            }
         }
     }
 
@@ -910,6 +1056,8 @@ struct GameDetailView: View {
                     .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
             }
             reloadSettings()
+            reloadCheats()
+            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
             envSaveFeedback = "Saved"
         } catch {
             envSaveFeedback = "Error: \(error.localizedDescription)"
@@ -931,6 +1079,17 @@ struct GameDetailView: View {
                 backupMessage = "Backup failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    private func pickSourceAndRebuild() -> Bool {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Source Folder or .nup File for \(game.name)"
+        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
+        panel.prompt = "Rebuild"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        return state.rebuild(game, withInputPath: url.path)
     }
 
     private func openOrCreateDirectory(_ url: URL) {

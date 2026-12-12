@@ -190,5 +190,31 @@ class RayTracingSplit(unittest.TestCase):
                 self.assertNotIn(key + '\t', facts.read_text())
 
 
+    def test_ue_inline_shaders_extracts_sage_and_rt_lslg_records(self):
+        import zlib
+        cs_ctl, cs_code = nvn2_stage(5)
+        sage_lslg = (b'LSLGSC' + bytes(0x38) + b'Global/TestCS\x00'
+                     + struct.pack('<I', len(cs_code)) + cs_code
+                     + struct.pack('<I', len(cs_ctl)) + cs_ctl + bytes(12))
+        rt, _ = record()
+        rt_ctl = rt['control'] + bytes(16)
+        rt_code = rt['code']
+        rt_lslg = (b'LSLGS1' + bytes(0x38)
+                   + struct.pack('<I', len(rt_code)) + rt_code
+                   + struct.pack('<I', len(rt_ctl)) + rt_ctl)
+        blob = (bytes(16)
+                + struct.pack('<I', len(sage_lslg)) + sage_lslg
+                + bytes(24)
+                + struct.pack('<I', len(rt_lslg)) + rt_lslg
+                + bytes(16))
+        got = []
+        ss.ue_inline_shaders(blob, '/GlobalShaderCache-SF_GLSL_SAGE.bin', got)
+        self.assertEqual([(row[1], row[2], row[3]) for row in got],
+                         [('cs', cs_ctl, cs_code), ('rt', rt_ctl, rt_code)])
+        # Mismatched stage tag vs NVN2 control header in a compressed stream fails explicitly
+        bad_tag = zlib.compress(sage_lslg.replace(b'LSLGSC', b'LSLGSP', 1))
+        with self.assertRaisesRegex(SystemExit, r'^\[RED\]'):
+            ss.ue_inline_shaders(struct.pack('<I', len(bad_tag)) + bad_tag, '/bad_tag.bin', [])
+
 if __name__ == '__main__':
     unittest.main()

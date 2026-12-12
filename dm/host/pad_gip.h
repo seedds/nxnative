@@ -4,7 +4,7 @@
 // stays off and GameController never lists it. A GIP pad sends nothing until the host powers it on; some vendors' pads also want a few more packets first (pad_gip_init).
 // Packets: a 4-byte header (command, options, sequence number, payload length) and the payload. The input report (0x20) carries the face buttons, the d-pad, the bumpers,
 // the stick clicks, the 10-bit triggers and the four 16-bit stick axes (Y up); the Xbox button comes in a report of its own (0x07), which the pad wants acknowledged.
-// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y): Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X. Menu is Plus,
+// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y): Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X (or by Xbox letters with DM_PAD_LETTERS, dm_input.h). Menu is Plus,
 // View is Minus, LB / RB are L / R, the triggers press ZL / ZR past 25% (matching front_mac.m, PR #2504). The sticks take pad_hid.h's round dead zone.
 #pragma once
 #include <stddef.h>
@@ -81,6 +81,7 @@ static int pad_gip_decode(pad_gip *g, const uint8_t *r, size_t n, uint8_t ack[GI
     };
     uint64_t m = 0;
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (r[map[i].byte] >> map[i].bit & 1) m |= map[i].to;
+    if (dm_pad_letters()) m = dm_face_by_letter(m);   // Xbox letters: A bottom, B right, X left, Y top
     if (((r[6] | r[7] << 8) & 0x3ff) > 255) m |= DM_BTN_ZL;   // triggers 0..1023, actuate above 25% (as front_mac.m, PR #2504)
     if (((r[8] | r[9] << 8) & 0x3ff) > 255) m |= DM_BTN_ZR;
     int32_t s[4];

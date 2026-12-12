@@ -54,12 +54,14 @@ enum { GPU_KEEP_EV_NONE, GPU_KEEP_EV_START, GPU_KEEP_EV_WON, GPU_KEEP_EV_LOST, G
 
 typedef struct {
     double p_min;       // the shortest present period kept for GPU_KEEP_SETTLE presents in a row, in seconds (0: none yet)
+    double p_cap;       // the active host frame-rate cap's minimum period in seconds (0: uncapped)
     double period;      // the latest present's period, in seconds
     double run;         // the period of the current run of presents at one period, and its length
     uint32_t run_n;
     uint64_t t_short;   // when the current run of non-longer presents started (ns; valid while short_n > 0)
     uint32_t short_n;   // consecutive non-longer presents since the last longer hold
     int state;          // GPU_KEEP_*
+    int cap_raised;     // p_cap raised the effective shortest hold while a probe or sustain was active (stops it without counting a win)
     int losses;         // probes lost in a row since the last sustained stay at the shortest hold
     uint64_t t_state;   // when state was entered (the caller's clock, ns)
     uint64_t cool_ns;   // the current wait in GPU_KEEP_COOL
@@ -79,11 +81,27 @@ typedef struct {
     uint32_t rearms;    // sustain: times a won probe armed it again after a lapse
 } nvn_gpu_keep;
 
-static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period > k->p_min * GPU_KEEP_LONGER; }
-static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period >= k->p_min * GPU_KEEP_SCRIPTED; }
+static inline double nvn_gpu_keep_min(const nvn_gpu_keep *k) { return k->p_min > 0 && k->p_cap > k->p_min ? k->p_cap : k->p_min; }
+static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return m > 0 && k->period > m * GPU_KEEP_LONGER; }
+static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return m > 0 && k->period >= m * GPU_KEEP_SCRIPTED; }
 static inline int nvn_gpu_keep_spin(const nvn_gpu_keep *k) { return k->state == GPU_KEEP_PROBE || k->state == GPU_KEEP_SUSTAIN; }
 static inline void nvn_gpu_keep_sustain_start(nvn_gpu_keep *k, uint64_t now) { k->state = GPU_KEEP_SUSTAIN; k->t_state = now; k->t_light = 0; k->t_armed = now; k->sustains++; }
 static inline void nvn_gpu_keep_sustain_end(nvn_gpu_keep *k, uint64_t now) { k->state = GPU_KEEP_IDLE; k->t_armed = now; }
+
+// Active host frame-rate cap's minimum period (seconds; 0 = uncapped). Keeps a lower cap (e.g., DM_FPS_TARGET=30 after a 60 fps movie)
+// from probing against a shorter hold learned while the cap was lifted, and stops an active probe/sustain without counting it as won.
+static inline void nvn_gpu_keep_cap(nvn_gpu_keep *k, double cap_period) {
+    if (!(cap_period > 0)) cap_period = 0;
+    double old_m = nvn_gpu_keep_min(k);
+    k->p_cap = cap_period;
+    double new_m = nvn_gpu_keep_min(k);
+    if (new_m > old_m * 1.01) {
+        if (k->state == GPU_KEEP_PROBE || k->state == GPU_KEEP_SUSTAIN) k->cap_raised = 1;
+        k->t_won = 0; k->t_light = 0; k->armed = 0; k->lapsed = 0;
+    } else if (new_m < old_m * 0.99) {
+        k->cap_raised = 0;
+    }
+}
 
 static inline void nvn_gpu_keep_try_clear(nvn_gpu_keep *k, uint64_t now) {
     if (k->short_n >= GPU_KEEP_SETTLE && now >= k->t_short && now - k->t_short >= GPU_KEEP_HOLD_NS) {
@@ -100,7 +118,7 @@ static inline void nvn_gpu_keep_period(nvn_gpu_keep *k, double period, uint64_t 
     else { k->run = period; k->run_n = 1; }
     if (k->run_n >= GPU_KEEP_SETTLE && (!(k->p_min > 0) || k->run < k->p_min * 0.99)) k->p_min = k->run;
     if (nvn_gpu_keep_longer(k)) { k->short_n = 0; }
-    else if (k->p_min > 0) {
+    else if (nvn_gpu_keep_min(k) > 0) {
         if (!k->short_n) k->t_short = now;
         if (k->short_n < UINT32_MAX) k->short_n++;
         nvn_gpu_keep_try_clear(k, now);
@@ -109,7 +127,13 @@ static inline void nvn_gpu_keep_period(nvn_gpu_keep *k, double period, uint64_t 
 
 // One step: now (ns), gpu_ms a frame's recent GPU time (< 0: not known), allowed (see above). Returns the event, GPU_KEEP_EV_*.
 static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms, int allowed) {
-    if (!nvn_gpu_keep_longer(k)) {   // back at the shortest hold: an active probe has won (it stops, or sustains); back-off clears only once the shorter hold lasts GPU_KEEP_HOLD_NS
+    double m = nvn_gpu_keep_min(k);
+    int cap_raised = k->cap_raised; k->cap_raised = 0;
+    if (cap_raised) {
+        if (k->state == GPU_KEEP_PROBE) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_STOPPED; }
+        if (k->state == GPU_KEEP_SUSTAIN) { nvn_gpu_keep_sustain_end(k, now); return GPU_KEEP_EV_SUSTAIN_END; }
+    }
+    if (!nvn_gpu_keep_longer(k)) {   // back at the shortest hold: an active probe has won; back-off clears only once the shorter hold lasts GPU_KEEP_HOLD_NS
         int ev = k->state == GPU_KEEP_PROBE ? GPU_KEEP_EV_WON : GPU_KEEP_EV_NONE;
         if (ev) {
             k->won++; k->state = GPU_KEEP_IDLE;
@@ -121,7 +145,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         if (ev || !k->sustain || !k->armed) return ev;
         if (k->state == GPU_KEEP_SUSTAIN) {
             if (!allowed) { nvn_gpu_keep_sustain_end(k, now); return GPU_KEEP_EV_SUSTAIN_END; }
-            if (gpu_ms < 0 || gpu_ms >= GPU_KEEP_LIGHT * k->p_min * 1e3) { k->t_light = 0; return GPU_KEEP_EV_NONE; }
+            if (gpu_ms < 0 || gpu_ms >= GPU_KEEP_LIGHT * m * 1e3) { k->t_light = 0; return GPU_KEEP_EV_NONE; }
             if (!k->t_light) { k->t_light = now ? now : 1; return GPU_KEEP_EV_NONE; }
             if (now < k->t_light || now - k->t_light < GPU_KEEP_LIGHT_NS) return GPU_KEEP_EV_NONE;
             k->fails = 0; k->block_ns = 0;   // it held the shortest hold until the GPU went light
@@ -129,7 +153,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         }
         if (k->state != GPU_KEEP_IDLE) return GPU_KEEP_EV_NONE;
         if (now >= k->t_armed && now - k->t_armed >= GPU_KEEP_ARMED_NS) { k->armed = 0; k->lapsed = 1; return GPU_KEEP_EV_NONE; }   // lapsed: nothing to keep up for a while; the next won probe arms it again
-        if (allowed && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3) { nvn_gpu_keep_sustain_start(k, now); return GPU_KEEP_EV_SUSTAIN; }
+        if (allowed && gpu_ms > GPU_KEEP_FIT * m * 1e3) { nvn_gpu_keep_sustain_start(k, now); return GPU_KEEP_EV_SUSTAIN; }
         return GPU_KEEP_EV_NONE;
     }
     if (k->state == GPU_KEEP_SUSTAIN) {   // stepped up despite it (or a scripted hold): the sustain ends here, and an ordinary probe decides from the next step
@@ -145,14 +169,14 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         return GPU_KEEP_EV_SUSTAIN_END;
     }
     if (k->t_won) {   // the first longer hold after a won probe: a GPU-bound controller fallback soon after it arms sustain (not a scripted hold or a light GPU)
-        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
+        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
             k->armed = 1; k->lapsed = 0; k->t_armed = now; k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;
         }
         k->t_won = 0;
     }
     switch (k->state) {
     case GPU_KEEP_IDLE:
-        if (allowed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3) { k->state = GPU_KEEP_PROBE; k->t_state = now; k->probes++; return GPU_KEEP_EV_START; }
+        if (allowed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3) { k->state = GPU_KEEP_PROBE; k->t_state = now; k->probes++; return GPU_KEEP_EV_START; }
         return GPU_KEEP_EV_NONE;
     case GPU_KEEP_PROBE:
         if (!allowed) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_STOPPED; }   // not a loss: the probe did not get its time

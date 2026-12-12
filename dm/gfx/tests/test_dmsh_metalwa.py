@@ -276,7 +276,7 @@ kernel void main0(device uint* o [[buffer(0)]])
         self.assertEqual(int(re.search(r'#define DMSH_MWA_FC (\d+)', h).group(1)), W.FC_KK3)
         self.assertIn("'tools/dmsh_metalwa.py'", (TOOLS / 'dmsh_chain.py').read_text())
         m = (TOOLS.parent / 'nvn' / 'nvn_mtl.m').read_text()
-        self.assertIn('atIndex:DMSH_MWA_FC', m)
+        self.assertIn('fc_set_bool(cv, DMSH_MWA_FC,', m)
         self.assertIn('getenv("DM_NVN_METALWA")', m)
         mwa_sec = m[m.index('static int mwa_on('):]
         mwa_sec = mwa_sec[:mwa_sec.index('\n}\n')]

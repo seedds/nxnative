@@ -41,6 +41,7 @@ Update 1.0.3 (`v196608`) over the base game, SDK 13.3.0. Valve's Source engine a
 - [No audio input devices](../../../docs/reference/audio.md#no-audio-input-devices): `audio::AcquireAudioDeviceNotificationForInput` on the audio thread at start reached the `audren:u` service and aborted.
 - [NVN in NROs under an SDL main that names GL](../../../docs/reference/rendering.md#nvn-in-nros-under-an-sdl-main-that-names-gl): the survey now reads the NROs as the build does.
 - [A condition on a word the GPU writes](../../../docs/reference/rendering.md#a-condition-on-a-word-the-gpu-writes): NVIDIA's occlusion culling, a shader writes the operands.
+- [A sockaddr's internal length is ignored, and `svcExitProcess` ends the process](../../../docs/reference/services.md#a-sockaddrs-internal-length-is-ignored-and-svcexitprocess-ends-the-process): the LAN session start binds 27015, 27005 and 27020 with an uninitialized `sin_len`, and the guest's own exit ends the process.
 
 ## Open
 

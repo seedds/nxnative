@@ -270,6 +270,43 @@ int main(void) {
     CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && !nvn_gpu_keep_spin(&k) && k.state == GPU_KEEP_IDLE, "sustain off: won stops at once");
     CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k) && k.sustains == 0, "sustain off: never spins at the shortest hold");
 
+    // Host frame-rate cap (DM_FPS_TARGET=30 after a 60 fps movie lifts the cap temporarily, #3689):
+    // once the cap returns to 30 fps (T2), the effective shortest hold is T2, so 30 fps gameplay is never probed against the movie's 60 fps hold.
+    k = (nvn_gpu_keep){0}; t = 0;
+    nvn_gpu_keep_cap(&k, T1); feed(&k, T1, 60, &t);   // 60 fps movie
+    CHECK(k.p_min > T1 * 0.99 && k.p_min < T1 * 1.01, "movie settles p_min at 60 fps");
+    nvn_gpu_keep_cap(&k, T2); feed(&k, T2, 1, &t);    // gameplay back at 30 fps cap
+    CHECK(!nvn_gpu_keep_longer(&k) && nvn_gpu_keep_min(&k) > T2 * 0.99, "30 fps cap raises effective shortest hold to 33.3 ms");
+    CHECK(nvn_gpu_keep_step(&k, t, 45, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k) && k.probes == 0, "30 fps gameplay under 30 fps cap: never probed, however heavy");
+    // Dropping to 15 fps (2x the 30 fps cap) can still probe against the 30 fps cap.
+    feed(&k, 2 * T2, 1, &t);
+    CHECK(nvn_gpu_keep_longer(&k) && !nvn_gpu_keep_scripted(&k) && nvn_gpu_keep_step(&k, t, 25, 1) == GPU_KEEP_EV_START, "15 fps under 30 fps cap still probes against 33.3 ms");
+
+    // Raising the cap (60 -> 30) while a probe is active at 33.3 ms stops the probe without counting it as won.
+    k = (nvn_gpu_keep){0}; t = 0;
+    nvn_gpu_keep_cap(&k, T1); feed(&k, T1, 60, &t); feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 21, 1) == GPU_KEEP_EV_START && nvn_gpu_keep_spin(&k), "probe starts while 60 fps cap is active");
+    nvn_gpu_keep_cap(&k, T2);
+    CHECK(!nvn_gpu_keep_longer(&k) && k.cap_raised, "lowering cap to 30 fps clears longer and marks cap_raised");
+    CHECK(nvn_gpu_keep_step(&k, t, 21, 1) == GPU_KEEP_EV_STOPPED && !nvn_gpu_keep_spin(&k) && k.won == 0 && k.lost == 0, "cap change stops probe without counting a win or loss");
+
+    // Raising the cap (60 -> 30) while sustaining at 60 fps ends sustain cleanly and disarms it.
+    k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
+    nvn_gpu_keep_cap(&k, T1); feed(&k, T1, 60, &t);
+    feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += 1 * S; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN && k.armed, "sustaining at 60 fps");
+    nvn_gpu_keep_cap(&k, T2); feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 25, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && !k.armed && !k.lapsed, "cap change ends sustain and disarms");
+    // Raising the cap while sustaining and simultaneously hitting a slow frame still ends sustain cleanly without counting a sustain failure.
+    k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
+    nvn_gpu_keep_cap(&k, T1); feed(&k, T1, 60, &t);
+    feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += 1 * S; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    nvn_gpu_keep_step(&k, t, 10, 1);
+    nvn_gpu_keep_cap(&k, T2); feed(&k, 2 * T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 25, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && k.fails == 0 && !k.armed, "cap change with a slow frame still ends sustain cleanly without counting a failure");
+
     printf("t_gpu_keep: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

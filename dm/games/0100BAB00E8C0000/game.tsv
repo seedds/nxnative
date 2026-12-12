@@ -1,0 +1,28 @@
+# LANGRISSER I & II 1.0.0, Unity 2018.1.3f1, Nintendo SDK 5.4.0.
+title_id	0100BAB00E8C0000
+program_id	0100BAB00E8C0000
+name	LANGRISSERⅠ&Ⅱ
+ipa	Langrisser.ipa
+app_category	public.app-category.role-playing-games
+
+build	v0	1.0.0	main=06b9d4461dc8a442a32cd79d79433180	subsdk0=2e8d3a967b3539eb77f50d1647380378	sdk=f7c7b7a90ecdc2d41c97508cc7236b8a
+package	v0
+shader_versions	v0
+
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# The NPDM declares no system resource. main sizes its heap from the retail app pool.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game sets NVN's near plane to zero. Use the same mode for offline pipelines.
+depth_mode	zero
+
+shader_groups	/Data/=data
+shader_note	LANGRISSER I & II shaders

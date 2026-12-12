@@ -540,6 +540,31 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static Operand GetFPComparison(EmitterContext context, FComp cond, Operand srcA, Operand srcB, Instruction fpType = Instruction.FP32)
         {
             Operand res;
+
+            // nxnative: fold float self-comparisons cmp(x, x) directly to true/false/IsNan(x)/!IsNan(x).
+            // Under Metal -fmetal-math-mode=relaxed, the Metal frontend canonicalizes x == x / !(x == x) / x <= x / x >= x
+            // to LLVM AIR fcmp nsz arcp afn ord/uno float %x, 0.0, which Apple's AGX GPU backend miscompiles to constant
+            // true/false even when x is NaN (breaking Maxwell/Ampere FSETP.NEU/EQ R, R NaN guards). isnan(x) lowers to
+            // @air.isnan.f32 and evaluates NaN accurately while also avoiding redundant FTZ flushes.
+            if (IsSameFloatOperand(srcA, srcB))
+            {
+                Operand v = UnwrapForIsNan(srcA);
+                bool isConstF32 = fpType == Instruction.FP32 && v.Type == OperandType.Constant;
+
+                return cond switch
+                {
+                    FComp.F or FComp.Lt or FComp.Gt or FComp.Ne => Const(IrConsts.False),
+                    FComp.T or FComp.Equ or FComp.Leu or FComp.Geu => Const(IrConsts.True),
+                    FComp.Nan or FComp.Neu or FComp.Ltu or FComp.Gtu => isConstF32
+                        ? Const(float.IsNaN(v.AsFloat()) ? IrConsts.True : IrConsts.False)
+                        : context.IsNan(v, fpType),
+                    FComp.Num or FComp.Eq or FComp.Le or FComp.Ge => isConstF32
+                        ? Const(float.IsNaN(v.AsFloat()) ? IrConsts.False : IrConsts.True)
+                        : context.BitwiseNot(context.IsNan(v, fpType)),
+                    _ => throw new ArgumentException($"Unexpected condition \"{cond}\"."),
+                };
+            }
+
             bool aNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcA);
             bool bNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcB);
 

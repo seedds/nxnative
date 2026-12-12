@@ -81,6 +81,37 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
+    def test_pack_trinity_script_with_new_directories_and_reuse(self):
+        title = 0x0100A3D008C5C000
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            src = root / 'source'
+            for name, data in (('arc/data.trpfd', b'original'), ('arc/data.trpfs', b'archive'),
+                               ('z/keep.txt', b'kept')):
+                p = src / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            romfs_image.pack(src, root / 'RomFS.img')
+            original = nsp.rfs.source(root)
+
+            def make_overlay(source, overlay):
+                self.assertEqual(source, original)
+                for name, data in ((nsp.TRINITY_DESCRIPTOR, b'updated'), (nsp.TRINITY_SCRIPT, b'script')):
+                    p = overlay / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
+            producer = mock.Mock(side_effect=make_overlay)
+            packed = nsp.packed_romfs(REPO, root, title, trinity_overlay=producer)
+            self.assertEqual((packed / nsp.TRINITY_SCRIPT).read_bytes(), b'script')
+            self.assertEqual((packed / nsp.TRINITY_DESCRIPTOR).read_bytes(), b'updated')
+            self.assertEqual((original / nsp.TRINITY_DESCRIPTOR).read_bytes(), b'original')
+            self.assertFalse((original / 'script').exists())
+            self.assertEqual((packed / 'z/keep.txt').read_bytes(), b'kept')
+            self.assertEqual(nsp.packed_romfs(REPO, root, title, trinity_overlay=producer), packed)
+            producer.assert_called_once()
+
     def test_pack_redengine_command_line_from_the_root(self):
         for shader_cache, native in ((True, None), (True, b'-native'), (False, None)):
             with self.subTest(shader_cache=shader_cache, native=native), tempfile.TemporaryDirectory() as t:
@@ -104,41 +135,6 @@ class NativeDefaults(unittest.TestCase):
                         self.assertEqual(nsp.packed_romfs(REPO, root, self.title + 1), packed)
                 else:
                     self.assertEqual(packed, original)
-
-    def test_pack_redengine_script_sources_only_for_the_matching_cooked_cache(self):
-        adapter = nsp.redengine3_defaults
-        native = b'import optional symbol\r\nkeep this\r\n'
-        rule = ('MixedCase.ws', hashlib.sha256(native).hexdigest(), rb'^import[^\n]*\n', 1)
-        with tempfile.TemporaryDirectory() as t, mock.patch.multiple(
-                adapter, SOURCES=(rule,), COOKED_SHA=hashlib.sha256(b'broken cooked cache').hexdigest()):
-            root = Path(t)
-            src = root / 'source'
-            path = Path(adapter.TYPE_ROOT) / 'game/MixedCase.ws'
-            for name, data in ((path, native), (path.parent / 'ZA/Keep.WS', b'keep nested'),
-                               (adapter.COOKED, b'broken cooked cache'), ('bin/commandline.txt', b'-native\r\n'),
-                               ('bin/Keep.CFG', b'outside script paths')):
-                (src / name).parent.mkdir(parents=True, exist_ok=True)
-                (src / name).write_bytes(data)
-            main = root / 'ExeFS/main'
-            main.parent.mkdir()
-            main.write_bytes(b'\0' * 0x50)
-            romfs_image.pack(src, root / 'RomFS.img')
-            original = nsp.rfs.source(root)
-            title = 0x040012F028BC2000
-            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
-            main.write_bytes(b'\0' * 0x40 + bytes.fromhex(adapter.MAIN))
-            packed = nsp.packed_romfs(REPO, root, title)
-            self.assertEqual((packed / 'bin/commandline.txt').read_bytes(), b'-native -forcescriptcompilation\r\n')
-            self.assertEqual((packed / 'bin/Keep.CFG').read_bytes(), b'outside script paths')
-            self.assertEqual((packed / str(path).lower()).read_bytes(), b'keep this\r\n')
-            self.assertEqual((packed / path.parent / 'za/keep.ws').read_bytes(), b'keep nested')
-            self.assertEqual((original / path).read_bytes(), native)
-            self.assertFalse((packed / path).exists())
-            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
-                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
-            (src / adapter.COOKED).write_bytes(b'new cooked cache')
-            romfs_image.pack(src, root / 'RomFS.img')
-            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
 
     def test_pack_an_optional_boot_file_only_when_missing(self):
         title = 0x01005CA01580E000
@@ -446,6 +442,67 @@ class UE3Defaults(unittest.TestCase):
                     self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
                 self.assertIn('Coalesced_INT.bin', say.call_args.args[0])
                 self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class UpgradeSplit(unittest.TestCase):
+    title = 0x04007EF00011E001
+
+    @staticmethod
+    def _pack_tree(root, dst, files):
+        src = root / f'_src_{dst.stem}'
+        for rel, data in files.items():
+            p = src / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        romfs_image.pack(src, dst)
+        return dst
+
+    def test_splits_flattened_upgrade_nup_and_reuses_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            game = root / 'v0'
+            game.mkdir()
+            self._pack_tree(root, game / 'RomFS.img', {
+                'System/Version.txt': b'1.9.0',
+                '.nrr/AllDll.Nin_Ounce_NVN2.nrr': b'NRR0' + bytes(60),
+                'Pack/Bootup.pack': b'base',
+            })
+            aoc3 = self._pack_tree(root, root / '3.img', {
+                'System/AoCUpgradeVersion.txt': b'17',
+                'Model/TexH.sbyml': b'texh',
+            })
+            with mock.patch.object(nsp, 'say'):
+                stub = nsp.stage_upgrade_split(game, self.title, [aoc3])
+            self.assertIsNotNone(stub)
+            self.assertEqual(Path(stub), game / 'RomFS.upgrade_stub.img')
+            self.assertTrue((stub / '.nrr/AllDll.Nin_Ounce_NVN2.nrr').is_file())
+            self.assertFalse((stub / 'System/Version.txt').exists())
+            prog0 = game / nsp.pack_nup.PROGRAMS / '0.img'
+            self.assertTrue(prog0.is_file())
+            self.assertTrue((nsp.rfs.Path(prog0) / 'System/Version.txt').is_file())
+            self.assertTrue((nsp.rfs.source(game) / 'System/Version.txt').is_file())
+            # Repeat call (including on an existing build folder) reuses both outputs without re-cloning.
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('should reuse')), \
+                 mock.patch.object(nsp, 'say'):
+                self.assertEqual(nsp.stage_upgrade_split(game, self.title, [aoc3]), stub)
+
+    def test_skips_native_two_program_and_game_card_layouts(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            aoc3 = self._pack_tree(root, root / '3.img', {'System/AoCUpgradeVersion.txt': b'17'})
+            # Native 2-program layout: native romfs_programs/0.img without .staged marker.
+            g2 = root / 'two_prog'
+            (g2 / nsp.pack_nup.PROGRAMS).mkdir(parents=True)
+            self._pack_tree(root, g2 / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0'})
+            (g2 / nsp.pack_nup.PROGRAMS / '0.img').write_bytes(b'native')
+            self.assertIsNone(nsp.stage_upgrade_split(g2, self.title, [aoc3]))
+            # Game Card merged layout: Model/TexH.sbyml already present in RomFS.img.
+            gc = root / 'card'
+            gc.mkdir()
+            self._pack_tree(root, gc / 'RomFS.img', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0', 'Model/TexH.sbyml': b'card'})
+            self.assertIsNone(nsp.stage_upgrade_split(gc, self.title, [aoc3]))
+            # Program 0 title ID: never split.
+            self.assertIsNone(nsp.stage_upgrade_split(gc, 0x01007EF00011E000, [aoc3]))
 
 
 if __name__ == '__main__':

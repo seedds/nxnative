@@ -300,6 +300,22 @@ int main(void) { @autoreleasepool {
         CHECK(k>=2 ? pixels(0,0,0,255) : pixels(0,0,255,0),gpu_written[k]);
         if(k<2) CHECK(pair[0]!=0 && pair[2]==0,"the queued write landed (the GPU would have drawn)");
     }
+    // nvnCommandBufferReportValue writes a 16-byte NVNcounterData { (uint64_t)v, timestamp }
+    // and updates conditional-render tracking with its known value (used by DOOM, Skyrim, TotK, MKW).
+    for (int k=0;k<2;k++) {
+        pair[0]=0xdeadbeef00000001ull; pair[1]=0; pair[2]=0; pair[3]=0;
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferClearColor)(&command,0,blue,15);
+        P(nvnCommandBufferReportValue)(&command,k ? 7u : 0u,(NVNbufferAddress)(uintptr_t)pair);
+        P(nvnCommandBufferBindProgram)(&command,&stable_green,3);
+        P(nvnCommandBufferSetRenderEnableConditional)(&command,(NVNconditionalRenderMode)1,(NVNbufferAddress)(uintptr_t)pair);
+        P(nvnCommandBufferDrawArrays)(&command,NVN_DRAW_PRIMITIVE_TRIANGLES,0,3);
+        P(nvnCommandBufferSetRenderEnable)(&command,1);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command,&target,NULL,&region,output,0);
+        submit(0,P(nvnCommandBufferEndRecording)(&command),&sync);finish(&sync);
+        CHECK(k ? pixels(0,0,255,0) : pixels(0,0,0,255),k ? "ReportValue non-zero enables conditional draw" : "ReportValue zero skips conditional draw");
+        CHECK(pair[0]==(k ? 7ull : 0ull) && pair[1]!=0,"ReportValue publishes 64-bit value (upper 32 bits cleared) and GPU timestamp");
+    }
     P(nvnSyncFinalize)(&dependency);P(nvnSyncFinalize)(&split_sync);
     P(nvnQueueFinish)(&queues[0]); P(nvnQueueFinish)(&queues[1]);
     P(nvnProgramFinalize)(&stable_red); P(nvnProgramFinalize)(&stable_green);

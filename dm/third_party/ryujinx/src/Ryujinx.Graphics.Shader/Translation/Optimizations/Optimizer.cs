@@ -126,7 +126,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         }
 
                         ConstantFolding.RunPass(resourceManager, operation);
-                        Simplification.RunPass(operation);
+                        if (Simplification.RunPass(block, node, operation))
+                        {
+                            modified = true;
+                        }
 
                         if (DestIsLocalVar(operation))
                         {

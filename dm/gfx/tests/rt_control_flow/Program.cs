@@ -183,7 +183,7 @@ static class Program
                 (Ret() & ~((UInt128)255 << 24)) | ((UInt128)6 << 24), Ret() | ((UInt128)4 << 32),
                 Ret() & ~((UInt128)7 << 87), Ret() | ((UInt128)1 << 91) })
                 Reject(() => Decode(Code((0, bad)), [0]), "unsupported RET form");
-            foreach (int opcode in new[] { AmpereOpcodes.Exit, AmpereOpcodes.Kill, AmpereOpcodes.Brx, AmpereOpcodes.Brxu, 0x343, 0xf55, 0xf56 })
+            foreach (int opcode in new[] { AmpereOpcodes.Exit, AmpereOpcodes.Kill, AmpereOpcodes.Brx, AmpereOpcodes.Brxu, 0x343, 0x355, 0x356, 0xf55, 0xf56 })
                 Reject(() => Decode(Code((0, Base(opcode)), (16, Ret())), [0]), "unsupported transfer");
             Reject(() => Decode(Code((0, Transfer(AmpereOpcodes.Bra, 4)), (16, Ret())), [0]), "unaligned target");
             Reject(() => Decode(Code((0, Transfer(AmpereOpcodes.Bra, -32))), [0]), "negative target wrap");

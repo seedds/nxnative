@@ -69,10 +69,8 @@ seconds at 60 fps and 20.00 seconds at the stock rate. Both completed 60 fps
 runs reached the first Sword Valley tutorial with the full shader library and
 no red diagnostics. The base release has only offline verification.
 
-One 60 fps launch during the pipeline archive build crashed in the game's
-`DevFileThread` allocator at `main+0x6f248c`. The cause is unknown. Three
-subsequent launches at each rate ran for 14 seconds past the first frame
-without a crash.
+**Resolved, `DevFileThread` startup and cloud-shader crashes ([issue #796](https://github.com/seedds/nxnative/issues/796)):**
+an earlier 60 fps launch crashed in `DevFileThread`'s allocator at `main+0x6f248c`, and 2.0.0 runs hit the same crash at `main+0x5f209c` or a delayed null dereference at `CLD_MDL_CALC` (`addr=0x548`) when a corrupted `shd_cloud.wishp` left `CloudShaderHolder`'s shader array null. Both `CloudData` and `LayerData` were created through `Region::create`'s wrapper with `isThreadSafe = false` despite concurrent async `DevFileThread` loads (9/25 unpatched 1.1.2 headless boots crashed: 2/25 in `CloudData` at `main+0x6f248c`, 7/25 in `LayerData` `FlushDataCache` at `sdk+0xc9e24`); fixed by the engine-wide [Monolith `ml::Memory::Region` mutex rule](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread) (0/30 crashes).
 The timing logs are in `0100FF500E34A000-work/fps-check/` in the NSP folder.
 
 ## Running on the Mac
@@ -113,6 +111,7 @@ the user's request.
 - [Float32 vertex padding through integer inputs](../../../docs/reference/rendering.md#float32-vertex-padding-through-integer-inputs).
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers): loose programs, effects and model/map streams.
 - [Finalized textures kept by registered descriptor views](../../../docs/reference/nvn-objects.md#finalized-textures-kept-by-registered-descriptor-views).
+- [Monolith's unlocked `ml::Memory::Region` heaps raced by DevFileThread](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread).
 
 ## Open
 

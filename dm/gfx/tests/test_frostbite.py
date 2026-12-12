@@ -1,10 +1,13 @@
 """frostbite.py on a synthetic Frostbite RomFS: layout.toc's install chunks, a superbundle toc whose one bundle has a CompiledBytecode resource and a texture, the bundle manifest in a cas file,
 the item's blocks (stored and through a decoder) and the VNVN record's code area and control section."""
+import ntpath
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import frostbite as fb
@@ -88,7 +91,7 @@ class FrostbiteTests(unittest.TestCase):
         res = fb.resources(self.root, fb.COMPILED_BYTECODE)
         self.assertEqual(list(res.values()), [(len(self.shader), 'shaders/bytecode/0001')])
         (cas, off, stored), = res
-        self.assertTrue(cas.endswith('installpackage_00/cas_01.cas'))
+        self.assertEqual(Path(cas).parts[-2:], ('installpackage_00', 'cas_01.cas'))
         self.assertEqual((off, stored), (len(self.man), len(self.items[0])))
 
     def test_read_and_nvn_shader(self):
@@ -105,6 +108,34 @@ class FrostbiteTests(unittest.TestCase):
         def decode(comp, n): seen.append((comp, n)); return data[:n]
         self.assertEqual(fb.read(d, 0, len(d), len(data), decode), data)
         self.assertEqual(seen, [(b'A' * 7, 60)])
+
+    def test_cas_path_and_frostbite_jobs_use_native_separators(self):
+        class _WinOS:
+            sep = '\\'
+            path = ntpath
+            def __getattr__(self, name): return getattr(os, name)
+
+        win_os = _WinOS()
+        cid = bytes([0, 0]) + struct.pack('>IH', CHUNK, 1)
+        with patch.object(fb, 'os', win_os):
+            cas = fb.cas_path('C:\\RomFS\\', cid, {CHUNK: 'superbundlelayout/installpackage_00'})
+        self.assertEqual(cas, r'C:\RomFS\Data\NX\superbundlelayout\installpackage_00\cas_01.cas')
+
+        with patch.dict(os.environ, {'DM_GAME': '0100C49025D3E000'}):
+            import shader_split as ss
+        files = [
+            (r'C:\RomFS\Data\layout.toc', 'Data/layout.toc'),
+            (cas, 'Data/NX/superbundlelayout/installpackage_00/cas_01.cas'),
+        ]
+        res = {(cas, 16, 32): (64, 'shaders/bytecode/0001')}
+        with patch.object(ss, 'os', win_os), \
+             patch.object(fb, 'is_frostbite', return_value=True) as is_fb, \
+             patch.object(fb, 'resources', return_value=res):
+            jobs, taken = ss.frostbite_jobs(files, parts=1)
+        is_fb.assert_called_once_with('C:\\RomFS\\')
+        self.assertEqual(jobs, [(cas, 'Data/NX/superbundlelayout/installpackage_00/cas_01.cas',
+                                 (ss.FB_CAS, ((16, 32, 64, 'shaders/bytecode/0001'),)))])
+        self.assertEqual(taken, {r'C:\RomFS\Data\layout.toc', cas})
 
     def test_damaged_items(self):
         d = block(b'abc')

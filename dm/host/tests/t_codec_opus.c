@@ -149,18 +149,21 @@ int main(void) {
     size_t mgr_ws = h_codec_HwOpusMgrWorkSize(48000, 2, 20000000, 2, 4);
     assert(mgr_ws >= 0x1000);
     assert(h_codec_HwOpusMgrInit(mgr_obj, &dummy_ev, 48000, 2, 20000000, 2, 4, work, mgr_ws) == 0);
-    assert(h_codec_HwOpusMgrFreeIo(mgr_obj) == 4);
+    assert(h_codec_HwOpusMgrTotalIo(mgr_obj) == 4 && h_codec_HwOpusMgrFreeIo(mgr_obj) == 4 && h_codec_HwOpusMgrUsingIo(mgr_obj) == 0);
+    assert(h_codec_HwOpusMgrTotalDec(mgr_obj) == 2 && h_codec_HwOpusMgrFreeDec(mgr_obj) == 2 && h_codec_HwOpusMgrUsingDec(mgr_obj) == 0);
     assert(h_codec_HwOpusMgrDecInit(mgr_dec, 48000, 2, 20000000, mgr_obj) == 0);
+    assert(h_codec_HwOpusMgrFreeDec(mgr_obj) == 1 && h_codec_HwOpusMgrUsingDec(mgr_obj) == 1);
     assert(h_codec_HwOpusEnqueue(mgr_dec, &consumed, pkt_celt, sizeof pkt_celt) == 0 && consumed == sizeof pkt_celt);
     assert(h_codec_HwOpusWaiting(mgr_dec) == 1 && h_codec_HwOpusExecuting(mgr_dec) == 0 && h_codec_HwOpusCompleted(mgr_dec) == 0);
-    assert(h_codec_HwOpusMgrFreeIo(mgr_obj) == 3);
+    assert(h_codec_HwOpusMgrFreeIo(mgr_obj) == 3 && h_codec_HwOpusMgrUsingIo(mgr_obj) == 1);
     int sig_before = g_event_signals;
     assert(h_codec_HwOpusExecute(mgr_obj) == 0 && g_event_signals == sig_before + 1);
     assert(h_codec_HwOpusWaiting(mgr_dec) == 0 && h_codec_HwOpusCompleted(mgr_dec) == 1);
     assert(h_codec_HwOpusDequeue(mgr_dec, &samples, pcm, sizeof pcm) == 0 && samples == 960);
-    assert(h_codec_HwOpusCompleted(mgr_dec) == 0 && h_codec_HwOpusMgrFreeIo(mgr_obj) == 4);
+    assert(h_codec_HwOpusCompleted(mgr_dec) == 0 && h_codec_HwOpusMgrFreeIo(mgr_obj) == 4 && h_codec_HwOpusMgrUsingIo(mgr_obj) == 0);
     h_codec_HwOpusReset(mgr_dec);
     h_codec_HwOpusFini(mgr_dec);
+    assert(h_codec_HwOpusMgrFreeDec(mgr_obj) == 2 && h_codec_HwOpusMgrUsingDec(mgr_obj) == 0);
     h_codec_HwOpusMgrFini(mgr_obj);
 
     free(mwork);

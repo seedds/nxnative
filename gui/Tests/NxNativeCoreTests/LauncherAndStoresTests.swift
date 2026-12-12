@@ -208,6 +208,84 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(evEnd.outcome, "quit")
     }
 
+    func testGameBundleDiscoveryDeduplicatesTopLevelRootsWhilePreservingPinnedAndNestedRoots() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-discover-dedup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func makeApp(at appURL: URL, name: String, titleID: String) throws {
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+            let dmDir = contents.appendingPathComponent("Resources/dm", isDirectory: true)
+            try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dmDir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleName": name,
+                "CFBundleIdentifier": "org.nxnative.\(titleID.lowercased())",
+                "CFBundleShortVersionString": "1.0.0",
+                "CFBundleExecutable": "nxnative",
+                "DMTitleID": titleID
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        let libraryRoot = tmp.appendingPathComponent("Apps", isDirectory: true)
+        let nestedChild = libraryRoot.appendingPathComponent("a/b", isDirectory: true)
+        let pinnedApp = tmp.appendingPathComponent("Pinned/PinnedGame.app", isDirectory: true)
+        try makeApp(at: libraryRoot.appendingPathComponent("RootGame.app", isDirectory: true), name: "Root Game", titleID: "0100000000000001")
+        try makeApp(at: nestedChild.appendingPathComponent("c/DeepGame.app", isDirectory: true), name: "Deep Game", titleID: "0100000000000002")
+        try makeApp(at: pinnedApp, name: "Pinned Game", titleID: "0100000000000003")
+
+        // Exact duplicate and standardized `..` alias of libraryRoot trigger a single traversal.
+        let aliasRoot = libraryRoot.appendingPathComponent("../Apps", isDirectory: true)
+        var visited: [String] = []
+        let deduped = GameBundle.discover(
+            in: [libraryRoot, libraryRoot, aliasRoot, pinnedApp, pinnedApp],
+            maxDepth: 1,
+            onDirectoryVisit: { visited.append($0.standardizedFileURL.path) }
+        )
+        XCTAssertEqual(visited.filter { $0 == libraryRoot.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(deduped.map(\.name), ["Pinned Game", "Root Game"])
+
+        // A separately supplied nested child root gets its own depth budget and discovers apps past the parent's limit.
+        visited.removeAll()
+        let withNested = GameBundle.discover(
+            in: [libraryRoot, libraryRoot, nestedChild, pinnedApp],
+            maxDepth: 1,
+            onDirectoryVisit: { visited.append($0.standardizedFileURL.path) }
+        )
+        XCTAssertEqual(visited.filter { $0 == libraryRoot.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(visited.filter { $0 == nestedChild.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(withNested.map(\.name), ["Deep Game", "Pinned Game", "Root Game"])
+    }
+
+    func testGameBundleDiscoveryStopsAtDirectoryBoundaryWhenCancelled() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-discover-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let rootA = tmp.appendingPathComponent("RootA", isDirectory: true)
+        let rootB = tmp.appendingPathComponent("RootB", isDirectory: true)
+        let childA = rootA.appendingPathComponent("Sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: childA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
+
+        var cancelled = false
+        var visited: [String] = []
+        let found = GameBundle.discover(
+            in: [rootA, rootB],
+            maxDepth: 3,
+            onDirectoryVisit: { dir in
+                visited.append(dir.standardizedFileURL.path)
+                cancelled = true
+            },
+            isCancelled: { cancelled }
+        )
+        XCTAssertTrue(found.isEmpty)
+        XCTAssertEqual(visited, [rootA.standardizedFileURL.path])
+    }
+
     func testRepairActionSummariesAndRunner() {
         let metal = RepairAction.downloadMetalToolchain
         XCTAssertTrue(metal.isAutomated)
@@ -267,5 +345,279 @@ final class LauncherAndStoresTests: XCTestCase {
             RepoLocator.autoDetectProdKeys(savedPath: customKeys.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
             customKeys.standardizedFileURL.path
         )
+
+        // A saved directory (e.g. ~/.switch) resolves to prod.keys inside it, never the directory itself
+        let switchDir = fakeHome.appendingPathComponent(".switch", isDirectory: true)
+        try FileManager.default.createDirectory(at: switchDir, withIntermediateDirectories: true)
+        let switchKeys = switchDir.appendingPathComponent("prod.keys")
+        try Data("placeholder".utf8).write(to: switchKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: switchDir.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            switchKeys.standardizedFileURL.path
+        )
+    }
+
+    func testGameBundleReadsBuildIDsFromFixups() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-buildid-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let appURL = tmp.appendingPathComponent("BuildIDGame.app", isDirectory: true)
+        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let dmDir = contents.appendingPathComponent("Resources/dm", isDirectory: true)
+        try FileManager.default.createDirectory(at: dmDir, withIntermediateDirectories: true)
+
+        let plist: [String: Any] = [
+            "CFBundleName": "Build ID Test",
+            "CFBundleIdentifier": "org.nxnative.010015100b514000",
+            "CFBundleShortVersionString": "1.3.0",
+            "CFBundleExecutable": "nxnative",
+            "DMTitleID": "010015100B514000"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+
+        // Without main.fixups.tsv: unknown build ID
+        let beforeFixups = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertNil(beforeFixups.buildID)
+        XCTAssertTrue(beforeFixups.programBuildIDs.isEmpty)
+        XCTAssertFalse(beforeFixups.matchesCheatBuildID("B424BE150A8E7D78"))
+
+        // Single-program main.fixups.tsv (32-hex lowercase -> 16-hex uppercase)
+        let mainFixups = dmDir.appendingPathComponent("main.fixups.tsv")
+        try """
+        # PATCH_OFF\t0x1000
+        # TEXT_END\t0x20000
+        # BUILD_ID\tb424be150a8e7d781122334455667788
+        """.write(to: mainFixups, atomically: true, encoding: .utf8)
+
+        let single = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertEqual(single.buildID, "B424BE150A8E7D78")
+        XCTAssertEqual(single.programBuildIDs, ["B424BE150A8E7D78"])
+        XCTAssertTrue(single.matchesCheatBuildID("b424be150a8e7d78"))
+        XCTAssertTrue(single.matchesCheatBuildID("B424BE150A8E7D78"))
+        XCTAssertFalse(single.matchesCheatBuildID("AAAAAAAAAAAAAAAA"))
+
+        // Multi-program p1 / p2 sub-programs (ordered numerically, deduplicated)
+        let p2Dir = dmDir.appendingPathComponent("p2", isDirectory: true)
+        let p1Dir = dmDir.appendingPathComponent("p1", isDirectory: true)
+        try FileManager.default.createDirectory(at: p2Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: p1Dir, withIntermediateDirectories: true)
+        try "# BUILD_ID\t1111222233334444abcdef0123456789\n".write(
+            to: p1Dir.appendingPathComponent("main.fixups.tsv"), atomically: true, encoding: .utf8
+        )
+        try "# BUILD_ID\taaaabbbbccccdddd0000000000000000\n".write(
+            to: p2Dir.appendingPathComponent("main.fixups.tsv"), atomically: true, encoding: .utf8
+        )
+
+        let multi = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertEqual(multi.buildID, "B424BE150A8E7D78")
+        XCTAssertEqual(multi.programBuildIDs, ["B424BE150A8E7D78", "1111222233334444", "AAAABBBBCCCCDDDD"])
+        XCTAssertTrue(multi.matchesCheatBuildID("1111222233334444"))
+        XCTAssertTrue(multi.matchesCheatBuildID("aaaabbbbccccdddd"))
+
+        // Invalid or short BUILD_ID values are rejected
+        let badFixups = tmp.appendingPathComponent("bad.fixups.tsv")
+        try "# BUILD_ID\tshort\n".write(to: badFixups, atomically: true, encoding: .utf8)
+        XCTAssertNil(GameBundle.readBuildID(from: badFixups))
+        try "# BUILD_ID\tZZZZZZZZZZZZZZZZ0000000000000000\n".write(to: badFixups, atomically: true, encoding: .utf8)
+        XCTAssertNil(GameBundle.readBuildID(from: badFixups))
+    }
+
+    func testCheatsDuplicateMatchingMatchesHostContract() {
+        let duplicateText = """
+        [X]
+        04000000 00123460 00000001
+
+        [X]
+        04000000 00123464 00000002
+
+        [Other]
+        04000000 00123468 00000003
+        """
+
+        // Single plain "X" enables only the first entry (host t_cheats.c contract)
+        let firstOnly = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X"])
+        XCTAssertEqual(firstOnly.map(\.enabled), [true, false, false])
+
+        // Explicit "X #2" enables only the second entry
+        let secondOnly = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X #2"])
+        XCTAssertEqual(secondOnly.map(\.enabled), [false, true, false])
+
+        // Two legacy plain "X" lines enable both
+        let both = CheatsStore.parseCheatText(duplicateText, enabledKeys: ["X", "X"])
+        XCTAssertEqual(both.map(\.enabled), [true, true, false])
+
+        // Toggling an unrelated entry preserves only the first "X"
+        let rewrittenKeys = firstOnly.filter { $0.kind == .cheat && $0.enabled }.map(\.id) + ["Other"]
+        let afterToggle = CheatsStore.parseCheatText(duplicateText, enabledKeys: rewrittenKeys)
+        XCTAssertEqual(afterToggle.map(\.enabled), [true, false, true])
+
+        // Masters and labels are never consumed by plain-name matching
+        let withLabelAndMaster = """
+        {X}
+        04000000 00123450 00000001
+
+        [Y]
+
+        [X]
+        04000000 00123460 00000002
+
+        [Y]
+        04000000 00123464 00000003
+        """
+        let matched = CheatsStore.parseCheatText(withLabelAndMaster, enabledKeys: ["X", "Y"])
+        XCTAssertEqual(matched.map(\.kind), [.master, .label, .cheat, .cheat])
+        XCTAssertEqual(matched.map(\.enabled), [true, false, true, true])
+    }
+
+    func testCheatsNestedStateLocationPrecedenceAndEffectiveRoot() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheats-root-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let tid = "010015100B514000"
+        let bid = "B424BE150A8E7D78"
+
+        // Nested Atmosphère definition reads/writes <root>/<BUILD_ID>.enabled
+        let nestedDir = tmp.appendingPathComponent("atmosphere/contents/\(tid)/cheats", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedTxt = nestedDir.appendingPathComponent("\(bid.lowercased()).txt")
+        try "[One]\n04000000 00123460 00000001\n\n[Two]\n04000000 00123464 00000002\n"
+            .write(to: nestedTxt, atomically: true, encoding: .utf8)
+        let rootEnabled = tmp.appendingPathComponent("\(bid).enabled")
+        try "Two\n".write(to: rootEnabled, atomically: true, encoding: .utf8)
+
+        let nestedOverview = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        XCTAssertEqual(nestedOverview.buildFiles.count, 1)
+        let nestedBuild = try XCTUnwrap(nestedOverview.buildFiles.first)
+        XCTAssertEqual(nestedBuild.enabledFileURL.standardizedFileURL, rootEnabled.standardizedFileURL)
+        XCTAssertEqual(nestedBuild.entries.map(\.enabled), [false, true])
+
+        // Flat definition wins over nested duplicate for the same build ID
+        let flatTxt = tmp.appendingPathComponent("\(bid).txt")
+        try "[FlatCheat]\n04000000 00123460 00000001\n".write(to: flatTxt, atomically: true, encoding: .utf8)
+        let flatWins = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        XCTAssertEqual(flatWins.buildFiles.count, 1)
+        XCTAssertEqual(flatWins.buildFiles[0].fileURL.standardizedFileURL, flatTxt.standardizedFileURL)
+        XCTAssertEqual(flatWins.buildFiles[0].entries.map(\.displayName), ["FlatCheat"])
+
+        // Effective cheats root resolution: DM_CHEATS > DM_ROOT/cheats > default, relative to Application Support
+        let appSupport = tmp.appendingPathComponent("AppSupport/\(tid)", isDirectory: true)
+        let defaultCheats = appSupport.appendingPathComponent("cheats", isDirectory: true)
+        let playerEnv = appSupport.appendingPathComponent("env.txt")
+        let bundleEnv = tmp.appendingPathComponent("bundle/env.txt")
+        try fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: bundleEnv.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: [:]
+            ),
+            defaultCheats.standardizedFileURL
+        )
+
+        try "DM_CHEATS=rel/cheats\n".write(to: bundleEnv, atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_ROOT": "/custom/root"]
+            ),
+            appSupport.appendingPathComponent("rel/cheats", isDirectory: true).standardizedFileURL
+        )
+
+        // Empty DM_CHEATS= in player env.txt overrides bundle DM_CHEATS and falls through to DM_ROOT/cheats
+        try "DM_CHEATS=\n".write(to: playerEnv, atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_ROOT": "altroot"]
+            ),
+            appSupport.appendingPathComponent("altroot/cheats", isDirectory: true).standardizedFileURL
+        )
+
+        // Inherited DM_CHEATS wins over env files
+        XCTAssertEqual(
+            CheatsStore.resolveCheatsFolder(
+                defaultCheatsURL: defaultCheats,
+                applicationSupportURL: appSupport,
+                playerEnvURL: playerEnv,
+                bundleEnvURL: bundleEnv,
+                environment: ["DM_CHEATS": "/abs/cheats"]
+            ),
+            URL(fileURLWithPath: "/abs/cheats", isDirectory: true).standardizedFileURL
+        )
+    }
+
+    func testCheatImportPreservesActiveAndBackupOnFailureAndSelfImport() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheat-import-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let cheatsDir = tmp.appendingPathComponent("cheats", isDirectory: true)
+        let incomingDir = tmp.appendingPathComponent("incoming", isDirectory: true)
+        try fm.createDirectory(at: incomingDir, withIntermediateDirectories: true)
+
+        let firstSource = incomingDir.appendingPathComponent("B424BE150A8E7D78.txt")
+        try "v1".write(to: firstSource, atomically: true, encoding: .utf8)
+
+        // 1. First installation
+        let installed = try CheatsStore.importCheatFile(from: firstSource, into: cheatsDir)
+        let backup = cheatsDir.appendingPathComponent("B424BE150A8E7D78.txt.bak")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v1")
+        XCTAssertFalse(fm.fileExists(atPath: backup.path))
+
+        // 2. Valid replacement moves v1 to .bak and installs v2
+        let secondSource = incomingDir.appendingPathComponent("v2.txt")
+        try "v2".write(to: secondSource, atomically: true, encoding: .utf8)
+        _ = try CheatsStore.importCheatFile(from: secondSource, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 3. Self-import (direct and via symlink) is a no-op; active and backup remain intact
+        _ = try CheatsStore.importCheatFile(from: installed, into: cheatsDir)
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        let symlink = incomingDir.appendingPathComponent("B424BE150A8E7D78.txt.link")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: installed)
+        _ = try CheatsStore.importCheatFile(from: symlink, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 4. Missing source throws without removing active copy or older backup
+        let missing = incomingDir.appendingPathComponent("B424BE150A8E7D78.missing.txt")
+        XCTAssertThrowsError(try CheatsStore.importCheatFile(from: missing, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78"))
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v2")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v1")
+
+        // 5. Restoring from .bak works cleanly (v1 active, v2 becomes .bak)
+        _ = try CheatsStore.importCheatFile(from: backup, into: cheatsDir, buildIDOverride: "B424BE150A8E7D78")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "v1")
+        XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "v2")
+    }
+
+    func testLogSnapshotFilteredTextFastPathAndFilters() {
+        let content = "line 1\n[RED] error alpha\nline 3\n[RED] Error Beta\n"
+        let snap = LogSnapshot(
+            fileURL: URL(fileURLWithPath: "/tmp/test.log"),
+            exists: true,
+            content: content,
+            redLines: ["[RED] error alpha", "[RED] Error Beta"],
+            fileSize: Int64(content.utf8.count),
+            modifiedAt: nil
+        )
+        XCTAssertEqual(snap.filteredText(redOnly: false, search: ""), content)
+        XCTAssertEqual(snap.filteredText(redOnly: true, search: ""), "[RED] error alpha\n[RED] Error Beta")
+        XCTAssertEqual(snap.filteredText(redOnly: false, search: "beta"), "[RED] Error Beta")
+        XCTAssertEqual(snap.filteredText(redOnly: true, search: "alpha"), "[RED] error alpha")
     }
 }

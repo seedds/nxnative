@@ -11,7 +11,9 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
+import re
 import shutil
 import signal
 import struct
@@ -24,6 +26,7 @@ import types
 import unittest
 import uuid
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / 'scripts/build_ipa_from_nsp.py'
@@ -159,6 +162,39 @@ class Icon(unittest.TestCase):
         with mock.patch.object(pack_app.subprocess, 'run', side_effect=empty_out):
             self.refused(bad, 'Warning: wrote empty file')
 
+    def test_non_square_is_centre_cropped(self):   # portrait and landscape covers: margins are cropped away, not stretched into the icon
+        def make_png(w, h, color):
+            def chunk(kind, data): return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+            rows = b''.join(b'\0' + b''.join(bytes(color(x, y)) for x in range(w)) for y in range(h))
+            return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
+        cases = (
+            ('portrait', 80, 120, lambda x, y: (0, 255, 0) if 20 <= y < 100 else (255, 0, 0)),
+            ('landscape', 120, 80, lambda x, y: (0, 255, 0) if 20 <= x < 100 else (255, 0, 0)),
+        )
+        points = ((8, 8), (512, 512), (1015, 1015), (8, 1015), (1015, 8))
+        for label, w, h, color in cases:
+            with self.subTest(label=label):
+                icon = self.tmp / f'{label}.png'
+                icon.write_bytes(make_png(w, h, color))
+                out = self.tmp / f'{label}.icns'
+                pack_app.make_icns(str(icon), out)
+                iconset = self.tmp / f'{label}.iconset'
+                subprocess.run(['iconutil', '-c', 'iconset', out, '-o', iconset], check=True, capture_output=True)
+                member = iconset / 'icon_512x512@2x.png'
+                said = subprocess.run(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', member], check=True, capture_output=True, text=True).stdout
+                self.assertEqual(re.findall(r'pixel(?:Width|Height): (\d+)', said), ['1024', '1024'])
+                bmp = self.tmp / f'{label}.bmp'
+                subprocess.run(['sips', '-s', 'format', 'bmp', member, '--out', bmp], check=True, capture_output=True)
+                data = bmp.read_bytes()
+                off = struct.unpack_from('<I', data, 10)[0]
+                bw, bh = struct.unpack_from('<ii', data, 18)
+                ch = struct.unpack_from('<H', data, 28)[0] // 8
+                stride = ((bw * ch + 3) // 4) * 4
+                pixels = [(data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch + 2],
+                           data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch + 1],
+                           data[off + ((bh - 1 - y) if bh > 0 else y) * stride + x * ch]) for x, y in points]
+                self.assertEqual(pixels, [(0, 255, 0)] * len(points))
+
     def test_image(self):
         icon = self.tmp / 'icon.jpg'
         subprocess.run(['sips', '-s', 'format', 'jpeg', '-z', '256', '256', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns',
@@ -206,6 +242,7 @@ class PackReuse(unittest.TestCase):
         self.clang, self.swiftc, self.sdk = t / 'bin/clang', t / 'bin/swiftc', t / 'sdk'
         self.codesign = t / 'bin/codesign'
         self.failed_tool = None
+        self.icon_dims = (256, 256)
         real_run, real_which = pack_app.run, shutil.which
         def fake_run(cmd):
             cmd = [str(c) for c in cmd]; self.commands.append(cmd)
@@ -221,11 +258,13 @@ class PackReuse(unittest.TestCase):
                 if '--version' in cmd: return (self.clang_version if name == 'clang' else self.swiftc_version) + '\n'
                 out = Path(cmd[cmd.index('-o') + 1]); out.write_bytes(b'fake ' + name.encode()); out.chmod(0o755); return ''
             if name in ('codesign', 'other-codesign'): return ''
-            if name == 'sips': Path(cmd[cmd.index('--out') + 1]).write_bytes(b'png'); return ''
+            if name == 'sips':
+                if '-g' in cmd: return f'{cmd[-1]}\n  pixelWidth: {self.icon_dims[0]}\n  pixelHeight: {self.icon_dims[1]}\n'
+                Path(cmd[cmd.index('--out') + 1]).write_bytes(b'png'); return ''
             if name == 'iconutil': Path(cmd[cmd.index('-o') + 1]).write_bytes(b'icns'); return ''
             return real_run(cmd)
         def which(name): return str(self.codesign) if name == 'codesign' else real_which(name)
-        def icon_png(jpg, size, png): fake_run(['sips', '-s', 'format', 'png', '-z', size, size, jpg, '--out', png])
+        def icon_png(jpg, png, *ops, src=None): fake_run(['sips', '-s', 'format', 'png', *map(str, ops), src or jpg, '--out', png])
         for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'icon_png', icon_png), mock.patch.object(pack_app, 'HERE', t / 'source'),
                       mock.patch.object(pack_app, 'can_clone', return_value=False), mock.patch.object(shutil, 'which', which)):
             patch.start(); self.addCleanup(patch.stop)
@@ -276,6 +315,25 @@ class PackReuse(unittest.TestCase):
         self.args.settings = None
         self.assertEqual(pack_app.info_plist(self.args, '26.6', False)['DMLauncherCommands'], ['update-prewarm'])
         self.assertIn('"--update-prewarm"', (REPO / 'dm/mac/launcher.c').read_text())   # the command the key promises
+
+    def test_icon_is_cut_to_its_centre_square_not_stretched(self):   # a front end's cover for a dump may be box art (302x372); square icons skip the crop
+        self.icon_dims = (302, 372)
+        self.pack()
+        sips = [c for c in self.commands if Path(c[0]).name == 'sips' and '-g' not in c]
+        crop = next(c for c in sips if '-c' in c)
+        self.assertEqual(crop[crop.index('-c') + 1:crop.index('-c') + 3], ['302', '302'])
+        sizes = [c for c in sips if '-z' in c]
+        self.assertEqual(len(sizes), 2 * len(pack_app.ICON_SIZES))
+        self.assertTrue(all(c[c.index('--out') - 1].endswith('square.png') for c in sizes))   # every size comes from the square
+        # Square icon: skip -c and scale every size straight from full.png
+        self.icon_dims = (256, 256)
+        (self.tmp / 'icon.jpg').write_bytes(b'square icon')
+        self.pack()
+        sips = [c for c in self.commands if Path(c[0]).name == 'sips' and '-g' not in c]
+        self.assertFalse(any('-c' in c for c in sips))
+        sizes = [c for c in sips if '-z' in c]
+        self.assertEqual(len(sizes), 2 * len(pack_app.ICON_SIZES))
+        self.assertTrue(all(c[c.index('--out') - 1].endswith('full.png') for c in sizes))
 
     def test_retargeted_input_symlink_repacks(self):
         msl = self.tmp / 'msl'
@@ -1086,15 +1144,23 @@ class App(unittest.TestCase):
             self.assertEqual((r.get('DM_KEYMAP'), r.get('DM_PAD_MAP')), (None, None))
             self.assertIn('saved controls ignored (DM_SAVED_CHOICES=0)', text)
             self.assertEqual(subprocess.run(['defaults', 'read', domain, 'launcher.DM_KEYMAP'], capture_output=True, text=True).stdout.strip(), 'A=40,B=38,RUp=126,SL=18')
-            # Invalid values (including modifier-only keycode 56) are ignored whole; valid peer still applies
-            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=56', 'A=63', 'A=abc', 'A=LUp'):
+            # Shift, Control and Option (56, 58..62) are valid saved DM_KEYMAP targets
+            save('DM_KEYMAP', '-string', 'ZR=56,ZL=59,L=58,R=60')
+            r, text = run()
+            self.assertEqual(r['DM_KEYMAP'], 'ZR=56,ZL=59,L=58,R=60')
+            # Invalid values (including Command 54/55, Caps Lock 57, fn 63, and back buttons in DM_KEYMAP) are ignored whole; valid peer still applies
+            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=54', 'A=55', 'A=57', 'A=63', 'A=abc', 'A=LUp', 'GL=40'):
                 with self.subTest(bad=bad):
                     save('DM_KEYMAP', '-string', bad)
                     r, text = run()
                     self.assertNotIn('DM_KEYMAP', r)
                     self.assertEqual(r['DM_PAD_MAP'], 'A=B,B=A,X=Y,Y=X')
                     self.assertIn(f'saved choice DM_KEYMAP={bad} ignored: the host does not take it', text)
-            for bad in ('A=40', 'A=LUp', 'SL=A', ''):
+            # Switch 2 GL / GR back buttons are valid sources in DM_PAD_MAP, not targets
+            save('DM_PAD_MAP', '-string', 'GL=B,GR=A')
+            r, text = run()
+            self.assertEqual(r['DM_PAD_MAP'], 'GL=B,GR=A')
+            for bad in ('A=40', 'A=LUp', 'SL=A', 'A=GL', 'GL=GR', ''):
                 with self.subTest(bad_pad=bad):
                     save('DM_PAD_MAP', '-string', bad)
                     r, text = run()
@@ -1124,10 +1190,15 @@ class App(unittest.TestCase):
         (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
         custom_save.mkdir(parents=True, exist_ok=True)
         (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
+        (sup / 'slot').mkdir(parents=True, exist_ok=True)
+        (sup / 'slot_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'slot_user2/p2.bin').write_bytes(b'rel-user2-data')
+        (sup / 'slot.users').write_text('nxnative-users-2 03\nname 2 Bob\n')
+        unrelated_cwd = self.tmp / 'unrelated-cwd'; unrelated_cwd.mkdir(parents=True, exist_ok=True)
 
-        def run(**extra):
+        def run(cwd=None, **extra):
             env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
-            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, cwd=cwd, capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 7, p.stderr)
             return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
 
@@ -1140,6 +1211,18 @@ class App(unittest.TestCase):
             self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
             self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
             self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Relative DM_SAVE from an unrelated working directory anchors to Application Support before account selection
+            r = run(cwd=unrelated_cwd, DM_SAVE='slot', DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'slot'))
+            self.assertEqual(r.get('DM_USER'), '2')
+            # Relative DM_SAVE from player env.txt also anchors to Application Support
+            (sup / 'env.txt').write_text('DM_SAVE=slot\n')
+            try:
+                r = run(cwd=unrelated_cwd, DM_SAVE_SYNC='0')
+                self.assertEqual(r.get('DM_SAVE'), str(sup / 'slot'))
+                self.assertEqual(r.get('DM_USER'), '2')
+            finally:
+                (sup / 'env.txt').unlink(missing_ok=True)
             # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
             r = run(DM_USER='1')
             self.assertEqual(r.get('DM_USER'), '1')
@@ -1571,7 +1654,7 @@ class Script(unittest.TestCase):
                 (tmp / 'pso/mac/applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX1')
                 (tmp / 'pso/mac/prewarm.tsv').write_text('chain\told\n')
 
-                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost'):
+                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost', lib_path=tmp / 'shader/cache/b-0123456789ab/k.metallib'):
                     args = []
                     skip = False
                     for item in cmd[2:]:
@@ -1587,12 +1670,21 @@ class Script(unittest.TestCase):
                     real_sp = po.subprocess.run
                     def fake_host(subcmd, **kw):
                         subcmd = [str(c) for c in subcmd]
-                        if subcmd == ['sysctl', '-n', 'kern.osversion']: return subprocess.CompletedProcess(subcmd, 0, '26A1\n', '')
                         if subcmd == [str(host_path.resolve())]:
                             made = Path(kw['env']['DM_PSO_PREBUILD_OUT']); made.mkdir(parents=True, exist_ok=True)
-                            (made / 'applegpu_g13s-prewarm-00.mtl4a').write_bytes(b'fresh prewarm')
-                            (made / 'applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX2')
-                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\n')
+                            vh = hashlib.sha256(lib_path.read_bytes()).hexdigest().upper()
+                            (made / 'prewarm_export.json').write_text(json.dumps({
+                                'format': 1, 'chain': '0123456789ab', 'depth': 'near=-w', 'lines': 1,
+                                'libraries': [{'label': vh, 'path': 'k.metallib'}],
+                                'function_descriptors': {'library_function_descriptors': [{'label': 'F0', 'library': vh, 'name': 'main0'}]},
+                                'pipelines': [{'kind': 'render_pipeline_descriptors', 'key': '0000000000000001',
+                                               'desc': {'vertex_function_descriptor': 'fnd:F0', 'label': 'p0'}}]}))
+                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\ndepth\tnear=-w\nlines\t1\npipelines\t1\n')
+                            return subprocess.CompletedProcess(subcmd, 0)
+                        if 'metal-tt' in subcmd and '-version' in subcmd:
+                            return subprocess.CompletedProcess(subcmd, 0, 'AIR-TT 32023.922\n', '')
+                        if 'metal-tt' in subcmd and '-o' in subcmd:
+                            Path(subcmd[subcmd.index('-o') + 1]).write_bytes(b'fresh prewarm')
                             return subprocess.CompletedProcess(subcmd, 0)
                         return real_sp(subcmd, **kw)
                     with mock.patch.object(po.subprocess, 'run', fake_host), contextlib.redirect_stdout(io.StringIO()):
@@ -1827,6 +1919,137 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
         lib = str(self.sh / f'partial/b-{self.CHAIN}')
         pso = next(c for c in ran if c[1].endswith('pso_offline.py')); pack = ran[-1]
         self.assertEqual(pso[pso.index('--msl') + 1], lib); self.assertEqual(pack[pack.index('--msl') + 1], lib)
+
+
+class LastBuildRecordTest(unittest.TestCase):
+    def test_save_last_build_writes_shared_json_under_application_support(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tid = 0x01002CD00A51C000
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                nsp.save_last_build(
+                    tid, Path('/Volumes/Games/Baba'),
+                    keys=Path('/Users/test/.switch/prod.keys'),
+                    build_root_path=Path('/Volumes/Builds'),
+                    build_folder=Path('/Volumes/Builds/01002CD00A51C000_build'),
+                    language='ja', seen_shaders=True, prebake=False, motion=False,
+                )
+                dest = nsp.last_build_path(tid)
+                self.assertEqual(dest, home / 'Library/Application Support/nxnative/01002CD00A51C000/last_build.json')
+                data = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data['inputPath'], '/Volumes/Games/Baba')
+                self.assertEqual(data['keysPath'], '/Users/test/.switch/prod.keys')
+                self.assertEqual(data['platform'], 'mac-app')
+                self.assertEqual(data['outputPath'], '')
+                self.assertEqual(data['buildRoot'], '/Volumes/Builds')
+                self.assertEqual(data['buildFolder'], '/Volumes/Builds/01002CD00A51C000_build')
+                self.assertEqual(data['language'], 'ja')
+                self.assertTrue(data['seenShadersOnly'])
+                self.assertFalse(data['prebakePipelines'])
+                self.assertFalse(data['enableMotion'])
+
+                # Explicit work_dir omits cleanable buildFolder; omitted program is not written
+                nsp.save_last_build(tid, Path('/Volumes/Games/Game.nup'), work_dir_path=Path('/tmp/custom_work'))
+                data2 = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data2['inputPath'], '/Volumes/Games/Game.nup')
+                self.assertEqual(data2['workDir'], '/tmp/custom_work')
+                self.assertNotIn('buildFolder', data2)
+                self.assertNotIn('program', data2)
+
+                # Explicit program 0 and nonzero selections are preserved
+                nsp.save_last_build(tid, Path('/Volumes/Games/Edition.nup'), program=0)
+                data0 = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data0['program'], 0)
+                nsp.save_last_build(tid, Path('/Volumes/Games/Edition.nup'), program=2)
+                data_two = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data_two['program'], 2)
+
+
+class RuntimeCompilerBundleTest(unittest.TestCase):
+    def test_runtime_sources_includes_nso_and_xlate_sources(self):
+        gfx_tools = REPO / 'dm/gfx/tools'
+        sys.path.insert(0, str(gfx_tools))
+        import dmsh_chain
+
+        sources = pack_app.runtime_sources()
+        source_set = {p.resolve() for p in sources}
+        self.assertIn((REPO / 'dm/tools/nso.py').resolve(), source_set)
+        expected_xlate = {p.resolve() for p in dmsh_chain.xlate_source_files()}
+        self.assertTrue(expected_xlate.issubset(source_set))
+        for p in sources:
+            self.assertTrue(p.is_file(), f'missing runtime source: {p}')
+            p.relative_to(REPO)
+
+    @unittest.skipUnless(
+        sys.platform == 'darwin' and platform.machine() == 'arm64',
+        'runs the bundled arm64 macOS shader translator',
+    )
+    def test_staged_runtime_worker_translates_cold_nvn1_pixel_shader(self):
+        gfx_tools = REPO / 'dm/gfx/tools'
+        if str(gfx_tools) not in sys.path:
+            sys.path.insert(0, str(gfx_tools))
+        import dmsh_chain
+        interp_spec = importlib.util.spec_from_file_location(
+            'test_dmsh_indexed_interp',
+            REPO / 'dm/gfx/tests/test_dmsh_indexed_interp.py',
+        )
+        assert interp_spec is not None and interp_spec.loader is not None
+        interp = importlib.util.module_from_spec(interp_spec)
+        interp_spec.loader.exec_module(interp)
+
+        with tempfile.TemporaryDirectory(prefix='nxnative-runtime-bundle-') as td:
+            tmp = Path(td)
+            staged = tmp / 'nvn-compiler'
+            for src in pack_app.runtime_sources():
+                dst = staged / src.relative_to(REPO)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dst)
+
+            profile = tmp / 'profile'
+            profile.mkdir()
+            (profile / 'game.tsv').write_text(
+                f'title_id\t{TID}\n'
+                'name\tRuntime Compiler Smoke\n'
+                'shader_groups\t/live=live\n'
+                'shader_note\tRuntime compiler smoke shaders\n'
+            )
+            (profile / 'shader_facts.tsv').write_text('# empty facts\n')
+
+            body = interp.maxwell_fragment({0: 2, 1: 2, 2: 2}, indexed=False)
+            code = struct.pack('<I44x', 0x12345678) + body
+            control = bytearray(0x880)
+            struct.pack_into('<I', control, 0, 0x98761234)
+            struct.pack_into('<I', control, 0x20, 0x880)
+            struct.pack_into('<I', control, 0x700, len(code))
+            struct.pack_into('<I', control, 0x704, len(code))
+            key = hashlib.sha256(bytes(control) + code).hexdigest()[:16]
+
+            request = tmp / 'request'
+            request.mkdir()
+            (request / 'control').write_bytes(control)
+            (request / 'code').write_bytes(code)
+            cache = tmp / 'cache'
+
+            env = dict(os.environ)
+            env.pop('PYTHONPATH', None)
+            env['DM_NVN_RUNTIME_SOURCE'] = '1'
+            worker = staged / 'dm/gfx/tools/dmsh_live.py'
+            res = subprocess.run(
+                [sys.executable, '-B', str(worker), str(profile), str(cache), dmsh_chain.version(), str(request), key],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(res.returncode, 0, f'worker failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}')
+            result = json.loads((request / 'result.json').read_text())
+            self.assertEqual(result['stage'], 'pixel')
+            out_dir = Path(result['directory'])
+            self.assertTrue((out_dir / f'{key}_b.runtime.metal').is_file())
+            self.assertTrue((out_dir / f'{key}_b.json').is_file())
+            self.assertGreater((out_dir / f'{key}_b.runtime.metal').stat().st_size, 0)
+            self.assertGreater((out_dir / f'{key}_b.json').stat().st_size, 0)
 
 
 if __name__ == '__main__':

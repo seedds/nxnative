@@ -21,7 +21,7 @@ class NroPack(unittest.TestCase):
         self.repo = self.tmp / 'repo'; self.exe = self.tmp / 'game/ExeFS'; self.rom = self.exe.parent / 'RomFS'
         self.exe.mkdir(parents=True); self.rom.mkdir(); (self.exe / 'main').write_bytes(b'NSO0' + bytes(0x50))
         (self.rom / 'game.nrr').write_bytes(b'registered')
-        for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
+        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
             p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
         self.out = self.tmp / 'patched_test'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.g = types.SimpleNamespace(words=lambda k: ['main'], modules_in=lambda folder: ['main'])
@@ -59,8 +59,10 @@ class NroPack(unittest.TestCase):
         self.build()
         (self.repo / 'dm/gfx/tools/smash_arc.py').write_text('v2'); self.build()
         self.assertEqual((self.collections, self.rewrites), (2, 1))   # identical collected bytes can reuse the rewrite
+        (self.repo / 'dm/tools/decomp.py').write_text('v2'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (3, 1))
         (self.repo / 'dm/tools/nso_syms.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (3, 2))   # the rewriter also reads symbols directly
+        self.assertEqual((self.collections, self.rewrites), (4, 2))   # the rewriter also reads symbols directly
 
     def test_removed_registration_drops_stale_manifest(self):
         self.build(); (self.rom / 'game.nrr').unlink(); self.build()
@@ -310,12 +312,12 @@ class CaptureNro(unittest.TestCase):
             (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text().replace('0x140000000', '0x340000000') + '# heap check: test\n')
             return game.Game(g.dir)
 
-        def fake_capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
+        def fake_capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, **_kw):
             events.append('capture_nro')
             sized.append(g.get('mem_reserve'))
             return g
 
-        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False):
+        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=None):
             events.append('region_check')
             raise RuntimeError('stop after region_check')
 
@@ -325,7 +327,7 @@ class CaptureNro(unittest.TestCase):
               mock.patch.object(nsp, 'apple_silicon', return_value=True),
               mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'check_metal'),
               mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}),
-              mock.patch.object(nsp, 'rewrite', side_effect=lambda *a: (events.append('rewrite'), a[6])[1]),
+              mock.patch.object(nsp, 'rewrite', side_effect=lambda *a, **_kw: (events.append('rewrite'), a[6])[1]),
               mock.patch.object(nsp, 'chain_header', side_effect=lambda *a: events.append('chain_header')),
               mock.patch.object(nsp, 'provisional_prep', side_effect=lambda *a: events.append('provisional_prep')),
               mock.patch.object(profile_guess, 'heap_check_needed', return_value=True),

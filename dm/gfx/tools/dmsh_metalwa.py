@@ -96,7 +96,7 @@ def _helper(name): return name.startswith(('spv', 'dm_mwa'))   # SPIRV-Cross's h
 
 def _helper3(gate):
     """KK_WORKAROUND_3 helper: always_inline so metal -O1 never outlines a subgroup ballot wrapper in large shaders (Ocarina FoliageShader.sharcb had 16 outlined
-    @_Z13dm_mwa_ballotbj compute shaders), and tests dm_mwa3_fc directly (matching dm_blend_off). Undefined dm_mwa3_fc defaults to false."""
+    @_Z13dm_mwa_ballotbj compute shaders), and tests dm_mwa3_fc directly. Undefined dm_mwa3_fc defaults to false."""
     head = '// KK_WORKAROUND_3 (KosmicKrisp lower_ballot): a ballot as simd_or of the lane bit, shifted from the predicate (no select feeding the reduction)\n'
     sig = 'static inline __attribute__((always_inline)) uint4 dm_mwa_ballot(bool value, uint lane)\n{\n'
     if gate == 'static':

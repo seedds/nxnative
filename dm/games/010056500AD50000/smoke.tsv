@@ -1,0 +1,9 @@
+# Fresh save: the opening cutscene (a knight on a rainy night), then the prologue in the castle (sepia, the credits rolling) from about 20 s after the first frame, where the knight walks and jumps (B).
+save	new
+keys	26:LRight~2.0,30:A,33:B,35:LRight~2.0,39:A,42:B,44:LLeft~1.0,47:A
+secs	75
+quick	60
+reach	2400@45
+window	25	20
+shots	40,60
+hang	20

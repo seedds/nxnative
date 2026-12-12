@@ -47,7 +47,7 @@ vertex main0_out main0(main0_in in [[stage_in]], uint vid [[vertex_id]], uint gl
     out.gl_PointSize = 16.0;
     out.m_1.x = as_type<float>(int(gl_InstanceIndex));
     out.m_1.yzw = float3(13.0, 17.0, 19.0);
-''' + ('    gl_BuiltIn_5253[0] = as_type<int>(mask);\n' if mask else '') + '''    if (mask == 3u) { return out; }
+''' + ('    gl_ViewportMask[0] = as_type<int>(mask);\n' if mask else '') + '''    if (mask == 3u) { return out; }
     return out;
 }
 '''
@@ -70,7 +70,7 @@ def entries(src, directory):
     tf = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'vs_tf')
     scope: dict[str, Any] = dict(src=src, re=re, sys=sys, dmsh_entry=dmsh_entry, dmsh_geometry=dmsh_geometry, dmsh_reflect=dmsh_reflect,
                  key='fixture', PAIRS={}, msl=str(directory / 'built.metal'), res={'sbufs': [], 'textures': [], 'images': []},
-                 TF_SLOT=8, tess=None, j={'stage': 'vs', 'tf': [{'stride': 16, 'outputs': [[1, 4]]}, [], [], []]})
+                 TF_SLOT=8, tess=None, j={'stage': 'vs', 'tf': [{'stride': 16, 'outputs': [[1, 0, 4]]}, [], [], []]})
     wrapper = ast.parse('def build(src):\n    pass\n').body[0]
     assert isinstance(wrapper, ast.FunctionDef)
     wrapper.body = [*finish.body[start:end], *ast.parse('return full, locals()').body]
@@ -136,7 +136,7 @@ class VertexViewportMask(unittest.TestCase):
         self.assertNotEqual(raster, capture)
 
     def test_uniform_store_after_bit0_rewrite(self):
-        store = '    gl_BuiltIn_5253[0] = '
+        store = '    gl_ViewportMask[0] = '
         preceding = '    int _10 = int(vid) & 1;\n    bool _11 = _10 != 0;\n    int _12 = _11 ? (-1) : 0;\n'
         src = cbuf_source().replace(store, preceding + store)
         src = src.replace('    return out;\n}', '    out.gl_Position.x += float(_12);\n    return out;\n}')
@@ -151,7 +151,7 @@ class VertexViewportMask(unittest.TestCase):
 
     def test_unproven_and_per_vertex_values_are_reported_unsupported(self):
         base = source()
-        store = 'gl_BuiltIn_5253[0] = as_type<int>(mask);'
+        store = 'gl_ViewportMask[0] = as_type<int>(mask);'
         cases = [base.replace('as_type<int>(mask)', rhs) for rhs in
                  ('int(vid)', 'as_type<int>(in.m_0.x)', 'int(mask + 1u)', 'choose(mask)')]
         cases += [base.replace('constant uint& mask', space + ' uint& mask') for space in ('device', 'thread')]
@@ -175,7 +175,7 @@ class VertexViewportMask(unittest.TestCase):
     def test_reported_constant_buffer_store_compiles(self):
         src = cbuf_source()
         with_write = src.replace('[[buffer(1)]])', '[[buffer(1)]], texture2d<uint, access::write> image [[texture(0)]])')
-        with_write = with_write.replace('    gl_BuiltIn_5253', '    image.write(uint4(vid), uint2(0));\n    gl_BuiltIn_5253')
+        with_write = with_write.replace('    gl_ViewportMask', '    image.write(uint4(vid), uint2(0));\n    gl_ViewportMask')
         with tempfile.TemporaryDirectory(prefix='vs_mask_cbuf_') as tmp:
             root = Path(tmp)
             path = root / 'v.metal'
@@ -239,5 +239,41 @@ class VertexViewportMask(unittest.TestCase):
                         r=subprocess.run([os.environ['DMSH_TEST_VIEWPORT_HOST'],str(root),str(int(mask))],capture_output=True,text=True)
                         self.assertEqual(r.returncode,0,r.stdout+r.stderr);print(r.stdout.strip())
 
+
+    def test_translated_vertex_viewport_mask_lowers_and_compiles(self):
+        root = Path(__file__).resolve().parents[3]
+        xlate = root / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
+        cross = root / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'
+        if not xlate.is_file() or not cross.is_file():
+            self.skipTest('requires pinned dmsh_xlate and spirv-cross')
+        import struct
+        table = (root / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read_text()
+        def inst(name, emitter=''):
+            pattern = r'Add\("([01x]{64})",\s*InstName\.' + name + r'\s*,'
+            if emitter: pattern += r'\s*InstEmit\.' + emitter + r'\s*,'
+            return int(re.search(pattern, table)[1].replace('x', '0'), 2) | (7 << 16)
+        ops = [inst('Mov', 'MovC') | (1 << 34) | (0xf << 39),
+               inst('Ast') | (255 << 8) | (0x3a0 << 20),
+               inst('Ast') | (255 << 8) | (0x70 << 20),
+               inst('Exit') | 15]
+        header = bytearray(0x50)
+        struct.pack_into('<5I', header, 0, (1 << 10) | 3, 0, 0, 0, 0)
+        with tempfile.TemporaryDirectory(prefix='vs_mask_xlate_') as d:
+            work = Path(d); code = work / 'vs.bin'
+            code.write_bytes(header + struct.pack('<8Q', 0, *ops[:3], 0, ops[3], 0, 0))
+            (work / 'jobs.json').write_text(json.dumps([dict(
+                key='vs', stage='vs', code=str(code), tex={}, img={}, attr={}, fout={}, debug=True)]))
+            subprocess.run([str(xlate), str(work / 'jobs.json'), d], check=True, capture_output=True)
+            r = subprocess.run([str(cross), *dmsh_chain.CROSS_MSL, str(work / 'vs.spv')], check=True, capture_output=True, text=True)
+            self.assertIn('gl_ViewportMask', r.stdout)
+            raster, unculled = dmsh_entry.vs_viewport_mask(r.stdout)
+            self.assertNotIn('gl_ViewportMask', raster)
+            self.assertNotIn('gl_ViewportMask', unculled)
+            self.assertIn('dm_vertex_viewport_mask & 1u', raster)
+            if shutil.which('xcrun'):
+                msl = work / 'vs.metal'; msl.write_text(raster)
+                for sdk in ('macosx', 'iphoneos'):
+                    c = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-fsyntax-only', str(msl)], capture_output=True, text=True)
+                    self.assertEqual(c.returncode, 0, c.stderr)
 
 if __name__=='__main__':unittest.main()

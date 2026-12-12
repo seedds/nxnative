@@ -54,3 +54,4 @@ The rewritten 1.3.4 module kept the ground and Fenyx visible in all 64 cliff- an
 - [Sized storage bindings across holes in sparse pools](../../../docs/reference/shaders.md#sized-storage-bindings-across-holes-in-sparse-pools).
 - [Buffer image writes and CPU reads of indirect draw arguments](../../../docs/reference/nvn-objects.md#buffer-image-writes-and-cpu-reads-of-indirect-draw-arguments).
 - [Indirect instance count clear races terrain culling](../../../docs/reference/rendering.md#indirect-instance-count-clear-races-terrain-culling).
+- [`CreateThread` inherits the creator's `FPCR` and `FPSR`](../../../docs/reference/threads.md#createthread-inherits-the-creators-fpcr-and-fpsr) (resolved mid-air cube freeze on `X` drop, issue #3903).

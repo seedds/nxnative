@@ -172,21 +172,84 @@ GL_MODES = {0x0004: 'triangles', 0x0007: 'quads', 0x8E7A: 'isolines'}
 GL_SPACING = {0x0202: 'equal', 0x8E7B: 'fractional_odd', 0x8E7C: 'fractional_even'}
 GL_ORDER = {0x0900: 'cw', 0x0901: 'ccw'}
 
+TESS_M_MODE = 0x11      # bits 0 (triangles) and 4 (isolines)
+TESS_M_SPACING = 0x06   # bits 1..2 (0 equal, 1 fractional_odd, 2 fractional_even)
+TESS_M_WINDING = 0x08   # bit 3 (clockwise)
+TESS_M_POINT = 0x20     # bit 5 (point_mode)
+
 
 def mode_bits(mode):
     """{'mode', 'spacing', 'winding'} -> TESS_MSL's md: bit 0 triangles, bits 1-2 the spacing (0 equal, 1 fractional_odd, 2 fractional_even), bit 3 clockwise."""
     return (mode['mode'] == 'triangles') | {'equal': 0, 'fractional_odd': 1, 'fractional_even': 2}[mode['spacing']] << 1 | (mode['winding'] == 'cw') << 3
 
 
-def control_mode(ctl):
-    """Domain control section -> {'mode', 'spacing', 'winding'} or None (not a domain control section)."""
-    base = 0x58 if dmsh_ampere.is_nvn2(ctl) else 0x738
-    if len(ctl) < base + 0x10:
+def mode_bits_mask(mode):
+    """Partial or complete control_mode dict -> (md, md_mask) for draw-time ds > hs > default resolution."""
+    md = mask = 0
+    if not mode:
+        return md, mask
+    if 'mode' in mode:
+        mask |= TESS_M_MODE
+        if mode['mode'] == 'triangles':
+            md |= 0x01
+        elif mode['mode'] == 'isolines':
+            md |= 0x10
+    if 'spacing' in mode:
+        mask |= TESS_M_SPACING
+        md |= {'equal': 0, 'fractional_odd': 1, 'fractional_even': 2}[mode['spacing']] << 1
+    if 'winding' in mode:
+        mask |= TESS_M_WINDING
+        if mode['winding'] == 'cw':
+            md |= 0x08
+    if 'point_mode' in mode:
+        mask |= TESS_M_POINT
+        if mode['point_mode']:
+            md |= 0x20
+    return md, mask
+
+
+def resolve_mode(ds_md, ds_mask, hs_md=0, hs_mask=0):
+    """Combine domain and hull mode bits with NVN2 precedence (domain > hull > OpenGL default: triangles, equal, ccw)."""
+    return (ds_md & ds_mask) | (hs_md & hs_mask & ~ds_mask) | (1 & ~(ds_mask | hs_mask))
+
+
+def control_mode(ctl, stage='ds'):
+    """Hull or domain control section -> declared tessellation fields dict, or None if invalid/truncated.
+    NVN2 (version 0xc9) stores (mode, spacing, point_mode, order) at +0x58..+0x64 and per-field presence flags
+    (has_mode, has_spacing, has_point_mode, has_order) at +0x68..+0x74 on both hull and domain stages; HLSL-origin
+    shaders declare spacing and winding on the hull shader and leave the domain's unset (sdk+0x693fb4 resolves
+    domain > hull > default). NVN1 (version 1) stores domain fields at +0x738..+0x744."""
+    if dmsh_ampere.is_nvn2(ctl):
+        if len(ctl) < 0x78:
+            return None
+        mode, spacing, point_mode, order, has_mode, has_spacing, has_point, has_order = struct.unpack_from('<8I', ctl, 0x58)
+        out = {}
+        if has_mode:
+            if mode not in GL_MODES:
+                return None
+            out['mode'] = GL_MODES[mode]
+        if has_spacing:
+            if spacing not in GL_SPACING:
+                return None
+            out['spacing'] = GL_SPACING[spacing]
+        if has_point:
+            out['point_mode'] = point_mode != 0
+        if has_order:
+            if order not in GL_ORDER:
+                return None
+            out['winding'] = GL_ORDER[order]
+        return out
+    if stage != 'ds':
+        return {}
+    if len(ctl) < 0x748:
         return None
-    mode, spacing, _, order = struct.unpack_from('<4I', ctl, base)
+    mode, spacing, point_mode, order = struct.unpack_from('<4I', ctl, 0x738)
     if mode not in GL_MODES or spacing not in GL_SPACING or order not in GL_ORDER:
         return None
-    return {'mode': GL_MODES[mode], 'spacing': GL_SPACING[spacing], 'winding': GL_ORDER[order]}
+    out: dict[str, str | bool] = {'mode': GL_MODES[mode], 'spacing': GL_SPACING[spacing], 'winding': GL_ORDER[order]}
+    if point_mode:
+        out['point_mode'] = True
+    return out
 
 
 def spirv_io(path):
@@ -256,7 +319,7 @@ def _words(ty, n, base):
     return f'as_type<{t}>({vec}({ws}))' if ty != 'uint' else f'{vec}({ws})'
 
 
-def hull(src, spv):
+def hull(src, spv, mode=None):
     """Rewrite a SPIRV-Cross tessellation-control kernel. -> (source, facts)"""
     io = spirv_io(spv)
     if not re.search(r'\bkernel void main0\(main0_in in \[\[stage_in\]\], ', src):
@@ -319,14 +382,24 @@ def hull(src, spv):
     src, n_reads = re.subn(r'\bgl_in\[(_\d+)\]', r'dm_gin(gl_in, \1, spvIndirectParams[0])', src)
     if 'gl_in[gl_InvocationID] = in;' not in src:
         raise ValueError('tessellation: hull without its control point store')
-    return src, {'out_cp': int(out_cp.group(1)), 'in_bytes': in_bytes, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}
+    md, md_mask = mode_bits_mask(mode)
+    facts = {'out_cp': int(out_cp.group(1)), 'in_bytes': in_bytes, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS, 'md': md, 'md_mask': md_mask}
+    if mode:
+        for k in ('mode', 'spacing', 'winding', 'point_mode'):
+            if k in mode:
+                facts[k] = mode[k]
+    return src, facts
 
 
 def domain(src, spv, mode):
     """Rewrite a SPIRV-Cross post-tessellation vertex function into a plain vertex function. -> (source, facts)"""
-    if not mode or mode['mode'] not in ('quads', 'triangles'):
-        raise ValueError(f'tessellation: domain mode {mode and mode["mode"]} is not implemented (quads and triangles)')
-    md = mode_bits(mode)
+    if mode is None:
+        raise ValueError('tessellation: domain mode is missing')
+    if mode.get('mode') == 'isolines':
+        raise ValueError('tessellation: domain mode isolines is not implemented (quads and triangles)')
+    if mode.get('point_mode'):
+        raise ValueError('tessellation: domain point mode is not implemented')
+    md, md_mask = mode_bits_mask(mode)
     io = spirv_io(spv)
     entry_pattern = re.compile(r'\[\[ patch\(\w+, \d+\) \]\] vertex main0_out main0\((.*?)\)\s*\{\n', re.S)
     entry = entry_pattern.search(src)
@@ -391,13 +464,13 @@ def domain(src, spv, mode):
     if not entry:
         raise ValueError('tessellation: domain entry point not found')
     ld = lambda v, ty, at: f'as_type<{ty}4>({at})' if ty != 'float' else at
-    # dm_tinfo[0] = {0, control points, patch-output offset, 0}; dm_tinfo[1] = {factor offset, cell-list offset, 0, lmax}. Vertex v is
+    # dm_tinfo[0] = {0, control points, patch-output offset, 0}; dm_tinfo[1] = {factor offset, cell-list offset, md, lmax}. Vertex v is
     # corner v % 6 of the list entry v / 6 (patch << 12 | entry, see TESS_MSL dm_tvert), written by the host's expansion kernel, which
-    # lists no entry for a culled patch. The mode is this shader's own (md), compiled in.
+    # lists no entry for a culled patch. The effective mode (md) is resolved at draw time from the paired hull and domain shaders.
     pro = ['    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];',
            '    uint gl_PrimitiveID = dm_e >> 12, dm_k = dm_vid % 6u;',
            '    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;',
-           f'    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);']
+           '    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);']
     # SPIRV-Cross omits the stage-in struct for procedural domain shaders that read
     # tessellation coordinates or a primitive ID without consuming patch attributes.
     if m:
@@ -421,4 +494,8 @@ def domain(src, spv, mode):
         raise ValueError('tessellation: domain without return')
     head = 'vertex main0_out main0(' + ', '.join(keep) + ')\n{\n'
     src = src[:entry.start()] + ('' if m else TESS_MSL + '\n') + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
-    return src, {'mode': mode['mode'], 'spacing': mode['spacing'], 'winding': mode['winding'], 'md': md, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}
+    facts = {'md': md, 'md_mask': md_mask, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}
+    for k in ('mode', 'spacing', 'winding', 'point_mode'):
+        if k in mode:
+            facts[k] = mode[k]
+    return src, facts

@@ -145,6 +145,57 @@ int main(void) { @autoreleasepool {
         mtl_alias_drop_pool(P);
         pthread_mutex_lock(&g_smu); CHECK(ast().n == before - NA, "the pool's entries go with it"); pthread_mutex_unlock(&g_smu);
     }
+    {   // Ghost index by object (g_ghost_names): takeover drops ghost serials naming evicted textures or views of them in O(1) lookups without walking g_ghost.cap
+        static pool_t pl; const void *G = &pl;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> gp = [g_dev newTextureWithDescriptor:td];
+        id<MTLTexture> gv = [gp newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        id other = [NSObject new];
+        CHECK(gp && gv, "shared texture and sRGB view for ghost-index takeover check");
+        if (gp && gv) {
+            alias_key kg = akey(G, 0, NVN_FORMAT_RGBA8, 16), knew = akey(G, 0, NVN_FORMAT_R32F, 16);
+            uint64_t sa = 92001, sb = 92002, sv = 92003, so = 92004;   // non-live serials → g_ghost
+            pthread_mutex_lock(&g_smu); idle_put(&kg, gp); pthread_mutex_unlock(&g_smu);
+            tex_put(sa, gp); tex_put(sb, gp); tex_put(sv, gv); tex_put(so, other);
+            pthread_mutex_lock(&g_smu);
+            CHECK(consistent(), "ghost index matches g_ghost after direct and view inserts");
+            uint32_t took = own_alias_take_over_locked(&knew);
+            CHECK(took == 1 && !has(&kg), "takeover evicts the idle shared texture");
+            CHECK(!own_ghost_ref_locked(sa) && !own_ghost_ref_locked(sb) && !own_ghost_ref_locked(sv), "takeover drops every ghost serial naming the evicted texture or a view of it");
+            CHECK(own_ghost_ref_locked(so) == (__bridge const void *)other, "unrelated ghost serials stay");
+            CHECK(!entry_holds((__bridge const void *)gp) && !entry_holds((__bridge const void *)gv), "neither the evicted texture nor its view remains held");
+            CHECK(consistent(), "ghost index stays consistent after takeover");
+            pthread_mutex_unlock(&g_smu);
+        }
+        // Cost: 8,000 entries in g_ghost, 200 takeovers each evicting an idle shared texture named by a ghost serial
+        enum { NG = 8000, NT = 200 };
+        NSMutableArray *keep = [NSMutableArray arrayWithCapacity:NG];
+        for (int i = 0; i < NG; i++) {
+            id e = [NSObject new]; [keep addObject:e];
+            tex_put(930000 + (uint64_t)i, e);
+        }
+        pthread_mutex_lock(&g_smu);
+        for (int i = 0; i < NT; i++) {
+            alias_key k = akey(G, (int64_t)(i + 1) << ALIAS_CELL, NVN_FORMAT_RGBA8, 32);
+            idle_put(&k, keep[i]);
+        }
+        uint64_t t0 = bp_now(); uint32_t took_all = 0;
+        for (int i = 0; i < NT; i++) {
+            alias_key nk = akey(G, (int64_t)(i + 1) << ALIAS_CELL, NVN_FORMAT_R32F, 32);
+            took_all += own_alias_take_over_locked(&nk);
+        }
+        double ms = (bp_now() - t0) / 1e6 / NT;
+        uint32_t ghost_left = own_stats_locked().ghost;
+        printf("a takeover evicting a ghost-held texture with %u ghost entries: %.4f ms\n", ghost_left, ms);
+        CHECK(took_all == NT, "each takeover evicts its overlapping ghost-held texture");
+        int dropped_all = 1;
+        for (int i = 0; i < NT; i++) if (own_ghost_ref_locked(930000 + (uint64_t)i)) { dropped_all = 0; break; }
+        CHECK(dropped_all && own_ghost_ref_locked(930000 + NT) != NULL, "only the evicted textures' ghost serials were dropped");
+        CHECK(ms < 0.2, "takeover finds evicted ghost serials through g_ghost_names (under 0.2 ms each; walking g_ghost.cap took milliseconds)");
+        CHECK(consistent(), "ghost index agrees with g_ghost after bulk takeovers");
+        pthread_mutex_unlock(&g_smu);
+    }
     mtl_tex_release(&b); mtl_tex_release(&c);
     next_submission(); defer_drain();
     printf("t_alias_takeover: %d checks, %d failed\n", checks, failed); return failed != 0;

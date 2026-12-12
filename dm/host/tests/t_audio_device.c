@@ -412,6 +412,7 @@ static void blocked_stop(void) {
     assert(unit.disposals == disp_before);
     dispatch_semaphore_signal(stop_allowed);
     assert(signaled(device_stopped, 2));
+    assert(signaled(device_disposed, 2));
     assert(signaled(start_entered, 2));
     assert(unit.disposals == disp_before + 1);
 

@@ -1709,6 +1709,10 @@ class HostAndGL(unittest.TestCase):
         g('init')
         g('config', 'user.name', 'test')
         g('config', 'user.email', 'test@example.com')
+        # A developer's global core.excludesFile (one that ignores *.bin, say) hides the untracked payloads the
+        # Tree tests copy, and the copy then never runs; the disposable repo ignores only what it says it does.
+        (Path(td) / 'no-excludes').touch()
+        g('config', 'core.excludesFile', str(Path(td) / 'no-excludes'))
         (repo / 'tracked.txt').write_text('base\n')
         g('add', 'tracked.txt')
         g('commit', '-m', 'init')

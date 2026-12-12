@@ -117,10 +117,11 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
 
-def icon_png(jpg, size, png):
-    """One size of the app icon, by sips. An icon it cannot convert stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a
-    file it does not take as an image (an empty one), so its output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
-    try: r = subprocess.run(['sips', '-s', 'format', 'png', '-z', str(size), str(size), str(jpg), '--out', str(png)], capture_output=True, text=True)
+def icon_png(jpg, png, *ops, src=None):
+    """A step of the app icon, by sips: the icon, or src (an earlier step's PNG), as a PNG after ops (-c h w crops to the centre, -z h w scales). An icon it cannot convert
+    stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a file it does not take as an image (an empty one), so its
+    output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
+    try: r = subprocess.run(['sips', '-s', 'format', 'png', *map(str, ops), str(src or jpg), '--out', str(png)], capture_output=True, text=True)
     except OSError as e: said = str(e)
     else:
         if not r.returncode and png.is_file() and png.stat().st_size > 0: return
@@ -128,12 +129,22 @@ def icon_png(jpg, size, png):
     raise SystemExit(f'sips: cannot convert the icon {jpg} ({said}): --icon (the NSP script\'s --icon / ICON) names another image, a JPEG or PNG')
 
 
-def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .icns holds
+def make_icns(jpg, out):   # the icon at every size an .icns holds: the game's own (a 256x256 JPEG) or any image --icon gives, such as a front end's cover for a dump (box
+    # art is taller than wide), cut to its centre square first when not square: sips -z alone stretches it, and sips applies -z before -c in one call. Converting to full.png
+    # first keeps bad-icon errors in icon_png naming jpg.
     with tempfile.TemporaryDirectory(dir=out.parent) as t:
         s = Path(t) / 'AppIcon.iconset'; s.mkdir()
+        full = Path(t) / 'full.png'; icon_png(jpg, full)
+        dims = [int(v) for v in re.findall(r'pixel(?:Width|Height): (\d+)', run(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', full]))]
+        if len(dims) == 2 and dims[0] != dims[1] and min(dims) > 0:
+            side = min(dims)
+            src = Path(t) / 'square.png'
+            icon_png(jpg, src, '-c', side, side, src=full)
+        else:
+            src = full
         for n in ICON_SIZES:
             for k, suffix in ((1, ''), (2, '@2x')):
-                icon_png(jpg, n * k, s / f'icon_{n}x{n}{suffix}.png')
+                icon_png(jpg, s / f'icon_{n}x{n}{suffix}.png', '-z', n * k, n * k, src=src)
         run(['iconutil', '-c', 'icns', s, '-o', out])
 
 
@@ -158,12 +169,14 @@ def info_plist(a, minos, icon):
     return p
 
 
-def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; None outside a checkout
+def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; falls back to .nxnative-commit in bundled GUI payloads
     repo = HERE.parent.parent
     try:
         head = subprocess.run(['git', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(['git', '-C', repo, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError): return None
+    except (OSError, subprocess.CalledProcessError):
+        stamp = repo / '.nxnative-commit'
+        return stamp.read_text(encoding='utf-8').strip() or None if stamp.is_file() else None
     return head + ('+dirty' if dirty else '') if head else None
 
 
@@ -427,12 +440,13 @@ def runtime_sources():
     sys.path.insert(0, str(tools))
     import dmsh_chain
     files = {(gfx / name).resolve() for name in dmsh_chain.FILES}
+    files.update(p.resolve() for p in dmsh_chain.xlate_source_files(gfx))
     files.update(tools.glob('dmsh_*.py'))
     files.update(tools / name for name in ('shader_regressions.py', 'tool_lock.py', 'uepak.py',
                                            'spirv_cross_bin/spirv-cross', 'spirv_cross_bin/LICENSE',
                                            'dmsh_xlate_bin/dmsh_xlate'))
     files.update(p for p in (tools / 'spirv_cross_bin/LICENSES').iterdir() if p.is_file())
-    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
+    files.update(HERE.parent / 'tools' / name for name in ('aes.py', 'nso.py', 'nso_syms.py', 'romfs.py', 'romfs_image.py',
                                                           'shader_cache.py', 'shader_lib.py'))
     files.update(HERE.parent / 'games' / name for name in ('game.py', 'profile_guess.py'))
     files.add(HERE.parent / 'third_party/ryujinx/LICENSE.txt')

@@ -46,41 +46,108 @@ public struct CheatsOverview: Sendable, Equatable {
 }
 
 public enum CheatsStore {
+    /// Resolves the effective cheats root matching `dm/mac/launcher.c` and `dm/host/hle_cheats.c`:
+    /// `DM_CHEATS` across inherited environment, player `env.txt`, and bundle `env.txt` (key presence wins per layer;
+    /// empty falls through), then `DM_ROOT` across the same layers (with `/cheats`), else `defaultCheatsURL`.
+    /// Relative paths resolve against `applicationSupportURL`, where the launcher chdirs before starting `dmhost`.
+    public static func resolveCheatsFolder(
+        defaultCheatsURL: URL,
+        applicationSupportURL: URL,
+        playerEnvURL: URL,
+        bundleEnvURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let envOverrides = PreferencesStore.mergedEnvOverrides(
+            playerEnvURL: playerEnvURL,
+            bundleEnvURL: bundleEnvURL
+        )
+        func effectiveEnv(_ key: String) -> String? {
+            if let inherited = environment[key] {
+                return inherited.isEmpty ? nil : inherited
+            }
+            if let fromFile = envOverrides[key] {
+                return fromFile.isEmpty ? nil : fromFile
+            }
+            return nil
+        }
+
+        if let rawCheats = effectiveEnv("DM_CHEATS") {
+            return anchorDirectory(rawCheats, relativeTo: applicationSupportURL)
+        }
+        if let rawRoot = effectiveEnv("DM_ROOT") {
+            return anchorDirectory(rawRoot, relativeTo: applicationSupportURL)
+                .appendingPathComponent("cheats", isDirectory: true)
+                .standardizedFileURL
+        }
+        return defaultCheatsURL.standardizedFileURL
+    }
+
+    public static func resolveCheatsFolder(
+        for game: GameBundle,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        resolveCheatsFolder(
+            defaultCheatsURL: game.cheatsURL,
+            applicationSupportURL: game.applicationSupportURL,
+            playerEnvURL: game.playerEnvURL,
+            bundleEnvURL: game.bundleEnvURL,
+            environment: environment
+        )
+    }
+
+    private static func anchorDirectory(_ rawPath: String, relativeTo base: URL) -> URL {
+        if rawPath.hasPrefix("/") {
+            return URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+        }
+        let baseDir = URL(fileURLWithPath: base.standardizedFileURL.path, isDirectory: true)
+        return URL(fileURLWithPath: rawPath, isDirectory: true, relativeTo: baseDir).standardizedFileURL
+    }
+
     public static func loadOverview(cheatsFolder: URL, titleID: String) -> CheatsOverview {
+        let rootURL = cheatsFolder.standardizedFileURL
         let upperID = titleID.uppercased()
         let fm = FileManager.default
-        let masterOff = fm.fileExists(atPath: cheatsFolder.appendingPathComponent(".cheats-off-\(upperID)").path)
-        let safeMode = fm.fileExists(atPath: cheatsFolder.appendingPathComponent(".cheats-running-\(upperID)").path)
+        let masterOff = fm.fileExists(atPath: rootURL.appendingPathComponent(".cheats-off-\(upperID)").path)
+        let safeMode = fm.fileExists(atPath: rootURL.appendingPathComponent(".cheats-running-\(upperID)").path)
 
-        var txtURLs: [URL] = []
-        // Flat layout: <folder>/<build ID>.txt
-        if let items = try? fm.contentsOfDirectory(at: cheatsFolder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for item in items where item.pathExtension.lowercased() == "txt" {
-                txtURLs.append(item)
+        // Scan in host precedence order (dm/host/hle_cheats.c scan_dirs): flat root first, then Atmosphère trees.
+        // Deduplicate by uppercase build ID before display sorting so flat definitions win over nested ones.
+        let searchDirs: [URL] = [
+            rootURL,
+            rootURL.appendingPathComponent("atmosphere/contents/\(upperID)/cheats", isDirectory: true),
+            rootURL.appendingPathComponent("atmosphere/contents/\(upperID.lowercased())/cheats", isDirectory: true),
+            rootURL.appendingPathComponent("contents/\(upperID)/cheats", isDirectory: true),
+            rootURL.appendingPathComponent("contents/\(upperID.lowercased())/cheats", isDirectory: true)
+        ]
+
+        var seenDirs = Set<String>()
+        var seenBuildIDs = Set<String>()
+        var selectedURLs: [(stem: String, url: URL)] = []
+
+        for dir in searchDirs {
+            let stdDir = dir.standardizedFileURL.path
+            guard seenDirs.insert(stdDir).inserted,
+                  let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
             }
-        }
-        // Atmosphère SD-card layout: <folder>/atmosphere/contents/<title ID>/cheats/<build ID>.txt or <folder>/contents/...
-        for sub in [
-            "atmosphere/contents/\(upperID)/cheats",
-            "atmosphere/contents/\(upperID.lowercased())/cheats",
-            "contents/\(upperID)/cheats",
-            "contents/\(upperID.lowercased())/cheats"
-        ] {
-            let dir = cheatsFolder.appendingPathComponent(sub, isDirectory: true)
-            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for item in items where item.pathExtension.lowercased() == "txt" {
-                    if !txtURLs.contains(where: { $0.standardizedFileURL == item.standardizedFileURL }) {
-                        txtURLs.append(item)
-                    }
+            let sortedTxt = items
+                .filter { $0.pathExtension.lowercased() == "txt" }
+                .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+            for item in sortedTxt {
+                let stem = item.deletingPathExtension().lastPathComponent.uppercased()
+                if seenBuildIDs.insert(stem).inserted {
+                    selectedURLs.append((stem: stem, url: item))
                 }
             }
         }
 
-        let files: [CheatBuildFile] = txtURLs
-            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
-            .compactMap { url in
-                let stem = url.deletingPathExtension().lastPathComponent.uppercased()
-                let enabledURL = url.deletingPathExtension().appendingPathExtension("enabled")
+        let files: [CheatBuildFile] = selectedURLs
+            .sorted { $0.stem.localizedCaseInsensitiveCompare($1.stem) == .orderedAscending }
+            .compactMap { pair in
+                let stem = pair.stem
+                let url = pair.url
+                // The host always reads and writes <BUILD_ID>.enabled in the cheats root, even for nested definitions.
+                let enabledURL = rootURL.appendingPathComponent("\(stem).enabled")
                 let enabledNames = readEnabledFile(at: enabledURL)
                 guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
                 let entries = parseCheatText(content, enabledKeys: enabledNames)
@@ -94,7 +161,7 @@ public enum CheatsStore {
             }
 
         return CheatsOverview(
-            folderURL: cheatsFolder,
+            folderURL: rootURL,
             titleID: upperID,
             masterSwitchOff: masterOff,
             safeModeFlagPresent: safeMode,
@@ -157,13 +224,7 @@ public enum CheatsStore {
 
         // Assign unique keys per docs/frontends.md ("Name", "Name #2", "Name #3", ...)
         var nameCounts: [String: Int] = [:]
-        var enabledCounts: [String: Int] = [:]
-        for item in enabledKeys {
-            enabledCounts[item, default: 0] += 1
-        }
-        var consumedPlain: [String: Int] = [:]
-
-        return rawEntries.map { raw in
+        var entries: [CheatEntry] = rawEntries.map { raw in
             let occurrence = (nameCounts[raw.name] ?? 0) + 1
             nameCounts[raw.name] = occurrence
             let key = occurrence == 1 ? raw.name : "\(raw.name) #\(occurrence)"
@@ -177,34 +238,27 @@ public enum CheatsStore {
                 kind = .cheat
             }
 
-            let isEnabled: Bool
-            if kind == .master {
-                isEnabled = true
-            } else if kind == .label {
-                isEnabled = false
-            } else if enabledCounts[key, default: 0] > 0 {
-                isEnabled = true
-            } else {
-                // Legacy plain-name fallback: each plain occurrence turns on the next entry of that name
-                let plainAvail = enabledCounts[raw.name, default: 0]
-                let used = consumedPlain[raw.name, default: 0]
-                if used < plainAvail {
-                    consumedPlain[raw.name] = used + 1
-                    isEnabled = true
-                } else {
-                    isEnabled = false
-                }
-            }
-
             return CheatEntry(
                 id: key,
                 displayName: raw.name,
                 section: raw.section,
                 kind: kind,
                 lineCount: raw.codeLines,
-                enabled: isEnabled
+                enabled: kind == .master
             )
         }
+
+        // Match dm/host/hle_cheats.c states_parse: each enabled line consumes at most one toggleable entry,
+        // matching an unselected exact key first, then falling back to an unselected plain display name.
+        for enabledKey in enabledKeys {
+            if let idx = entries.firstIndex(where: { $0.kind == .cheat && !$0.enabled && $0.id == enabledKey }) {
+                entries[idx].enabled = true
+            } else if let idx = entries.firstIndex(where: { $0.kind == .cheat && !$0.enabled && $0.displayName == enabledKey }) {
+                entries[idx].enabled = true
+            }
+        }
+
+        return entries
     }
 
     public static func readEnabledFile(at url: URL) -> [String] {
@@ -233,7 +287,9 @@ public enum CheatsStore {
         }
     }
 
-    /// Copies an Atmosphère `.txt` file into the game's cheats folder, backing up an existing file as `.bak`.
+    /// Copies an Atmosphère `.txt` file into the game's cheats folder, staging on the destination volume
+    /// before replacing an existing file (retaining the previous active copy as `.bak`). Importing the already
+    /// installed file is a no-op.
     public static func importCheatFile(from sourceURL: URL, into cheatsFolder: URL, buildIDOverride: String? = nil) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: cheatsFolder, withIntermediateDirectories: true)
@@ -245,15 +301,43 @@ public enum CheatsStore {
             targetName = sourceURL.lastPathComponent
         }
         let dest = cheatsFolder.appendingPathComponent(targetName)
-        if fm.fileExists(atPath: dest.path) {
-            let bak = cheatsFolder.appendingPathComponent(targetName + ".bak")
-            if fm.fileExists(atPath: bak.path) {
-                try fm.removeItem(at: bak)
-            }
-            try fm.moveItem(at: dest, to: bak)
+        let resolvedSource = sourceURL.resolvingSymlinksInPath()
+        let destExists = fm.fileExists(atPath: dest.path)
+        if destExists && isSameFile(resolvedSource, dest) {
+            return dest
         }
-        try fm.copyItem(at: sourceURL, to: dest)
+
+        let stagingDir = try fm.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: cheatsFolder,
+            create: true
+        )
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        let staged = stagingDir.appendingPathComponent(targetName)
+        try fm.copyItem(at: resolvedSource, to: staged)
+        if destExists {
+            _ = try fm.replaceItemAt(
+                dest,
+                withItemAt: staged,
+                backupItemName: targetName + ".bak",
+                options: .withoutDeletingBackupItem
+            )
+        } else {
+            try fm.moveItem(at: staged, to: dest)
+        }
         return dest
+    }
+
+    private static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        let lResolved = lhs.resolvingSymlinksInPath()
+        let rResolved = rhs.resolvingSymlinksInPath()
+        if let lID = try? lResolved.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject,
+           let rID = try? rResolved.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject {
+            return lID.isEqual(rID)
+        }
+        return lResolved.standardizedFileURL == rResolved.standardizedFileURL
     }
 
     private static func containsHexWord(_ text: String) -> Bool {

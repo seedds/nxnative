@@ -1,0 +1,37 @@
+# Alba 1.2.3, Unity 2019.4.13f1 IL2CPP, Nintendo SDK 10.4.1, NVN.
+
+# ---- Identity ----
+title_id	01007FB013B10000
+program_id	01007FB013B10000
+
+# ---- App ----
+name	Alba
+ipa	Alba.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.2.3	main=7a6dffc690c9c140aab9f7a04159660e	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.bnk:.dat:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM requests 16 MiB of system resources. Unity uses SDK address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Frame rate ----
+fps_target	60
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Alba shaders
+# NVN initialization sets near-zero depth.
+depth_mode	zero

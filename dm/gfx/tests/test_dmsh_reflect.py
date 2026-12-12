@@ -305,5 +305,25 @@ class DriverReads(unittest.TestCase):
         self.assertEqual(UNFILLABLE(self.SAMPLE_BYTE.replace('int _148', '_146 = 7u;\nint _148')), ['c0 dynamic index'])
 
 
+class DomainStorageBuffers(unittest.TestCase):
+    def test_ds_storage_buffers_resolve_from_c0_0x310(self):
+        src = (
+            'struct tep_s0 { uint _m0[1]; };\n'
+            'struct tep_s1 { uint _m0[1]; };\n'
+            'struct spvDescriptorSetBuffer0 {\n'
+            '    device tep_s0* tep_s0 [[id(0)]];\n'
+            '    device tep_s1* tep_s1 [[id(1)]];\n'
+            '};\n'
+        )
+        res = {
+            'sbufs': [
+                {'binding': 4, 'cb_slot': 0, 'cb_offset': 0x310 // 4, 'flags': 0, 'slot': 0},
+                {'binding': 6, 'cb_slot': 0, 'cb_offset': 0x330 // 4, 'flags': 1, 'slot': 1},
+            ],
+        }
+        binds = dmsh_reflect.reflect('test_ds', 'ds', src, res)
+        self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
+
+
 if __name__ == '__main__':
     unittest.main()

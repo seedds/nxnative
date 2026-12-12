@@ -23,11 +23,19 @@ void hle_signal_system_event(void *g) { (void)g; ev_sig = 1; }
 void hle_clear_system_event(void *g) { (void)g; ev_sig = 0; }
 static int hid_moves;   // hle_hid.c signals the npads' style events there; here only that a mode change reports to it
 void dm_hid_opmode_changed(void) { hid_moves++; }
+static int ounce, tv_w, tv_h;   // a Switch 2 SDK (loader.c) and the docked TV tier (hle_vi.c): 0 when the tier is not known
+int dm_sdk_ounce(void) { return ounce; }
+int dm_vi_docked_res(int *w, int *h) { if (!tv_w || dm_opmode() != 1) return 0; if (w) *w = tv_w; if (h) *h = tv_h; return 1; }
 static unsigned pushed_users;
 unsigned dm_account_pushed_users(void) { return pushed_users; }
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
-static void reset(void) { g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1; }
+static void reset(void) {
+    g_mqh = g_mqn = 0; g_focus = 1; g_seen = 1; g_applets = 0; g_opmode = 1; g_ntf_opmode = g_ntf_perfmode = 0; g_focus_mode = -1;
+    pthread_mutex_lock(&g_exit_lock);
+    g_exit_depth = g_exit_asked = g_exit_logs = 0; g_exit_done = NULL; g_exit_t0 = 0;
+    pthread_mutex_unlock(&g_exit_lock);
+}
 static int pop_is(uint32_t want) { uint32_t m = 999; return h_oe_TryPopMsg(&m) && m == want; }
 static int empty(void) { uint32_t m = 999; return !h_oe_TryPopMsg(&m) && m == 999; }
 static int child_kind;
@@ -168,6 +176,55 @@ static void lang_checks(void) {
     unsetenv("DM_LANG"); unsetenv("DM_CONTROL_NACP"); unsetenv("DM_ROMFS");
     unlink(nacp); unlink(other); rmdir(dir);
 }
+static _Atomic int exit_done_calls, exit_alt_calls;
+static void exit_done_cb(void) { atomic_fetch_add(&exit_done_calls, 1); }
+static void exit_alt_cb(void) { atomic_fetch_add(&exit_alt_calls, 1); }
+static void *exit_race_leaver(void *p) { (void)p; h_oe_LeaveExit(); return NULL; }
+static void exit_request_checks(void) {
+    reset(); atomic_store(&exit_done_calls, 0); atomic_store(&exit_alt_calls, 0);
+    CHECK(dm_oe_request_exit(exit_done_cb) == 0 && empty() && atomic_load(&exit_done_calls) == 0,
+          "exit request outside section: returns 0, queues nothing, does not invoke continuation");
+    h_oe_LeaveExit(); h_oe_LeaveExit();   // unbalanced Leave at depth 0 must stay clamped at 0
+    h_oe_EnterExit();
+    h_oe_GetMsgEv();
+    CHECK(dm_oe_request_exit(exit_done_cb) == 1 && ev_sig,
+          "exit request inside section after unbalanced leave: returns 1 and signals notification event");
+    CHECK(dm_oe_request_exit(exit_alt_cb) == 1,
+          "repeated exit request while waiting: returns 1");
+    CHECK(pop_is(MSG_EXIT) && !ev_sig && empty(),
+          "exit request queues message 4 (Exit) exactly once and clears event on pop");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1 && atomic_load(&exit_alt_calls) == 0,
+          "leaving section invokes first continuation once");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1, "extra leave after exit does not re-invoke continuation");
+
+    // Nested Enter/Leave: continuation fires only when depth drops to 0; MSG_EXIT is not merged with state notifications
+    reset(); atomic_store(&exit_done_calls, 0);
+    dm_focus_set(2);
+    h_oe_EnterExit(); h_oe_EnterExit();
+    CHECK(dm_oe_request_exit(exit_done_cb) == 1, "nested exit lock defers quit");
+    CHECK(pop_is(15) && pop_is(MSG_EXIT) && empty(), "message 4 stays separate in FIFO order behind focus 15");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 0, "inner leave (depth 2 -> 1) does not trigger quit");
+    h_oe_LeaveExit();
+    CHECK(atomic_load(&exit_done_calls) == 1, "outer leave (depth 1 -> 0) triggers quit once");
+
+    // Concurrent Leave vs dm_oe_request_exit: either request sees unlocked (0) with no callback,
+    // or request sees locked (1) and callback runs exactly once.
+    int race_ok = 1;
+    for (int i = 0; i < 64; i++) {
+        reset(); atomic_store(&exit_done_calls, 0);
+        h_oe_EnterExit();
+        pthread_t th;
+        pthread_create(&th, NULL, exit_race_leaver, NULL);
+        int deferred = dm_oe_request_exit(exit_done_cb);
+        pthread_join(th, NULL);
+        int calls = atomic_load(&exit_done_calls);
+        if (deferred ? calls != 1 : calls != 0) race_ok = 0;
+    }
+    CHECK(race_ok, "concurrent LeaveExitRequestHandlingSection vs dm_oe_request_exit is race-free");
+}
 int main(void) {
     unsetenv("DM_OE_SCRIPT"); reset();
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "inactivity extension starts disabled");
@@ -285,9 +342,20 @@ int main(void) {
     dm_set_opmode(0); CHECK(h_oe_GfxScale() == 0, "graphics scale handheld: tier 0");
     setenv("DM_GFX_SCALE", "2", 1); CHECK(h_oe_GfxScale() == 2, "DM_GFX_SCALE=2: tier 2");
     setenv("DM_GFX_SCALE", "7", 1); CHECK(h_oe_GfxScale() == 0, "DM_GFX_SCALE=7: no such tier, 0"); unsetenv("DM_GFX_SCALE");
+    // the default display resolution: a Switch 1 game docked 1920x1080 whatever the TV; a Switch 2 game docked the TV tier (hle_vi.c), 1920x1080 when none is known; handheld 1280x720
+    int dw = 0, dh = 0; tv_w = 2560; tv_h = 1440;
+    dm_set_opmode(1); ounce = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1920 && dh == 1080, "default resolution, a Switch 1 game docked: 1920x1080 at any TV tier");
+    ounce = 1; h_oe_DefRes(&dw, &dh); CHECK(dw == 2560 && dh == 1440, "a Switch 2 game docked: the TV tier (2560x1440)");
+    tv_w = 3840; tv_h = 2160; h_oe_DefRes(&dw, &dh); CHECK(dw == 3840 && dh == 2160, "a Switch 2 game docked follows the tier (3840x2160)");
+    tv_w = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1920 && dh == 1080, "a Switch 2 game docked with no tier known: 1920x1080");
+    tv_w = 2560; tv_h = 1440; dm_set_opmode(0); h_oe_DefRes(&dw, &dh); CHECK(dw == 1280 && dh == 720, "a Switch 2 game handheld: 1280x720");
+    ounce = 0; h_oe_DefRes(&dw, &dh); CHECK(dw == 1280 && dh == 720, "a Switch 1 game handheld: 1280x720");
+    dm_set_opmode(1); ounce = 1; h_oe_DefRes(NULL, &dh); h_oe_DefRes(&dw, NULL); CHECK(dw == 2560 && dh == 1440, "null outputs are skipped");
+    ounce = 0; tv_w = 0;
     reset(); h_oe_EnableCrashReport(); h_oe_DisableCrashReport();
     CHECK(empty() && h_oe_GetFocus() == 1, "crash-report service switches require no SDK proxy or notifications");
     plan_checks();
     lang_checks();
+    exit_request_checks();
     printf("== oe %d checks, %d failed ==\n", checks, fails); return fails != 0;
 }

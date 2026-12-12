@@ -32,8 +32,7 @@ HLE_FORCE("_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_", "system / application vol
 HLE_FORCE("_ZN2nn2oe24SetExpectedVolumeBalanceEff", "volume balance; the host ignores it", void, h_oe_SetVolBal, float sys, float app) { (void)sys; (void)app; }
 // Program total active time (nn::TimeSpan, nanoseconds): the host's monotonic time since startup
 HLE_FORCE("_ZN2nn2oe25GetProgramTotalActiveTimeEv", "total active time → time since the host started", int64_t, h_oe_ActiveTime, void) { return (int64_t)(now_ns() - g_t0_ns); }
-HLE_FORCE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", "exit request critical section; the host exits through SIGTERM / the lifecycle", void, h_oe_EnterExit, void) {}
-HLE_FORCE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", "exit request critical section; the host ignores it", void, h_oe_LeaveExit, void) {}
+// Enter/LeaveExitRequestHandlingSection live in hle_oe.c beside the notification queue
 
 // ---------- time ----------
 // CalendarTime = { int16 year; int8 month, day, hour, minute, second }, returned by value (within 8 bytes, in x0)
@@ -600,6 +599,17 @@ static int vsync_tick(vsync_event_t *v) {   // 0: the event is gone and this thr
 }
 __attribute__((weak)) int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) { (void)seen; (void)timeout_ns; return 0; }   // nvn_mtl.m
 __attribute__((weak)) int nvn_vsync_hz(void) { return 60; }   // hle_nvn.c: 120 while 120 fps holds one tick of 1/120 s
+// Sleep until dl (host monotonic ns) on time: macOS raw nanosleep carries up to ~25% timer slack
+// (3-4 ms on a 16.67 ms vsync tick), which makes consecutive ticks land < 15 ms apart. Converge in
+// 3/4 steps as hle_thread.c sleep_precise does.
+static void vsync_sleep_until(uint64_t dl) {
+    for (int i = 0; i < 16; i++) {
+        uint64_t now = now_ns(); if (now + 20000 >= dl) return;
+        uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
+        struct timespec ts = {(time_t)(s / 1000000000ull), (long)(s % 1000000000ull)};
+        nanosleep(&ts, NULL);
+    }
+}
 static void *vsync_thread(void *arg) {
     vsync_event_t *v = arg;
     dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game paces frames on this event
@@ -608,9 +618,9 @@ static void *vsync_thread(void *arg) {
     for (;;) {
         if (!e) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // follows 120 fps (a game that waits for each vblank is held to its rate)
         if (!e && mtl_link_wait_vsync(&seen, 2 * period)) { if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
-        uint64_t t = now_ns(); if (next > t) { struct timespec ts = {(time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull)}; nanosleep(&ts, NULL); }
+        vsync_sleep_until(next);
         if (!vsync_tick(v)) break;
-        next += period; if (now_ns() > next + 4 * period) next = now_ns() + period;   // do not try to catch up when far behind
+        next += period; uint64_t after = now_ns(); if (after >= next) next = after + period;   // do not fire back-to-back catch-up ticks after a stall
     }
     free(v); return NULL;
 }

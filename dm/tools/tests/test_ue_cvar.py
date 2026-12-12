@@ -150,6 +150,29 @@ class FindTest(unittest.TestCase):
         self.assertEqual(found, {'t.MaxFPS': OBJ})
         self.assertEqual(len(why), len(ue_cvar.NAMES) - 1)
 
+    def test_ue56_ctor_form_with_name_in_x2(self):
+        # UE 5.5/5.6: TAutoConsoleVariable(this=x0, flags=w1, name=x2, &default=x3, help=x4)
+        ctor_fn, non_ctor_fn = 0x6200, 0x6300
+        def seq(at):
+            # Shared base in x19 across an earlier bl, then add x0, x19, #imm
+            return [
+                ADRP(19, at, BASE), ADDI(19, 19, BASE & 0xfff),
+                bl(at + 8, CTOR),
+                ADRP(2, at + 12, NAME), ADDI(2, 2, NAME & 0xfff),
+                ADDI(0, 19, OBJ - BASE),
+                bl(at + 24, ctor_fn),
+                # An unrelated call passing NAME in x2 must be ignored
+                ADRP(0, at + 28, OBJ2), ADDI(0, 0, OBJ2 & 0xfff),
+                ADRP(2, at + 36, NAME), ADDI(2, 2, NAME & 0xfff),
+                bl(at + 44, non_ctor_fn),
+                RET,
+            ]
+        img = image(seq)
+        struct.pack_into('<6I', img, ctor_fn, mov(23, 0), BLR(8), BLR(8), STRX(0, 23, 2), RET, RET)
+        struct.pack_into('<2I', img, non_ctor_fn, mov(19, 0), RET)
+        o, why = find(img)
+        self.assertEqual(o, OBJ, why)
+
 
 class ProfileTest(unittest.TestCase):
     def test_profiles_name_known_variables(self):

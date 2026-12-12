@@ -179,12 +179,19 @@ static bool boot_switches(NSString *doc, NSString *res) {
             }
         }
     }
-    if (variantText) {
-        const char *extra = getenv("DM_ROMFS_OVERLAY");
-        if (extra && *extra) variantRom = [variantRom stringByAppendingFormat:@":%s", extra];
-        setenv("DM_ROMFS_OVERLAY", variantRom.fileSystemRepresentation, 1);
-        fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n");
+    // The RomFS overlay, first match wins: the code variant's (its code needs those files), then what an env file or the launch set, then the mod folders the NSP script packed
+    // (--romfs-overlay → <App>/mods/<NNN>, in its priority order), which a player's own overlay can still replace
+    NSMutableArray<NSString *> *overlay = [NSMutableArray array];
+    if (variantText) { [overlay addObject:variantRom]; fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n"); }
+    const char *extra = getenv("DM_ROMFS_OVERLAY");
+    if (extra && *extra) [overlay addObject:@(extra)];
+    NSString *mods = [res stringByAppendingPathComponent:@"mods"];
+    for (NSString *name in [[fm contentsOfDirectoryAtPath:mods error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        BOOL directory = NO; NSString *mod = [mods stringByAppendingPathComponent:name];
+        if ([name hasPrefix:@"."] || ![fm fileExistsAtPath:mod isDirectory:&directory] || !directory) continue;
+        [overlay addObject:mod]; fprintf(stderr, "boot: packed mod folder %s\n", name.UTF8String);
     }
+    if (overlay.count) setenv("DM_ROMFS_OVERLAY", [overlay componentsJoinedByString:@":"].fileSystemRepresentation, 1);
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     return true;
@@ -290,6 +297,17 @@ static NSString *program_env(void) {
         NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
         if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
+    } else {
+        // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
+        NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];
+        NSString *param = [doc stringByAppendingPathComponent:@"launch_param.bin"];
+        setenv("DM_RESTART_OUT", record.fileSystemRepresentation, 1);
+        if (!rename(record.fileSystemRepresentation, param.fileSystemRepresentation)) {
+            setenv("DM_LAUNCH_PARAM", param.fileSystemRepresentation, 1);
+            setenv("DM_LAUNCHER", "0", 1);
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
+        }
     }
     NSString *romfs = romfs_locate(prog);
     if (!romfs) return nil;

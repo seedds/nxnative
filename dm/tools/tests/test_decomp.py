@@ -2,6 +2,7 @@
 import builtins
 import importlib
 from pathlib import Path
+import struct
 import sys
 import unittest
 from unittest import mock
@@ -142,6 +143,98 @@ class Lz4BlockTests(unittest.TestCase):
              mock.patch.object(pak, 'read_at', return_value=b'\xff\xff\xff'):
             with self.assertRaisesRegex(ValueError, r'^test\.pak: a/b\.bin block 0 does not decode \(invalid LZ4 block:'):
                 pak.read('a/b.bin')
+
+
+def _sarc(members, order='<'):
+    names = bytearray()
+    entries = bytearray()
+    payload = bytearray()
+    for name, body in members:
+        name_off = len(names)
+        names.extend(name + b'\0')
+        names.extend(bytes((-len(names)) & 3))
+        start = len(payload)
+        payload.extend(body)
+        payload.extend(bytes((-len(payload)) & 7))
+        entries.extend(struct.pack(order + 'IIII', 0, (1 << 24) | (name_off // 4), start, start + len(body)))
+    sfnt = b'SFNT' + struct.pack(order + 'HH', 8, 0) + bytes(names)
+    data_off = (0x14 + 12 + len(entries) + len(sfnt) + 7) & ~7
+    out = bytearray(data_off + len(payload))
+    out[:4] = b'SARC'
+    struct.pack_into(order + 'HHIII', out, 4, 0x14, 0xfeff, len(out), data_off, 0x100)
+    out[0x14:0x18] = b'SFAT'
+    struct.pack_into(order + 'HHI', out, 0x18, 12, len(members), 0x65)
+    out[0x20:0x20 + len(entries)] = entries
+    out[0x20 + len(entries):0x20 + len(entries) + len(sfnt)] = sfnt
+    out[data_off:data_off + len(payload)] = payload
+    return bytes(out)
+
+
+class ZstdDictHelpersTests(unittest.TestCase):
+    def test_zs_dict_id_layouts_and_truncation(self):
+        magic = decomp.ZSTD_MAGIC
+        self.assertEqual(decomp.zs_dict_id(b''), 0)
+        self.assertEqual(decomp.zs_dict_id(b'NOPE\x23\x01\x02\x03\x04'), 0)
+        # Single-segment flag set (bit 5): dict ID starts at offset 5.
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x20])), 0)
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x21, 0x2a])), 0x2a)
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x22]) + struct.pack('<H', 0x1234)), 0x1234)
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x23]) + struct.pack('<I', 0x01020304)), 0x01020304)
+        # Window descriptor present (bit 5 clear): dict ID starts at offset 6.
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x01, 0xaa, 0x07])), 7)
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x03, 0xaa]) + struct.pack('<I', 0xdeadbeef)), 0xdeadbeef)
+        # Truncated dictionary ID returns 0 instead of raising or reading short bytes.
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x23, 0x01, 0x02])), 0)
+        self.assertEqual(decomp.zs_dict_id(magic + bytes([0x01, 0xaa])), 0)
+
+    def test_sarc_zs_dicts_endianness_and_validation(self):
+        d1 = decomp.ZDICT_MAGIC + struct.pack('<I', 1) + b'dict-one'
+        d2 = decomp.ZDICT_MAGIC + struct.pack('<I', 99) + b'dict-ninety-nine'
+        for order in ('<', '>'):
+            with self.subTest(order=order):
+                arc = _sarc([(b'zs.zsdic', d1), (b'readme.txt', b'not a dict'), (b'pack.zsdic', d2)], order=order)
+                self.assertEqual(decomp.sarc_zs_dicts(arc), {1: d1, 99: d2})
+        # Reject non-SARC, bad BOM, bad SFAT, and out-of-bounds member ranges.
+        with self.assertRaisesRegex(ValueError, 'not a SARC'):
+            decomp.sarc_zs_dicts(b'NOPE' + bytes(0x20))
+        bad_bom = bytearray(_sarc([(b'zs.zsdic', d1)]))
+        bad_bom[6:8] = b'\x12\x34'
+        with self.assertRaisesRegex(ValueError, 'byte-order mark'):
+            decomp.sarc_zs_dicts(bytes(bad_bom))
+        bad_range = bytearray(_sarc([(b'zs.zsdic', d1)]))
+        struct.pack_into('<I', bad_range, 0x2c, 0x10000)
+        with self.assertRaisesRegex(ValueError, 'lies outside'):
+            decomp.sarc_zs_dicts(bytes(bad_range))
+
+
+class Yaz0Tests(unittest.TestCase):
+    @staticmethod
+    def _yaz0_literals(data):
+        out = bytearray(b'Yaz0' + struct.pack('>III', len(data), 0, 0))
+        for i in range(0, len(data), 8):
+            chunk = data[i:i + 8]
+            out.append(0xff)
+            out += chunk
+        return bytes(out)
+
+    def test_round_trip_and_backreference_native_and_python(self):
+        # 4 literals 'ABCD', then back-reference distance 4 length 12 (overlapping repeat -> 'ABCD' * 4), plus extended length 0x14 (distance 2 -> 'CD' * 10).
+        stream = b'Yaz0' + struct.pack('>III', 36, 0, 0) + bytes([0xf0, 65, 66, 67, 68, 0xa0, 0x03, 0x00, 0x01, 0x02])
+        expected = b'ABCD' * 4 + b'CD' * 10
+        self.assertEqual(decomp.yaz0_decompress(stream), expected)
+        with mock.patch.object(decomp, '_yaz0_native', return_value=None):
+            self.assertEqual(decomp.yaz0_decompress(stream), expected)
+        lit = self._yaz0_literals(b'hello yaz0 world!')
+        self.assertEqual(decomp.yaz0_decompress(lit), b'hello yaz0 world!')
+        self.assertEqual(decomp.yaz0_decompress(b'Yaz0' + bytes(12)), b'')
+
+    def test_rejects_bad_magic_bomb_and_truncation(self):
+        with self.assertRaisesRegex(ValueError, 'not a Yaz0'):
+            decomp.yaz0_decompress(b'NOPE' + bytes(16))
+        with self.assertRaisesRegex(ValueError, 'exceeds'):
+            decomp.yaz0_decompress(b'Yaz0' + struct.pack('>III', 1000, 0, 0) + b'\xff\x00', where='a.snro')
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            decomp.yaz0_decompress(b'Yaz0' + struct.pack('>III', 10, 0, 0) + b'\xff\x41', where='b.snro')
 
 
 if __name__ == '__main__':

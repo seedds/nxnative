@@ -263,6 +263,16 @@ class LauncherSettingsTests(unittest.TestCase):
                     shape = next(row for row in rows if row['env'] == 'DM_SCREEN_ASPECT')
                     self.assertEqual(shape['default'], 'auto')
 
+    def test_ultrawide_is_a_mac_picture_shape_choice_on_matching_builds(self):
+        for platform, capable, expected in [('mac', True, True), ('mac', False, False), ('ios', True, False)]:
+            with self.subTest(platform=platform, capable=capable), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                path = Path(tmp)
+                (path / 'main.fixups.tsv').write_text('# SCREEN_ASPECT\t1\n' + ('# SCREEN_ASPECT_WIDE\t1\n' if capable else ''))
+                rows = settings.build('0400486024DEC000', path, path / 'control.nacp')['settings']
+                shape = next(row for row in rows if row['env'] == 'DM_SCREEN_ASPECT')
+                self.assertEqual(['21:9', 'Ultrawide (21:9)'] in shape['options'], expected)
+
     def test_malformed_platform_defaults_are_rejected(self):
         for default in ('1|', '|0', '1|0|1'):
             with self.subTest(default=default), tempfile.TemporaryDirectory() as tmp:

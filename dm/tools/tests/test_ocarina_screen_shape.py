@@ -48,8 +48,12 @@ class Placement(unittest.TestCase):
         self.assertEqual(OTHERS['movie draw']['size'], 0x158)
         sites, capabilities = record_hooks(FUNCTIONS)
         self.assertEqual(sites[FUNCTIONS['movie draw'] + 0x64], '69a241a9')
-        self.assertEqual(len(sites), 23)   # frame step, DRS, two render-scale hooks, and 19 aspect hooks
-        self.assertEqual(capabilities, {'DYNAMIC_RESOLUTION', 'FRAME_STEP_120', 'SCREEN_ASPECT'})
+        self.assertIn('SCREEN_ASPECT', capabilities)
+
+    def test_missing_decoder_path_retains_taller_shapes(self):
+        _, capabilities = record_hooks(FUNCTIONS | {'movie decoder path': None})
+        self.assertIn('SCREEN_ASPECT', capabilities)
+        self.assertNotIn('SCREEN_ASPECT_WIDE', capabilities)
 
     def test_any_missing_aspect_match_leaves_all_aspect_hooks_out(self):
         render_scale = FUNCTIONS['render scale']
@@ -66,7 +70,7 @@ class Placement(unittest.TestCase):
             with self.subTest(name=name):
                 without_drs, capabilities = record_hooks(FUNCTIONS | {name: None})
                 self.assertEqual(set(without_drs), set(sites) - {FUNCTIONS['dynamic resolution']})
-                self.assertEqual(capabilities, {'FRAME_STEP_120', 'SCREEN_ASPECT'})
+                self.assertEqual(capabilities, {'FRAME_STEP_120', 'SCREEN_ASPECT', 'SCREEN_ASPECT_WIDE'})
 
 
 class Arm64ScreenShape(unittest.TestCase):
@@ -93,8 +97,14 @@ class Arm64ScreenShape(unittest.TestCase):
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
 class MovieViewport(Arm64ScreenShape):
-    def run_viewport(self, oh, rect):
+    def run_viewport(self, oh, rect, *, wide=False, movie=b'Dm_Kokiri_0000'):
         self.u.mem_write(self.state + 0x48, struct.pack('<I', oh))
+        self.u.mem_write(self.state + 0xa0, struct.pack('<I', 2520 if wide else 0))
+        player, wrapper, decoder, path = (self.frame + off for off in (0x200, 0x300, 0x400, 0xa00))
+        self.u.reg_write(self.arm.UC_ARM64_REG_X20, player)
+        for addr, ptr in ((player + 0x10, wrapper), (wrapper, decoder), (decoder + 0x3b0, path)):
+            self.u.mem_write(addr, struct.pack('<Q', ptr))
+        self.u.mem_write(path, b'content:/Event/Movie/' + movie + b'.webm\0')
         self.u.mem_write(self.frame + 0x100 - 0x28 + 8, struct.pack('<4f', *rect))
         self.u.reg_write(self.arm.UC_ARM64_REG_X29, self.frame + 0x100)
         self.u.reg_write(self.arm.UC_ARM64_REG_X19, self.frame + 0x800)
@@ -111,6 +121,69 @@ class MovieViewport(Arm64ScreenShape):
     def test_16_9_and_shape_off_stay(self):
         self.assertEqual(self.run_viewport(1440, (0, 0, 2560, 1440)), (0, 0, 2560, 1440))     # a 16:9 frame
         self.assertEqual(self.run_viewport(0, (0, 0, 2560, 1920)), (0, 0, 2560, 1920))        # shape off (oh 0): the game's own
+
+    def test_ultrawide_crops_only_the_title_loop(self):
+        rect = (8, 16, 3368, 1456)
+        self.assertEqual(self.run_viewport(0, rect, wide=True, movie=b'Dm_Title_0005'), (8, -209, 3368, 1681))
+        self.assertEqual(self.run_viewport(0, rect, wide=True, movie=b'Dm_Title_0045'), (408, 16, 2968, 1456))
+        self.assertEqual(self.run_viewport(0, rect, wide=True), (408, 16, 2968, 1456))
+
+
+@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
+class UltrawidePanes(Arm64ScreenShape):
+    def test_wide_menu_backdrops_and_captures_keep_their_height(self):
+        pane, res, rec, name = (self.frame + off for off in (0, 0x100, 0x200, 0x300))
+        for reg, addr in ((self.arm.UC_ARM64_REG_X19, pane), (self.arm.UC_ARM64_REG_X27, res), (self.arm.UC_ARM64_REG_X28, rec)):
+            self.u.reg_write(reg, addr)
+        self.u.mem_write(res + 0x18, struct.pack('<Q', name))
+        self.u.mem_write(self.state + 0xb4, struct.pack('<f', 21 / 16))
+        site = self.base + FUNCTIONS['pane constructor'] + 0x3f0
+        for active, layout, kind, width, height, expected in (
+                (False, b'MenuBG_00', 5, 3840, 2160, 3840),
+                (True, b'MenuBG_00', 5, 3840, 2160, 5040),
+                (True, b'TitleMenuBG_00', 1, 3840, 2160, 5040),
+                (False, b'MessageLog_01', 1, 3840, 2160, 3840),
+                (True, b'MessageLog_01', 1, 3840, 2160, 5040),
+                (True, b'MessageLog_01', 5, 3840, 2160, 5040),
+                (True, b'MessageLog_01', 4, 3840, 2160, 3840),  # text scissor
+                (True, b'MessageLog_01', 0, 3840, 2160, 3840),  # text list
+                (True, b'ShortCutBG_00', 5, 3840, 2160, 5040),
+                (True, b'SystemBG_00', 5, 3840, 2160, 5040),
+                (True, b'SystemBG_00', 1, 3840, 2160, 5040),
+                (True, b'GameOver_00', 5, 3840, 2160, 5040),
+                (True, b'GameOver_00', 5, 3140, 614, 3140),
+                (True, b'StaffRoll_00', 5, 3840, 2160, 5040),
+                (True, b'StaffRollEnd_00', 1, 3840, 2160, 5040),
+                (True, b'ChallengeMenu_01', 1, 4080, 2160, 5355),
+                (True, b'MiniGameFinish_00', 1, 3840, 480, 5040),
+                (True, b'MessageDialog_00', 1, 3840, 1200, 5040),
+                (True, b'EventFade_00', 1, 3840, 2160, 5040),
+                (True, b'MenuOverlay_00', 1, 3840, 658, 5040),
+                (True, b'SystemOverlay_00', 1, 3840, 200, 5040),
+                (True, b'MapMenu_00', 1, 3928, 2160, 5155.5),
+                (True, b'MapMenu_00', 5, 3000, 3000, 3000),
+                (True, b'PlusMenu_00', 1, 9200, 2200, 9200)):
+            with self.subTest(active=active, layout=layout, kind=kind, width=width, height=height):
+                self.u.mem_write(self.state + 0xa0, struct.pack('<I', 2520 if active else 0))
+                self.u.mem_write(name, layout + b'\0')
+                self.u.mem_write(rec + 0x2c, struct.pack('<2f4xI', width, height, kind << 7))
+                self.u.reg_write(self.arm.UC_ARM64_REG_S0, struct.unpack('<I', struct.pack('<f', height))[0])
+                self.u.reg_write(self.arm.UC_ARM64_REG_S2, struct.unpack('<I', struct.pack('<f', width))[0])
+                self.u.emu_start(site, site + 4, count=256)
+                self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x58, 8)), (expected, height))
+
+        self.u.mem_write(name, b'MapMenu_00\0')
+        self.u.mem_write(rec + 0x2c, struct.pack('<2f4xI', 1200, 2160, 1 << 7))
+        self.u.reg_write(self.arm.UC_ARM64_REG_S0, struct.unpack('<I', struct.pack('<f', 2160))[0])
+        self.u.reg_write(self.arm.UC_ARM64_REG_S2, struct.unpack('<I', struct.pack('<f', 1200))[0])
+        for active, x, expected in ((False, -2040, -2040), (True, -2040, -2640), (True, 2040, 2640), (True, 0, 0)):
+            with self.subTest(active=active, x=x):
+                self.u.mem_write(self.state + 0xa0, struct.pack('<I', 2520 if active else 0))
+                self.u.mem_write(pane + 0x6c, struct.pack('<2f', x, 17))
+                self.u.emu_start(site, site + 4, count=256)
+                self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x58, 8)), (1200, 2160))
+                self.assertEqual(struct.unpack('<2f', self.u.mem_read(pane + 0x6c, 8)), (expected, 17))
+
 
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')

@@ -1,6 +1,8 @@
 # The Legend of Zelda: Ocarina of Time (0400486024DEC000): the rewriter's patches of this game's own code. dm/tools/patch_nso.py loads every profile's patches.py;
 # MATCH_FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
-from nso_asm import ADRP, B, BL
+import struct
+
+from nso_asm import ADRP, B, BEQ, BL
 
 # The game's frame ratio. Once a frame the function at main+0x6e6be0 (v131072) divides its base rate (60.0, or 30.0 while bit 0 of [x21+0x24f] is set) by the int frame rate at
 # [x21+0x2c8] (fdiv s8,s1,s0 at +0xe4) and hands the result to the time object (main+0x3b4e300: ratio at +0x10, 1 / ratio at +0x14, round(60 / ratio) at +0x1c), which the game
@@ -192,12 +194,42 @@ screen_shape_functions = {
     'movie draw': {'size': 0x158, 'fingerprints': ['cc1ca04feb1ca4e553a6c7a4f36f99b13f56977185eea8ef5cd8dd3dbbdcdbcd']},  # main+0x3b5c710
 }
 
+wide_shape_functions = {
+    'movie decoder path': {'size': 0xc0, 'fingerprints': ['76892a085a47b95dc3f0776503acfad8fedff4bfca9da592beb7956aab810341']},  # main+0x3b5db90
+}
+
 
 def screen_shape(ctx):
     # Render sizes, projections, panes and movies must agree on the output shape.
     if any(ctx.others.get(name) is None for name in screen_shape_functions):
         return
     here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
+    wide = _wide_sites(ctx) if all(ctx.others.get(k) is not None for k in wide_shape_functions) else {}
+    have_wide = bool(wide)
+
+    def put_shape(site, fallback, why):
+        if site in wide:
+            orig, body, before_orig, literals = wide.pop(site)
+            original = int.from_bytes(bytes.fromhex(orig), 'little')
+            if fallback is None:  # a width-only site: the fallback is just the original instruction
+                fallback = here()
+                emit(original)
+                emit(B(here(), site + 4))
+            start = here()
+            emit(ADRP(16, here(), FS_STATE_OFF))
+            emit(0xb940a211)  # ldr w17,[x16,#0xa0]; a zero width selects the original/tall path
+            emit(_cbz_w(here(), fallback, 17))
+            if not before_orig:
+                emit(original)
+            for w in body: emit(w)
+            if before_orig:
+                emit(original)
+            emit(B(here(), site + 4))
+            for w in literals: emit(w)
+            fs_put(site, [B(site, start)], why + '; alternate 21:9 path')
+        else:
+            fs_put(site, [B(site, fallback)], why)
+
     def patch_height(site, orig_hex, state_off, kind, why):
         fs_site(site, orig_hex)
         start = here()
@@ -222,7 +254,7 @@ def screen_shape(ctx):
                     0x1e260008)   # fmov w8, s0
         for w in body: emit(w)
         emit(B(here(), site + 4))
-        fs_put(site, [B(site, start)], why)
+        put_shape(site, start, why)
 
     # All 1920x1080, 2560x1440, 1280x720, and 1080.0f height sites across InitializeGraphicsSystem, scene defaults, and display manager.
     sites = [
@@ -254,7 +286,7 @@ def screen_shape(ctx):
               0x1e221002, 0x1e222000, 0x540000aa, 0xbd405e02, 0x1e220821, 0x6e0c0426, 0x3d802be6):
         emit(w)
     emit(B(here(), ortho_site + 4))
-    fs_put(ortho_site, [B(ortho_site, start)], 'Layout2 ortho canvas height scaled by (16/9) / aspect when screen aspect is active')
+    put_shape(ortho_site, start, 'Layout2 ortho canvas height scaled by (16/9) / aspect when screen aspect is active')
 
     # Layout view draw (main+0x773b90): builds the screen-space OrthoProjection (-W/2..W/2, -H/2..H/2) at +0x398 (orig ldp s0, s1, [x0]) into the 0x90-byte UBO copied to Layout2.
     # Scales 16:9 viewport height s1 (W >= 1000) by state +0x5c (k = (16/9) / aspect) so 2D HUD widgets render 1:1 without vertical stretch. x16/x17, s2..s4 and nzcv are free there.
@@ -269,7 +301,7 @@ def screen_shape(ctx):
               0x1e221002, 0x1e222080, 0x5400006a, 0xbd405e02, 0x1e220821):
         emit(w)
     emit(B(here(), vo_site + 4))
-    fs_put(vo_site, [B(vo_site, start)], 'Layout view ortho height scaled by (16/9) / aspect when screen aspect is active')
+    put_shape(vo_site, start, 'Layout view ortho height scaled by (16/9) / aspect when screen aspect is active')
 
     # The 3D projections (sead::PerspectiveProjection: fovy +0xa0, sin/cos/tan of fovy/2 at +0xa4..+0xac, aspect +0xb0).
     # On a taller screen, a ~16:9 projection (|aspect - 16/9| <= 0.01), or one at the screen's ratio that the helper widened before, updates
@@ -302,7 +334,7 @@ def screen_shape(ctx):
         fs_site(site, orig_hex)
         start = here()
         emit(ADRP(16, here(), FS_STATE_OFF))
-        for w in (0xb9404a11, 0x340002d1,                  # ldr w17, [x16, #0x48]; cbz w17, orig
+        for w in (0xb9405a11, 0x340002d1,                  # ldr w17, [x16, #0x58]; cbz w17, orig (shape off)
                   0xbd40b000 | (base << 5),                # ldr s0, [P, #0xb0]
                   0xbd405a01, 0x1e212000, 0x54000140,      # ldr s1, [x16, #0x58]; fcmp s0, s1; b.eq helper (the screen's ratio: a view widened before whose angle the game may have set again)
                   0x5291c731, 0x72a7fc71, 0x1e270221,      # s1 = 16/9
@@ -351,7 +383,7 @@ def screen_shape(ctx):
               0xbd001623):  # str s3, [x17, #0x14]
         emit(w)
     emit(B(here(), movie_site + 4))   # out
-    fs_put(movie_site, [B(movie_site, start)], 'Movie draw viewport kept 16:9 about its centre on a taller screen when screen aspect is active')
+    put_shape(movie_site, start, 'Movie draw viewport keeps 16:9 except for the title loop on a 21:9 screen')
 
 
     # Layout2 pane matrix (main+0x14e9980): for fullscreen PicturePanes (width >= 1000, height >= 700, ~16:9), scales Y matrix row by state +0x5c (k = (16/9) / aspect) so full-screen faders cover the expanded canvas without letterboxing.
@@ -397,6 +429,199 @@ def screen_shape(ctx):
     for k in range(0, len(_shape_anchor), 8): emit(int.from_bytes(bytes.fromhex(_shape_anchor[k:k + 8]), 'little'))
     fs_put(site, [B(site, start)], 'Layout2 pane global matrix: HUD panes past the 16:9 edge region and the menu bars moved to the taller screen\'s edges with their subtrees (shape_anchor.c)')
     ctx.capabilities.add('SCREEN_ASPECT')
+    if have_wide:
+        for site, (orig, _, _, _) in tuple(wide.items()):
+            fs_site(site, orig)
+            put_shape(site, None, '21:9 width or full-width menu pane')
+        ctx.capabilities.add('SCREEN_ASPECT_WIDE')
+
+
+def _wide_sites(ctx):
+    sites = {}
+    # These sites replace W in the game's {W,H} values without changing H.
+    for key, off, orig, state_off, packed in (
+            ('graphics init',        0x204, '08b4c0f2', 0xa4, True),
+            ('graphics init',        0x3c0, '8886e8f2', 0xac, True),
+            ('scene app init',       0x168, '08b4c0f2', 0xa4, True),
+            ('scene app init',       0x174, '0887c0f2', 0xa0, True),
+            ('base scene defaults',  0x38c, '0887c0f2', 0xa0, True),
+            ('base scene defaults',  0x39c, '085ac0f2', 0xa8, True),
+            ('display mgr defaults', 0x008, '08f08052', 0xa0, False),
+            ('base res read',        0x10c, '089ea852', 0xb0, False),
+            ('display target a',     0x044, '0887c0f2', 0xa0, True),
+            ('display target b',     0x110, '0887c0f2', 0xa0, True),
+            ('display target c',     0x130, '0887c0f2', 0xa0, True)):
+        load = () if state_off == 0xa0 else (0xb9400211 | ((state_off // 4) << 10),)
+        sites[ctx.others[key] + off] = orig, (*load, 0xb3407e28 if packed else 0x2a1103e8), False, ()
+
+    # Widen the screen-size ortho canvases, keeping the scale and centre of the authored widgets.
+    for key, off, orig, unpack, pack in (
+            ('layout ortho', 0x208, 'e62bc03d', (0x1e2040c0, 0x5e0c04c1), (0x6e040406, 0x3d802be6)),
+            ('layout view ortho', 0x398, '0004402d', (), ())):
+        trailing = len(pack) << 5
+        body = (*unpack,
+                0x1c0001a2 + trailing, 0x1e222000, 0x54000144,   # W >= 1000
+                0x1c000162 + trailing, 0x1e220822, 0x7ea2d402,   # |W - H * 16/9|
+                0x1c000123 + trailing, 0x1e230803, 0x1e232040, 0x54000068,  # <= W * 0.01
+                0xbd40b602, 0x1e220800, *pack)  # W *= state +0xb4
+        sites[ctx.others[key] + off] = orig, body, False, (0x447a0000, 0x3fe38e39, 0x3c23d70a)
+
+    for key, off, orig, stub in (('pane constructor', 0x3f0, '62020b2d', _ultrawide_panes),
+                                 ('movie draw', 0x64, '69a241a9', _ultrawide_movie)):
+        body, literals = stub()
+        sites[ctx.others[key] + off] = orig, body, True, literals
+    return sites
+
+
+class _WideStub:
+    """Local branches and literals for stubs followed by the original instruction and a return branch."""
+    def __init__(self):
+        self.body, self.literals = [], []
+        self.labels, self.branches, self.loads = {}, [], []
+
+    def emit(self, *words):
+        self.body.extend(words)
+
+    def label(self, name):
+        self.labels[name] = len(self.body)
+
+    def branch(self, target, op=None):
+        self.branches.append((len(self.body), target, op))
+        self.emit(0)
+
+    def load(self, op, *words):
+        self.loads.append((len(self.body), len(self.literals), op))
+        self.literals.extend(words)
+        self.emit(0)
+
+    def finish(self):
+        for i, target, op in self.branches:
+            dst = self.labels[target]
+            self.body[i] = B(4 * i, 4 * dst) if op is None else op | (BEQ(4 * i, 4 * dst) & 0x00ffffe0)
+        for i, offset, op in self.loads:
+            self.body[i] = op | ((len(self.body) + 2 + offset - i) << 5)
+        return self.body, self.literals
+
+
+def _ultrawide_panes():
+    # Layout2 sizes the capture RT and the picture that samples it independently. Widen both, and stretch only
+    # the authored backdrops and shades, not the UI art, lists, or offscreen map captures. Each rule describes
+    # one UIL resource, pane classes (1 picture, 5 capture), and exact authored widths and heights.
+    rules = (
+        ('ShortCutBG_00',   (1, 5), ((3840, 2160),)),
+        ('ShortCutBG_00',   (1,),   ((3840, 3840),)),
+        ('ShortCut_01',     (1,),   ((3840, 1362),)),
+        ('LoadingFade_00',  (1,),   ((3840, 2160),)),
+        ('EventFade_00',    (1,),   ((3840, 2160),)),
+        ('TitleMenuBG_00',  (1, 5), ((3840, 2160),)),
+        ('MenuBG_00',       (1, 5), ((3840, 2160),)),
+        ('SystemBG_00',     (1, 5), ((3840, 2160),)),
+        ('GameOver_00',     (1, 5), ((3840, 2160),)),
+        ('StaffRoll_00',    (1, 5), ((3840, 2160),)),
+        ('StaffRollEnd_00', (1, 5), ((3840, 2160),)),
+        ('MessageDialog_00', (1,), ((3840, 1200),)),
+        ('MiniGameFinish_00', (1,), ((3840, 480),)),
+        ('ChallengeMenu_01', (1,), ((3840, 2160), (4080, 2160))),
+        ('MessageLog_01',   (1, 5), ((3840, 2160),)),  # capture, blurred backdrop and noise; not the text scissor
+        ('MenuOverlay_00',  (1,),   ((3840, 658),)),
+        ('SystemOverlay_00', (1,),  ((3840, 40), (3840, 100), (3840, 200))),
+        ('PlusMenu_00',     (1,),   ((3840, 2160), (3840, 800))),
+        ('MapMenu_00',      (1,),   ((3840, 2160), (3928, 2160), (4080, 2160))),
+    )
+    s = _WideStub()
+    # At the pane constructor's original width/height store: s2/s0 are dimensions; x27 is the UIL
+    # resource and x28 the pane record. x8..x10, x16/x17, s1 and nzcv are free.
+    s.load(0x1c000001, 0x45700000)  # ldr s1,3840.0
+    s.emit(0x1e212040)  # fcmp s2,s1
+    s.branch('layout', 0x54000002)  # b.hs
+    s.emit(0xf842c38a)  # ldur x10,[x28,#0x2c] (authored width and height)
+    s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', 1200, 2160)))
+    s.emit(0xeb11015f)  # cmp x10,x17
+    s.branch('end', 0x54000001)  # b.ne
+    s.label('layout')
+    s.emit(0xf9400f68, 0x5293b8a9, 0x72b02389, 0x5280326a, 0x72a0200a)  # UIL name; FNV-1a offset and prime
+    s.label('hash')
+    s.emit(0x38401511)  # ldrb w17,[x8],#1
+    s.branch('pane', 0x34000011)  # cbz w17
+    s.emit(0x4a110129, 0x1b0a7d29)  # hash = (hash ^ byte) * prime
+    s.branch('hash')
+    s.label('pane')
+    s.emit(0xb9403b88, 0x53072908, 0xf842c38a)  # authored class in w8, {width,height} in x10
+    for i, (layout, classes, sizes) in enumerate(rules):
+        next_rule = f'rule {i + 1}'
+        digest = 0x811c9dc5
+        for byte in layout.encode('ascii'):
+            digest = ((digest ^ byte) * 0x01000193) & 0xffffffff
+        s.load(0x18000011, digest)  # ldr w17,layout hash
+        s.emit(0x6b11013f)  # cmp w9,w17
+        s.branch(next_rule, 0x54000001)  # b.ne
+        for c in classes[:-1]:
+            s.emit(0x7100011f | c << 10)  # cmp w8,#class
+            s.branch(f'sizes {i}', 0x54000000)  # b.eq
+        s.emit(0x7100011f | classes[-1] << 10)
+        s.branch(next_rule, 0x54000001)
+        s.label(f'sizes {i}')
+        if layout == 'MapMenu_00':
+            s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', 1200, 2160)))
+            s.emit(0xeb11015f)
+            s.branch('vignette', 0x54000000)
+        for w, h in sizes:
+            s.load(0x58000011, *struct.unpack('<2I', struct.pack('<2f', w, h)))  # ldr x17,{width,height}
+            s.emit(0xeb11015f)  # cmp x10,x17
+            s.branch('widen', 0x54000000)
+        s.label(next_rule)
+    s.branch('end')
+    s.label('widen')
+    s.emit(0xbd40b601, 0x1e210842)  # s2 *= state +0xb4 (width scale)
+    s.branch('end')
+    s.label('vignette')
+    # Move the two edge gradients out by half the added canvas width (600 authored units).
+    s.emit(0xb9406e68, 0x1200790a)  # ldr w8,[x19,#0x6c]; and w10,w8,#0x7fffffff
+    s.load(0x18000011, struct.unpack('<I', struct.pack('<f', 2040))[0])
+    s.emit(0x6b11015f)
+    s.branch('end', 0x54000001)
+    s.load(0x18000011, struct.unpack('<I', struct.pack('<f', 2640))[0])
+    s.emit(0x33007a28, 0xb9006e68)  # replace the magnitude, then store translation X
+    s.label('end')
+    return s.finish()
+
+
+def _ultrawide_movie():
+    # The segmented title attract sequence and story scenes share this player with the title menu loop.
+    # Classify the loop by the decoder's current path, not playback state, time, or a remembered player.
+    s = _WideStub()
+    s.emit(0xf9400a88)  # ldr x8,[x20,#0x10] (movie wrapper)
+    s.branch('fit', 0xb4000008)  # cbz x8
+    s.emit(0xf9400108)  # ldr x8,[x8] (decoder)
+    s.branch('fit', 0xb4000008)
+    s.emit(0xf941d908)  # ldr x8,[x8,#0x3b0] (decoder's 256-byte path)
+    s.branch('fit', 0xb4000008)
+    path = b'content:/Event/Movie/Dm_Title_0005.webm\0'
+    for off in range(0, len(path), 4):
+        s.emit(0xb9400111 | ((off // 4) << 10))  # ldr w17,[x8,#offset]
+        s.load(0x18000009, struct.unpack_from('<I', path, off)[0])
+        s.emit(0x6b09023f)  # cmp w17,w9
+        s.branch('fit', 0x54000001)
+    s.emit(0x52800028)  # mov w8,#1 (fill)
+    s.branch('rect')
+    s.label('fit')
+    s.emit(0x2a1f03e8)  # mov w8,wzr
+    s.label('rect')
+    s.emit(0xd100a3b1, 0x2d410620, 0x2d420e22)  # viewport at x29-0x28; load {left,bottom,right,top}
+    s.load(0x1c000006, 0x3fe38e39)  # s6 = 16/9
+    s.emit(0x1e203844, 0x1e213865, 0x1e2608a5, 0x1e253884)  # s4 = width - height * 16/9
+    s.emit(0x1e202088)  # fcmp s4,#0
+    s.branch('end', 0x5400000d)  # b.le
+    s.emit(0x1e2c1007)  # fmov s7,#0.5
+    s.branch('crop', 0x35000008)  # cbnz w8
+    s.emit(0x1e270884, 0x1e242800, 0x1e243842, 0xbd000a20, 0xbd001222)  # inset left/right by half the excess width
+    s.branch('end')
+    s.label('crop')
+    # Extend the vertical viewport symmetrically to preserve the movie's aspect. NVN clips the scissor to
+    # the target; the same rect goes to the viewport and scissor. This only affects the background draw.
+    s.emit(0x1e261884, 0x1e270884, 0x1e243821, 0x1e242863, 0xbd000e21, 0xbd001623)
+    s.label('end')
+    return s.finish()
 
 
 # Under a host render scale below 1.0 (state +0x10, float bits in 1..0x3f7fffff), return level 0 (the game's full size, which render_scale then multiplies) so
@@ -508,7 +733,7 @@ MATCH_FRAME_STEP = {'main': [
      'others': {'dynamic resolution': {'size': 0x294, 'fingerprints': ['7af6ceb0aedf8e0c17dc08ce17fcd6a7cba6d394a0d09e3b504c6d668dc418e7']},   # v131072 main+0x8065e0
                 'dynamic resolution update': {'size': 0xb24, 'fingerprints': ['5a423697838976baf286cffa5e2ceef0d4e037abbcd9d371e90e9e702d61b3d4']},   # main+0x805aa0
                 'render scale': {'size': 0xfc8, 'fingerprints': ['2c1804f08798ceee012ae30a1ba6b177a6b6a61ce732185bad28e9989d05e165']},   # main+0x31d3200, the 3D view size update
-                **screen_shape_functions}},
+                **screen_shape_functions, **wide_shape_functions}},
     # v0 (1.0.0): the same frame ratio and dynamic resolution, their data addresses moved (the level function's blocks laid out differently, the same fields and constants, a leaf,
     # called twice from the update; the update stores the load at +0x8 and keeps the level at +0x174). Its view-size update and display setup differ from v131072's, so there is
     # no render scale or screen shape on it. Without this the game's own dynamic resolution runs and drops the 3D views toward its floor (game note, Dynamic resolution)

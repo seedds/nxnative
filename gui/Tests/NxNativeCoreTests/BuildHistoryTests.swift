@@ -313,4 +313,88 @@ final class BuildHistoryTests: XCTestCase {
         let savedDict = try XCTUnwrap(JSONSerialization.jsonObject(with: savedRaw) as? [String: Any])
         XCTAssertNil(savedDict["buildFolder"])
     }
+
+    func testProgramZeroRoundTripsAndMacSettingsSurviveIOSBuilds() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-ios-sep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let tid = "0100F00000010000"
+        let buildDir = root.appendingPathComponent("\(tid)_build", isDirectory: true)
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+
+        let history = BuildHistory(defaults: defaults, appSupportRoot: appSupport)
+
+        // 1. Mac build with explicit program 0 and cleanAfterBuild=false
+        var macCfg = BuildJobConfig()
+        macCfg.inputPath = root.appendingPathComponent("Edition.nup").path
+        macCfg.platform = .macApp
+        macCfg.language = "en-US"
+        macCfg.program = 0
+        macCfg.cleanAfterBuild = false
+        history.recordCompletedBuild(macCfg, buildFolder: buildDir.path, titleID: tid)
+
+        let loadedMac = try XCTUnwrap(history.load(titleID: tid))
+        XCTAssertEqual(loadedMac.program, 0)
+        XCTAssertEqual(loadedMac.language, "en-US")
+        XCTAssertFalse(loadedMac.cleanAfterBuild)
+        let rebuildCfg = BuildHistory.rebuildConfig(from: loadedMac, appURL: root.appendingPathComponent("Game.app"))
+        XCTAssertEqual(rebuildCfg.program, 0)
+        XCTAssertEqual(history.cleanableBuildTarget(titleID: tid)?.folder.path, buildDir.path)
+
+        // 2. Subsequent iOS build (different language, cleanAfterBuild=true, bundled RomFS) leaves Mac recipe intact
+        //    while pairing cleanup eligibility with the iOS config.
+        var iosBundled = BuildJobConfig()
+        iosBundled.inputPath = root.appendingPathComponent("Edition.nup").path
+        iosBundled.platform = .ios
+        iosBundled.language = "fr"
+        iosBundled.cleanAfterBuild = true
+        iosBundled.romfsMode = .bundle
+        history.recordCompletedBuild(iosBundled, buildFolder: buildDir.path, titleID: tid)
+
+        let macAfterIOS = try XCTUnwrap(history.load(titleID: tid))
+        XCTAssertEqual(macAfterIOS.language, "en-US")
+        XCTAssertEqual(macAfterIOS.program, 0)
+        XCTAssertFalse(macAfterIOS.cleanAfterBuild)
+        let targetAfterIOS = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        XCTAssertEqual(targetAfterIOS.folder.path, buildDir.path)
+        XCTAssertEqual(targetAfterIOS.config?.platform, .ios)
+        XCTAssertEqual(targetAfterIOS.config?.language, "fr")
+
+        // 3. iOS separate-RomFS build (omitting buildFolder, or even if buildFolder were supplied) protects cleanup
+        //    and STILL keeps the Mac recipe untouched.
+        var iosSeparate = iosBundled
+        iosSeparate.romfsMode = .separate
+        history.recordCompletedBuild(iosSeparate, buildFolder: buildDir.path, titleID: tid)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+        XCTAssertEqual(history.load(titleID: tid)?.language, "en-US")
+
+        history.recordCompletedBuild(iosSeparate, buildFolder: nil, titleID: tid)
+        XCTAssertNil(history.cleanableBuildFolder(titleID: tid))
+        XCTAssertEqual(history.load(titleID: tid)?.program, 0)
+
+        // 4. iOS-only title and legacy top-level iOS records have no Mac rebuild recipe.
+        let iosOnlyTID = "0400F00000010001"
+        let iosOnlyBuild = root.appendingPathComponent("\(iosOnlyTID)_build", isDirectory: true)
+        try fm.createDirectory(at: iosOnlyBuild, withIntermediateDirectories: true)
+        history.recordCompletedBuild(iosBundled, buildFolder: iosOnlyBuild.path, titleID: iosOnlyTID)
+        XCTAssertNil(history.load(titleID: iosOnlyTID))
+        XCTAssertEqual(history.cleanableBuildFolder(titleID: iosOnlyTID)?.path, iosOnlyBuild.path)
+
+        let legacyIOSTID = "0400F00000010002"
+        let legacyBuild = root.appendingPathComponent("\(legacyIOSTID)_build", isDirectory: true)
+        try fm.createDirectory(at: legacyBuild, withIntermediateDirectories: true)
+        let legacyDir = appSupport.appendingPathComponent(legacyIOSTID, isDirectory: true)
+        try fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        let legacyIOSPayload: [String: Any] = [
+            "inputPath": root.appendingPathComponent("Game.nup").path,
+            "platform": "ios",
+            "prepareXcode": true,
+            "buildFolder": legacyBuild.path
+        ]
+        try JSONSerialization.data(withJSONObject: legacyIOSPayload)
+            .write(to: legacyDir.appendingPathComponent(BuildHistory.fileName))
+        XCTAssertNil(history.load(titleID: legacyIOSTID))
+        XCTAssertNil(history.cleanableBuildFolder(titleID: legacyIOSTID))
+    }
 }

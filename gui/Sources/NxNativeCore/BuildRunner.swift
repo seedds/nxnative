@@ -61,11 +61,12 @@ public final class BuildRunner: @unchecked Sendable {
         pythonExecutable: String,
         repoRoot: URL,
         config: BuildJobConfig,
+        expectedTitleID: String? = nil,
         extraEnv: [String: String] = [:],
         callbacks: Callbacks
     ) throws {
         let scriptPath = repoRoot.appendingPathComponent("scripts/build_ipa_from_nsp.py").path
-        let args = config.buildArguments(scriptPath: scriptPath)
+        let args = config.buildArguments(scriptPath: scriptPath, expectedTitleID: expectedTitleID)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonExecutable)

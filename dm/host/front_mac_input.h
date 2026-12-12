@@ -65,8 +65,10 @@ static inline int front_mac_pause_on_focus_loss(const char *env, int focus_keep)
 }
 
 // Minimizing alone keeps the silent audio sink running. The optional focus pause stops it too.
+// While waiting for the game to leave an exit-request handling section (dm_oe_request_exit), neither hold may park it.
 enum { FRONT_MAC_WINDOW_RUNNING, FRONT_MAC_WINDOW_MINIMIZED, FRONT_MAC_WINDOW_PAUSED };
-static inline int front_mac_window_hold(int pause_unfocused, int key, int minimized, int modal) {
+static inline int front_mac_window_hold(int pause_unfocused, int key, int minimized, int modal, int exiting) {
+    if (exiting) return FRONT_MAC_WINDOW_RUNNING;
     if (pause_unfocused && (minimized || (!key && !modal))) return FRONT_MAC_WINDOW_PAUSED;
     return minimized ? FRONT_MAC_WINDOW_MINIMIZED : FRONT_MAC_WINDOW_RUNNING;
 }

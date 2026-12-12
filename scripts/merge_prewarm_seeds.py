@@ -2,17 +2,24 @@
 """Audit a downloaded prewarm inbox, import seeds, and clean up processed captures."""
 
 import argparse
-from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from dataclasses import dataclass, field
 import gzip
 import hashlib
+from itertools import islice
 import os
 from pathlib import Path
+import platform
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import TypeVar
 
 REPO = Path(__file__).resolve().parents[1]
 GAMES = REPO / 'dm/games'
@@ -34,8 +41,23 @@ STAGES = {'vertex': '0', 'pixel': '1', 'geometry': '2', 'hull': '3', 'domain': '
           'compute': '5', 'task': '36', 'mesh': '47'}  # NVN2 task and mesh can use guest or host stage numbers.
 HEADER = '# Prewarm seed list (shipped in the app, next to shader_map.tsv). See docs/development.md#prewarm-lists.\n'
 FILTERED_HEADERS = ('# prewarm-filtered-v1', '# prewarm-filtered-v2')
+FILTERED_HEADERS_BYTES = tuple(header.encode('ascii') for header in FILTERED_HEADERS)
 IDENTITY = ('-c', 'user.name=seedds', '-c', 'user.email=seedds@gmail.com')
 GEOMETRY_TABLES = ('geo_pairs.tsv', 'geo_mesh.tsv')
+PARSE_BATCH_SIZE = 16384
+
+ParsedPipeline = tuple[str, str, str, str, bytes]
+RowKey = tuple[str | bytes, ...]
+_T = TypeVar('_T')
+_R = TypeVar('_R')
+
+
+@dataclass(frozen=True)
+class CaptureSpec:
+    path: Path
+    title: str
+    version: str
+    digest: str
 
 
 @dataclass
@@ -64,53 +86,121 @@ class ImportPlan:
     captures_to_delete: list[tuple[Path, os.stat_result]] = field(default_factory=list)
 
 
-def load_capture(path: Path) -> Capture:
-    match = FILENAME.fullmatch(path.name)
-    if not match:
-        raise ValueError('expected an inbox filename with title, version and SHA-256')
-    title, version, digest = match.groups()
-    with path.open('rb') as source:
+class PipelineParser:
+    """In-process wrapper around the compiled prewarm_skey shared library (thread-safe, GIL-releasing)."""
+
+    def __init__(self, lib_path: Path) -> None:
+        lib = ctypes.CDLL(str(lib_path))
+        lib.prewarm_skey_size.argtypes = []
+        lib.prewarm_skey_size.restype = ctypes.c_size_t
+        lib.prewarm_parsed_size.argtypes = []
+        lib.prewarm_parsed_size.restype = ctypes.c_size_t
+        lib.prewarm_validate_rows.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t,
+                                              ctypes.c_int, ctypes.c_size_t]
+        lib.prewarm_validate_rows.restype = ctypes.c_size_t
+        lib.prewarm_parse_batch.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.prewarm_parse_batch.restype = ctypes.c_size_t
+
+        skey_size = int(lib.prewarm_skey_size())
+
+        class ParsedRow(ctypes.Structure):
+            vs: bytes
+            fs: bytes
+            valid: int
+            vs_stage: int
+            fs_stage: int
+            pad: int
+            norm: ctypes.Array[ctypes.c_uint8]
+            _fields_ = [
+                ('vs', ctypes.c_char * 24),
+                ('fs', ctypes.c_char * 24),
+                ('valid', ctypes.c_uint8),
+                ('vs_stage', ctypes.c_uint8),
+                ('fs_stage', ctypes.c_uint8),
+                ('pad', ctypes.c_uint8),
+                ('norm', ctypes.c_uint8 * skey_size),
+            ]
+
+        parsed_size = int(lib.prewarm_parsed_size())
+        if ctypes.sizeof(ParsedRow) != parsed_size:
+            raise RuntimeError(f'prewarm_parsed_t size mismatch ({ctypes.sizeof(ParsedRow)} != {parsed_size})')
+        self._lib = lib
+        self._row_type = ParsedRow
+
+    def validate_rows(self, data: bytes, offset: int = 0, *, allow_comments: bool = False, start_line: int = 2) -> int:
+        return int(self._lib.prewarm_validate_rows(data, offset, len(data), 1 if allow_comments else 0, start_line))
+
+    def parse_many(self, rows: Iterable[str],
+                   cache: dict[str, ParsedPipeline | None] | None = None) -> dict[str, ParsedPipeline | None]:
+        # A mesh pipeline's task key is separate from the state the native parser normalizes.
+        row_queries: dict[str, str] = {}
+        missing: list[str] = []
+        seen_missing: set[str] = set()
+        for row in rows:
+            if row[:2] not in ('R\t', 'M\t') or row in row_queries:
+                continue
+            query = row if row[0] == 'R' else 'M\t' + row.rsplit('\t', 1)[1]
+            row_queries[row] = query
+            if (cache is None or query not in cache) and query not in seen_missing:
+                seen_missing.add(query)
+                missing.append(query)
+        if not row_queries:
+            return {}
+        results: dict[str, ParsedPipeline | None] = cache if cache is not None else {}
+        for start in range(0, len(missing), PARSE_BATCH_SIZE):
+            chunk = missing[start:start + PARSE_BATCH_SIZE]
+            payload = ('\n'.join(chunk) + '\n').encode('ascii')
+            out = (self._row_type * len(chunk))()
+            count = int(self._lib.prewarm_parse_batch(payload, len(payload), out, len(chunk)))
+            if count != len(chunk):
+                raise RuntimeError(f'prewarm_parse_batch returned {count} for {len(chunk)} queries')
+            for query, parsed in zip(chunk, out, strict=True):
+                if parsed.valid:
+                    results[query] = (parsed.vs.decode('ascii'), str(parsed.vs_stage),
+                                      parsed.fs.decode('ascii'), str(parsed.fs_stage), bytes(parsed.norm))
+                else:
+                    results[query] = None
+        return {row: results[query] for row, query in row_queries.items()}
+
+
+def load_capture(spec: CaptureSpec, parser: PipelineParser) -> Capture:
+    with spec.path.open('rb') as source:
         file_stat = os.fstat(source.fileno())
         data = source.read(32 * 1024 * 1024 + 1)
     if len(data) > 32 * 1024 * 1024:
         raise ValueError('exceeds the inbox size limit')
-    if hashlib.sha256(data).hexdigest() != digest:
+    if hashlib.sha256(data).hexdigest() != spec.digest:
         raise ValueError('SHA-256 mismatch')
     if not data.endswith(b'\n'):
         raise ValueError('expected LF-terminated rows')
-    lines = data.decode('ascii')[:-1].split('\n')
-    if not lines or lines[0] not in FILTERED_HEADERS:
+    first_nl = data.find(b'\n')
+    if first_nl < 0 or data[:first_nl] not in FILTERED_HEADERS_BYTES:
         raise ValueError(f'expected filtered inbox header ({" or ".join(FILTERED_HEADERS)})')
-    rows = lines[1:]
-    if not rows:
+    body_offset = first_nl + 1
+    if body_offset >= len(data):
         raise ValueError('empty filtered inbox capture')
-    for number, row in enumerate(rows, 2):
-        if not ROW.fullmatch(row):
-            raise ValueError(f'line {number}: invalid inbox row')
-    return Capture(path, title, version, rows, file_stat)
+    bad_line = parser.validate_rows(data, body_offset, allow_comments=False, start_line=2)
+    if bad_line:
+        raise ValueError(f'line {bad_line}: invalid inbox row')
+    rows = data[body_offset:-1].decode('ascii').split('\n')
+    return Capture(spec.path, spec.title, spec.version, rows, file_stat)
 
 
-def parse_pipelines(parser: Path, rows: list[str]) -> dict[str, list[str]]:
-    # A mesh pipeline's task key is separate from the state the native parser normalizes.
-    queries = {row: row[0] + '\t' + row.rsplit('\t', 1)[1] for row in rows if row[:2] in ('R\t', 'M\t')}
-    if not queries:
-        return {}
-    output = subprocess.run([parser], input=''.join(query + '\n' for query in queries.values()),
-                            text=True, stdout=subprocess.PIPE, check=True)
-    return {row: parsed.split('\t') for row, parsed in zip(queries, output.stdout.splitlines(), strict=True)}
-
-
-def row_key(row: str, parsed: dict[str, list[str]]) -> tuple[str, ...]:
-    fields = row.split('\t')
+def row_key(row: str, parsed: dict[str, ParsedPipeline | None]) -> RowKey:
     if row in parsed:
-        return (*fields[:-1], parsed[row][-1]) if parsed[row] != ['-'] else ()
-    return tuple(fields)
+        info = parsed[row]
+        if info is None:
+            return ()
+        return (*row.split('\t')[:-1], info[4])
+    return tuple(row.split('\t'))
 
 
-def check_stages(row: str, parsed: dict[str, list[str]], shaders: dict[str, str]) -> str:
+def check_stages(row: str, parsed: dict[str, ParsedPipeline | None], shaders: dict[str, str]) -> str:
     kind, key, *rest = row.split('\t')
     if kind in ('R', 'M'):
-        vertex, vs_stage, fragment, fs_stage, _ = parsed[row]
+        info = parsed[row]
+        assert info is not None
+        vertex, vs_stage, fragment, fs_stage, _ = info
         if kind == 'R' and vertex.endswith('_bgv'):
             # Compute-path geometry readers (<key>_bgv) run in the vertex slot (stage 0).
             refs = [(vertex[:-4] + '_b', 'geometry', vs_stage, '0')]
@@ -192,27 +282,20 @@ def discover_local_profiles(games_dirs: Sequence[Path] = ()) -> dict[str, list[P
             seen[title].add(resolved)
             found[title].append(resolved)
 
-    def scan_profile_root(profile_root: Path) -> None:
-        if not profile_root.is_dir():
-            return
+    def sorted_subdirs(parent: Path) -> list[Path]:
         try:
-            entries = sorted(profile_root.iterdir())
+            with os.scandir(parent) as it:
+                names = sorted(entry.name for entry in it if entry.is_dir())
         except OSError:
-            return
-        for child in entries:
-            if child.is_dir():
-                add_profile(child)
+            return []
+        return [parent / name for name in names]
+
+    def scan_profile_root(profile_root: Path) -> None:
+        for child in sorted_subdirs(profile_root):
+            add_profile(child)
 
     def scan_build_parent(parent: Path) -> None:
-        if not parent.is_dir():
-            return
-        try:
-            entries = sorted(parent.iterdir())
-        except OSError:
-            return
-        for child in entries:
-            if not child.is_dir():
-                continue
+        for child in sorted_subdirs(parent):
             if child.name.endswith('_build'):
                 scan_profile_root(child / 'profile')
 
@@ -223,12 +306,8 @@ def discover_local_profiles(games_dirs: Sequence[Path] = ()) -> dict[str, list[P
         scan_profile_root(root)
         scan_profile_root(root / 'profile')
         scan_build_parent(root)
-        try:
-            children = sorted(root.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if child.is_dir() and not child.name.endswith('_build'):
+        for child in sorted_subdirs(root):
+            if not child.name.endswith('_build'):
                 scan_build_parent(child)
     return found
 
@@ -250,7 +329,7 @@ def validation_tables(title: str, profile: Game | None, versions: set[str],
                       local_profiles: dict[str, list[Path]] | None = None):
     repository_shaders = read_shader_map(profile) if profile is not None else {}
     registered = profile.builds() if profile is not None else {}
-    tables: dict[str, tuple[dict[str, str], set[tuple[str, ...]]]] = {}
+    tables: dict[str, tuple[dict[str, str], set[RowKey]]] = {}
     fallback_shaders: dict[str, str] = dict(repository_shaders)
     sources: list[Game] = [profile] if profile is not None else []
     profile_dir = profile.dir if profile is not None else None
@@ -272,12 +351,12 @@ def validation_tables(title: str, profile: Game | None, versions: set[str],
             fallback_shaders.setdefault(key, stage)
         matches = (covered & versions) - tables.keys()
         if matches:
-            pairs = {('G', *pair) for pair in table_pairs(source.table('geo_pairs.tsv'))}
+            pairs: set[RowKey] = {('G', *pair) for pair in table_pairs(source.table('geo_pairs.tsv'))}
             tables.update(dict.fromkeys(matches, (shaders, pairs)))
     return fallback_shaders, tables
 
 
-def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, Path | None, bytes | None]:
+def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, bytes, Path | None, bytes | None]:
     path = directory / 'pso_manifest.tsv.gz'
     legacy_path = directory / 'pso_manifest.tsv'
     original = optional_bytes(path)
@@ -293,47 +372,147 @@ def load_manifest(directory: Path) -> tuple[Path, bytes | None, str, Path | None
             seed = raw.decode('utf-8')
             remove, remove_original = legacy_path, legacy
         else:
+            raw = HEADER.encode('utf-8')
             seed = HEADER
-    return path, original, seed, remove, remove_original
+    return path, original, seed, raw, remove, remove_original
 
 
-def plan_profile(parser: Path, directory: Path, captures: list[Capture], result: ImportPlan,
-                 local_profiles: dict[str, list[Path]] | None = None) -> None:
+def iter_ordered(executor: ThreadPoolExecutor | None, func: Callable[[_T], _R],
+                 items: Sequence[_T], prefetch: int = 32) -> Iterator[_R]:
+    if executor is None or len(items) <= 1:
+        for item in items:
+            yield func(item)
+        return
+    it = iter(items)
+    pending = deque(executor.submit(func, item) for item in islice(it, prefetch))
+    try:
+        while pending:
+            future = pending.popleft()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append(executor.submit(func, nxt))
+            yield future.result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def _try_load_capture(spec: CaptureSpec, parser: PipelineParser) -> tuple[CaptureSpec, Capture | None, str | None]:
+    try:
+        return spec, load_capture(spec, parser), None
+    except (OSError, ValueError) as error:
+        return spec, None, str(error)
+
+
+def plan_profile(parser: PipelineParser, directory: Path, specs: Sequence[CaptureSpec], result: ImportPlan,
+                 local_profiles: dict[str, list[Path]] | None = None,
+                 executor: ThreadPoolExecutor | None = None) -> None:
     title = directory.name
-    profile = load_repo_profile(directory)
-    fallback_shaders, tables = validation_tables(title, profile, {capture.version for capture in captures}, local_profiles)
-    path, original, seed, remove, remove_original = load_manifest(directory)
-    existing = [row for row in seed.splitlines() if ROW.fullmatch(row)]
-    parsed = parse_pipelines(parser, existing)
-    seen = {row_key(row, parsed) for row in existing}
-    seen.update(('G', *pair) for pair in table_pairs(directory / 'geo_mesh.tsv'))
-    additions = []
+    initialized = False
+    profile: Game | None = None
+    fallback_shaders: dict[str, str] = {}
+    tables: dict[str, tuple[dict[str, str], set[RowKey]]] = {}
+    path = directory / 'pso_manifest.tsv.gz'
+    original: bytes | None = None
+    seed = HEADER
+    remove: Path | None = None
+    remove_original: bytes | None = None
+    seen: set[RowKey] = set()
+    seen_raw: set[str] = set()
+    existing_pipelines: list[str] = []
+    existing_pipeline_set: set[str] = set()
+    existing_parsed = True
+    parsed_cache: dict[str, ParsedPipeline | None] = {}
+    additions: list[str] = []
     kinds: Counter[str] = Counter()
     versions: dict[str, None] = {}
-    for capture in captures:
+
+    def ensure_existing_parsed() -> None:
+        nonlocal existing_parsed
+        if existing_parsed:
+            return
+        ep = parser.parse_many(existing_pipelines, parsed_cache)
+        for erow in existing_pipelines:
+            ekey = row_key(erow, ep)
+            if ekey:
+                seen.add(ekey)
+                seen_raw.add(erow)
+        existing_parsed = True
+
+    def load_one(spec: CaptureSpec) -> tuple[CaptureSpec, Capture | None, str | None]:
+        return _try_load_capture(spec, parser)
+
+    for spec, capture, error in iter_ordered(executor, load_one, specs):
+        if capture is None:
+            print(f'{spec.path.name}: skipped file ({error})')
+            continue
+        if not initialized:
+            initialized = True
+            profile = load_repo_profile(directory)
+            fallback_shaders, tables = validation_tables(title, profile, {s.version for s in specs}, local_profiles)
+            path, original, seed, raw_seed, remove, remove_original = load_manifest(directory)
+            all_valid = parser.validate_rows(raw_seed, 0, allow_comments=True, start_line=1) == 0
+            if all_valid:
+                existing = [row for row in seed.splitlines() if row and not row.startswith('#')]
+            else:
+                existing = [row for row in seed.splitlines() if ROW.fullmatch(row)]
+            geo_mesh = table_pairs(directory / 'geo_mesh.tsv')
+            seen = {('G', *pair) for pair in geo_mesh}
+            seen_raw = {f'G\t{v}\t{g}' for v, g in geo_mesh}
+            for row in existing:
+                if row[:2] in ('R\t', 'M\t'):
+                    existing_pipelines.append(row)
+                elif not row.startswith('S\t'):
+                    seen.add(tuple(row.split('\t')))
+                    seen_raw.add(row)
+            existing_pipeline_set = set(existing_pipelines)
+            existing_parsed = not existing_pipelines
+
         exact = tables.get(capture.version)
         shaders, pairs = exact if exact is not None else (fallback_shaders, set())
-        parsed = parse_pipelines(parser, capture.rows)
         counts: Counter[str] = Counter()
+        unseen: list[str] = []
         for row in capture.rows:
             if row.startswith('S\t'):
                 counts['ignored S'] += 1
-                continue
-            key = row_key(row, parsed)
-            if not key:
-                counts['invalid pipeline'] += 1
-            elif key in seen or key in pairs:
+            elif row in seen_raw:
                 counts['duplicate'] += 1
-            elif shaders and (reason := check_stages(row, parsed, shaders)):
-                counts[reason] += 1
-            elif not shaders and row.startswith('M\t') and not title.startswith('04'):
-                counts['stage mismatch'] += 1
             else:
-                seen.add(key)
-                additions.append(row + '\n')
-                kinds[row[0]] += 1
-                counts['added'] += 1
-                versions[capture.version] = None
+                unseen.append(row)
+        if unseen:
+            parsed = parser.parse_many(unseen, parsed_cache)
+            if not existing_parsed and any(
+                row[:2] in ('R\t', 'M\t') and row not in existing_pipeline_set and parsed[row] is not None
+                for row in unseen
+            ):
+                ensure_existing_parsed()
+            for row in unseen:
+                if row in seen_raw:
+                    counts['duplicate'] += 1
+                    continue
+                key = row_key(row, parsed)
+                if not key:
+                    counts['invalid pipeline'] += 1
+                elif row in existing_pipeline_set:
+                    seen.add(key)
+                    seen_raw.add(row)
+                    counts['duplicate'] += 1
+                elif key in seen:
+                    seen_raw.add(row)
+                    counts['duplicate'] += 1
+                elif key in pairs:
+                    counts['duplicate'] += 1
+                elif shaders and (reason := check_stages(row, parsed, shaders)):
+                    counts[reason] += 1
+                elif not shaders and row.startswith('M\t') and not title.startswith('04'):
+                    counts['stage mismatch'] += 1
+                else:
+                    seen.add(key)
+                    seen_raw.add(row)
+                    additions.append(row + '\n')
+                    kinds[row[0]] += 1
+                    counts['added'] += 1
+                    versions[capture.version] = None
         note = ''
         if exact is None:
             note = (' (no matching version map, using available shader map)' if shaders
@@ -361,7 +540,7 @@ def plan_profile(parser: Path, directory: Path, captures: list[Capture], result:
     result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
 
 
-def prune_profile(parser: Path, directory: Path, local_profiles: dict[str, list[Path]],
+def prune_profile(parser: PipelineParser, directory: Path, local_profiles: dict[str, list[Path]],
                   result: ImportPlan) -> tuple[str, int, int]:
     title = directory.name
     profile = load_repo_profile(directory)
@@ -372,11 +551,15 @@ def prune_profile(parser: Path, directory: Path, local_profiles: dict[str, list[
     shaders, _ = validation_tables(title, profile, set(), local_profiles)
     if not shaders:
         return 'no shader map', 0, 0
-    path, original, seed, remove, remove_original = load_manifest(directory)
+    path, original, seed, raw_seed, remove, remove_original = load_manifest(directory)
     lines = seed.splitlines()
-    raw_rows = [line for line in lines if line and not line.startswith('#') and ROW.fullmatch(line)]
-    parsed = parse_pipelines(parser, raw_rows)
-    seen: set[tuple[str, ...]] = set()
+    all_valid = parser.validate_rows(raw_seed, 0, allow_comments=True, start_line=1) == 0
+    if all_valid:
+        raw_rows = [line for line in lines if line and not line.startswith('#')]
+    else:
+        raw_rows = [line for line in lines if line and not line.startswith('#') and ROW.fullmatch(line)]
+    parsed = parser.parse_many(raw_rows)
+    seen: set[RowKey] = set()
     kept_lines: list[str] = []
     pending_inbox_header: str | None = None
     kept_count = 0
@@ -391,7 +574,7 @@ def prune_profile(parser: Path, directory: Path, local_profiles: dict[str, list[
                 pending_inbox_header = None
                 kept_lines.append(line)
             continue
-        if not ROW.fullmatch(line):
+        if not all_valid and not ROW.fullmatch(line):
             removed['invalid row'] += 1
             continue
         if line.startswith('S\t'):
@@ -428,35 +611,106 @@ def prune_profile(parser: Path, directory: Path, local_profiles: dict[str, list[
     return 'pruned', kept_count, removed_total
 
 
-def compile_parser(work: Path) -> Path:
-    parser = work / 'prewarm_skey'
-    subprocess.run(['clang', '-std=c11', '-I', NVN, '-I', NVN / 'include',
-                    PARSER_SOURCE, '-o', parser], check=True)
-    return parser
+def _parser_cache_path() -> Path | None:
+    digest = hashlib.sha256()
+    digest.update(f'{sys.platform}\0{platform.machine()}\0'.encode())
+    digest.update(PARSER_SOURCE.read_bytes())
+    digest.update(b'\0')
+    for header in sorted(NVN.rglob('*.h')):
+        digest.update(header.relative_to(NVN).as_posix().encode())
+        digest.update(b'\0')
+        digest.update(header.read_bytes())
+        digest.update(b'\0')
+    suffix = '.dylib' if sys.platform == 'darwin' else '.so'
+    uid = getattr(os, 'getuid', lambda: 0)()
+    cache_dir = Path(tempfile.gettempdir()) / f'nxnative-prewarm-cache-{uid}'
+    try:
+        cache_dir.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(cache_dir)
+        if not stat.S_ISDIR(st.st_mode) or (hasattr(os, 'getuid') and (st.st_uid != uid or (st.st_mode & 0o077))):
+            return None
+    except OSError:
+        return None
+    return cache_dir / f'libprewarm_skey-{digest.hexdigest()[:24]}{suffix}'
+
+
+def _build_parser_lib(output: Path) -> None:
+    subprocess.run(['clang', '-std=c11', '-O2', '-shared', '-fPIC', '-I', str(NVN), '-I', str(NVN / 'include'),
+                    str(PARSER_SOURCE), '-o', str(output)], check=True)
+
+
+def compile_parser(work: Path) -> PipelineParser:
+    cached = _parser_cache_path()
+    if cached is not None:
+        if cached.is_file() and not cached.is_symlink():
+            try:
+                return PipelineParser(cached)
+            except OSError:
+                cached.unlink(missing_ok=True)
+        temp = cached.with_name(f'.{cached.name}.{os.getpid()}.tmp')
+        try:
+            _build_parser_lib(temp)
+            temp.replace(cached)
+            return PipelineParser(cached)
+        except OSError:
+            temp.unlink(missing_ok=True)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    suffix = '.dylib' if sys.platform == 'darwin' else '.so'
+    lib_path = work / f'libprewarm_skey{suffix}'
+    _build_parser_lib(lib_path)
+    return PipelineParser(lib_path)
 
 
 def plan(folder: Path, games_dirs: Sequence[Path] = ()) -> ImportPlan:
-    captures: dict[str, list[Capture]] = defaultdict(list)
-    files = sorted((p for p in folder.glob('*.tsv') if p.is_file()), key=lambda p: (p.stat().st_mtime_ns, p.name))
-    if not files:
+    entries: list[tuple[int, str, Path]] = []
+    with os.scandir(folder) as it:
+        for entry in it:
+            if entry.name.endswith('.tsv') and entry.is_file():
+                entries.append((entry.stat().st_mtime_ns, entry.name, Path(entry.path)))
+    entries.sort()
+    if not entries:
         raise ValueError(f'{folder}: no TSV files')
-    for path in files:
-        try:
-            capture = load_capture(path)
-        except (OSError, ValueError) as error:
-            print(f'{path.name}: skipped file ({error})')
+
+    grouped: dict[str, list[CaptureSpec]] = defaultdict(list)
+    invalid_title_specs: list[CaptureSpec] = []
+    valid_title_cache: dict[str, bool] = {}
+    for _, name, path in entries:
+        match = FILENAME.fullmatch(name)
+        if not match:
+            print(f'{name}: skipped file (expected an inbox filename with title, version and SHA-256)')
             continue
-        if (GAMES / capture.title / 'game.tsv').is_file() or valid_app_title(capture.title):
-            captures[capture.title].append(capture)
+        title, version, digest = match.groups()
+        spec = CaptureSpec(path, title, version, digest)
+        is_valid = valid_title_cache.get(title)
+        if is_valid is None:
+            is_valid = (GAMES / title / 'game.tsv').is_file() or valid_app_title(title)
+            valid_title_cache[title] = is_valid
+        if is_valid:
+            grouped[title].append(spec)
         else:
-            print(f'{path.name}: skipped {len(capture.rows):,} rows (invalid application title ID)')
+            invalid_title_specs.append(spec)
+
     result = ImportPlan()
-    if captures:
-        local_profiles = discover_local_profiles(games_dirs)
-        with TemporaryDirectory(prefix='nxnative-prewarm-') as work:
-            parser = compile_parser(Path(work))
-            for title, sources in captures.items():
-                plan_profile(parser, GAMES / title, sources, result, local_profiles)
+    if not grouped and not invalid_title_specs:
+        return result
+
+    local_profiles = discover_local_profiles(games_dirs) if grouped else {}
+    workers = min(8, os.cpu_count() or 4)
+    with TemporaryDirectory(prefix='nxnative-prewarm-') as work, ThreadPoolExecutor(max_workers=workers) as executor:
+        parser = compile_parser(Path(work))
+
+        def load_one(spec: CaptureSpec) -> tuple[CaptureSpec, Capture | None, str | None]:
+            return _try_load_capture(spec, parser)
+
+        for spec, capture, error in iter_ordered(executor, load_one, invalid_title_specs):
+            if capture is None:
+                print(f'{spec.path.name}: skipped file ({error})')
+            else:
+                print(f'{spec.path.name}: skipped {len(capture.rows):,} rows (invalid application title ID)')
+        for title, specs in grouped.items():
+            plan_profile(parser, GAMES / title, specs, result, local_profiles, executor)
     return result
 
 

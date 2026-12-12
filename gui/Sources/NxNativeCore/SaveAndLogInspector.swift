@@ -33,6 +33,21 @@ public struct LogSnapshot: Sendable, Equatable {
     public let redLines: [String]
     public let fileSize: Int64
     public let modifiedAt: Date?
+
+    /// Returns display text filtered by `[RED]` status and/or case-insensitive substring match,
+    /// returning `content` directly without splitting when no filter is active.
+    public func filteredText(redOnly: Bool, search: String) -> String {
+        if !redOnly && search.isEmpty {
+            return content
+        }
+        var lines = redOnly
+            ? redLines
+            : content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        if !search.isEmpty {
+            lines = lines.filter { $0.localizedCaseInsensitiveContains(search) }
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 public enum SaveAndLogInspector {

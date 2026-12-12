@@ -51,6 +51,8 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var bundleID: String = ""
     public var packageVersion: String = ""
     public var titleID: String = ""
+    /// Optional `--program` index for multi-program packages (nil = script default; explicit 0 is preserved).
+    public var program: Int? = nil
     public var language: String = ""
     public var exefsPatchesDir: String = ""
 
@@ -161,7 +163,7 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     }
 
     /// Builds the argument vector passed to `python3` (starting with the script path).
-    public func buildArguments(scriptPath: String) -> [String] {
+    public func buildArguments(scriptPath: String, expectedTitleID: String? = nil) -> [String] {
         var args: [String] = [scriptPath]
 
         let input = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -187,6 +189,12 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
         appendOption(&args, "--bundle-id", bundleID)
         appendOption(&args, "--package", packageVersion)
         appendOption(&args, "--title-id", titleID)
+        if let program, program >= 0 {
+            args.append(contentsOf: ["--program", String(program)])
+        }
+        if let expectedTitleID {
+            appendOption(&args, "--expect-title-id", expectedTitleID)
+        }
         appendOption(&args, "--language", language)
         appendOption(&args, "--exefs-patches", exefsPatchesDir)
 

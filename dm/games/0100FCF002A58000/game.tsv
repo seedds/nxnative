@@ -1,0 +1,34 @@
+# Ultimate Chicken Horse 1.13.13.765, Unity 2021.3.45f1 IL2CPP, Nintendo SDK 18.3.5.
+
+# ---- Identity ----
+title_id	0100FCF002A58000
+program_id	0100FCF002A58000
+
+# ---- App ----
+name	Ultimate Chicken Horse
+ipa	UltimateChickenHorse.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1507328	1.13.13.765	main=e72a1d5df09fe121b364a159584219de	subsdk0=8a72a4dcbfd375d2952288284259da94	sdk=6075151627016eef437c1312f2e3ed56
+package	v1507328
+shader_versions	v1507328
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/New_SoundBank.bnk
+zip_store	.assets:.bnk:.dat:.png:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave address space for Unity's lobby pools in the 4.375 GiB fallback alias region.
+stdalloc_cap	0x80000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Ultimate Chicken Horse shaders

@@ -661,3 +661,71 @@ class ImportSeeds(unittest.TestCase):
         text = self.read_manifest(manifest)
         self.assertIn(good + '\n', text)
         self.assertNotIn(foreign, text)
+
+    def test_native_row_validator_rejects_malformed_rows_with_line_numbers(self):
+        cases = [
+            ('crlf', f'# prewarm-filtered-v2\nC\t{COMPUTE}\r\n'.encode(), 'line 2: invalid inbox row'),
+            ('blank', f'# prewarm-filtered-v2\nC\t{COMPUTE}\n\n'.encode(), 'line 3: invalid inbox row'),
+            ('nul', b'# prewarm-filtered-v2\nR\t00\x0011\n', 'line 2: invalid inbox row'),
+            ('nonascii', b'# prewarm-filtered-v2\nR\t00\xff\n', 'line 2: invalid inbox row'),
+            ('upper', b'# prewarm-filtered-v2\nR\t00AA\n', 'line 2: invalid inbox row'),
+            ('bad_s', f'# prewarm-filtered-v2\nS\t{VERTEX}\t8\n'.encode(), 'line 2: invalid inbox row'),
+            ('bad_m', f'# prewarm-filtered-v2\nM\t{TASK}\t\n'.encode(), 'line 2: invalid inbox row'),
+        ]
+        paths = []
+        for idx, (_, raw, expected) in enumerate(cases):
+            digest = hashlib.sha256(raw).hexdigest()
+            p = self.inbox / f'{TITLE}--1.0.{idx}--{digest}.tsv'
+            p.write_bytes(raw)
+            paths.append((p, expected))
+        preview = self.run_import().stdout
+        for p, expected in paths:
+            self.assertIn(f'{p.name}: skipped file ({expected})', preview)
+        self.assertIn('No manifest updates.', preview)
+
+    def test_lazy_existing_manifest_parsing_handles_invalid_and_normalized_duplicates(self):
+        def mutate(hex_key, offset, data):
+            raw = bytearray.fromhex(hex_key)
+            raw[offset:offset + len(data)] = data
+            return raw.hex()
+
+        clean_r = mutate(mutate(key(SECOND_VERTEX, cfmt0=80), 148, (1).to_bytes(4, 'little')),
+                         160, (0x0000000486021828).to_bytes(8, 'little'))
+        dirty_r = mutate(clean_r, 160, (0x48d2800486021828).to_bytes(8, 'little'))
+        seed = f'# Original header\nR\t00\nR\t{clean_r}\nnot a valid row\n'
+        self.manifest.write_bytes(gzip.compress(seed.encode('utf-8'), compresslevel=6, mtime=0))
+
+        # First capture has an invalid pipeline that also appears in the manifest, plus an exact valid duplicate.
+        c1 = self.upload('R\t00', f'R\t{clean_r}')
+        # Second capture has a non-canonical duplicate of clean_r, forcing lazy manifest parsing.
+        c2 = self.upload(f'R\t{dirty_r}')
+        # Third capture repeats dirty_r to exercise seen_raw caching after semantic dedup.
+        c3 = self.upload(f'R\t{dirty_r}', version='1.0.2')
+
+        applied = self.run_import('--apply').stdout
+        self.assertIn(f'{c1.name}: 1 duplicate, 1 invalid pipeline', applied)
+        self.assertIn(f'{c2.name}: 1 duplicate', applied)
+        self.assertIn(f'{c3.name}: 1 duplicate', applied)
+        self.assertIn('No manifest updates.', applied)
+        self.assertTrue(c1.is_file())
+        self.assertFalse(c2.exists())
+        self.assertFalse(c3.exists())
+
+    def test_version_specific_geo_pairs_do_not_leak_across_versions_in_same_run(self):
+        local = self.add_local_profile()
+        shutil.copyfile(self.manifest.with_name('shader_map.tsv'), local / 'shader_map.tsv')
+        update_pair = f'{SECOND_VERTEX[:-2]}\t{GEOMETRY[:-2]}'
+        (local / 'geo_pairs.tsv').write_text(update_pair + '\n')
+
+        # Ensure v1.0.1 sorts before v1.0.0 via explicit mtime so v1.0.1 hits geo_pairs.tsv first.
+        c_update = self.upload(f'G\t{update_pair}', version='1.0.1')
+        c_base = self.upload(f'G\t{update_pair}', version='1.0.0')
+        os.utime(c_update, (1_000_000, 1_000_000))
+        os.utime(c_base, (2_000_000, 2_000_000))
+
+        applied = self.run_import('--apply').stdout
+        self.assertIn(f'{c_update.name}: 1 duplicate', applied)
+        self.assertIn(f'{c_base.name}: 1 added', applied)
+        self.assertIn(f'G\t{update_pair}\n', self.read_manifest())
+        self.assertFalse(c_update.exists())
+        self.assertFalse(c_base.exists())

@@ -15,6 +15,7 @@ The full [tested games table](dm/games/README.md#games) includes original Switch
 These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
 - [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](dm/games/04006F8002326000/README.md) — opening and island arrival tested with the Mac development build
+- [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md) — opening and Caldisla inn tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md) — Chapter 1 opening tested
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested

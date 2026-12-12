@@ -634,6 +634,12 @@ check_t_rast_discard: t_rast_discard
 t_cpu_storage: $(OBJ_DIR)/t/t_cpu_storage.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_cpu_storage: RUN_ENV = MTL_DEBUG_LAYER=1
+t_wt_fallback: $(OBJ_DIR)/t/t_wt_fallback.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_wt_fallback
+check_t_wt_fallback: t_wt_fallback   # the staging on; the staging off, every write the storage's
+	MTL_DEBUG_LAYER=1 ./t_wt_fallback 1
+	DM_NVN_WT_SUBREGION=0 MTL_DEBUG_LAYER=1 ./t_wt_fallback 0
 t_copy_missing: $(OBJ_DIR)/t/t_copy_missing.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_copy_missing

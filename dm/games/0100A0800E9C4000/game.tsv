@@ -22,11 +22,10 @@ romfs_marker	content/patch0/texture.cache
 zip_store	.bundle:.cache:.dds:.png:.redscripts:.snd:.store:.usm:.w3speech:.metallib
 
 # ---- Memory ----
-# A DT_INIT_ARRAY constructor reserves a 48 GiB address region at main+0x89e8 and later allocations use fixed offsets up to alias +48.97 GiB, so the alias region must hold 49 GiB.
-# The Mac gives every game at least the Switch's 64 GiB; iOS takes this row: 50 GiB, the most an iPad (M4, 16 GB) granted with the extended virtual addressing entitlement (64 GiB failed).
-# mem_reserve is the alias region plus the 640 MB the provisional profile had besides it (256 MB in front, a 128 MB heap region, the 256 MB of stacks)
-mem_reserve	0xCA8000000
-mem_alias	0xC80000000
+# REDengine 3's DT_INIT_ARRAY[0] reserves a 48 GiB address region at main+0x89e8 and bumps four sub-ranges sequentially out of it (8 GiB small-block slabs, 32 GiB TLSF heap, 33.7 MiB and 40 MiB fixed pools).
+# The engine-wide alias_only rule in dm/tools/engine_patches.py shrinks those reservations to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF) on iOS so the game fits the standard 5 GiB / 4.375 GiB unentitled iPhone block without extended-virtual-addressing; the Mac loader restores the original 48 GiB layout under its 64 GiB alias region (docs/reference/memory.md).
+mem_reserve	0x140000000
+mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 # the NPDM declares 4 MB of system resource
@@ -46,4 +45,4 @@ depth_mode	zero
 
 # heap check: 2026-11-02, heap 0.00 GB
 
-# address regions: 2026-11-02, in its first 15 s in nnMain the game's regions reach alias +48.97 GB: the request returning to main+0x89f0 takes 48.00 GB (rewrite ab4b5e956129)
+# address regions: 2026-12-06, in its first 15 s in nnMain under DM_KEEP_ALIAS_CUTS=1 the game's regions reach alias +3.72 GB (0xee2c0000 inside 0x118000000): the request returning to main+0x89f0 takes 2.75 GB (rewrite 0305f96dc61c)

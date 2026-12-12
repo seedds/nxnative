@@ -12,7 +12,10 @@ def signing_settings(project):
     result = subprocess.run(['/usr/bin/plutil', '-convert', 'json', '-o', '-', str(pbx)], capture_output=True, text=True)
     if result.returncode: raise ValueError(f'cannot read Xcode project: {pbx}')
     objects = json.loads(result.stdout)['objects']
-    target = next((v for v in objects.values() if v.get('isa') == 'PBXNativeTarget' and v.get('name') == 'DmIOS'), None)
+    names = {'DmIOS', 'DmVision'}
+    targets = [v for v in objects.values() if v.get('isa') == 'PBXNativeTarget' and v.get('name') in names]
+    target = next((v for v in targets if v.get('name') == 'DmIOS'), None)
+    if target is None and targets: target = targets[0]
     if not target: return {}
     configs = objects[target['buildConfigurationList']]['buildConfigurations']
     settings = next((objects[c]['buildSettings'] for c in configs if objects[c]['name'] == 'Release'), {})

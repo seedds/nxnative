@@ -4,7 +4,11 @@
 set -eu
 [ "${DM_COPY_GAME_RESOURCES:-YES}" != NO ] || exit 0
 die() { echo "[RED] $*" >&2; exit 1; }
-[ "${PLATFORM_NAME:-}" = iphoneos ] || die 'This game needs a physical iPhone or iPad; choose a device, not a simulator.'
+# iphoneos and xros are the device SDKs. iphonesimulator and xrsimulator are not: the guest code and the device metallibs do not run there, and -mcpu=apple-m1 is not valid for the x86_64 simulator slice.
+case "${PLATFORM_NAME:-}" in
+  iphoneos|xros) ;;
+  *) die 'This game needs a physical iPhone, iPad or Vision Pro; choose that device, not a simulator.';;
+esac
 [ -f "${SRCROOT:?}/Gen/resources.env" ] || die 'Missing game resource paths; run build_ipa_from_nsp.py --prepare-xcode first.'
 source "$SRCROOT/Gen/resources.env"
 APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"

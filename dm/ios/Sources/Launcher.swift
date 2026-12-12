@@ -240,7 +240,11 @@ private struct LauncherView: View {
         let button = Button(action: start) {
             Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).frame(maxWidth: 220)
         }.controlSize(.large).disabled(checking)
+        #if os(visionOS)
+        button.buttonStyle(.borderedProminent)   // glassProminent is iOS-only; the visionOS window is already system glass
+        #else
         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
+        #endif
         if checking {
             VStack(spacing: 6) {
                 HStack(spacing: 6) { ProgressView(); Text("Checking the cloud save…").font(.callout).foregroundStyle(.secondary) }

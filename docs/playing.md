@@ -6,6 +6,19 @@ How to build and install a game: [README](../README.md#how-to-play).
 - **Saves and logs** are in the Files app, under the game's name: `save/` and `log.txt` (the previous run is `log.prev.txt`). When something goes wrong, send `log.txt`.
 - **Reinstalling:** some sideloading tools give a reinstalled app a new data folder. Copy `save/` and `pso_user.tsv` over from the old one to keep your progress.
 
+## Vision Pro
+
+Pack with `--platform visionos`. The game is the same one the iPhone runs, in a window on visionOS 27, not a VR view. The picture fills the Play window and keeps its shape while you resize it. When the game starts, the window's pixel size becomes the game's resolution for the rest of the session; resizing later scales the picture.
+
+- **Play and Settings:** a tray on the left edge of the Play window. It shows two icons; look at it and it widens to show their names. The current one is highlighted.
+- **Settings** pauses the game and opens a Settings window in front of the Play window. Changes apply at once, so you can see them on the paused picture. **Run** (or **Play** in the tray, or closing the Settings window any other way) closes it and the game carries on.
+- **Dimming:** Off, Dim or Dark darkens the room around the windows. visionOS applies it while one of the game's windows is the one you are using.
+- **Curved screen** bends the picture inside the Play window, edges toward you, like a curved monitor. **Curvature** goes from flat to a clear wrap: the edges come forward about 15 cm at most, however wide the window (about 74 degrees edge to edge on a window of average size, up to 100 on a small one). The curved picture moves, resizes and closes with the window. It is a copy of each frame, which costs a little latency; the flat window is the full-frame-rate path.
+
+Gaze-and-pinch and a direct touch reach the game's touchscreen, on the flat or the curved picture. Action play stays on a Bluetooth controller. The iPhone's on-screen pad is not drawn.
+
+The windows, the tray, Settings, Run and the curved screen are tested in the visionOS simulator with a stand-in for the game ([dm/ios/tests/vision](../dm/ios/tests/vision/README.md)); the game itself runs only on a headset.
+
 ## Touch controls
 
 The gear starts at the top centre and opens the in-game menu: **Tap** (in handheld mode, no controls and every touch to the game), **Touch controls** lets you adjust **Size** (`80%`, `100%`, `120%`) and **Opacity** (`25%`–`100%`), **Swap A/B and X/Y**, toggle **Left stick**, **D-pad**, **Right stick** and **L3 / R3** (all on by default; hiding the left stick moves the D-pad into the bottom-left thumb spot at the left stick's size), or **Reset** them, and the settings that take effect at once are there too, such as **Console mode** and **Game rumble** ([In-game menu](settings.md#in-game-menu)). The app remembers your choices.

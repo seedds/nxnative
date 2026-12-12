@@ -29364,19 +29364,41 @@ static int bcp_match(const tex_t *a, int ka, const tex_t *b, int kb) {   // a (s
     }
     return 1;
 }
+// Where each texture ID sits in a registration index by storage address (g_bcp_idx, g_ua_reg): the address and the ID's index in that address's cell, so a registration finds
+// its ID, or that it is absent, without walking the cell. An ID is in one cell at a time (the callers of bcp_idx / ua_reg_idx take it out of the old one first), and only those
+// two functions change the cells, keeping their table up to date. KTGL (Age of Calamity) registers a texture into the next ID of a ring before every bind, up to 28,000 times a
+// frame in battle, so a few textures gather thousands of IDs: walking the cell for each registration took about 78% of the game's main thread in a battle (ua_reg_idx) and
+// another 15% (bcp_idx), at 17-23 fps with frames of 100-400 ms on an M3 Pro.
+typedef struct { const void *mem; uint32_t idx; } id_pos;
+typedef struct { id_pos *p; uint32_t n; } id_pos_tab;
+static uint32_t id_pos_get(const id_pos_tab *tab, int id_, const void *mem) {   // caller holds the index's lock: the index the table gives for id_ at mem, or ~0u (check it against the cell)
+    if (id_ < 0 || (uint32_t)id_ >= tab->n || tab->p[id_].mem != mem) return ~0u;
+    return tab->p[id_].idx;
+}
+static void id_pos_set(id_pos_tab *tab, int id_, const void *mem, uint32_t idx) {   // caller holds the index's lock
+    if (id_ < 0) return;
+    if ((uint32_t)id_ >= tab->n) {
+        uint32_t n = MAX(tab->n * 2, MAX((uint32_t)id_ + 1, 1024u));
+        tab->p = realloc_or_die(tab->p, n * sizeof *tab->p, "registration positions by ID");
+        memset(tab->p + tab->n, 0, (n - tab->n) * sizeof *tab->p);
+        tab->n = n;
+    }
+    tab->p[id_] = (id_pos){mem, idx};
+}
 // Storage address → the registrations there that can be a side (bcp_kind): each one's ID and a copy of its texture, kept by mtl_reg_tex as an ID changes texture, and by treg_gone
 // and a registration made again as its pool's storage goes and comes back. It replaced a walk of every registration for each copy into a candidate, which image stores would have
 // taken after every dispatch writing an 8- or 16-byte image. Under its own leaf lock, so that a lookup needs no g_rmu: tex_mtl_ (a side made, bcp_up_fill) runs under g_rmu as often as not
 typedef struct { int id; tex_t t; } bcp_ent;
 typedef struct { uint32_t n, cap; bcp_ent e[]; } bcp_cell;
 static nvn_hmap g_bcp_idx = {.klen = sizeof(void *)};
+static id_pos_tab g_bcp_pos;   // under g_bcp_lk
 static os_unfair_lock g_bcp_lk = OS_UNFAIR_LOCK_INIT;
 static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu (the registration's lock), and takes g_bcp_lk here
     if (!bcp_kind(t)) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_bcp_lk);
     bcp_cell *c = nvn_hm_get(&g_bcp_idx, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = 0; if (c) { i = id_pos_get(&g_bcp_pos, id_, k); if (i >= c->n || c->e[i].id != id_) i = c->n; }
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -29387,7 +29409,13 @@ static void bcp_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu 
             i = c->n++;
         }
         c->e[i] = (bcp_ent){id_, *t};
-    } else if (c && i < c->n) { c->e[i] = c->e[--c->n]; if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); } }
+        id_pos_set(&g_bcp_pos, id_, k, i);
+    } else if (c && i < c->n) {
+        id_pos_set(&g_bcp_pos, id_, NULL, 0);
+        c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_bcp_pos, c->e[i].id, k, i);   // the last entry moved into the hole
+        if (!c->n) { nvn_hm_del(&g_bcp_idx, &k); free(c); }
+    }
     os_unfair_lock_unlock(&g_bcp_lk);
 }
 // The other side of t's pair as registered (*o): 1 when t has one. Takes g_bcp_lk only, so any thread may ask, holding g_rmu or not
@@ -29606,6 +29634,7 @@ typedef struct { uint32_t n, cap; ua_reg_ent e[]; } ua_reg_cell;
 static nvn_hmap g_ua_reg = {.klen = sizeof(const void *)};   // under leaf lock g_ua_reg_lk (never taken before g_rmu): t->mem → live registered uncompressed 2D textures
 static os_unfair_lock g_ua_reg_lk = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t g_ua_reg_gen;                        // bumped when g_ua_reg changes
+static id_pos_tab g_ua_pos;                                  // under g_ua_reg_lk: each ID's place in g_ua_reg (id_pos)
 // Registration changes since the replay thread last looked (under g_ua_reg_lk): ua_hot_refresh brings g_ua_hot up to date from these alone. A game that registers textures
 // over written storage all the time (Mario Kart World: about 46 changes a frame, 1,800 writer entries) otherwise pays a walk of every writer entry for each draw that follows a change.
 enum { UA_REG_EV = 128 };
@@ -29659,12 +29688,17 @@ static void ua_reg_changed_locked(const void *mem, int id_) {   // caller holds 
     else g_ua_reg_ev[g_nua_reg_ev++] = (ua_reg_ev){mem, id_};
     atomic_fetch_add_explicit(&g_ua_reg_gen, 1, memory_order_release);
 }
+static uint32_t ua_reg_find(const ua_reg_cell *c, const void *mem, int id_) {   // caller holds g_ua_reg_lk: id_'s index in c (the cell at mem), or c->n when it is not there
+    if (!c) return 0;
+    uint32_t i = id_pos_get(&g_ua_pos, id_, mem);
+    return i < c->n && c->e[i].id == id_ ? i : c->n;
+}
 static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_rmu; takes leaf lock g_ua_reg_lk
     int bpp = ua_kind(t); if (!bpp) return;
     const void *k = t->mem;
     os_unfair_lock_lock(&g_ua_reg_lk);
     ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &k);
-    uint32_t i = 0; if (c) while (i < c->n && c->e[i].id != id_) i++;
+    uint32_t i = ua_reg_find(c, k, id_);
     if (add) {
         if (!c || i == c->n) {
             if (!c || c->n == c->cap) {
@@ -29676,9 +29710,12 @@ static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_r
             i = c->n++;
         }
         c->e[i] = (ua_reg_ent){.id = id_, .bpp = bpp, .d = t->d};
+        id_pos_set(&g_ua_pos, id_, k, i);
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     } else if (c && i < c->n) {
+        id_pos_set(&g_ua_pos, id_, NULL, 0);
         c->e[i] = c->e[--c->n];
+        if (i < c->n) id_pos_set(&g_ua_pos, c->e[i].id, k, i);   // the last entry moved into the hole
         if (!c->n) { nvn_hm_del(&g_ua_reg, &k); free(c); }
         if (ua_bit_test(k)) ua_reg_changed_locked(k, id_);
     }
@@ -29722,7 +29759,7 @@ static void ua_hot_catch_up_locked(void) {
             const ua_reg_ev *v = &g_ua_reg_ev[i];
             ua_hot_clear(v->id);
             const ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &v->mem);
-            uint32_t k = 0; if (c) while (k < c->n && c->e[k].id != v->id) k++;
+            uint32_t k = ua_reg_find(c, v->mem, v->id);
             if (!c || k == c->n) continue;
             ua_entry *w = nvn_hm_get(&g_ua_wr, &v->mem);
             if (!w || !ua_compat_desc(&w->t.d, w->bpp, &c->e[k].d, c->e[k].bpp)) continue;

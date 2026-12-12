@@ -971,6 +971,8 @@ t_upgrade_alias: $(OBJ_DIR)/t/t_upgrade_alias.m.o $(MTL_T_OBJ)
 check_t_upgrade_alias: RUN_ENV = MTL_DEBUG_LAYER=1
 t_alias_takeover: $(OBJ_DIR)/t/t_alias_takeover.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_reg_index: $(OBJ_DIR)/t/t_reg_index.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pkg_share: $(OBJ_DIR)/t/t_pkg_share.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_dead_targets: $(OBJ_DIR)/t/t_dead_targets.m.o $(MTL_T_OBJ)

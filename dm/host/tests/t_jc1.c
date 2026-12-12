@@ -192,6 +192,9 @@ int main(void) {
         int32_t half = (int32_t)((600 - 1200 * PAD_PRO_DEAD_PCT / 100) * (int64_t)DM_STICK_MAX / (1200 - 1200 * PAD_PRO_DEAD_PCT / 100));
         assert(st[0] == half && st[1] == 0);
         assert(jc1_joy_stick(&sr, q, 49, 1, st) && st[0] == 0 && st[1] == -half);
+        q[0]=0x31;
+        assert(jc1_joy_stick(&sr, q, 49, 1, st) && st[0] == 0 && st[1] == -half);
+        q[0]=0x30;
         assert(!jc1_joy_stick(&sl, q, 11, 0, st));   // too short for both sticks
     }
     // Held sideways: the left Joy-Con turned counterclockwise, the right one clockwise; the rail toward the top in both
@@ -270,5 +273,33 @@ int main(void) {
         jc1_rumble_take(&h, got); assert(got[0].amplitude_low == 0.f);
     }
 
+    // Ring-Con owns the third sensor block. Its force/calibration words must
+    // neither become motion samples nor enter the learned gyro rest offset.
+    {
+        uint8_t r[49]={0x30};r[1]=1;
+        for(int k=0;k<2;k++) { word(r,k,0,4096);word(r,k,3,5); }
+        memset(r+37,0xff,12);
+        jc1_unit u;jc1_unit_init(&u);jc1_sample s[3];memset(s,0xa5,sizeof s);
+        assert(jc1_input_count(&u,r,sizeof r,0,100000000,s,2)==2);
+        assert(s[0].ns==90000000 && s[1].ns==95000000);
+        assert(fabsf(s[0].acc[1]+1.f)<1e-6f && fabsf(s[1].acc[1]+1.f)<1e-6f);
+        unsigned char guard[sizeof s[2]];memset(guard,0xa5,sizeof guard);assert(!memcmp(s+2,guard,sizeof guard));
+        r[1]++;
+        assert(jc1_input_count(&u,r,sizeof r,0,120000000,s,0)==0);
+        assert(jc1_input_count(&u,r,sizeof r,0,120000000,s,4)==0);
+    }
+    {   // IR mode keeps all three normal IMU samples ahead of its MCU payload.
+        uint8_t r[359]={0x31};r[1]=1;
+        for(int k=0;k<3;k++){word(r,k,0,4096);word(r,k,3,5);}
+        memset(r+49,0xff,sizeof r-49);
+        jc1_unit u;jc1_unit_init(&u);jc1_sample s[3];
+        assert(jc1_input(&u,r,48,0,100000000,s)==0);
+        assert(jc1_input(&u,r,sizeof r,0,100000000,s)==3);
+        for(int k=0;k<3;k++)assert(fabsf(s[k].acc[1]+1.f)<1e-6f);
+        assert(jc1_input(&u,r,sizeof r,0,115000000,s)==0);
+        r[0]=0x30;r[1]++;
+        assert(jc1_input(&u,r,49,0,115000000,s)==3);
+        assert(jc1_live(&u.stream,115000000));
+    }
     puts("t_jc1: passed");
 }

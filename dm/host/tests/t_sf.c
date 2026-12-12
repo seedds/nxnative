@@ -229,6 +229,19 @@ static void hid_service_checks(uint32_t *m) {
           "other hid service names remain unserved");
     if (!hid) return;
 
+    // Capture assignment changes the Horizon system shortcut; the host uses
+    // its own screenshot shortcut, but clients must get the proper reply.
+    uint32_t capture_body[6] = { 0x10, 0, DM_APPLET_RESOURCE_USER_ID, 0, 4, 0 };
+    uint32_t capture_before[6]; memcpy(capture_before,capture_body,sizeof capture_body);
+    CHECK(irs_run_request(hid,135,m,capture_body,sizeof capture_body,0)==RES_OK,"hid capture assignment succeeds");
+    CHECK(!memcmp(capture_body,capture_before,sizeof capture_body),"hid capture assignment leaves its input untouched");
+    CHECK(irs_run_request(hid,135,m,capture_body,16,0)==0x1ce0au,"hid capture assignment rejects truncated buttons");
+    capture_body[2]++;
+    CHECK(irs_run_request(hid,135,m,capture_body,sizeof capture_body,0)==0x60au,"hid capture assignment rejects another applet");
+    capture_body[2]--;
+    CHECK(irs_run_request(hid,136,m,capture_body+2,8,0)==RES_OK,"hid clear capture assignment succeeds");
+    CHECK(irs_run_request(hid,136,m,capture_body+2,4,0)==0x1ce0au,"hid clear capture assignment rejects truncated ARUID");
+
     // CreateAppletResource (cmd 0) -> moved IAppletResource session -> GetSharedMemoryHandle (cmd 0)
     uint32_t aruid_body[2] = { DM_APPLET_RESOURCE_USER_ID, 0 };
     CHECK(irs_run_request(hid, 0, m, aruid_body, 4, 0) == 0x1ce0au, "hid CreateAppletResource rejects short body");

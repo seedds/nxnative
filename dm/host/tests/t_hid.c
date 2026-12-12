@@ -302,6 +302,27 @@ static void t_joycons(void) {
     h_hid_JoyDual(&(uint32_t){0});
     CHECK(h_hid_GetStyle(&(uint32_t){0}) == STYLE_JOYDUAL && h_hid_GetStyle(&(uint32_t){1}) == 0, "dual again: one JoyDual npad, No2 empty");
 
+    // Ring Fit keeps the right Joy-Con single on No1 and puts the left half
+    // into dual assignment on No2. Assignment, style and attached sides must
+    // agree; otherwise it repeatedly disconnects No2 and never leaves setup.
+    h_hid_JoySingleT(&(uint32_t){0}, 1);
+    CHECK(h_hid_GetJoyAssign(&(uint32_t){1}) == 1 && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYLEFT, "the other half of a split pair starts in single assignment");
+    g_signals = 0;
+    h_hid_JoyDual(&(uint32_t){1});
+    CHECK(h_hid_GetJoyAssign(&(uint32_t){1}) == 0 && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYDUAL, "dual on the split target keeps its single attached half on that npad");
+    CHECK(h_hid_GetJoyAssign(&(uint32_t){0}) == 1 && h_hid_GetStyle(&(uint32_t){0}) == STYLE_JOYRIGHT, "the source's right Joy-Con remains single");
+    st = npad_of(1, STYLE_JOYDUAL);
+    CHECK(st.attributes == (ATTR_CONNECTED | ATTR_LEFT_CONN) && (st.buttons & DM_BTN_UP) && !(st.buttons & DM_BTN_A) && st.lx == -20000 && st.ry == 0, "a left-only JoyDual has only the left buttons, stick and connection flag");
+    CHECK(six_stream(5u | 1u << 8 | 1u << 16, npad_resolve(1), 0) == NULL, "the missing right sensor of the left-only JoyDual cannot read the Ring-Con's sensor");
+    { int motor; CHECK(vib_targets(5u | 1u << 8, &motor) == 1 && motor == 0 && vib_targets(5u | 1u << 8 | 1u << 16, &motor) == 0, "only the left motor is attached to the split target's JoyDual"); }
+    h_hid_JoySingle(&(uint32_t){1});
+    CHECK(h_hid_GetJoyAssign(&(uint32_t){1}) == 1 && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYLEFT, "the split target can return to single assignment");
+    h_hid_JoyDual(&(uint32_t){1});
+    h_hid_JoyDual(&(uint32_t){0});
+    h_hid_JoySingleT(&(uint32_t){0}, 1);
+    CHECK(h_hid_GetJoyAssign(&(uint32_t){1}) == 1 && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYLEFT, "a new split does not inherit the previous split target's dual assignment");
+    h_hid_JoyDual(&(uint32_t){0});
+
     // The controller applet asks for two players with one pair connected: it splits the pair, as holding the Joy-Cons sideways does on a Switch
     int32_t info[2]; int8_t arg[8] = {2, 4};
     { int calls = g_prompt_calls;
@@ -1421,7 +1442,7 @@ static void t_live_rest(void) {
     uint64_t t = 300000000000ull; motion_now = guest_now = t;
     dm_motion_clear(0); dm_motion_clear_hid(0);
     float z[3] = {0, 0, 0}, a[3] = {0, 0, -1}, off[3] = {0.006f, 0.0035f, -0.0115f};
-    unsigned before = g_motion[0].count; dm_motion_set(0, z, z); CHECK(g_motion[0].count == before && !motion_live(0, &(motion_state){0}), "session: an all-zero sample is dropped");
+    unsigned before = g_motion[0].count; dm_motion_set(0, z, z); CHECK(g_motion[0].count == before && !motion_pick(0, &(motion_state){0}), "session: an all-zero sample is dropped");
     uint8_t cal[0x744]; uint32_t h = 0x3; memset(cal, 0xAB, sizeof cal);
     dm_motion_set(0, a, off);
     CHECK(h_hid_SixCalLoad(cal, &h) == RES_SIX_CAL_NONE && cal[0] == 0 && cal[0x743] == 0, "session: a GameController with its offset not learned: no stored calibration (the buffer zeroed)");
@@ -1487,8 +1508,45 @@ static void t_single_joy_as_pair(void) {
     dm_motion_clear_joy(0, 1); dm_motion_clear_hid(0); dm_joy_attach(0, 0); h_hid_SetStyles(0xffffffffu); h_hid_ImuDisable(); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
 }
 
-// An intact pair whose one half pauses (a Joy-Con 2 skipping reports past the stale time): that half's handle lies flat, not the pad's merged stream (a sideways frame); a pad
-// whose Joy-Cons never reported their own motion still gets the merged one
+// Ring Fit's left leg is a split target, so its rest flag must follow that
+// sensor even though the target has no physical player slot of its own.
+static void t_split_joy_rest(void) {
+    g_mode = 1; dm_pad_players(1); ids((uint32_t[]){0, 1}, 2); g_phone_mode = 0; hwm_clear();
+    h_hid_SetStyles(STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT);
+    motion_now = guest_now = 900000000000ull;
+    atomic_store(&g_shake_t0, 0); atomic_store(&g_shake_end, 0);
+    dm_joy_attach(0, 3); h_hid_JoySingleT(&(uint32_t){0}, 1); h_hid_JoyDual(&(uint32_t){1});
+    CHECK(dm_hid_ir_player(0)==0 && dm_hid_ir_player(1)==-1, "IR camera belongs to the right half; a left-only JoyDual has none");
+    const uint32_t leg = 0x105, ring = 0x10007, absent = 0x10105;
+    const float flat[3] = {0, 0, -1}, turn[3] = {0, 1, 0}, still[3] = {0};
+    dm_motion_set_hid(0, flat, still, motion_now);
+    dm_motion_set_joy(0, 0, flat, turn, motion_now);
+    dm_motion_set_joy(0, 1, flat, still, motion_now);
+    SixAxisState s;
+    CHECK(h_hid_SixStates(&s, 1, &leg) == 1 && fabsf(s.gyro[1]) > .1f && !h_hid_SixRest(&leg), "split leg sensor: a moving sample must not be reported at rest");
+    CHECK(h_hid_SixRest(&ring) && h_hid_SixRest(&absent), "the stationary Ring-Con and absent right half do not borrow leg motion");
+    motion_now = guest_now += 5000000ull;
+    dm_motion_set_hid(0, flat, turn, motion_now);
+    dm_motion_set_joy(0, 0, flat, still, motion_now);
+    dm_motion_set_joy(0, 1, flat, turn, motion_now);
+    CHECK(h_hid_SixRest(&leg) && !h_hid_SixRest(&ring), "split sensors: rest follows each Joy-Con, not the merged pad's motion");
+    motion_now = guest_now += MOTION_STALE_NS + 1;
+    CHECK(h_hid_SixRest(&leg) && h_hid_SixRest(&ring), "stale split sensors no longer report motion");
+    h_hid_JoyDual(&(uint32_t){0});
+    CHECK(dm_hid_ir_player(0)==0 && dm_hid_ir_player(1)==-1, "IR camera stays on the paired physical controller after rejoining");
+    h_hid_JoySingleT(&(uint32_t){0}, 0);
+    CHECK(dm_hid_ir_player(0)==-1 && dm_hid_ir_player(1)==0, "IR camera follows the right half to its virtual npad");
+    h_hid_JoyDual(&(uint32_t){0}); dm_joy_attach(0, 1);
+    CHECK(dm_hid_ir_player(0)==-1, "left-only controller has no IR camera");
+    dm_joy_attach(0, 2);
+    CHECK(dm_hid_ir_player(0)==0, "right-only controller retains its IR camera");
+    dm_joy_attach(0, 0);
+    dm_motion_clear_joy(0, 0); dm_motion_clear_joy(0, 1); dm_motion_clear_hid(0);
+    h_hid_SetStyles(0xffffffffu); guest_now = motion_now = 1000000000ull; g_phone_mode = -1;
+}
+
+// An intact pair whose one half pauses: that half lies flat, not the merged
+// stream; a pad without per-Joy-Con motion still gets the merged stream.
 static void t_pair_half_pause(void) {
     g_mode = 1; dm_pad_players(1); g_phone_mode = 0; hwm_clear(); setenv("DM_IMU_NOISE", "0", 1); imu_env_read();
     uint64_t t = 800000000000ull; motion_now = guest_now = t;
@@ -2073,6 +2131,7 @@ int main(void) {
     t_imu_conversion();
     t_live_pinned();
     t_pair_half_pause();
+    t_split_joy_rest();
     t_six_ic_info();
     t_touch_sampling();
     t_rec();

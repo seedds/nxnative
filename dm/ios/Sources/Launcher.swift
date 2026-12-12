@@ -63,6 +63,9 @@ private struct LauncherView: View {
     @State private var pickingCloudFolder = false
     @State private var cloudFolder = ""
     @State private var cloudNote = ""
+    @State private var saveMessage: String?
+    @State private var importing = false
+    @State private var exported: ShareItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let publisher: String? = LauncherPublisher.read()
@@ -137,6 +140,25 @@ private struct LauncherView: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [SaveData.contentType], allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task { @MainActor in   // a save can be hundreds of megabytes: pack it off the main thread
+                    let scoped = url.startAccessingSecurityScopedResource()   // held until the import is done: the picker's file may be temporary
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        try await Task.detached { try SaveData.importArchive(from: url) }.value
+                        saveMessage = "Save data imported. The game starts with it."
+                    } catch { saveMessage = error.localizedDescription }
+                }
+            case .failure(let error): saveMessage = error.localizedDescription
+            }
+        }
+        .sheet(item: $exported) { ShareSheet(url: $0.url) }
+        .alert("Save data", isPresented: Binding(get: { saveMessage != nil }, set: { if !$0 { saveMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(saveMessage ?? "") }
         // Rotation turns the screen as soon as it is picked, before Play (front_ios.m dm_rotation_set); the saved pick at once when the screen shows
         .onAppear {
             refreshCloudSaves()
@@ -193,6 +215,14 @@ private struct LauncherView: View {
                         clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
                     )
                 }
+                Box {
+                    saveDataRow(icon: "square.and.arrow.up", title: "Export Save Data…") { exportSave() }
+                    saveDataRow(icon: "square.and.arrow.down", title: "Import Save Data…") { importing = true }
+                    Text("Export keeps a copy of the game's last save as a file. Import replaces this device's save with one; the replaced save is kept beside it.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if PrewarmManifestUpdate.available || PrewarmUpload.available {
                     Box {
                         if PrewarmManifestUpdate.available { PrewarmManifestRow() }
@@ -233,6 +263,28 @@ private struct LauncherView: View {
                 AdvancedSettingsContent(m: m)
             }
             .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func saveDataRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                RowLabel(icon: icon) { Text(title) }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(PressRow())
+    }
+
+    private func exportSave() {
+        Task { @MainActor in
+            do {
+                let url = try SaveData.defaultExportURL()
+                try await Task.detached { try SaveData.export(to: url) }.value
+                exported = ShareItem(url: url)
+            } catch { saveMessage = error.localizedDescription }
         }
     }
 
@@ -305,6 +357,15 @@ private struct LauncherView: View {
               let files = primary["CFBundleIconFiles"] as? [String], let last = files.last else { return nil }
         return UIImage(named: last)
     }
+}
+
+// The exported file, handed to the share sheet (Identifiable so .sheet(item:) presents it)
+private struct ShareItem: Identifiable { let id = UUID(); let url: URL }
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: [url], applicationActivities: nil) }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 // Shows the launcher over the root view controller and calls done once the settings are in the environment; false (done is not called) when there is no launcher

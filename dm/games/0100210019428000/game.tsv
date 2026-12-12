@@ -1,0 +1,34 @@
+# Prince of Persia: The Lost Crown 1.4.2, Unity 2021.3.29f1 IL2CPP, Nintendo SDK 16.2.4.
+
+# ---- Identity ----
+title_id	0100210019428000
+program_id	0100210019428000
+
+# ---- App ----
+name	Prince of Persia: The Lost Crown
+ipa	PrinceOfPersiaTheLostCrown.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	1.4.2	main=28adafae7fadc319c75e49e8d962e278	subsdk0=091bc184412bfb0ec5e395eafa4f7dd1	sdk=12f161039300861f1054371f0e36b8c9
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/kit_npc_common_assets_all.bundle
+zip_store	.assets:.bundle:.dat:.json:.nro:.ress:.webm:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Cap StandardAllocator's virtual reservation at 1 GiB so the game's other pools fit inside the 4.375 GiB fallback alias region while keeping the stock application pool.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Prince of Persia: The Lost Crown shaders

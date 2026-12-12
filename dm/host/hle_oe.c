@@ -36,8 +36,8 @@ int dm_opmode(void) {
     return m;
 }
 // ---------- System notification queue (AppletMessage): front end state changes → fetched by the game every frame with TryPopNotificationMessage ----------
-// Message numbers the host sends: 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
-enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
+// Message numbers the host sends: 4 exit (the player quit while the game holds the exit lock), 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
+enum { MSG_EXIT = 4, MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
@@ -67,6 +67,71 @@ static void mq_push(uint32_t m) {
     g_mq[(g_mqh + g_mqn++) % MQ] = m;
     mq_ev_sync();
     pthread_mutex_unlock(&g_mq_lock);
+}
+// ---------- Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection) ----------
+// A game inside this section asks Horizon not to end it at once when the player closes the software: Horizon sends AppletMessage 4 (ExitRequest)
+// and waits until the game leaves the section (to flush in-memory saves or state) or 15 s pass. Kingdom Hearts II Final Mix buffers saves in memory
+// between periodic flushes and writes them on message 4 (GitHub issue #4008). The front end asks dm_oe_request_exit before quitting:
+// 0 = no exit lock held (quit now); 1 = message 4 queued (once) and done() runs when depth drops to 0. The front end owns the 15 s timeout.
+static pthread_mutex_t g_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_exit_depth;               // nesting depth of Enter/LeaveExitRequestHandlingSection (clamped at 0)
+static int g_exit_asked;               // message 4 has been queued for the player's quit
+static void (*g_exit_done)(void);      // front end continuation, called once when depth returns to 0 after a request
+static uint64_t g_exit_t0;
+static int g_exit_logs;
+static void oe_exit_section(int delta) {
+    void (*done)(void) = NULL;
+    uint64_t elapsed = 0;
+    int depth = 0, log_this = 0, underflow = 0;
+    pthread_mutex_lock(&g_exit_lock);
+    if (delta > 0) {
+        g_exit_depth += delta;
+        depth = g_exit_depth;
+        log_this = g_exit_logs < 8;
+        if (log_this) g_exit_logs++;
+    } else if (g_exit_depth > 0) {
+        g_exit_depth += delta;
+        if (g_exit_depth < 0) g_exit_depth = 0;
+        depth = g_exit_depth;
+        log_this = g_exit_logs < 8;
+        if (log_this) g_exit_logs++;
+        if (g_exit_depth == 0 && g_exit_asked && g_exit_done) {
+            done = g_exit_done;
+            g_exit_done = NULL;
+            elapsed = now_ns() - g_exit_t0;
+        }
+    } else {
+        underflow = 1;
+    }
+    pthread_mutex_unlock(&g_exit_lock);
+    if (underflow) LOG("oe: LeaveExitRequestHandlingSection called at depth 0 (ignored)");
+    else if (log_this) LOG("oe: exit request handling section %s (depth %d)", delta > 0 ? "entered" : "left", depth);
+    if (done) {
+        LOG("oe: the game left the exit request handling section %.2f s after the exit request: quitting", elapsed / 1e9);
+        done();
+    }
+}
+HLE_FORCE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", "exit request handling section (LockExit): a quit sends message 4 and waits for the game to leave it", void, h_oe_EnterExit, void) { oe_exit_section(+1); }
+HLE_FORCE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", "exit request handling section (UnlockExit): after a quit's message 4, leaving it ends the program", void, h_oe_LeaveExit, void) { oe_exit_section(-1); }
+int dm_oe_request_exit(void (*done)(void)) {
+    int push = 0;
+    pthread_mutex_lock(&g_exit_lock);
+    if (g_exit_depth <= 0) {
+        pthread_mutex_unlock(&g_exit_lock);
+        return 0;
+    }
+    if (!g_exit_asked) {
+        g_exit_asked = 1;
+        g_exit_done = done;
+        g_exit_t0 = now_ns();
+        push = 1;
+    }
+    pthread_mutex_unlock(&g_exit_lock);
+    if (push) {
+        LOG("oe: quit requested while the game holds the exit lock: message 4 (Exit) queued, waiting for the game to leave the section");
+        mq_push(MSG_EXIT);
+    }
+    return 1;
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
     int old = dm_opmode(); if (old == m) return;

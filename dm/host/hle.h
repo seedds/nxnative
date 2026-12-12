@@ -130,6 +130,9 @@ void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console m
 int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
+// Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection, hle_oe.c):
+// returns 0 when the game holds no exit lock (quit at once); 1 when message 4 (Exit) was queued (once) and done() will run when the game leaves the section
+int dm_oe_request_exit(void (*done)(void));
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
 // that. DM_APPLET("name"); first in the stand-in's body holds the game out of focus until the body returns, notifying 15 on the way in and out (hle_oe.c). Not for stand-ins that
 // report the applet could not start (RES_FAIL cuts): those never had an applet open

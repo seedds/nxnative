@@ -252,7 +252,7 @@ class LauncherSettingsTests(unittest.TestCase):
             build(WONDER, 'nvn', 'mca')
 
     def test_picture_shape_requires_the_rewriter_capability(self):
-        games = ('0400486024DEC000', BOTW, '01006F8002326000')
+        games = ('0400486024DEC000', BOTW, '01006F8002326000', '0400F2C0115B6001')
         for gid in games:
             self.assertNotIn('DM_SCREEN_ASPECT', build(gid, 'nvn'))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': 'ios'}):

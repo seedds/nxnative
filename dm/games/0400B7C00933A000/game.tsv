@@ -1,0 +1,50 @@
+# Pikmin 4 – Nintendo Switch 2 Edition (Switch 2 program 0400B7C00933A000).
+# Nintendo EPD / Eighting, Unreal Engine 4.26 (Carrot4), NVN2. The NUP holds this program and one add-on, 0100B7C00933B001, and no Switch 1 program.
+
+# ---- Identity ----
+title_id	0400B7C00933A000
+program_id	0400B7C00933A000
+
+# ---- App ----
+name	Pikmin 4
+ipa	Pikmin4NintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	2.0.0	main=d3a417650133546a11edfb4ef0fe70b9	subsdk0=8e9e9f32249edaf6b703613ed15e2992	sdk=31945f745022d0232d2562252641b3d3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# code modules rewritten and loaded (load order; rtld is replaced by the host)
+modules	main subsdk0 sdk
+romfs_marker	Carrot4/Content/Paks/pakchunk0-Sage.ucas
+zip_store	.pak:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# the Switch 1 profile's layout (mem_alias as Engage's 5 GB block) with the Switch 2's 9 GB pool; the address-region check reaches alias +62.06 GB in its first 15 s, Unreal's engine region
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 80 MB of system resource
+sys_resource	0x5000000
+
+# ---- Shader split ----
+# the decoded shader code archives: the engine's global shaders and the game's material shaders
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Pikmin 4 – Nintendo Switch 2 Edition shaders
+
+# ---- Rendering ----
+# the game calls nvnDeviceSetDepthMode with near = 0 in the check boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+
+# ---- Frame rate ----
+# 60 fps (30 on the Switch 2 as on the Switch): the engine steps a fixed frame time, so the host writes GEngine->FixedFrameRate (ue_fixed_rate.py) and rhi.SyncInterval 1
+fps_target	60
+fps_max	120
+
+# heap check: 2026-12-11, the host stopped before nnMain (exit 0)
+
+# address regions: 2026-12-12, in its first 15 s in nnMain the game's regions reach alias +62.06 GB, within the Mac-only build's 128.00 GB alias region (rewrite 99e0ad44b7bc, Mac only)

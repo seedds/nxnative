@@ -979,6 +979,7 @@ def finish(key, w, j, c1):
     try: src = dmsh_rewrite.uniform_tests(src)   # a uniform word tested against constants read by a volatile load per test, so the front end folds no switch (see uniform_tests)
     except ValueError as e: return 'uniform tests rewrite failed', str(e)[:160], None
     blend0 = 0
+    if j['stage'] == 'ps': src = dmsh_rewrite.depth_varying_reads(src)[0]
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)

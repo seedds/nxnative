@@ -1599,6 +1599,53 @@ def discard_unify(msl):
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
+# On M1 (macOS 26.6.1), a void fragment function selecting a varying through a local array
+# before discard can leave depth entirely clear. A colour attachment hides it, but the offline
+# translator does not know the pass attachments. Use constant array indices for this load only.
+# Keep the original vector component expression and all interpolation on the original stage inputs.
+_VARYING_ARRAY = re.compile(r'^    spvUnsafeArray<float4, (\d+)> (_\d+) = \{\};\n', re.M)
+_VARYING_READ = re.compile(r'^( +float _\d+ = )(_\d+)\[(int\(_\d+\)|_\d+)\](\[(?:_\d+|[0-3])\];)$', re.M)
+
+
+def depth_varying_reads(msl):
+    """Return (MSL, scalar reads lowered). Match SPIRV-Cross's stage-in copy, never arbitrary local arrays."""
+    if 'fragment void' not in msl or 'discard_fragment();' not in msl or 'spvUnsafeArray<float4,' not in msl:
+        return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'void' or 'main0_in in [[stage_in]]' not in e['params']: return msl, 0
+    body = msl[e['head']:e['end']]
+    if 'discard_fragment();' not in body or 'dm_depth_input_' in msl: return msl, 0
+    arrays = {}
+    for m in _VARYING_ARRAY.finditer(body):
+        n, name = int(m[1]), m[2]
+        if not 2 <= n <= 16: continue   # Maxwell generic input locations
+        init = ''.join(f'    {name}[{i}] = in.m{name}_{i};\n' for i in range(n))
+        if body.startswith(init, m.end()): arrays[name] = n
+    if not arrays: return msl, 0
+
+    # Pass the actual array by reference. Even a later write is visible, and the index is
+    # evaluated once. spvUnsafeArray has no defined out-of-bounds element.
+    helpers = {}
+    count = 0
+
+    def lower(m):
+        nonlocal count
+        n = arrays.get(m[2])
+        if not n: return m[0]
+        fn = f'dm_depth_input_{n}'
+        if n not in helpers:
+            cases = ''.join(f'        case {i}: return a[{i}];\n' for i in range(n))
+            helpers[n] = (f'static inline __attribute__((always_inline)) float4 {fn}(thread const spvUnsafeArray<float4, {n}>& a, int index)\n'
+                          '{\n    switch (index)\n    {\n' + cases + '    }\n    return float4(0.0);\n}\n\n')
+        count += 1
+        return f'{m[1]}{fn}({m[2]}, {m[3]}){m[4]}'
+
+    body = _VARYING_READ.sub(lower, body)
+    if not count: return msl, 0
+    return msl[:e['start']] + ''.join(helpers.values()) + msl[e['start']:e['head']] + body + msl[e['end']:], count
+
+
 def blend_zero(msl):
     """→ (msl with dm_blend0(out, dm_blend); before each `return out;` line of main0, the word as main0's last parameter and the helpers before main0, the number of returns guarded).
     Unchanged (0) when main0 has no float4 colour output, is not of a shape dmsh_side.entry knows, has its body shared already, or returns other than on a line of its own"""

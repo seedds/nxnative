@@ -4387,6 +4387,15 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Check:** `test_dmsh_pool_arrays.py` (`early_z` / `writes_depth`), `t_refl` (`tex_pool` / `early_z` / `writes_depth`), `t_feedback` (`probe_split_depth_case` covering `pm_depth_late` gating), and `t_draw_cache` (`test_probe_split_depth`: real Metal GPU sloped-mesh Pass-1 `LESS` + discard + `dm_pool_mark` followed by Pass-2 `EQUAL` verifying 0 pixel failures, `g_seen_buf` bit set, and `S`/cache preservation).
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (`0400486024DEC000`, v131072), Shadow Temple: B3 wooden block and lens-revealed walls (M2 Pro, M3 Pro, macOS 27.2; standalone GPU reproduction on M3 Pro and M4 Pro, macOS 27.2.1; [GitHub issue #2788](https://github.com/seedds/nxnative/issues/2788), [PR #3642](https://github.com/seedds/nxnative/pull/3642)).
 
+### Dynamic varying reads can leave a depth prepass empty
+
+- **Symptom:** flickering holes in alpha-tested geometry. The depth prepass leaves gaps, so the equal-depth colour draw rejects visible fragments even when vertex positions agree.
+- **Cause:** on Apple M1 with macOS 26.6.1, a void fragment function that copies 16 interpolated vectors into a local array and discards on a dynamically selected value can lose depth coverage. In a standalone test, all pixels of a 256 × 256 triangle remained at clear depth for all 16 valid locations. An unused colour attachment or constant-index loads selected by a switch restored the expected coverage. The internal Metal mechanism is unknown (Apple Feedback FB25954515).
+- **Fix:** Route B applies `dmsh_rewrite.depth_varying_reads` in `dmsh_build.finish` to void fragment entries with discard. It recognises SPIRV-Cross's contiguous stage-input copies. An inline helper per array size selects a vector by constant subscript from the local array at each scalar load. The runtime selector, component expression, interpolation, texture operation and discard stay in place. The offline translator cannot see the attachment configuration, so a matching shader also takes this path when used with colour attached.
+- **Found on:** [Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md#found-on-this-game), opening curtains.
+
+Run `DMSH_TEST_METAL=1 python3 dm/gfx/tests/test_dmsh_depth_varyings.py -v` with glslangValidator and the pinned spirv-cross. The GPU test checks every pixel at all 16 locations and four components. For a native package build set `DM_GAME`, `DMSH_TEST_DEPTH_PKG` (directory of guest shader packages), and `DMSH_TEST_DEPTH_KEYS` (two space-separated pixel shader keys, matching then unaffected). Keep packages outside the repository.
+
 ### A discarded path that writes its outputs
 
 - **Symptom:** blocks of bright green and black on the ground around a decal, which bloom spreads into a flickering glow; in cutscenes a mosaic of scene pieces over the same area. The G-buffer is clean, the garbage is in the lit scene target, and it goes when the decal's pixel shader is skipped (`DM_NVN_SKIP_FS`). No `[RED]` line.

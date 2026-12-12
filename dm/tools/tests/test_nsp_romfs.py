@@ -504,6 +504,76 @@ class UpgradeSplit(unittest.TestCase):
             # Program 0 title ID: never split.
             self.assertIsNone(nsp.stage_upgrade_split(gc, 0x01007EF00011E000, [aoc3]))
 
+    def test_splits_flattened_address_table_nup_with_a_marker_only_stub(self):
+        title, marker = 0x040015100B514001, 'System/RegionLangMask.txt'
+        address_table = 'System/AddressTable/Product.120.Nin_NX_NVN.atbl.byml.zs'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            game = root / 'v0'
+            game.mkdir()
+            self._pack_tree(root, game / 'RomFS.img', {
+                marker: bytes(144),
+                address_table: b'switch 1 address table',
+                'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs': b'switch 1 heap sizes',
+                'Effect/Common.bfsha.zs': b'shaders',
+            })
+            aoc1 = self._pack_tree(root, root / '1.img', {
+                'System/AocUpgradeVersion.txt': b'3',
+                'System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs': b'switch 2 heap sizes',
+            })
+            with mock.patch.object(nsp, 'say'):
+                stub = nsp.stage_address_table_split(game, title, [aoc1], marker)
+            self.assertIsNotNone(stub)
+            self.assertEqual(Path(stub), game / 'RomFS.upgrade_stub.img')
+            self.assertEqual(sorted(p.relative_to(stub).as_posix() for p in stub.rglob('*') if p.is_file()), [marker])
+            self.assertEqual((stub / marker).read_bytes(), bytes(144))
+            prog0 = game / nsp.pack_nup.PROGRAMS / '0.img'
+            self.assertTrue(prog0.is_file())
+            self.assertTrue((nsp.rfs.Path(prog0) / address_table).is_file())
+            self.assertTrue((nsp.rfs.source(game) / 'System/AddressTable').is_dir())
+            # Repeat call (including on an existing build folder) reuses both outputs without re-cloning.
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('should reuse')), \
+                 mock.patch.object(nsp, 'say'):
+                self.assertEqual(nsp.stage_address_table_split(game, title, [aoc1], marker), stub)
+
+    def test_address_table_split_skips_layouts_that_need_no_split(self):
+        title, marker = 0x040015100B514001, 'System/RegionLangMask.txt'
+        switch2_heap = 'System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs'
+        base = {marker: bytes(144), 'System/AddressTable/Product.120.Nin_NX_NVN.atbl.byml.zs': b'switch 1 address table',
+                'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs': b'switch 1 heap sizes', 'Effect/Common.bfsha.zs': b'shaders'}
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            aoc1 = self._pack_tree(root, root / '1.img', {'System/AocUpgradeVersion.txt': b'3', switch2_heap: b'switch 2 heap sizes'})
+            def layout(name, files):   # a version folder holding files in its RomFS.img; each packs from a source folder of its own (_pack_tree names it after the image, which they all share)
+                game = root / name / 'v0'
+                game.mkdir(parents=True)
+                self._pack_tree(root / name, game / 'RomFS.img', files)
+                return game
+            # The add-on merged into the base: nothing apart to mount.
+            self.assertIsNone(nsp.stage_address_table_split(layout('merged', {**base, 'System/AocUpgradeVersion.txt': b'3'}), title, [aoc1], marker))
+            # The flattened image already holds every file of the add-on's address table and heap sizes.
+            self.assertIsNone(nsp.stage_address_table_split(layout('has_switch2_files', {**base, switch2_heap: b'switch 2 heap sizes'}), title, [aoc1], marker))
+            # The first test's layout: no marker in the profile, then program 0's title ID, then a native two-program layout (native romfs_programs/0.img without the .staged mark).
+            game = layout('flattened', base)
+            self.assertIsNone(nsp.stage_address_table_split(game, title, [aoc1], None))
+            self.assertIsNone(nsp.stage_address_table_split(game, 0x010015100B514000, [aoc1], marker))
+            (game / nsp.pack_nup.PROGRAMS).mkdir()
+            (game / nsp.pack_nup.PROGRAMS / '0.img').write_bytes(b'native')
+            self.assertIsNone(nsp.stage_address_table_split(game, title, [aoc1], marker))
+            # The marker without System/AddressTable.
+            self.assertIsNone(nsp.stage_address_table_split(layout('no_address_table', {marker: bytes(144), 'Effect/Common.bfsha.zs': b'shaders'}), title, [aoc1], marker))
+            # An add-on whose only file apart is under System/AddressTable is the upgrade add-on too.
+            aoc2 = self._pack_tree(root, root / '2.img', {'System/AocUpgradeVersion.txt': b'3', 'System/AddressTable/Product.121.Nin_Ounce_NVN2.atbl.byml.zs': b'switch 2 address table'})
+            with mock.patch.object(nsp, 'say'):
+                self.assertIsNotNone(nsp.stage_address_table_split(layout('flattened_table_apart', base), title, [aoc2], marker))
+            # The Breath of the Wild shape (self.title) stays with stage_upgrade_split, and this shape does not take its branch.
+            botw = layout('breath_of_the_wild', {'System/Version.txt': b'1.9.0', '.nrr/a.nrr': b'NRR0'})
+            aoc3 = self._pack_tree(root, root / '3.img', {'System/AoCUpgradeVersion.txt': b'17'})
+            self.assertIsNone(nsp.stage_address_table_split(botw, self.title, [aoc3], '.nrr/a.nrr'))
+            with mock.patch.object(nsp, 'say'):
+                self.assertIsNotNone(nsp.stage_upgrade_split(botw, self.title, [aoc3]))
+            self.assertIsNone(nsp.stage_upgrade_split(layout('flattened_again', base), title, [aoc1]))
+
 
 if __name__ == '__main__':
     unittest.main()

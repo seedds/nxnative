@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dmsh_rt import InvalidModule
-from dmsh_rt_build import make_job
+from dmsh_rt_build import make_job, one_fingerprint
 from test_dmsh_rt import Writer, replace
 
 
@@ -159,6 +159,23 @@ class RtBuild(unittest.TestCase):
                         replace(item['control'], 0x64, 'I', 16), replace(item['control'], 0x44, 'I', 16)):
             with self.subTest(control=control[:8]), self.assertRaises(InvalidModule):
                 make_job([dict(item, control=control)])
+
+    def test_one_fingerprint_keeps_the_largest_group(self):
+        a, b = bytes(range(16)), bytes(16)
+        records = [record(k, fingerprint=a)[0] for k in (5, 1, 3)] + [record(k, fingerprint=b)[0] for k in (4, 2)]
+        for order in (records, records[::-1]):
+            kept, left = one_fingerprint(order)
+            self.assertEqual(sorted(r['key'] for r in kept), [1, 3, 5])
+            self.assertEqual(left, [2, 4])
+        make_job(kept)
+
+    def test_one_fingerprint_tie_goes_to_the_lower_fingerprint(self):
+        kept, left = one_fingerprint([record(1, fingerprint=bytes(range(16)))[0], record(2, fingerprint=bytes(16))[0]])
+        self.assertEqual(([r['key'] for r in kept], left), ([2], [1]))
+
+    def test_one_fingerprint_leaves_a_single_build_whole(self):
+        records = [record(k)[0] for k in (1, 2)]
+        self.assertEqual(one_fingerprint(records), (records, []))
 
     def test_layout_and_fingerprint_disagreement(self):
         first, _ = record(1)

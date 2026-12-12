@@ -167,6 +167,25 @@ def _layout(module: Module) -> tuple[ResourceLayout, ...]:
     return resources
 
 
+def one_fingerprint(records: Iterable[Mapping]) -> tuple[list[Mapping], list[int]]:
+    """Split records by RTCore fingerprint: (the largest group's records, the other groups' keys).
+
+    make_job links one fingerprint only. Super Mario Party Jamboree's add-on ships
+    nine modules of one RTCore build and three ``_sdk20`` modules of another; the
+    game asks only for the nine. Ties go to the lower fingerprint, so the choice
+    does not depend on record order.
+    """
+    groups: dict[bytes, list[Mapping]] = {}
+    for record in records:
+        _require(isinstance(record, Mapping) and all(k in record for k in ('control', 'code')),
+                 'RT record needs key, control and code')
+        fp = _module(_bytes(record['control'], 'control'), _bytes(record['code'], 'code')).fingerprint
+        groups.setdefault(fp, []).append(record)
+    if len(groups) < 2: return [r for g in groups.values() for r in g], []
+    keep = min(groups, key=lambda fp: (-len(groups[fp]), fp))
+    return groups[keep], sorted(_key(r['key']) for fp, g in groups.items() if fp != keep for r in g)
+
+
 def make_job(records: Iterable[Mapping]) -> BuiltJob:
     """Return deterministic code, translator input, IDs and a named resource map.
 

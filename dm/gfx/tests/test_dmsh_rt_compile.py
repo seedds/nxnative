@@ -1,5 +1,7 @@
 """Universal RT build plumbing; synthetic inputs, no shader or native builds."""
 import ast
+import contextlib
+import io
 from collections import Counter
 import hashlib
 import json
@@ -283,7 +285,7 @@ class RtCompile(unittest.TestCase):
         selection = ast.Module(body=tree.body[start:start + 4], type_ignores=[])
         seen = []
         env = lift('plan_rt', build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'},
-                   dmsh_rt_build=SimpleNamespace(make_job=list),
+                   dmsh_rt_build=SimpleNamespace(make_job=list, one_fingerprint=lambda records: (list(records), [])),
                    dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
                    rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
@@ -300,12 +302,26 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(env['plan_rt'](), (None, None))
         self.assertEqual(seen, [])
 
+    def test_another_rtcore_build_is_left_out_unless_requested(self):
+        def env_for(want):
+            return lift('plan_rt', BUILD_RT=True, RT_KEYS={'a', 'b'}, want=want,
+                        rec_of=lambda key: ('rt_archive.bin', key.encode()),
+                        dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: key),
+                        dmsh_rt_build=SimpleNamespace(make_job=list, one_fingerprint=lambda records: (['a'], [0xb])), sys=sys)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(env_for(set())['plan_rt'](), (['a'], None))
+        self.assertIn('[RED] RT library: 1 modules of another RTCore build left out', out.getvalue())
+        self.assertIn('000000000000000b', out.getvalue())
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            env_for({'000000000000000b'})['plan_rt']()
+
     def test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested(self):
         def make_plan_env(*, want, make_job, package_record=lambda key, rec: (key, rec)):
             return lift('plan_rt', BUILD_RT=True, RT_KEYS={'a'}, want=want,
                         rec_of=lambda key: ('rt_other.bin', key.encode()),
                         dmsh_rt_compile=SimpleNamespace(package_record=package_record),
-                        dmsh_rt_build=SimpleNamespace(make_job=make_job), sys=sys)
+                        dmsh_rt_build=SimpleNamespace(make_job=make_job, one_fingerprint=lambda records: (list(records), [])), sys=sys)
         env = make_plan_env(want=set(), make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
         self.assertEqual(env['plan_rt'](), (None, 'unsupported executable entry kind'))
         env = make_plan_env(want={'a'}, make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))

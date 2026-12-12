@@ -514,6 +514,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Team Sonic Racing](010092B0091D0000/README.md) | `010092B0091D0000` | 1.0.3 | 5.6.0 | Sumo Digital's engine, Wwise | NVN | [60 fps target](010092B0091D0000/README.md#frame-rate) |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](0100FE701475A000/README.md) | `0100FE701475A000` | 1.0.9 (Offline) | 13.3.2 | Tribute Games' ParisEngine / MonoGame | NVN | — |
 | [Teenage Mutant Ninja Turtles: Splintered Fate](01005CF01E784000/README.md) | `01005CF01E784000` | 2.1.1 (Offline) | 17.5.0 | Super Evil Megacorp's engine, FMOD | NVN | — |
+| [TetherGeist](0100B05026436000/README.md) | `0100B05026436000` | 1.0.8 (Mac opening verified) | 20.5.19 | GameMaker Studio 2 | OpenGL ES | — |
 | [Tetris Effect: Connected](0100DE501433A000/README.md) | `0100DE501433A000` | 1.0.0 (base) (Offline) | 10.4.0 | Unreal Engine 4.26.2, Wwise | NVN | — |
 | [Tetris Forever](0100FAA020246000/README.md) | `0100FAA020246000` | 1.0.7 (Mac tested) | 21.4.2 | Digital Eclipse's Bakesale Engine, NintendoSDK_movie | NVN | — |
 | [The Adventures of Elliot: The Millennium Tales](0400B6302227E000/README.md) | `0400B6302227E000` | v196608 (Switch 2, Mac opening verified) | 20.5.17 (Ounce) | Unreal Engine 5.6, CRIWARE, NintendoSDK_movie | NVN2 | — |

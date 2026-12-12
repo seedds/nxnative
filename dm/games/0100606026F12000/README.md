@@ -2,7 +2,7 @@
 
 Update 1.0.1 (v65536) over the base game, SDK 20.5.17. Square Enix, Unreal Engine 5.6.1 (`SDK MW+EpicGames+UnrealEngine-5_6_1` in `main`; the desktop renderer, `SF_GLSL_SWITCH` shaders), NVN, CRIWARE sound. Modules `main`, `subsdk0` (the movie module, which `main` imports from) and `sdk`; `sdk` and `subsdk0` are the builds STEINS;GATE RE:BOOT runs ([01008BC024FDE000](../01008BC024FDE000/README.md)). Plays on the iPhone; 60 fps (30 on the Switch) by the host's write of `rhi.SyncInterval`.
 
-Status: brought up on the Mac: the first-boot brightness screen, the title, a new game (Normal difficulty), the opening cutscene, the first field (Battlefield) with its autosave, Continue from that save, and the first two battles, at 60 fps with no red line apart from one moment of the new game's load (see [Open](#open)). Playable on an iPhone.
+Status: brought up on the Mac: the first-boot brightness screen, the title, a new game (Normal difficulty), the opening cutscene, the first field (Battlefield) with its autosave, Continue from that save, and the first two battles, at 60 fps with no red line apart from one moment of the new game's load (see [Open](#open)). Playable on an iPhone. The taller picture of the iPhone Duo's inner screen ([Screen shape](#screen-shape-dm_screen_aspect)): tested on the Mac, docked; play on an iPhone Duo in progress.
 
 ## What it needs
 
@@ -17,6 +17,7 @@ Status: brought up on the Mac: the first-boot brightness screen, the title, a ne
 | `depth_mode zero` | `game.tsv` | the game sets near = 0 (`depth mode near=0` in the log); without the key the NSP script built the app's 668 MB pipeline archive for near = -w, and the host passed over it at every start ([Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree)) |
 | Prewarm seed list, 2,987 lines | [`pso_manifest.tsv`](pso_manifest.tsv.gz) | the pipelines met from the first boot through the opening, the first battles and Continue into Chapter 1, recorded on the Mac (PR #1344); see [Frame rate](#frame-rate) |
 | `pad_layout full` | `game.tsv` | a 3D field whose camera the right stick tilts and turns. It plays docked (1920x1080) |
+| `screen_aspect on`, `screen_aspect_args -ResX=1920 -ResY=%u`, `screen_aspect_step 2`; six gated stubs on v65536 `main`, `CAPABILITIES` `SCREEN_ASPECT` | `game.tsv`, [`patches.py`](patches.py) | a picture of a taller screen's shape under `DM_SCREEN_ASPECT` (the iPhone Duo's inner screen); see [Screen shape](#screen-shape-dm_screen_aspect) |
 
 ## Frame rate
 
@@ -57,6 +58,41 @@ Status: brought up on the Mac: the first-boot brightness screen, the title, a ne
 
 - **Resolved: a `jump table <addr>` assertion on an ordinary byte table near the start of the text** (`main+0x219234`, `adr x18; ldrb w0,[x17,x16]; add x18,x18,x0,lsl #2; br x18`). `func_of` made every site before the first FDE a function of one instruction, so no form saw the `adr` in front of the `br`. The text before the first FDE is now one function, from the end of the data block before it (or the text's start), as a gap between two FDEs already was.
 - **Resolved: the rewrite never finished, the Mac swapped, the rewriter's footprint reached 100 GB.** A stretch without FDEs is one function to `func_of`, and its detailed disassembly costs about 880 bytes an instruction once built (2.6 KB while capstone builds it): 21.6 million instructions. A function longer than 256 KB is now analysed in pieces (`pieces` in `patch_nso.py`), cut only right after a `ret` / `br` / `b` where no conditional branch and no `b` within 64 KB crosses. Counting `b` up to 1 MB left only 21,385 cut points in the 82 MB (tail calls between neighbours) and pieces of up to 6.5 MB; with 64 KB there are 185,228, and no piece is over 256 KB (the two stretches: 28 and 344 pieces). The rewrite then takes 13 minutes at about 2.7 GB resident on a loaded Mac. It came out the same as with `b` counted up to 1 MB (3 and 136 pieces), so the analysis does not depend on where the cuts fall.
+
+## Screen shape (DM_SCREEN_ASPECT)
+
+Under `DM_SCREEN_ASPECT` (*Picture shape*) a v65536 `main` renders a picture of the screen's shape instead of 16:9: 1920 wide, the height of the ratio in steps of 2 rows (`screen_aspect_step 2`): 1920x1344 at 1.43, 1920x1350 at 1.422, the shape `auto` reads off the iPhone Duo's inner screen. The 3D view keeps 16:9's horizontal angle and shows more above and below, the HUD and menus sit at the real edges (Unreal's own anchors), and the movies stay 16:9 in a centred band with black strips. Docked only. Without `DM_SCREEN_ASPECT` (or at `0`) every patched site runs the game's own instructions.
+
+Status: tested on the Mac (headless, docked). On an iPhone Duo, play is in progress: the title and early play look right, with no bars, and the thin lines an earlier phone build showed are gone. Not verified yet: equipment, item, map and shop screens (not reached in the first chapter), later movies and the late game, the outer screen, handheld size, performance and heat on the phone.
+
+### Where the picture size comes from
+
+Offsets are `main` offsets of build `84e182f72ee1da4f477804bd05b54c15` (v65536).
+
+- **Window size globals** `0x77c61a8` (width) / `0x77c61b0` (height), u64 in bss, read through the GOT at `0x7768de0` / `0x7768de8`. Startup (the `nninitStartup` area) stores 1280x720 (`main+0x13408` `mov w8,#0x500`, `main+0x13414` `mov w8,#0x2d0`), then the command line overrides them: `strncmp(arg, "-ResX=", 6)` / `atoi` at `main+0x13568`, `-ResY=` at `main+0x13594`. The display metrics (`main+0x51e968`, `+0x51f040`, `+0x523e90`, `+0x5250f8`) read them, with the docked flag `0x7c91614` (`nn::oe::GetOperationMode() == 1`, written at `main+0x51dc94` and `+0x51ee58`).
+- **The r.SetRes sink** (`FSystemResolution`, `main+0x33a74b0`) parses the cvar into X / Y, stores `GSystemResolution` (`0x8c29440`) and hands the size to the window listeners (vtable `+0x68` at `main+0x33a75e8` → `main+0x5250f0`, which writes the window-size globals). A probe showed 1920x1080 arriving here at frame 5: this, not the `-ResY=` value, sets the rendered size.
+- Not used: the game-side resolution switch `main+0x417735c` (`SetScreenResolution` `main+0x2bf5938` with 1920x1080 docked / 1280x720 handheld), the engine path `main+0x2b9b864..0x2b9b8cc`, and the other 1920x1080 constants (`main+0x14be744`, `+0x32622fc`, `+0x32b2968`, `+0x42d30c8` with the resolution tables `0x64bd858` / `0x64bd978`). Probes showed none of them runs on the way to the picture.
+- The build has no frame-step state page, so the host's usual route (state `+0x48`, the output height) does not reach it. The host adds `screen_aspect_args` to the game arguments instead (`main.c`, when the guest starts) and reports the shape to the present pass without a state page (`loader.c`).
+
+### The stubs ([`patches.py`](patches.py))
+
+Each stub first runs the instruction it replaces and acts only when the window-size globals hold a picture taller than 16:9 (16·H > 9·W). Only the host's `-ResX=` / `-ResY=` put one there; a 16:9 run has 1280x720, then 1920x1080.
+
+1. **r.SetRes sink** (`main+0x33a751c`): the parsed Y becomes X·H/W, so the listeners write the same tall size back and the gate stays on.
+2. **Projection** (`FMinimalViewInfo::CalculateProjectionMatrixGivenViewRectangle`, `main+0x293213c`; sites `+0x293218c`, `+0x29321b4`): `bConstrainAspectRatio` (view `+0x68` bit 0) is ignored and the axis constraint is Maintain X FOV, so the taller frame shows more above and below instead of a letterbox.
+3. **Movies** (CRI Mana in a UMG widget): after `CreateMovieScreen` (`main+0x4383f38`, site `+0x4384004`) adds the widget to the viewport, its anchors become a centred full-width 16:9 band (`SetAnchorsInViewport`, `main+0x257152c`) and world rendering is turned off (the game viewport's `+0x6c` bit 1, as `SetEnableWorldRendering`'s native `main+0x2be5778` does), so the strips are black rather than the scene behind. `RemoveMovieScreen` (`main+0x4384018`, site `+0x4384044`) turns it back on. Without the band the 16:9 movie was stretched 1.244x. The band is computed for 1920x1344; at 1920x1350 it is 0.4 % taller than 16:9.
+4. **Safety net** (`UWorld::BeginPlay`, `main+0x331a660`, site `+0x331a678`): world rendering is turned back on at every world start, for a movie dropped without `RemoveMovieScreen` (level travel, a widget already collected). Not needed on any path seen so far.
+5. `CAPABILITIES` declares `SCREEN_ASPECT` for the build, so the launcher shows the *Picture shape* row: the game has no frame step to declare it through.
+
+### Checked
+
+Mac, Apple silicon, headless (`DM_NVN_SHOT`), `DM_FPS_TARGET=30`, docked, from a fresh save with the New Game route in [Mac routes](#mac-routes); dark rows measured at the top and bottom of each shot (rows whose brightest channel is at most 8):
+
+- **1.43 → 1920x1344:** the log shows `game arguments for the screen shape 1.430: -ResX=1920 -ResY=1344` and a first swap chain of 1920x1344. Title (frame 1400) and the Move/Sprint tutorial (9800): 0 dark rows; the opening movie (2300): a 16:9 band with 132 black rows above and below. No red line.
+- **1.422 → 1920x1350:** the same frames, the same result.
+- **No `DM_SCREEN_ASPECT`:** the game's arguments are unchanged, the swap chain is 1280x720, then 1920x1080, as before the change. No red line.
+- Earlier runs at 1.43 on the same stubs: in-engine cutscenes, portrait dialogue, the field HUD, a battle won and back to the field, the System Menu, Load, Help and the return-to-title confirm, all full height with the HUD at the real edges and no clipping or stretch; a 55-minute soak with no red line and flat memory. Skipping a movie means holding Minus (the prompt's Minus has a hold ring); a skip comes back to the field at full height, with and without the safety net. Plus during a movie opens the System Menu over it; loading a save from there reaches the field at full height, with and without the safety net.
+- The host change on another game: `regress.py check --quick` on Breath of the Wild (no `DM_SCREEN_ASPECT`), the state-page commit against its parent: no new failing shader, no new red line, the 50 s screenshot the same, the 65 s one the same fade at a later moment.
 
 ## Mac routes
 

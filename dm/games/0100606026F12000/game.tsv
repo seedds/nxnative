@@ -54,6 +54,13 @@ sys_resource	0x1400000
 # ---- Input ----
 # A 3D field whose camera the right stick tilts and turns: the 3D pad layout. It plays docked (1920x1080)
 pad_layout	full
+# ---- Screen shape ----
+# Under DM_SCREEN_ASPECT the host adds Unreal's -ResX= / -ResY= (read at main+0x13568 / +0x13594 into the window-size globals 0x77c61a8 / 0x77c61b0), which the gated
+# stubs in patches.py follow (README.md, Screen shape). The width stays 1920 and the height follows the ratio in steps of 2 rows (1.43 → 1344, 1.422, the iPhone Duo's
+# inner screen under auto → 1350), since the game takes any height. Without DM_SCREEN_ASPECT nothing is added
+screen_aspect	on
+screen_aspect_args	-ResX=1920 -ResY=%u
+screen_aspect_step	2
 
 # ---- NVN ----
 # ---- Shader split ----

@@ -281,8 +281,8 @@ class Progress:
         head, frac, count, note, times = self._fields(st)
         head = f'{self.SPIN[int(time.time() * 8) % len(self.SPIN)]} {head}'
         pct = f'{frac * 100:.0f}%' if frac is not None else ''
-        for note in (note, ''):   # a narrow console loses the note first, then the bar
-            rest = '  '.join(x for x in (' · '.join(x for x in (count, note) if x), times) if x)
+        for tail in (note, ''):   # a narrow console loses the note first, then the bar
+            rest = '  '.join(x for x in (' · '.join(x for x in (count, tail) if x), times) if x)
             barw = min(20, width - len(f'{head}  {pct:>4}  {rest}') - 3)   # the bar takes what the console's width leaves, up to 20 cells; none below 8
             if frac is None or barw >= 8: break
         if frac is not None and barw >= 8:

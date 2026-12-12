@@ -34,6 +34,8 @@ The work folder is `<NSP folder>/010019A01E2F2000-work`: `host.sh` copies the wo
 
 ## Found on this game
 
+- **Opening curtains flickered on M1 (macOS 26.6.1).** Depth snapshots showed missing coverage immediately after the alpha-tested prepass, before the equal-depth colour draw. Selecting the same varying by constant subscripts restored coverage across all three meshes. See [dynamic varying reads](../../../docs/reference/shaders.md#dynamic-varying-reads-can-leave-a-depth-prepass-empty). Gameplay validation with the translated libraries also showed stable pink flowers in the forest. The flower draws were not traced independently.
+
 - Stationary Scan Visor targeting could jump between scannable objects when their stencil tags were lost in [packed D24S8 texture-to-buffer copies](../../../docs/reference/rendering.md#packed-d24s8-texture-to-buffer-copies). Gameplay on a patched pinned host confirmed the observed jumping stopped. The upstream port was checked with the standalone Metal regression.
 
 General tool changes first needed here; each applies to every game:

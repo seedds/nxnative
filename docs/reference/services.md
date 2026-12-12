@@ -60,9 +60,41 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `[RED] sf: the game connects to service hidbus itself, which the host does not serve`, then `CRASH sig=11 addr=0` at `subsdk0+0x53c46c` before the menu.
 - **Cause:** SDK 20.5.21's `nn::hidbus::detail::GetBusHandle` invokes a method on the null service proxy after the missing `hidbus` connection. With a service present, command 1 returns a flag and a bus handle. The SDK stores the handle only when the flag is set. [libnx client](https://github.com/switchbrew/libnx/blob/master/nx/source/services/hidbus.c#L187-L209)
-- **Fix:** The host exposes no bus accessories. `hle_hid.c` answers the public `nn::hidbus::GetBusHandle` with `false` and leaves the output untouched. This is shared by all callers of the SDK symbol. The NES app polls every frame, so the hook avoids opening a transient HIPC session on each query.
+- **Fix:** `hle_hid.c` answers the public `nn::hidbus::GetBusHandle` through the front end's accessory backend. Without an attached supported accessory it returns `false` and leaves the output untouched. This is shared by all callers of the SDK symbol. The NES app polls every frame, so the hook avoids opening a transient HIPC session on each query. The Mac's physical Ring-Con backend is described below.
 - **Check:** `t_hid` checks the return value and unchanged output. The Mac playtest reaches the catalogue and runs Ikari Warriors with the hook active.
 - **Found on:** [Nintendo Entertainment System – Nintendo Classics](../../dm/games/0100D870045B6000/README.md) (`0100D870045B6000`, 9.1.0), with the SDK loaded as both `subsdk0` and `sdk`.
+
+### Physical Ring-Con over the original right Joy-Con
+
+- **Symptom:** Ring Fit cannot obtain an external bus handle or read its Ring-Con; after enabling the accessory, the right Joy-Con's gyro also reads hundreds or thousands of degrees per second while stationary.
+- **Cause:** The host previously exposed no accessory backend. Ring-Con sampling occupies the third IMU sample of report `0x30`, and IMU mode 3 does not have the raw gyro layout consumed by the normal decoder.
+- **Fix:** `hle_hidbus.c` supplies the public SDK bus operations through `hidbus_device.h`. The Mac backend uses the original Joy-Con's existing HID manager and serialized output queue. It probes the accessory, reads real firmware/calibration replies and keeps a history of real force samples; a missing/stale sample is not invented. The accessory initialization transitions IMU modes 3, 2, 1, and only the first two IMU frames are decoded while it is enabled. Exit attempts to restore normal polling; repeated polling failures during one exit remain under investigation. Initialization does not write stored calibration, flash or firmware. The game can forward accessory commands, whose effects need separate review.
+- **Check:** `t_hidbus` checks the SDK return ABI, bounded replies/history and untouched output on failure. `t_jc1` checks that external data cannot be decoded as the third IMU sample. Physical reads and guest probes confirm decoded force and sampling numbers, firmware/calibration responses, and near-zero gyro at rest. In-game calibration, exercise and reconnect testing remain open; this is not yet a completed hardware validation.
+- **Found on:** [Ring Fit Adventure](../../dm/games/01002FF008C24000/README.md), 1.2.0, SDK 9.3, on macOS with original Joy-Cons and a physical Ring-Con.
+
+### Re-enabling a disabled Ring-Con
+
+- **Symptom:** Ring Fit returns to its installation guide and reports a disconnected Ring-Con. One successful `EnableExternalDevice(false)` is followed by repeated failed enable requests without a Bluetooth removal event.
+- **Cause:** `dm_bus_enable(false)` cleared `detected`, while `ring_find` required that flag to resolve an existing SDK bus handle. Disabling also suspended the MCU, but the old enable path only restored the IMU and format, without waking the MCU or reselecting external-device mode. Firmware checks and IR transitions made the distinction between a physical connection, attachment detection and MCU readiness necessary.
+- **Fix:** a bus token lives until the physical Joy-Con connection is removed. `ready` separately tracks the MCU external-device state. Re-enabling a suspended or failed device reinitializes its MCU and checks actual Ring-Con attachment before setting the format. Disable invalidates polling history but retains the handle. IR ownership and restoration use the same preparation path and retain handles across a disabled restore.
+- **Check:** the real controller reproduced failure on the first disable/re-enable cycle before the fix and completed three cycles on the same token afterward. Two further physical cycles re-enabled the Ring-Con during IR capture and after IR stopped; both restored force samples. `t_ringcon_mac` exercises the production state machine with a simulated command channel, including command failure/recovery, accessory removal/reattachment, IR ownership and stale tokens after controller reconnection; it passes normally and under ASan/UBSan. In-game completion of the measurement flow remains pending.
+- **Found on:** [Ring Fit Adventure 1.2.0](../../dm/games/01002FF008C24000/README.md).
+
+### Dual assignment on the other half of a split Joy-Con pair
+
+- **Symptom:** Ring Fit stays in the animated gym with no setup instructions while calling `DisconnectNpad(1)` every frame.
+- **Cause:** After splitting a pair, the source npad reported single assignment but the virtual target still reported the default dual assignment while exposing a single Joy-Con style. The game wants the right half single on npad 0 and the left half in dual assignment on npad 1. Seeing assignment already dual, it never changed the target; its controller check then rejected the JoyLeft style (`main+0xfd6f4` on build `b0a94a27a8ea158cf81fc9b83e9366e6`).
+- **Fix:** Both halves begin in single assignment. Setting dual assignment on the virtual target keeps its own half there as a JoyDual with only that side attached. Button, stick, connection, sensor and vibration routing use that side mask and never borrow the other npad's half. A new split clears the old target's assignment. Changing the retained side also signals the new styles.
+- **Check:** `t_hid` exercises assignment queries, left-only JoyDual input/attributes, isolation of its absent sensor and motor, and repeated split/merge transitions, including ASan/UBSan. On hardware the repeated disconnect path ends and the Chinese Suit-Up Guide appears; subsequent physical calibration is still pending.
+- **Found on:** [Ring Fit Adventure](../../dm/games/01002FF008C24000/README.md), 1.2.0.
+
+### A split Joy-Con's rest query used the physical player slot
+
+- **Symptom:** A moving left-leg Joy-Con returns nonzero gyro samples from `GetSixAxisSensorStates`, but `IsSixAxisSensorAtRest` always returns true. Ring Fit's hardware tester reported delayed running response; the effect of this incorrect flag on that delay has not been isolated.
+- **Cause:** The rest query used `player_of(npad)` and the merged motion stream. The virtual target of a split pair has no physical player slot, so its lookup failed and returned the no-motion fallback. The state query already resolved the handle to the original pad and the selected Joy-Con side.
+- **Fix:** The rest query uses `npad_resolve` and `six_stream`, as the state query does. A side that is absent or stale still reports rest, without borrowing the other side's sensor. Keyboard shaking remains available on the nonsplit player-one path.
+- **Check:** `t_split_joy_rest` reproduces the moving-leg failure before the fix, checks both directions of side isolation and stale samples, and passes after it. All 677 `t_hid` checks pass normally and under ASan/UBSan. This validates sensor routing, not an end-to-end motion-to-screen latency measurement.
+- **Found on:** [Ring Fit Adventure](../../dm/games/01002FF008C24000/README.md#running-response-investigation), 1.2.0, with the right Joy-Con single on npad 0 and the left-only JoyDual on npad 1.
 
 ### Mission events through `mnpp:app`
 
@@ -1210,8 +1242,18 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** undefined `irsensor` imports found from the import list ([Listing a game's unhooked imports before they are met](#listing-a-games-unhooked-imports-before-they-are-met)).
 - **Cause:** Bezel Engine's input layer makes one (an IR camera) per controller and asks its status (`main+0x497f84`).
-- **Fix:** the IR camera (`irsensor`) answers every camera unconnected, and processors cannot run.
+- **Fix:** cameras without a physical backend answer unconnected. The original right Joy-Con on macOS now supports the [pulse/Tera path](#original-joy-con-ir-pulse-records); other processors remain unsupported.
 - **Found on:** [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md) (SDK 11.4.3, NintendoWare Bezel Engine).
+
+### Original Joy-Con IR pulse records
+
+- **Symptom:** Ring Fit's post-exercise thumb measurement cannot start: camera status is unconnected and `RunHandAnalysis` fails even with the right Joy-Con connected.
+- **Cause:** the public SDK hooks had no physical IR transport. Discovering a controller alone is insufficient: `GetTeraPluginProcessorStates` must provide the raw 300-byte records consumed by the game's pulse decoder. IR and the external Ring-Con bus also share the controller's MCU.
+- **Fix:** `hle_irsensor.c` resolves a camera through the current npad's right half. `pad_ir_mac.h` reads the actual MCU version, switches to report `0x31`, selects IR mode `0x0d` for hand-analysis mode 1 and acknowledges the controller's Tera records on the existing serial output queue. `irsensor_device.h` preserves the payload, drops repeated sequence numbers and exposes up to five fresh records, newest first, filtered by minimum sampling number and prefix. Missing/stale data produces no records. The game's decoder still computes heart rate.
+- **MCU ownership:** a single transaction lock covers Ring-Con and IR changes. IR suspends external polling and invalidates old force samples; stopping IR restores ordinary reports and the requested Ring-Con IMU/configuration/polling state. Report `0x31` retains buttons, sticks and all three ordinary IMU samples. Disconnect clears the physical token, and exit resets the runtime filter and report mode. Only runtime commands are sent by the IR backend.
+- **Evidence and limits:** a standalone physical capture and two production-backend start/stop cycles received real records; both cycles restored live Ring-Con samples. `t_irsensor` covers malformed packets, payload preservation, sequence rollover, stale history, output bounds, filters, firmware comparison and SDK failure writes. `t_hid` checks camera routing through split/rejoined pairs. An in-game heart-rate result is still pending. Only hand-analysis mode 1's raw Tera path is implemented; other processors, direct `irs` shared-memory clients, iOS and Joy-Con 2 are not connected to this backend. Nonzero ambient-noise counts are conservatively classified high because the firmware's thresholds have not been mapped; tested packets report zero noise.
+- **Protocol references:** [Yamakaky/joy pulse-rate setup](https://github.com/Yamakaky/joy/blob/master/crates/joycon/src/hid.rs), [MCU packet definitions](https://github.com/Yamakaky/joy/blob/master/crates/joycon-sys/src/mcu/ir.rs), [libnx IR state interface](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/services/irs.h).
+- **Found on:** [Ring Fit Adventure 1.2.0](../../dm/games/01002FF008C24000/README.md).
 
 ### Direct `irs` connection and status memory
 

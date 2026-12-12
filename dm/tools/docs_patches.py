@@ -96,6 +96,8 @@ DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
     ('mem_alias_align', '', {'what': "guest alias base alignment", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
+    ('mem_39bit', 'on', {'what': 'guest block kept below 2^39 on the Mac', 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the game's own code keeps tags at bit 39 and above of its pointers; per game because the room below 2^39 on macOS 27 cannot hold the console's 64 GB alias region other games lay out for"}),
     ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
     ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),

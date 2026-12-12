@@ -42,6 +42,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
+| `build` → `game` | render thread minimum frame time 0.022 s → 0.008 s (a 45 fps limit beside sys_maxfps) | frame rate | gap | checked: 1.8.0 (v524288) main on the Mac, 2026-12-12: with sys_maxfps raised to 60 by a local config overlay the first level held 60 fps (frame p50 16.67 ms); the stock configs keep 30 fps | 1 | [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md) | the engine's own render-thread limiter constant, set in a constructor; a function-matched rule could carry it over the game's updates |
 | `build` → `game` | task ring push and pop barriers | race | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | a data race in the game's own task ring |
 | `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
@@ -78,6 +79,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Crysis Remastered](#crysis-remastered) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
@@ -368,6 +370,16 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.1a startup, tick callback and timing getter verified by disassembly: Catherine 60 fps startup and simulation. GFD already accepts 60 at startup, but the title also selects its own fixed steps. Both sites must match together; no SDK or host setting selects the title’s timing mode.
 
 - **function-matched** (`main` of builds without CUTS): Catherine 60 fps startup and simulation: 2 functions, 2 cuts
+
+### Crysis Remastered
+
+[Crysis Remastered](../../dm/games/0100E66010ADE000/README.md), `0100E66010ADE000`, [patches.py](../../dm/games/0100E66010ADE000/patches.py).
+
+- **`build` → `game`**, frame rate, gap, checked: 1.8.0 (v524288) main on the Mac, 2026-12-12: with sys_maxfps raised to 60 by a local config overlay the first level held 60 fps (frame p50 16.67 ms); the stock configs keep 30 fps: render thread minimum frame time 0.022 s → 0.008 s (a 45 fps limit beside sys_maxfps). The engine's own render-thread limiter constant, set in a constructor; a function-matched rule could carry it over the game's updates
+
+- **1.8.0 `main`** `45ce2b66…` ([patches.py:7](../../dm/games/0100E66010ADE000/patches.py#L7))
+  - cut `+0x2847f48`: render thread minimum frame time 0.022 s → 0.008 s (mov w8, low half)
+  - cut `+0x2847f4c`: render thread minimum frame time 0.022 s → 0.008 s (movk w8, high half)
 
 ### Cyberpunk 2077
 
@@ -1306,6 +1318,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `launch_param hex:2d726567696f6e206a70202d6c616e206a70202d73656c66726567696f6e204a50202d7265736f6c7574696f6e2030202d75707363616c652030202d6c61756e63686572706174682030` | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](../../dm/games/0100C6F01C4F8001/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |
 | `launch_param lang8 f32:0.5 f32:1` | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |
 | `launch_param lang8 f32:1.12 f32:2.24` | [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |
+| `mem_39bit on` | [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md) | `game`, at goal | the game's own code keeps tags at bit 39 and above of its pointers; per game because the room below 2^39 on macOS 27 cannot hold the console's 64 GB alias region other games lay out for |
 | `mem_alias_align 0x100000000` | [Spelunky 2](../../dm/games/01007EC013ABC000/README.md) | `game`, at goal | the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch |
 | `present_snap on` | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game` → `host`, gap | a setting the game was tested with: a default for every game after `regress.py check` on the games |
 | `programs 1=010049900F546001 2=010049900F546002` | [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |

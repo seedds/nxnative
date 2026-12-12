@@ -1,0 +1,31 @@
+# Crysis Remastered 1.8.0, Saber Interactive's CryEngine port, Nintendo SDK 10.8.0, FMOD.
+title_id	0100E66010ADE000
+program_id	0100E66010ADE000
+name	Crysis Remastered
+ipa	CrysisRemastered.ipa
+app_category	public.app-category.games
+
+build	v524288	1.8.0	main=45ce2b6625a3577162a1015d9f358ab6	sdk=2f08862a30911f87a13b11f7dd0f509d
+package	v524288
+shader_versions	v524288
+
+# main imports only from sdk.
+modules	main sdk
+romfs_marker	gamec1c/objectslb.pak
+zip_store	.cry:.pak:.metallib
+
+# The NPDM declares 16 MB of system resource and main sets a heap. The Mac heap check (2026-12-12) measured a 2.60 GB heap request, which the
+# 2.625 GB heap region left by a 1.875 GB alias region holds. In its first 15 s in nnMain the game's regions reached alias +0.69 GB; what it
+# takes later in play was not measured.
+mem_reserve	0x140000000
+mem_alias	0x78000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The engine keeps pointers in 39 bits (pointer & 0x7fffffffff, four masks in main), so the Mac keeps the guest block below 2^39.
+mem_39bit	on
+
+shader_groups	/gamec1c/=gamec1c /engine/=engine /patch/=patch
+shader_note	Crysis Remastered shaders
+# The game calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero

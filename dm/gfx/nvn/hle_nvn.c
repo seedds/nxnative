@@ -2559,7 +2559,11 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
             follow = 0;
             if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
         } else if (mtl_link_active()) {   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
-            uint64_t lt = period ? 2 * period : 33333333ull;
+            // The fallback is for a link that has gone silent, not for one callback the system moved: in a window on a ProMotion screen the next callback comes 17-29 ms after the
+            // previous one (three refreshes of a 120 Hz link at the most). Two present periods are 33.3 ms for a 60 Hz game and 16.7 ms at 120 fps, and a wait that gave up there
+            // released its frame on the fallback clock with the tick count a tick behind: the next acquire returned at once, as after a late frame, and a second frame stood in the
+            // present queue until a drain (docs/reference/frame-rate.md, "A callback the system moved was taken for a silent link at 120 fps"). Never less than two 60 Hz periods
+            uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);
             if (!link_ready(o)) *waited = 1;
             if (timeout_ns < lt) {
                 if (!link_wait(o, timeout_ns)) return 0;

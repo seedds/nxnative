@@ -224,6 +224,12 @@ def screen_shape(ctx):
     hook(0x28615c, 0x2d450921, canvas(1, 2), 'menu scissor canvas height', save=True)
     hook(0x1120be8, 0x2d450101, canvas(1, 0), 'projected menu texture height', save=True)
 
+    # Dialogs blur a snapshot of the previous screen. C_Capture_00 reads
+    # its own size before the mask code below. A 1080-row snapshot crops
+    # the taller scene and compounds the zoom on each nested dialog.
+    # Only extend full-canvas snapshots, leaving partial captures alone.
+    hook(0x6c23f4, 0x2d4a240a, canvas(10, 9), 'full-screen capture height', save=True)
+
     # A scrolling mask first copies the background under it. Size the
     # offscreen target and project its source rectangle in the same units,
     # or the mask repeats adjacent text (notably in the Continue list).

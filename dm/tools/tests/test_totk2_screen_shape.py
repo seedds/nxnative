@@ -45,7 +45,7 @@ class Shape(unittest.TestCase):
         words, starts, guards, caps = assemble()
         self.assertEqual(caps, {'SCREEN_ASPECT'})
         self.assertEqual(guards.keys(), starts.keys())
-        self.assertEqual(len(starts), 17)
+        self.assertEqual(len(starts), 18)
         for site, entry in starts.items():
             self.assertEqual(struct.pack('<I', words[(entry - BASE) // 4]).hex(), guards[site])
 
@@ -61,6 +61,8 @@ class Shape(unittest.TestCase):
                     'stp x19,x20,[sp,#-32]!', 'stp x21,x30,[sp,#16]', 'str d8,[sp,#-16]!',
                     'mov x19,x0', 'mov x20,x0', 'mov x21,#1', 'fmov s1,#0.5',
                     'ldp q5,q4,[x0,#0x80]', 'mov x11,#1920', 'mov x9,#2560']
+            if site == 0x6c23f4:
+                asm += ['stp d9,d10,[sp,#-16]!']
             if site == 0x610480:
                 asm += ['mov x9,x0', 'mov x8,#0']
             if site in (0x8c96d0, 0x1120be8, 0x6c2b80):
@@ -86,6 +88,8 @@ class Shape(unittest.TestCase):
                     asm.append(f'.long {w}')
             if site == 0x8c96d0:
                 asm += ['str x0,[x19,#0x30]']
+            if site == 0x6c23f4:
+                asm += ['fmov s0,s9', 'str s10,[x19,#0x38]', 'ldp d9,d10,[sp],#16']
             if site == 0x28615c:
                 asm += ['fmov s0,s2']
             if site in (0x6c2440, 0x6c2ddc):
@@ -163,6 +167,14 @@ class Shape(unittest.TestCase):
                     self.assertEqual(call(site), h if (width, rows) == (1920, 1080) else rows)
                     self.assertEqual(read(0x2c), rows)
                     self.assertEqual(read(0x18, 'Q'), 1920)
+            # Opening another dialog must neither crop the first nor change
+            # the authored capture pane. Smaller masks keep their own sizes.
+            for width, rows in ((1920, 1080), (1920, 1200), (1280, 1080), (720, 450), (780, 60)):
+                struct.pack_into('<ff', buf, 0x50, width, rows)
+                for _ in range(2):
+                    self.assertEqual(call(0x6c23f4), h if (width, rows) == (1920, 1080) else rows)
+                    self.assertEqual(read(0x38), width)
+                    self.assertEqual(struct.unpack_from('<ff', buf, 0x50), (width, rows))
             for width in (960, 400):
                 struct.pack_into('<f', buf, 0x24, 1/540)
                 for _ in range(2):

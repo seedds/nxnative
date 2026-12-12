@@ -7,6 +7,8 @@
 int front_display_pixels(int *w, int *h);
 int nvn_vrr_available(void);
 void nvn_vrr_set(int fps);
+static int g_ticks_120;
+void nvn_layer_interval_120(int ticks) { g_ticks_120 = ticks; }
 #include "../../gfx/hle_vi.c"
 #include <assert.h>
 
@@ -226,10 +228,19 @@ int main(void) {
     g_vrr_avail = 0; g_vrr_rate = -1;
     assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 0);
     assert(h_vi_ExtSwap(NULL, 1, 50) == RES_OK && g_vrr_rate == 0);   // unavailable: cleared/ignored
+    assert(h_vi_ExtSwap(NULL, 4, 120) == RES_OK && g_ticks_120 == 4 && !g_vrr_rate);
+    assert(h_vi_SetVrr(display, 0) == RES_OK && g_ticks_120 == 4);
+    assert(h_vi_ExtSwap(NULL, 3, 120) == RES_OK && !g_ticks_120);
+    assert(h_vi_ExtSwap(NULL, 2, 120) == RES_OK && g_ticks_120 == 2);
+    assert(h_vi_ExtSwapClear(NULL) == RES_OK && !g_ticks_120);
+    assert(h_vi_ExtSwap(NULL, 4, 120) == RES_OK && g_ticks_120 == 4);
+    h_vi_DestroyLayer(NULL);
+    assert(!g_ticks_120);
     g_vrr_avail = 1;
     assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 1);
     assert(h_vi_VrrSupported(NULL, display) == RES_OK);
-    assert(h_vi_ExtSwap(NULL, 1, 52) == RES_OK && g_vrr_rate == 52);
+    assert(h_vi_ExtSwap(NULL, 4, 120) == RES_OK && g_ticks_120 == 4 && !g_vrr_rate);
+    assert(h_vi_ExtSwap(NULL, 1, 52) == RES_OK && g_vrr_rate == 52 && !g_ticks_120);
     assert(h_vi_ExtSwap(NULL, 2, 52) == RES_OK && g_vrr_rate == 0);   // unknown first argument
     assert(h_vi_ExtSwap(NULL, 1, 0) == RES_OK && g_vrr_rate == 0);    // out-of-range rate
     assert(h_vi_ExtSwap(NULL, 1, 121) == RES_OK && g_vrr_rate == 0);  // above 120

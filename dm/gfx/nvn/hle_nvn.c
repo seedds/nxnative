@@ -3428,7 +3428,22 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+// Some Switch 2 games count the NVN interval in 120 Hz ticks and give VI the same numerator.
+// Translate only a matching pair at the 60 Hz pacer. GetPresentInterval still returns the game's own value.
+static _Atomic int g_layer_ticks_120;
+void nvn_layer_interval_120(int ticks) {
+    int was = atomic_exchange(&g_layer_ticks_120, ticks);
+    if (ticks && was != ticks) {
+        static _Atomic uint64_t changes;
+        if (itv_log(++changes)) LOG("[nvn] VI layer interval %d/120 s: %d ticks at 60 Hz for matching NVN intervals", ticks, ticks / 2);
+    }
+}
+static int game_interval(const win_t *o) {
+    int n = o->interval;
+    if (g_hz == 60 && n > 1 && n == atomic_load_explicit(&g_layer_ticks_120, memory_order_relaxed)) return n / 2;
+    return n > 0 ? n : 1;
+}
+static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : game_interval(o); }   // vsyncs per frame that presentation follows
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the
@@ -3489,7 +3504,7 @@ static uint64_t present_period(const win_t *o) {
         if (was != 1) { atomic_store(&g_game_itv, 1); atomic_store(&g_itv2_since, 0); }   // VRR: the interval the game left set does not count (no 30 Hz link)
         return 1000000000ull / (uint64_t)v;
     }
-    int want = o->interval > 0 ? o->interval : 1;
+    int want = game_interval(o);
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20

@@ -192,7 +192,11 @@ HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default disp
     if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", k_buf_max_res[r][0], k_buf_max_res[r][1], fixed ? " (DM_DISPLAY_RES)" : "");
     return 1;
 }
-HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }
+// The host models a single VI layer. A fixed extended interval belongs to that layer, independently of VRR.
+#ifndef DM_TEST_VI_FRONT
+__attribute__((weak)) void nvn_layer_interval_120(int ticks) { (void)ticks; }   // builds without NVN
+#endif
+HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; nvn_layer_interval_120(0); }
 HLE_FORCE("_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE", "close display; host static object", void, h_vi_CloseDisp, void *disp) { (void)disp; }
 HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi service", void, h_vi_Fini, void) {}
 
@@ -230,7 +234,7 @@ HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR:
     if (atomic_exchange(&was, v) != v) LOG("vi::QueryDisplayVrrSupported: %s", v ? "yes (DM_VRR)" : "no (fixed refresh rate)");
     if (on) *on = (uint8_t)v;
     return RES_OK; }
-HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: off clears the extended swap interval rate", Result, h_vi_SetVrr, void *disp, unsigned on) {
+HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: off clears the variable rate", Result, h_vi_SetVrr, void *disp, unsigned on) {
     (void)disp; if (!(on & 0xff)) nvn_vrr_set(0);
     return RES_OK; }
 // The largest display buffer (vi2 through the SDK, sdk+0x5e10c0, which the host does not serve: Result 0x272 and the output left as the game set it). BufferMaxResolution is
@@ -256,17 +260,19 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
     return RES_OK;
 }
 // The extended swap interval asks for a presentation rate between whole vsync intervals (VRR). Donkey Kong Bananza passes (1, fps) for 40 to 60 fps (main+0x2049a8, main+0x2038d0).
-// When VRR is supported that rate paces presentation (hle_nvn.c); otherwise, or with another first argument, NVN's swap interval stays in effect.
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces presentation while VRR is enabled", Result, h_vi_ExtSwap,
+// FF7 Remake Intergrade pairs NVN interval N with (N, 120), then disables VRR at N = 4. Even N spans whole 60 Hz ticks on a fixed display.
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: fixed 120 Hz fractions or a VRR rate", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
     (void)layer;
     int avail = nvn_vrr_available(), use = avail && a == 1 && b > 0 && b <= 120;
+    int fixed = b == 120 && a > 0 && !(a & 1);
+    nvn_layer_interval_120(fixed ? a : 0);
     static atomic_int once;
-    if (!use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    if (!fixed && !use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
     nvn_vrr_set(use ? b : 0);
     return RES_OK; }
 HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
-    (void)layer; nvn_vrr_set(0); return RES_OK; }
+    (void)layer; nvn_layer_interval_120(0); nvn_vrr_set(0); return RES_OK; }
 // With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
 // the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
 // Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are

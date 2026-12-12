@@ -399,6 +399,23 @@ int main(void) {
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
+    // Fixed 120 Hz VI fractions share the NVN numerator. The display link and period must agree.
+    { win_t w={.interval=4};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      EXPECT("ordinary interval 4",66666666,present_period(&w));
+      nvn_layer_interval_120(4);
+      EXPECT("4/120: read back the guest interval",4,window_interval(&w));
+      EXPECT("4/120: two link ticks",2,present_itv(&w));
+      EXPECT("4/120: 30 fps",33333333,present_period(&w));
+      EXPECT("4/120: link tracks two ticks",2,atomic_load(&g_game_itv));
+      w.interval=2;
+      EXPECT("different NVN numerator: ordinary interval",33333333,present_period(&w));
+      nvn_layer_interval_120(2);
+      EXPECT("2/120: 60 fps",16666666,present_period(&w));
+      EXPECT("2/120: no 30 Hz link",0,atomic_load(&g_itv2_since));
+      nvn_layer_interval_120(0);
+      EXPECT("clear: ordinary interval restored",33333333,present_period(&w));
+      unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
+    }
     // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
     // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
     // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.

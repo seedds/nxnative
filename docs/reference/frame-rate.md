@@ -643,6 +643,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `t_vi_history` (`QueryDisplayVrrSupported`, `SetDisplayVrrCapability`, `SetLayerExtendedSwapInterval`, `ClearLayerExtendedSwapInterval`), `t_nvn` (`DM_VRR` modes, true VRR + >= 120 Hz gating, `DM_PRESENT_LINK=1` refusal, `present_period` / `present_itv` / `present_unpaced` / `nvn_game_fps` / `link_target_hz` / `pres_expect_ms`, screen capability loss, and precedence of frame step, engine cap and elapsed-time pacing), and `t_present_rescue` (`game_vrr`: windowed 120 Hz link promotion without touching `g_dm_present_link` or `front_screen_match`, zero mode switches across 60 / VRR / 30 on fullscreen ProMotion).
 - **Open:** matched by-scene A/B benchmark on current `main` (against the GPU clock keeper and current translation speed), measured game speed at 40–58 fps over identical scripted inputs, behavior on other Switch 2 titles (e.g. Cyberpunk 2077), external VRR displays, and iOS.
 
+### Fixed swap intervals counted at 120 Hz
+
+- **Symptom:** The game holds at 15 fps on the Mac with a 60 Hz present tick, NVN interval 4 and GPU work well under 33 ms.
+- **Cause:** The game pairs NVN interval N with `vi::SetLayerExtendedSwapInterval(layer, N, 120)`. VI treated every extended interval as a VRR request. With VRR off the host paced four 60 Hz ticks instead of four 120 Hz ticks.
+- **Fix:** Keep the fixed layer request independently of the variable rate. When the numerator matches the NVN interval and represents whole 60 Hz ticks, convert it for the pacer and display link. Keep the original NVN interval for readback. Clear the fixed request on replacement, explicit clear or layer destruction. The tests in `t_vi_history` and `t_nvn` cover the state changes, ordinary and mismatched intervals, and the periods for 4/120 and 2/120.
+- **Found on:** FINAL FANTASY VII REMAKE INTERGRADE 1.0.1 on Switch 2, with a 4/120 second interval.
+
 ### One frame per tick of a 120 Hz display link
 
 - **Symptom:** with `present_interval display`, `DM_PRESENT_HZ=120` and `DM_PRESENT_LINK=2` (a 120 Hz display link) a game stays at 60 fps although its frame takes 8 ms; the display link logs about two ticks per present. With a requested 90 Hz, truncating the tick conversion instead allows 120 fps (reproduced through the real acquire with simulated link ticks).

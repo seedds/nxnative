@@ -76,6 +76,20 @@ static void child_normal_quit(const char *path, const char *dir) {
     exit(0);
 }
 
+// The lines a session writes between start and end: the first frame once, each commit, each commit's copy (DM_SAVE_SNAPSHOTS)
+static void child_frame_commit_snapshot(const char *path, const char *dir) {
+    (void)dir;
+    setenv("DM_EVENTS", path, 1);
+    dm_session_events_init(NULL, "010015100B514000", 1);
+    dm_session_events_start();
+    dm_session_events_frame();
+    dm_session_events_frame();   // a second frame must be ignored
+    dm_session_events_commit(0, 1);
+    dm_session_events_snapshot(0, 1, "0123456789abcdef0123456789abcdef", "1-1");
+    dm_session_events_commit(1, 2);
+    exit(0);
+}
+
 // 3. Exit before start (e.g., cancelled settings window) writes nothing.
 static void child_cancel_before_start(const char *path, const char *dir) {
     (void)dir;
@@ -205,6 +219,15 @@ int main(void) {
     CHECK(strstr(buf, "\"schema\":1,\"ev\":\"start\"") != NULL, "start schema/ev present");
     CHECK(strstr(buf, "\"title_id\":\"010015100B514000\",\"version\":null,\"commit\":null,\"chain\":null}") != NULL, "start metadata fields exact: %s", buf);
     CHECK(strstr(buf, "\"ev\":\"end\"") != NULL && strstr(buf, "\"outcome\":\"quit\"}") != NULL, "quit end present");
+
+    // 2b. frame, commit and snapshot lines
+    snprintf(path, sizeof path, "%s/lines.jsonl", dir);
+    run_child(child_frame_commit_snapshot, path, dir, &ec, &sig);
+    read_file_all(path, buf, sizeof buf);
+    CHECK(ec == 0 && count_lines(buf) == 6, "start, one frame, two commits, a snapshot and the quit end: 6 lines, got %d:\n%s", count_lines(buf), buf);
+    CHECK(strstr(buf, "\"ev\":\"frame\",\"t\":") != NULL, "frame line present: %s", buf);
+    CHECK(strstr(buf, "\"ev\":\"commit\"") && strstr(buf, ",\"user\":1,\"n\":1}") && strstr(buf, ",\"user\":2,\"n\":2}"), "commit lines carry user (1-based) and n: %s", buf);
+    CHECK(strstr(buf, ",\"user\":1,\"n\":1,\"hash\":\"0123456789abcdef0123456789abcdef\",\"dir\":\"1-1\"}") != NULL, "snapshot line carries user, n, hash and dir: %s", buf);
 
     // 3. Cancel before start
     snprintf(path, sizeof path, "%s/cancel.jsonl", dir);

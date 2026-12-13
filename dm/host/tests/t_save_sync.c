@@ -136,6 +136,12 @@ static void *snap_writer_thread(void *arg) {
     return NULL;
 }
 
+// DM_SAVE_SNAPSHOTS (test 25): the snapshot lines the host would write to DM_EVENTS, one per line in <DM_SAVE_SNAPSHOTS>.lines
+void dm_session_events_snapshot(int user, int n, const char *hash, const char *name) {
+    char p[1300]; snprintf(p, sizeof p, "%s.lines", getenv("DM_SAVE_SNAPSHOTS"));
+    FILE *f = fopen(p, "a");
+    if (f) { fprintf(f, "%d %d %s %s\n", user + 1, n, hash, name); fclose(f); }
+}
 static int stage_ver(const char *path, const char *val) {
     uint64_t h = 0;
     if (h_fs_OpenFile(&h, path, MODE_WRITE) != RES_OK) {
@@ -1597,6 +1603,47 @@ int main(int argc, char **argv) {
         char rep[1024];
         CHECK(!launcher_report(u2, ucloud, 1, 2000, rep, sizeof rep) && !strncmp(rep, "sync=0 ", 7), "one user: user 2's report says sync is off");
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC_ONE_USER");
+    }
+    printf("(25) DM_SAVE_SNAPSHOTS: every commit is copied as it was, and its line names the copy and its hash\n");
+    {
+        char sroot[1024], dev[1200], snaps[1200], lines[1300], c[1300], q[1400];
+        const uint64_t uid1[2] = {DM_UID0, DM_UID1};
+        snprintf(sroot, sizeof sroot, "%s/snapshots", root);
+        snprintf(dev, sizeof dev, "%s/dev/save", sroot); snprintf(snaps, sizeof snaps, "%s/snaps", sroot); snprintf(lines, sizeof lines, "%s.lines", snaps);
+        mkd(dev);
+        fflush(stdout); fflush(stderr);
+        pid_t p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", dev, 1); setenv("DM_SAVE_SNAPSHOTS", snaps, 1); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER");
+            if (h_fs_MountDeviceSave("CommonSave") != RES_OK || h_fs_MountSave("u1", uid1) != RES_OK) _exit(1);
+            if (stage_ver("u1:/slot.txt", "snap-v1") || h_fs_Commit("u1") != RES_OK) _exit(2);
+            if (stage_ver("CommonSave:/dev.txt", "snap-dev") || stage_ver("u1:/slot.txt", "snap-v2") || h_fs_Commit("CommonSave") != RES_OK || h_fs_Commit("u1") != RES_OK) _exit(3);
+            for (int i = 0; i < 500; i++) {   // the hashing thread writes the lines
+                FILE *f = fopen(lines, "r"); int k = 0, ch;
+                if (f) { while ((ch = fgetc(f)) != EOF) k += ch == '\n'; fclose(f); }
+                if (k == 3) _exit(0);
+                usleep(10000);
+            }
+            _exit(4);
+        }
+        int st = 0; waitpid(p, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "snapshots: three commits, three lines");
+        snprintf(c, sizeof c, "%s/1-1/save/slot.txt", snaps); snprintf(q, sizeof q, "%s/1-3/save/slot.txt", snaps);
+        CHECK(same(c, "snap-v1") && same(q, "snap-v2"), "snapshots: each copy holds its own commit, not a later one");
+        snprintf(c, sizeof c, "%s/1-2/save_device/dev.txt", snaps); snprintf(q, sizeof q, "%s/1-1/save_device", snaps);
+        CHECK(same(c, "snap-dev") && access(q, F_OK), "snapshots: user 1's copy carries the device save as committed then");
+        int ok = 1, seen = 0; char name[64], hash[SS_HASH + 2]; int u, n;
+        FILE *f = fopen(lines, "r");
+        while (f && fscanf(f, "%d %d %33s %63s", &u, &n, hash, name) == 4) {
+            ss_meta m; char at[1400]; snprintf(at, sizeof at, "%s/%s/save", snaps, name);
+            char want[64]; snprintf(want, sizeof want, "1-%d", n);
+            if (u != 1 || strcmp(name, want) || ss_scan(at, &m) || strcmp(m.hash, hash)) ok = 0;
+            seen++;
+        }
+        if (f) fclose(f);
+        CHECK(ok && seen == 3, "snapshots: each line names user 1, its commit number, its copy and that copy's hash");
+        unsetenv("DM_SAVE");
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);

@@ -239,6 +239,21 @@ void dm_session_events_commit(int user, int n) {
     write_all(fd, buf, b.n);
 }
 
+// A commit's copy is in place (DM_SAVE_SNAPSHOTS, save_sync.c): user and n as in its commit line, hash its save's (ss_scan), name its folder in DM_SAVE_SNAPSHOTS
+void dm_session_events_snapshot(int user, int n, const char *hash, const char *name) {
+    int fd = atomic_load_explicit(&g_fd, memory_order_acquire);
+    if (fd < 0 || atomic_load_explicit(&g_ended, memory_order_acquire)) return;
+    char buf[384];
+    sbuf b = { buf, 0, sizeof buf - 2 };
+    sb_head(&b, "snapshot");
+    sb_str(&b, ",\"user\":"); sb_i64(&b, user + 1);
+    sb_str(&b, ",\"n\":"); sb_i64(&b, n);
+    sb_str(&b, ",\"hash\":\""); sb_str(&b, hash); sb_str(&b, "\",\"dir\":\""); sb_str(&b, name); sb_str(&b, "\"");
+    buf[b.n++] = '}';
+    buf[b.n++] = '\n';
+    write_all(fd, buf, b.n);
+}
+
 void dm_session_events_end_quit(void) {
     if (!atomic_load_explicit(&g_started, memory_order_acquire)) return;
     emit_end("quit", 0, 0, 0, 0, 0);

@@ -1290,6 +1290,14 @@ int dm_fs_snapshot_committed(const char *save, const char *snap) {
     }
     return 0;
 }
+// A copy of the commit just made, while the commit still holds the locks (save_sync.c, DM_SAVE_SNAPSHOTS)
+static void snapshot_commit(int user, int n) {
+    const char *d = getenv("DM_SAVE");
+    char base[1024], dd[1100];
+    if (!d || !getenv("DM_SAVE_SNAPSHOTS")) return;
+    strlcpy(base, d, sizeof base); size_t L = strlen(base); while (L > 1 && base[L - 1] == '/') base[--L] = 0;
+    if (!user_save_dir(dd, sizeof dd, base, user)) save_sync_snapshot_unlocked(dd, user, n);
+}
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
 static Result commit_mount_locked(int i, int *notify_error) {
@@ -1350,6 +1358,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
+        if (g_mnt[txn].sync_user >= 0) snapshot_commit(g_mnt[txn].sync_user, n);   // DM_SAVE_SNAPSHOTS: this commit's copy, before its DM_EVENTS line
         if (g_mnt[txn].sync_user >= 0) dm_session_events_commit(g_mnt[txn].sync_user, n);   // DM_EVENTS: what the front end reads committed saves on
         if (g_mnt[txn].sync_user >= 0) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }

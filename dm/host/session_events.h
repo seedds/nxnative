@@ -21,6 +21,8 @@ void dm_session_events_start(void);
 void dm_session_events_frame(void);
 // Record a save commit of user (0-based; the device save counts as user 0's), the process's n-th (hle_fs.c).
 void dm_session_events_commit(int user, int n);
+// Record that commit n of user has its copy in DM_SAVE_SNAPSHOTS/<name>, with its save's hash (save_sync.c, off the game thread).
+void dm_session_events_snapshot(int user, int n, const char *hash, const char *name);
 
 // Record session end at most once per process (all async-signal-safe).
 void dm_session_events_end_quit(void);

@@ -119,3 +119,6 @@ void ss_discard_snapshot(const char *snap);
 // hle_fs.c holds its path and mount mutexes once in their existing order and releases them before returning or discarding partial outputs;
 // the weak default (with no host running, e.g. the standalone Mac launcher) calls ss_snapshot_committed_unlocked directly. 0 on success
 int dm_fs_snapshot_committed(const char *save, const char *snap);
+// DM_SAVE_SNAPSHOTS=<folder>: a copy of commit n of user (0-based) into <folder>/<user + 1>-<n>/, called by the commit under the fs locks; a thread then hashes it
+// and writes the DM_EVENTS snapshot line (docs/frontends.md). Nothing when the switch is unset
+void save_sync_snapshot_unlocked(const char *save, int user, int n);

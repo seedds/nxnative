@@ -35,10 +35,14 @@ Build the development host and the recorded opening shaders with `scripts/build_
 
 ## Address space
 
-The SDK's existing constructor matcher reduces the node area to 62 MiB. The engine reserves 62 GiB at alias `+0.06 GiB` from `main+0x87cb254`. The first 15 seconds of the Mac boot mapped 1.85 GiB within the engine's reservation and used addresses up to `+38.65 GiB` relative to the reservation, with Unreal's own FMallocBinned3. The Mac host reserves a 128 GiB alias region for Switch 2 games.
+The SDK's existing constructor matcher reduces the node area to 62 MiB. On the Mac, the host opens a 128 GiB alias region for Switch 2 games; Unreal reserves 62 GiB at alias `+0.06 GiB` from `main+0x87cb254` (the first 15 seconds of the Mac boot before the `ue_malloc.py` fix mapped 1.85 GiB and opened up to `+38.65 GiB` with Unreal's own `FMallocBinned3`).
 
-**Open.** The heap probe on the Mac with an iPhone-sized 4.375 GiB alias region aborts before `nnMain` at the reservation above. The game lacks the option string used by the shared Unreal region matcher. The shared allocator matcher found the FMallocBinned3 vtable but did not identify a constructor. No iOS build or device run was made.
+The shared `ue_region.py` matcher now locates the reservation (`main+0x87cb250` size store, `main+0x87cb254` `AllocateAddressRegion` in `nninitStartup`'s `0x87cade0`, reached via `-SageVirtualAddressSpaceSize=` and chained `b` linker veneer `0x4adcc0` → `0x7faac5c` → `0x87cade0`), and `ue_malloc.py` locates `FMallocBinned3` (constructor `main+0x87ed600`, called at `main+0x8862060`, vtable `main+0xd779bb8`, slot 19) after widening its `add` → `str` scan window to 128 bytes.
+
+**Open.** A live 4.375 GiB alias-region boot, iOS build, and iOS device run remain unverified.
 
 ## Found on this game
 
+- [Unreal's engine address region and its options](../../../docs/reference/memory.md#unreals-engine-address-region-and-its-options) (`dm/tools/ue_region.py` now follows chained `b` linker range-extension thunks in >128 MiB `.text` binaries)
+- [Unreal's FMallocBinned3 replaced by the host allocator](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator) (`dm/tools/ue_malloc.py` now scans up to 128 bytes from `add` to `str`, stopping at `ret` / `retaa` / `retab`)
 - [Retired buffer textures and `MTLTextureTypeTextureBuffer` pool-table churn](../../../docs/reference/frame-rate.md#retired-buffer-textures-and-mtltexturetypetexturebuffer-pool-table-churn)

@@ -132,6 +132,16 @@ class FindTest(unittest.TestCase):
         off, reg, call, why = find(img)
         self.assertEqual((off, reg, call), (helper + 24, 1, helper + 28), why)
 
+    def test_chained_b_veneer_from_nninit(self):
+        # Stellar Blade Complete Edition (>128 MB .text): nninitStartup branches through a linker range-extension thunk (b -> b) to the engine function, and bl may target a PLT veneer
+        veneer, plt_veneer = 0x1040, 0x6f80
+        img = image(csel(call_at=plt_veneer), option=b'SageVirtualAddressSpaceSize')
+        put(img, NNINIT, B(NNINIT, veneer))
+        put(img, veneer, B(veneer, ENGINE))
+        put(img, plt_veneer, B(plt_veneer, PLT))
+        off, reg, call, why = find(img)
+        self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
+
     def test_two_reservations_are_red(self):
         off, _, call, why = find(image(csel()[:-1] + csel()))
         self.assertIsNone(off); self.assertIsNone(call)

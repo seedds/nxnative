@@ -53,6 +53,20 @@ class FindTest(unittest.TestCase):
                 call, vt, slot, why = find(image(slot=getter))
                 self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, getter), why)
 
+    def test_constructor_with_scheduled_init_before_vtable_store(self):
+        # Stellar Blade Complete Edition (UE 4.26): LLVM schedules 11 instructions (+48 bytes) between add x8, x8, #lo and str x8, [x0]
+        img = image(slot=19)
+        put(img, CTOR, ADRP(8, CTOR, VT), ADDI(8, 8, VT & 0xfff), *([NOP] * 12), STRX(8, 0), RET)
+        call, vt, slot, why = find(img)
+        self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 19), why)
+
+    def test_vtable_store_scan_stops_at_ret(self):
+        # An add of the vtable in one function must not match an unrelated str x8 in the next function past ret
+        img = image(slot=19)
+        put(img, CTOR + 0x40, ADRP(8, CTOR + 0x40, VT), ADDI(8, 8, VT & 0xfff), RET, STRX(8, 0), RET)
+        call, vt, slot, why = find(img)
+        self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 19), why)
+
     def test_found_through_relocations(self):
         call, vt, slot, why = find(image(slot=26, relocated=True))
         self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 26), why)

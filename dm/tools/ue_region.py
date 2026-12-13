@@ -107,6 +107,11 @@ def find(img, text_end, ro_off, data_off):
     if not stubs: return None, None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     target = lambda a: a + (((word(a) & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
+    def follow_b(a):
+        trail = set()
+        while 0 <= a < text_end and a not in trail and word(a) >> 26 == 0x05:
+            trail.add(a); a = target(a)
+        return a
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
     # nninitStartup is not among the 32,152 functions its FDEs describe)
     starts = {o for o, n in syms.values() if n and o < text_end}
@@ -115,20 +120,21 @@ def find(img, text_end, ro_off, data_off):
         if a % 4 == 0 and word(a) >> 26 == 0x25: starts.add(target(a))
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
-    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18); that function may itself call a reservation helper (The Elder Scrolls IV: Oblivion Remastered, UE 5)
+    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6; through a linker range-extension thunk in >128 MB binaries such as Stellar Blade) or calls it first (DRAGON QUEST XI S, 4.18); that function may itself call a reservation helper (The Elder Scrolls IV: Oblivion Remastered, UE 5)
     entry = sym[0]
-    roots = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    roots = [follow_b(entry)] if word(entry) >> 26 == 0x05 else [entry] + [follow_b(target(a)) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
     fns, seen = [], set()
     for r in roots:
+        if not (0 <= r < text_end): continue
         if r not in seen: seen.add(r); fns.append(r)
         for a in range(r, end(r), 4):
             if word(a) >> 26 == 0x25:
-                t = target(a)
+                t = follow_b(target(a))
                 if t not in stubs and t not in seen and 0 <= t < text_end: seen.add(t); fns.append(t)
     found, why = [], []
     for start in fns:
         for p in range(start, end(start), 4):
-            if word(p) >> 26 != 0x25 or target(p) not in stubs: continue
+            if word(p) >> 26 != 0x25 or follow_b(target(p)) not in stubs: continue
             got, no = size_store(img, p, start, md)
             if got: found.append((p, start, *got))
             else: why.append(f'{p:#x}: {no}')

@@ -235,7 +235,12 @@ def find(img, text_end, ro_off, data_off, data_end=None):
         if (w >> 10) & 0xFFF != lo: continue
         n, d = (w >> 5) & 31, w & 31
         if not any(is_adrp(word(p), n) and adrp_page(word(p), p) == vt & ~0xFFF for p in range(max(0, a - 32), a, 4)): continue
-        if not any((word(q) & 0xFFFFFC1F) == 0xF9000000 | d for q in range(a + 4, min(text_end, a + 48), 4)): continue   # str xD, [xM]
+        stored = False
+        for q in range(a + 4, min(text_end, a + 128), 4):
+            wq = word(q)
+            if (wq & 0xFFFFFC1F) == 0xF9000000 | d: stored = True; break   # str xD, [xM]
+            if wq in (RET, 0xD65F0BFF, 0xD65F0FFF): break
+        if not stored: continue
         start = max((t for t in list(bl) + list(b) + list(dtors) if t <= a), default=None)
         if start is None or any(word(q) == RET for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
         if start not in dtors: ctors.add(start)

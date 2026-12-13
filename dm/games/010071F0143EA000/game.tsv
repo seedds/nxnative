@@ -1,0 +1,44 @@
+# Fire Emblem Warriors: Three Hopes (Switch, update 1.0.2 = v131072 over base game, with DLC index 1).
+# Koei Tecmo's KTGL engine on NVN, Nintendo SDK 12.3.7.
+# Modules: main, subsdk0 (NintendoSDK_movie), sdk.
+# RomFS: KTGL RDB under File/CMN/Asset/FDataPackage/Master/ (root.rdb, system.rdb, 1,417 PDRK/IDRK .fdata files, 28 data/*.file),
+# 300 WebM movies under File/REGION/, and 19 LINKDATA .BIN archives under LinkData/.
+
+# ---- Identity ----
+title_id	010071F0143EA000
+program_id	010071F0143EA000
+
+# ---- App ----
+name	Fire Emblem Warriors: Three Hopes
+ipa	FireEmblemWarriorsThreeHopes.ipa
+app_category	public.app-category.action-games
+# 3D action camera on the right stick
+pad_layout	full
+
+# ---- Versions ----
+build	v131072	1.0.2	main=f62a7d41caac7d6d22d5e1384cee3720	subsdk0=bffed55ea46c1b48ddeabcacdfbf81bf	sdk=56ec24747ec9e7f19b3efb062483a19d
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	File/CMN/Asset/FDataPackage/Master/root.rdb
+zip_store	.bin:.fdata:.file:.rdb:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (META +0x14 = 0): IsVirtualAddressMemoryEnabled is false,
+# and nninitStartup sizes the heap from the application pool minus used memory (3.14 GB in a 3.25 GB heap region).
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Rendering ----
+# Runtime log reports "[nvn] depth mode near=0 (as D3D / Metal)", so offline pipeline prebuild uses main0_z.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/File/=file /LinkData/=linkdata
+shader_note	Fire Emblem Warriors: Three Hopes shaders

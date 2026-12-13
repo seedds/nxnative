@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Unreal Engine 4 / 5's engine address region in main, found by the engine's own code, without a build ID: patch_nso.py puts observation gate OBS_UE_REGION on the store of the
 region's size right before nninitStartup reserves it, and the host gives the region what the alias region has room for there (dm/host/hle_svc.c "Unreal's engine region"). The
-engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= (or -SageVirtualAddressSpaceSize= on Switch 2 Sage builds) sets the size, but it is no general way
+engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= (or -SageVirtualAddressSpaceSize= / -Switch2VirtualAddressSpaceSize= on Switch 2 builds) sets the size, but it is no general way
 to give it: UE 4.26's nninitStartup reserves the region only when the option is absent (its size variable is also its "reserved" flag; Pikmin 4), so the base stays 0 with it.
 
 The chain, each link unique or nothing is gated:
-- the option's name, "SwitchVirtualAddressSpaceSize" or "SageVirtualAddressSpaceSize" (ASCII), in ro: a main without either has no engine region of this kind;
+- the option's name, "SwitchVirtualAddressSpaceSize", "SageVirtualAddressSpaceSize", or "Switch2VirtualAddressSpaceSize" (ASCII), in ro: a main without any has no engine region of this kind;
 - nninitStartup, the defined symbol: a b to the engine's function, or that function itself, whose bounds the FDEs give;
 - in that function, the one bl to the PLT stub of nn::os::AllocateAddressRegion(uintptr_t *, size_t) whose straight-line code (back to the branch before it) sets x0 to the region's
   base variable (adrp + add, or a mov of one) and stores the size in the word after it, the region's size variable: the last str xS, [xB, #lo + 8] before the call. x1 at the call
@@ -18,7 +18,7 @@ Usage on its own: ue_region.py <module>... (what the chain finds in each)"""
 import bisect, re, struct, sys, os
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 
-OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize')
+OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize', b'Switch2VirtualAddressSpaceSize')
 ALLOCATE = '_ZN2nn2os21AllocateAddressRegionEPmm'
 
 def branch(ins):

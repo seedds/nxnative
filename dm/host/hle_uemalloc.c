@@ -15,9 +15,9 @@
 // Hogwarts Legacy's UE 4.27 (getter at slot 23) keeps slots 0–9 of the other 4.27 layout, then adds two slots with default false results (slot 11 also zeros its size output).
 // Slots 12–14 trim, schedule a trim, and wait for the trim (main+0x57b3bc8, +0x12e4940, +0x4322a0). The host drains its freed ring synchronously and has no trim task to join.
 // TLS setup and teardown are slots 15–16. Slots 17–24 stay as in the guest, from InitializeStatsMetadata through OnMallocInitialized.
-// Unreal Engine 4.24 (DRAGON BALL Z: KAKAROT, getter at slot 17) has 18 slots. Its interface predates TryMalloc and TryRealloc.
+// Unreal Engine 4.24 (DRAGON BALL Z: KAKAROT, getter at slot 17) and Square Enix's UE 4.18 Switch 2 port (FINAL FANTASY VII REMAKE INTERGRADE, getter at slot 17) predate TryMalloc and TryRealloc.
 // Malloc 3 takes x1/w2, Realloc 4 takes x1/x2/w3, Free 5 uses x1, QuantizeSize 6 takes x1/w2, and GetAllocationSize 7 stores 64 bits at [x2].
-// Trim, TLS cache setup and teardown, and DumpAllocatorStats move to slots 8, 9, 10, and 14. The two words after the getter are the next vtable's header.
+// Trim, TLS cache setup and teardown, and DumpAllocatorStats move to slots 8, 9, 10, and 14; slot 18 is OnMallocInitialized (DRAGON BALL Z: KAKAROT has the next vtable's offset to top there, which nothing calls).
 // Unreal Engine 5.6 (FINAL FANTASY RESONANCE; the getter at slot 26) adds MallocZeroed / TryMallocZeroed after Free and two TLS cache calls after the setup, and two cached-memory queries at the end: 0-1 destructors,
 // 2-5 FExec, 6 Malloc, 7 TryMalloc, 8 Realloc, 9 TryRealloc, 10 Free, 11 MallocZeroed, 12 TryMallocZeroed, 13 QuantizeSize, 14 GetAllocationSize, 15 Trim, 16 SetupTLSCachesOnCurrentThread,
 // 17 MarkTLSCachesAsUsedOnCurrentThread, 18 MarkTLSCachesAsUnusedOnCurrentThread, 19 ClearAndDisableTLSCachesOnCurrentThread, 20 InitializeStatsMetadata, 21 UpdateStats, 22 GetAllocatorStats,
@@ -42,7 +42,7 @@ static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_reallo
     [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, { 10, 12 }, { 11, 16 } },
     [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 19 }, { 16, 17, 18, 23 } },   // trim: Trim, ClearAndDisableTLSCaches; nothing: Setup/Mark TLS caches, DumpAllocatorStats
     [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 22 }, { 21 }, true },             // trim: TLS cache flush, Trim; nothing: TLS cache setup
-    [UE4_24] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, { 8, 10 }, { 9, 14 } },
+    [UE4_24] = { 17, 19, 3, 0, 4, 0, 5, 6, 7, { 8, 10 }, { 9, 14 } },
     [UE4_27_ASYNC_TRIM] = { 23, 25, 3, 4, 5, 6, 7, 8, 9, { 12, 13, 16 }, { 14, 15 } },
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves

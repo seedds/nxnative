@@ -673,6 +673,7 @@ class DecoderSources(unittest.TestCase):
             ('gfpak-oodle', {'data/a.gfpak': self._gfpak(3)}, 'oodle_packs', 'GFPAK'),
             ('ue3-oodle', {'cooked/shaders.upk': ue3}, 'oodle_packs', 'Unreal Engine 3'),
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
+            ('drp-oodle', {'data/a.drp': b'YS\x0e\x7f' + bytes(16)}, 'oodle_packs', 'Bandai Namco DRP'),
             ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )

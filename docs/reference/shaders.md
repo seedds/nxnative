@@ -541,6 +541,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Resource validation:** the reader believes no size in the file. The header and the entry table must lie inside the file, each block's data after the table and inside the file, and each block's declared size (alignment bits masked) must match what is stored; a block that declares a size and stores nothing is an error too. Inflation stops one byte past the declared size and needs a complete stream, so a size that lies cannot grow without bound. A bundle that fails is named in a red line and its shaders are left out, like any file no reader can read (`scan_file`). The platform field (+0x08) is not checked: nothing here reads it, and a big-endian bundle already fails on its version. Measured on the game: [What it needs](../../dm/games/010029B0118E8000/README.md#what-it-needs).
 - **Found on:** [Need for Speed: Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md); [Burnout Paradise Remastered](../../dm/games/0100DBF01000A000/README.md) (version 2).
 
+### Shader databases in little-endian DRP packs
+
+- **Symptom:** The shader split finds only the stages in main. At boot the host reports missing shader keys and programs without a vertex shader.
+- **Cause:** Bandai Namco's little-endian DRP packs start with `59 53 0e 7f`. Unlike [version 4](#glslc-outputs-in-bandai-namco-drp-archives), these packs can encode each entry separately and store Oodle-compressed SSBH shader databases.
+- **Fix:** The pack signature enables the game's Oodle decoder for the split. For encoded records, the low seven bits of each checksum byte index the pack's 128-byte seed table. The reader combines two xorshift draws per word, walks the entry sizes and decodes only the payloads of `.nushdb` members. The existing GLSLC scanner reads the resulting databases.
+- **Found on:** [New Pokémon Snap](../../dm/games/0100F4300BF2C000/README.md).
+
 ### GLSLC outputs in Bandai Namco DRP archives
 
 - **Symptom:** The game presents a black opening movie and a dialog without text. The host reports shader keys absent from the map even though the loose shaders and the executable split successfully.

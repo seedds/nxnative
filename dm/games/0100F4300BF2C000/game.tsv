@@ -1,0 +1,37 @@
+# New Pokémon Snap 2.0.1, Bandai Namco, Nintendo SDK 10.8.2.
+
+# ---- Identity ----
+title_id	0100F4300BF2C000
+program_id	0100F4300BF2C000
+
+# ---- App ----
+name	New Pokémon Snap
+ipa	NewPokemonSnap.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	2.0.1	main=ddb900ff04a912ed42430508389853cf	sdk=0617f669301f922a811886048dd7b41a
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	nx/Pack/LevelComposite/master/LC_011_A.drp
+zip_store	.drp:.wem:.metallib
+
+# ---- Memory ----
+# Boot exceeds 4.375 GiB of alias space. Keep the same heap and stack room.
+mem_reserve	0x168000000
+mem_alias	0x140000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/nx/=nx /common/=common /resource/=resource
+shader_note	New Pokémon Snap shaders
+
+# The game sets the near depth to zero at boot.
+depth_mode	zero

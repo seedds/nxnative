@@ -6859,7 +6859,7 @@ def scan_file_in(args):
 
         found = []
         with open(path, 'rb') as f:
-            for name, data in shader_members(f):
+            for name, data in shader_members(f, oodle):
                 found.extend(glslc_shaders(data, f'/{rel}#{name}'))
         if found:
             return rel, uniq_keys(found), var_pairs(found), {}

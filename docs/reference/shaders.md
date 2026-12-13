@@ -176,6 +176,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_narc.py` checks malformed headers, sections, tables and members, alongside the valid packed shader banks. `test_fuzz_corpus.py` replays the minimized synthetic CI input and its truncated header.
 - **Found on:** the [nightly fuzz run of November 14, 2026](https://github.com/seedds/nxnative/actions/runs/43584958990); no game files.
 
+### Non-Nitro NARC archives rejected by the NARC shader scanner
+
+- **Symptom:** `[RED] /bin.arc: no BTAF or GMIF (its shaders are left out)` (and the same for `/obj.arc`, `/tex.arc`) during `shader_split.py`, reporting 3 unreadable files on a RomFS whose `.arc` files hold no shaders.
+- **Cause:** `shader_split.py` matched any file starting with the four bytes `NARC` as a Nintendo DS / Camelot Nitro NARC container (`cra.narc_members`). Treasure's `.arc` archives also start with `NARC` followed by three 32-bit counts/offsets (`<III`) rather than Nitro's little-endian `0xFFFE` byte-order mark (`\xfe\xff`) at bytes 4–5, so `cra.narc_members` parsed zero sections and failed with `no BTAF or GMIF`.
+- **Fix:** `shader_split.py`'s prefilter and `scan_blob` require the Nitro BOM prefix (`d[:4] == b'NARC' and b'\xfe\xff'.startswith(d[4:6])`), keeping truncated 4-byte `NARC` headers on the rejection path while ignoring unrelated formats that share the 4-byte magic.
+- **Check:** `test_split_narc.py` (`test_non_nitro_narc_archive_is_quiet`) verifies Treasure's `NARC` header is skipped quietly while malformed Nitro NARC tests still pass.
+- **Found on:** [Ikaruga](../../dm/games/01009F20086A0000/README.md) (`bin.arc`, `obj.arc`, `tex.arc`; all 365 shaders live in `main`).
+
 ### Spelunky 2 shaders in the embedded asset archive
 
 - **Symptom:** the split finds zero shaders although the executable references over a hundred `spel2:/Data/ShadersNX/*.nvn` paths. RomFS holds only an empty marker file.

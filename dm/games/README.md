@@ -360,6 +360,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Need for Speed: Hot Pursuit Remastered](010029B0118E8000/README.md) | `010029B0118E8000` | 1.0.3 | 10.4.1 | Criterion's engine (Stellar Entertainment port) | NVN | [60 fps target](010029B0118E8000/README.md#frame-rate) |
 | [NEEDY STREAMER OVERLOAD](0100918018510000/README.md) | `0100918018510000` | 1.4.0 | 17.5.8 | Unity 2022.3.22f1 IL2CPP, FMOD | NVN | — |
 | [Neon White](0100B9201406A000/README.md) | `0100B9201406A000` | 1.0.2 | 13.3.7 | Unity 2020.3.21f1 IL2CPP, FMOD | NVN | — |
+| [Neva](01001D301B83A000/README.md) | `01001D301B83A000` | 1.3.4 | 18.3.2 | Unity 2022.3.50f1 IL2CPP, Wwise | NVN | — |
 | [New Super Mario Bros. U Deluxe](0100EA80032EA000/README.md) | `0100EA80032EA000` | 1.0.2 | 4.4.0 | Nintendo EPD (sead, agl, NintendoWare, ARM32) | NVN | — |
 | [NieR:Automata The End of YoRHa Edition](010056B015FE8000/README.md) | `010056B015FE8000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN | 60 fps target |
 | [NieR:Automata The End of YoRHa Edition, Asian release](0100B8E016F76000/README.md) | `0100B8E016F76000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN | 60 fps target |

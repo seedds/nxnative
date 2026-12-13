@@ -4400,13 +4400,13 @@ static uint64_t sbq_soft_cap(void) {
     uint64_t ws = g_dev ? g_dev.recommendedMaxWorkingSetSize : 0;
     return small_working_set(ws) ? (16ull << 20) : (32ull << 20);
 }
-typedef struct { uint64_t serial; uint32_t mask; } cs_ro_ent;
+typedef struct { uint64_t serial; uint32_t mask, wr; } cs_ro_ent;
 static os_unfair_lock g_cs_ro_lk = OS_UNFAIR_LOCK_INIT;
 static cs_ro_ent *g_cs_ro;
 static uint32_t g_cs_ro_cap;
 static _Atomic uint32_t g_cs_ro_n;
-static void mtl_cs_ro_learn(uint64_t serial, uint32_t mask) {
-    if (!serial || !(mask & 0xffffu)) return;
+static void mtl_cs_sb_learn(uint64_t serial, uint32_t mask, uint32_t wr) {
+    if (!serial) return;
     os_unfair_lock_lock(&g_cs_ro_lk);
     uint32_t n = atomic_load_explicit(&g_cs_ro_n, memory_order_relaxed);
     if (n * 2 >= g_cs_ro_cap) {
@@ -4426,21 +4426,33 @@ static void mtl_cs_ro_learn(uint64_t serial, uint32_t mask) {
     if (!g_cs_ro[h].serial) atomic_store_explicit(&g_cs_ro_n, n + 1, memory_order_release);
     g_cs_ro[h].serial = serial;
     g_cs_ro[h].mask = mask & 0xffffu;
+    g_cs_ro[h].wr = wr & 0xffffu;
     os_unfair_lock_unlock(&g_cs_ro_lk);
 }
-uint32_t mtl_cs_ro_mask(uint64_t serial) {
-    if (!serial || !atomic_load_explicit(&g_cs_ro_n, memory_order_acquire)) return 0;
-    os_unfair_lock_lock(&g_cs_ro_lk);
-    uint32_t mask = 0;
-    if (g_cs_ro_cap) {
-        uint32_t h = (uint32_t)((serial * 0x9E3779B97F4A7C15ull) >> 32) & (g_cs_ro_cap - 1);
-        while (g_cs_ro[h].serial) {
-            if (g_cs_ro[h].serial == serial) { mask = g_cs_ro[h].mask; break; }
-            h = (h + 1) & (g_cs_ro_cap - 1);
+static void mtl_cs_ro_learn(uint64_t serial, uint32_t mask) {
+    if (!serial || !(mask & 0xffffu)) return;
+    mtl_cs_sb_learn(serial, mask, ~mask & 0xffffu);
+}
+void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr) {
+    uint32_t r = 0, w = 0xffffu;
+    if (serial && atomic_load_explicit(&g_cs_ro_n, memory_order_acquire)) {
+        os_unfair_lock_lock(&g_cs_ro_lk);
+        if (g_cs_ro_cap) {
+            uint32_t h = (uint32_t)((serial * 0x9E3779B97F4A7C15ull) >> 32) & (g_cs_ro_cap - 1);
+            while (g_cs_ro[h].serial) {
+                if (g_cs_ro[h].serial == serial) { r = g_cs_ro[h].mask; w = g_cs_ro[h].wr; break; }
+                h = (h + 1) & (g_cs_ro_cap - 1);
+            }
         }
+        os_unfair_lock_unlock(&g_cs_ro_lk);
     }
-    os_unfair_lock_unlock(&g_cs_ro_lk);
-    return mask;
+    if (ro) *ro = r;
+    if (wr) *wr = w;
+}
+uint32_t mtl_cs_ro_mask(uint64_t serial) {
+    uint32_t ro = 0;
+    mtl_cs_sb_masks(serial, &ro, NULL);
+    return ro;
 }
 typedef struct sbq_slab {
     struct sbq_slab *pool_next;
@@ -12777,14 +12789,15 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
     NvShader *cs = pr->sh[5];
     if (!cs) return;
     uint32_t ro = 0, wr = 0;
+    int ind_rw = 0;
     for (int i = 0; i < cs->rf.nb; i++) {
         const nvn_rbind *b = &cs->rf.b[i];
-        if ((b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ) && b->rw) return;
+        if ((b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ) && b->rw) { ind_rw = 1; continue; }
         if (b->kind != NVN_RB_SBUFP || b->reg >= 16) continue;
         if (b->rw && !(cs->sb_ro >> b->reg & 1)) wr |= 1u << b->reg;
         else ro |= 1u << b->reg;
     }
-    if (ro & ~wr) mtl_cs_ro_learn(serial, ro & ~wr);
+    mtl_cs_sb_learn(serial, ind_rw ? 0 : (ro & ~wr), wr);
 }
 static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thread
     prog_t *p = (prog_t *)cp;
@@ -12824,7 +12837,7 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
-    if (p->serial && o->sh[5] && mtl_sb_snap_on()) cs_ro_publish(p->serial, o);
+    if (p->serial && o->sh[5]) cs_ro_publish(p->serial, o);
     if (p->serial) { serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
     return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
 }
@@ -29221,7 +29234,7 @@ static void dispatch_(const p_dispatch *dp) {
     // A sampled format view may upgrade its texture and copy its pixels. Prepare the compute table before dispatch_enc's copy-to-dispatch barrier,
     // so any upgrade copy lands before the barrier instead of racing the dispatch (#1743).
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_shader(cs, 5);
-    if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial && mtl_sb_snap_on(), 0)) cs_ro_publish(S.cprog->serial, pr);
+    if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial, 0)) cs_ro_publish(S.cprog->serial, pr);
     encode_args(nil, cs, 5, 0);
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc_cs(cs, dp->ind);
     enc_c_pso(ce, ps);

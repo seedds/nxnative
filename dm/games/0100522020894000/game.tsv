@@ -34,3 +34,6 @@ stdalloc_cap	0x40000000
 shader_groups	/Data/=data
 shader_note	ISLANDERS: New Shores shaders
 depth_mode	zero
+
+# Unity sets targetFrameRate to 30 and vSyncCount to 2.
+fps_target	60

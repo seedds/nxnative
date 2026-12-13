@@ -79,6 +79,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Crysis 2 Remastered](#crysis-2-remastered) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
@@ -371,6 +372,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.1a startup, tick callback and timing getter verified by disassembly: Catherine 60 fps startup and simulation. GFD already accepts 60 at startup, but the title also selects its own fixed steps. Both sites must match together; no SDK or host setting selects the title’s timing mode.
 
 - **function-matched** (`main` of builds without CUTS): Catherine 60 fps startup and simulation: 2 functions, 2 cuts
+
+### Crysis 2 Remastered
+
+[Crysis 2 Remastered](../../dm/games/0100582010AE0000/README.md), `0100582010AE0000`, [patches.py](../../dm/games/0100582010AE0000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: unique constructor matches on v0 and 1.3.0, timed gameplay on 1.3.0: CryEngine render period: 33 to 16.5 ms. The renderer sleeps independently of sys_MaxFPS and NVN already presents at interval one. Time-based gameplay was verified only for this title
+
+- **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
+- **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
 
 ### Cyberpunk 2077
 

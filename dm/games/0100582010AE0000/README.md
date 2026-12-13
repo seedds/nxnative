@@ -4,7 +4,7 @@ Switch, `0100582010AE0000`, update v196608 (1.3.0), Saber's CryEngine port, SDK 
 
 ## Profile
 
-The 2.60 GiB heap request fits a 2.625 GiB heap region. The NPDM reserves 16 MiB of system resource. The game sets the NVN depth range to zero-to-one at startup. No game code patches are needed.
+The 2.60 GiB heap request fits a 2.625 GiB heap region. The NPDM reserves 16 MiB of system resource. The game sets the NVN depth range to zero-to-one at startup. The only code change is for the frame rate.
 
 ## Found on this game
 
@@ -14,9 +14,18 @@ The 2.60 GiB heap request fits a 2.625 GiB heap region. The NPDM reserves 16 MiB
 
 ## Mac gameplay
 
-On a fresh save, press Plus at the autosave screen, then Down and A for Campaign. Choose New Campaign and Recruit, then press A when the loading movie offers to enter the game. In **In at the Deep End**, wait for the “Look around” prompt aboard USS Nautilus. Moving the right stick changed the view and cleared the prompt.
+On a fresh save, confirm English and the brightness setting. Press Plus at the autosave screen, then Down and A for Campaign. Choose New Campaign and Recruit, then press A when the loading movie offers to enter the game. In **In at the Deep End**, wait for the “Look around” prompt aboard USS Nautilus. Moving the right stick changed the view and cleared the prompt.
 
-The windowed development host with Metal HUD measured **30.0 fps** during that interaction (M4 Pro, 450 frames, 4100–4549, about 15 seconds, no dropped presents in the NVN timing log). No missing shaders were reported in the full-library run.
+## Frame rate
+
+Two independent limits hold 1.3.0 to 30 fps. NVN already uses interval one. Changing either limit alone left the menu at 30 fps. Changing both reached 60 fps there.
+
+- [ini_defaults.tsv](ini_defaults.tsv) sets CryEngine's `sys_maxfps` from 30 to 60 in the staged `engine/config/console_nx.cfg`. The renderer looks up `sys_MaxFPS` at `main+0x2f581a4` and reads it at `main+0x2f571fc`.
+- [patches.py](patches.py) halves the renderer's separate minimum frame duration. A write watch caught the constructor storing 0.033 seconds at object offset `+0xa78` (`main+0x2f705f0`). The render thread compares that field with elapsed time at `main+0x2f68254` and sleeps for the remainder. Changing the high half of the float to make 0.0165 seconds preserves that check and the game's own clock.
+
+The [function matcher](../../../docs/reference/rewriter.md#function-matched-cuts-for-unregistered-builds) found the constructor uniquely on 1.3.0 (cut at `main+0x2f705d8`) and v0 (`main+0x2f363a8`). Both store the same constant at the same offset and use the same elapsed-time check. The rewriter produced identical code for 1.3.0 with its build ID changed. The base game was checked offline only. Other titles have not been verified to advance at normal speed with this change.
+
+On an M4 Pro with the windowed Mac host and Metal HUD, the “Look around” interaction went from **30.0 fps** (450 frames) to **59.5 fps** (893 frames in 15 seconds, frames 7016–7908, six missed presents). Median frame time fell from 33.31 to 16.67 ms. The longest frame took 88 ms. Two spikes above 650 draws around the transition into the submarine were 18.2 seconds apart at 30 fps and 17.9 seconds apart at 60 fps. The right stick still cleared the prompt. No missing shaders were reported.
 
 ## Open
 

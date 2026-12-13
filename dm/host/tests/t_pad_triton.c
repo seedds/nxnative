@@ -1,8 +1,9 @@
-// The Steam Controller (2026)'s reports and commands (pad_triton.h): which devices are its controllers, each button by position, the triggers past half, the left trackpad
+// The Steam Controller (2026)'s reports and commands (pad_triton.h): which devices are its controllers, each button by position (by its letters with DM_PAD_LETTERS), the triggers past half, the left trackpad
 // clicked as the d-pad, the sticks' dead zone (the shared default and DM_STICK_DEADZONE_L / _R), the timestamped report's trackpads two bytes later, the motion's units and
 // signs, a receiver's connection events, short and other reports dropped, the touch point, and the settings and rumble bytes
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../pad_triton.h"
 
 static uint8_t r[64];
@@ -27,6 +28,11 @@ int main(void) {
     assert(press(TRITON_B_L) == DM_BTN_L && press(TRITON_B_R) == DM_BTN_R && press(TRITON_B_ZL) == DM_BTN_ZL && press(TRITON_B_ZR) == DM_BTN_ZR);
     assert(press(TRITON_B_LS) == DM_BTN_LS && press(TRITON_B_RS) == DM_BTN_RS && press(TRITON_B_MENU) == DM_BTN_PLUS && press(TRITON_B_VIEW) == DM_BTN_MINUS);
     assert(press(TRITON_B_LEFT) == DM_BTN_LEFT && press(TRITON_B_UP) == DM_BTN_UP && press(TRITON_B_RIGHT) == DM_BTN_RIGHT && press(TRITON_B_DOWN) == DM_BTN_DOWN);
+    // DM_PAD_LETTERS: by its letters, an Xbox pad's; the rest as before
+    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
+    assert(press(TRITON_B_SOUTH) == DM_BTN_A && press(TRITON_B_EAST) == DM_BTN_B && press(TRITON_B_WEST) == DM_BTN_X && press(TRITON_B_NORTH) == DM_BTN_Y);
+    assert(press(TRITON_B_L) == DM_BTN_L && press(TRITON_B_MENU) == DM_BTN_PLUS && press(TRITON_B_UP) == DM_BTN_UP);
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     // No Switch button: the rear buttons, Quick Access, the trackpads' clicks and touches alone; Steam is Home
     int none[] = {TRITON_B_L4, TRITON_B_L5, TRITON_B_R4, TRITON_B_R5, TRITON_B_QAM, TRITON_B_RPAD_CLICK, TRITON_B_RPAD_TOUCH, TRITON_B_LPAD_TOUCH};
     for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) { assert(press(none[i]) == 0); assert(!st.home); }

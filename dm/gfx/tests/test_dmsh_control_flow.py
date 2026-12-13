@@ -158,6 +158,18 @@ class ControlFlow(unittest.TestCase):
         self.assert_no_loop(msl)
         self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', msl)), 2, msl)
 
+    def test_switch_in_a_loop_has_no_goto_flags(self):
+        # 0: LDC R1, c1[R2 + 0]; 1: BRX R1 to 2, 4 or 6; 2: work; 3: jump to 7; 4: work; 5: jump to 7; 6: work; 7: if (P0) jump back to 0; 8: exit.
+        # Each target but the last has the BRX as its only predecessor, so the targets chain into if/else, as Maxwell's BRX does. The branches in ascending order
+        # gave every target a goto flag, set and reset in each iteration (OoT's light loops: the flags took registers and spilled)
+        anchor = 2 * SIZE
+        program = [ldc(1, 2, 0), branch(0x949, 0, ra=1), WORK, bra(3, 7), WORK, bra(5, 7), WORK, bra(7, 0, pred=0), EXIT]
+        words = [t * SIZE - anchor for t in (2, 4, 6)]
+        msl = self.translate(program, struct.pack('<3i', *words))
+        main = msl[msl.index('kernel void main0'):]
+        self.assertEqual(msl.count('atomic_fetch_add'), 3, msl)
+        self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', main)), 2, main)
+        self.assertNotRegex(main, r'\b_\d+ = (?:true|false);', main)
 
     def loop_exit(self, target):
         # A warp-aggregated atomic, as PRAGMATA's 607ceeefb9478700 does it with SURED.MIN in BSSY B3: in a loop, the lanes whose key matches the leader's branch out

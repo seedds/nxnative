@@ -15,7 +15,18 @@ On macOS 27.2.1 (M4 Pro), the game requested a 2.60 GiB heap in a 2.625 GiB regi
 
 Confirm English, press Plus at the autosave and title screens, and confirm brightness and safe area. Choose Campaign → New Campaign → Recruit → Yes for the tutorial. In Virtual Training Mode the skyline, ground reflections and HUD rendered. Moving the right stick turned the view at the “Look Up” prompt.
 
-In the windowed Mac development host with Metal HUD enabled, standing still in Basic Training measured **30.0 fps** at the stock cap. Frames 2601–3050 spanned 15.000 seconds of display time (`@presented_ms`, median 33.33 ms, maximum 50.0 ms).
+## Frame rate
+
+Two independent limits apply with NVN already at interval one. In the 1.3.0 language menu, changing only the setting gave 45.4 fps, changing only the renderer stayed near 30 fps, and changing both gave 60.0 fps.
+
+- [ini_defaults.tsv](ini_defaults.tsv) raises `sys_maxfps` from 30 to 60 in the staged `engine/config/nx.cfg`.
+- [patches.py](patches.py) changes the high half of the renderer's 0.022-second minimum from `0x3cb4` to `0x3c87`, retaining the low half `0x3958` for a 16.51 ms minimum. The constructor stores the period at `+0x8c8`. The render thread compares it with elapsed time and sleeps for the remainder.
+
+One [function fingerprint](../../../docs/reference/rewriter.md#function-matched-cuts-for-unregistered-builds) matched uniquely on 1.3.0 and v0. The instructions are at `main+0x13c8554` and `main+0x138a8a4` respectively, with the elapsed-time comparisons at `main+0x13c2928` and `main+0x1384c78`. Only 1.3.0 was played.
+
+On the M4 Pro in the windowed Mac development host with Metal HUD, Basic Training went from **30.0 fps** (450 displayed frames, 2601–3050) to **59.7 fps** (900 frames, 4251–5150). Median display time fell from 33.33 to 16.67 ms. Both samples lasted about 15 seconds. The patched run included a right-stick turn. Before the sample, frames 3985 and 3986 took 456 and 474 ms entering the scene while Metal built new pipelines.
+
+The tutorial warning ran at comparable speed. From the return to 25 draws after the 29-draw fade to the 3-draw black screen took 12.63 seconds at stock speed (frames 2051–2430) and 12.75 seconds patched (3159–3924).
 
 ## Open
 

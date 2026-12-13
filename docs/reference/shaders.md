@@ -756,6 +756,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_hbh1.py` exercises loose and CPK-contained stages, headerless compute, and invalid ranges and headers.
 - **Found on:** [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](../../dm/games/010051D010FC2000/README.md#shaders).
 
+### Level-5 NNDXDHSC shader files
+
+- **Symptom:** `[RED] shader ... is not in the shader map` on every game shader during boot, and the shader split misses all `.vsb`/`.fsb`/`.gsb`/`.esb`/`.csb` stages inside Level-5 CRI CPK archives.
+- **Cause:** The stages use Level-5's `NNDXDHSC` container: a `0x80`-byte header with version `1` at `+0x08`, stage ID (`1` vertex, `2` pixel, `3` geometry, `6` compute) at `+0x0c`, code `{offset, size}` at `+0x48`, and control `{offset, size}` at `+0x50` (followed by a string table at `+0x58`). The payloads are standard Switch 1 NVN (`0x12345678`/`0x12345679` + `0x880`-byte control) or Switch 2 NVN2 (`0xc9` control + Ampere code) shader sections.
+- **Fix:** `shader_split.py` (`nndxdhsc_shader`) recognizes `NNDXDHSC` in loose files and decoded CPK entries, validates the version, non-overlapping bounds, stage agreement, and NVN/NVN2 control+code consistency via `glslc_stage` and `check`, and tags `#NNDXDHSC` in `SINGLE_STAGE` so single-stage vertex shaders receive the pixel input cover.
+- **Check:** `dm/tools/tests/test_split_nndxdhsc.py` exercises loose and CPK-contained NVN and NVN2 stages (`vs`/`ps`/`gs`/`cs`), separable pairing, and invalid headers, stages, and ranges.
+- **Found on:** [INAZUMA ELEVEN: Victory Road](../../dm/games/0100B36008F90000/README.md#shaders) (`7.3.0`: 2,043 NVN stages in `data/nx/shader` and 2,042 NVN2 stages in `data/ounce/shader`, 2,899 unique keys, matching 100% of the 420 prewarm keys).
+
 ### Level-5 VFS3 shader archives
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` when the RomFS has Level-5's `VFS3` revision 1 archives.

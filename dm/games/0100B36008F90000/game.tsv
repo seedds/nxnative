@@ -1,0 +1,32 @@
+# INAZUMA ELEVEN: Victory Road 7.3.0 (v1376256), Level-5 engine, Nintendo SDK 20.5.15, NVN, CRIWARE, EOS/KITT.
+title_id	0100B36008F90000
+program_id	0100B36008F90000
+name	INAZUMA ELEVEN: Victory Road
+ipa	InazumaElevenVictoryRoad.ipa
+app_category	public.app-category.games
+
+build	v1376256	7.3.0	main=59c3a0725af8be743705da8d1da06873	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v1376256
+shader_versions	v1376256
+
+# subsdk0 supplies NintendoSDK_movie; five RomFS NROs (EOS and KITT) are rewritten and loaded via nn::ro.
+modules	main subsdk0 sdk
+romfs_marker	data/packs/4c5e1ac99f3aac0ad0701ec49cda3ae3.cpk
+zip_store	.bin:.cpk:.nro:.usm:.metallib
+
+# The NPDM declares 16 MiB of system resource (virtual address memory). At startup main reserves a
+# 32 GiB StandardAllocator (main+0x4a6d34), then a 0.75 GiB region (main+0x4ad07c), and after
+# language setup a second 0.50 GiB StandardAllocator (main+0x51ca24). Capping the first allocator
+# to 2.875 GiB leaves room for both later regions and 192 MiB spare inside the 4.375 GiB alias ceiling.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0xb8000000
+
+# The game calls nvnDeviceSetDepthMode with near = 0; offline pipeline bases use main0_z.
+depth_mode	zero
+
+shader_groups	/data/=data /.nrr/=nrr /nro/=nro
+shader_note	INAZUMA ELEVEN: Victory Road shaders

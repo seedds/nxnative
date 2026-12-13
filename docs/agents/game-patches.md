@@ -29,6 +29,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `host` | CPU-written textures uploaded without a flush | rendering | gap | judgement | 17 | `tex_dirty_upload`: [Batman: Arkham Asylum](../../dm/games/0100E870163CA000/README.md), [Borderlands 3](../../dm/games/01009970122E4000/README.md), [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md), [Ghost Trick: Phantom Detective](../../dm/games/010029B018432000/README.md), [Kirby Air Riders](../../dm/games/040077201BE50000/README.md), [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md), [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md), [OCTOPATH TRAVELER](../../dm/games/010057D006492000/README.md), [Persona 3 Portable](../../dm/games/0100DCD01525A000/README.md), [Resident Evil](../../dm/games/010050F00BC1A000/README.md), [SD GUNDAM G GENERATION CROSS RAYS](../../dm/games/010055700CEA8000/README.md), [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md), [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), [Yoshi's Crafted World](../../dm/games/01006000040C2000/README.md) | as tex_flush_upload, for pools the CPU writes without a flush |
 | `game` → `host` | MapPhysicalMemory limited to the application pool | memory | gap | judgement | 6 | `mem_map_limit`: [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md), [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md), [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md), [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md) | Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix |
 | `game` → `host` | StandardAllocator blocks of 64 KB and more aligned to 64 KB | memory | gap | judgement | 5 | `alloc_big_align`: [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md), [13 Sentinels: Aegis Rim (Asia)](../../dm/games/01008D7016438000/README.md), [13 Sentinels: Aegis Rim (Japan)](../../dm/games/010045C014650000/README.md), [Unicorn Overlord](../../dm/games/010069401ADB8000/README.md), [Unicorn Overlord (Asia)](../../dm/games/010054B01AD92000/README.md) | the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game |
+| `build` → `game` | separate NVN control memory from persistent blend states | rendering | gap | checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state | 2 | [LUNAR Remastered Collection (0100DCD01E9EE001)](../../dm/games/0100DCD01E9EE001/README.md); [LUNAR Remastered Collection (0100DCD01E9EE002)](../../dm/games/0100DCD01E9EE002/README.md) | the game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation. |
 | `build` → `host` | record-time copy of CPU staging bytes at one verified buffer-to-texture upload site | rendering | gap | judgement | 1 | `tex_copy_staging`: [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) | a main build ID and return address identify one CPU upload site because NVN also supports GPU-written buffer-to-texture copies; tracking GPU-written ranges would make staging capture general |
 | `game` → `host` | CPU vertex conversion over the vertices a draw reads | power | gap | judgement | 1 | `vconv_range`: [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the same vertices as the whole range, for less work; DM_NVN_VCONV_CHECK checks it: a default for every game after `regress.py check` on the games |
 | `game` → `host` | draw passes ordered by the game's own barriers | frame rate | gap | judgement | 1 | `draw_barriers`: [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | what NVN specifies: a default for every game after `regress.py check` on the games |
@@ -97,6 +98,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` |
+| [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
+| [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 |
@@ -559,6 +562,26 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - host [hle_fpslock.c:39](../../dm/host/hle_fpslock.c#L39): engine frame limit set to fps_target: NLG frame limiter target
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x144a0 bytes, `+0xda34`, `+0xdacc`, `+0xdadc` in it
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x1130c bytes, `+0xc758`, `+0xc7f0`, `+0xc800` in it
+
+### LUNAR Remastered Collection (0100DCD01E9EE001)
+
+[LUNAR Remastered Collection (0100DCD01E9EE001)](../../dm/games/0100DCD01E9EE001/README.md), `0100DCD01E9EE001`, [patches.py](../../dm/games/0100DCD01E9EE001/patches.py).
+
+- **`build` → `game`**, rendering, gap, checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state: separate NVN control memory from persistent blend states. The game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation.
+
+- **1.0.3 `main`** `13ce0943…` ([patches.py:4](../../dm/games/0100DCD01E9EE001/patches.py#L4))
+  - cut `+0x184a60`: load the control-only cursor instead of the state cursor
+  - cut `+0x184a7c`: add x1, x1, #0x400 instead of storing back the aligned cursor
+
+### LUNAR Remastered Collection (0100DCD01E9EE002)
+
+[LUNAR Remastered Collection (0100DCD01E9EE002)](../../dm/games/0100DCD01E9EE002/README.md), `0100DCD01E9EE002`, [patches.py](../../dm/games/0100DCD01E9EE002/patches.py).
+
+- **`build` → `game`**, rendering, gap, checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state: separate NVN control memory from persistent blend states. The game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation.
+
+- **1.0.3 `main`** `339936de…` ([patches.py:4](../../dm/games/0100DCD01E9EE002/patches.py#L4))
+  - cut `+0x159330`: load the control-only cursor instead of the state cursor
+  - cut `+0x15934c`: add x1, x1, #0x400 instead of storing back the aligned cursor
 
 ### Mario Kart World
 
@@ -1318,6 +1341,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `programs 1=0100C6F01C4F8001` | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan)](../../dm/games/0100C6F01C4F8000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0100D0B00FB74001 2=0100D0B00FB74002` | [XCOM 2 Collection](../../dm/games/0100D0B00FB74000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0100DBD024EF6001 2=0100DBD024EF6002 3=0100DBD024EF6003 4=0100DBD024EF6004 5=0100DBD024EF6005` | [BLUE REFLECTION Quartet (0100DBD024EF6000)](../../dm/games/0100DBD024EF6000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
+| `programs 1=0100DCD01E9EE001 2=0100DCD01E9EE002` | [LUNAR Remastered Collection (0100DCD01E9EE000)](../../dm/games/0100DCD01E9EE000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `pso_mtl4 on` | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game` → `host`, gap | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
 | `shader_key_skip 0x770+0x78` | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
 | `stdalloc_cap 0x50000000` | [Bluey: The Videogame](../../dm/games/01008C2019598000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |

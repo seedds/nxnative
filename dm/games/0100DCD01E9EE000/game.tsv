@@ -1,0 +1,26 @@
+# LUNAR Remastered Collection, launcher. Switch 1.0.3, SDK 18.3.2, NVN.
+
+title_id	0100DCD01E9EE000
+program_id	0100DCD01E9EE000
+programs	1=0100DCD01E9EE001 2=0100DCD01E9EE002
+name	LUNAR Remastered Collection
+ipa	LunarRemasteredCollection.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=ab67aa22b6e39923eacbc6d59ea76f85	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v196608
+shader_versions	v196608
+
+# The launcher has no imports that require NintendoSDK_movie.
+modules	main sdk
+romfs_marker	data_l.cpk
+zip_store	.cpk:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	LUNAR Remastered Collection shaders

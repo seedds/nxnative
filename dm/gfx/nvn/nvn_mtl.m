@@ -77,6 +77,7 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_hmap.h"
 #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
 #include "../../host/dm.h"
+#include "../../host/front_mac_present.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 #include <mach-o/dyld.h>
@@ -159,7 +160,7 @@ static NSMutableArray *g_l3_gpu_leaks;
 static int g_nvn_deswz_gpu;
 static id<MTLCommandQueue> g_q;
 static id<MTL4CommandQueue> g_q4;
-// The present's own queue (DM_PRESENT_QUEUE=1 or ab, off by default): a present waits there for its drawable, which the display can hold back for a refresh or more.
+// The present's own queue (DM_PRESENT_QUEUE=auto|0|1|ab; auto on Mac, 0 on iOS): a present waits there for its drawable, which an external display's direct scanout can hold back for a refresh or more.
 // On g_q4 that wait holds back every game command buffer committed after it (issue #2362, @gpu_q_ms). Snapshot presents read g_snap directly (g_snap_ev / g_pres_ev);
 // non-snapshot presents read a copy made on g_q4 into g_pring (g_pring_ev).
 static id<MTL4CommandQueue> g_pq4;
@@ -1334,18 +1335,50 @@ static void rop_f16_probe(void) {
     }
 }
 
-// DM_PRESENT_QUEUE=1 (or ab with DM_AB): run presents on a Metal 4 queue of their own (g_pq4), reusing present snapshots directly or copying non-snapshot pictures on g_q4.
-// Off (0) by default until built-in Mac latency and lower-bandwidth/iOS copy-cost A/B runs validate the default.
-static int g_present_queue_mode = -1;
+// DM_PRESENT_QUEUE=auto|0|1|ab (default auto on Mac: g_pq4 in NVN external opaque fullscreen; default 0 on iOS):
+// run presents on a Metal 4 queue of their own (g_pq4), reusing present snapshots directly or copying non-snapshot pictures on g_q4.
+static int g_present_queue_mode = FRONT_MAC_PQ_UNSET;
 static int present_queue_mode(void) {
-    if (g_present_queue_mode < 0) {
-        g_present_queue_mode = sw_mode("DM_PRESENT_QUEUE", 0);
-        if (g_present_queue_mode)
+    if (g_present_queue_mode == FRONT_MAC_PQ_UNSET) {
+        const char *e = getenv("DM_PRESENT_QUEUE");
+#if TARGET_OS_OSX
+        const int is_osx = 1;
+#else
+        const int is_osx = 0;
+#endif
+        int parsed = front_mac_present_queue_mode(e, is_osx);
+        if (parsed == FRONT_MAC_PQ_AB) {
+            g_present_queue_mode = sw_mode("DM_PRESENT_QUEUE", 0);
+        } else {
+            g_present_queue_mode = parsed;
+            if (e && *e && parsed == (is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF) && strcmp(e, "auto") && strcmp(e, "0"))
+                MLOG("[RED] DM_PRESENT_QUEUE=%s: auto, 0, 1 or ab; using %s", e, is_osx ? "auto" : "0");
+        }
+        if (g_present_queue_mode > 0)
             MLOG("present: %s (DM_PRESENT_QUEUE)", g_present_queue_mode >= 2
                  ? "alternating between a queue of its own and the game's queue (DM_AB)"
                  : "a queue of its own (reuses present snapshots directly; copies other presents on the game's queue)");
+        else if (g_present_queue_mode == FRONT_MAC_PQ_AUTO)
+            MLOG("present: auto queue policy (a queue of its own in external opaque fullscreen; DM_PRESENT_QUEUE=0/1 overrides)");
     }
     return g_present_queue_mode;
+}
+static int present_queue_ensure(void) {   // mtl_init_once (for 1/ab) or presenting thread (lazy for auto)
+    if (g_pq4) return 1;
+    if (!g_q4 || g_classic) return 0;
+    dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    static dispatch_queue_t pfq; pfq = dispatch_queue_create("dm.nvn.mtl4-present-feedback", feedback_attr);   // its feedback queue of its own: the present's feedback never waits behind the game's (the descriptor does not hold it)
+    dispatch_queue_set_specific(pfq, &g_feedback_key, &g_feedback_key, NULL);
+    MTL4CommandQueueDescriptor *pqd = [MTL4CommandQueueDescriptor new]; pqd.feedbackQueue = pfq;
+    NSError *re = nil;
+    id<MTL4CommandQueue> pq = [g_dev newMTL4CommandQueueWithDescriptor:pqd error:&re];
+    if (!pq) { MLOG("[RED] present: no queue of its own (%s); presents stay on the game's queue", re.localizedDescription.UTF8String); g_present_queue_mode = FRONT_MAC_PQ_OFF; return 0; }
+    for (int i = 0; i < 3; i++) {
+        if (!(g_pring[i].cb = [g_dev newCommandBuffer])) MDIE("failed to create the present copy's MTL4CommandBuffer[%d]", i);
+    }
+    if (!(g_pring_ev = [g_dev newSharedEvent]) || !(g_pres_ev = [g_dev newSharedEvent])) MDIE("failed to create the present queue events");
+    g_pq4 = pq;
+    return 1;
 }
 static void pool_fallback_init(void);
 static void mtl_init_once(void) {
@@ -1381,13 +1414,6 @@ static void mtl_init_once(void) {
         MTL4CommandQueueDescriptor *q4d = [MTL4CommandQueueDescriptor new]; q4d.feedbackQueue = g_feedback_q;
         g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
         if (!g_q4) no4 = "failed to create the MTL4CommandQueue";
-        if (g_q4 && present_queue_mode()) {   // its feedback queue of its own: the present's feedback never waits behind the game's
-            static dispatch_queue_t pfq; pfq = dispatch_queue_create("dm.nvn.mtl4-present-feedback", feedback_attr);   // the descriptor does not hold it
-            dispatch_queue_set_specific(pfq, &g_feedback_key, &g_feedback_key, NULL);
-            MTL4CommandQueueDescriptor *pqd = [MTL4CommandQueueDescriptor new]; pqd.feedbackQueue = pfq;
-            g_pq4 = [g_dev newMTL4CommandQueueWithDescriptor:pqd error:&re];
-            if (!g_pq4) { MLOG("[RED] present: no queue of its own (%s); presents stay on the game's queue", re.localizedDescription.UTF8String); g_present_queue_mode = 0; re = nil; }
-        }
     }
     if (no4) {
         const char *why = re ? re.localizedDescription.UTF8String : "";
@@ -1417,9 +1443,8 @@ static void mtl_init_once(void) {
         if (!g_present_alloc4[i]) MDIE("failed to create present MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
         g_present_cb[i] = [g_dev newCommandBuffer];
         if (!g_present_cb[i]) MDIE("failed to create present MTL4CommandBuffer[%d]", i);
-        if (g_pq4 && !(g_pring[i].cb = [g_dev newCommandBuffer])) MDIE("failed to create the present copy's MTL4CommandBuffer[%d]", i);
     }
-    if (g_pq4 && (!(g_pring_ev = [g_dev newSharedEvent]) || !(g_pres_ev = [g_dev newSharedEvent]))) MDIE("failed to create the present queue events");
+    if (present_queue_mode() > 0) present_queue_ensure();
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 1;
     NSError *ate = nil;
@@ -33683,6 +33708,13 @@ static id<MTLTexture> present_copy(id<MTLTexture> src, int k, uint64_t ticket) {
     return v;
 }
 static int g_pq_used_q4 = 1;   // presenting thread only: 1 when the last committed present ran on g_q4, 0 on g_pq4 (drains across queue switches for shared g_fx_present)
+int front_fullscreen(void);
+int front_screen_builtin(void);
+static void present_ring_free(void) {   // caller drained g_pq_inflight (every copy and present reading g_pring has completed)
+    int freed = 0;
+    for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
+    if (freed) res_commit();
+}
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
@@ -33782,7 +33814,22 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     // With DM_PRESENT_QUEUE active, presents run on g_pq4 so waitForDrawable: cannot hold back g_q4.
     // A snapshot present (snap_v != 0) reads its g_snap slot directly (no second copy; ordered via g_snap_ev / g_pres_ev);
     // a non-snapshot present copies into g_pring on g_q4 first (present_copy, ordered via g_pring_ev).
-    int want_pq = g_pq4 && sw_on(g_present_queue_mode);
+    // External producers (Vulkan/GL, serial >= EXT_SERIAL) already render off g_q4 and always stay on g_q4.
+    int pq_mode = present_queue_mode(), ext_prod = serial >= EXT_SERIAL;
+#if TARGET_OS_OSX
+    const int is_osx = 1;
+#else
+    const int is_osx = 0;
+#endif
+    int want_pq = front_mac_present_queue_want(pq_mode, is_osx, front_fullscreen(), front_screen_builtin(), layer.opaque, ext_prod, pq_mode >= 2 ? sw_on(pq_mode) : 0);
+    if (want_pq) want_pq = present_queue_ensure();
+    if (pq_mode == FRONT_MAC_PQ_AUTO && !ext_prod) {
+        static int auto_was;
+        if (want_pq != auto_was) {
+            auto_was = want_pq;
+            MLOG("present: %s (DM_PRESENT_QUEUE=auto; frame %llu)", want_pq ? "external opaque fullscreen uses a queue of its own" : "back to the game's queue", (unsigned long long)atomic_load(&g_cur_frame));
+        }
+    }
     id<MTL4CommandQueue> q = g_q4; id<MTLTexture> show = src; int copied = 0;
     if (want_pq) {
         NSUInteger cr[4]; if (!present_crop_rect(src, crop, cr)) return 0;
@@ -33798,7 +33845,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
             if (!g_pq_used_q4) present_drain_inflight();
         }
     } else if (!g_pq_used_q4) {
-        present_drain_inflight();   // DM_PRESENT_QUEUE=ab switched back to g_q4: drain g_pq4 presents first
+        present_drain_inflight();   // switched back to g_q4 (auto exit or DM_PRESENT_QUEUE=ab): drain g_pq4 presents first
+        if (pq_mode == FRONT_MAC_PQ_AUTO) present_ring_free();
     }
     uint64_t hold_v = atomic_load(&g_present_hold_v); id<MTLSharedEvent> hold = hold_v ? g_present_hold : nil;
     if (hold) [q waitForEvent:hold value:hold_v];
@@ -34250,6 +34298,7 @@ static CAFrameRateRange link_range(int mode) {
 // and why a fixed-rate screen still has about 20 ms more presentation delay with the link at either latency, remain open (docs/reference/frame-rate.md)
 __attribute__((weak)) int front_fullscreen(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) int front_screen_variable_refresh(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
+__attribute__((weak)) int front_screen_builtin(void) { return 1; }   // front_mac.m; graphics unit tests and iOS have none
 // Latency 2 also while the automatic 60 Hz link shows the late frames of a 30 fps cap at the next vsync (hle_nvn.c fstep_tick, mtl_set_fstep_fine): at latency 1 it calls back
 // 16.5 ms before the target time and takes a frame whose GPU work is still running, so on a ProMotion screen the present lands one 120 Hz refresh late and the link skips its next
 // tick; the acquire, which counts ticks, then held each frame 50 ms (Ocarina of Time's title on an M1 iPad: 40 ms frames, 25 → 20 fps) or the screen showed them 33 / 38 / 42 ms
@@ -34444,11 +34493,7 @@ static void present_suspend_wait(void) {
     pthread_mutex_unlock(&g_pq_mu);
     // Every copy runs before a present command buffer counted in g_pq_inflight, so the copy ring is idle now: it goes while the game is suspended and is made again at the next
     // present. None is running (above), and none starts until the resume clears g_present_suspended (present_now returns at it)
-    if (g_pq4 && atomic_load(&g_present_suspended)) {
-        int freed = 0;
-        for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
-        if (freed) res_commit();
-    }
+    if (g_pq4 && atomic_load(&g_present_suspended)) present_ring_free();
 }
 static void *present_main(void *arg) {
     (void)arg;

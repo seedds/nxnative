@@ -115,6 +115,37 @@ int main(void) {
     CHECK(front_mac_pick_screen("\xff\xfe", screens, nscreens) == -1, "invalid UTF-8 -> none without crash");
     CHECK(front_mac_pick_screen("\xd9\xa1", screens, nscreens) == -1, "non-ASCII Unicode digit is not treated as index 0");
 
+    // DM_PRESENT_QUEUE parsing and auto policy (#2362)
+    CHECK(front_mac_present_queue_mode(NULL, 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE unset on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE empty on Mac -> auto");
+    CHECK(front_mac_present_queue_mode(NULL, 0) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE unset on iOS -> off");
+    CHECK(front_mac_present_queue_mode("auto", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE=auto on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("auto", 0) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE=auto on iOS -> auto");
+    CHECK(front_mac_present_queue_mode("0", 1) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE=0 -> off");
+    CHECK(front_mac_present_queue_mode("1", 1) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=1 -> on");
+    CHECK(front_mac_present_queue_mode("1", 0) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=1 on iOS -> on");
+    CHECK(front_mac_present_queue_mode("2", 1) == FRONT_MAC_PQ_ON, "DM_PRESENT_QUEUE=2 -> on");
+    CHECK(front_mac_present_queue_mode("ab", 1) == FRONT_MAC_PQ_AB, "DM_PRESENT_QUEUE=ab -> ab");
+    CHECK(front_mac_present_queue_mode("ab:1/2", 0) == FRONT_MAC_PQ_AB, "DM_PRESENT_QUEUE=ab:1/2 -> ab");
+    CHECK(front_mac_present_queue_mode("bogus", 1) == FRONT_MAC_PQ_AUTO, "DM_PRESENT_QUEUE invalid on Mac -> auto");
+    CHECK(front_mac_present_queue_mode("bogus", 0) == FRONT_MAC_PQ_OFF, "DM_PRESENT_QUEUE invalid on iOS -> off");
+
+    // Auto mode enables g_pq4 only for Mac NVN opaque fullscreen on an external display
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 1, 0, 0) == 1, "auto: Mac external opaque fullscreen NVN -> on");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 0, 0, 1, 0, 0) == 0, "auto: Mac external window -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 1, 1, 0, 0) == 0, "auto: Mac built-in opaque fullscreen -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 0, 0, 0) == 0, "auto: Mac external composited fullscreen -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 1, 1, 0, 1, 1, 0) == 0, "auto: Mac external opaque fullscreen Vulkan/GL -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AUTO, 0, 1, 0, 1, 0, 0) == 0, "auto: iOS -> off");
+    // Explicit overrides (0/1/ab), with external Vulkan/GL producers always staying on g_q4
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_OFF, 1, 1, 0, 1, 0, 1) == 0, "DM_PRESENT_QUEUE=0 -> always off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 1, 0, 1, 0, 0, 0) == 1, "DM_PRESENT_QUEUE=1 -> on for NVN in any window/screen");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 0, 0, 1, 1, 0, 0) == 1, "DM_PRESENT_QUEUE=1 on iOS -> on for NVN");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_ON, 1, 1, 0, 1, 1, 0) == 0, "DM_PRESENT_QUEUE=1 -> off for Vulkan/GL external producer");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 0, 1, 1, 0, 0) == 0, "DM_PRESENT_QUEUE=ab phase off -> off");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 0, 1, 1, 0, 1) == 1, "DM_PRESENT_QUEUE=ab phase on -> on");
+    CHECK(front_mac_present_queue_want(FRONT_MAC_PQ_AB, 1, 1, 0, 1, 1, 1) == 0, "DM_PRESENT_QUEUE=ab phase on, Vulkan/GL -> off");
+
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

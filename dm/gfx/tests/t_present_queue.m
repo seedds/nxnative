@@ -22,6 +22,7 @@
 @end
 static CAMetalLayer *g_test_layer;
 void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
+int g_test_fs, g_test_builtin = 1;
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
@@ -145,20 +146,84 @@ static void snap_cases(tex_t *a, tex_t *b, tex_t *c) {
     CHECK("no g_pring textures were allocated across snapshot presents", pring_allocs == 0);
 }
 
+static void auto_cases(tex_t *a, tex_t *b) {
+    // Default auto mode on macOS: lazy g_pq4 creation only for NVN opaque fullscreen on an external display,
+    // skipping built-in, windowed, composited, and external Vulkan/GL producers, and freeing g_pring on exit.
+    CHECK("auto: g_pq4 is not created eagerly at mtl_init", g_pq4 == nil);
+    g_test_layer.opaque = YES; g_test_fs = 0; g_test_builtin = 1;
+    present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); tick();
+    CHECK("auto: windowed built-in stays on g_q4", presents_done() && g_pq4 == nil && g_pq_used_q4 == 1);
+
+    g_test_fs = 1; g_test_builtin = 1;
+    present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); tick();
+    CHECK("auto: built-in opaque fullscreen stays on g_q4", presents_done() && g_pq4 == nil && g_pq_used_q4 == 1);
+
+    g_test_fs = 1; g_test_builtin = 0; g_test_layer.opaque = NO;
+    present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); tick();
+    CHECK("auto: external composited fullscreen stays on g_q4", presents_done() && g_pq4 == nil && g_pq_used_q4 == 1);
+
+    // External producer (Vulkan/GL, serial >= EXT_SERIAL) in external opaque fullscreen still stays on g_q4
+    g_test_layer.opaque = YES;
+    MTLTextureDescriptor *ed = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    ed.storageMode = MTLStorageModeShared; ed.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> emt = [g_dev newTextureWithDescriptor:ed];
+    uint8_t ebytes[256]; memset(ebytes, 160, sizeof ebytes);
+    [emt replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:ebytes bytesPerRow:32];
+    uint64_t eser = mtl_ext_tex((__bridge void *)emt);
+    mtl_present_ext(eser, 1. / 60, NULL, 0, NULL, 0); tick();
+    CHECK("auto: external Vulkan/GL producer in external opaque fullscreen stays on g_q4", presents_done() && g_pq4 == nil && g_pq_used_q4 == 1);
+    mtl_ext_tex_release(eser);
+
+    // NVN texture in external opaque fullscreen lazily creates g_pq4 and isolates waitForDrawable: from g_q4
+    id<MTLSharedEvent> ev = hold_presents();
+    present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> ext_dr = tick();
+    CHECK("auto: external opaque fullscreen lazily created g_pq4", g_pq4 != nil && g_pq_used_q4 == 0);
+    uint64_t fence = submit(nil, 0);
+    CHECK("auto: game submission completes while external fullscreen present is held", mtl_wait(fence, 500000000ull));
+    release_presents(ev);
+    CHECK("auto: external fullscreen present completed", presents_done() && bad_pixels(ext_dr.texture, 50, 150) == 0);
+    id<MTLTexture> pring_tex = nil;
+    for (int k = 0; k < 3; k++) if (g_pring[k].tex) { pring_tex = g_pring[k].tex; break; }
+    CHECK("auto: g_pring texture allocated and resident while active", pring_tex != nil && [g_res containsAllocation:pring_tex]);
+
+    // Exiting fullscreen drains g_pq4, switches back to g_q4, and frees g_pring textures
+    g_test_fs = 0;
+    present_enqueue(b, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> win_dr = tick();
+    CHECK("auto: exiting fullscreen returned to g_q4", presents_done() && g_pq_used_q4 == 1 && bad_pixels(win_dr.texture, 100, 100) == 0);
+    int left = 0; for (int k = 0; k < 3; k++) left += g_pring[k].tex != nil;
+    CHECK("auto: exiting fullscreen freed g_pring and removed it from residency", left == 0 && ![g_res containsAllocation:pring_tex]);
+
+    // Re-entering external opaque fullscreen works cleanly after g_pring was freed
+    g_test_fs = 1; g_test_builtin = 0; g_test_layer.opaque = YES;
+    ev = hold_presents();
+    present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> re_dr = tick();
+    fence = submit(nil, 0);
+    CHECK("auto: re-entering external opaque fullscreen isolates g_q4 again", g_pq_used_q4 == 0 && mtl_wait(fence, 500000000ull));
+    release_presents(ev);
+    CHECK("auto: re-entered external fullscreen present completed cleanly", presents_done() && bad_pixels(re_dr.texture, 50, 150) == 0);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(30); setvbuf(stdout, NULL, _IONBF, 0);
     int snap = argc > 1 && !strcmp(argv[1], "snap");
+    int auto_mode = argc > 1 && !strcmp(argv[1], "auto");
     setenv("DM_PRESENT_HZ", "0", 1);
     setenv("DM_PRESENT_SNAP", snap ? "1" : "0", 1);
-    setenv("DM_PRESENT_QUEUE", "1", 0);   // default on for this test unless overridden
+    if (auto_mode) unsetenv("DM_PRESENT_QUEUE");
+    else setenv("DM_PRESENT_QUEUE", "1", 0);   // default on for this test unless overridden
     mtl_init();
-    printf("encode thread %s, snap %s\n", rec_on() ? "on" : "off", snap ? "on" : "off");
+    printf("encode thread %s, snap %s, auto %s\n", rec_on() ? "on" : "off", snap ? "on" : "off", auto_mode ? "on" : "off");
     mtl_wait(submit(nil, 0), 2000000000ull);   // before there is a layer: with one, the first submission runs the prepare step, which reads the profile's shader map
     g_test_layer = offscreen_layer(); g_layers = [NSMutableArray new];
     mtl_present_layer(8, 8);
     // Display-link mode without a link thread: the present thread leaves the queue to the callback (t_present_alloc.m)
     g_dm_present_link = 1; g_link_started = 1; g_link_owns_layer = 1; g_delegate = [NvMetalDisplayLinkDelegate new];
     tex_t a = source(95001, 50, 150), b = source(95002, 100, 100), c = source(95003, 200, 200);
+    if (auto_mode) {
+        auto_cases(&a, &b);
+        printf("t_present_queue (auto, encode thread %s): %d checks, %d failed\n", rec_on() ? "on" : "off", checks, failed);
+        return failed != 0;
+    }
     present_enqueue(&a, 1. / 60, NULL, 0, 0, NULL);
     if (snap) { snap_commit_wait(g_snap_v); [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]; }
     tick(); presents_done();   // the first present compiles the present pipeline

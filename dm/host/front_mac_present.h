@@ -69,6 +69,38 @@ static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) 
     return !window_top && fs_env && strcmp(fs_env, "0") != 0;
 }
 
+// Dedicated Metal 4 present queue policy (nvn_mtl.m DM_PRESENT_QUEUE, GitHub issue #2362):
+// - macOS default ("auto"): isolate waitForDrawable: onto g_pq4 only for NVN opaque (Direct-to-Display)
+//   fullscreen on an external display, avoiding g_pring[3] memory/copy cost in windowed mode, composited
+//   fullscreen, built-in Mac displays, and Vulkan/GL (external producers already render off g_q4).
+// - iOS default ("0"): off until lower-bandwidth / 8 GB devices are validated.
+// - Explicit "0", "1", "ab" (or "auto") override on any platform; external producers (serial >= EXT_SERIAL)
+//   always stay on g_q4 because their rendering is already on their own Metal queue.
+enum {
+    FRONT_MAC_PQ_UNSET = -2,
+    FRONT_MAC_PQ_AUTO = -1,
+    FRONT_MAC_PQ_OFF = 0,
+    FRONT_MAC_PQ_ON = 1,
+    FRONT_MAC_PQ_AB = 2,
+};
+
+static inline int front_mac_present_queue_mode(const char *env, int is_osx) {
+    if (!env || !*env) return is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF;
+    if (!strcmp(env, "auto")) return FRONT_MAC_PQ_AUTO;
+    if (!strncmp(env, "ab", 2)) return FRONT_MAC_PQ_AB;
+    if (!strcmp(env, "0")) return FRONT_MAC_PQ_OFF;
+    if (!strcmp(env, "1") || atoi(env) != 0) return FRONT_MAC_PQ_ON;
+    return is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF;
+}
+
+static inline int front_mac_present_queue_want(int mode, int is_osx, int fullscreen, int builtin, int opaque, int ext_producer, int ab_on) {
+    if (ext_producer) return 0;
+    if (mode == FRONT_MAC_PQ_OFF) return 0;
+    if (mode == FRONT_MAC_PQ_ON) return 1;
+    if (mode == FRONT_MAC_PQ_AUTO) return is_osx && fullscreen && !builtin && opaque;
+    return ab_on != 0;
+}
+
 // Startup screen selection (DM_SCREEN, front_mac.m):
 // - All-ASCII digits: CGDirectDisplayID (NSScreenNumber, compatible with external front ends such as NX2Apple); no fallback to name matching.
 // - "#<digits>": 0-based index into NSScreen.screens; no fallback to name matching.

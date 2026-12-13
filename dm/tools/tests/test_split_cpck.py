@@ -87,6 +87,25 @@ class BackslashZip(unittest.TestCase):
                     self.assertEqual(ss.zip_member(z, 'config/x.cfg', False), b'r_x=1')
                     self.assertEqual(ss.zip_member(z, 'config/empty.cfg', False), b'')
 
+    def test_empty_deflate_placeholder_without_stream(self):
+        d = bytearray(backslash_zip([('a/b.txt', b'')], zipfile.ZIP_STORED))
+        with zipfile.ZipFile(io.BytesIO(d)) as z:
+            struct.pack_into('<H', d, 8, zipfile.ZIP_DEFLATED)
+            struct.pack_into('<H', d, z.start_dir + 10, zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(io.BytesIO(d)) as z:
+            self.assertEqual(ss.zip_member(z, 'a/b.txt', False), b'')
+
+    def test_terrain_only_skips_identified_pixel_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / 'terraintexture.pak'
+            with zipfile.ZipFile(p, 'w') as z:
+                z.writestr('tile0_0.raw', struct.pack('<II', 64, 64) + bytes(64 * 64 * 3))
+                z.writestr('tile0_1.raw', struct.pack('<II', 64, 64) + bytes(12))
+            with patch.object(ss, 'scan_blob') as scan:
+                ss.zip_shaders(p, p.name, ['tile0_0.raw', 'tile0_1.raw'], [])
+                self.assertEqual(scan.call_count, 1)
+                self.assertTrue(scan.call_args.args[1].endswith('/tile0_1.raw'))
+
     def test_another_name_is_red(self):
         d = bytearray(backslash_zip([('a/b.txt', b'x')]))
         d[30:37] = b'a\\c.txt'

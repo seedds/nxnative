@@ -2171,7 +2171,9 @@ def local_zip_member(z, info):
     if local_name.replace('\\', '/') != info.orig_filename.replace('\\', '/'):
         red(f'{info.filename}: the local header names {local!r}')
     z.fp.seek(info.header_offset + 30 + nlen + xlen); d = z.fp.read(info.compress_size)
-    if info.compress_type == 0: out = d[:info.file_size]
+    # CryEngine also marks empty placeholders as Deflate without storing a stream.
+    if info.compress_type == 8 and info.compress_size == info.file_size == 0: out = b''
+    elif info.compress_type == 0: out = d[:info.file_size]
     elif info.compress_type == 8:
         dec = zlib.decompressobj(-15)
         try: out = dec.decompress(d, info.file_size + 1)
@@ -2341,6 +2343,13 @@ def zip_shaders(path, rel, names, out):
         source.seek(0)
         viper = source.read(4) == VZIP
         for nm in names:
+            # CryEngine terrain tiles contain two dimensions and RGB pixels. Identify
+            # them before inflating the body (Crysis 3 ships a short Canyon tile).
+            if os.path.basename(rel).lower() == 'terraintexture.pak' and re.fullmatch(r'tile\d+_\d+\.raw', nm):
+                info = z.getinfo(nm)
+                if info.file_size > 8:
+                    with z.open(info) as tile: width, height = struct.unpack('<II', tile.read(8))
+                    if info.file_size == 8 + 3 * width * height: continue
             d = zip_member(z, nm, viper)
             label = f'/{rel}/{nm}'
             name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()

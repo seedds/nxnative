@@ -1,6 +1,8 @@
 // Opt-in NDJSON session lifecycle events (DM_EVENTS; docs/frontends.md).
 // One JSON object per line appended to the file named by DM_EVENTS:
 //   start: {"schema":1,"ev":"start","t":<unix s>,"pid":<pid>,"title_id":...,"version":...,"commit":...,"chain":...}
+//   frame: {"schema":1,"ev":"frame","t":<unix s>,"pid":<pid>}: the first frame on screen
+//   commit: {"schema":1,"ev":"commit","t":<unix s>,"pid":<pid>,"user":<1..8>,"n":<commit count>}: a save commit
 //   end:   {"schema":1,"ev":"end","t":<unix s>,"pid":<pid>,"outcome":"quit"|"crash"|"gpu_lost"|"boot_failed",...}
 // Async-signal-safety: init pre-opens the descriptor and pre-formats the escaped metadata suffix once;
 // start and all end paths format into a fixed stack buffer using integer arithmetic and emit via write(2).
@@ -183,6 +185,34 @@ void dm_session_events_start(void) {
     sbuf b = { buf, 0, sizeof buf - 2 };
     sb_head(&b, "start");
     if (g_meta_len) sb_bytes(&b, g_meta, g_meta_len);
+    buf[b.n++] = '}';
+    buf[b.n++] = '\n';
+    write_all(fd, buf, b.n);
+}
+
+// The game's first frame on screen: the session is playable (docs/frontends.md, Session events). Once, after start, before any end
+void dm_session_events_frame(void) {
+    static _Atomic int framed;
+    int fd = atomic_load_explicit(&g_fd, memory_order_acquire);
+    if (fd < 0 || !atomic_load_explicit(&g_started, memory_order_acquire) || atomic_load_explicit(&g_ended, memory_order_acquire)) return;
+    if (atomic_exchange_explicit(&framed, 1, memory_order_acq_rel)) return;
+    char buf[256];
+    sbuf b = { buf, 0, sizeof buf - 2 };
+    sb_head(&b, "frame");
+    buf[b.n++] = '}';
+    buf[b.n++] = '\n';
+    write_all(fd, buf, b.n);
+}
+
+// A save commit went through (hle_fs.c): user is the 0-based slot whose cloud archive holds it (the device save counts as user 0's), n the process's commit count
+void dm_session_events_commit(int user, int n) {
+    int fd = atomic_load_explicit(&g_fd, memory_order_acquire);
+    if (fd < 0 || atomic_load_explicit(&g_ended, memory_order_acquire)) return;
+    char buf[256];
+    sbuf b = { buf, 0, sizeof buf - 2 };
+    sb_head(&b, "commit");
+    sb_str(&b, ",\"user\":"); sb_i64(&b, user + 1);
+    sb_str(&b, ",\"n\":"); sb_i64(&b, n);
     buf[b.n++] = '}';
     buf[b.n++] = '\n';
     write_all(fd, buf, b.n);

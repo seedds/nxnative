@@ -342,6 +342,13 @@ static _Atomic int g_up_pending;
 static _Atomic int g_gpu_lost;
 void front_gpu_lost(void);
 __attribute__((weak)) void front_gpu_lost(void) { MDIE("GPU access revoked: macOS runs none of this process's GPU work any more"); }   // the Mac front end leaves full screen, says why and quits
+__attribute__((weak)) void dm_session_first_frame(void) {}   // hle_lifecycle.c: the session is playable (graphics unit tests have no host)
+// DM_FIRST_FRAME=<n> (diagnostic): the n-th present counts as the session's first frame, so a test can end a session before it (1 by default)
+static uint64_t first_frame_n(void) {
+    static uint64_t n;
+    if (!n) { const char *e = getenv("DM_FIRST_FRAME"); n = e && strtoull(e, NULL, 10) > 0 ? strtoull(e, NULL, 10) : 1; }
+    return n;
+}
 __attribute__((weak)) void dm_session_events_end_gpu_lost(void) {}   // session_events.c provides the strong definition (graphics unit tests link without it)
 __attribute__((weak)) void dm_session_events_end_boot_failed(void) {}
 // Metal 4 reports a commit's error as MTL4CommandQueueErrorTimeout with no text, and the command buffer's own error underneath (NSUnderlyingErrorKey, NSMultipleUnderlyingErrorsKey):
@@ -33720,6 +33727,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
+    if (g_present_n == first_frame_n()) dm_session_first_frame();
     if (!g_fg_owing) gpu_keep_note(period);
     if (bootprof() && (g_present_n == 1 || g_present_n % 120 == 0)) {
         if (g_present_n == 1) g_bp_first_present = bp_now() - g_bp_t0;

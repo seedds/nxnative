@@ -55,6 +55,7 @@ DM_EXEFS_PATCHES	path	`=<dir>[:<dir>…]`: folders of Atmosphère/IPSwitch ExeFS
 DM_EXFAT_DIR	test	`=<folder on an exFAT volume>`: `test_shader_cache.py` (`Renumbered`) makes its cache files there, so `test_on_the_drive` writes and reads 200 entries on that drive, whose new file may take another inode at its first write (issue #2434), without checking how often the store opened it
 DM_EXL_TRACE	diagnostic	`=1` logs the first four code words written per view by an exlaunch mod plugin (`hle_exl.c`)
 DM_FD_LOG	diagnostic	`=<seconds>` logs, every that many seconds, the number and kinds of file descriptors the process has open
+DM_FIRST_FRAME	diagnostic	`=<n>`: the n-th frame on screen counts as the session's first (1 by default), so a test can end a session before its first frame (`nvn_mtl.m`; `DM_SAVE_FIRST_FRAME`)
 DM_FIXED_TIME	switch	`=<seconds>`: the user clock always returns that time and the host time zone is pinned to UTC, for deterministic comparison
 DM_FOCUS_KEEP	switch	`1` keeps the game in focus while its Mac window is up, whichever app is active. This is the default with `DM_KEYS`, `DM_CTL` or `DM_PAD_BACKGROUND=1`. Set `0` to follow desktop focus changes. Minimizing still reports Background.
 DM_FONT_DIR	path	Folder of the shared-font stand-ins (`standard.ttf`, `nintendo_ext.ttf` with the button icons); the app, the Mac launcher and the NSP script set it

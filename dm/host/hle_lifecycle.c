@@ -10,6 +10,18 @@
 #include <unistd.h>
 void hlecount_flush(void); void dm_rec_finish(void);
 __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_events.c provides the strong definition (t_pso_archive links hle_lifecycle.c alone)
+__attribute__((weak)) void dm_session_events_frame(void) {}
+__attribute__((weak)) void save_sync_confirm(void) {}
+__attribute__((weak)) void front_first_frame(void) {}
+// The game's first frame on screen (the graphics layer's first present): the session is playable. DM_EVENTS gets its frame line, the saves held since the start may
+// go to the cloud (save_sync_confirm), and an app that hosts the engine hears it (front_first_frame, front.h). On the present thread: nothing here blocks
+void dm_session_first_frame(void) {
+    static _Atomic int once; if (atomic_exchange(&once, 1)) return;
+    LOG("first frame on screen");
+    dm_session_events_frame();
+    save_sync_confirm();
+    front_first_frame();
+}
 // The drain waits for the NVN calls under way. One that compiles its pipeline can take seconds (a draw waiting in pso_get → arch_capture → MTLCompiler: the stall a harness stops a
 // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
 // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way

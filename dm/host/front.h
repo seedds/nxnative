@@ -113,6 +113,10 @@ void front_save_failed(int err);
 // front end keeps: a FATAL line and an abort. Called on Metal's feedback queue; the front end switches to the main thread itself and must not block
 void front_gpu_lost(void);
 
+// The game's first frame on screen (dm_session_first_frame, hle_lifecycle.c, once): the session is playable, its saves may go to the cloud from now on, and DM_EVENTS has
+// its frame line. For an app that hosts the engine in its own process (docs/frontends.md); the bundled front ends do not implement it. Called on the present thread: return at once
+void front_first_frame(void);
+
 // Offline HTML pages (the web applet's offline pages; hle_web.c): a web view over the game picture (web_apple.m, Mac and iPhone). Called from guest threads; the front end works on its main
 // thread. front_web_open: dir = the folder the document path is relative to (an HtmlDocument's html-document), path = the document path with its query, callback = the URL prefix whose
 // loading ends the page (exit reason 3, the URL as the last URL), hidden = loaded without being shown until front_web_show. 0 = opened; -1 = no web view (no window): the caller's

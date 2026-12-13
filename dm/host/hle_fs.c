@@ -20,6 +20,8 @@
 #include <sys/xattr.h>
 #include "romfs_image.h"
 #include "programs_tsv.h"
+#include "session_events.h"
+__attribute__((weak)) void dm_session_events_commit(int user, int n) { (void)user; (void)n; }   // session_events.c in the host; the fs tests link this file without it
 #include "arh1.h"
 #include <ctype.h>
 #include <fts.h>
@@ -1348,6 +1350,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
+        if (g_mnt[txn].sync_user >= 0) dm_session_events_commit(g_mnt[txn].sync_user, n);   // DM_EVENTS: what the front end reads committed saves on
         if (g_mnt[txn].sync_user >= 0) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }
     return r;

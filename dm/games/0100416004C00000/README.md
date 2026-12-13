@@ -42,6 +42,7 @@ On an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2, the standing opening v
 
 ## Found on this game
 
+- [macOS Game Mode holds the GPU at its lowest clock](../../../docs/reference/frame-rate.md#macos-game-mode-holds-the-gpu-at-its-lowest-clock): clean on an M2 Pro (2026-12-13), 7 minutes in play with Game Mode on at GPU p50 14.08 to 14.16 ms a block, the same with the key false.
 - [id Tech GLSLC programs in RES archives](../../../docs/reference/shaders.md#id-tech-glslc-programs-in-res-archives).
 - [Subword stores into halfword-aligned storage buffers](../../../docs/reference/shaders.md#subword-stores-into-halfword-aligned-storage-buffers).
 - [A UDP socket with SOCK_NONBLOCK in its type is refused offline](../../../docs/reference/services.md#a-udp-socket-with-sock_nonblock-in-its-type-is-refused-offline).

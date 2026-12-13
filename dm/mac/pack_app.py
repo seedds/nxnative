@@ -150,14 +150,14 @@ def make_icns(jpg, out):   # the icon at every size an .icns holds: the game's o
 
 
 def info_plist(a, minos, icon):
-    # LSSupportsGameMode off unless --game-mode is given (a test of one app): macOS's Game Mode holds the GPU at its lowest clock while it is busy (docs/reference/frame-rate.md, macOS Game Mode holds the GPU at its lowest clock)
+    # LSSupportsGameMode on unless --no-game-mode is given: on an M4 Pro macOS's Game Mode held the GPU at its lowest clock while busy, in the one game and the plain Metal app measured (docs/reference/frame-rate.md, macOS Game Mode holds the GPU at its lowest clock); on an M2 Pro it changed nothing in two games
     p = {'CFBundleName': a.name, 'CFBundleDisplayName': a.name, 'CFBundleIdentifier': a.bundle_id or f'org.nxnative.{a.title_id.lower()}',
          'CFBundleVersion': a.version or '1.0', 'CFBundleShortVersionString': a.version or '1.0', 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': EXE,
          'CFBundleInfoDictionaryVersion': '6.0', 'LSMinimumSystemVersion': minos, 'LSArchitecturePriority': ['arm64'], 'NSHighResolutionCapable': True,
          'NSBluetoothAlwaysUsageDescription': 'Connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.',
          'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
          'NSBonjourServices': ['_http._tcp'],   # lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h)
-         'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': bool(getattr(a, 'game_mode', False)), 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1,
+         'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': bool(getattr(a, 'game_mode', True)), 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1,
          # the launcher's commands for a front end (launcher.c; docs/frontends.md): an app without the key starts the game whatever it is given, so a front end asks only an app that lists one
          'DMLauncherCommands': ['update-prewarm']}
     if icon: p['CFBundleIconFile'] = 'AppIcon'
@@ -711,7 +711,7 @@ def parse(argv):
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
     ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')
-    ap.add_argument('--game-mode', action='store_true', help='LSSupportsGameMode true: let macOS Game Mode turn on for this app (off by default: on some Macs Game Mode holds the GPU at its lowest clock while busy, docs/reference/frame-rate.md)')
+    ap.add_argument('--game-mode', action=argparse.BooleanOptionalAction, default=True, help='LSSupportsGameMode true unless --no-game-mode: let macOS Game Mode turn on for this app (--no-game-mode for a Mac where Game Mode holds its GPU at its lowest clock while busy, docs/reference/frame-rate.md)')
     ap.add_argument('--key', help='the reuse record (default: <out.app>.key beside the app); one beside the app from an earlier pack moves here')
     return ap.parse_args(argv)
 

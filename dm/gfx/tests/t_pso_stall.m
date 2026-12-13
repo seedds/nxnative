@@ -325,6 +325,19 @@ int main(void) { @autoreleasepool {
     arch_adopt_prebuilt();
     EXPECT("adopt: idempotent on already-opened files", ixf_n, g_arch_ixf.count);
 
+    // Re-running pso_prebuild without prebuilt.tsv checks g_arch_ix via arch_index_has without instantiating pipeline states (#4007),
+    // and marks ArchUse hits on live indexed archive files so arch_sweep preserves them.
+    ArchUse *ix_use = [ArchUse new];
+    if (g_arch_ixf.count) objc_setAssociatedObject(g_arch_ixf[0], &g_arch_use_tag, ix_use, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    unlink([arch6 stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
+    uint64_t asks0 = atomic_load(&g_arch_asks);
+    reset_counts();
+    EXPECT("indexed prebuild walk: two pairs", 2, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+    EXPECT("indexed prebuild walk: both already archived", 2, g_pre_archived);
+    EXPECT("indexed prebuild walk: none rebuilt", 0, g_pre_built);
+    EXPECT("indexed prebuild walk: zero MTL4Archive instantiations", asks0, atomic_load(&g_arch_asks));
+    EXPECT("indexed prebuild walk: marks live archive file used", 1, ix_use->hits >= 1);
+
     // prepare_prebuild still does not hang past g_pre_tail_ms when a compile never returns (#294)
     NSString *arch7 = [root stringByAppendingPathComponent:@"archive7"];
     [NSFileManager.defaultManager createDirectoryAtPath:arch7 withIntermediateDirectories:YES attributes:nil error:nil];

@@ -550,6 +550,48 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             EXPECT("compact compile-only: compute shader serves from newly adopted compacted archive with 0 compiles",
                    1, cs && dispatch_pso(cs) != nil && g_cps_built == cps_built0);
         }
+    } else if (!strcmp(mode, "--compile-only-busy")) {
+        // Under fn_claim contention longer than g_fn_wait_ms, compile-only warm_prepare must defer and capture rather than
+        // falling back to an uncaptured plain_rps build; when a direct non-deferred capture falls back (cap == 0), g_warm_compiled must not count it (#4007).
+        pso4_init();
+        NvShader *vs = shader_load(@"warm-vs", 0, 0), *fs = shader_load(@"warm-fs", 1, 0);
+        EXPECT("busy compile-only: shaders loaded", 1, vs && fs);
+        if (vs && fs) {
+            state_reset(); memset(g_pass.cfmt, 0, sizeof g_pass.cfmt);
+            g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1; S.chmask.mask = 15;
+            pso_key k0; pso_key_fill(&k0, vs, fs, g_pass.cfmt, 0, 0, 1, 0);
+            MTLRenderPipelineDescriptor *rd = pso_desc(&k0, vs, fs, nil, 0);
+            MTL4RenderPipelineDescriptor *b4 = pso_desc4(rd, 1, pso_off(&k0, fs, 0));
+            uint64_t fk[3], *fkp = fk; int fn = fn_ids(b4, fk);
+            EXPECT("busy compile-only: vertex fn claimed", 1, fn == 1 && fn_claim(fk, fn, 0));
+            int saved_wait = g_fn_wait_ms; g_fn_wait_ms = 50;
+            int plain0 = atomic_load(&g_fn_plain);
+            uint64_t pb0 = g_pb_built;
+            NSString *one_path = [dir stringByAppendingPathComponent:@"busy_one.tsv"];
+            EXPECT("busy compile-only: single-row manifest written", 1, [row(&k0, 0) writeToFile:one_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_load_begin(); g_warm_t0 = bp_now();
+            atomic_store(&g_warm_compile_only, 1); atomic_store(&g_warm_running, 1);
+            long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[one_path], &lines);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+            warm_prepare(tasks, lines);
+            warm_finish();
+            EXPECT("busy compile-only: deferred instead of plain fallback", plain0, atomic_load(&g_fn_plain));
+            EXPECT("busy compile-only: captured into archive once released", 1, atomic_load(&g_warm_compiled));
+            EXPECT("busy compile-only: g_pb_built counts captured base", pb0 + 1, g_pb_built);
+            EXPECT("busy compile-only: adopted into g_arch_ix", 1, arch_index_has(b4, 0, NULL, NULL));
+
+            // Now force a non-deferred fn_claim timeout (cap == 0 plain fallback): g_warm_compiled and g_pb_built must not count it.
+            EXPECT("uncaptured compile-only: vertex fn claimed", 1, fn_claim(fk, fn, 0));
+            uint64_t wc0 = atomic_load(&g_warm_compiled), pbu0 = g_pb_built, rps0 = g_warm_rps;
+            int plain1 = atomic_load(&g_fn_plain);
+            warm_compile_capture(1, b4, 0, 0, nil, 0);
+            fn_release(fk, fn);
+            g_fn_wait_ms = saved_wait;
+            EXPECT("uncaptured compile-only: fell back to plain_rps", plain1 + 1, atomic_load(&g_fn_plain));
+            EXPECT("uncaptured compile-only: g_warm_compiled ignores cap==0", wc0, atomic_load(&g_warm_compiled));
+            EXPECT("uncaptured compile-only: g_pb_built ignores cap==0", pbu0, g_pb_built);
+            EXPECT("uncaptured compile-only: row still processed", rps0 + 1, g_warm_rps);
+        }
     }
     printf("t_pso_warm %s: %d checks, %d failed\n", mode, checks, failed);
     return failed != 0;
@@ -569,6 +611,17 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
         EXPECT(mode.UTF8String, 0, ok ? t.terminationStatus : 1);
     }
     [NSFileManager.defaultManager removeItemAtPath:arch error:nil];
+    char busy_tmpl[] = "/tmp/t_pso_warm_busy.XXXXXX";
+    if (!mkdtemp(busy_tmpl)) { EXPECT("compile-only busy archive dir", 1, 0); return; }
+    NSString *busy_arch = @(busy_tmpl);
+    NSTask *bt = [NSTask new];
+    bt.executableURL = [NSURL fileURLWithPath:@(self_path)];
+    bt.arguments = @[@"--compile-only-busy", dir, busy_arch];
+    NSError *berr = nil;
+    int bok = [bt launchAndReturnError:&berr];
+    if (bok) [bt waitUntilExit];
+    EXPECT("--compile-only-busy", 0, bok ? bt.terminationStatus : 1);
+    [NSFileManager.defaultManager removeItemAtPath:busy_arch error:nil];
 }
 
 int main(int argc, char **argv) { @autoreleasepool {

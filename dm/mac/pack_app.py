@@ -505,7 +505,7 @@ def pack(a):
             if key_file.is_file(): os.replace(key_file, set_aside)
     try:
         a = argparse.Namespace(**vars(a))
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', 'shaders_out'):
+        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', 'shaders_out', 'data_out'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         gls = supplemental_gl(a.msl, a.tables)
@@ -576,7 +576,7 @@ def pack(a):
     # each source is probed on its own, as they may lie on different volumes; cp -c copies what it cannot clone, so a probe decides only the free-space check and the step line
     sib = romfs.parent / PROGRAM_ROMFS   # the RomFS of the application's other programs, beside this one's where the host mounts them by program index (hle_fs.c; scripts/pack_nup.py)
     trees, lists = {'romfs': romfs, 'aoc': aoc, 'programs': sib if sib.is_dir() else None}, {'mods': mods, 'msl': msls, 'gl': gls, 'pso': pso}
-    if a.no_game_files: trees = {'romfs': None, 'aoc': None, 'programs': None}
+    if a.data_out: trees = {'romfs': None, 'aoc': None, 'programs': None}
     clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
     if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
     need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
@@ -585,7 +585,7 @@ def pack(a):
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
     icon = bool(a.icon)
     if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')   # convert before compiling the launcher or copying multi-GB game files so an unreadable icon fails at once
-    step('launcher and host' + ('' if a.no_game_files else f' ({"clones" if clone["romfs"] else "copies"} of the game files)'))
+    step('launcher and host' + ('' if a.data_out else f' ({"clones" if clone["romfs"] else "copies"} of the game files)'))
     build_launcher(mac / EXE, minos, clang, swiftc, sdk)
     shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
     copy(mods, dm, clone['mods'])
@@ -629,17 +629,21 @@ def pack(a):
     if a.shaders_out:
         step('shader libraries (outside the app)'); shutil.rmtree(a.shaders_out, ignore_errors=True); fill_msl(Path(a.shaders_out))
     else: place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
-    if aoc and not a.no_game_files: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
+    if aoc and not a.data_out: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
     if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
     rtop = 'romfs.img' if romfs.is_file() else 'romfs'
-    if not a.no_game_files: place('GameData', rtop, 'game files', romfs_rows, lambda d: copy([romfs], d, clone['romfs']))
+    if a.data_out:
+        step('game files (outside the app)'); files_dir = Path(a.data_out); shutil.rmtree(files_dir, ignore_errors=True); files_dir.mkdir(parents=True)
+        copy([romfs], files_dir / rtop, can_clone(romfs, files_dir))
+        if aoc: copy([aoc], files_dir / 'aoc', can_clone(aoc, files_dir))
+    else: place('GameData', rtop, 'game files', romfs_rows, lambda d: copy([romfs], d, clone['romfs']))
     has_html = bool(a.html and Path(a.html).is_dir())
     if has_html: copy([Path(a.html)], res / 'html', False)   # the offline pages (passed as DM_HTML by the launcher and programs.tsv)
     if trees['programs']: place('GameDataPrograms', PROGRAM_ROMFS, 'other programs\' game files', inventory(sib), lambda d: copy([sib], d, clone['programs']))
     # The other programs: p<N>/ (RomFS in the data bundle GameData<N>, offline pages in Resources/p<N>/html), msl/p<N>/<library> (in ShaderLibraries), dm/p<N>/ (modules, tables), and the table of them all, which the
     # launcher makes DM_PROGRAMS (launcher.c, hle_oe.c): @R@ Resources, @C@ Contents, @S@ the app's Application Support folder
     def bundle_ref(name, top): return f'@C@/PlugIns/{name}.bundle/Contents/Resources/{top}'
-    if programs and a.no_game_files: raise SystemExit('--no-game-files: a game of several programs keeps its game files in the app')
+    if programs and a.data_out: raise SystemExit('--data-out: a game of several programs keeps its game files in the app')
     if programs and a.shaders_out: raise SystemExit('--shaders-out: a game of several programs keeps its shader libraries in the app')
     if programs:
         rows = ['# The programs of this game (dm/mac/pack_app.py; hle_oe.c DM_PROGRAMS)',
@@ -696,7 +700,7 @@ def parse(argv):
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
-    ap.add_argument('--no-game-files', action='store_true', help='leave the game files (RomFS, DLC, other programs\' RomFS) out of the app: its front end starts it with DM_ROMFS, DM_AOC_DIR and DM_ROMFS_PROGRAMS (docs/frontends.md)')
+    ap.add_argument('--data-out', help='put the game files (romfs.img or romfs/, and aoc/) in this folder instead of the app: its front end starts it with DM_ROMFS and DM_AOC_DIR (docs/frontends.md)')
     ap.add_argument('--shaders-out', help='put the shader libraries in this folder instead of the app (no ShaderLibraries.bundle): its front end starts it with DM_MSL_DIR=<folder> (docs/frontends.md)')
     ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, <shader>/vk or gl, or an empty argument for a shaderless program')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')

@@ -1,0 +1,31 @@
+# MGS4, program 2 (Game).
+title_id	0100D0B01C4F4002
+program_id	0100D0B01C4F4002
+
+program_of	0100D0B01C4F4000
+name	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version (Game)
+ipa	MetalGearSolid4GunsOfThePatriotsMasterCollectionGame.ipa
+app_category	public.app-category.games
+
+build	v393216	1.4.4	main=3e7443aca182388f98e13069311fb51f	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v393216
+shader_versions	v393216
+
+modules	main sdk
+romfs_marker	jp/dat_uncompressed.2.pak
+zip_store	.bank:.bk2:.dar:.dld:.dlz:.pak:.slot:.ssp:.tgs:.ttf:.metallib
+
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+
+shader_groups	/common/shaders/=game
+shader_note	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version shaders
+
+pad_layout	full
+# Standalone fallback from Game Selection with the Japanese data installed.
+launch_param	hex:2d726567696f6e206a70202d6c616e206a70202d73656c66726567696f6e204a50202d7265736f6c7574696f6e2030202d6c61756e63686572706174682030

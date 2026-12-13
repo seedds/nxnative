@@ -885,7 +885,10 @@ int main(void) {
     P(nvnQueueBuilderSetDevice)(&qb, &dev); P(nvnQueueBuilderSetDefaults)(&qb);
     size_t qsz = P(nvnQueueBuilderGetQueueMemorySize)(&qb);
     EXPECT("queue memory = 64K+256K+16K rounded to 4K", 65536 + 262144 + 16384, qsz);
-    P(nvnQueueBuilderSetQueueMemory)(&qb, qmem, qsz);
+    uint32_t (*get_mem_size)(const NVNqueueBuilder *) = (void *)proc("nvnQueueBuilderGetMemorySize");
+    EXPECT("no queue memory supplied", 0, get_mem_size(&qb));
+    P(nvnQueueBuilderSetQueueMemory)(&qb, qmem, sizeof qmem);
+    EXPECT("supplied queue memory can exceed the required size", sizeof qmem, get_mem_size(&qb));
     EXPECT("QueueInitialize succeeds", 1, P(nvnQueueInitialize)(&q, &qb));
     NVNcommandHandle hs[2] = {h1, h2};
     uint64_t counter_before = now_ns();

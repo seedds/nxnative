@@ -1,0 +1,25 @@
+# MGS4, program 3. subsdk0 provides GLSLC for the runtime shaders.
+title_id	0100D0B01C4F4003
+program_id	0100D0B01C4F4003
+
+program_of	0100D0B01C4F4000
+name	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version (MGS1)
+ipa	MetalGearSolid4GunsOfThePatriotsMasterCollectionMGS1.ipa
+app_category	public.app-category.games
+
+build	v393216	1.4.4	main=38497a8eea0b5ea4ae295e225829f0ad	subsdk0=7b324425378e10cf513a280b6461c190	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v393216
+shader_versions	v393216
+
+modules	main subsdk0 sdk
+romfs_marker	mgs4mgs1_us.img
+zip_store	.img:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version shaders

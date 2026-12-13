@@ -2873,6 +2873,61 @@ def nlg_patch_section(tab, order, s, old, body, cut, end, size):
         struct.pack_into('<I', tab, 12 * i + 8, cur); cur += n
     return bytes(buf[:size])
 
+def nlg1_shaders(d, stem, label, out):
+    """Revision 1 (Luigi's Mansion 2 HD). Each bundle/variant names its entry table
+    by chunk. Material records give offsets relative to the program chunk, identified
+    by its HSOG header at the first record. Skip the unshipped debug file."""
+    bundles, variants, files = field(d, '<HBB', 16, label)
+    tables = 20 + 12 * variants
+    start = tables + 4 * bundles * variants
+    count = field(d, '<I', 8, label)[0]
+    end = start + 16 * count
+    if end > len(d): red(f'{label}: truncated NLG chunk table')
+    if not files or not d.startswith(b'.data\0', end) or not os.path.exists(stem + '.data'): return
+    chunks = list(struct.iter_unpack('<3I2xBx', d[start:end]))
+    with open(stem + '.data', 'rb') as f:
+        for i, (top, ci) in enumerate(struct.iter_unpack('<HH', d[tables:start])):
+            if ci >= count: red(f'{label}: invalid NLG table chunk {ci}')
+            pos, length, stored, file = chunks[ci]
+            if file or stored: continue
+            if top * 12 > length: red(f'{label}: truncated NLG entry table')
+            f.seek(pos)
+            table = f.read(top * 12)
+            if len(table) != top * 12: red(f'{label}: short NLG table read')
+            programs = [(size, off) for kind, size, off in struct.iter_unpack('<III', table) if kind & 0x803fffff == 0x1b400]
+            if not programs: continue
+            extent = max(off + size for size, off in programs)
+            for base, limit, stored, file in chunks:
+                if file or stored or limit < extent: continue
+                f.seek(base + programs[0][1])
+                if f.read(4) != b'HSOG': continue
+                for size, off in programs:
+                    f.seek(base + off)
+                    nlg_hsog(f.read(size), f'{label}#HSOG{i}@{off:#x}', out)
+                break
+            else: red(f'{label}: missing HSOG program chunk')
+
+
+def nlg_hsog(data, label, out):
+    """One HSOG program: a 128-byte header, all code areas, then their controls in matching order."""
+    if len(data) < 128 or data[:4] != b'HSOG': red(f'{label}: missing HSOG header')
+    codes, controls = struct.unpack_from('<II', data, 8)
+    p, c = 128, 128 + codes
+    if not controls or c + controls != len(data): red(f'{label}: invalid HSOG lengths')
+    while c < len(data):
+        if c + 0x708 > len(data) or data[c:c + 4] != CTL_MAGIC: red(f'{label}: invalid HSOG control at {c:#x}')
+        n = struct.unpack_from('<I', data, c + 0x20)[0]
+        size = struct.unpack_from('<I', data, c + 0x704)[0]
+        if n < 0x708 or c + n > len(data) or not size or p + size > 128 + codes: red(f'{label}: invalid HSOG stage lengths')
+        ctl, code = data[c:c + n], data[p:p + size]
+        st = glslc_stage(ctl, code)
+        if not st or check(label, st, ctl, code): red(f'{label}: invalid HSOG stage at {c:#x}')
+        out.append((f'{label}#var', st, ctl, code))
+        p += size
+        c += n
+    if p != 128 + codes: red(f'{label}: unused HSOG code')
+
+
 def nlg_shaders(path, label, out):
     """Shaders of a Next Level Games archive (nlg_dict). Luigi's Mansion 3 keeps all 5,149 of the base game (5,317 in update 1.4.0) in init: section 8 of each variant starts with the control
     sections back to back (0x850 bytes each), section 7 with their code areas in the same order (a compute code area without a header), and the engine makes one program per stage. An update
@@ -2881,7 +2936,9 @@ def nlg_shaders(path, label, out):
     stream), u16 top-level entry count, u16, u32 new length of each of 16 sections, 16 u32 end and 16 u32 start of the old data the packing overwrites before reading it} (main+0x1bb60).
     Every variant whose files are in RomFS is read (the 13 even records; the odd ones point into '.nxpc', which is not shipped), and the shaders found pair by order (checked one by one)"""
     import zlib
-    d = open(path, 'rb').read(); stem = path[:-len('.dict')]
+    with open(path, 'rb') as f: d = f.read()
+    stem = path[:-len('.dict')]
+    if d[4:6] == b'\x01\x01': return nlg1_shaders(d, stem, label, out)
     if d[4:6] == NLG4_DICT: return nlg4_shaders(d, stem, label, out)
     comp, recs, chunks, names = nlg_dict(d, label)
     files = {i: open(stem + nm, 'rb').read() for i, nm in enumerate(names) if os.path.exists(stem + nm)}

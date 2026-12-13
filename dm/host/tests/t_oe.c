@@ -42,6 +42,7 @@ static int child_kind;
 static void abort_exit(int sig) { (void)sig; dprintf(2, "[RED] t_oe child kind=%d: 10 s watchdog timeout\n", child_kind); _exit(97); } // the old-version die in the child process can be checked, avoiding a crash report or core
 static void *focus_burst(void *p) { (void)p; for (int i = 0; i < 17; i++) { dm_focus_set(2); dm_focus_set(1); } return NULL; }
 static void *mode_burst(void *p) { (void)p; for (int i = 0; i < 17; i++) dm_set_opmode(i % 2); return NULL; }
+static void *mode_change(void *p) { (void)p; dm_set_opmode(0); return NULL; }
 static pthread_mutex_t stage_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stage_cond = PTHREAD_COND_INITIALIZER;
 static int stage, interleaved_ok;
@@ -57,6 +58,13 @@ static int child_burst(int kind) {
     if (!p) {
         child_kind = kind; signal(SIGABRT, abort_exit); signal(SIGALRM, abort_exit); alarm(10); reset();
         g_ntf_opmode = g_ntf_perfmode = 1;
+        if (kind == 4) {
+            pthread_t producer;
+            pthread_create(&producer, NULL, mode_change, NULL);
+            uint32_t first = arm32_pop_notification();
+            pthread_join(producer, NULL);
+            _exit(first == 30 && pop_is(31) && empty() ? 0 : 1);
+        }
         if (kind == 0) { focus_burst(NULL); _exit(h_oe_GetFocus() == 1 && pop_is(15) && empty() ? 0 : 1); }
         if (kind == 1) { mode_burst(NULL); _exit(h_oe_GetOpMode() == 0 && h_oe_GetPerfMode() == 0 && pop_is(30) && pop_is(31) && empty() ? 0 : 1); }
         if (kind == 3) {
@@ -273,6 +281,7 @@ int main(void) {
     CHECK(pop_is(30), "of the mode pair 30 popped first, 31 not yet");
     dm_set_opmode(1);
     CHECK(pop_is(31) && pop_is(30) && empty() && h_oe_GetOpMode() == 1, "popping across a new change: old 31 keeps its place, popped 30 queued again, final mode 1");
+    CHECK(child_burst(4), "ARM32 blocking pop shares the operation and performance notification queue");
     CHECK(child_burst(0), "34 focus changes across the old 32 slots, no abort, final resume 1 / one 15");
     CHECK(child_burst(1), "17 mode changes across the old 32 slots, no abort, final 0 / 30,31");
     CHECK(child_burst(2), "two concurrent producers, exactly one of each kind, 30 before 31, final focus 1 / mode 0");

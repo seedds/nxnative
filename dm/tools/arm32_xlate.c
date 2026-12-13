@@ -959,6 +959,20 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
+            // VLD2.16 / VLD4.16 into one lane. Use consecutive scratch registers
+            // since adjacent guest D registers share a single host vector.
+            if (L && (op8_11 == 5 || op8_11 == 7)) {
+                int count = op8_11 - 3, stride = 1 + ((w >> 5) & 1);
+                if (vd + (count - 1) * stride >= 32) return 0;
+                for (int i = 0; i < count; i++) emit_load_d(e, 16 + i, vd + i * stride);
+                emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
+                uint32_t base = count == 2 ? 0x0D604000u : 0x0D606000u;
+                emit(e, base | (((w >> 6) & 3u) << 11) | (REG_X15 << 5) | 16u);
+                for (int i = 0; i < count; i++) emit_store_d(e, vd + i * stride, 16 + i);
+                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 2 * count, 0));
+                else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
+                return 1;
+            }
             // VLD1 / VST1 single element to/from one lane: op8_11 in {0(8-bit), 4(16-bit), 8(32-bit)}
             if (op8_11 == 0 || op8_11 == 4 || op8_11 == 8) {
                 int esz = (int)(op8_11 >> 2); // 0=B, 1=H, 2=S
@@ -1148,6 +1162,12 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                     emit(e, 0x2E20DC00u | qbit | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
                     NEON_FINISH(d); return 1;
                 }
+                if (U == 0 && opc == 12 && bit4 == 1) { // VFMA.F32 / VFMS.F32: single rounding, A64 FMLA / FMLS
+                    NEON_PREP_NM(a, b);
+                    if (!Q) emit_load_d(e, 18, vd);
+                    emit(e, (sz_hi ? 0x0EA0CC00u : 0x0E20CC00u) | qbit | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
+                    NEON_FINISH(d); return 1;
+                }
                 if (U == 0 && opc == 13 && bit4 == 1) { // VMLA.F32 (sz_hi=0) / VMLS.F32 (sz_hi=1)
                     NEON_PREP_NM(a, b);
                     if (!Q) emit_load_d(e, 18, vd);
@@ -1201,6 +1221,12 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             uint32_t immh = (L << 3) | (imm6 >> 3);
             uint32_t immb = imm6 & 7u;
             uint32_t sqbit = (immh >= 8) ? (1u << 30) : qbit; // A64 has no 1D vector shift; use 2D (Q=1) into scratch v18
+            // VCVT.S32/U32.F32 #fbits: FCVTZS/U uses the same imm6 = 64 - fbits.
+            if (op_s == 15 && !L && imm6 >= 32) {
+                int b, d = Q ? qd : 18; NEON_PREP_M(b);
+                emit(e, (U ? 0x2F00FC00u : 0x0F00FC00u) | qbit | (imm6 << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                NEON_FINISH(d); return 1;
+            }
             // VSHR (op_s == 0): U=0 signed (SSHR), U=1 unsigned (USHR)
             if (op_s == 0 && immh != 0) {
                 int b, d = Q ? qd : 18; NEON_PREP_M(b);
@@ -1236,6 +1262,11 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
 
         // 3 registers of different lengths (bit23 == 1, bit4 == 0, U == 0/1, opc in 0..14): VMULL/VMLAL/VMLSL
         if (bit23 == 1 && bit4 == 0 && size <= 2) {
+            if (opc == 2 && Q == 0) { // VSUBL.S/U: widen both sources before subtracting
+                emit_load_d(e, 16, vn); emit_load_d(e, 17, vm);
+                emit(e, (U ? 0x2E202000u : 0x0E202000u) | (size << 22) | (17u << 16) | (16u << 5) | (uint32_t)qd);
+                return 1;
+            }
             if (opc == 12 && Q == 0) { // VMULL.S/U (Qd = Dn * Dm)
                 emit_load_d(e, 16, vn); emit_load_d(e, 17, vm);
                 emit(e, (U ? 0x2E20C000u : 0x0E20C000u) | (size << 22) | (17u << 16) | (16u << 5) | (uint32_t)qd);
@@ -1345,10 +1376,10 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else   { emit_store_d(e, vd, 18); emit_store_d(e, vm, 19); }
                 return 1;
             }
-            // VMOVN (a19_18 == 2, bits 11:7 == 0x04, Q == 0): Dd = narrow(Qm)
-            // Note: in A32 VMOVN is 1111 0011 1 D 11 size 10 vd 0010 00 M 0 vm -> a19_18 = size(0..2), b17_16 = 2, bits 11:6 = 001000!
-            if (b17_16 == 2 && a19_18 <= 2 && ((w >> 6) & 0x3Fu) == 0x08u) {
-                emit(e, 0x0E212800u | (a19_18 << 22) | ((uint32_t)qm << 5) | 18u); // XTN
+            // VMOVN / VQMOVUN / VQMOVN.S / VQMOVN.U: bits 7:6 select the narrowing operation.
+            if (b17_16 == 2 && a19_18 <= 2 && opc == 2) {
+                static const uint32_t narrow[] = { 0x0E212800u, 0x2E212800u, 0x0E214800u, 0x2E214800u };
+                emit(e, narrow[(w >> 6) & 3u] | (a19_18 << 22) | ((uint32_t)qm << 5) | 18u);
                 emit_store_d(e, vd, 18); return 1;
             }
             // Compare against #0: b17_16 == 1, a19_18 <= 2, bits 11:7 in {0..4 (int), 8..12 (fp)}

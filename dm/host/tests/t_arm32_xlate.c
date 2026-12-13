@@ -340,6 +340,41 @@ int main(int argc, char **argv) {
         printf("PASS test 6 (vrev64.32 + vtrn.32)\n");
     }
 
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        ctx.r[0] = 0x10001000u;
+        ctx.r[3] = ctx.r[0];
+        int16_t input[] = { -32768, 32767, 17, -9 };
+        memcpy(g_guest32_base + ctx.r[0], input, sizeof input);
+        int16_t lanes[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        memcpy(ctx.v + 14 * 16, lanes, sizeof lanes);
+        float samples[] = { 1.0f + 0x1p-13f, -2, 0.5f, -0.25f };
+        float scale[] = { 1.0f - 0x1p-13f, 0, 0, 0 };
+        float acc[] = { -1, 0, 0, 0 };
+        memcpy(ctx.v + 8 * 16, samples, 16);
+        memcpy(ctx.v + 9 * 16, scale, 16);
+        memcpy(ctx.v + 10 * 16, acc, 16);
+        const uint32_t prog[] = {
+            0xF2424CF0u, // vfma.f32 q10, q9, q8
+            0xF2F10F70u, // vcvt.s32.f32 q8, q8, #15
+            0xF3F602A0u, // vqmovn.s32 d16, q8
+            0xF4E0C58Du, // vld2.16 {d28[2], d29[2]}, [r0]!
+            0xF2DDC2ACu, // vsubl.s16 q14, d29, d28
+            0xF4A3070Fu, // vld4.16 {d0[0], d1[0], d2[0], d3[0]}, [r3]
+            0xE12FFF1Eu,
+        };
+        run_arm32_prog(prog, sizeof(prog)/4, &ctx, 0x00400000u);
+        memcpy(acc, ctx.v + 10 * 16, 16);
+        assert(acc[0] == -0x1p-26f); // separate multiply and add would give zero
+        int16_t pcm[] = { 32767, -32768, 16384, -8192 };
+        int32_t delta[] = { 4, 4, 65535, 4 };
+        assert(!memcmp(ctx.v + 8 * 16, pcm, sizeof pcm));
+        assert(!memcmp(ctx.v + 14 * 16, delta, sizeof delta));
+        assert(ctx.r[0] == 0x10001004u);
+        for (int i = 0; i < 4; i++) assert(!memcmp(ctx.v + 8 * i, &input[i], 2));
+        printf("PASS test 7 (fused multiply-add, fixed-point conversion, saturation, lane load and widening)\n");
+    }
     printf("ALL ARM32 TRANSLATOR HARDWARE TESTS PASSED!\n");
     return 0;
 }

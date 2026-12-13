@@ -2,6 +2,15 @@
 
 The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/sdk_patches.py`, a profile's `patches.py`). Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 
+## ARM32 translation
+
+### Vector audio operations
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load.
+- **Cause:** the ARM32 translator lacked the fused NEON operation and instructions used for audio sample conversion and interpolation.
+- **Fix:** `arm32_xlate.c` emits native fused arithmetic, scaled conversion, saturating narrowing, two- and four-register halfword lane loads and widening subtraction. The lane load preserves the other lanes even if both destination halves share a host vector.
+- **Found on:** [Luigi's Mansion 2 HD](../../dm/games/010048701995E000/README.md#found-on-this-game).
+
 ## Disassembler dependencies
 
 ### Capstone API version

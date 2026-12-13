@@ -332,6 +332,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [TSUKIHIME A piece of blue glass moon](../../dm/games/010057A01E4D4000/README.md) 1.0.2. The full split finished in 77–80 seconds on a 16 GB Apple M6 Mac mini with the files on S790. The original run was stopped after 19 minutes 55 seconds and its worker peaked at a 15.6 GiB physical footprint. The original reader, run against the large archive using a mapping for comparison, also found zero shaders there.
 - **Check:** `dm/tools/tests/test_split_nxcx.py` compares both paths for a valid GLSLC record whose magic crosses the chunk boundary, and checks that a BNSH signature takes the ordinary path.
 
+### Next Level Games HSOG programs
+
+- **Symptom:** the shader split finds zero shaders despite the game submitting NVN programs at boot.
+- **Cause:** revision 1 archives have a different index from revision 4. Material entries contain both the code and controls for multiple stages.
+- **Fix:** `shader_split.py` reads the bundle and variant tables, locates the program chunk by the first material's HSOG header and pairs the code areas with the trailing controls in order. Each control gives both lengths. The totals must agree with the program header.
+- **Found on:** [Luigi's Mansion 2 HD](../../dm/games/010048701995E000/README.md#found-on-this-game).
+
 ### Next Level Games archives of revision 4
 
 - **Symptom:** a black screen after the loading text; the split prints `[RED] /init.dict: the index (… header 04 04 03 00 …) is not in the layout of Luigi's Mansion 3's archives` for 878 of 879 archives and keeps only the 40 shaders of `main`, and the run prints `[RED] shader … is not in the shader map` for the programs the game draws with.

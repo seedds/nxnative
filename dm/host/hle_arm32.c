@@ -848,7 +848,16 @@ static void custom_nn_pl_GetSharedFontAddress(arm32_ctx_t *ctx, void *fn) {
 #include "arm32_bridges_gen.h"
 
 // Hand-written overrides & OpenGL/EGL/macro-expanded bridges (checked BEFORE g_gen_bridges)
+static void custom_pop_notification(arm32_ctx_t *ctx, void *fn) {
+    (void)fn;
+    extern uint32_t arm32_pop_notification(void);
+    dm_thread_native_wait(1);
+    ctx->r[0] = arm32_pop_notification();
+    dm_thread_native_wait(0);
+}
+
 static const arm32_bridge_ent g_bridges[] = {
+    { "_ZN2nn2oe22PopNotificationMessageEv", NULL, NULL, custom_pop_notification, 1 },
     // ---- EGL ----
     { "eglGetProcAddress",    NULL, NULL,     custom_eglGetProcAddress, 0 },
     { "nvnBootstrapLoader",   NULL, NULL,     custom_nvnBootstrapLoader, 1 },

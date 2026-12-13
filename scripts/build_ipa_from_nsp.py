@@ -4105,9 +4105,28 @@ def mac_app_name(name):   # the app's file name: the game name with the characte
     return re.sub(r'\s*[:/]\s*', ' - ', name).strip(' .-') or 'nxnative'
 
 
-def extracted_app_name(requested, configured, game, base, profile_name=''):
-    """The display name, with a profile fallback for inputs whose extraction has no control metadata."""
-    return requested or configured or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp') or profile_name
+def extracted_app_name(requested, configured, game, base, profile_name='', edition=None):
+    """The display name, with a profile fallback for inputs whose extraction has no control metadata. edition: edition_control's folder, whose name comes before the packed program's"""
+    return (requested or configured or (nacp.name(edition / 'control.nacp') if edition else '') or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp')
+            or profile_name)
+
+
+def edition_control(work, app, fam):
+    """A Switch 1 program packed with its Switch 2 program into one app (the profile's programs: a Nintendo Switch 2 Edition whose game starts in the Switch 1 program, Super Mario Party
+    Jamboree) is shown with the Switch 2 program's name and icon, as the Switch 2 home menu shows it. That program's control data → work/edition_control (control.nacp, icon.jpg; from a
+    NUP, an icon the package lacks comes from the application's records). The bundle ID stays the packed program's. Returns the folder, or None for any other game"""
+    s2 = sorted(pid for pid in profile_programs(app) if pid >> 56 == 0x04)
+    if app >> 56 != 0x01 or not s2: return None
+    out = work / 'edition_control'
+    shutil.rmtree(out, ignore_errors=True)
+    if (n := fam.get('nup')) is not None:
+        idx = next((i for i, (pid, _, _) in sorted(n.siblings.items()) if pid == s2[0]), None)
+        k = pack_nup.sibling_package(n, idx) if idx is not None else None
+        if k is None: return None
+        out.mkdir(parents=True)
+        pack_nup.control(k, out, pack_nup.app_package(n), say=lambda s: None)
+    else: return None
+    return out if (out / 'control.nacp').is_file() else None
 
 
 def mac_shader_library(repo, msl, gfx):
@@ -4754,7 +4773,8 @@ def _main(args, cleanup):
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name comes from the packed version's control data, else the base's, and the bundle ID from the title ID; a setting / the command line overrides them
-    app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '')   # a dump, NUP or existing build may have no NACP
+    edition = edition_control(work, app, fam) if getattr(args, 'in_programs', None) is None else None
+    app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '', edition)   # a dump, NUP or existing build may have no NACP
     if not app_name and not (mac and not mac_pack):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')
         raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')
@@ -4769,7 +4789,7 @@ def _main(args, cleanup):
     if mac_pack and getattr(args, 'in_programs', None) is None and not user_icon and not spare_icon and not any((d / 'icon.jpg').exists() for d in (game, base)) and out_ipa and Path(out_ipa).is_dir():
         spare_icon = kept_icon(Path(out_ipa), work)
         kept = spare_icon is not None
-    icon, stand_in = app_icon(user_icon, spare_icon, game, base)
+    icon, stand_in = app_icon(user_icon, spare_icon, *([edition] if edition else []), game, base)
     disposable_work = cleanable_build_folder(
         work, explicit_work=explicit_work, existing=existing, prepare_xcode=prepare_xcode,
         romfs_mode=romfs_mode, raw_input=raw_input, out_ipa=None if prepare_xcode else out_ipa,

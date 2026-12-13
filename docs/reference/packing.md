@@ -142,6 +142,14 @@
 - **Check:** `test_nsp_nup` Programs: `test_program_of_starts_the_build_in_that_program`, `test_program_packed_into_the_app_gets_no_copy_beside_the_other` (both fail without the change). On the Mac (M4 Pro, macOS 27.3): an app packed with no options from a NUP of the cartridge's three packages (program 0, program 1, add-on `0100965017339001`) has the same images, sizes and program table (23.5 GB) as the app packed from the cartridge dump, which starts at the title screen, switches into Jamboree TV and back. The NUP-built app itself was not launched.
 - **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md) and its Switch 2 program `0400965017338001`.
 
+### A Switch 2 Edition packed from its Switch 1 program has the Switch 1 name
+
+- **Symptom:** the app of [a Switch 2 Edition that starts in its Switch 1 program](#a-switch-2-edition-whose-game-starts-in-its-switch-1-program-boots-into-its-switch-2-mode) is named `Super Mario Party Jamboree`, where the Switch 2 home menu shows `Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV`.
+- **Cause:** the app's name and icon come from the packed program's control data, and program 0's is the Switch 1 game's. The Switch 2 program's NACP has the Edition's name in each language; in the NUP its icon is in the application's records, not the package's.
+- **Fix:** `edition_control` (`scripts/build_ipa_from_nsp.py`): a Switch 1 program whose profile packs a Switch 2 program (`programs`) takes that program's control data for the name and icon; an icon its package lacks comes from the application's records (`pack_nup.app_package`). The bundle ID stays the packed program's, so the save and the pipeline cache do not move. `--app-name` and `--icon` still win.
+- **Check:** `test_nsp_nup` Programs `test_app_takes_the_switch_2_programs_name_and_icon` (the Switch 2 package's icon, the application's when it has none, nothing for a game without the profile key). On the Mac: the app packed from the Jamboree NUP has the Edition's name and its 384×384 icon, bundle ID `org.nxnative.0100965017338000`.
+- **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md).
+
 ### A provisional profile of a Switch 2 game shows no SDK and a Switch 1 memory pool
 
 - **Symptom:** the survey of a Switch 2 game says `SDK: ?` and `no SDK version string found`, and its provisional profile has `app_pool 0xCD500000`.

@@ -452,6 +452,11 @@ def sibling_romfs(n, k):
     return out
 
 
+def sibling_package(n, idx):   # program idx's newest package: its newest update, else its base
+    _, sbase, svers = n.siblings[idx]
+    return svers[max(svers)] if svers else sbase
+
+
 def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'
     return n.tree_bytes(romfs_of(k, base)) + sum(n.tree_bytes(d) for d in sibling_romfs(n, k).values())
 

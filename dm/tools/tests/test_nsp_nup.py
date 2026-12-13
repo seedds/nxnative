@@ -1251,6 +1251,22 @@ class Programs(Base):
             self.assertEqual(n.apart, set())
             self.assertTrue((nsp.extract_nup(self.dir / 'alone', 'v0', fam['base'], fam['base'], got, n) / 'romfs_programs/0.img').is_file())
 
+    def test_app_takes_the_switch_2_programs_name_and_icon(self):   # the Switch 2 home menu shows the Switch 2 program's; the bundle ID stays program 0's
+        write_nup(self.path, edition(nacp=program_nacp() + tlv([(pack_nup.T_ICON, b'\xff\xd8 s2 icon')])))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp, 'nacp', nacp, create=True):   # main imports nacp
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w1', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 s2 icon'))
+            self.assertEqual(nsp.extracted_app_name('', '', self.dir, self.dir, '', d), 'Test Game S2')
+            self.assertEqual(nsp.extracted_app_name('Mine', '', self.dir, self.dir, '', d), 'Mine')   # --app-name still wins
+        write_nup(self.path, edition())   # no icon of its own: the application's
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            self.assertEqual((nsp.edition_control(self.dir / 'w2', got, fam) / 'icon.jpg').read_bytes(), b'\xff\xd8 icon')
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):   # without the profile's programs (Super Mario Bros. Wonder): nothing
+            got, fam = nsp.scan_nup(self.path, None, 0); self.addCleanup(fam['nup'].close)
+            self.assertIsNone(nsp.edition_control(self.dir / 'w3', got, fam))
+
     def test_script_reads_the_program_and_its_siblings(self):   # --program, --title-id (the program's or the application's), the survey's manifest, the disk estimate, the format check
         write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))
         for program, want, app in ((None, S2, S2), (0, S1, S1), (None, S1, S2)):

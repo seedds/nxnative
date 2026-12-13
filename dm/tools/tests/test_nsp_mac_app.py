@@ -1567,10 +1567,12 @@ class Script(unittest.TestCase):
         self.prog = mock.Mock()
         real_run = subprocess.run
         def sw_vers(cmd, *a, **k): return subprocess.CompletedProcess(cmd, 0, '26.1\n', '') if cmd[0] == 'sw_vers' else real_run(cmd, *a, **k)   # pso_offline.os_min_default
-        with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(subprocess, 'run', sw_vers), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
+        with mock.patch.object(nsp.eshop_art, 'art_for_title', return_value=kw.get('eshop_art')) as self.lookup_art, \
+             mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(subprocess, 'run', sw_vers), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: kw.get('arch', 'applegpu_g14s')), mock.patch.object(nsp, 'say', self.said.append):
             nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
-                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''), prebake=kw.get('prebake', False))
+                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''),
+                        prebake=kw.get('prebake', False), prepare_art=kw.get('prepare_art'))
         self.pso_cmd = next((c for c in ran if len(c) > 1 and c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if len(c) > 1 and c[1].endswith('dm/games/settings.py'))
         self.pack_cli = ran[-1]
@@ -1592,6 +1594,21 @@ class Script(unittest.TestCase):
         self.assertEqual((self.settings_env['SETTINGS_PLATFORM'], self.settings_env['GFXAPI'], self.settings_env['DM_LANG']), ('mac', 'nvn', 'en-US'))
         o, tmp = self.pack_cmd('vulkan', aoc=Path('/x/aoc'), sign='Developer ID Application: X (T)')
         self.assertEqual((o['--msl'], o['--aoc'], o['--sign']), (str(tmp / 'shader/vk'), '/x/aoc', 'Developer ID Application: X (T)'))
+
+    def test_prepare_art(self):
+        fresh = Path('/cache/title.jpg')
+        override = Path('/custom/art.png')
+        options, _ = self.pack_cmd('nvn', eshop_art=fresh)
+        self.assertEqual(options['--prepare-art'], str(fresh))
+        self.lookup_art.assert_called_once_with(TID, 'Game', Path.home() / 'Library/Caches/nxnative/eshop-art')
+        options, _ = self.pack_cmd('nvn', eshop_art=fresh, prepare_art=override)
+        self.assertEqual(options['--prepare-art'], str(override))
+        self.lookup_art.assert_not_called()
+        options, _ = self.pack_cmd('nvn')
+        self.assertNotIn('--prepare-art', options)
+        options, _ = self.pack_cmd('vulkan', eshop_art=fresh)
+        self.assertNotIn('--prepare-art', options)
+        self.lookup_art.assert_not_called()
 
     def test_pso_archive(self):   # an NVN game with shader pairs: its pipeline archive for this Mac's GPU, made by pso_offline.py, goes into the app
         tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, tmp)
@@ -1913,7 +1930,8 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
                 o = Path(cmd[cmd.index('--out') + 1]); o.mkdir(parents=True, exist_ok=True); (o / 'applegpu_g14s.mtl4a').write_bytes(b'a')
             if on_line: (self.tmp / 'G.app/Contents/MacOS').mkdir(parents=True, exist_ok=True); (self.tmp / 'G.app/Contents/MacOS/dmhost').write_bytes(b'x')
         (self.tmp / 'shader_pairs.tsv').write_text('v\tf\n')
-        with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: 'applegpu_g14s'):
+        with mock.patch.object(nsp.eshop_art, 'art_for_title', return_value=None), \
+             mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: 'applegpu_g14s'):
             nsp.mac_app(sys.executable, REPO, self.tmp / 'G.app', 0x01008CF01BAAC000, self.tmp, self.tmp / 'ex', self.tmp / 'patched', self.tmp / 'dmhost', self.tmp / 'font', self.sh / 'partial',
                         None, 'nvn', 'en-US', self.g, 'Game', '1.0.0', 'org.x', None, '', {}, self.tmp)
         lib = str(self.sh / f'partial/b-{self.CHAIN}')

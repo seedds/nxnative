@@ -2635,11 +2635,24 @@ void front_run(void (*guest)(void)) {
     }
 }
 
-// Progress screen of the prepare step (front.h front_progress): a dark view over the game's, the title, a bar and a count, centered; AppKit views, so it draws while the game's thread waits
+// The prepare step's AppKit overlay (front.h front_progress) draws while the game's thread waits.
 static NSView *g_prog; static NSTextField *g_prog_title, *g_prog_count; static NSProgressIndicator *g_prog_bar;
 static NSTextField *prog_label(NSRect r, CGFloat size, NSFontWeight w, NSColor *c) {
     NSTextField *t = [NSTextField labelWithString:@""]; t.frame = r; t.alignment = NSTextAlignmentCenter; t.textColor = c;
     t.font = [NSFont monospacedDigitSystemFontOfSize:size weight:w]; return t;
+}
+static CGImageRef prog_artwork(void) CF_RETURNS_RETAINED {
+    const char *path = getenv("DM_PREPARE_ART");
+    if (!path || !*path) return NULL;
+    NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!source) return NULL;
+    NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                           (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                           (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @1920};
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(source);
+    return image;
 }
 void (*front_progress_hook)(const char *title, long done, long total);
 void front_progress(const char *title, long done, long total) {
@@ -2648,17 +2661,48 @@ void front_progress(const char *title, long done, long total) {
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }   // the host app draws it (front.h)
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; return; }
+        if (!tt) {
+            [g_prog removeFromSuperview]; g_prog = nil;
+            g_prog_title = nil; g_prog_count = nil; g_prog_bar = nil;
+            return;
+        }
         if (!g_prog) {
             NSView *cv = g_win.contentView;
             g_prog = [[NSView alloc] initWithFrame:cv.bounds]; g_prog.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             g_prog.wantsLayer = YES; g_prog.layer.backgroundColor = [NSColor colorWithWhite:0.06 alpha:0.94].CGColor;
-            NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(floor((cv.bounds.size.width - 400) / 2), floor((cv.bounds.size.height - 96) / 2), 400, 96)];
-            box.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
-            g_prog_title = prog_label(NSMakeRect(0, 62, 400, 30), 20, NSFontWeightSemibold, NSColor.whiteColor);
-            g_prog_bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 36, 360, 20)];
+            CGImageRef art = prog_artwork();
+            BOOL hasArt = art != NULL;
+            if (art) {
+                CALayer *background = [CALayer layer];
+                background.frame = g_prog.bounds;
+                background.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                background.contentsGravity = kCAGravityResizeAspectFill;
+                background.contents = (__bridge id)art; CGImageRelease(art);
+                g_prog.layer.masksToBounds = YES;
+                [g_prog.layer addSublayer:background];
+                CAGradientLayer *scrim = [CAGradientLayer layer];
+                scrim.frame = NSMakeRect(0, 0, g_prog.bounds.size.width, 168);
+                scrim.autoresizingMask = kCALayerWidthSizable;
+                scrim.colors = @[(id)[NSColor colorWithWhite:0 alpha:0.86].CGColor,
+                                 (id)[NSColor colorWithWhite:0 alpha:0.50].CGColor,
+                                 (id)NSColor.clearColor.CGColor];
+                scrim.locations = @[@0, @0.55, @1];
+                scrim.startPoint = CGPointMake(0.5, 0);
+                scrim.endPoint = CGPointMake(0.5, 1);
+                [g_prog.layer addSublayer:scrim];
+            }
+            CGFloat width = MIN(400, MAX(1, cv.bounds.size.width - 32));
+            CGFloat y = hasArt ? 16 : floor((cv.bounds.size.height - 96) / 2);
+            NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(floor((cv.bounds.size.width - width) / 2), y, width, 96)];
+            box.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMaxYMargin | (hasArt ? 0 : NSViewMinYMargin);
+            g_prog_title = prog_label(NSMakeRect(0, 62, width, 30), 20, NSFontWeightSemibold, NSColor.whiteColor);
+            g_prog_count = prog_label(NSMakeRect(0, 4, width, 22), 13, NSFontWeightRegular, [NSColor colorWithWhite:hasArt ? 0.90 : 0.72 alpha:1]);
+            g_prog_bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 36, MAX(1, width - 40), 20)];
             g_prog_bar.style = NSProgressIndicatorStyleBar; g_prog_bar.indeterminate = NO; g_prog_bar.minValue = 0;
-            g_prog_count = prog_label(NSMakeRect(0, 4, 400, 22), 13, NSFontWeightRegular, [NSColor colorWithWhite:0.72 alpha:1]);
+            if (hasArt) {
+                g_prog_bar.controlSize = NSControlSizeSmall;
+                g_prog_bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            }
             [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
             [cv addSubview:g_prog];
         }

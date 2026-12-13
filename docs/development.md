@@ -628,6 +628,8 @@ What step 1 does not cover yet (GitHub issue #402): a replay that equals the liv
 
 `--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. Its icon is the game's icon as `AppIcon.icns` (`sips`, `iconutil`).
 
+For an NVN Mac app, the builder looks up the title ID in [TitleDB](https://github.com/blawar/titledb), fetches the game's Nintendo eShop banner and bundles it for offline use. It caches the reduced US catalog and downloaded images in `~/Library/Caches/nxnative/eshop-art`. Pass `--prepare-art <image>` to supply a JPEG or PNG instead. The artwork fills the window, with the status, progress bar and count over a fade at the bottom. The launcher passes the bundled image to the host as `DM_PREPARE_ART`. When artwork is unavailable, packing continues and the app uses the dark overlay.
+
 The bundle holds what the IPA holds, with the Mac's shader libraries:
 
 ```

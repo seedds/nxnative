@@ -65,7 +65,7 @@ enum {
     TRITON_B_LS = 15, TRITON_B_GUIDE = 16, TRITON_B_L4 = 17, TRITON_B_L5 = 18, TRITON_B_L = 19, TRITON_B_RPAD_TOUCH = 21, TRITON_B_RPAD_CLICK = 22,
     TRITON_B_ZR = 23, TRITON_B_LPAD_TOUCH = 25, TRITON_B_LPAD_CLICK = 26, TRITON_B_ZL = 27,
 };
-// Switch buttons by position, as front_mac.m reads a GameController pad. Not mapped: the rear buttons (L4, L5, R4, R5), Quick Access and the trackpads' clicks
+// Switch buttons by position, as front_mac.m reads a GameController pad; by its letters with DM_PAD_LETTERS (dm_input.h). Not mapped: the rear buttons (L4, L5, R4, R5), Quick Access and the trackpads' clicks
 static const struct { uint8_t bit; uint32_t btn; } triton_buttons[] = {
     {TRITON_B_EAST, DM_BTN_A}, {TRITON_B_SOUTH, DM_BTN_B}, {TRITON_B_NORTH, DM_BTN_X}, {TRITON_B_WEST, DM_BTN_Y}, {TRITON_B_LS, DM_BTN_LS}, {TRITON_B_RS, DM_BTN_RS},
     {TRITON_B_L, DM_BTN_L}, {TRITON_B_R, DM_BTN_R}, {TRITON_B_ZL, DM_BTN_ZL}, {TRITON_B_ZR, DM_BTN_ZR}, {TRITON_B_MENU, DM_BTN_PLUS}, {TRITON_B_VIEW, DM_BTN_MINUS},
@@ -80,6 +80,7 @@ static inline int triton_decode(const uint8_t *p, size_t n, triton_state *s) {
     uint32_t b = (uint32_t)p[2] | ((uint32_t)p[3] << 8) | ((uint32_t)p[4] << 16) | ((uint32_t)p[5] << 24);
     memset(s, 0, sizeof *s);
     for (size_t i = 0; i < sizeof triton_buttons / sizeof triton_buttons[0]; i++) if (b >> triton_buttons[i].bit & 1) s->buttons |= triton_buttons[i].btn;
+    if (dm_pad_letters()) s->buttons = dm_face_by_letter(s->buttons);   // its letters, an Xbox pad's: A bottom, B right, X left, Y top
     if (triton_u16(p + 6) >= 16384) s->buttons |= DM_BTN_ZL;   // the analog triggers past half
     if (triton_u16(p + 8) >= 16384) s->buttons |= DM_BTN_ZR;
     s->home = b >> TRITON_B_GUIDE & 1;

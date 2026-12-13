@@ -65,6 +65,7 @@ Update 1.3.0 (v327680) over the base game, with four DLC packages (one is only a
   - every dispatch had a compute encoder of its own with full queue barriers on both sides (about 10 µs of GPU each on the Mac, GPU 9 → 18 ms a frame). Dispatches now share the copy encoder (about 1.3 µs each; GPU 7.3 → 8.1 ms across the cutscene);
   - KTGL registers a texture into the next ID of a ring before every bind (`RegisterTexture`, `GetTextureHandle` and `BindTexture` counts are equal: 8,000 a frame in battle, up to 28,000 after the cutscene). Only 1 in 6 registrations repeated what the ID held, so the per-ID view was rebuilt for half of all binds (`newTextureViewWithPixelFormat` took 45% of the replay thread). Views are now cached by texture serial.
   - Mac runs side by side, after the cutscene: GPU 18.0 → 8.1 ms and frame 35 → 22 ms with the dispatch change; the view cache took the replay before the cutscene from 14.3 to 10.8 ms (2,036 views made in 15 minutes, 211 million reused).
+- **Resolved: battles hitched at 17-23 fps on the Mac from late November.** The uncompressed-alias index (PR #3318, 2026-11-25) walked every ID registered at a texture's storage address for each registration, and the game registers before every bind into a ring of IDs, so its most-bound textures gathered thousands. On an M3 Pro (1.3.0, 60 fps target), busy battle stretches ran at 17-23 fps with frames of 100-425 ms and GPU time of 12-15 ms, the main thread spent about 78% of a sample in `ua_reg_idx` and 15% in `bcp_idx`. Each ID's place is now kept: 58-60 fps with frames of at most 18-28 ms per 300-frame window in the same battles, and 12 frames over 80 ms in a 48-minute session against 1,532 in a 22-minute one before ([Alias registration indexes walked every ID at a storage address on each registration](../../../docs/reference/rendering.md#alias-registration-indexes-walked-every-id-at-a-storage-address-on-each-registration)).
 - The game builds 8,705 programs during its first frame (about 10 s on the Mac).
 
 ## Services
@@ -95,6 +96,7 @@ General host changes first needed here; each applies to every game:
 - **CPU vertex conversion over the draw's vertices** (`vconv_range`, `vconv_bind`): [dm/games/README.md](../README.md).
 - **Shadow vertex inputs** (`dmsh_vin.py`, `vin_ct` / `vin_on`) and **row wrap** for buffer textures read by 1D fetches (`fetch1d`, `tbuf_as_2d`, `nvn_tbuf_rows`): [Shadow vertex inputs](../../../docs/reference/rendering.md#shadow-vertex-inputs), [Buffer textures read by 1D integer fetches (row wrap)](../../../docs/reference/rendering.md#buffer-textures-read-by-1d-integer-fetches-row-wrap).
 - **`fps_hold off`** for games whose updates do not wait for the presents: [dm/games/README.md](../README.md).
+- **Alias registration indexes found by each ID's place** (`id_pos_tab` for `ua_reg_idx` and `bcp_idx`): [Alias registration indexes walked every ID at a storage address on each registration](../../../docs/reference/rendering.md#alias-registration-indexes-walked-every-id-at-a-storage-address-on-each-registration).
 
 ## Open
 

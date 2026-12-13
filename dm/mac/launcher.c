@@ -286,16 +286,20 @@ int main(int argc, char **argv) {
         return dm_prewarm_manifest_update_cli();
     }
     struct stat st;
-    nested_asset(romfs, sizeof romfs, contents, "GameData", "romfs.img");
-    romfs_img *image = romfs_image_open(romfs);
-    if (!image) {
+    // The game files: DM_ROMFS from the launch environment (an app packed without them, whose front end keeps them elsewhere: docs/frontends.md), else the app's own
+    const char *given = getenv("DM_ROMFS");
+    romfs_img *image = NULL;
+    if (given && *given) snprintf(romfs, sizeof romfs, "%s", given);
+    else nested_asset(romfs, sizeof romfs, contents, "GameData", "romfs.img");
+    image = romfs_image_open(romfs);
+    if (!image && !(given && *given)) {
         snprintf(romfs, sizeof romfs, "%s/romfs.img", res);
         image = romfs_image_open(romfs);
     }
     int valid_romfs = image != NULL;
     romfs_image_close(image);
     if (!valid_romfs) {
-        valid_romfs = bundle_directory(romfs, sizeof romfs, contents, res, "GameData", "romfs");
+        valid_romfs = given && *given ? !stat(romfs, &st) && S_ISDIR(st.st_mode) : bundle_directory(romfs, sizeof romfs, contents, res, "GameData", "romfs");
         if (valid_romfs && *marker) {
             snprintf(p, sizeof p, "%s/%s", romfs, marker);
             valid_romfs = !stat(p, &st);
@@ -303,7 +307,8 @@ int main(int argc, char **argv) {
     }
     if (access(host, X_OK) || !valid_romfs || !modules_present(dm)) {
         boot_failed(id);
-        alert(name, "The game data inside this app is missing or incomplete (RomFS, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");
+        if (given && *given) alert(name, "The game files at DM_ROMFS are missing or incomplete, or the app's Contents/Resources/dm or Contents/MacOS/dmhost is.");
+        else alert(name, "The game data inside this app is missing or incomplete (RomFS, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");
         return 1;
     }
     const char *home = getenv("HOME"); if (!home || !*home) { boot_failed(id); return 1; }

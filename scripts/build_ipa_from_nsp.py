@@ -4206,7 +4206,7 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'ios-framework', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); ios-framework = a game framework for an app that hosts the engine: -o names a folder that gets DmGame.framework (unsigned) and, beside it, shaders/, pipelines/ and data/ (dm/ios/tools/build_framework.sh, docs/frontends.md); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
@@ -4453,7 +4453,7 @@ def _main(args, cleanup):
     repo = find_repo(here)
     prepare_xcode = args.prepare_xcode or PREPARE_XCODE
     platform = args.platform or PLATFORM
-    if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
+    if platform not in ('ios', 'ios-framework', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, ios-framework, mac or mac-app: {platform}')
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
     speedfix = getattr(args, 'acnh_speedfix', None)
@@ -4474,6 +4474,7 @@ def _main(args, cleanup):
     keep = KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted
     if mac and not keep: say('keeping the extracted game files all the same: the game runs from them on the Mac' + (' and the app is made of clones of them' if mac_pack else '')); keep = True
     if prepare_xcode and not keep: raise BuildError('--prepare-xcode requires --keep-extracted: Xcode builds from the extracted files')
+    if prepare_xcode and platform == 'ios-framework': raise BuildError('--platform ios-framework builds a game framework: it cannot be combined with --prepare-xcode')
     if args.xcode_workspace and not prepare_xcode: raise BuildError('--xcode-workspace requires --prepare-xcode')
     romfs_mode = args.romfs or ROMFS
     if romfs_mode not in ('bundle', 'separate'): raise BuildError(f'ROMFS / --romfs must be bundle or separate: {romfs_mode}')
@@ -4626,7 +4627,8 @@ def _main(args, cleanup):
     work = build_folder(args, nsp_dir, g.id); BUILD_FOLDERS.add(work)
     out_home = out_dir or work.parent   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir or --build-root moved it)
     out_ipa = out_file or out_home / g.get('ipa')
-    if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
+    if platform == 'ios-framework' and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-framework')
+    if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + ('-provisional' if platform == 'ios-framework' else '-provisional.ipa'))   # never over the IPA of the game's real profile
     if speedfix is not None and not out_file:
         out_ipa = out_ipa.with_name(out_ipa.stem + '-60fps.ipa')
     if mac_pack and out_file and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
@@ -4966,6 +4968,18 @@ def _main(args, cleanup):
         if separate: say_push_romfs(romfs, bundle_id)
         say('choose the game scheme in Xcode, select your Team and iPhone or iPad, then Run (Release)')
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Xcode project', patched)
+        return
+    if platform == 'ios-framework':
+        PROG.stage('game framework', step='starting')
+        run(['bash', repo / 'dm/ios/tools/build_framework.sh', out_ipa], logs / 'build_framework.log', env=ipa_env)
+        if not (out_ipa / 'DmGame.framework/DmGame').is_file(): raise BuildError(f'no game framework at {out_ipa}')
+        PROG.end(out_ipa.name)
+        rmtree(work / 'tmp')
+        if not keep and not existing:
+            for d in [ex] + [r['ex'] for r in programs.values()]: say(f'deleting the extracted game files: {d}'); rmtree(d)
+        beside = ', '.join(d + '/' for d in ('shaders', 'pipelines', 'data') if (out_ipa / d).is_dir())
+        say(f'done: {out_ipa} (DmGame.framework, with {beside} beside it)')
+        report_profile_status(g, reg, pkg_ver, derived, provisional, 'game framework', patched)
         return
     watch = IpaWatch(repo, ipa_work, out_ipa)
     PROG.stage('app build', poll=watch.poll, step='starting')   # build_ipa.sh's "pack IPA" line starts the stage "IPA pack"

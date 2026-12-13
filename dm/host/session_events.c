@@ -8,6 +8,7 @@
 // start and all end paths format into a fixed stack buffer using integer arithmetic and emit via write(2).
 #include "session_events.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -74,6 +75,26 @@ static void sb_json_str(sbuf *b, const char *s) {
 static void sb_json_field(sbuf *b, const char *key, const char *val) {
     sb_str(b, ",\""); sb_str(b, key); sb_str(b, "\":");
     sb_json_str(b, val);
+}
+
+// The bundle that holds the host: the app's own, or a game framework (DmGame.framework) an app loaded, whose Info.plist names the game and the build
+static CFBundleRef g_host_bundle;
+static void host_bundle_find(void) {
+    Dl_info i; char dir[PATH_MAX];
+    if (dladdr((const void *)dm_host_bundle, &i) && i.dli_fname && snprintf(dir, sizeof dir, "%s", i.dli_fname) < (int)sizeof dir) {
+        char *slash = strrchr(dir, '/'); size_t n = slash ? (size_t)(slash - dir) : 0;
+        if (slash && n >= 10 && !strncmp(slash - 10, ".framework", 10)) {
+            *slash = 0;
+            CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)dir, (CFIndex)strlen(dir), true);
+            if (u) { g_host_bundle = CFBundleCreate(NULL, u); CFRelease(u); }
+        }
+    }
+    if (!g_host_bundle) g_host_bundle = CFBundleGetMainBundle();
+}
+CFBundleRef dm_host_bundle(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, host_bundle_find);
+    return g_host_bundle;
 }
 
 static int info_str(CFBundleRef bundle, CFStringRef key, char *out, size_t cap) {
@@ -151,7 +172,7 @@ void dm_session_events_init(const char *base_dir, const char *fallback_title_id,
         }
     }
     char title_id[64] = "", version[64] = "", commit[64] = "", chain[64] = "";
-    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFBundleRef bundle = dm_host_bundle();
     if (!info_str(bundle, CFSTR("DMTitleID"), title_id, sizeof title_id) && fallback_title_id && *fallback_title_id)
         snprintf(title_id, sizeof title_id, "%s", fallback_title_id);
     info_str(bundle, CFSTR("CFBundleShortVersionString"), version, sizeof version);

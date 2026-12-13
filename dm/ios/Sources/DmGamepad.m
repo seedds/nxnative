@@ -35,6 +35,7 @@
 #include "pad_switch2_apple.h"
 #include <stdatomic.h>
 #import "DmLayout.h"
+__attribute__((weak)) void front_menu_open(void) {}   // a game framework's glue opens the app's menu (dm/ios/framework/GameFramework.m)
 #import "DmGameMenu.h"
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
@@ -352,7 +353,9 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             _menuMoved = YES;
         }
         [self loadCustomPrefs];
-        _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
+        void *menu = dm_game_menu();   // an app that hosts the engine draws its own menu: none here, and the button opens the app's (front_menu_open)
+        if (menu) { _menu.menu = CFBridgingRelease(menu); _menu.showsMenuAsPrimaryAction = YES; }
+        else [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; front_menu_open(); }] forControlEvents:UIControlEventPrimaryActionTriggered];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenu:)];
         pan.maximumNumberOfTouches = 1;
         [_menu addGestureRecognizer:pan];

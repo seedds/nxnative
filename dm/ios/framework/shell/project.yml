@@ -1,0 +1,45 @@
+# The test shell for a game framework (main.m), built with DmGame.framework (dm/ios/tools/build_framework.sh) in Frameworks/. In a copy of dm/ios/framework, from its shell/:
+# FRAMEWORK=<the build's DmGame.framework> SHELL_BUNDLE_ID=<an ID the signing profile covers> xcodegen generate; xcodebuild -project GameShell.xcodeproj -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
+name: GameShell
+options:
+  bundleIdPrefix: org.nxnative
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  GameShell:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+    dependencies:
+      - framework: ${FRAMEWORK}
+        embed: true
+        link: false   # dlopened at launch, as an app that downloads its games does
+    info:
+      path: Gen/Info.plist
+      properties:
+        CFBundleDisplayName: Game Shell
+        UILaunchStoryboardName: ""
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationLandscapeLeft]
+        LSSupportsGameMode: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers: [{ProfileName: ExtendedGamepad}]
+        NSLocalNetworkUsageDescription: "Finds other players on this Wi-Fi for local play."
+        NSBonjourServices: [_http._tcp]
+        NSPhotoLibraryAddUsageDescription: "Saves the screenshots you take in the game to your photo library."
+        CADisableMinimumFrameDurationOnPhone: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: ShellScene
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: ${SHELL_BUNDLE_ID}
+      TARGETED_DEVICE_FAMILY: "1,2"
+      CLANG_ENABLE_OBJC_ARC: YES
+      CODE_SIGN_STYLE: Manual

@@ -2,6 +2,10 @@
 // Pre-opens one O_APPEND|O_CLOEXEC descriptor and pre-formats static build metadata at init
 // so every end path (including crash signal handlers) is lock-free, allocation-free, and async-signal-safe.
 #pragma once
+#include <CoreFoundation/CoreFoundation.h>
+
+// The bundle that holds the host: the app's own, or the game framework an app loaded (its Info.plist names the game and the build)
+CFBundleRef dm_host_bundle(void);
 
 // Initialize from DM_EVENTS (no-op when unset or empty; idempotent once called).
 // base_dir: if non-NULL, resolves a relative DM_EVENTS path beneath it (iOS Documents).

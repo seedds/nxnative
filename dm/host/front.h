@@ -109,8 +109,9 @@ void front_save_failed(int err);
 
 // GPU lost (called by the graphics backend's nvn_mtl.m gpu_lost_check, once): the first command buffer came back MTL4CommandQueueErrorAccessRevoked, so macOS runs none of the process's GPU work
 // any more and nothing is drawn again. By then presents have stopped and the game's waits for the GPU are released, so the game runs on with nothing on screen until the front end ends it.
-// The Mac front end leaves full screen, says why in an alert and quits with exit status 70; without a window it ends the run as the default weak implementation (nvn_mtl.m) does, which the iOS
-// front end keeps: a FATAL line and an abort. Called on Metal's feedback queue; the front end switches to the main thread itself and must not block
+// The Mac front end leaves full screen, says why in an alert and quits with exit status 70; without a window it ends the run as the default weak implementation (nvn_mtl.m) does: a FATAL
+// line and an abort, which nxnative's own iPhone app keeps. A game framework (dm/ios/framework/GameFramework.m) sends the saves out, leaves local play and tells its app, which says why and
+// ends the game. Called on Metal's feedback queue; the front end switches to the main thread itself and must not block
 void front_gpu_lost(void);
 
 // The game's first frame on screen (dm_session_first_frame, hle_lifecycle.c, once): the session is playable, its saves may go to the cloud from now on, and DM_EVENTS has

@@ -6,7 +6,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
+void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens; NULL in a game framework (dm/ios/framework), whose app draws the menu
+void front_menu_open(void);   // a game framework: the menu button opens the app's menu (dm_game_set_menu_handler)
 void front_screenshot_take(void);   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
 bool dm_pad_tap(void);   // DmGamepad.m: Tap mode (no controls, every touch to the game)
 bool dm_pad_tap_offered(void);   // Tap only in handheld mode

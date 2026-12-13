@@ -1570,9 +1570,9 @@ class Script(unittest.TestCase):
         with mock.patch.object(nsp.eshop_art, 'art_for_title', return_value=kw.get('eshop_art')) as self.lookup_art, \
              mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(subprocess, 'run', sw_vers), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: kw.get('arch', 'applegpu_g14s')), mock.patch.object(nsp, 'say', self.said.append):
-            nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
+            nsp.mac_app(sys.executable, REPO, out, kw.get('program_id', 0x01008CF01BAAC000), tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
                         kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''),
-                        prebake=kw.get('prebake', False), prepare_art=kw.get('prepare_art'))
+                        prebake=kw.get('prebake', False), prepare_art=kw.get('prepare_art'), application=kw.get('application'))
         self.pso_cmd = next((c for c in ran if len(c) > 1 and c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if len(c) > 1 and c[1].endswith('dm/games/settings.py'))
         self.pack_cli = ran[-1]
@@ -1600,7 +1600,7 @@ class Script(unittest.TestCase):
         override = Path('/custom/art.png')
         options, _ = self.pack_cmd('nvn', eshop_art=fresh)
         self.assertEqual(options['--prepare-art'], str(fresh))
-        self.lookup_art.assert_called_once_with(TID, 'Game', Path.home() / 'Library/Caches/nxnative/eshop-art')
+        self.lookup_art.assert_called_once_with(TID, 'Game', Path.home() / 'Library/Caches/nxnative/eshop-art', exact=False)
         options, _ = self.pack_cmd('nvn', eshop_art=fresh, prepare_art=override)
         self.assertEqual(options['--prepare-art'], str(override))
         self.lookup_art.assert_not_called()
@@ -1609,6 +1609,14 @@ class Script(unittest.TestCase):
         options, _ = self.pack_cmd('vulkan', eshop_art=fresh)
         self.assertNotIn('--prepare-art', options)
         self.lookup_art.assert_not_called()
+
+    def test_prepare_art_uses_shared_application_id_for_edition(self):
+        art = Path('/cache/edition.jpg')
+        edition = 'The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition'
+        options, _ = self.pack_cmd('nvn', eshop_art=art, program_id=0x04007EF00011E001, application=0x01007EF00011E000, profile={'name': edition})
+        self.lookup_art.assert_called_once_with('01007EF00011E000', edition, Path.home() / 'Library/Caches/nxnative/eshop-art', exact=True)
+        self.assertEqual(options['--title-id'], '04007EF00011E001')
+        self.assertEqual(options['--prepare-art'], str(art))
 
     def test_pso_archive(self):   # an NVN game with shader pairs: its pipeline archive for this Mac's GPU, made by pso_offline.py, goes into the app
         tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, tmp)

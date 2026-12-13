@@ -48,7 +48,7 @@ def build_index(data):
     return index
 
 
-def art_for_title(title_id, name, cache):
+def art_for_title(title_id, name, cache, *, exact=False):
     """Return the cached JPEG or None if TitleDB or Nintendo cannot supply usable artwork."""
     catalog = cache / 'titledb-us.json'
     try:
@@ -75,8 +75,8 @@ def art_for_title(title_id, name, cache):
                 return ''.join(c for c in text.casefold() if c.isalnum())
 
             expected = normalized(name)
-            _, url = min(products, key=lambda p: (normalized(p[0]) != expected, bool(OTHER_PRODUCT.search(p[0]))))
-            if not image_url(url):
+            product, url = min(products, key=lambda p: (normalized(p[0]) != expected, bool(OTHER_PRODUCT.search(p[0]))))
+            if (exact and normalized(product) != expected) or not image_url(url):
                 return None
             key = hashlib.sha256(url.encode()).hexdigest()
             art = cache / f'{title_id}-{key}.jpg'

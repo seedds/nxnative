@@ -1684,7 +1684,7 @@ def scan_nup(path, want=None, program=None):
         app, base, vers, dlc = pack_nup.scan(n, program)
     except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
     if want is not None and want not in (app, n.application): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {path}, which holds {app:016X}')
-    return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
+    return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n, 'application': n.application}
 
 
 def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
@@ -1800,13 +1800,14 @@ def scan_dump(dump, want=None, package=''):
         selected = package or max(versions, key=vnum)
         if selected not in versions: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(versions, key=vnum))}')
         pid = pack_dump.version_program_id(versions[selected], app)
-        _, aoc_base = pack_dump.identities(dump, app, vers)
+        application, aoc_base = pack_dump.identities(dump, app, vers)
         if base is not None and pid != app: base = None
         updates = [(v, src) for v, src in sorted(vers.items())
                    if not pack_dump.has_code(src) or pack_dump.version_program_id(src, app) == pid]
     except pack_dump.Error as e: raise BuildError(str(e)) from e
     if want is not None and want not in (app, pid): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {pid:016X}')
-    return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
+    return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True,
+                 'aoc_base': aoc_base, 'application': application}
 
 
 def extract_dump(ex, name, src, app, total=None):   # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
@@ -4095,7 +4096,7 @@ def mac_shader_library(repo, msl, gfx):
     return msl / {'vulkan': 'vk', 'gl': 'gl'}[gfx]
 
 
-def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, prepare_art=None):
+def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, prepare_art=None, application=None):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in, or a Vulkan or GL game's <shader>, whose vk / gl goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS; prebake: --prewarm-host), the launcher settings and an environment file.
@@ -4122,7 +4123,10 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     if (game / 'html').is_dir(): cmd += ['--html', game / 'html']
     if prepare_art is None and (gfx == 'nvn' or any(r['gfx'] == 'nvn' for r in (programs or {}).values())):
         PROG.set(step='looking up eShop artwork')
-        prepare_art = eshop_art.art_for_title(f'{app:016X}', name, Path.home() / 'Library/Caches/nxnative/eshop-art')
+        catalog_id = application or app
+        shared_id = catalog_id != app
+        product_name = (g.get('name') or name) if shared_id else name
+        prepare_art = eshop_art.art_for_title(f'{catalog_id:016X}', product_name, Path.home() / 'Library/Caches/nxnative/eshop-art', exact=shared_id)
     if prepare_art: cmd += ['--prepare-art', prepare_art]
     unchanged = False
     def line(ln):
@@ -4582,6 +4586,7 @@ def _main(args, cleanup):
             app, fam = scan_nsps(nsp_dir, packages.contents, int(want, 16) if want else None)
             packages.check_keys(fam)
         if PROGRAM_INDEX:   # one program of a multi-program application, packed as a game of its own: its title ID names the profile and the build folder
+            fam['application'] = app
             app += PROGRAM_INDEX; say(f'program {PROGRAM_INDEX} of the application: title ID {app:016X}')
         if expect_tid is not None and app != expect_tid:
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
@@ -4878,7 +4883,8 @@ def _main(args, cleanup):
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
         prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs, prepare_art=getattr(args, 'prepare_art', None))
+                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs, prepare_art=getattr(args, 'prepare_art', None),
+                application=fam.get('application'))
         if (out_ipa / 'Contents/MacOS/dmhost').is_file():
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,

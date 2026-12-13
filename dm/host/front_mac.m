@@ -2684,7 +2684,7 @@ void front_progress(const char *title, long done, long total) {
                 scrim.frame = NSMakeRect(0, 0, g_prog.bounds.size.width, 168);
                 scrim.autoresizingMask = kCALayerWidthSizable;
                 scrim.colors = @[(id)[NSColor colorWithWhite:0 alpha:0.86].CGColor,
-                                 (id)[NSColor colorWithWhite:0 alpha:0.50].CGColor,
+                                 (id)[NSColor colorWithWhite:0 alpha:0.68].CGColor,
                                  (id)NSColor.clearColor.CGColor];
                 scrim.locations = @[@0, @0.55, @1];
                 scrim.startPoint = CGPointMake(0.5, 0);

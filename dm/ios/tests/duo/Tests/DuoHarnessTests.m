@@ -2101,19 +2101,19 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [self flushMainQueue];
     CALayer *controls = [self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer;
     UIButton *menu = [self menuButtonInPad:pad];
-    CGPoint start = menu.center, faceA = [self faceAIn:layout bounds:bounds];
+    CGPoint start = menu.center, faceY = [self controlCenterNamed:@"Y" inPad:pad];
     XCTAssertFalse(controls.hidden);
 
-    // Hold virtual touch A, then connect a physical keyboard: controls stay visible and touch A stays held until a mapped key is pressed.
-    DuoFakeTouch *touchA = [self touchAt:faceA time:1];
-    [self beginTouches:@[touchA] onPad:pad];
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    // Hold virtual touch Y, then connect a physical keyboard: controls stay visible and touch Y stays held until a mapped key is pressed.
+    DuoFakeTouch *touchY = [self touchAt:faceY time:1];
+    [self beginTouches:@[touchY] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y);
 
     DuoFakeKeyboard *keyboard1 = [DuoFakeKeyboard new];
     [self setHarnessKeyboard:keyboard1 notification:GCKeyboardDidConnectNotification object:keyboard1];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden, @"Connecting a keyboard alone does not hide virtual controls");
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A, @"Connecting a keyboard alone does not drop held virtual controls");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"Connecting a keyboard alone does not drop held virtual controls");
 
     // First mapped key press hides controls, clears held virtual controls, and keeps the new keyboard input active.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
@@ -2125,7 +2125,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
     // Hit-testing the menu button or face area and indirect pointer clicks (Magic Keyboard trackpad) keep controls hidden and route game touches.
     XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu);
-    XCTAssertEqual([pad hitTest:faceA withEvent:nil], pad);
+    XCTAssertEqual([pad hitTest:faceY withEvent:nil], pad);
     XCTAssertTrue(controls.hidden, @"hitTest alone must not reveal keyboard-hidden controls");
     DuoFakeTouch *pointerTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:2];
     pointerTouch.touchType = UITouchTypeIndirectPointer;
@@ -2134,22 +2134,22 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().touch_count, 1, @"Game touches continue to route while keyboard hides virtual controls");
     [self endTouches:@[pointerTouch] onPad:pad cancelled:NO];
 
-    // Drag menu gear onto the hidden face-A area (allowed while keyboard-hidden).
+    // Drag menu gear onto the hidden face-Y area (allowed while keyboard-hidden; Y stays inside menuTravelArea under any window safe insets).
     DuoMenuPan *pan = [DuoMenuPan new];
     pan.phase = UIGestureRecognizerStateEnded;
-    pan.delta = CGPointMake(faceA.x - start.x, faceA.y - start.y);
+    pan.delta = CGPointMake(faceY.x - start.x, faceY.y - start.y);
     [pad dragMenu:pan];
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
-    // Direct touch on face A brings controls back immediately, counts as pressing A, and moves the overlapping gear back to default.
-    DuoFakeTouch *wakeA = [self touchAt:faceA time:3];
-    [self beginTouches:@[wakeA] onPad:pad];
+    // Direct touch on face Y brings controls back immediately, counts as pressing Y, and moves the overlapping gear back to default.
+    DuoFakeTouch *wakeY = [self touchAt:faceY time:3];
+    [self beginTouches:@[wakeY] onPad:pad];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden, @"Direct screen touch restores keyboard-hidden controls");
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A, @"The waking touch also counts as a normal control press");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"The waking touch also counts as a normal control press");
     XCTAssertTrue(CGPointEqualToPoint(menu.center, start), @"Menu gear returns to default when direct touch restores controls");
-    [self endTouches:@[wakeA] onPad:pad cancelled:NO];
+    [self endTouches:@[wakeY] onPad:pad cancelled:NO];
 
     // Hide again on a mapped key press; a direct touch off controls restores controls and routes to the game touch screen.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
@@ -2161,13 +2161,13 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().touch_count, 1);
     [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
 
-    // Hiding controls again automatically restores the saved gear spot on face A before testing controller and hotplug interactions.
+    // Hiding controls again automatically restores the saved gear spot on face Y before testing controller and hotplug interactions.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:NO];
     [pad layoutIfNeeded];
     XCTAssertTrue(controls.hidden);
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // Connect two controllers alongside the keyboard: both stay independent and keyboard still feeds dm_input_set.
     GCController *first = [GCController controllerWithExtendedGamepad];
@@ -2209,8 +2209,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [pad layoutIfNeeded];
     XCTAssertTrue(controls.hidden, @"Pressing a mapped key on the new keyboard hides virtual controls");
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // A stale background disconnect notification for keyboard1 must not drop keyboard2.
     XCTestExpectation *staleDisconnect = [self expectationWithDescription:@"background disconnect posted"];
@@ -2225,7 +2225,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [keyboard2.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A | DM_BTN_B);
 
-    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face A.
+    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face Y.
     [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:keyboard2];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden);

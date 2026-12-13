@@ -34,6 +34,8 @@ The work folder is `<NSP folder>/010019A01E2F2000-work`: `host.sh` copies the wo
 
 ## Found on this game
 
+- **Opening curtains flickered on M1 (macOS 26.6.1).** Depth snapshots showed missing coverage immediately after the alpha-tested depth prepass, before the equal-depth colour draw ([PR #4009](https://github.com/seedds/nxnative/pull/4009), Apple Feedback `FB25954515`). Lowering indexed fragment inputs without a 256-byte local `vec4[16]` array eliminates the Apple AGX >128 B thread-stack discard defect across both depth-only and colour-returning shaders: [shaders.md](../../../docs/reference/shaders.md#indexed-fragment-inputs-before-discard-lose-coverage-on-apple-gpus).
+
 - Stationary Scan Visor targeting could jump between scannable objects when their stencil tags were lost in [packed D24S8 texture-to-buffer copies](../../../docs/reference/rendering.md#packed-d24s8-texture-to-buffer-copies). Gameplay on a patched pinned host confirmed the observed jumping stopped. The upstream port was checked with the standalone Metal regression.
 
 General tool changes first needed here; each applies to every game:

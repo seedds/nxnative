@@ -1,0 +1,33 @@
+# FANTASY LIFE i: The Girl Who Steals Time 2.1.2 (v786432), Unreal Engine 5, Nintendo SDK 18.3.7, NVN, CRIWARE, EOS/KITT.
+title_id	0100755017EE0000
+program_id	0100755017EE0000
+name	FANTASY LIFE i: The Girl Who Steals Time
+ipa	FantasyLifeITheGirlWhoStealsTime.ipa
+app_category	public.app-category.games
+
+build	v786432	2.1.2	main=26ce9f3cc039382679a1d2b5983eaac6	subsdk0=8dceb03f9f04aac7a5d35a4ad83d4601	sdk=f9ed9d26b4ad414362affee1658db28a
+package	v786432
+shader_versions	v786432
+
+# subsdk0 supplies NintendoSDK_movie; five RomFS NROs (EOS and KITT) are rewritten and loaded via nn::ro.
+modules	main subsdk0 sdk
+romfs_marker	Game/Content/Paks/pakchunk0-Switch.ucas
+zip_store	.awb:.nro:.pak:.txt:.ucas:.utoc:.usm:.metallib
+
+# The NPDM declares 80 MiB of system resource (virtual address memory). The shared SDK
+# address-region cuts, Unreal engine-region gate, and FMallocBinned3 host-allocator rule
+# fit the game into the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# The game calls nvnDeviceSetDepthMode with near = 0; offline pipeline bases use main0_z.
+depth_mode	zero
+
+# Shared Unreal frame-rate control (t.MaxFPS, rhi.SyncInterval, and GEngine->FixedFrameRate).
+fps_target	60
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	FANTASY LIFE i: The Girl Who Steals Time shaders

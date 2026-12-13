@@ -1,0 +1,32 @@
+# King of Tokyo 1.1.5, Unity 6000.0.60f1 IL2CPP, Nintendo SDK 20.5.19 and NVN.
+
+# ---- Identity ----
+title_id	0100204021538000
+program_id	0100204021538000
+
+# ---- App ----
+name	King of Tokyo
+ipa	KingOfTokyo.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.1.5	main=afff6b6fba656b0aaeeb24894bcea4bf	subsdk0=b1b31ebc17b9417164a4f5fea049367e	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.assets.resS
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	King of Tokyo shaders
+depth_mode	zero

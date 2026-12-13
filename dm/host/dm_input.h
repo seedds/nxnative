@@ -20,7 +20,7 @@ enum {
 // differ. DM_PAD_LETTERS=1 (the Buttons by letter setting): a pad with an Xbox pad's letters (A bottom, B right, X left, Y top) presses the Switch button of the letter it shows.
 // Nintendo's pads have the Switch's letters at the Switch's places and do not change. Cached atomically (0 uncached, 1 off, 2 on; dm_pad_letters_reset clears it for tests).
 // dm_face_by_letter turns the buttons of the positions into those of the letters (A and B, X and Y trade places); the non-Nintendo pad readers call it:
-// GameController (pad_apple.h), raw HID (pad_hid.h), Steam Controller (pad_steam.h), USB Xbox One GIP (pad_gip.h), and USB Xbox 360 XUSB (pad_xusb.h).
+// GameController (pad_apple.h), raw HID (pad_hid.h), Steam Controllers (pad_steam.h, pad_triton.h), USB Xbox One GIP (pad_gip.h), and USB Xbox 360 XUSB (pad_xusb.h).
 static inline _Atomic int *dm_pad_letters_cache_(void) {
     static _Atomic int cached;
     return &cached;

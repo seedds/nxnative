@@ -16471,6 +16471,24 @@ typedef struct { CC_SHA256_CTX c; int ok; } arch_kb;
 static void akb_u(arch_kb *k, uint64_t v) { CC_SHA256_Update(&k->c, &v, sizeof v); }
 static void akb_s(arch_kb *k, NSString *s) { const char *u = s.UTF8String ?: ""; size_t n = strlen(u); akb_u(k, n); CC_SHA256_Update(&k->c, u, (CC_LONG)n); }
 static void akb_size(arch_kb *k, MTLSize s) { akb_u(k, s.width); akb_u(k, s.height); akb_u(k, s.depth); }
+static os_unfair_lock g_cv_desc_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<MTLFunctionConstantValues *, NSString *> *g_cv_desc_cache;
+static NSString *cv_desc_cached(MTLFunctionConstantValues *cv) {
+    if (!cv) return @"(none)";
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    NSString *s = g_cv_desc_cache[cv];
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    if (s) return s;
+    NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
+    s = nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?";
+    MTLFunctionConstantValues *ck = [cv copy];
+    os_unfair_lock_lock(&g_cv_desc_lock);
+    if (!g_cv_desc_cache) g_cv_desc_cache = [NSMutableDictionary dictionary];
+    if (g_cv_desc_cache.count >= 512) [g_cv_desc_cache removeAllObjects];
+    if (ck) g_cv_desc_cache[ck] = s;
+    os_unfair_lock_unlock(&g_cv_desc_lock);
+    return s;
+}
 static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
     if (!f) { akb_u(k, 0); return; }
     if ([f isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
@@ -16478,8 +16496,7 @@ static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
         // by value (macOS 27.2: the same in every process and in whatever order they were set); the description lists every index and named constant with its type and value after
         // the line naming the object's address
         MTL4SpecializedFunctionDescriptor *s = (MTL4SpecializedFunctionDescriptor *)f; MTLFunctionConstantValues *cv = s.constantValues;
-        NSString *desc = cv.description; NSRange nl = [desc rangeOfString:@"\n"];
-        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv ? (nl.location != NSNotFound ? [desc substringFromIndex:nl.location] : @"?") : @"(none)");
+        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv_desc_cached(cv));
         akb_s(k, s.specializedName); akb_fn(k, s.functionDescriptor); return;
     }
     if ([f isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
@@ -16589,6 +16606,90 @@ static int arch_retire(NSString *p) {
     }
     return ok;
 }
+// Per-archive compatibility state for fast MTL4Compiler+lookupArchives queries on indexed hits (#4007):
+// Direct -[MTL4Archive newRenderPipelineStateWithDescriptor:error:] routes MTL4SpecializedFunctionDescriptor through
+// Metal4To3ConversionUtility::createFunction -> newSpecializedFunctionWithDescriptor -> serial XPC to MTLCompilerService
+// on every cold MultiLevelFunctionCache miss (13-29 ms singles on M5 Max, 2.2 ms p50 on M4 Pro).
+// Querying the plain non-serializing MTL4Compiler (g_comp4) with MTL4CompilerTaskOptions.lookupArchives = @[named]
+// bypasses that Metal 4->3 bridge completely (0.06 ms p50 render, 0.02 ms p50 compute, zero XPC), but compiles on a miss.
+// We therefore use it only for indexed hits (g_arch_ix) whose archive file is verified compatible with this GPU + OS build
+// (state == 1): files written in this process or listed in arch_compat.tsv under the current (gpu, os) header start at 1;
+// unverified files (state == 0, e.g. after an OS update) probe once via direct MTL4Archive without compiling, promoting to
+// 1 on hit or -1 on miss.
+@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state; } @end
+@implementation ArchCompat @end
+static char g_arch_compat_tag;
+static os_unfair_lock g_arch_compat_lock = OS_UNFAIR_LOCK_INIT;
+static pthread_mutex_t g_arch_compat_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_arch_compat_dir;
+static NSMutableSet<NSString *> *g_arch_compat_set;
+static int g_arch_compat_dirty;
+static NSString *arch_compat_head(void) { return [NSString stringWithFormat:@"gpu\t%@\n%@", g_dev.architecture.name ?: @"", arch_os_build()]; }
+static NSString *arch_compat_path(void) { return g_arch_dir ? [g_arch_dir stringByAppendingPathComponent:@"arch_compat.tsv"] : nil; }
+static void arch_compat_load(void) {
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    g_arch_compat_dir = g_arch_dir;
+    g_arch_compat_set = [NSMutableSet set];
+    g_arch_compat_dirty = 0;
+    NSString *p = arch_compat_path();
+    NSString *txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString *head = arch_compat_head();
+    if (txt && [txt hasPrefix:head]) {
+        for (NSString *line in [[txt substringFromIndex:head.length] componentsSeparatedByString:@"\n"])
+            if (line.length) [g_arch_compat_set addObject:line];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_note(NSString *name, uint64_t size) {
+    if (!g_arch_dir || !name) return;
+    NSString *k = [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size];
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_attach(id<MTL4Archive> a, NSString *name, uint64_t size, int trusted) {
+    if (!a) return;
+    NSString *k = name ? [NSString stringWithFormat:@"%@\t%llu", name, (unsigned long long)size] : nil;
+    int ok = trusted != 0;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_dir && ![g_arch_compat_dir isEqualToString:g_arch_dir]) { g_arch_compat_dir = g_arch_dir; g_arch_compat_set = [NSMutableSet set]; g_arch_compat_dirty = 0; }
+    if (k) {
+        if (ok) { if (g_arch_dir && ![g_arch_compat_set containsObject:k]) { [g_arch_compat_set addObject:k]; g_arch_compat_dirty = 1; } }
+        else ok = [g_arch_compat_set containsObject:k];
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    ArchCompat *c = [ArchCompat new]; c->key = k; atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
+    objc_setAssociatedObject(a, &g_arch_compat_tag, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void arch_compat_mark_ok(ArchCompat *c) {
+    if (!c || atomic_exchange_explicit(&c->state, 1, memory_order_acq_rel) == 1 || !c->key || !g_arch_dir) return;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if ([g_arch_compat_dir isEqualToString:g_arch_dir] && ![g_arch_compat_set containsObject:c->key]) {
+        [g_arch_compat_set addObject:c->key]; g_arch_compat_dirty = 1;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+}
+static void arch_compat_save(void) {
+    if (!g_arch_dir) return;
+    pthread_mutex_lock(&g_arch_compat_io_lock);
+    NSArray<NSString *> *keys = nil; NSString *dir = nil;
+    os_unfair_lock_lock(&g_arch_compat_lock);
+    if (g_arch_compat_dirty && [g_arch_compat_dir isEqualToString:g_arch_dir]) {
+        keys = [g_arch_compat_set.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        dir = g_arch_compat_dir;
+        g_arch_compat_dirty = 0;
+    }
+    os_unfair_lock_unlock(&g_arch_compat_lock);
+    if (dir) {
+        NSString *body = keys.count ? [[keys componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
+        NSString *dst = [dir stringByAppendingPathComponent:@"arch_compat.tsv"];
+        NSString *tmp = [dst stringByAppendingString:@".tmp"];
+        if ([[arch_compat_head() stringByAppendingString:body] writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil])
+            rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation);
+    }
+    pthread_mutex_unlock(&g_arch_compat_io_lock);
+}
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
@@ -16601,10 +16702,27 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (ps) arch_used(a);
         return ps;
     };
+    id (^ask_comp)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
+        if (!g_comp4) return nil;
+        MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
+        opts.lookupArchives = @[a];
+        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:nil]
+                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
+        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
+        return ps;
+    };
     uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
     id<MTL4Archive> named = k ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k) : nil;
     if (named) {
-        id ps = ask(named);
+        ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
+        int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
+        if (st < 0) return nil;
+        id ps = (st == 1 && g_comp4) ? ask_comp(named) : nil;
+        if (!ps) ps = ask(named);
+        if (c) {
+            if (ps) { if (st == 0) arch_compat_mark_ok(c); }
+            else if (st == 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
+        }
         if (ps && from_run) *from_run = arch_compact_takes(named);
         return ps;
     }
@@ -16967,8 +17085,10 @@ static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, ArchP
         id<MTL4Archive> a = arch_open(p, &ae);
         if (!a) { MLOG("[RED] prewarm archive bundled with the app: %s not usable (%s): its bases are built on the device", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive"); continue; }
         int complete = 0; NSData *keys = arch_keys_read(arch_keys_path(p), &complete);
-        n++; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        n++; bytes += fsz;
         if (keys && complete) {
+            arch_compat_attach(a, [@"bundle:" stringByAppendingString:name], fsz, 0);
             const uint64_t *kv = keys.bytes; nidx++;
             for (NSUInteger j = 0; j < keys.length / sizeof(uint64_t); j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }
         } else [arch insertObject:a atIndex:nplain++];
@@ -17380,6 +17500,7 @@ static void pso4_init_once(void) {
         ArchPlan *plan = arch_plan(g_arch_dir);
         if (!arch_admit(plan, g_arch_dir)) { g_arch_dir = nil; return; }   // no compiler also selects the normal render / compute fallback and disables hybrids and prebuild
         NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
+        arch_compat_load();
         arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
@@ -17450,10 +17571,12 @@ static void pso4_init_once(void) {
                 [g_arch_opened addObject:p];
                 ArchUse *u = [ArchUse new]; u->path = p; u->a = a; u->pf = pf; objc_setAssociatedObject(a, &g_arch_use_tag, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [use addObject:u];
                 if (ix) u->keys = [ix[0] length] / sizeof(uint64_t);
-                bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+                bytes += fsz;
                 nopen++; np += pf; nidx += ix != nil;
                 if (!pf) { [runf addObject:p]; [run addObject:a]; }
                 if (!ix) { [pf ? archp : arch addObject:a]; continue; }
+                arch_compat_attach(a, n, fsz, 0);
                 NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
                 for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }   // newest first: the first holds it
                 if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch addObject:a];   // an incomplete index: its pipelines with no key are looked for in it
@@ -17658,14 +17781,16 @@ static void arch_write_batch(int gate_held) {
         if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
+            if (keyed) arch_compat_note(path.lastPathComponent, fsz);
             wave_bytes += fsz; wave_ok++; wave_n += n;
             MLOG("pipeline archive: %d new pipeline bases%s%s written to %s (%.1f MB, %.0f ms; compiles held back by the writes so far: %llu, %.0f ms in all)", n - cs - ms,
                  cs ? [NSString stringWithFormat:@" and %d compute pipelines", cs].UTF8String : "", ms ? [NSString stringWithFormat:@" and %d task / mesh pipelines", ms].UTF8String : "",
                  path.lastPathComponent.UTF8String, fsz / 1048576.0, durs[i] / 1e6,
                  (unsigned long long)atomic_load(&g_ser_holds), atomic_load(&g_ser_held_ns) / 1e6);
         }
-        arch_finish_epoch(ep);
     }
+    if (wave_ok) arch_compat_save();
+    for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
     free(oks); free(durs); free(errs);
     if (nw > 1 && wave_ok)
         MLOG("pipeline archive: wave of %d/%lu files (%d pipelines, %.1f MB) serialized in parallel in %.0f ms",
@@ -17774,6 +17899,7 @@ static void arch_flush(void) { arch_flush_from(nil); }
 // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
 // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
 void mtl_arch_save(int wait_ms, int ending) {
+    arch_compat_save();
     if (!g_arch_cap) return;
     uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
     long late = wait_ms > 0 && arch_harvest_wait(until);
@@ -17783,6 +17909,7 @@ void mtl_arch_save(int wait_ms, int ending) {
     if (n && wait_ms > 0) MLOG("pipeline archive at exit: writing %d pipelines (up to %d ms)", n, wait_ms);
     late = (wait_ms > 0 && dispatch_group_wait(g_arch_pending, until)) || late;
     if (ending) arch_mark(-1);
+    arch_compat_save();
     if (n || late) MLOG("pipeline archive at exit: %d pipelines not written yet, %s (%d left, %.0f ms)", n,
                         late ? "not all written in time: those left are built again at the next start" : !wait_ms ? "not waited for" : "written", atomic_load(&g_arch_new), (bp_now() - t0) / 1e6);
 }
@@ -19597,14 +19724,17 @@ static void arch_adopt_files(int prebuilt_only) {
         }
         id<MTL4Archive> a = opened[i]; NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
         [g_arch_opened addObject:p];
-        open_bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+        open_bytes += fsz;
         nopen++; nidx += ix != nil;
         if (!ix) { [pf ? archp : arch insertObject:a atIndex:0]; continue; }
+        arch_compat_attach(a, n, fsz, 1);
         NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
         for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a)) nkeys++;
         if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch insertObject:a atIndex:0];
     }
     if (!nopen) return;
+    arch_compat_save();
     g_arch_ixf = ixf; g_arch4 = arch; g_arch4p = archp;
     os_unfair_lock_lock(&g_pbase_lock);
     nvn_hm_clear(&g_pbase_miss, hm_rel);

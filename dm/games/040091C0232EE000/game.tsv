@@ -23,7 +23,7 @@ romfs_marker	xrd777/Content/Paks/pakchunk1-Sage.pak
 zip_store	.pak:.png:.ucas:.utoc:.metallib
 
 # ---- Memory ----
-# The Mac opens a 128 GiB alias region; the 4.375 GiB iPhone layout aborts on Unreal's 62 GiB reservation before nnMain.
+# 5 GiB block (4.375 GiB alias region); ue_region.py caps Unreal's 62 GiB engine region via SageVirtualAddressSpaceSize and ue_malloc.py replaces FMallocBinned3.
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000

@@ -8,6 +8,7 @@ A graphical app that packs games, keeps a library of them or starts them is a pr
 - [Session events](#session-events)
 - [An app that hosts the engine](#an-app-that-hosts-the-engine)
 - [Microphone input on Mac](#microphone-input-on-mac)
+- [What this branch adds](#what-this-branch-adds)
 - [Following main](#following-main)
 - [What a front end cannot see yet](#what-a-front-end-cannot-see-yet)
 
@@ -174,6 +175,56 @@ The Mac launcher stores a selected input device's Core Audio UID as the string `
 Peers are the other players' IPv4 addresses on the same Wi-Fi or Ethernet. The app finds them when it can, and a front end can pass more as `DM_LAN_PEERS` (comma, semicolon or space separated). The Mac and iPhone launchers keep that text as `launcher.DM_LAN_PEERS` in the same preferences domain as the other choices, including when it is empty to mean none. A `DM_LAN_PEERS` already in the environment or an `env.txt` wins. Addresses outside this network are ignored.
 
 The app's `Info.plist` needs `NSLocalNetworkUsageDescription` and `NSBonjourServices` containing `_http._tcp`. A packed app has both; a front end that runs the app as its child needs them in its own ([Privacy permissions on Mac](#privacy-permissions-on-mac)). The system allows only types in the running host's list ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)). Stock LiveContainer lists `_http._tcp` as well, so a guest discovers its peers the same way; a guest plist does not change the host's list. Discovery runs on the Wi-Fi interface. For Ethernet, `DM_LAN_PEERS` accepts IPv4 addresses on a directly connected subnet.
+
+## What this branch adds
+
+This branch of Lumysia/nxnative carries what an app that hosts the engine in its own process, and plays with friends over the internet, needs beyond upstream. Everything above holds; this section is what a front end may rely on in addition, and its commits are the ones `git log upstream/main..` lists.
+
+### Session events
+
+Two more lines, same schema and rules as the [session events](#session-events) above:
+
+| `ev` | Fields | When |
+|---|---|---|
+| `frame` | | once, when the game's first frame is on screen: the session is playable. A start whose process ended without it failed to boot, whatever its end line says |
+| `commit` | `user` (1 to 8: the slot whose save it is; the device save counts as user 1's), `n` (the process's commit count) | each save commit the game makes, after it is on disk |
+
+An app that hosts the engine also hears the first frame in its own process: `front_first_frame()` in `dm/host/front.h`, or a game framework's event handler (below).
+
+### Saves
+
+- **Only user 1 syncs** with `DM_SAVE_SYNC_ONE_USER=1`. The cloud folder (`DM_SAVE_SYNC`) then holds only `<title ID>/save.dmsync`: user 1's save with the device save. Users 2 to 8 never send or receive a cloud save, whatever the game mounts, and a session whose player (`DM_USER`) is 2 to 8 syncs nothing, not even the device save it mounts; `save_sync_report_user()` says `sync=0` for them. Slot numbers name nobody across devices, so a front end that wants one person's save on each of their devices plays them as user 1 there, and passes the same `DM_DEVICE_UID` on each so the save's owner is the same user to the game. Off by default: every user syncs, as [Local users](#local-users-and-the-account-selector) says.
+- **Saves wait for the first frame** with `DM_SAVE_FIRST_FRAME=1`. The session may bring the cloud's save in at its first mount, as the player chose, but sends nothing until its first frame; then what it committed goes as usual. `<DM_SAVE>.pending` exists from the session's first save mount until its first frame and names the save it started from (its start copy's hash). A process that ends before its first frame leaves it: the Mac launcher sends nothing after the exit, and the save's next mount puts the save the session started from back (from its start copy) and keeps what the failed session wrote in `<DM_SAVE>-backups/<date> pending`. The file stays until a session reaches its first frame, so nothing of that save goes out before one does. A front end that starts a new build of a game sets it, so a build that fails at boot after writing a save neither sends that save nor keeps it in place. It needs the start copies (`DM_SAVE_BACKUPS` not `0`). Off by default: a run without a window shows no frame.
+
+### A game framework on iOS
+
+`scripts/build_ipa_from_nsp.py <NSP folder> --platform ios-framework -o <folder>` (`dm/ios/tools/build_framework.sh <folder>`) builds a game for an app that loads it, instead of an IPA:
+
+| In `<folder>` | What it is | The app passes it as |
+|---|---|---|
+| `DmGame.framework` | the game's code: its host, game view and rewritten modules, C and Objective-C only, unsigned. Its `Info.plist` has `DMTitleID`, `DMCommit`, `DMChain`, `DMLanguage` | the app signs it with its team and loads it |
+| `shaders/` | the shader libraries (`b-<chain>` or `b-<chain>.img`, `vk/`, `gl/`) | `DM_MSL_DIR` |
+| `pipelines/` | the pipeline archive made offline, when the build made one | `DM_PSO_BUNDLE` |
+| `data/` | the game files: `romfs.img` (or `romfs/`), and `aoc/`, `html/`, `jit/` when the game has them, and the `--romfs-overlay` folders as `mods/<NNN>` | `DM_ROMFS`, `DM_AOC_DIR`, `DM_ROMFS_OVERLAY` (the mods in their order; `html/` and `jit/` are found beside the RomFS) |
+
+Each part is an APFS clone of the build's output. The parts outside the framework are data, not code: the app keeps them anywhere in its container.
+
+The framework's interface is `dm/ios/framework/DmGame.h`, looked up with `dlsym`; it exports nothing else of the host but the touch controls and live settings of `dm/ios/Sources/DmGameMenu.h`. One game runs per process, and the process ends with it. `dm/ios/framework/shell/` is the smallest app that does this.
+
+1. Set the environment: `DM_ROOT` (required: the game's folder, where the save, log, album, SD card and temporary files go, and where a relative `DM_EVENTS` is), `DM_ROMFS` (required), the parts above, and any switch a Mac launch would get (`DM_USER`, `DM_SAVE_SYNC`, `DM_SAVE_SYNC_CHOICE`, `DM_SAVE_FIRST_FRAME`, `DM_EVENTS`, `DM_SAVE_SYNC_ONE_USER`, the settings of the game's `dm/launcher.json` in the framework, the online switches below). `dm/env.txt` in the framework fills in only what is unset. The log is `<DM_ROOT>/log.txt`, the previous one `log.prev.txt`.
+2. `dm_game_set_event_handler` for the first frame and for a lost GPU, `dm_game_set_menu_handler` for the touch controls' menu button, then `dm_game_start()` on the main thread, then make `dm_game_view_controller()` a window's root: the game starts when it appears. Forward the window scene's lifecycle with `dm_game_focus`.
+3. A panel over the game takes the input with `dm_game_hold_input(1)` and gives it back with `0`; the game keeps running. `dm_game_stop()` ends the game as a quit does and ends the process.
+4. When iOS revokes the GPU, the framework writes the end line, sends the saves, leaves local play and calls the handler: the app tells the player and calls `dm_game_stop()`.
+
+The app's `Info.plist` carries what a packed IPA's does: `GCSupportsControllerUserInteraction`, `GCSupportedGameControllers`, `NSLocalNetworkUsageDescription` with `NSBonjourServices` containing `_http._tcp`, `NSPhotoLibraryAddUsageDescription`, `NSBluetoothAlwaysUsageDescription` for Switch 2 controllers, `LSSupportsGameMode`, and the Increased Memory Limit entitlement the bigger games need. A game of several programs is not supported in a framework yet.
+
+### A Mac app without its game files
+
+`--platform mac-app --romfs separate --keep-extracted` packs the app without the game files (`pack_app.py --no-game-files`). A front end starts its `Contents/MacOS/nxnative` as [above](#starting-a-game), with `DM_LAUNCHER=0` and `DM_ROMFS` (and `DM_AOC_DIR` when the game has add-on content) in the environment; the launcher checks the files there as it checks its own, and does the rest of a start as for a packed app, the send of the saves after the host exits included.
+
+### Rooms and online play
+
+`DM_NETWORK=vlan` puts the game on a room's virtual LAN that the app carries: `DM_VLAN_IP` (this player's address and prefix) and `DM_VLAN_RELAY` (the app's relay on 127.0.0.1), with the relay's protocol and the inbox that moves a running game to another room or off any (`DM_VLAN_NETWORK`) in `dm/host/net_vlan.h`. Outside a room, local wireless is off as in airplane mode. With a room server, `DM_ROOM_SERVER` (and `DM_ROOM_NAT`, `DM_ROOM_NAT_ALT` for the NAT check) turns in-game online play on: Nintendo's server names resolve to it and TLS to them trusts the room's authority. The player's identity and friends come from the app: `DM_NSA_ID`, `DM_ONLINE_FRIENDS`, `DM_ONLINE_AUD`, `DM_ROOM_NICK`, `DM_ROOM_PICTURE`; `DM_BCAT` serves the player's copy of a delivery cache, and `DM_LOCALPLAY_TABLE` answers service calls a game needs answered in a room. Each switch's meaning is in [env_switches.tsv](env_switches.tsv), and what the services answer in [the services reference](reference/services.md).
 
 ## Following main
 

@@ -505,7 +505,7 @@ def pack(a):
             if key_file.is_file(): os.replace(key_file, set_aside)
     try:
         a = argparse.Namespace(**vars(a))
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp'):
+        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', 'shaders_out'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         gls = supplemental_gl(a.msl, a.tables)
@@ -626,7 +626,9 @@ def pack(a):
             if pgls: copy_msl(pgls[0].parent, pgls, program_dir / 'gl', can_clone(pgls[0], res))
     lib_code = [digest(Path(shader_lib.__file__)), digest(Path(rfs.__file__))]   # what writes a chain library's one file
     program_lib_keys = [(n, shader_lib.name_of(pmsl), [took[str(p)] for p in pmsls + pgls]) for n, _, pmsl, _, _, pmsls, _, pgls in programs]
-    place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
+    if a.shaders_out:
+        step('shader libraries (outside the app)'); shutil.rmtree(a.shaders_out, ignore_errors=True); fill_msl(Path(a.shaders_out))
+    else: place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
     if aoc and not a.no_game_files: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
     if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
     rtop = 'romfs.img' if romfs.is_file() else 'romfs'
@@ -638,6 +640,7 @@ def pack(a):
     # launcher makes DM_PROGRAMS (launcher.c, hle_oe.c): @R@ Resources, @C@ Contents, @S@ the app's Application Support folder
     def bundle_ref(name, top): return f'@C@/PlugIns/{name}.bundle/Contents/Resources/{top}'
     if programs and a.no_game_files: raise SystemExit('--no-game-files: a game of several programs keeps its game files in the app')
+    if programs and a.shaders_out: raise SystemExit('--shaders-out: a game of several programs keeps its shader libraries in the app')
     if programs:
         rows = ['# The programs of this game (dm/mac/pack_app.py; hle_oe.c DM_PROGRAMS)',
                 '\t'.join(['0', 'exe=@C@/MacOS/dmhost', 'arg=@R@/dm', 'cwd=@S@',
@@ -694,6 +697,7 @@ def parse(argv):
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
     ap.add_argument('--no-game-files', action='store_true', help='leave the game files (RomFS, DLC, other programs\' RomFS) out of the app: its front end starts it with DM_ROMFS, DM_AOC_DIR and DM_ROMFS_PROGRAMS (docs/frontends.md)')
+    ap.add_argument('--shaders-out', help='put the shader libraries in this folder instead of the app (no ShaderLibraries.bundle): its front end starts it with DM_MSL_DIR=<folder> (docs/frontends.md)')
     ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, <shader>/vk or gl, or an empty argument for a shaderless program')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')
     ap.add_argument('--tables', required=True, help='the game profile folder (shader_map.tsv and the tables beside it)')

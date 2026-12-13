@@ -571,7 +571,8 @@ int own_rename_locked(id from, id to, uint64_t serial) {
         tables[j]->vals[i] = (void *)CFBridgingRetain(repl);
         nvn_hmap *cnt = j == 0 ? &g_by_serial_held : &g_ghost_held; count_add(cnt, old, -1); count_add(cnt, (__bridge void *)repl, 1);   // the count moves with the name
         if (j == 1) { ghost_name(k, old, 0); ghost_name(k, (__bridge void *)repl, 1); }   // and so does the index by object
-        CFRelease(old); named |= k == serial;
+        if (old != (__bridge void *)from) own_hook_drop((__bridge id)old, 1);   // keep replaced child views alive until the submission in flight completes
+        CFRelease(old); named |= (k == serial && old == (__bridge void *)from);
     }
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) { tex_pin *pin = g_tex_pins.vals[i]; if (pin->object == (__bridge void *)from) tex_pin_set(pin, to); }
     int shared = 0;   // the sharing table: values replaced in place (its keys, cells and last lookups stay)

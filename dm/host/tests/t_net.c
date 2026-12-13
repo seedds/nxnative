@@ -165,6 +165,14 @@ int main(int argc, char **argv) {
     len = sizeof value; atomic_store(&g_prep_count, 0);
     CHECK(h_sk_GetSockOpt(u, 0xffff, 0x800, &value, &len) == 0 && value != 0, "SO_NOSIGPIPE stays on after the guest clears it");
     CHECK(atomic_load(&g_prep_count) == 1 && atomic_load(&g_prep_addr) == &value, "the option output is prepared before getsockopt writes it");
+    { int on = 1, off = 0, got = -1; unsigned gl = sizeof got; uint16_t bad = 1;   // FreeBSD's offload hints: macOS has neither, the transport keeps them
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &on, sizeof on) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x4000, &got, &gl) == 0 && got == 0x4000, "SO_NO_OFFLOAD (0x4000) is accepted and read back");
+      got = -1; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0, "SO_NO_DDP (0x8000) reads 0 until set");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x8000, &on, sizeof on) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000, "SO_NO_DDP (0x8000) is accepted and read back");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &off, sizeof off) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x4000, &got, &gl) == 0 && got == 0, "SO_NO_OFFLOAD (0x4000) clears back to 0");
+      got = -1; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000, "clearing SO_NO_OFFLOAD leaves SO_NO_DDP set");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x8000, &off, sizeof off) == 0 && h_sk_GetSockOpt(u, 0xffff, 0x8000, &got, &gl) == 0 && got == 0, "SO_NO_DDP (0x8000) clears back to 0");
+      CHECK(h_sk_SetSockOpt(u, 0xffff, 0x4000, &bad, sizeof bad) == -1 && h_sk_GetLastError() == 22, "SO_NO_OFFLOAD rejects an invalid option size with EINVAL"); }
     len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1008, &value, &len) == 0 && value == 2, "SO_TYPE is SOCK_DGRAM 2");
     len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1007, &value, &len) == 0 && value == 0, "SO_ERROR 0");
     CHECK(h_sk_SetSockOpt(u, 0xffff, 0x9999, &one, sizeof one) == -1 && h_sk_GetLastError() == 92, "an unknown option is ENOPROTOOPT 92");

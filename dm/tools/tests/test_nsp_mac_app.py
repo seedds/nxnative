@@ -1064,6 +1064,15 @@ class App(unittest.TestCase):
         self.assertRegex(p['DMCommit'], r'^[0-9a-f]{12}(\+dirty)?$')   # the packing checkout (scripts/bug_report.py, the host's start line)
         self.assertEqual(p['DMChain'], '0123456789ab')   # the chain of the libraries packed (msl/b-<chain>)
 
+    def test_info_plist_game_mode(self):   # --game-mode is the opt-in for a test of one app: the key is false without it and true with it
+        a = types.SimpleNamespace(name='Game: Test', title_id=TID, version=None, bundle_id=None, category=None, marker=None, lang=None, msl='x/metal', settings=None, prewarm_upload_url=None, game_mode=False)
+        self.assertIs(pack_app.info_plist(a, '14.0', None)['LSSupportsGameMode'], False)
+        a.game_mode = True
+        self.assertIs(pack_app.info_plist(a, '14.0', None)['LSSupportsGameMode'], True)
+        need = ['x.app', '--host', 'h', '--patched', 'p', '--romfs', 'r', '--msl', 'm', '--tables', 't', '--font', 'f', '--title-id', '1', '--name', 'n']   # what the parser requires
+        self.assertTrue(pack_app.parse(need + ['--game-mode']).game_mode)
+        self.assertFalse(pack_app.parse(need).game_mode)
+
     def test_library_given_as_its_image(self):
         lib = self.tmp / 'packed/b-0123456789ab'
         shutil.copytree(self.tmp / 'cache/b-0123456789ab', lib)
@@ -1663,11 +1672,21 @@ class Script(unittest.TestCase):
         with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(subprocess, 'run', sw_vers), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: kw.get('arch', 'applegpu_g14s')), mock.patch.object(nsp, 'say', self.said.append):
             nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
-                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''), prebake=kw.get('prebake', False))
+                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''), prebake=kw.get('prebake', False),
+                        game_mode=kw.get('game_mode', False))
         self.pso_cmd = next((c for c in ran if len(c) > 1 and c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if len(c) > 1 and c[1].endswith('dm/games/settings.py'))
         self.pack_cli = ran[-1]
         c = ran[-1]; return {c[i]: c[i + 1] for i in range(3, len(c) - 1) if c[i].startswith('--')}, tmp
+
+    def test_game_mode(self):   # --game-mode: off unless asked; the packer gets its flag only then; it packs the Mac app only
+        self.assertFalse(nsp.parse_args(['--platform', 'mac-app']).game_mode)
+        self.assertTrue(nsp.parse_args(['--platform', 'mac-app', '--game-mode']).game_mode)
+        with self.assertRaises(nsp.BuildError): nsp.main(nsp.parse_args(['--game-mode', str(TEST_ROOT)]))
+        o, _ = self.pack_cmd('nvn')
+        self.assertNotIn('--game-mode', self.pack_cli)
+        o, _ = self.pack_cmd('nvn', game_mode=True)
+        self.assertIn('--game-mode', self.pack_cli)   # a flag of the packer's, the last option of its command
 
     def test_pack_command(self):
         o, tmp = self.pack_cmd('nvn')

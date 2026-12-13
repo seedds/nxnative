@@ -27,6 +27,8 @@ cp "$IOS_SOURCE/project-framework.yml" . && mkdir -p Gen/framework
 xcodegen generate -q --spec project-framework.yml > /dev/null || die "xcodegen (project-framework.yml)"
 for key in DMCommit DMChain; do v=$(app_plist "$key") && plutil -replace "$key" -string "$v" -- Gen/framework/Info.plist; done
 [ "$(app_plist MetalCaptureEnabled)" != true ] || plutil -replace MetalCaptureEnabled -bool true -- Gen/framework/Info.plist
+BUILD_ID=$(awk -F '\t' '$1 == "# BUILD_ID" { print $2; exit }' Gen/dm/main.fixups.tsv 2> /dev/null)
+[ -z "$BUILD_ID" ] || plutil -replace DMBuildID -string "$BUILD_ID" -- Gen/framework/Info.plist
 t "xcodebuild (Release, unsigned, the game framework)"
 DD=$P/dd
 xcodebuild -project DmGame.xcodeproj -target DmGame -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \

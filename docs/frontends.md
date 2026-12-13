@@ -204,7 +204,7 @@ An app that hosts the engine also hears the first frame in its own process: `fro
 
 | In `<folder>` | What it is | The app passes it as |
 |---|---|---|
-| `DmGame.framework` | the game's code: its host, game view and rewritten modules, C and Objective-C only, unsigned. Its `Info.plist` has `DMTitleID`, `DMCommit`, `DMChain`, `DMLanguage` | the app signs it with its team and loads it |
+| `DmGame.framework` | the game's code: its host, game view and rewritten modules, C and Objective-C only, unsigned. Its `Info.plist` has `DMTitleID`, `DMBuildID` (the main module's build ID as the host reads it, 32 hex digits; cheat files are named by its first 16), `DMCommit`, `DMChain`, `DMLanguage` | the app signs it with its team and loads it |
 | `shaders/` | the shader libraries (`b-<chain>` or `b-<chain>.img`, `vk/`, `gl/`) | `DM_MSL_DIR` |
 | `pipelines/` | the pipeline archive made offline, when the build made one | `DM_PSO_BUNDLE` |
 | `data/` | the game files: `romfs.img` (or `romfs/`), and `aoc/`, `html/`, `jit/` when the game has them, and the `--romfs-overlay` folders as `mods/<NNN>` | `DM_ROMFS`, `DM_AOC_DIR`, `DM_ROMFS_OVERLAY` (the mods in their order; `html/` and `jit/` are found beside the RomFS) |

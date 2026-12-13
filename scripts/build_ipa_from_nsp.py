@@ -1675,12 +1675,34 @@ def nup_file(path):   # the NUP to pack: path when it is a .nup file, else the o
     return nups[0] if nups else None
 
 
-def scan_nup(path, want=None, program=None):
+def profile_key(app, key):   # a key of the program's profile, '' without the key or the profile
+    try: g = gamemod.load(f'{app:016X}')
+    except SystemExit: return ''   # no profile for this program
+    v = g.get(key, '') if g is not None else ''
+    return v if isinstance(v, str) else ''
+
+
+def profile_program_of(app):   # the title ID a profile's program_of names (the program its game starts in), None without one
+    v = profile_key(app, 'program_of')
+    return int(v, 16) if re.fullmatch(r'[0-9A-Fa-f]{16}', v) else None
+
+
+def profile_programs(app):   # the program IDs a profile's programs key packs into its app
+    return {int(t, 16) for t in re.findall(r'\d+=([0-9A-Fa-f]{16})', profile_key(app, 'programs'))}
+
+
+def scan_nup(path, want=None, program=None, packed_with=None):
     """A NUP as scan_nsps gives a folder of NSPs, with its packages for the NSPs: (title ID, {'base', 'updates', 'dlc', 'nup': the open container}). program: of an application of several
-    programs, the index of the one to pack (default: the highest); the title ID is its program ID. want: --title-id, that program's ID or the application's"""
+    programs, the index of the one to pack (default: the highest); the title ID is its program ID. want: --title-id, that program's ID or the application's. packed_with: the program
+    whose app this one goes into (in_programs). A sibling packed into the same app as a program of its own (the profile's programs, or packed_with) gets no copy of its RomFS beside this one's"""
     try:
         n = pack_nup.Nup(path)
         app, base, vers, dlc = pack_nup.scan(n, program)
+        if program is None and (first := profile_program_of(app)) is not None:   # a profile's program_of names the program the game starts in: a sibling of this NUP is packed first
+            index = next((i for i, (pid, _, _) in n.siblings.items() if pid == first), None)
+            if index is not None: app, base, vers, dlc = pack_nup.scan(n, index)
+        own = profile_programs(app) | ({packed_with} if packed_with is not None else set())
+        n.apart = {i for i, (pid, _, _) in n.siblings.items() if pid in own}
     except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
     if want is not None and want not in (app, n.application): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {path}, which holds {app:016X}')
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
@@ -4545,7 +4567,7 @@ def _main(args, cleanup):
     if PROGRAM_INDEX and (dump == 'folder' or existing):
         raise BuildError(f'--program / PROGRAM_INDEX picks a program from a multi-program application\'s NSPs or NUP; {"an existing build folder" if existing else "a dump folder"} is read as one program\'s files')
     if nup:
-        app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program)
+        app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program, (getattr(args, 'in_programs', None) or {}).get('program_of'))
         if expect_tid is not None and app != expect_tid:
             fam['nup'].close()
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
@@ -4558,8 +4580,11 @@ def _main(args, cleanup):
                 say(f'program {app & 0xFFF} of multi-program application {fam["nup"].application:016X}; sibling program(s) '
                     + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())))
             else:
-                say(f'program {app & 0xFFF} of application {fam["nup"].application:016X}; the RomFS of its program(s) '
-                    + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())) + f' go beside its own ({pack_nup.PROGRAMS}/), --program picks another')
+                apart = getattr(fam['nup'], 'apart', set())
+                def listed(want): return ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items()) if (i in apart) == want)
+                say(f'program {app & 0xFFF} of application {fam["nup"].application:016X}'
+                    + (f'; the RomFS of its program(s) {listed(False)} go beside its own ({pack_nup.PROGRAMS}/)' if len(apart) < len(fam['nup'].siblings) else '')
+                    + (f'; its program(s) {listed(True)} go into the app as programs of their own, with their own RomFS' if apart else '') + ', --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
         app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)

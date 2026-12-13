@@ -368,7 +368,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly int _instance;
             private bool _changed;
             public readonly Dictionary<INode, int> Replacements = new();
-            public readonly HashSet<INode> Deleted = new(), DeadCone = new();
+            public readonly HashSet<INode> Deleted = new(), DeadCone = new(), Kept = new();
             public readonly SortedSet<int> RemovedSlots = new();
 
             public Analysis(Graph graph, ClosestEntrySeed seed)
@@ -428,6 +428,22 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
                 throw Unsupported("pointer analysis did not converge");
             }
+            // Only the root's low word, the instance index and constants, through
+            // modulo-32 adds and multiplies: values the console has as well.
+            private bool OfSeeds(int expression, int depth = 0)
+            {
+                Expr e = _expressions[expression];
+                if (e.Kind == ExprKind.Constant || expression == _expressions.Get(_rootLow) || expression == _instance) return true;
+                return depth < 16 && e.Kind is ExprKind.Add or ExprKind.Multiply && e.Args.All(x => OfSeeds(x, depth + 1));
+            }
+            // A 0/1 carry or its predicate, Carry(a, b) proved from a CompareLessU32
+            // whose left side is structurally a + b, with a and b both of seeds.
+            private bool IsSeedCarry(Operand value)
+            {
+                Expr e = _expressions[_expressions.Get(value)];
+                if (e.Kind == ExprKind.PredicateCarry) e = _expressions[e.Args[0]];
+                return e.Kind == ExprKind.Carry && e.Args.All(x => OfSeeds(x));
+            }
             private Wide? Address(Operation operation) => operation.SourcesCount >= 2 &&
                 _pairs.TryGetValue((_expressions.Get(operation.GetSource(0)), _expressions.Get(operation.GetSource(1))), out Wide value) ? value : null;
 
@@ -470,15 +486,20 @@ namespace Ryujinx.Graphics.Shader.Translation
                     if (node.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory } store &&
                         store.SourcesCount == 3 && taint.Contains(store.GetSource(2)) && TryStateSlot(store, stateMemory, out int slot))
                     {
-                        if (liveSuccessorInputs.Contains(slot)) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
-                        Deleted.Add(store); RemovedSlots.Add(slot);
+                        if (!liveSuccessorInputs.Contains(slot)) { Deleted.Add(store); RemovedSlots.Add(slot); continue; }
+                        // The driver enters a closest hit with R18:R19 equal to the traced AS
+                        // address and R40 the instance's index in the game's own record order,
+                        // so the carry out of the record address computes the console's bit.
+                        // It stays as written; an address itself never reaches a successor.
+                        if (!IsSeedCarry(store.GetSource(2))) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
+                        Kept.Add(store);
                     }
                 }
                 HashSet<Operand> needed = _graph.Needed(Deleted, Replacements.Keys.ToHashSet());
                 foreach (var (_, node) in _graph.Nodes)
                 {
                     INode value = node.Value;
-                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
+                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
                     if (IsObservable(value) || value is Operation { Inst: Instruction.Load } load &&
                         IsGlobal(load.StorageKind) && Dests(value).Any(needed.Contains))
                         throw Unsupported("unrecognized AS-derived observable operation");

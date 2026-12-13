@@ -82,7 +82,9 @@ int main(void) { @autoreleasepool {
 
     // The reported failure occurs after the first three network dispatches have been consumed. g_nd.pos counts the network's dispatches taken; the next one's key is
     // k_ndve_m[m].first past that (1 for vid_seq5), its weights g_ndve_w[m][pos].
-    CHECK(ndve_offsets(0) && ndve_offsets(1), "both models' weight offsets are valid");
+    int offsets_ok = 1;
+    for (int m = 0; m < NDVE_NM; m++) offsets_ok &= ndve_offsets(m);
+    CHECK(offsets_ok, "all models' weight offsets are valid");
     g_nd.state = 2;
     g_nd.model = 0;
     g_nd.pos = 3;
@@ -120,6 +122,24 @@ int main(void) { @autoreleasepool {
     S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[1][4];
     dispatch(&one);
     CHECK(g_nd.pos == 5 && !g_nd.off, "the second model's following layer continues in order");
+
+    // The third model, RouleauForCinematics-vid_seq_2 (first is 0): its fourth and fifth dispatches the same way
+    g_nd.model = 2;
+    g_nd.pos = 3;
+    program->sh[5] = shader(function, k_mp4_keys[3]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[2][3];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[2][3];
+    compile_attempts = 0;
+    original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+    dispatch(&one);
+    method_setImplementation(method, original);
+    CHECK(compile_attempts == 0 && g_nd.pos == 4 && !g_nd.off, "the third model's layer is consumed the same way");
+
+    program->sh[5] = shader(function, k_mp4_keys[4]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[2][4];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[2][4];
+    dispatch(&one);
+    CHECK(g_nd.pos == 5 && !g_nd.off, "the third model's following layer continues in order");
 
     // A deviation right after the first dispatch was skipped (g_nd.pos == 1) must permanently disable the engine
     g_nd.model = 1;

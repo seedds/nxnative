@@ -1376,6 +1376,10 @@ static void undo_alias_cuts(module_t *m) {
         LOG("%s: %d cuts for a small alias region kept (DM_KEEP_ALIAS_CUTS=%s)", m->name, m->n_alias_cut, keep);
         return;
     }
+    if (DM_GAME_MEM_39BIT) {
+        LOG("%s: %d cuts for a small alias region kept (mem_39bit keeps the guest block below 2^39)", m->name, m->n_alias_cut);
+        return;
+    }
     size_t a = dm_alias_size();
     if (a < DM_SWITCH_ALIAS) {
         LOG("%s: %d cuts for a small alias region kept (alias region %#zx, needs %#llx to restore)", m->name, m->n_alias_cut, a, (unsigned long long)DM_SWITCH_ALIAS);

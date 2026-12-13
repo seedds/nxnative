@@ -947,6 +947,7 @@ static void layout_order(void) {
     assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == g_stack_cap);
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
     if (DM_GAME_MEM_ALIAS_ALIGN) assert(info(I_AliasAddr) % DM_GAME_MEM_ALIAS_ALIGN == 0);
+    if (DM_GAME_MEM_39BIT) assert(info(I_AslrAddr) + info(I_AslrSize) <= UINT64_C(1) << 39);   // mem_39bit: the whole block below 2^39
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
 }
@@ -1035,6 +1036,33 @@ static void ios_va_expansion(void) {
     assert(p == MAP_FAILED && got_st == base_st && got_al == base_al && errno == ENOMEM);
     mmap_size_limit = 0;
 }
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+static void mem_39bit_reservation(void) {
+    const uint64_t top = UINT64_C(1) << 39;
+    const size_t front = (size_t)2 << 30, gb = (size_t)1 << 30;
+    size_t got = 0;
+    // Normal Mac probe: shrinks below 64 GB to the largest candidate that fits below 2^39.
+    uint8_t *p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got >= 2 * gb && got <= SWITCH_ALIAS);
+    assert((uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Exact request (want == floor, as when DM_ALIAS_SIZE is set): honors that exact size when it fits below 2^39.
+    p = reserve_below_2_39(front, 0, 2 * gb, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 2 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Tight ceiling: steps down to the largest fitting candidate (4 GB under front + 5 GB).
+    mmap_size_limit = front + 5 * gb;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p != MAP_FAILED && got == 4 * gb && (uint64_t)(uintptr_t)p <= top - (uint64_t)(front + got));
+    assert(!munmap(p, front + got));
+    // Nothing fits at or above floor: returns MAP_FAILED cleanly so mem_init_once falls back to reserve_guest_as.
+    mmap_size_limit = front + gb;
+    got = 0;
+    p = reserve_below_2_39(front, 0, SWITCH_ALIAS, 2 * gb, &got);
+    assert(p == MAP_FAILED && got == 0);
+    mmap_size_limit = 0;
+}
+#endif
 static void snowdrop_pools_gate(void) {
     // Exercise OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES across Mac (64 GB), entitled iOS (16 GB),
     // unentitled iOS (4.375 GB), DM_KEEP_ALIAS_CUTS=1 (region_check), and fail-safe field validation.
@@ -1211,7 +1239,8 @@ int main(int argc, char **argv) {
         assert(info(I_StackSize) == DM_SWITCH_STACK);
     if (!getenv("DM_ALIAS_SIZE")) {
         size_t want_alias = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
-        assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+        if (DM_GAME_MEM_39BIT) assert(info(I_AliasSize) >= ((size_t)2 << 30) && info(I_AliasSize) <= want_alias);   // mem_39bit: what fits below 2^39
+        else assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
 #if !__has_feature(address_sanitizer)
         assert((uint64_t)(uintptr_t)g_as + g_reserve < UINT64_C(1) << 40);
 #endif
@@ -1249,6 +1278,9 @@ int main(int argc, char **argv) {
     monolith_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     ios_va_expansion();
+#if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
+    mem_39bit_reservation();
+#endif
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

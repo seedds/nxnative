@@ -138,6 +138,15 @@ class MemMapLimit(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('mem_map_limit must be on or off: maybe', out)
 
+    def test_mem_39bit_macro_and_validation(self):
+        for rows, want in (('', '0'), ('mem_39bit\ton\n', '1'), ('mem_39bit\toff\n', '0')):
+            rc, text = self.header_text(rows)
+            self.assertEqual(rc, 0, text)
+            self.assertIn(f'#define DM_GAME_MEM_39BIT {want}', text)
+        rc, out = self.header_text('mem_39bit\tmaybe\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('mem_39bit must be on or off: maybe', out)
+
     def test_multi_program_header_keeps_tristate_type(self):
         other = '0400000000F0F001'
         with tempfile.TemporaryDirectory() as d:

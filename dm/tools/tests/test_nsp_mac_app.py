@@ -646,6 +646,70 @@ class PackReuse(unittest.TestCase):
                 info = plistlib.loads((Path(self.args.out) / 'Contents/Info.plist').read_bytes())
                 self.assertEqual('NSMicrophoneUsageDescription' in info, supported)
 
+    def test_arm32_modules_packed_reused_and_validated(self):
+        patched = self.tmp / 'patched'
+        shutil.rmtree(patched); patched.mkdir()
+        for mod in ('main', 'sdk'):
+            (patched / f'{mod}.bin').write_bytes(f'{mod}-img'.encode())
+            (patched / f'{mod}.tr.bin').write_bytes(f'{mod}-tr'.encode())
+            (patched / f'{mod}.tr.idx').write_bytes(f'{mod}-idx'.encode())
+            (patched / f'{mod}.fixups.tsv').write_bytes(b'# ARCH\t32\n# TEXT_END\t1000\n')
+        for junk in ('._main.bin', '._main.tr.bin', '._main.tr.idx', '._main.fixups.tsv'):
+            (patched / junk).write_bytes(b'appledouble')
+        self.pack()
+        out = Path(self.args.out)
+        want = ['main.bin', 'main.fixups.tsv', 'main.tr.bin', 'main.tr.idx', 'sdk.bin', 'sdk.fixups.tsv', 'sdk.tr.bin', 'sdk.tr.idx']
+        info = plistlib.loads((out / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['DMModuleFiles'], want)
+        dm = out / 'Contents/Resources/dm'
+        for name in want:
+            self.assertEqual((dm / name).read_bytes(), (patched / name).read_bytes())
+        self.assertEqual(list(out.rglob('._*')), [])
+        self.assert_reused()
+        for ext in pack_app.ARM32_MODULE_EXTS:
+            with self.subTest(mutated=f'main.{ext}'):
+                p = patched / f'main.{ext}'; st = p.stat(); data = p.read_bytes()
+                p.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+                self.assert_repacked()
+        # ELF32 guest image audio input import sets NSMicrophoneUsageDescription; .tr.bin is ignored.
+        sym = '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE'.encode()
+        strtab = b'\0' + sym + b'\0'
+        elf32 = bytearray(0x100)
+        struct.pack_into('<I', elf32, 4, 0x10)
+        elf32[0x10:0x14] = b'MOD0'
+        struct.pack_into('<i', elf32, 0x14, 0x30)
+        for idx, (t, v) in enumerate([(6, 0x80), (5, 0xc0), (11, 16), (0, 0)]):
+            struct.pack_into('<iI', elf32, 0x40 + idx * 8, t, v)
+        struct.pack_into('<IIIBBH', elf32, 0x80 + 16, 1, 0, 0, 1 << 4, 0, 0)
+        elf32[0xc0:0xc0 + len(strtab)] = strtab
+        (patched / 'main.tr.bin').write_bytes(bytes(elf32))
+        self.pack()
+        self.assertNotIn('NSMicrophoneUsageDescription', plistlib.loads((out / 'Contents/Info.plist').read_bytes()))
+        (patched / 'main.bin').write_bytes(bytes(elf32))
+        self.pack()
+        self.assertIn('NSMicrophoneUsageDescription', plistlib.loads((out / 'Contents/Info.plist').read_bytes()))
+        for ext in pack_app.ARM32_MODULE_EXTS:
+            with self.subTest(missing=f'sdk.{ext}'):
+                p = patched / f'sdk.{ext}'; saved = p.read_bytes(); p.unlink()
+                try:
+                    with self.assertRaisesRegex(SystemExit, rf'incomplete translated module sdk.*sdk\.{re.escape(ext)}'):
+                        self.pack()
+                finally:
+                    p.write_bytes(saved)
+        # Orphan ARM32 fixups table without its binary/translation outputs is rejected.
+        saved_sdk = {ext: (patched / f'sdk.{ext}').read_bytes() for ext in ('bin', 'tr.bin', 'tr.idx')}
+        for ext in saved_sdk: (patched / f'sdk.{ext}').unlink()
+        try:
+            with self.assertRaisesRegex(SystemExit, r'incomplete translated module sdk.*sdk\.bin.*sdk\.tr\.bin.*sdk\.tr\.idx'):
+                self.pack()
+        finally:
+            for ext, data in saved_sdk.items(): (patched / f'sdk.{ext}').write_bytes(data)
+        # Mixed ARM64 and ARM32 modules in one patched directory are rejected.
+        (patched / 'extra.patched.bin').write_bytes(b'a64'); (patched / 'extra.fixups.tsv').write_bytes(b'fix')
+        with self.assertRaisesRegex(SystemExit, 'mixed ARM64 and ARM32 modules'):
+            self.pack()
+
     def test_a_pack_that_stops_leaves_the_bundles_of_the_app_in_place_reusable(self):
         # the usual moment a pack is stopped is while it signs: the app is the old one, and its record went with the attempt, so the next pack signed every bundle again (Ocarina of
         # Time: 36 GB). The record is set aside instead, for the bundles alone
@@ -1460,6 +1524,35 @@ class App(unittest.TestCase):
             finally:
                 if hidden.exists(): hidden.rename(self.tmp)
                 moved.rename(self.app)
+
+    def test_arm32_app_packs_signs_launches_and_checks_inventory(self):
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as src:
+            src = Path(src)
+            for mod in ('main', 'sdk'):
+                (src / f'{mod}.bin').write_bytes(b'img')
+                (src / f'{mod}.tr.bin').write_bytes(b'tr')
+                (src / f'{mod}.tr.idx').write_bytes(b'idx')
+                (src / f'{mod}.fixups.tsv').write_bytes(b'# ARCH\t32\n')
+            app = self.tmp / 'Arm32.app'; shutil.rmtree(app, ignore_errors=True)
+            a = types.SimpleNamespace(**vars(self.args)); a.patched = str(src); a.out = str(app)
+            with contextlib.redirect_stdout(io.StringIO()):
+                pack_app.pack(a)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True, capture_output=True)
+            p = self.launch(app=app); p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 7)
+            self.assertEqual(self.host_run()['argv1'], f'{app}/Contents/Resources/dm')
+            for ext in pack_app.ARM32_MODULE_EXTS:
+                with self.subTest(missing=f'main.{ext}'):
+                    broken = self.tmp / 'Arm32Missing.app'; shutil.rmtree(broken, ignore_errors=True)
+                    shutil.copytree(app, broken)
+                    (broken / 'Contents/Resources/dm' / f'main.{ext}').unlink()
+                    home = self.tmp / 'home'
+                    for name in ('alert.txt', 'host_run.txt'): (home / name).unlink(missing_ok=True)
+                    r = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin'),
+                                       capture_output=True, text=True, timeout=30)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertFalse((home / 'host_run.txt').exists())
+                    self.assertIn('game data inside this app is missing', (home / 'alert.txt').read_text())
 
     def test_pack_missing_fixups(self):
         with tempfile.TemporaryDirectory(dir=TEST_ROOT) as src:

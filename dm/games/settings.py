@@ -59,18 +59,28 @@ def fixups_keys(path):   # '# KEY<TAB>value' header rows of a rewriter table, as
 UNKNOWN_LANGUAGES = 'This game\'s files do not list its languages, so some of these may not be in the game. It may then show another one.'
 
 
+def _module_image(folder, name):   # rewritten ARM64 or translated ARM32 guest image in a patched folder
+    for ext in ('.patched.bin', '.bin'):
+        p = folder / f'{name}{ext}'
+        if p.is_file(): return p
+    return None
+
+
 def game_modules(folder):   # main and the NROs nro.tsv lists, the modules loader.c dm_game_imports reads
     folder = Path(folder)
     names, table = ['main'], folder / 'nro.tsv'
     if table.is_file():
         names += [w[0] for w in (l.split() for l in table.read_text(encoding='utf-8').splitlines()) if w and not w[0].startswith('#') and w[0] != 'refused']
-    return [p for p in (folder / f'{n}.patched.bin' for n in names) if p.is_file()]
+    return [p for n in names if (p := _module_image(folder, n)) is not None]
 
 
 def sdk_modules(folder):   # sdk and subsdk<N> modules, as loader.c dm_sdk_modules reads them
     folder = Path(folder)
-    mods = [p for p in folder.glob('*.patched.bin') if re.fullmatch(r'(?:sdk|subsdk\d+)\.patched\.bin', p.name)]
-    return sorted(mods, key=lambda p: (0 if p.name == 'sdk.patched.bin' else 1, 0 if p.name == 'sdk.patched.bin' else int(p.name[6:-12])))
+    mods = []
+    for p in folder.glob('*.bin'):
+        m = re.fullmatch(r'(sdk|subsdk(\d+))\.(?:patched\.)?bin', p.name)
+        if m: mods.append((0 if m[1] == 'sdk' else 1, int(m[2]) if m[2] else 0, p))
+    return [p for _, _, p in sorted(mods)]
 
 
 def build(gid, patched, control, other_programs=()):
@@ -80,7 +90,7 @@ def build(gid, patched, control, other_programs=()):
     macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
     mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
-        p for folder in (patched, *other_programs) for p in Path(folder).glob('*.patched.bin'))
+        p for folder in (patched, *other_programs) for p in Path(folder).glob('*.bin') if not p.name.endswith('.tr.bin'))
     vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
     have = nacp.languages(control)
     langs = [(c, n) for c, n in nacp.LANGUAGES if not have or c in have]   # no list (a dump or a NUP has no control data, none of its packages may): any language may be the game's, as DM_LANG and the NSP script's check take it

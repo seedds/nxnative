@@ -84,4 +84,15 @@ class UpscalerSetting(unittest.TestCase):
                 self.assertEqual(bool(up),shown,gid)
                 if up:self.assertEqual((up[0]['default'],up[0]['options']),('game',[['game',"Game's own"],['metalfx','MetalFX']]))
 
+
+class Arm32Modules(unittest.TestCase):
+    def test_module_helpers_find_arm32_guest_images_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('main.bin', 'main.tr.bin', 'sdk.bin', 'sdk.tr.bin', 'subsdk2.bin', 'subsdk0.bin', 'subsdk0.tr.bin'):
+                (root / name).write_bytes(b'x')
+            self.assertEqual([p.name for p in settings.game_modules(root)], ['main.bin'])
+            self.assertEqual([p.name for p in settings.sdk_modules(root)], ['sdk.bin', 'subsdk0.bin', 'subsdk2.bin'])
+
+
 if __name__=='__main__':unittest.main()

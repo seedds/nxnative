@@ -24,7 +24,8 @@ import nso_syms
 import romfs as rfs
 import shader_lib
 import vol_space   # the space a build may write, with what APFS frees on demand
-MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
+MODULE_FILES = ('*.bin', '*.tr.idx', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder: ARM64 (*.patched.bin + tables; build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code) or ARM32 (*.bin, *.tr.bin, *.tr.idx, *.fixups.tsv)
+ARM32_MODULE_EXTS = ('bin', 'tr.bin', 'tr.idx', 'fixups.tsv')   # arm32_xlate outputs required by loader.c map_image32
 MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ (not the Mac build's .metal sources or _b_build.json); an NVN game's b-<chain> goes in as one file of them (shader_lib.py)
 # read beside DM_NVN_SHMAP; any of them may be absent (a Vulkan or GL game has no c1_full.tsv). The shader pairs are the pipeline prebuild's (nvn_mtl.m pso_prebuild): without them the
 # app makes no pulling bases, a hybrid draw has no stand-in and a new pipeline compiles on the submit thread (build_ipa.sh copies them into the IPA the same way)
@@ -358,11 +359,27 @@ def selected_inputs(a):
         p = getattr(a, name)
         if p and not (rfs.Path(p).is_dir() if name == 'romfs' else shader_lib.exists(p) if name == 'msl' else Path(p).is_dir()): raise SystemExit(f'no {name} directory at {p}')
     if a.marker and not (rfs.Path(a.romfs) / a.marker).exists(): raise SystemExit(f'no RomFS at {a.romfs} (missing {a.marker})')
-    mods = sorted({p for pat in MODULE_FILES for p in Path(a.patched).glob(pat) if not detritus(p.name)})
-    if not any(p.name.endswith('.patched.bin') for p in mods): raise SystemExit(f'no rewritten module in {a.patched}')
-    for p in mods:
-        if p.name.endswith('.patched.bin') and not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
+    patched = Path(a.patched)
+    mods = sorted({p for pat in MODULE_FILES for p in patched.glob(pat) if not detritus(p.name)})
+    arm64 = [p for p in mods if p.name.endswith('.patched.bin')]
+    arm32 = sorted({
+        p.name.removesuffix('.tr.bin') if p.name.endswith('.tr.bin') else
+        p.name.removesuffix('.tr.idx') if p.name.endswith('.tr.idx') else
+        p.name.removesuffix('.bin')
+        for p in mods if p.name.endswith(('.tr.bin', '.tr.idx')) or (p.name.endswith('.bin') and not p.name.endswith('.patched.bin'))
+    } | {
+        p.name.removesuffix('.fixups.tsv')
+        for p in mods if p.name.endswith('.fixups.tsv') and p.is_file() and re.search(rb'^# ARCH\s+(?:0x)?32\b', p.read_bytes(), re.M)
+    })
+    if not arm64 and not arm32: raise SystemExit(f'no rewritten module in {a.patched}')
+    if arm64 and arm32: raise SystemExit(f'mixed ARM64 and ARM32 modules in {a.patched}')
+    for p in arm64:
+        if not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
             raise SystemExit(f'no rewriter fixups for {p}')
+    for stem in arm32:
+        missing = [f'{stem}.{ext}' for ext in ARM32_MODULE_EXTS if not (patched / f'{stem}.{ext}').is_file()]
+        if missing:
+            raise SystemExit(f'incomplete translated module {stem} in {a.patched} (missing {", ".join(missing)})')
     msls = msl_inputs(a.msl) if a.msl else []
     if a.msl and not msls: raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []

@@ -55,6 +55,27 @@ class SdkExports(unittest.TestCase):
         self.assertEqual(ns.dynsyms(raw), [('nvnBootstrapLoader', False, 1), ('nnMain', True, 1)])
         self.assertEqual(ns.defined(raw), {'nnMain': (0x1234, 0x40)})
 
+    def test_audio_input_capable_reads_arm32_bin_and_skips_tr_bin(self):
+        sym = b'_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE'
+        strtab = b'\0' + sym + b'\0'
+        def elf32_image(defined):
+            img = bytearray(0x100)
+            struct.pack_into('<I', img, 4, 0x10)
+            img[0x10:0x14] = b'MOD0'
+            struct.pack_into('<i', img, 0x14, 0x30)
+            for idx, (t, v) in enumerate([(6, 0x80), (5, 0xc0), (11, 16), (0, 0)]):
+                struct.pack_into('<iI', img, 0x40 + idx * 8, t, v)
+            struct.pack_into('<IIIBBH', img, 0x80 + 16, 1, 0, 0, 1 << 4, 0, int(defined))
+            img[0xc0:0xc0 + len(strtab)] = strtab
+            return bytes(img)
+        d = self.exefs()
+        (d / 'main.tr.bin').write_bytes(elf32_image(False))
+        self.assertFalse(ns.audio_input_capable([d / 'main.tr.bin']))
+        (d / 'main.bin').write_bytes(elf32_image(True))
+        self.assertFalse(ns.audio_input_capable([d / 'main.bin']))
+        (d / 'main.bin').write_bytes(elf32_image(False))
+        self.assertTrue(ns.audio_input_capable([d / 'main.bin', d / 'main.tr.bin']))
+
 
 if __name__ == '__main__':
     unittest.main()

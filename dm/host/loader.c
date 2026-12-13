@@ -627,6 +627,9 @@ static void read_layout(module_t *m, const char *dir) {
     if (m->is_arm32) {
         if (!m->text_end || !m->image_size || !m->file_image_len || !m->tr_code_size)
             die("%s: incomplete 32-bit translator layout header", path);
+        if (m->fps_cut_mode && (m->fps_cut_mode < m->file_image_len || (m->fps_cut_mode & 0x3fff) ||
+                                m->image_size > UINT32_MAX || m->fps_cut_mode != m->image_size - 0x4000))
+            die("%s: invalid 32-bit timing page", path);
         return;
     }
     if (!m->patch_off || m->key_page_off % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1)

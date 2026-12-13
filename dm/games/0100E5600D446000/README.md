@@ -1,12 +1,18 @@
 # Ni no Kuni Wrath of the White Witch (`0100E5600D446000`)
 
-Switch update 1.0.2 (v131072), SDK 9.3.1. The game uses the ARM32 build of the engine (`nino_ee_lumped.nss`), the multimedia module and NVN. The profile selects ahead-of-time AArch64 translation with `arch 32`. The base release (1.0.0) is also ARM32 and has not been tested.
+Switch update 1.0.2 (v131072), SDK 9.3.1. The game uses the ARM32 build of the engine (`nino_ee_lumped.nss`), the multimedia module and NVN. The profile selects ahead-of-time AArch64 translation with `arch 32`. The base release (1.0.0) was checked for the timing code only.
 
 ## Mac status
 
-On an Apple M4 Pro the development host played the opening movies and presented the title sequence at 1280 × 720 and 60.0 fps. The visible window accepted both offline pages and the next launch read the saved choice. New Game on Normal reached Motorville. After dismissing the movement tutorial, Oliver stood outside the shop at **30.0 fps** in two consecutive 300-frame windows (median 33.34 ms, p95 33.49 and 33.48 ms). The game sets present interval 2 at 60 Hz. No missing shaders, runtime instruction fallbacks or red diagnostics appeared in that run.
+On an Apple M4 Pro the development host played the opening movies and presented the title sequence at 1280 × 720 and 60.0 fps. The visible window accepted both offline pages and the next launch read the saved choice. New Game on Normal reached Motorville. With the movement tutorial dismissed, Oliver stood outside the shop at **60.0 fps** over two consecutive 300-frame windows (median 16.67 and 16.66 ms, p95 16.76 and 16.79 ms). The stock baseline was 30.0 fps (median 33.34 ms). No red diagnostics appeared in the 60 fps run.
 
 Remaining validation includes movement, combat, later scenes and iOS. Final Mac and iOS packages were skipped.
+
+## Frame rate
+
+`fps_target 60` selects the [ARM32 Level-5 interval](../../../docs/reference/frame-rate.md#level-5s-arm32-frame-interval). Use `DM_FPS_TARGET=30` for the original timing, including the 60 fps title sequence. Leave `present_interval` at `game`. Forcing display pacing alone doubled the speed of the fade into Motorville. A comparable part of that fade (mean 8-bit luma about 30 to 85) took 12 frames at stock 30 fps, 12 with display pacing alone and 24 with the engine at 60 fps.
+
+The interval load matched once at main+0xb52b18 on 1.0.2 and main+0xa20790 on 1.0.0. Both translated selectors were exercised on Apple silicon with the timing byte on and off for all 65,536 halfword values. Only interval 2 changes, and only when enabled.
 
 ## Running
 

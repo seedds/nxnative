@@ -377,6 +377,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md#frame-rate), [Xenoblade Chronicles: Definitive Edition](../../dm/games/0100FF500E34A000/README.md#frame-rate), [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md#frame-rate) and [standalone Torna](../../dm/games/0100C9F009F7A000/README.md#frame-rate). Xenoblade Chronicles 2 and Torna share the same player-camera correction.
 - **Check:** synthetic recognizer tests (`test_monolith_fps.py`) and native frame-limit tests (`t_fpslock`, cases 30–37: 60, 30, no target, zero's default, uninitialized and unexpected values, repeated scene writes, adjacent state preserved).
 
+### Level-5's ARM32 frame interval
+
+- **Symptom:** forcing one present per display tick doubles the speed of fades in 30 fps scenes.
+- **Cause:** the renderer uses the same halfword for the device's present interval and a cached simulation step in units of 1/60 second. The host sees the interval after the game has stored the step.
+- **Fix:** `arm32_xlate.c` matches the interval load, cache comparison, conversion to seconds and virtual device call together. A unique match reserves a timing page after BSS for the existing `FPS_CUT_MODE` setting. At a 60 fps target the translated load changes 2 to 1 before either consumer reads it. Other targets preserve the original interval.
+- **Binding:** engine. The source and cache registers and the device reference can move. Missing or multiple matches leave the module unchanged.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#frame-rate).
+
 ### Level-5's live frame interval
 
 - **Symptom:** Yo-kai Gakuen Y 4.0.0 runs at about 31.5 fps when display mode asks for 60 fps, with GPU time to spare.

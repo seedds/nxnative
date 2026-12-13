@@ -7,6 +7,7 @@ name	Ni no Kuni Wrath of the White Witch
 ipa	NiNoKuniWrathOfTheWhiteWitch.ipa
 app_category	public.app-category.role-playing-games
 pad_layout	full
+fps_target	60
 
 build	v131072	1.0.2	main=c32b29cb5fba96d9cbae5927951d3589	subsdk0=8c7efbf9ec30fbec1463fb1fb28487a2	sdk=df8e03941d2c1b847fe69b8c070a249f
 package	v131072

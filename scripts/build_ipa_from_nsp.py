@@ -1811,10 +1811,16 @@ def check_formats(dirs):
         say(f'[RED] {msg}\npacked as they are (--allow-damaged)')
 
 
-def scan_dump(dump, want=None, package=''):
-    """Select the program of the version to pack; the dump's DLC belongs to the base application."""
+def scan_dump(dump, want=None, package='', program=0):
+    """Select the program of the version to pack; the dump's DLC belongs to the base application. program: another program of a KaiDump Switch 2 Edition (pack_dump.programs)"""
     try:
         app, vers, dlc = pack_dump.scan(dump)
+        if program:
+            src = pack_dump.programs(dump).get(program)
+            if src is None: raise BuildError(f'{dump} holds no program {program}')
+            _, aoc_base = pack_dump.identities(dump, app, vers)
+            pid = pack_dump.program_id(src / 'exefs/main.npdm')
+            return pid, {'base': src, 'updates': [], 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
         base = pack_dump.base_of(dump)
         versions = {f'v{v}': src for v, src in vers.items()}
         if base is not None: versions.setdefault('v0', base)
@@ -1836,7 +1842,7 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
         try: return {'done': part.stat().st_size}
         except OSError: return None
     PROG.stage(f'pack {name}', poll=poll, unit='B', total=tree_size(src / 'romfs')[1] if total is None else total, est=True)
-    try: pack_dump.pack_version(src, app, dst, say=lambda s: None)
+    try: pack_dump.pack_version(src, app, dst, say=lambda s: None, under=pack_dump.under_romfs(src.parent, src))
     except pack_dump.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))
     return dst
@@ -4111,7 +4117,7 @@ def extracted_app_name(requested, configured, game, base, profile_name='', editi
             or profile_name)
 
 
-def edition_control(work, app, fam):
+def edition_control(work, app, fam, dump_dir=None):
     """A Switch 1 program packed with its Switch 2 program into one app (the profile's programs: a Nintendo Switch 2 Edition whose game starts in the Switch 1 program, Super Mario Party
     Jamboree) is shown with the Switch 2 program's name and icon, as the Switch 2 home menu shows it. That program's control data → work/edition_control (control.nacp, icon.jpg; from a
     NUP, an icon the package lacks comes from the application's records). The bundle ID stays the packed program's. Returns the folder, or None for any other game"""
@@ -4125,6 +4131,11 @@ def edition_control(work, app, fam):
         if k is None: return None
         out.mkdir(parents=True)
         pack_nup.control(k, out, pack_nup.app_package(n), say=lambda s: None)
+    elif dump_dir is not None:
+        src = pack_dump.programs(dump_dir).get(s2[0] & 0xFFF)
+        if src is None: return None
+        out.mkdir(parents=True)
+        pack_dump.copy_control(src, out)
     else: return None
     return out if (out / 'control.nacp').is_file() else None
 
@@ -4534,11 +4545,12 @@ def _main(args, cleanup):
     nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     aoc_dir = None
     if args.aoc_dir is not None:
-        if not nup: raise BuildError('--aoc-dir requires a NUP without embedded DLC')
         aoc_dir = Path(args.aoc_dir).expanduser().resolve()
         if not aoc_dir.is_dir(): raise BuildError(f'no such DLC image directory (--aoc-dir): {aoc_dir}')
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
+    if aoc_dir is not None and not dump: raise BuildError('--aoc-dir requires a NUP without embedded DLC, or a dump folder without DLC of its own')
+    if aoc_dir is not None and dump == 'folder' and pack_dump.scan(nsp_dir)[2]: raise BuildError(f'--aoc-dir requires a dump folder without DLC of its own: {nsp_dir}/dlc')
     existing = False if dump else existing_build_folder(nsp_dir)
     explicit_work = work_dir(args)
     if existing:
@@ -4583,7 +4595,7 @@ def _main(args, cleanup):
     expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
     if expect_raw and not re.fullmatch(r'[0-9A-Fa-f]{16}', expect_raw): raise BuildError(f'--expect-title-id takes a title ID, 16 hex digits: {expect_raw}')
     expect_tid = int(expect_raw, 16) if expect_raw else None
-    if PROGRAM_INDEX and (dump == 'folder' or existing):
+    if PROGRAM_INDEX and (existing or (dump == 'folder' and PROGRAM_INDEX not in pack_dump.programs(nsp_dir))):
         raise BuildError(f'--program / PROGRAM_INDEX picks a program from a multi-program application\'s NSPs or NUP; {"an existing build folder" if existing else "a dump folder"} is read as one program\'s files')
     if nup:
         app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program, (getattr(args, 'in_programs', None) or {}).get('program_of'))
@@ -4606,7 +4618,7 @@ def _main(args, cleanup):
                     + (f'; its program(s) {listed(True)} go into the app as programs of their own, with their own RomFS' if apart else '') + ', --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
-        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)
+        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE, PROGRAM_INDEX)
         if expect_tid is not None and app != expect_tid:
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
@@ -4773,7 +4785,7 @@ def _main(args, cleanup):
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name comes from the packed version's control data, else the base's, and the bundle ID from the title ID; a setting / the command line overrides them
-    edition = edition_control(work, app, fam) if getattr(args, 'in_programs', None) is None else None
+    edition = edition_control(work, app, fam, nsp_dir if dump == 'folder' else None) if getattr(args, 'in_programs', None) is None else None
     app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '', edition)   # a dump, NUP or existing build may have no NACP
     if not app_name and not (mac and not mac_pack):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')

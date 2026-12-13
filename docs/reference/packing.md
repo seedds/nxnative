@@ -150,6 +150,14 @@
 - **Check:** `test_nsp_nup` Programs `test_app_takes_the_switch_2_programs_name_and_icon` (the Switch 2 package's icon, the application's when it has none, nothing for a game without the profile key). On the Mac: the app packed from the Jamboree NUP has the Edition's name and its 384×384 icon, bundle ID `org.nxnative.0100965017338000`.
 - **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md).
 
+### A KaiDump of a Switch 2 Edition is not read as a dump folder
+
+- **Symptom:** a KaiDump of a Nintendo Switch 2 Edition (`game_switch1/`, `game_switch2/` and a README saying to keep both folders together) is not taken as a dump: it has no `base/`, and neither folder alone is the whole game.
+- **Cause:** KaiDump writes a Switch 2 Edition as two programs: `game_switch1/` is program 0 with its whole RomFS, `game_switch2/` the Switch 2 program with only its own RomFS files, which the console lays over program 0's. Each has `control.nacp` and `icon_<Language>.dat` beside `exefs/` and `romfs/`, not in a `control/` folder. The dump carries no add-on content.
+- **Fix:** `pack_dump.programs` reads the layout; the build packs program 0 by default and another with `--program N` (`scan_dump`). The Switch 2 program's RomFS is packed from its files over program 0's (`romfs.layered`, hard links, so a repeat run reuses the image). Icons beside `control.nacp` are read, `--aoc-dir` takes the add-on's images for a dump with no DLC of its own, and the [Edition's name and icon](#a-switch-2-edition-packed-from-its-switch-1-program-has-the-switch-1-name) come from `game_switch2/`.
+- **Check:** `test_nsp_dump` KaiDump (the layout, the layered RomFS and its reuse, program 0 alone, `--program`, `--aoc-dir` and its refusal beside the dump's own DLC). On the Mac (M4 Pro, macOS 27.3): Super Mario Party Jamboree's cartridge dump with the Jamboree TV add-on (`--aoc-dir`) packs to one app of both programs that starts at the title screen, switches into Jamboree TV and back.
+- **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md).
+
 ### A provisional profile of a Switch 2 game shows no SDK and a Switch 1 memory pool
 
 - **Symptom:** the survey of a Switch 2 game says `SDK: ?` and `no SDK version string found`, and its provisional profile has `app_pool 0xCD500000`.

@@ -16,7 +16,7 @@
 #   extract/v<version>/control.nacp, icon.jpg   from an extracted Control NCA (control/control.nacp, control/icon_*.dat; an Ounce 0400 program prefers control/Acd_1/), or loose adjacent files, when present
 # The title ID is the program ID in main.npdm. A repeat run keeps code modules that are the same and an image whose source tree, packer and image are unchanged (romfs_image.py --reuse).
 # Usage: pack_dump.py <dump folder> [--version N] [--work-dir DIR]   (exit 1 on error)
-import argparse, filecmp, shutil, subprocess, sys
+import argparse, filecmp, os, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
@@ -74,7 +74,21 @@ def updates(folder):   # {version: updates/<version>/}
     return {int(p.name): p for p in u.iterdir() if p.is_dir() and p.name.isdigit()} if u.is_dir() else {}
 
 
+def programs(folder):
+    """{program index: its folder} of a KaiDump of a Nintendo Switch 2 Edition (game_switch1/ = program 0, game_switch2/ = the Switch 2 program, each with exefs/ and romfs/), else {}.
+    The Switch 2 program's romfs/ holds only its own files; the game sees them over program 0's (under_romfs)"""
+    s1, s2 = folder / 'game_switch1', folder / 'game_switch2'
+    if not (has_code(s1) and has_code(s2)): return {}
+    return {0: s1, program_id(s2 / 'exefs/main.npdm') & 0xFFF: s2}
+
+
+def under_romfs(folder, src):   # the RomFS a program's own lies over: program 0's for a KaiDump's other program, else None
+    progs = programs(folder)
+    return progs[0] / 'romfs' if progs and src != progs[0] else None
+
+
 def base_of(folder):   # the base game's folder: base/, or the folder itself when it holds the version directly; None when it has neither
+    if programs(folder): return folder / 'game_switch1'
     if has_code(folder / 'base'): return folder / 'base'
     return folder if is_version(folder) else None
 
@@ -131,7 +145,7 @@ def control_sources(src, app=None):
     acd = ctrl / 'Acd_1'
     dirs = (acd, ctrl) if ounce and acd.is_dir() else (ctrl,)
     nacp_src = next((p for p in (*(d / 'control.nacp' for d in dirs), src / 'control.nacp') if p.is_file()), None)
-    icon_src = next((p for d in dirs if (p := pick_icon(d)) is not None), None)
+    icon_src = next((p for d in (*dirs, src) if (p := pick_icon(d)) is not None), None)   # KaiDump puts icon_<Language>.dat beside control.nacp
     if icon_src is None and (src / 'icon.jpg').is_file(): icon_src = src / 'icon.jpg'
     return {'control.nacp': nacp_src, 'icon.jpg': icon_src}
 
@@ -151,13 +165,38 @@ def _remove_entry(path):   # remove a generated file, symlink (without following
     else: path.unlink(missing_ok=True)
 
 
-def pack_version(src, app, out, say=print):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata
+def link(src, dst):   # a hard link (the same inode, so the image's reuse stamp holds across runs), else a clone that keeps the times
+    try: os.link(src, dst)
+    except OSError: clone(src, dst); shutil.copystat(src, dst)
+
+
+def layered(under, own, dst):
+    """dst: own's files over under's, as links. Only missing or wrong entries change, so the next run's image is reused"""
+    want = {}
+    for root in (under, own):
+        for p in root.rglob('*'):
+            if p.is_file() and not p.name.startswith('._'): want[p.relative_to(root)] = p
+    if dst.is_dir():
+        for p in sorted(dst.rglob('*'), reverse=True):
+            rel = p.relative_to(dst)
+            if p.is_file() and (rel not in want or not os.path.samefile(p, want[rel])): p.unlink()
+            elif p.is_dir() and not any(p.iterdir()): p.rmdir()
+    for rel, src in want.items():
+        d = dst / rel
+        if d.is_file(): continue
+        d.parent.mkdir(parents=True, exist_ok=True)
+        link(src, d)
+    return dst
+
+
+def pack_version(src, app, out, say=print, under=None):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata; under: a RomFS its own lies over
     if not (src / 'exefs/main').is_file() or not (src / 'exefs/main.npdm').is_file() or not (src / 'romfs').is_dir(): raise Error(f'{src}: no exefs/main, exefs/main.npdm and romfs')
     if (pid := program_id(src / 'exefs/main.npdm')) != app: raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
     _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     exefs(src / 'exefs', out / 'ExeFS')
     copy_control(src, out)
-    pack(src / 'romfs', out / 'RomFS.img', say)
+    if under is None: _remove_entry(out / 'romfs.layered')
+    pack(layered(under, src / 'romfs', out / 'romfs.layered') if under is not None else src / 'romfs', out / 'RomFS.img', say)
     for name in ('html', 'html.key', 'romfs_programs'): _remove_entry(out / name)
 
 

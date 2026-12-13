@@ -766,5 +766,80 @@ class Survey(Base):
         self.assertNotIn('- DLC: `romfs` (2048 KB, licence only', text)
 
 
+S1, S2 = 0x0100F00000010000, 0x0400F00000010001   # a Switch 2 Edition: the Switch 1 program (index 0) the game starts in and the Switch 2 program (index 1)
+
+
+class KaiDump(unittest.TestCase):
+    """A KaiDump of a Nintendo Switch 2 Edition (Super Mario Party Jamboree): game_switch1/ is program 0 with the whole RomFS, game_switch2/ the Switch 2 program with only its own
+    files, which the console lays over program 0's"""
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        self.dump = Path(td.name).resolve() / 'dump'
+        version(self.dump / 'game_switch1', tid=S1, main=b's1 code', marker='s1')
+        version(self.dump / 'game_switch2', tid=S2, main=b's2 code', marker='s2')
+        (self.dump / 'game_switch1/romfs/dir/shared').write_text('s1')
+        (self.dump / 'game_switch2/romfs/dir/shared').write_text('s2')
+        (self.dump / 'game_switch2/icon_AmericanEnglish.dat').write_bytes(b'\xff\xd8s2 icon')
+        for f in self.dump.glob('game_switch*/exefs/main.npdm'):   # 64-bit programs, as both of the cartridge's are
+            d = bytearray(f.read_bytes()); d[0x0C] |= 1; f.write_bytes(bytes(d))
+
+    def test_programs_and_base(self):
+        self.assertEqual(pack_dump.programs(self.dump), {0: self.dump / 'game_switch1', 1: self.dump / 'game_switch2'})
+        self.assertEqual(pack_dump.base_of(self.dump), self.dump / 'game_switch1')
+        self.assertEqual(pack_dump.scan(self.dump)[0], S1)
+        self.assertTrue(nsp.dump_folder(self.dump))
+        self.assertEqual(pack_dump.programs(self.dump / 'game_switch1'), {})
+
+    def test_switch_2_program_lies_over_program_0(self):
+        src = self.dump / 'game_switch2'
+        out = self.dump / 'out'
+        pack_dump.pack_version(src, S2, out, say=lambda s: None, under=pack_dump.under_romfs(self.dump, src))
+        names = romfs_image.read_index(out / 'RomFS.img')
+        self.assertTrue({'dir/s1', 'dir/s2', 'dir/shared'} <= set(names))
+        self.assertEqual((out / 'romfs.layered/dir/shared').read_text(), 's2')   # its own file wins
+        self.assertTrue(os.path.samefile(out / 'romfs.layered/dir/s1', self.dump / 'game_switch1/romfs/dir/s1'))   # linked, not copied
+        self.assertEqual((out / 'icon.jpg').read_bytes(), b'\xff\xd8s2 icon')   # KaiDump keeps icon_<Language>.dat beside control.nacp
+        (self.dump / 'game_switch1/romfs/dir/s1').unlink()
+        pack_dump.pack_version(src, S2, out, say=lambda s: None, under=pack_dump.under_romfs(self.dump, src))
+        self.assertNotIn('dir/s1', romfs_image.read_index(out / 'RomFS.img'))   # a file gone from under goes from the layered tree
+
+    def test_program_0_alone(self):
+        src = self.dump / 'game_switch1'
+        self.assertIsNone(pack_dump.under_romfs(self.dump, src))
+        out = self.dump / 'out'
+        pack_dump.pack_version(src, S1, out, say=lambda s: None)
+        names = romfs_image.read_index(out / 'RomFS.img')
+        self.assertIn('dir/s1', names); self.assertNotIn('dir/s2', names)
+        self.assertFalse((out / 'romfs.layered').exists())
+
+    def test_scan_dump_picks_a_program(self):
+        app, fam = nsp.scan_dump(self.dump)
+        self.assertEqual((app, fam['base']), (S1, self.dump / 'game_switch1'))
+        app, fam = nsp.scan_dump(self.dump, program=1)
+        self.assertEqual((app, fam['base'], fam['updates']), (S2, self.dump / 'game_switch2', []))
+        with self.assertRaises(nsp.BuildError): nsp.scan_dump(self.dump, program=2)
+
+    def run_main(self, dump, *opts):   # → the title ID the run reaches the survey with (no profile for the synthetic title), or what stopped it first
+        args = nsp.parse_args([str(dump), *opts])
+        seen = {}
+        def stop(src, app, *a, **k): seen['app'] = app; raise Stop()
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
+             mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'TITLE_ID', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'survey', side_effect=stop), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')), mock.patch.object(nsp, 'package_reader', side_effect=AssertionError('read a package')):
+            try: nsp.main(args)
+            except Stop: return seen['app']
+            except (SystemExit, nsp.BuildError) as e: return e
+        return None
+
+    def test_aoc_dir_and_program_in_main(self):
+        aoc = self.dump.parent / 'aoc'; aoc.mkdir()
+        self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc), '--program', '1'), S2)   # --program picks the Switch 2 program; a dump without DLC takes the images beside it
+        self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc)), S1)   # program 0 by default, the one the cartridge starts
+        (self.dump / 'dlc/0100f00000011001/0/romfs').mkdir(parents=True)
+        (self.dump / 'dlc/0100f00000011001/0/romfs/f').write_text('dlc')
+        self.assertIsInstance(self.run_main(self.dump, '--aoc-dir', str(aoc)), (SystemExit, nsp.BuildError))   # its own DLC and --aoc-dir together: which one is meant is unknown
+
+
 if __name__ == '__main__':
     unittest.main()

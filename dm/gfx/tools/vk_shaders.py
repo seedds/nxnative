@@ -131,17 +131,40 @@ def shader_inputs(root):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
+            elif head.startswith(b'@FSL'): yield p, 'fsl'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
             elif vk_gro.is_shader_archive(p, head): yield p, 'gro'
 
 
+def fsl_module(data):
+    """Return a complete embedded SPIR-V module from an @FSL container."""
+    if len(data) < 60 or data[:4] != b'@FSL':
+        return None
+    offset = struct.unpack_from('<I', data, 44)[0]
+    size = struct.unpack_from('<I', data, 52)[0]
+    if offset < 60 or size < 24 or size % 4 or offset + size > len(data):
+        return None
+    if not whole_module(data, offset, offset + size):
+        return None
+    return offset, data[offset:offset + size]
+
+
 def embedded_modules(path, kind):
+    if kind == 'fsl':
+        with open(path, 'rb') as f:
+            data = f.read()
+        module = fsl_module(data)
+        if module is not None:
+            yield module
+        return
     if kind == 'gro':
         for member, data in vk_gro.shader_modules(path):
             if not whole_module(data, 0, len(data)):
-                raise ValueError(f'{path}!{member}: decoded SMOL-V is not a complete SPIR-V module')
+                raise ValueError(
+                    f'{path}!{member}: decoded SMOL-V is not a complete SPIR-V module'
+                )
             yield member, data
         return
     if kind == 'dtz':
@@ -155,7 +178,8 @@ def embedded_modules(path, kind):
             yield from ucfb_modules(f)
             return
         data = f.read()
-    if kind == 'nso': data = nso.load(data, path).image
+    if kind == 'nso':
+        data = nso.load(data, path).image
     yield from bgfx_modules(data)
 
 

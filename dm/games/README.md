@@ -367,6 +367,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [NieR:Automata The End of YoRHa Edition](010056B015FE8000/README.md) | `010056B015FE8000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN | 60 fps target |
 | [NieR:Automata The End of YoRHa Edition, Asian release](0100B8E016F76000/README.md) | `0100B8E016F76000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN | 60 fps target |
 | [Night in the Woods](0100921006A04000/README.md) | `0100921006A04000` | 1.0.2 | 3.5.2 | Unity 5.6.4p1 IL2CPP, FMOD | NVN | — |
+| [Ni no Kuni Wrath of the White Witch](0100E5600D446000/README.md) | `0100E5600D446000` | 1.0.2 (Mac tested) | 9.3.1 | Level-5 / Engine Software (ARM32) | NVN | — |
 | [Ni no Kuni II: Revenant Kingdom PRINCE’S EDITION](0100BE7013E06000/README.md) | `0100BE7013E06000` | 1.10 (Mac tested) | 11.4.3 | Level-5's engine, CRIWARE | NVN | — |
 | [NINJA GAIDEN 3: Razor's Edge](01002AF014F4C000/README.md) | `01002AF014F4C000` | 1.0.1 (Mac opening verified) | 10.4.1 | Team Ninja's KTGL, KTSL | NVN | — |
 | [NINJA GAIDEN Σ](0100E2F014F46000/README.md) | `0100E2F014F46000` | 1.0.4 (Mac opening verified) | 10.9.0 | Team Ninja's KTGL, KTSL | NVN | — |

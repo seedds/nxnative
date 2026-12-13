@@ -4,6 +4,20 @@ The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/s
 
 ## ARM32 translation
 
+### ARM and Thumb interworking
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.
+- **Cause:** The rewriter decoded every word as ARM, and the host rejected odd branch targets. A module can contain both ARM and Thumb functions, with bit zero selecting Thumb on indirect calls and returns.
+- **Fix:** `arm32_thumb.py` uses Capstone to follow BLX calls into Thumb functions that save LR, then follows branches and bounded table jumps. Clang assembles equivalent ARM operations for the existing AArch64 emitter. Branches retain their original PCs. A sorted list of Thumb targets follows the dense ARM table in `.tr.idx`. The host looks up odd targets there. This covers the observed compiler patterns, not arbitrary Thumb entry points or jump tables.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### ARM32 vector bit tests
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf26228b6` at startup or `0xf3602fa1` after the opening movie.
+- **Cause:** The NEON comparison decoder handled VCEQ but missed VTST in the same opcode group. The floating-point min/max decoder lacked the pairwise forms.
+- **Fix:** Map VTST to AArch64 CMTST for 8-, 16- and 32-bit lanes. Each lane tests whether the operands share any set bit. Map VPMIN/VPMAX.F32 to FMINP/FMAXP on two-lane vectors. Use INS for byte and halfword writes, FRINT for vector rounding and FMINNM/FMAXNM for numeric min/max.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
 ### Vector audio operations
 
 - **Symptom:** `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load.

@@ -1183,6 +1183,32 @@ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
 }
 
 
+// The dense ARM index may be followed by sparse Thumb entries. Both platforms
+// consume the same file, including older images with no Thumb entries.
+static void arm32_index(module_t *m, uint32_t gbase, size_t imgsz, uint8_t *code, size_t code_size,
+                        const uint8_t *data, size_t size) {
+    uint32_t hdr[4];
+    if (size < sizeof hdr) die("%s: short tr.idx", m->name);
+    memcpy(hdr, data, sizeof hdr);
+    if (hdr[0] != ARM32_TR_MAGIC || hdr[1] != ARM32_TR_VERSION) die("%s: bad tr.idx magic/version", m->name);
+    size -= sizeof hdr;
+    uint32_t text = hdr[2];
+    if ((text & 3) || text > imgsz || text > size || hdr[3] > code_size) die("%s: invalid ARM index", m->name);
+    size_t extra = size - text;
+    if (extra % 8 || extra / 8 > text / 2) die("%s: invalid Thumb index size", m->name);
+    m->tr_off = malloc(size);
+    if (!m->tr_off) die("%s: cannot allocate tr.idx", m->name);
+    memcpy(m->tr_off, data + sizeof hdr, size);
+    const uint32_t *pairs = m->tr_off + text / 4;
+    for (size_t i = 0; i < extra / 4; i += 2) {
+        uint32_t pc = pairs[i], offset = pairs[i+1];
+        if (!(pc & 1) || pc >= text || (i && pc <= pairs[i-2]) || (offset & 3) || offset >= hdr[3])
+            die("%s: bad Thumb index entry at %#x", m->name, pc);
+    }
+    m->arm32_desc = (arm32_mod_desc_t){ gbase, text, code, m->tr_off, m->name, (uint32_t)imgsz, (uint32_t)(extra / 8) };
+    arm32_register_module(&m->arm32_desc);
+}
+
 #if TARGET_OS_IPHONE
 // iOS does not allow code loaded at run time to execute, and Apple allows an executable only one segment with execute permission (ITMS-90999): the image is compiled into this executable by dm/ios/tools/gen_embed.py --
 // the two code blocks (original text, patch area) are sections in __TEXT, and W (the rest of ro + data + bss) is a separate RW segment. The three blocks are not adjacent in the file; here one contiguous address range is reserved,
@@ -1256,16 +1282,7 @@ static void map_image32(module_t *m, const char *dir) {
     remap_at(m, tr_map + 0x4000, xtr, ztr, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     m->tr_map = (uint8_t *)tr_map; m->tr_map_size = ztr + 0x4000;
 
-    if (zix < 16) die("%s arm32 short embedded tr.idx", m->name);
-    uint32_t hdr[4]; memcpy(hdr, xix, 16);
-    if (hdr[0] != ARM32_TR_MAGIC || hdr[1] != ARM32_TR_VERSION) die("%s arm32 bad tr.idx magic/version", m->name);
-    size_t nwords = hdr[2] / 4;
-    if (zix < 16 + nwords * 4) die("%s arm32 truncated tr.idx", m->name);
-    m->tr_off = malloc(nwords * 4);
-    memcpy(m->tr_off, xix + 16, nwords * 4);
-
-    m->arm32_desc = (arm32_mod_desc_t){ gbase, hdr[2], (uint8_t *)(tr_map + 0x4000), m->tr_off, m->name, (uint32_t)imgsz, 0 };
-    arm32_register_module(&m->arm32_desc);
+    arm32_index(m, gbase, imgsz, (uint8_t *)(tr_map + 0x4000), ztr, xix, zix);
     LOG("%s (arm32 iOS): guest %#x +%#zx  tr %p +%#lx", m->name, gbase, imgsz, (void *)(tr_map + 0x4000), ztr);
 }
 
@@ -1435,17 +1452,8 @@ static void map_image32(module_t *m, const char *dir) {
     // Load .tr.idx (16-byte header + uint32_t tr_off[text_end / 4])
     snprintf(path, sizeof path, "%s/%s.tr.idx", dir, m->name);
     size_t idx_sz; uint8_t *idx_raw = slurp(path, &idx_sz);
-    if (idx_sz < 16) die("%s: short tr.idx", path);
-    uint32_t hdr[4]; memcpy(hdr, idx_raw, 16);
-    if (hdr[0] != ARM32_TR_MAGIC || hdr[1] != ARM32_TR_VERSION) die("%s: bad tr.idx magic/version", path);
-    size_t nwords = hdr[2] / 4;
-    if (idx_sz < 16 + nwords * 4) die("%s: truncated tr.idx", path);
-    m->tr_off = malloc(nwords * 4);
-    memcpy(m->tr_off, idx_raw + 16, nwords * 4);
+    arm32_index(m, gbase, imgsz, tr_base, tr_sz, idx_raw, idx_sz);
     free(idx_raw);
-
-    m->arm32_desc = (arm32_mod_desc_t){ gbase, hdr[2], tr_base, m->tr_off, m->name, (uint32_t)imgsz, 0 };
-    arm32_register_module(&m->arm32_desc);
     LOG("%s (arm32): guest %#x +%#zx  tr %p +%#zx", m->name, gbase, imgsz, tr_base, tr_pad);
 }
 

@@ -91,6 +91,10 @@ void arm32_thread_init(uint32_t stack_top32) {
         static _Atomic uint32_t g_aux_tid = 0x1F000u;
         *(uint32_t *)(tlr + 0x110) = atomic_fetch_add(&g_aux_tid, 1u);
     }
+    // Host-created helpers keep the inline ThreadType instead of entering the SDK thread startup.
+    // ARM32 SDK mutexes read its handle at +0xf0 (SDK 9.3.1 and 16.2.4). A zero owner lets
+    // another thread enter while a movie callback is signalling a MultiWait holder.
+    *(uint32_t *)(tlr + 0x200 + 0xf0) = *(uint32_t *)(tlr + 0x110);
     pthread_setspecific(g_keytlr, tlr);
 
     c->r[13] = stack_top32;
@@ -151,7 +155,10 @@ static const char *arm32_pc_desc(uint32_t pc, uint32_t *out_off) {
     return "?";
 }
 
-void arm32_bad_target(arm32_ctx_t *ctx) {
+void *arm32_resolve_slow(arm32_ctx_t *ctx) {
+    uint32_t pc = ctx->r[15];
+    void *target = arm32_thumb_target(g_arm32_mod_dir[pc >> 16], pc);
+    if (target) return target;
     uint32_t off = 0, lroff = 0;
     const char *m = arm32_pc_desc(ctx->r[15], &off);
     const char *lm = arm32_pc_desc(ctx->r[14], &lroff);

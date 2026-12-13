@@ -42,8 +42,22 @@ typedef struct arm32_mod_desc {
     const uint32_t *tr_off;  // +0x10: byte offsets into tr_base, indexed by (guest_text_off >> 2)
     const char *name;        // +0x18: module name
     uint32_t image_size;     // +0x20: total mapped ELF32 image size (including bss)
-    uint32_t pad;            // +0x24
+    uint32_t thumb_count;    // +0x24: sorted (odd guest offset, translated offset) pairs after tr_off
 } arm32_mod_desc_t;
+
+// Thumb PCs include the state bit. Keep the dense ARM lookup unchanged.
+static inline uint8_t *arm32_thumb_target(const arm32_mod_desc_t *d, uint32_t pc) {
+    if (!d || !(pc & 1) || pc - d->guest_base >= d->text_size) return NULL;
+    const uint32_t *pairs = d->tr_off + d->text_size / 4;
+    uint32_t lo = 0, hi = d->thumb_count, key = pc - d->guest_base;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (pairs[2 * mid] == key) return d->tr_base + pairs[2 * mid + 1];
+        if (pairs[2 * mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
 #endif
 
 // Per-thread CPU state (pointer held in x19 during translated execution).

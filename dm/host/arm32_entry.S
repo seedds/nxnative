@@ -98,15 +98,15 @@ _arm32_dispatch_indirect:
     b.eq _arm32_hle_trampoline
 
     tst w17, #3                        // ARM32 requires 4-byte aligned target (bit 0 = Thumb)
-    b.ne .Lbad_target
+    b.ne .Lresolve_slow
 
     lsr w15, w17, #16
     ldr x15, [x20, w15, uxtw #3]       // arm32_mod_desc_t *
-    cbz x15, .Lbad_target
+    cbz x15, .Lresolve_slow
     ldp w16, w26, [x15, #0]            // guest_base, text_size
     sub w16, w17, w16                  // text_off
     cmp w16, w26
-    b.hs .Lbad_target
+    b.hs .Lresolve_slow
     ldp x26, x15, [x15, #8]            // tr_base, tr_off
     ldr w16, [x15, w16, uxtw]          // tr_off[text_off >> 2] (byte index == text_off)
     add x16, x26, w16, uxtw            // translated AArch64 address
@@ -133,16 +133,15 @@ _arm32_dispatch_indirect:
     ldp x29, x30, [sp], #176
     ret
 
-.Lbad_target:
+.Lresolve_slow:
     SAVE_GUEST
     str w25, [x19, #ARM32_CTX_NZCV_OFF]
     str w17, [x19, #(ARM32_CTX_R_OFF + 60)]
     mov x0, x19
-    bl _arm32_bad_target
-    // Should not return; if it does, retry dispatch with ctx->r[15]
+    bl _arm32_resolve_slow             // odd PC: Thumb entry or return
+    mov x17, x0
     LOAD_GUEST
-    ldr w17, [x19, #(ARM32_CTX_R_OFF + 60)]
-    b _arm32_dispatch_indirect
+    br x17
 
     .p2align 4
     .globl _arm32_hle_trampoline

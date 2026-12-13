@@ -57,7 +57,13 @@ int main(void) {
         run_js_close(@"window.close();", 4);
         run_js_close(@"close(); close();", 4);
         run_js_close(@"nx.endApplet();", 0);
-        puts("t_web_apple: close(), window.close(), duplicate close and nx.endApplet() passed");
+        run_js_close(@"var performance = {now: function () { return 0; }};"
+                      "var seen = '';"
+                      "nx.footer.setAssign('L', 'Prev', function () { seen += 'L'; });"
+                      "nx.footer.setAssign('R', 'Next', function () { seen += 'R'; });"
+                      "nx.footer.setAssign('A', 'OK', function () { if (seen === 'LR') close(); });"
+                      "__dm.pad(64,0,0,0,0); __dm.pad(128,0,0,0,0); __dm.pad(1,0,0,0,0);", 4);
+        puts("t_web_apple: close(), window.close(), duplicate close, nx.endApplet() and footer assignments passed");
     }
     return 0;
 }

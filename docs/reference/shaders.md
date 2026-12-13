@@ -785,6 +785,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `dm/tools/tests/test_split_nndxdhsc.py` exercises loose and CPK-contained NVN and NVN2 stages (`vs`/`ps`/`gs`/`cs`), separable pairing, and invalid headers, stages, and ranges.
 - **Found on:** [INAZUMA ELEVEN: Victory Road](../../dm/games/0100B36008F90000/README.md#shaders) (`7.3.0`: 2,043 NVN stages in `data/nx/shader` and 2,042 NVN2 stages in `data/ounce/shader`, 2,899 unique keys, matching 100% of the 420 prewarm keys).
 
+### VFS3 archives with PACK assets
+
+- **Symptom:** Loose shaders compile but the host reports missing shaders in the opening frames.
+- **Cause:** The aligned VFS3 variant uses the VFS2 directory and file tables with an extra alignment word. Graphics packs contain multiple GLSLC outputs in a length-prefixed zstd 0.4 frame.
+- **Fix:** Read the aligned payload and named .pac entries, decode mode 3 with libzstd’s legacy decoder and verify the declared size. Scan the entire pack for validated GLSLC outputs.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
 ### Level-5 VFS3 shader archives
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` when the RomFS has Level-5's `VFS3` revision 1 archives.

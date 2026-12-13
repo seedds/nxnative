@@ -2288,7 +2288,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     names = list(src)
     kf = out.with_name(out.name + '.key')
     if is_arm32:
-        key = fingerprint(('files', [repo / 'dm/tools/arm32_xlate.c', repo / 'dm/host/arm32.h'] + list(src.values())), names, 'arm32')
+        key = fingerprint(('files', [repo / 'dm/tools/arm32_xlate.c', repo / 'dm/tools/arm32_thumb.py', repo / 'dm/host/arm32.h'] + list(src.values())), names, 'arm32')
         if rewrite_outputs_complete(out, names, False, arm32=True) and reused(kf, key) is not None:
             PROG.end(f'{", ".join(mods)} (arm32), reused (inputs unchanged)')
             return g
@@ -2299,7 +2299,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
         try:
             proc_group.run_parallel(
                 names, cores,
-                lambda m: [str(xlate), str(src[m]), str(tmp / m)],
+                lambda m: [py, str(repo / "dm/tools/arm32_thumb.py"), str(xlate), str(src[m]), str(tmp / m)],
                 lambda m: logs / f'rewrite_{m}.log',
                 env=env, tool='arm32_xlate',
                 on_done=lambda done: PROG.set(done=done),

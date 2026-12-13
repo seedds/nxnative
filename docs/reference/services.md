@@ -2002,6 +2002,27 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `RestartProgram` uses the existing graceful program handoff with the current program index. The Mac writes the parameter and replaces the host process. On iOS a single-program app records the parameter and asks the player to reopen it. The next launch consumes the record and lets the game pop the parameter. The existing multi-program record also carries restart parameters.
 - **Found on:** [DELTARUNE](../../dm/games/0400303021AAC000/README.md). The Mac restart delivered all 75 bytes to Chapter 1. The iOS handoff remains unverified on a device.
 
+### ARM32 movie callback mutex ownership
+
+- **Symptom:** Intermittent `invalid handle 0 (wanted type 1)` and Break result `0xe401` in CancelSynchronization during movies.
+- **Cause:** The movie helper had a valid handle in its thread-local region but zero in its inline ThreadType. SDK mutex acquisition stored zero as the owner, allowing a waiter to unlink and clear its handle during notification.
+- **Fix:** Initialize the inline ThreadType handle at +0xf0 from the thread-local handle. SDK 9.3.1 and 16.2.4 both load that field before the exclusive mutex operation.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Offline page footer buttons
+
+- **Symptom:** A does nothing after scrolling to the end of an offline license page.
+- **Cause:** The web view always sent a space key for A and ignored L and R even when the page registered handlers through `nx.footer.setAssign`.
+- **Fix:** Dispatch registered A, L and R callbacks on button presses. Keep the existing space key and focused element behavior for A when it has no callback.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Synchronous offline pages on ARM32
+
+- **Symptom:** A bus error in SDK CreateSystemEvent under ShowOfflineHtmlPage.
+- **Cause:** The synchronous path passed a host static buffer to the 32-bit SDK, which wrote through a truncated pointer.
+- **Fix:** Only asynchronous sessions expose an exit event. Synchronous calls already wait on the host condition variable.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
 ### Offline HTML startup overflows a small guest stack
 
 - **Symptom:** opening Mario Kart 8 Deluxe's info screen crashes in `__chkstk_darwin`, called by `web_find` through `web_start` and `h_web_Offline` ([issue #2541](https://github.com/seedds/nxnative/issues/2541)).

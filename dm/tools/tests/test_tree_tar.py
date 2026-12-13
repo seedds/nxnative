@@ -96,6 +96,8 @@ class PackQuiet(unittest.TestCase):
 
     def setUp(self):
         self.w = Path(tempfile.mkdtemp(prefix='tree_tar_work_')); self.addCleanup(shutil.rmtree, self.w, True); self.lines = []
+        p = mock.patch.object(tree_tar.vol_space, 'raw_free_bytes', return_value=100 * 2**30)   # isolate from the host's /tmp free space
+        p.start(); self.addCleanup(p.stop)
 
     def folder(self, name, files=100):
         d = self.w / name / 'sub'; d.mkdir(parents=True)

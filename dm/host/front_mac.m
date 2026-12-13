@@ -524,6 +524,14 @@ static void pad_read(GCExtendedGamepad *g) {
     }
     pad_set(p, m, st[0], st[1], st[2], st[3]);
 }
+static int hidpad_can_compare(GCController *c) {
+    return g_in.key && g_in.pad_on && c.extendedGamepad.valueChangedHandler != nil;
+}
+static GCExtendedGamepadValueChangedHandler const pad_gc_value_changed = ^(GCExtendedGamepad *g, GCControllerElement *el) {
+    (void)el;
+    hidpad_gc_event(g.controller);
+    pad_read(g);
+};
 // Home and Capture: without this macOS takes them as system gestures (Home opens the Games app). Capture takes a screenshot (shot_take), Home quits when it is held (hq_poll).
 // macOS 27 respects the claim when the Home button setting for apps lets the app decide (hq_log_setting names it in the log)
 static void pad_keep_system_buttons(GCController *c) {
@@ -583,24 +591,31 @@ static int pad_join(const void *owner, const char *name) {
 // DM_PAD_MERGE: whether a controller still plays player 1 (gone: one just removed, not counted), a GameController one or a raw HID pad (pad_hid_mac.h)
 static int merge_pads_left(GCController *gone) {
     if (g_hidpads || g_gippads || g_jc1_pads || dm_switch2_pads()) return 1;
-    for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) return 1;
+    for (GCController *c in GCController.controllers) if (c != gone && c.extendedGamepad.valueChangedHandler && !pad_gc_unread(c)) return 1;
     return 0;
 }
 // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil on a connect)
 static void pads_changed(GCController *gone) {
     if (g_merge) {
         int any = 0;
-        for (GCController *c in GCController.controllers) if (jc1_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h), a lone Joy-Con's too (no extended gamepad profile)
+        for (GCController *c in GCController.controllers) if (c != gone && pad_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h / pad_hid_mac.h), a lone Joy-Con's too (no extended gamepad profile)
         for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) {
-            if (jc1_gc_unread(c)) { c.extendedGamepad.valueChangedHandler = nil; continue; }
+            if (pad_gc_unread(c)) {
+                if (c.extendedGamepad.valueChangedHandler) {
+                    if (!jc1_gc_unread(c)) pad_lights(c, -1);
+                    dm_motion_detach(c, 0);
+                    c.extendedGamepad.valueChangedHandler = nil;
+                }
+                continue;
+            }
             int fresh = !c.extendedGamepad.valueChangedHandler;
             any = 1; pad_keep_system_buttons(c);
             if (fresh) pad_lights(c, 0);
-            c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
+            c.extendedGamepad.valueChangedHandler = pad_gc_value_changed;
             dm_motion_attach(c, 0);   // every controller is player 1: the last one moved drives its six-axis sensor
             pad_read(c.extendedGamepad);
         }
-        if (gone) { if (!jc1_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
+        if (gone) { if (!pad_gc_unread(gone)) pad_lights(gone, -1); dm_motion_detach(gone, 0); }
         if (!any) { if (!g_hidpads && !g_gippads && !g_jc1_pads && !dm_switch2_pads()) dm_pad_set(0, 0, 0, 0, 0); dm_haptics_apple_controller(0, nil); }   // a raw HID pad still plays player 1 (pad_hid_mac.h)
         pads_motion_changed(gone);
         return;
@@ -626,7 +641,7 @@ static void pads_changed(GCController *gone) {
                 if (c.playerIndex != GCControllerPlayerIndexUnset) pad_lights(c, -1);
                 LOG("controller '%s' connected: press a button to play%s", pad_name(c), g_press_to_join_env ? " (DM_PAD_PRESS_TO_JOIN)" : "");
             }
-            c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
+            c.extendedGamepad.valueChangedHandler = pad_gc_value_changed;
             continue;
         }
         int p = pad_slot_take(&g_slots, (__bridge const void *)c, pad_name(c));
@@ -636,7 +651,7 @@ static void pads_changed(GCController *gone) {
             continue;
         }
         g_held[p] = c; pad_keep_system_buttons(c); pad_lights(c, p);
-        c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; pad_read(g); };
+        c.extendedGamepad.valueChangedHandler = pad_gc_value_changed;
         dm_motion_attach(c, p);
         npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
         pad_read(c.extendedGamepad);
@@ -674,8 +689,7 @@ static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controlle
 }
 // Each controller read as it is now (focus back, deminiaturized, or the Home quit prompt closed)
 static void pads_reread(void) {
-    if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad); }
-    else for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (gip_pad *d = g_gippads; d; d = d->next) gippad_read(d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
@@ -735,7 +749,7 @@ static void input_modal_end(void) {
 // (a Keychron Link, 3434:d030, GitHub issue #1657), and nothing in its descriptor tells it from a pad at rest. So a raw HID pad is a player from its first button press, not
 // from its connection, with or without DM_PAD_PRESS_TO_JOIN: a device that never presses takes no player from a real controller. An identical pad (twin) is a model
 // GameController lists, so it is a player at its connection unless the setting is on
-static int hidpad_first_press(const hid_pad *d) { return !g_merge && (g_press_to_join || !d->twin); }
+static int hidpad_first_press(const hid_pad *d) { return !g_merge && (g_press_to_join || (!d->twin && !d->virtual_hid)); }
 static int hidpad_player(const hid_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
 // A pad of Nintendo's protocol (pad_hid_mac.h) shows its player on its lights, and its player's rumble goes to it once it answers
 static void hidpad_show_player(hid_pad *d, int p, uint64_t m) {
@@ -2565,6 +2579,7 @@ void front_run(void (*guest)(void)) {
                 GCController *c = n.object; int conn = n.name == GCControllerDidConnectNotification;
                 if (!c.extendedGamepad || g_merge) LOG("controller %s: %s%s", conn ? "connected" : "disconnected", pad_name(c), c.extendedGamepad ? "" : " (no extended gamepad profile: not used)");
                 if (conn) hidpad_gc_connected(c);   // a HID pad of its name that only waited for it (pad_hid_mac.h)
+                else hidpad_gc_disconnected(c);
                 pads_changed(conn ? nil : c);
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();

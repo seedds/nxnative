@@ -49,6 +49,18 @@ int main(void) {
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
     if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
     h_os_Close(nf);
+    // Starting a stream with free room fires its event synchronously (eFootball Kick-Off! waits on its three 6-channel streams before writing).
+    if (h_os_Open(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Start(nf)) FAIL("open and start an empty stream");
+    if (bound_signals != 1) FAIL("empty stream start fired %d synchronous events (expected 1)", bound_signals);
+    if (h_os_Start(nf) || bound_signals != 1) FAIL("redundant start fired an extra event (%d)", bound_signals);
+    h_os_Stop(nf); h_os_Close(nf);
+    char m0[0x350] = {0}, m1[0x350] = {0};
+    void *const pair[2] = {m0, m1};
+    if (h_os_Open(m0, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Open(m1, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_StartN(pair, 2))
+        FAIL("open and start two empty streams");
+    if (bound_signals != 3) FAIL("StartOutputStreams on two empty streams fired %d events (expected 3 total)", bound_signals);
+    h_os_Stop(m0); h_os_Close(m0); h_os_Stop(m1); h_os_Close(m1);
+    bound_signals = 0; atomic_store(&release_signals, 0);
     int32_t f32[3] = {OS_PCM16, 2, 32000};
     if (h_os_FmtSupported(name, f32)) FAIL("32 kHz format rejected");
     char s32[0x350] = {0};
@@ -79,8 +91,9 @@ int main(void) {
     for (int i = 1; i < CAP / FRAMES; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write %d", i);
     if (h_os_Free(stream) != 0 || h_os_Write(stream, pcm, FRAMES) != 0) FAIL("a full stream took more frames");
 
-    // started, the silent sink plays the 100 ms in real time: the frames come back and the event fired
+    // started, the silent sink plays the 100 ms in real time: a full stream does not fire at start, then the frames come back and the event fires
     if (h_os_Start(stream) || h_os_State(stream) != OS_STARTED) FAIL("start");
+    if (bound_signals) FAIL("starting a full stream fired its event (%d)", bound_signals);
     uint64_t t0 = now_ns();
     while (h_os_Free(stream) != CAP && now_ns() - t0 < 5000000000ull) usleep(2000);
     uint64_t ms = (now_ns() - t0) / 1000000;

@@ -227,20 +227,42 @@ class Image:
             raise MatchError(f'callee at {start:#x} does not match')
         return start
 
+    def _apply_cuts(self, start, raw_cuts, *, fps_60=False):
+        targets = Function(self, start, []).branch_targets() if fps_60 and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set()
+        cuts = []
+        for delta, old, new, reason in raw_cuts:
+            off = start + delta
+            ob = bytes.fromhex(old)
+            if targets & set(range(off + 4, off + len(ob), 4)):
+                raise MatchError(f'branch targets interior of fps_60 cut at {off:#x}')
+            if self.image[off:off + len(ob)] != ob: raise MatchError(f'original bytes differ at {off:#x}')
+            cuts.append((off, old, new, reason + ' [function match]'))
+        return cuts
+
     def match(self, rule, *, fps_60=False):
         fps_60 = fps_60 or bool(rule.get('fps_60'))
         validate(rule, position_independent=fps_60)
         if 'locate' in rule:
             res = rule['locate'](self)
-            if not isinstance(res, tuple) or len(res) != 2:
-                raise MatchError('image-anchored cut rule must return (start, cuts)')
-            start, raw_cuts = res
-            if not isinstance(start, int) or start not in self.functions:
-                raise MatchError(f'located start {start!r} is not a verified unwind function')
-            try:
-                _validate_cuts(raw_cuts, self.functions[start] - start, position_independent=fps_60)
-            except ValueError as e:
-                raise MatchError(str(e)) from e
+            if isinstance(res, tuple) and len(res) == 2:
+                entries = [res]
+            elif isinstance(res, list) and res and all(isinstance(e, tuple) and len(e) == 2 for e in res):
+                entries = res
+            else:
+                raise MatchError('image-anchored cut rule must return (start, cuts) or [(start, cuts), ...]')
+            cuts, starts = [], set()
+            for start, raw_cuts in entries:
+                if not isinstance(start, int) or start not in self.functions:
+                    raise MatchError(f'located start {start!r} is not a verified unwind function')
+                if start in starts:
+                    raise MatchError(f'located function {start:#x} matched more than once')
+                starts.add(start)
+                try:
+                    _validate_cuts(raw_cuts, self.functions[start] - start, position_independent=fps_60)
+                except ValueError as e:
+                    raise MatchError(str(e)) from e
+                cuts.extend(self._apply_cuts(start, raw_cuts, fps_60=fps_60))
+            return cuts
         elif 'calls' in rule:
             start, calls = _locate_callers(self, rule['calls'])
             fn = Function(self, start, calls)
@@ -254,16 +276,7 @@ class Image:
             if 'check' in rule:
                 rule['check'](self, start)
             raw_cuts = rule['cuts']
-        targets = Function(self, start, []).branch_targets() if fps_60 and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set()
-        cuts = []
-        for delta, old, new, reason in raw_cuts:
-            off = start + delta
-            ob = bytes.fromhex(old)
-            if targets & set(range(off + 4, off + len(ob), 4)):
-                raise MatchError(f'branch targets interior of fps_60 cut at {off:#x}')
-            if self.image[off:off + len(ob)] != ob: raise MatchError(f'original bytes differ at {off:#x}')
-            cuts.append((off, old, new, reason + ' [function match]'))
-        return cuts
+        return self._apply_cuts(start, raw_cuts, fps_60=fps_60)
 
     def match_patch(self, rule):
         """The cuts of a rule of one or several functions: every function must match exactly once, at distinct places, or there are none.

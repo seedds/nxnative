@@ -8,7 +8,7 @@ import struct
 import nso_asm
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import REVIEWED as monolith_intervals
-from nso_match import MatchError
+from nso_match import Function, MatchError
 
 
 def check_redengine_va_reserve(module, start):
@@ -596,28 +596,55 @@ def _bl_target(w, pc):
     return pc + imm * 4
 
 
-def _find_x2_string_refs(words, start_word, end_word, target_va):
-    """[(adrp_pc, add_pc), ...] for adrp xR, page; ... add x2, xR, #lo loading target_va into x2."""
+def _is_branch_or_ret(w):
+    if (w & 0x7c000000) == 0x14000000:  # b / bl
+        return True
+    if (w & 0xff000010) == 0x54000000:  # b.cond
+        return True
+    if (w & 0x7e000000) in (0x34000000, 0x36000000):  # cbz/cbnz/tbz/tbnz
+        return True
+    if w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):  # ret / retaa / retab
+        return True
+    return (w & 0xfffffc1f) in (0xd61f0000, 0xd63f0000)  # br / blr
+
+
+def _find_string_refs(words, start_word, end_word, target_va, dst_reg=None):
+    """[(start_pc, end_pc), ...] loading target_va via adrp+add or adr (optionally constrained to dst_reg)."""
     page, lo = target_va & ~0xfff, target_va & 0xfff
     refs = []
     for i in range(start_word, end_word):
-        p = adrp(words[i], i * 4)
+        w = words[i]
+        pc = i * 4
+        if (w & 0x9f000000) == 0x10000000:  # adr xD, imm
+            immlo = (w >> 29) & 3
+            immhi = (w >> 5) & 0x7ffff
+            imm = (immhi << 2) | immlo
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            if pc + imm == target_va and (dst_reg is None or (w & 31) == dst_reg):
+                refs.append((pc, pc))
+            continue
+        p = adrp(w, pc)
         if p is None or p[1] != page:
             continue
         rd = p[0]
         for j in range(i + 1, min(i + 9, end_word)):
             u = words[j]
-            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd and (u & 31) == 2 and ((u >> 10) & 0xfff) == lo:
-                refs.append((i * 4, j * 4))
+            if ((u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd
+                    and ((u >> 10) & 0xfff) == lo and (dst_reg is None or (u & 31) == dst_reg)):
+                refs.append((pc, j * 4))
                 break
             # Stop at direct branches / calls or overwrites of the base register.
-            if (u & 0x7c000000) == 0x14000000 or (u & 0xff000010) == 0x54000000 or (u & 0x7e000000) in (0x34000000, 0x36000000):
-                break
-            if u == 0xd65f03c0 or (u & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
+            if _is_branch_or_ret(u):
                 break
             if adrp(u, j * 4) is not None and (u & 31) == rd:
                 break
     return refs
+
+
+def _find_x2_string_refs(words, start_word, end_word, target_va):
+    """[(adrp_pc, add_pc), ...] for adrp xR, page; ... add x2, xR, #lo loading target_va into x2."""
+    return _find_string_refs(words, start_word, end_word, target_va, dst_reg=2)
 
 
 def locate_monolith_region_lock(module):
@@ -715,6 +742,260 @@ def locate_monolith_region_lock(module):
     )]
 
 
+def _find_monolith_region_flag_cut(module, words, start, label):
+    """Locate the unique `tst w*, #1; mov wF, #0x38; mov wT, #0x3a; ... csel; ... ldr/and #~2/orr/str [x*, #0xc8]` site.
+
+    Returns (slot_alloc_target, pc_38, r_false). Fails closed unless exactly one verified
+    straight-line sequence immediately follows a region-slot allocation call.
+    """
+    end = module.functions[start]
+    img = module.image
+    targets = Function(module, start, []).branch_targets()
+    matches = []
+
+    def reg_names(op, regs):
+        return {op.reg_name(r) for r in regs}
+
+    def touches_reg(names, num):
+        return bool({f'w{num}', f'x{num}'} & names)
+
+    def writes_flags(op, written):
+        return 'nzcv' in written or op.mnemonic in (
+            'cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn', 'msr',
+            'adds', 'subs', 'ands', 'bics', 'adcs', 'sbcs',
+        )
+
+    for pc_38 in range(start, end, 4):
+        w_38 = words[pc_38 // 4]
+        if (w_38 & 0xffffffe0) != 0x52800700:  # mov wD, #0x38
+            continue
+        r_false = w_38 & 31
+
+        # Find the immediately preceding straight-line bl (region slot allocator).
+        slot_bl_pc = slot_alloc = None
+        for back in range(pc_38 - 4, max(start - 4, pc_38 - 48), -4):
+            bw = words[back // 4]
+            target = _bl_target(bw, back)
+            if target is not None:
+                slot_bl_pc, slot_alloc = back, target
+                break
+            if _is_branch_or_ret(bw):
+                break
+        if slot_bl_pc is None or slot_alloc is None or slot_alloc not in module.functions:
+            continue
+
+        # Collect the straight-line block after bl slot_alloc (up to 24 instructions).
+        blk_start = slot_bl_pc + 4
+        blk_end = min(end, blk_start + 96)
+        for cur in range(blk_start, blk_end, 4):
+            if _is_branch_or_ret(words[cur // 4]):
+                blk_end = cur
+                break
+        if pc_38 >= blk_end:
+            continue
+
+        blk_pcs = list(range(blk_start, blk_end, 4))
+        blk_words = [words[p // 4] for p in blk_pcs]
+        # Locate tst w*, #1, mov wT, #0x3a, and csel selecting between wT and wF.
+        tst_pcs = [p for p, w in zip(blk_pcs, blk_words) if (w & 0xfffffc1f) == 0x7200001f]
+        t3a_hits = [(p, w & 31) for p, w in zip(blk_pcs, blk_words) if (w & 0xffffffe0) == 0x52800740]
+        if len(tst_pcs) != 1 or len(t3a_hits) != 1:
+            continue
+        tst_pc = tst_pcs[0]
+        pc_3a, r_true = t3a_hits[0]
+        if r_true == r_false:
+            continue
+
+        csel_hit = None
+        for p, w in zip(blk_pcs, blk_words):
+            if p <= max(tst_pc, pc_38, pc_3a) or (w & 0xffe00c00) != 0x1a800000:
+                continue
+            rm, cond, rn, rd = (w >> 16) & 31, (w >> 12) & 15, (w >> 5) & 31, w & 31
+            if (cond == 1 and rn == r_true and rm == r_false) or (cond == 0 and rn == r_false and rm == r_true):
+                csel_hit = (p, rd)
+                break
+        if csel_hit is None:
+            continue
+        csel_pc, r_out = csel_hit
+
+        # Locate ldr w*, [xS, #0xc8]; ... and w*, w*, #~2; ... orr w*, w*, w_out; ... str w*, [xS, #0xc8].
+        flag_tail = None
+        for idx, (p, w) in enumerate(zip(blk_pcs, blk_words)):
+            if p <= csel_pc or (w & 0xfffffc00) != 0xb940c800:  # ldr wT, [xN, #0xc8]
+                continue
+            r_slot, r_ldr = (w >> 5) & 31, w & 31
+            and_hit = orr_hit = str_hit = None
+            for p2, w2 in zip(blk_pcs[idx + 1:], blk_words[idx + 1:]):
+                if and_hit is None:
+                    if (w2 & 0xfffffc00) == 0x121e7800 and ((w2 >> 5) & 31) == r_ldr:
+                        and_hit = (p2, w2 & 31)
+                elif orr_hit is None:
+                    if (w2 & 0xffe0fc00) == 0x2a000000 and {(w2 >> 5) & 31, (w2 >> 16) & 31} == {and_hit[1], r_out}:
+                        orr_hit = (p2, w2 & 31)
+                else:
+                    if (w2 & 0xfffffc00) == 0xb900c800 and ((w2 >> 5) & 31) == r_slot and (w2 & 31) == orr_hit[1]:
+                        str_hit = p2
+                        break
+            if and_hit is not None and orr_hit is not None and str_hit is not None:
+                flag_tail = (p, r_slot, r_ldr, and_hit[0], and_hit[1], orr_hit[0], orr_hit[1], str_hit)
+                break
+        if flag_tail is None:
+            continue
+        ldr_pc, r_slot, r_ldr, and_pc, r_and, orr_pc, r_orr, str_pc = flag_tail
+        if targets & set(range(blk_start + 4, str_pc + 4, 4)):
+            continue
+
+        # Disassemble blk_start..str_pc+4 and check dataflow / flag preservation.
+        raw = bytes(img[blk_start:str_pc + 4])
+        ins = list(module.md.disasm(raw, blk_start))
+        if len(ins) * 4 != len(raw):
+            continue
+        ok = True
+        for op in ins:
+            addr = op.address
+            r_set, w_set = op.regs_access()
+            reads, writes = reg_names(op, r_set), reg_names(op, w_set)
+            if tst_pc < addr < csel_pc and writes_flags(op, writes):
+                ok = False; break
+            if pc_38 < addr < csel_pc and (touches_reg(reads, r_false) or touches_reg(writes, r_false)):
+                ok = False; break
+            if pc_3a < addr < csel_pc and touches_reg(writes, r_true):
+                ok = False; break
+            if csel_pc < addr < orr_pc and touches_reg(writes, r_out):
+                ok = False; break
+            if ldr_pc < addr < str_pc and touches_reg(writes, r_slot):
+                ok = False; break
+            if ldr_pc < addr < and_pc and touches_reg(writes, r_ldr):
+                ok = False; break
+            if and_pc < addr < orr_pc and touches_reg(writes, r_and):
+                ok = False; break
+            if orr_pc < addr < str_pc and touches_reg(writes, r_orr):
+                ok = False; break
+        if not ok:
+            continue
+        if r_out != r_false:
+            # Ensure r_false is dead after csel (written before any read in straight-line code).
+            dead = False
+            for check_pc in range(csel_pc + 4, blk_end, 4):
+                op_list = list(module.md.disasm(bytes(img[check_pc:check_pc + 4]), check_pc))
+                if len(op_list) != 1:
+                    break
+                r_set, w_set = op_list[0].regs_access()
+                if touches_reg(reg_names(op_list[0], r_set), r_false):
+                    break
+                if touches_reg(reg_names(op_list[0], w_set), r_false):
+                    dead = True
+                    break
+            if not dead:
+                continue
+        matches.append((slot_alloc, pc_38, r_false))
+
+    if len(matches) != 1:
+        raise MatchError(f'{label} at {start:#x}: {len(matches)} verified region-flag sequences (need 1)')
+    return matches[0]
+
+
+def locate_monolith_region_lock_s2(module):
+    """Enable the recursive mutex on Monolith's Switch 2 / stripped-name ml::Memory::Region heaps.
+
+    Switch 2 Monolith builds (e.g. Xenoblade Chronicles 2 – Nintendo Switch 2 Edition 3.0.1)
+    strip all region debug names (`""` / `"no name"`), expand Region::create for the 60 GB
+    virtual allocator (`vtable+0x20 == 3`, size > 0x80), and have 15+ unlocked callers invoke
+    Region::create_impl directly. Anchoring on the non-stripped RomFS cloud shader path
+    `/monolib/shader/cloud/shd_cloud.wishp` → CloudShaderHolder → CloudSystem → Region::create →
+    Region::create_impl → Region::register locates both functions that write bit 1 (`isThreadSafe`)
+    of `[region + 0xc8]` and rewrites `mov w*, #0x38` → `mov w*, #0x3a` in both atomically.
+    """
+    img, text_end = module.image, module.text_end
+    shd_va = _find_cstring(img, text_end, b'/monolib/shader/cloud/shd_cloud.wishp')
+
+    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+    shd_refs = _find_string_refs(words, 0, len(words), shd_va)
+    if len(shd_refs) != 1:
+        raise MatchError(f'{len(shd_refs)} references to shd_cloud.wishp (need exactly one)')
+    ref_lo, ref_hi = shd_refs[0]
+    holder_owners = [(s, e) for s, e in module.functions.items() if s <= ref_lo and ref_hi < e]
+    if len(holder_owners) != 1:
+        raise MatchError(f'{len(holder_owners)} unwind functions own shd_cloud.wishp reference at {ref_lo:#x}')
+    holder_start, _ = holder_owners[0]
+
+    # CloudSystem::CloudSystem is the sole direct caller of CloudShaderHolder.
+    holder_callers = [i * 4 for i, w in enumerate(words) if _bl_target(w, i * 4) == holder_start]
+    if len(holder_callers) != 1:
+        raise MatchError(f'{len(holder_callers)} direct callers of CloudShaderHolder at {holder_start:#x} (need 1)')
+    holder_call_pc = holder_callers[0]
+    cloud_owners = [(s, e) for s, e in module.functions.items() if s <= holder_call_pc < e]
+    if len(cloud_owners) != 1:
+        raise MatchError(f'{len(cloud_owners)} unwind functions own CloudShaderHolder call at {holder_call_pc:#x}')
+    cloud_start, _ = cloud_owners[0]
+
+    # CloudSystem creates CloudTop, CloudData, and CloudWork via three consecutive Region::create calls.
+    prior_bls = [t for pc in range(cloud_start, holder_call_pc, 4) if (t := _bl_target(words[pc // 4], pc)) is not None]
+    triples = {prior_bls[i] for i in range(len(prior_bls) - 2) if prior_bls[i] == prior_bls[i + 1] == prior_bls[i + 2]}
+    if len(triples) != 1:
+        raise MatchError(f'expected 1 callee called 3 times consecutively in CloudSystem at {cloud_start:#x} (got {len(triples)})')
+    wrap, = triples
+    if wrap not in module.functions:
+        raise MatchError(f'Region::create wrapper at {wrap:#x} has no unwind entry')
+
+    # Strictly disjoint from the Switch 1 wrapper (0x20..0x80): Switch 2 branches between w4=#3 and w4=#1.
+    wrap_end = module.functions[wrap]
+    wrap_size = wrap_end - wrap
+    if not (0x80 < wrap_size <= 0x180):
+        raise MatchError(f'Switch 2 Region::create wrapper at {wrap:#x} has unexpected size {wrap_size:#x}')
+    wrap_pcs = list(range(wrap, wrap_end, 4))
+    wrap_words = [words[pc // 4] for pc in wrap_pcs]
+    if not any(w in (0x52800064, 0x320007e4) for w in wrap_words):  # mov w4, #3
+        raise MatchError(f'Switch 2 Region::create wrapper at {wrap:#x} does not set w4=#3')
+    if not any(w in (0x52800024, 0x320003e4) for w in wrap_words):  # mov w4, #1
+        raise MatchError(f'Switch 2 Region::create wrapper at {wrap:#x} does not set w4=#1')
+    if not any(w in (0x321c03e5, 0x52800205) for w in wrap_words):  # mov w5, #0x10
+        raise MatchError(f'Switch 2 Region::create wrapper at {wrap:#x} does not set w5=#0x10')
+    wrap_bls = [t for pc, w in zip(wrap_pcs, wrap_words) if (t := _bl_target(w, pc)) is not None]
+    if len(wrap_bls) != 1 or wrap_bls[0] not in module.functions:
+        raise MatchError(f'Switch 2 Region::create wrapper at {wrap:#x} does not call a single unwind function')
+    impl = wrap_bls[0]
+
+    # Region::create_impl delegates non-virtual subregions to Region::register with `and w3, w*, #1`.
+    impl_end = module.functions[impl]
+    reg_targets = set()
+    for pc in range(impl, impl_end, 4):
+        if (words[pc // 4] & 0xfffffc1f) != 0x12000003:  # and w3, wR, #1
+            continue
+        for nxt in range(pc + 4, min(pc + 36, impl_end), 4):
+            nw = words[nxt // 4]
+            target = _bl_target(nw, nxt)
+            if target is not None:
+                if target in module.functions and target != impl:
+                    reg_targets.add(target)
+                break
+            if _is_branch_or_ret(nw):
+                break
+    if len(reg_targets) != 1:
+        raise MatchError(f'Region::create_impl at {impl:#x}: {len(reg_targets)} Region::register callees after `and w3, w*, #1` (need 1)')
+    reg, = reg_targets
+
+    impl_alloc, impl_pc, impl_rd = _find_monolith_region_flag_cut(module, words, impl, 'Region::create_impl')
+    reg_alloc, reg_pc, reg_rd = _find_monolith_region_flag_cut(module, words, reg, 'Region::register')
+    if impl_alloc != reg_alloc:
+        raise MatchError(f'Region::create_impl ({impl_alloc:#x}) and Region::register ({reg_alloc:#x}) use different slot allocators')
+
+    def cut_for(fn_start, cut_pc, rd, fn_label):
+        old_hex = struct.pack('<I', 0x52800700 | rd).hex()
+        new_hex = struct.pack('<I', 0x52800740 | rd).hex()
+        return (fn_start, [(
+            cut_pc - fn_start,
+            old_hex,
+            new_hex,
+            f'Monolith ml::Memory::{fn_label}: enable recursive mutex (mov w{rd}, #0x38 → #0x3a)',
+        )])
+
+    return [
+        cut_for(impl, impl_pc, impl_rd, 'Region::create_impl'),
+        cut_for(reg, reg_pc, reg_rd, 'Region::register'),
+    ]
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -797,8 +1078,13 @@ MATCH_CUTS = {'main': [
     # nxnative they run on separate cores, corrupting CloudData's dlmalloc treebin at startup, shd_cloud.wishp for a delayed CLD_MDL_CALC null dereference, or LayerData's
     # shader/texture buffers for a FlushDataCache SIGBUS (GitHub issue #796; 9/25 unpatched XCDE 1.1.2 Mac boots crashed → 0/30 patched). Checked offline on Xenoblade
     # Chronicles: Definitive Edition 1.1.2 (main+0x6f6758) and Xenoblade Chronicles 2: Torna 1.0.0 (main+0x893c20) and 2.0.1 (main+0x6e8eec).
+    # Switch 2 Monolith builds (Xenoblade Chronicles 2 – Nintendo Switch 2 Edition 3.0.1, main+0xbd8a6c and main+0xbd8470) strip all region debug names, expand Region::create
+    # for the 60 GB virtual allocator, and have 15+ unlocked callers call Region::create_impl directly; implementation 2 anchors on /monolib/shader/cloud/shd_cloud.wishp and
+    # enables bit 1 in both Region::create_impl and Region::register atomically.
     {'name': 'Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads',
      'locate': locate_monolith_region_lock},
+    {'name': 'Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads',
+     'locate': locate_monolith_region_lock_s2},
 ]}
 
 

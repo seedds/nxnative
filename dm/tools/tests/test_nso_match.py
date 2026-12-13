@@ -1091,16 +1091,28 @@ class Patches(unittest.TestCase):
                 validate(dict(rule, calls=bad_calls))
 
     def test_image_anchored_cut_locate(self):
-        img = image({0x200: [MOV, RET]})
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
         rule = {'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}
         got = resolve(img, 0x2000, [rule], lambda _: None)
         self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
 
-        # Must return a verified unwind function start and a (start, cuts) pair.
+        # Multi-function list return applies all verified functions atomically.
+        multi = {'name': 'located pair', 'locate': lambda m: [
+            (0x200, [(0, 'e00317aa', 'e0031faa', 'clear 1')]),
+            (0x300, [(0, 'e00317aa', 'e0031faa', 'clear 2')]),
+        ]}
+        got_multi = resolve(img, 0x2000, [multi], lambda _: None)
+        self.assertEqual([c[:3] for c in got_multi], [(0x200, 'e00317aa', 'e0031faa'), (0x300, 'e00317aa', 'e0031faa')])
+
+        # Must return verified distinct unwind functions and valid cuts.
         for bad_fn, pat in (
             (lambda m: 0x200, 'must return'),
+            (lambda m: [], 'must return'),
             (lambda m: (0x204, [(0, 'c0035fd6', '1f2003d5', 'bad')]), 'not a verified unwind function'),
             (lambda m: (0x200, []), 'no cuts'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x200, [(0, 'e00317aa', 'e0031faa', 'b')])], 'more than once'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x304, [(0, 'c0035fd6', '1f2003d5', 'b')])], 'not a verified unwind function'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x300, [(0, '1f2003d5', 'e0031faa', 'b')])], 'original bytes differ'),
         ):
             with self.assertRaisesRegex(MatchError, pat):
                 Image(img, 0x2000).match_patch({'name': 'bad', 'locate': bad_fn})

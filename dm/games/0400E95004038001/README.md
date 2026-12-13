@@ -85,6 +85,8 @@ or older OS versions that may not grant 34 GiB VA under `increased-memory-limit`
   applies to its font atlas and grading textures.
 - [Recorded program binds preserve identity through submission](../../../docs/reference/nvn-objects.md#recorded-program-binds-preserve-identity-through-submission)
   fixes the `SIGBUS` reported when starting Torna – The Golden Country on M1 Pro (PR #3487; reporter retest on Torna with the immutable-descriptor form is pending).
+- [Monolith's unlocked `ml::Memory::Region` heaps raced by DevFileThread](../../../docs/reference/threads.md#monoliths-unlocked-mlmemoryregion-heaps-raced-by-devfilethread):
+  3.0.1 stripped all region debug names (`""` / `"no name"`) and calls `Region::create_impl` directly from 15+ unlocked callers (including the 590 MiB NVN pool `0x39c1dc`), causing the Switch 1 `"CloudData"` locator to skip ([issue #4045](https://github.com/seedds/nxnative/issues/4045)); the Switch 2 implementation matches `Region::create_impl` (`main+0xbd8a6c`) and `Region::register` (`main+0xbd8470`) via `/monolib/shader/cloud/shd_cloud.wishp`. **Open:** whether this alone resolves the one-off Uraya fast-travel `SIGBUS` at `main+0x8e742c` (where `x8` pointed into `TextureStreamManager`'s own 564 MiB pool) awaits reporter retest or reproduction.
 - The host uses [MetalFX for DLSS](../../../docs/reference/rendering.md#nvn2s-dlss-on-metalfx),
   strips [depth outputs in depthless passes on classic `MTLDevice`](../../../docs/reference/rendering.md#depth-writing-fragment-shaders-in-passes-without-a-depth-attachment)
   (retest on iOS with `DM_PSO_MTL4=0` open),

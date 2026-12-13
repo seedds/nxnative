@@ -1373,6 +1373,145 @@ class Prewarm(BuildCase):
         self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))   # without a host: none, not stale ones
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
 
+    def test_prewarm_key_matches_streaming_encoder(self):
+        cfg = {'libraries': [], 'pipeline_descriptors': {'render_pipeline_descriptors': [{'label': 'test'}]}}
+        args = (cfg, self.MAC, 'macos', '27.0', self.compiler)
+        key = po.prewarm_batch_key(*args)
+        with mock.patch.object(po, 'BATCH', 0):
+            self.assertEqual(po.prewarm_batch_key(*args), key)
+
+    def test_prewarm_insert_preserves_full_batches(self):
+        args = ('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual(self.main(*args), 0)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes.insert(1, {'kind': pipes[0]['kind'], 'key': '99', 'desc': dict(pipes[0]['desc'], label='new')})
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.assertEqual(self.main(*args), 0)
+            self.assertEqual(self.tt, [('applegpu_g18p', ['new'])])
+            self.tt.clear()
+            pipes[0]['desc']['label'] = 'changed'
+            self.host.write_bytes(b'host 3')
+            self.assertEqual(self.main(*args), 0)
+            self.assertEqual(self.tt, [('applegpu_g18p', ['changed', 'p01'])])
+
+    def test_prewarm_recovers_inserted_batches_after_losing_publication(self):
+        args = ('--gpu', 'g18p,g17p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.main(*args)
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes.insert(1, {'kind': pipes[0]['kind'], 'key': '99', 'desc': dict(pipes[0]['desc'], label='new')})
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.main(*args)
+            indexes = {p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}
+            self.assertEqual(len(indexes), 6)
+            self.tt.clear()
+            self.host.write_bytes(b'host 3')
+            self.host_exit = 1
+            self.main(*args)
+            self.assertFalse(list(self.out.glob('*-prewarm-*')))
+            self.host_exit = 0
+            self.main(*args)
+            self.assertEqual(self.tt, [])
+            self.assertEqual({p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}, indexes)
+            self.main('--gpu', 'g18p,g17p')
+            self.assertFalse(list(self.out.glob('*-prewarm-*')))
+            self.main(*args)
+            self.assertEqual(self.tt, [])
+            self.assertEqual({p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}, indexes)
+
+    def test_prewarm_cached_binary_uses_current_host_keys(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.main(*args)
+        index = self.out / 'applegpu_g18p-prewarm-00.keys'
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        doc['pipelines'][2]['key'] = 'ff'
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'changed key')
+            self.main(*args)
+        expected = b'DMPSOIX2' + struct.pack('<II4Q', 1, 4, 0x11, 0x12, 0xff, 0x14)
+        self.assertEqual(index.read_bytes(), expected)
+        index.write_bytes(expected[:-8] + struct.pack('<Q', 0x77))
+        self.main(*args)
+        self.assertEqual(index.read_bytes(), expected)
+        self.assertEqual(self.tt, [])
+
+    def test_prewarm_cached_omission_follows_its_kind_when_keys_change(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.tt_fail = ('p01',)
+        self.main(*args)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes[1]['key'] = 'ee'
+        pipes[2]['key'] = 'ff'
+        # F0 is already in use, so moving the mesh row in front of p01 keeps the Metal script identical.
+        pipes.insert(1, pipes.pop())
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'new keys')
+            self.main(*args)
+        self.assertEqual(self.tt, [])
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(),
+                         b'DMPSOIX2' + struct.pack('<II3Q', 1, 3, 0x11, 0x14, 0xff))
+        self.assertIn('1 pipelines left out', (self.out / 'archive.tsv').read_text())
+
+    def test_legacy_omissions_recompile_only_the_incomplete_batch_once(self):
+        args = ('--batch-size', '2', '--prewarm-host', str(self.host))
+        self.tt_fail = ('p01',)
+        self.main(*args)
+        failed, = [p for p in (self.work / 'prewarm/applegpu_g18p').glob('*.failed') if p.stat().st_size]
+        failed.write_text('render_pipeline_descriptors\terror\n')
+        self.tt.clear()
+        self.main(*args)
+        self.assertEqual([labels for _, labels in self.tt], [['p00', 'p01'], ['p00'], ['p01']])
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(),
+                         b'DMPSOIX2' + struct.pack('<IIQ', 1, 1, 0x11))
+        self.tt.clear()
+        self.main(*args)
+        self.assertEqual(self.tt, [])
+
+    def test_cached_prewarm_index_loses_some_then_all_keys(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.main(*args)
+        index = self.out / 'applegpu_g18p-prewarm-00.keys'
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            doc['pipelines'][2]['key'] = ''
+            self.host.write_bytes(b'one missing')
+            self.main(*args)
+            self.assertEqual(index.read_bytes(), b'DMPSOIX2' + struct.pack('<II3Q', 0, 3, 0x11, 0x12, 0x14))
+            for e in doc['pipelines']: e['key'] = ''
+            self.host.write_bytes(b'all missing')
+            self.main(*args)
+            self.assertFalse(index.exists())
+            self.assertEqual(self.tt, [])
+
+    def test_identical_metal_batches_publish_distinct_host_indexes(self):
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes[1]['desc'] = pipes[0]['desc']
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.main('--batch-size', '1', '--prewarm-host', str(self.host))
+        for i in range(4):
+            self.assertEqual((self.out / f'applegpu_g18p-prewarm-{i:02d}.keys').read_bytes(),
+                             b'DMPSOIX2' + struct.pack('<IIQ', 1, 1, 0x11 + i))
+
+    def test_prewarm_removal_keeps_last_full_batch(self):
+        args = ('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual(self.main(*args), 0)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        doc['pipelines'].pop(0)   # [p01, p02, m0] still contains the old second batch [p02, m0]
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.assertEqual(self.main(*args), 0)
+        self.assertEqual(self.tt, [('applegpu_g18p', ['p01'])])
+
     def test_shader_change_recompiles_only_affected_batch(self):
         self.include_fb = True
         self.assertEqual(self.main('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host)), 0)

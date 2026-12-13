@@ -7,10 +7,10 @@ No game assets or third-party packages required.
 import ast
 import hashlib
 import struct
-import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 
 def load_functions(path):
@@ -20,7 +20,14 @@ def load_functions(path):
     namespace = {"struct": struct, "hashlib": hashlib, "os": __import__("os"),
                  "SPIRV_MAGIC": bytes.fromhex("03022307"), "MATERIAL_MAGIC": b"unused",
                  "vk_gro": type("Gro", (), {"is_shader_archive": staticmethod(lambda *args: False)})()}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    exec(
+    compile(
+        ast.Module(body=cast(list[ast.stmt], nodes), type_ignores=[]),
+        str(path),
+        "exec",
+    ),
+    namespace,
+)
     return namespace
 
 

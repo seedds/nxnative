@@ -726,16 +726,18 @@ static void prune_start_backups(const char *save, const char *made, int64_t made
 // <save>-backups/<date> start (laid out as sync's backups: save, save_device, plus .hash). Skipped when DM_SAVE_BACKUPS=0,
 // when there is no save, or when its hash matches the newest start copy's. Older copies are pruned only after atomic publish;
 // a failure removes its staging folder, logs a [RED] line, and lets the game start.
-static void keep_start_copy_n(const char *save, int nfolders, const ss_meta *known) {
-    const char *opt = getenv("DM_SAVE_BACKUPS");
-    if (opt && !strcmp(opt, "0")) return;
+// started: the hash of the save the game starts from ("" for no save), or "?" when it cannot be read.
+static void keep_start_copy_n(const char *save, int nfolders, const ss_meta *known, char started[SS_HASH + 1]) {
     ss_meta scanned;
     const ss_meta *now = known;
+    snprintf(started, SS_HASH + 1, "?");
     if (!now) {
         if (ss_scan_n(save, nfolders, &scanned)) { BRED("%s cannot be read (errno=%d): no copy of it this start", save, errno); return; }
         now = &scanned;
     }
-    if (!now->files) return;
+    snprintf(started, SS_HASH + 1, "%s", now->files ? now->hash : "");
+    const char *opt = getenv("DM_SAVE_BACKUPS");
+    if ((opt && !strcmp(opt, "0")) || !now->files) return;
     char newest[PATH_MAX], last_hash[SS_HASH + 1];
     newest_start_copy(save, newest, sizeof newest);
     if (*newest) {
@@ -791,10 +793,84 @@ static void keep_start_copy_n(const char *save, int nfolders, const ss_meta *kno
     BLOG("the save as the game starts from it (%d files) is kept in %s", now->files, made);
 }
 
+// ---------- a session before its first frame (DM_SAVE_FIRST_FRAME=1) ----------
+static int replace_n(const char *save, int nfolders, const char *bundle, const char *side, ss_meta *r, char *kept, size_t kn);
+// Until the game shows its first frame (save_sync_confirm) a session is not known to be playable: a new build may fail at boot after it wrote a save. So the
+// session's saves stay on this device, and <save>.pending names the save the session started from (its hash, "none" for no save). A process that ends before
+// its first frame leaves the file, and the save's next mount puts that save back from its start copy, keeping what the failed session wrote in
+// <save>-backups/<date> pending. The file goes only when a session reaches its first frame: until then nothing of this save is sent.
+static void pending_path(const char *save, char *out, size_t n) { snprintf(out, n, "%s.pending", save); }
+static int read_pending(const char *save, char hash[SS_HASH + 1]) {   // 1: a session that did not reach its first frame (hash "" for no save), 0: none, -1: unreadable
+    char p[PATH_MAX], ln[SS_HASH + 8];
+    pending_path(save, p, sizeof p);
+    FILE *f = fopen(p, "r");
+    if (!f) return errno == ENOENT ? 0 : -1;
+    int ok = fgets(ln, sizeof ln, f) != NULL;
+    fclose(f);
+    if (!ok) return -1;
+    ln[strcspn(ln, "\n")] = 0;
+    if (!strcmp(ln, "none")) { hash[0] = 0; return 1; }
+    if (strlen(ln) != SS_HASH || strspn(ln, "0123456789abcdef") != SS_HASH) return -1;
+    snprintf(hash, SS_HASH + 1, "%s", ln);
+    return 1;
+}
+static int write_pending(const char *save, const char *hash) {
+    char p[PATH_MAX], tmp[PATH_MAX + 16], buf[SS_HASH + 2];
+    pending_path(save, p, sizeof p); snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    int n = snprintf(buf, sizeof buf, "%s\n", *hash ? hash : "none");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    int e = write_all(fd, buf, (size_t)n) ? (errno ? errno : EIO) : 0;
+    if (close(fd) && !e) e = errno;
+    if (!e && rename(tmp, p)) e = errno;
+    if (e) { unlink(tmp); errno = e; return -1; }
+    return 0;
+}
+// The newest start copy with this hash, "" when none is kept
+static void start_copy_with(const char *save, const char *hash, char *out, size_t n) {
+    char dir[PATH_MAX], **v, h[SS_HASH + 1]; size_t count; out[0] = 0;
+    if (snprintf(dir, sizeof dir, "%s-backups", save) >= (int)sizeof dir || names_of(dir, &v, &count)) return;
+    const char *best = NULL;
+    for (size_t i = 0; i < count; i++) {
+        char p[PATH_MAX];
+        if (!is_backup(v[i], START_SIDE) || snprintf(p, sizeof p, "%s/%s", dir, v[i]) >= (int)sizeof p || read_start_hash(p, h, NULL) || strcmp(h, hash)) continue;
+        if (!best || by_backup_order(&best, &v[i]) < 0) best = v[i];
+    }
+    if (best && snprintf(out, n, "%s/%s", dir, best) >= (int)n) out[0] = 0;
+    free_names(v, count);
+}
+// A session that ended before its first frame: its save goes back to the one it started from. 0: in place (or nothing to do), -1: the save may not be mounted
+// (what it is made of stays where the journal says, as after a pull that could not be put back)
+static int undo_pending(const char *save, const char *title, int nfolders) {
+    char started[SS_HASH + 1], copy[PATH_MAX], from[PATH_MAX], tmp[PATH_MAX], bundle[PATH_MAX], kept[PATH_MAX];
+    int pr = read_pending(save, started);
+    if (pr < 0) { SRED("%s.pending cannot be read (errno=%d): this device's save stays as it is and is not sent until a session reaches its first frame", save, errno); return 0; }
+    if (!pr) return 0;
+    ss_meta now, back;
+    if (ss_scan_n(save, nfolders, &now)) { SRED("%s cannot be read (errno=%d): not put back to the save before the session that ended before its first frame", save, errno); return 0; }
+    if (now.files ? !strcmp(now.hash, started) : !*started) { SLOG("the last session ended before its first frame without changing the save; it stays held until a session reaches its first frame"); return 0; }
+    snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(bundle, sizeof bundle, "%s/pending.dmsync", tmp);
+    if (*started) {
+        start_copy_with(save, started, copy, sizeof copy);
+        if (!*copy) { SRED("the last session ended before its first frame after changing the save, and the save it started from is not kept (DM_SAVE_BACKUPS=0?): this device's save stays as it is and is not sent until a session reaches its first frame"); return 0; }
+        snprintf(from, sizeof from, "%s/save", copy);
+    } else snprintf(from, sizeof from, "%s/none", tmp);
+    if (rm_tree(tmp) || mkdirs(tmp) || (!*started && mkdirs(from)) || ss_pack_n(from, title, bundle, nfolders, &back)) { SRED("cannot stage the save the last session started from (errno=%d): this device's save stays as it is and is not sent until a session reaches its first frame", errno); rm_tree(tmp); return 0; }
+    int r = replace_n(save, nfolders, bundle, "pending", &back, kept, sizeof kept);
+    rm_tree(tmp);
+    if (r == -2) { SRED("putting back the save the last session started from failed (errno=%d), and this device's could not all be put back: it is not mounted; what is not in %s is kept in %s, and the next start tries again", errno, save, kept); return -1; }
+    if (r) { SRED("putting back the save the last session started from failed (errno=%d): this device's save stays as it is and is not sent until a session reaches its first frame", errno); return 0; }
+    SLOG("the last session ended before its first frame: the save it started from is back%s%s", *kept ? ", and what it wrote is kept in " : "", kept);
+    return 0;
+}
+
+// DM_SAVE_SYNC_ONE_USER=1: only user 1 (user 0 here) and the device save it carries sync, and only in a session user 1 plays: slot numbers name nobody across devices
+static int one_user(void) { const char *e = getenv("DM_SAVE_SYNC_ONE_USER"); return e && !strcmp(e, "1"); }
+
 // A DM_SAVE_SYNC value → <folder>/<title ID>/save.dmsync (user 0) or save_user<N>.dmsync (users 1..7); 0 when sync is off
 static int cloud_path_user(const char *v, const char *title, int user, char *out, size_t n) {
     char dir[PATH_MAX], id[24], fname[32];
-    if (!v || !*v || !strcmp(v, "0") || user < 0 || user >= SS_USERS) return 0;
+    if (!v || !*v || !strcmp(v, "0") || user < 0 || user >= SS_USERS || (user && one_user())) return 0;
     if (!strcmp(v, "icloud")) {
 #if TARGET_OS_OSX
         const char *home = getenv("HOME"); char drive[PATH_MAX]; struct stat st;
@@ -963,7 +1039,7 @@ static int recover(const char *save, const pull_journal *j) { return recover_n(s
 // saves are pruned only once this one is complete. kept: the backup of this device's save, "" when it had none.
 // 0: the cloud's save is in place. -1: this device's save is as it was. -2: it could not be put back: the journal stays, and the next start tries again (until then
 // the save is not mounted). errno: the first failure's
-static int pull_n(const char *save, int nfolders, const char *bundle, ss_meta *r, char *kept, size_t kn) {
+static int replace_n(const char *save, int nfolders, const char *bundle, const char *side, ss_meta *r, char *kept, size_t kn) {
     char tmp[PATH_MAX], here[2][PATH_MAX], incoming[2][PATH_MAX], old[2][PATH_MAX];
     char here_sz[2][PATH_MAX], incoming_sz[2][PATH_MAX], old_sz[2][PATH_MAX], jp[PATH_MAX];
     pull_journal j; memset(&j, 0, sizeof j);
@@ -1002,7 +1078,7 @@ static int pull_n(const char *save, int nfolders, const char *bundle, ss_meta *r
     }
     int need_kept = 0;
     for (int i = 0; i < nfolders; i++) if (j.had[i] == HAD_SAVE || j.had_size[i] == SIZE_PRESENT) need_kept = 1;
-    if (need_kept && backup_dir(save, "local", kept, kn)) { e = errno; kept[0] = 0; rm_tree(tmp); errno = e; return -1; }
+    if (need_kept && backup_dir(save, side, kept, kn)) { e = errno; kept[0] = 0; rm_tree(tmp); errno = e; return -1; }
     snprintf(j.kept, sizeof j.kept, "%s", kept);
     if (journal_write(save, &j)) { e = errno; if (*kept) rmdir(kept); kept[0] = 0; rm_tree(tmp); errno = e; return -1; }   // nothing of this device's has moved
     for (int i = 0; i < nfolders; i++) {
@@ -1026,7 +1102,7 @@ static int pull_n(const char *save, int nfolders, const char *bundle, ss_meta *r
     journal_path(save, jp, sizeof jp);
     if (unlink(jp)) { e = errno; goto undo; }   // the commit point
     rm_tree(tmp);
-    if (*kept) prune_backups(save, "local", kept);
+    if (*kept) prune_backups(save, side, kept);
     return 0;
 undo:
     {   int back = !recover_n(save, nfolders, &j);
@@ -1035,6 +1111,7 @@ undo:
         errno = e;
         return back ? -1 : -2; }
 }
+static int pull_n(const char *save, int nfolders, const char *bundle, ss_meta *r, char *kept, size_t kn) { return replace_n(save, nfolders, bundle, "local", r, kept, kn); }
 static int pull(const char *save, const char *bundle, ss_meta *r, char *kept, size_t kn) { return pull_n(save, 2, bundle, r, kept, kn); }
 
 // What this device committed goes to the cloud, unless the cloud already has it. It replaces only what it was compared against: no save, the save last synced
@@ -1224,11 +1301,17 @@ typedef struct {
     _Atomic int on, offline;
     uint64_t commits, sent;   // Commits seen; the Commits the last send covered
     char save[PATH_MAX], title[24], cloud[PATH_MAX];
+    char pending[PATH_MAX];   // <save>.pending this session wrote, until its first frame
 } sync_slot_t;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_sender_started;
+static int g_confirmed;   // under g_mu: the game showed its first frame (save_sync_confirm)
+// DM_SAVE_FIRST_FRAME=1: a front end that starts the game in a view asks for a session's saves to wait for its first frame (save_sync.h); a run without one (the tools,
+// a windowless regression run) shows none, so it is off by default
+static int hold_for_frame(void) { const char *e = getenv("DM_SAVE_FIRST_FRAME"); return e && !strcmp(e, "1"); }
+static int confirmed_locked(void) { return g_confirmed || !hold_for_frame(); }
 static sync_slot_t g_slots[SS_USERS] = {
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
@@ -1237,6 +1320,7 @@ static sync_slot_t g_slots[SS_USERS] = {
 };
 
 static int sender_next_slot_locked(void) {
+    if (!confirmed_locked()) return -1;
     for (int i = 0; i < SS_USERS; i++) {
         if (atomic_load(&g_slots[i].on) && g_slots[i].want) return i;
     }
@@ -1278,6 +1362,18 @@ static void *sender(void *arg) {
 // The first save mount of `user`: an interrupted pull put right first, whatever the sync setting (a player may have turned sync off since), before the staging folder is cleared
 // and before a sender can pack what is in place; then, with sync on, the cloud's save and this one compared. 0: this device's save may be mounted; -1: it may not
 // (an interrupted or failed pull could not be put back: what this device's save is made of stays where the journal says, and the next start tries again)
+// The save as the game starts from it: its start copy, and <save>.pending while the session has not shown its first frame
+static void session_start(sync_slot_t *sl, const char *save, int nfolders, const ss_meta *known) {
+    char started[SS_HASH + 1];
+    keep_start_copy_n(save, nfolders, known, started);
+    pthread_mutex_lock(&g_mu);
+    if (!confirmed_locked() && strcmp(started, "?")) {
+        if (write_pending(save, started)) SRED("cannot write %s.pending (errno=%d): a failure before the first frame will not put this save back", save, errno);
+        else pending_path(save, sl->pending, sizeof sl->pending);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
 static int mount_once_user(const char *save, const char *title, int user, int allow_choice) {
     char cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], kept[PATH_MAX], t[32], t2[32], chosen[SS_HASH + 1];
     ss_meta mine, other; memset(&other, 0, sizeof other); kept[0] = 0;
@@ -1291,18 +1387,19 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         SLOG("this device's save is back as it was before that pull");
     }
     clean_backup_staging(save);
-    if (!cloud_file_user(title, user, cloud, sizeof cloud)) { keep_start_copy_n(save, nfolders, NULL); return 0; }
+    if (undo_pending(save, title, nfolders)) return -1;
+    if ((one_user() && !allow_choice) || !cloud_file_user(title, user, cloud, sizeof cloud)) { session_start(sl, save, nfolders, NULL); return 0; }
     choice_kind choice = read_choice(chosen);
     if (!allow_choice && choice != CH_OFFLINE) { choice = CH_NONE; chosen[0] = 0; }
     if (choice == CH_OFFLINE) {
         SLOG("the player chose to play with this device's save without the cloud's; it is not sent until it has been compared with the cloud's");
-        keep_start_copy_n(save, nfolders, NULL);
+        session_start(sl, save, nfolders, NULL);
         atomic_store(&sl->offline, 1);
         return 0;
     }
     SLOG("on: %s", cloud);
     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
-    if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); keep_start_copy_n(save, nfolders, NULL); return 0; }   // rm_tree: what an earlier session left
+    if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); session_start(sl, save, nfolders, NULL); return 0; }   // rm_tree: what an earlier session left
     if (ss_scan_n(save, nfolders, &mine)) { SRED("this device's save %s cannot be read (errno=%d): off", save, errno); return 0; }
     read_base(save, base);
     int got = fetch_timed(cloud, theirs, FETCH_MS, NULL), both = 0, failed = 0, damaged = 0, pulled = 0, want = 0, pr;
@@ -1367,7 +1464,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
     }
     rm_tree(tmp);
     // Keep the start copy before starting the sender thread, reusing the hash sync already computed (mine, or other after a completed pull)
-    keep_start_copy_n(save, nfolders, pulled ? &other : &mine);
+    session_start(sl, save, nfolders, pulled ? &other : &mine);
     pthread_mutex_lock(&g_mu);
     snprintf(sl->save, sizeof sl->save, "%s", save); upper_title(title, sl->title, sizeof sl->title); snprintf(sl->cloud, sizeof sl->cloud, "%s", cloud);
     sl->want = want;
@@ -1468,6 +1565,8 @@ static int any_slot_pending_locked(void) {
 }
 
 int save_sync_flush(int timeout_ms) {
+    pthread_mutex_lock(&g_mu); int confirmed = confirmed_locked(); pthread_mutex_unlock(&g_mu);
+    if (!confirmed) return 0;
     int any_on = 0, any_offline = 0;
     for (int i = 0; i < SS_USERS; i++) {
         if (atomic_load(&g_slots[i].on)) any_on = 1;
@@ -1494,6 +1593,20 @@ int save_sync_flush(int timeout_ms) {
     return ok;
 }
 
+void save_sync_confirm(void) {
+    pthread_mutex_lock(&g_mu);
+    if (!g_confirmed) {
+        g_confirmed = 1;
+        for (int i = 0; i < SS_USERS; i++) {
+            if (!g_slots[i].pending[0]) continue;
+            if (unlink(g_slots[i].pending) && errno != ENOENT) SRED("cannot remove %s (errno=%d): the next start takes the session for one that did not reach its first frame", g_slots[i].pending, errno);
+            g_slots[i].pending[0] = 0;
+        }
+        pthread_cond_broadcast(&g_cv);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
 int save_sync_after_exit_user(const char *save, const char *title, int user) {   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
     char cloud[PATH_MAX], dd[PATH_MAX], chosen[SS_HASH + 1];
     if (!save || !*save || user < 0 || user >= SS_USERS) return 1;
@@ -1508,6 +1621,8 @@ int save_sync_after_exit_user(const char *save, const char *title, int user) {  
     int ok = 0;
     pull_journal j;
     if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); goto out; }   // what is in place may be half the cloud's
+    char started[SS_HASH + 1];
+    if (read_pending(dd, started)) { SLOG("the session ended before its first frame: its save is not sent, and the next start puts back the one it started from"); goto out; }
     if (!cloud_file_user(title, user, cloud, sizeof cloud)) { ok = 1; goto out; }
     if (read_choice(chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); goto out; }
     ok = send_save_user(dd, title, cloud, user);

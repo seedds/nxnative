@@ -1546,6 +1546,58 @@ int main(int argc, char **argv) {
         }
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
     }
+    printf("(24) DM_SAVE_SYNC_ONE_USER=1, only user 1 syncs: user 1's save and the device save in save.dmsync; user 2's stays on the device, and a session user 2 plays sends nothing\n");
+    {
+        char uroot[1024], devA[1200], ucloud[1200], cf1[1200], cf2[1200], f1[1200], fd[1200], u2[1200], unpack[1200];
+        const uint64_t uid1[2] = {DM_UID0, DM_UID1};
+        const uint64_t uid2[2] = {DM_UID0 + 1, DM_UID1};
+        ss_meta m;
+        snprintf(uroot, sizeof uroot, "%s/one_user", root);
+        setenv("DM_SAVE_SYNC_ONE_USER", "1", 1);
+        snprintf(devA, sizeof devA, "%s/devA/save", uroot);
+        snprintf(ucloud, sizeof ucloud, "%s/cloud", uroot);
+        snprintf(cf1, sizeof cf1, "%s/%s/save.dmsync", ucloud, DM_GAME_ID);
+        snprintf(cf2, sizeof cf2, "%s/%s/save_user2.dmsync", ucloud, DM_GAME_ID);
+        snprintf(u2, sizeof u2, "%s_user2", devA);
+        mkd(devA); mkd(ucloud);
+        setenv("DM_SAVE", devA, 1);
+        CHECK(dm_account_add_user("Alice") == 1, "one user: register user 2");
+        fflush(stdout); fflush(stderr);
+        pid_t p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", devA, 1); setenv("DM_SAVE_SYNC", ucloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_USER");
+            if (h_fs_MountDeviceSave("CommonSave") != RES_OK || h_fs_MountSave("u1", uid1) != RES_OK || h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("CommonSave:/dev.txt", "shared-dev") || stage_ver("u1:/slot.txt", "user1-v1") || stage_ver("u2:/slot.txt", "user2-v1")) _exit(2);
+            if (h_fs_Commit("CommonSave") != RES_OK || h_fs_Commit("u1") != RES_OK || h_fs_Commit("u2") != RES_OK) _exit(3);
+            if (save_sync_flush(10000) != 1) _exit(4);
+            _exit(0);
+        }
+        int st = 0; waitpid(p, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && !access(cf1, F_OK) && access(cf2, F_OK), "one user: user 1's session sends save.dmsync and no save_user2.dmsync");
+        snprintf(unpack, sizeof unpack, "%s/unpack1", uroot);
+        snprintf(f1, sizeof f1, "%s/save/slot.txt", unpack); snprintf(fd, sizeof fd, "%s/save_device/dev.txt", unpack);
+        CHECK(ss_read(cf1, unpack, &m) == SS_READ_OK && same(f1, "user1-v1") && same(fd, "shared-dev"), "one user: save.dmsync holds user 1's save and the device save");
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", devA, 1); setenv("DM_SAVE_SYNC", ucloud, 1); setenv("DM_USER", "2", 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            if (h_fs_MountDeviceSave("CommonSave") != RES_OK || h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("CommonSave:/dev.txt", "dev-by-user2") || stage_ver("u2:/slot.txt", "user2-v2")) _exit(2);
+            if (h_fs_Commit("CommonSave") != RES_OK || h_fs_Commit("u2") != RES_OK) _exit(3);
+            if (save_sync_flush(10000) != 1) _exit(4);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        rm_tree(unpack);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && access(cf2, F_OK) && ss_read(cf1, unpack, &m) == SS_READ_OK && same(fd, "shared-dev"),
+              "one user: a session user 2 plays sends neither its save nor the device save");
+        CHECK(launcher_send(u2, 1) == 1 && access(cf2, F_OK), "one user: after the exit user 2's save is not sent");
+        char rep[1024];
+        CHECK(!launcher_report(u2, ucloud, 1, 2000, rep, sizeof rep) && !strncmp(rep, "sync=0 ", 7), "one user: user 2's report says sync is off");
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC_ONE_USER");
+    }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);
     return fails != 0;

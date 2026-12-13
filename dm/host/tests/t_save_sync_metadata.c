@@ -1312,6 +1312,86 @@ static void snapshot_failure_cases(const char *folder) {
           "cloud archive advances to v2 after recovery");
     rm_tree(root);
 }
+// A session before its first frame (save_sync.c): it may bring the cloud's save in but sends nothing; ended there, its save goes back at the next mount and stays held
+static void backup_of_side(const char *save, const char *side, char *out, size_t n) {   // the newest backup of that side, "" for none
+    char dir[PATH_MAX], **v; size_t count; const char *best = NULL; out[0] = 0;
+    snprintf(dir, sizeof dir, "%s-backups", save);
+    if (names_of(dir, &v, &count)) return;
+    for (size_t i = 0; i < count; i++) if (is_backup(v[i], side) && (!best || by_backup_order(&best, &v[i]) < 0)) best = v[i];
+    if (best) snprintf(out, n, "%s/%s", dir, best);
+    free_names(v, count);
+}
+static int session_child(const char *save, const char *cloud_dir, const char *choice, const char *write, int confirm) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) abort();
+    if (!pid) {
+        g_confirmed = 0;
+        setenv("DM_SAVE_FIRST_FRAME", "1", 1);
+        setenv("DM_SAVE_SYNC", cloud_dir, 1);
+        if (choice) setenv("DM_SAVE_SYNC_CHOICE", choice, 1); else unsetenv("DM_SAVE_SYNC_CHOICE");
+        if (mount_once(save, "0100000000010000")) _exit(2);
+        if (write) { char p[PATH_MAX]; snprintf(p, sizeof p, "%s/a", save); put(p, write); save_sync_committed(); }
+        int held = save_sync_flush(2000) == 0;
+        if (confirm) { save_sync_confirm(); _exit(held && save_sync_flush(5000) == 1 ? 0 : 3); }
+        _exit(held ? 0 : 4);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return 99;
+    return WEXITSTATUS(st);
+}
+static void first_frame_cases(const char *folder) {
+    const char *name = "first frame";
+    char root[PATH_MAX], save[PATH_MAX], cloud_dir[PATH_MAX], cf[PATH_MAX], p[PATH_MAX], pending[PATH_MAX], kept[PATH_MAX], choice[64];
+    snprintf(root, sizeof root, "%s/first-frame", folder); rm_tree(root);
+    snprintf(save, sizeof save, "%s/save", root); mkdirs(save);
+    snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root);
+    snprintf(cf, sizeof cf, "%s/0100000000010000/save.dmsync", cloud_dir);
+    snprintf(pending, sizeof pending, "%s.pending", save);
+    snprintf(p, sizeof p, "%s/a", save); put(p, "local 0");
+    {   char src[PATH_MAX], q[PATH_MAX]; ss_meta m;
+        snprintf(src, sizeof src, "%s/src", root); mkdirs(src); snprintf(q, sizeof q, "%s/a", src); put(q, "cloud 0");
+        snprintf(q, sizeof q, "%s/0100000000010000", cloud_dir); mkdirs(q);
+        if (ss_pack(src, "0100000000010000", cf, &m)) abort();
+        snprintf(choice, sizeof choice, "cloud:%s", m.hash); }
+    unsetenv("DM_SAVE_BACKUPS");
+    // The player takes the cloud's save; the new build writes before its first frame and crashes
+    CHECK(session_child(save, cloud_dir, choice, "bad 0", 0) == 0, "before the first frame the cloud's save comes in and nothing is sent");
+    CHECK(cloud_file_is(cf, root, "cloud 0"), "the cloud keeps its save");
+    CHECK(is(p, "bad 0") && !access(pending, F_OK), "the session's save is on this device, pending");
+    CHECK(save_sync_after_exit(save, "0100000000010000") == 0 && cloud_file_is(cf, root, "cloud 0"), "after the exit it is not sent either");
+    // The next start puts back the save the session started from, keeps the bad one, and holds it until a first frame
+    CHECK(session_child(save, cloud_dir, NULL, NULL, 0) == 0, "the next start mounts and sends nothing");
+    CHECK(is(p, "cloud 0") && !access(pending, F_OK), "the save it started from is back, still pending");
+    backup_of_side(save, "pending", kept, sizeof kept);
+    snprintf(p, sizeof p, "%s/save/a", kept);
+    CHECK(*kept && is(p, "bad 0"), "what the failed session wrote is kept in a pending backup");
+    snprintf(p, sizeof p, "%s/a", save);
+    CHECK(cloud_file_is(cf, root, "cloud 0"), "the cloud still has its save");
+    // A session that reaches its first frame sends what it held
+    CHECK(session_child(save, cloud_dir, NULL, "good 1", 1) == 0, "held before the first frame, sent after it");
+    CHECK(cloud_file_is(cf, root, "good 1") && access(pending, F_OK), "the cloud has it and nothing is pending");
+    // DM_SAVE_SYNC_ONE_USER=1: only user 1 syncs, and only when user 1 plays
+    {   char out[PATH_MAX];
+        CHECK(cloud_path_user(cloud_dir, "0100000000010000", 1, out, sizeof out) && ends(out, "/0100000000010000/save_user2.dmsync"), "without it user 2 syncs");
+        setenv("DM_SAVE_SYNC_ONE_USER", "1", 1);
+        CHECK(cloud_path_user(cloud_dir, "0100000000010000", 0, out, sizeof out) && ends(out, "/0100000000010000/save.dmsync"), "user 1 syncs");
+        for (int u = 1; u < SS_USERS; u++) CHECK(!cloud_path_user(cloud_dir, "0100000000010000", u, out, sizeof out), "users 2 to 8 never sync"); }
+    {   char u2[PATH_MAX], rep[512];
+        snprintf(u2, sizeof u2, "%s_user2", save); mkdirs(u2); snprintf(p, sizeof p, "%s/c", u2); put(p, "user 2");
+        CHECK(!save_sync_report_user(u2, "0100000000010000", cloud_dir, 1, 1000, rep, sizeof rep) && !strncmp(rep, "sync=0 ", 7), "user 2's report says sync=0");
+        snprintf(p, sizeof p, "%s/a", save); put(p, "local 2");
+        fflush(stdout); fflush(stderr);
+        pid_t pid = fork();
+        if (!pid) { g_confirmed = 1; setenv("DM_SAVE_SYNC", cloud_dir, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            _exit(mount_once_user(u2, "0100000000010000", 1, 1) || mount_once_user(save, "0100000000010000", 0, 0) || save_sync_flush(2000) != 1); }
+        int st = 0; waitpid(pid, &st, 0);
+        snprintf(p, sizeof p, "%s/0100000000010000/save_user2.dmsync", cloud_dir);
+        CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && access(p, F_OK) && cloud_file_is(cf, root, "good 1"), "a session user 2 plays sends neither user 2's save nor user 1's");
+        unsetenv("DM_SAVE_SYNC_ONE_USER"); }
+    rm_tree(root);
+}
+
 int main(void) {
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
@@ -1351,6 +1431,7 @@ int main(void) {
     size_record_recovery_cases(folder);
     read_error_preservation_cases(folder);
     snapshot_failure_cases(folder);
+    first_frame_cases(folder);
     rmdir(folder);
     printf("save-sync metadata: %d checks, %d failed\n", checks, failures);
     return failures != 0;

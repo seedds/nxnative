@@ -442,9 +442,21 @@ class Sured(Translated):
         self.assertIn('atomic_fetch_add', msl)
         self.assertIn('texture2d', msl)
 
+    def test_memory_order_and_eviction_priority(self):
+        # Pokémon Scarlet's Switch 2 program (3f474981ab7d7c14 +0x420): SURED.D.2D.MAX.U32.STRONG.SYS (77..80 = 0xa, op 2).
+        msl = self.translate(inst(0x004fe20001114000, 0x60804a000600759f) + inst(*EXIT))
+        self.assertIn('atomic_fetch_max', msl)
+        self.assertIn('texture2d', msl)
+        # Other SM80+ memory orders (.WEAK = 0x0, .STRONG.CTA = 0x5) and L2 eviction priorities (84..86 = 3, LastUse) also translate.
+        for hi in (0x000fe20000100000, 0x000fe2000010a000, 0x000fe2000030e000):
+            msl = self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('atomic_fetch_add', msl)
+
     def test_another_form_is_refused(self):
-        with self.assertRaises(AssertionError) as e: self.translate(inst(0x000fe200001ee000, self.FORM[1]) + inst(*EXIT))
-        self.assertIn('SURED form', str(e.exception))
+        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), and invalid op bit 90 (op >= 8) stay refused.
+        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000):
+            with self.assertRaises(AssertionError) as e: self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('SURED form', str(e.exception))
 
 
 class StageMemory(Translated):

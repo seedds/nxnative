@@ -3666,6 +3666,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_dmsh_ampere_mem.py` checks that both operations act on a signed buffer texture with a negative operand. On the M6, min and max of `3` and `-2` wrote `-2` and `3` to the target texel at buffer offsets 0 and 2. All sentinel texels stayed intact with Metal validation enabled.
 - **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
+### SURED memory order and eviction priority
+
+- **Symptom:** the build logs `NotSupportedException: Ampere 59f at 0x420: SURED form 01114000` for one pixel shader, and at run time `[RED] shader 3f474981ab7d7c14 (pixel) failed to load`; the setup screen flickers where its draws are skipped.
+- **Cause:** `ASured` (`InstEmitAmpereMem.cs`) validated bits 64..95 against a fixed mask (`0x0010e000`) that admitted only one SM80+ memory scope/order (`77..80 = 0x7`, `.STRONG.GPU`) and one L2 cache eviction priority (`84..86 = 1`, `Normal`). Pokémon Scarlet's Switch 2 program encodes `77..80 = 0xa` (`.STRONG.SYS` in Mesa NAK's `sm70_encode.rs` `set_mem_order`) on `SURED.D.2D.MAX.U32` (`004fe2000111400060804a000600759f` at `+0x420`).
+- **Fix:** `ASured` validates only the unsupported or reserved `SURED` fields (`59..60`, unused `Rc` `64..71` on bound `0x59f`, `.BA` bit `72`, bit `76`, predicate destination `81..83`, high bits `90..95` above the 3-bit reduction op `87..89`, and `size` outside `U32`/`S32`/`U64`), ignoring memory scope/order (`77..80`) and cache eviction priority (`84..86`) on Metal's unified-memory atomics as `SUATOM`, `SULD`, `SUST`, `ATOMG` and `RED` already do.
+- **Found on:** [Pokémon Scarlet – Nintendo Switch 2 Edition](../../dm/games/0400A3D008C5C000/README.md): pixel shader `3f474981ab7d7c14` (`special/imgui.trsha`, v4.0.0), diagnosed in [PR #3955](https://github.com/seedds/nxnative/pull/3955).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py Sured` translates Scarlet's `.STRONG.SYS` instruction (`atomic_fetch_max` on `texture2d`), `.WEAK`, `.STRONG.CTA` and non-`Normal` eviction priorities, while refusing predicate output (`81..83`), `.BA` (`bit 72`) and op bit `90`.
+
 ### 64-bit image max and min (SURED.MAX.U64)
 
 - **Symptom:** `NotSupportedException: Ampere 59f at …: SURED form 0110e400` in the shader build, then the scene's 3D picture black behind a UI that draws: `[RED] shader … (compute) failed to load` and `[RED] the dispatched program has no compute shader`. A texture dump shows the visibility target (RG32Uint) all zero.

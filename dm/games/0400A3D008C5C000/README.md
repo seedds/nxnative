@@ -16,12 +16,13 @@ The game selects present interval 1 (60 fps) natively at 2560×1440 with MetalFX
 
 ## Files and shaders
 
-The RomFS has 30 files (9.34 GB), with `arc/data.trpfs` decoded by the existing Trinity/Oodle reader. The split found 113,037 unique shaders (55,676 vertex, 57,171 pixel and 190 compute; 40 in `main`) and 67,416 variation pairs. On chain `68160c9d3b83` (inputs `3be6c3d7a6f7`), 113,036 of 113,037 compiled for Mac; one pixel shader (`3f474981ab7d7c14` in `special/imgui.trsha`) fails translation on unsupported Ampere `SURED` form `01114000` (`0x59f`) and is preloaded at startup without affecting gameplay draws. The packer generates the shader tables from this build's files.
+The RomFS has 30 files (9.34 GB), with `arc/data.trpfs` decoded by the existing Trinity/Oodle reader. The split found 113,037 unique shaders (55,676 vertex, 57,171 pixel and 190 compute; 40 in `main`) and 67,416 variation pairs. On chain `68160c9d3b83` (inputs `3be6c3d7a6f7`), 113,036 of 113,037 compiled for Mac; the one failing pixel shader (`3f474981ab7d7c14` in `special/imgui.trsha`, `SURED` form `01114000`, resolved by [SURED memory order and eviction priority](../../../docs/reference/shaders.md#sured-memory-order-and-eviction-priority)) was preloaded at startup without affecting gameplay draws. The packer generates the shader tables from this build's files.
 
 ## Found on this game
 
 - [Bluetooth LE at boot](../../../docs/reference/services.md#bluetooth-le-at-boot): SDK 19.3.9 (Ounce) links `nn::bluetooth` and `nn::btm` statically into `main`, so `InitializeBle` connects directly to `bt` and `btm:u` via HIPC (`hle_bt_sv.c`).
 - [An NVN2 shader captures to more than one buffer](../../../docs/reference/shaders.md#an-nvn2-shader-captures-to-more-than-one-buffer): all 64 skinning vertex shaders set control byte `+0xa7` to `0` (packed vec4 attribute slices with start component and width). Before decoding that mode in `dmsh_ampere.py`, the Enrollment Application portrait was blank and skinned characters exploded in the academy cutscene; after rebuilding, all 64 compiled cleanly and characters rendered normally.
+- [SURED memory order and eviction priority](../../../docs/reference/shaders.md#sured-memory-order-and-eviction-priority): `3f474981ab7d7c14` (`special/imgui.trsha`) encodes `.STRONG.SYS` (`77..80 = 0xa`) on `SURED.D.2D.MAX.U32`.
 
 ## Mac run
 

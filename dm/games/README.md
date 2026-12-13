@@ -359,6 +359,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [NBA 2K26](0100CBF022E18000/README.md) | `0100CBF022E18000` | 1.10 | 19.3.11 | Visual Concepts | NVN | <!-- frame-rate-note --> [60 fps patch](0100CBF022E18000/README.md#frame-rate) |
 | [Need for Speed: Hot Pursuit Remastered](010029B0118E8000/README.md) | `010029B0118E8000` | 1.0.3 | 10.4.1 | Criterion's engine (Stellar Entertainment port) | NVN | [60 fps target](010029B0118E8000/README.md#frame-rate) |
 | [NEEDY STREAMER OVERLOAD](0100918018510000/README.md) | `0100918018510000` | 1.4.0 | 17.5.8 | Unity 2022.3.22f1 IL2CPP, FMOD | NVN | — |
+| [NEO: The World Ends with You](010043B013C5C000/README.md) | `010043B013C5C000` | 1.03 (Mac opening verified) | 10.4.1 | Unity 2019.4.16f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Neon White](0100B9201406A000/README.md) | `0100B9201406A000` | 1.0.2 | 13.3.7 | Unity 2020.3.21f1 IL2CPP, FMOD | NVN | — |
 | [Neva](01001D301B83A000/README.md) | `01001D301B83A000` | 1.3.4 | 18.3.2 | Unity 2022.3.50f1 IL2CPP, Wwise | NVN | — |
 | [New Pokémon Snap](0100F4300BF2C000/README.md) | `0100F4300BF2C000` | 2.0.1 | 10.8.2 | Bandai Namco, Wwise | NVN | — |

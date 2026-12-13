@@ -80,6 +80,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Crysis 2 Remastered](#crysis-2-remastered) | 0 | 0 | 0 | 2 | 0 | `game` |
+| [Crysis Remastered](#crysis-remastered) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
@@ -381,6 +382,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
 - **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
+
+### Crysis Remastered
+
+[Crysis Remastered](../../dm/games/0100E66010ADE000/README.md), `0100E66010ADE000`, [patches.py](../../dm/games/0100E66010ADE000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: unique renderer constructors in 1.8.0 and v0, timed Contact skydive on 1.8.0: CryEngine render period: 22 to 16.51 ms. Requires the matching sys_maxfps change. A renderer match alone cannot establish correct simulation timing in other games
+
+- **function-matched** (`main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
+- **function-matched** (`main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
 
 ### Cyberpunk 2077
 

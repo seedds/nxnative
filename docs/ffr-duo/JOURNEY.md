@@ -78,7 +78,7 @@ Each round was one agent job (about an hour) with a written brief and a report. 
 ## On the phone: the startup order and the window's own shape
 - **First phone build: still 16:9.** The device log showed 1280x720, then 1920x1080, and no `game arguments for the screen shape` line. On iOS the host starts loading in the app's `main()`, before the launcher's Play sets *Picture shape*; the arguments were built during that load. They are now added when the guest starts. The Mac never showed it, because there the environment is complete before the host starts.
 - **`auto` reads 1.422, not 1.43.** The Duo's inner-screen window measures 1.422:1. At the host's 48-row step that is 1344 rows, a picture slightly wider than the window. A per-game `screen_aspect_step` (default 48; 2 for this game, which takes any height) gives 1920x1350, the window's own shape.
-- **Phone result so far** (owner's playtest, docked): the title and early play look right, no bars, and the thin lines of the earlier phone build are gone. The rest is listed as unverified in [VERIFICATION.md](VERIFICATION.md).
+- **Phone result** (owner's playtest, docked, a couple of hours): it looks good, no bars, and the thin lines of the earlier phone build are gone. The one flaw is that the inner screen's rounded corners partly cover a button prompt in a corner of the picture; the owner does not consider it a problem. The rest is listed as unverified in [VERIFICATION.md](VERIFICATION.md).
 - **Upstream form:** the change was redone on the current `main` as three commits (host, game, docs), with the game's findings in its note, and checked again on the Mac (1.43, 1.422 and 16:9).
 
 ## What carried the work

@@ -10,7 +10,7 @@
 
 ## On the iPhone Duo
 
-Owner's playtest, in progress, docked, *Picture shape* `auto` (the inner screen's window reads 1.422:1, so 1920x1350):
+Owner's playtest, a couple of hours, docked, *Picture shape* `auto` (the inner screen's window reads 1.422:1, so 1920x1350):
 
 | Check | Result |
 |---|---|

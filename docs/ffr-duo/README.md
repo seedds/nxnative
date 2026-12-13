@@ -133,7 +133,7 @@ The only change every game shares is the host's; a game opts in through its prof
 
 Full table: [VERIFICATION.md](VERIFICATION.md). In short:
 
-- **On the iPhone Duo (in progress, docked, `auto` → 1920x1350):** the title screen and early play look right, no bars, the thin lines gone.
+- **On the iPhone Duo (a couple of hours of play, docked, `auto` → 1920x1350):** it looks good, no bars, the thin lines gone. The screen's rounded corners partly cover a button prompt in one corner of the picture (not a blocker).
 - **VERIFIED on the Mac (headless, 1920x1344 on the experiment branch; 1920x1342 and 1920x1350 on the current `main`):**
   - title, opening movie (16:9 band, black strips), movie skip (hold Minus) and load during a movie;
   - in-engine cutscenes, tutorial, field HUD, live battle HUD, victory back to the field;

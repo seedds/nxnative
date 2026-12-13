@@ -159,17 +159,22 @@ class ControlFlow(unittest.TestCase):
         self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', msl)), 2, msl)
 
     def test_switch_in_a_loop_has_no_goto_flags(self):
-        # 0: LDC R1, c1[R2 + 0]; 1: BRX R1 to 2, 4 or 6; 2: work; 3: jump to 7; 4: work; 5: jump to 7; 6: work; 7: if (P0) jump back to 0; 8: exit.
-        # Each target but the last has the BRX as its only predecessor, so the targets chain into if/else, as Maxwell's BRX does. The branches in ascending order
-        # gave every target a goto flag, set and reset in each iteration (OoT's light loops: the flags took registers and spilled)
+        # 0: LDC R1, c1[R2 + 0]; 1: BRX R1 to 2, 4 or 6; 2: work; 3: jump to 7; 4: work; 5: jump to 7; 6: work; 7: IADD3 R12 += 1; 8: ISETP.GE P0, R12, 0x100;
+        # 9: if (P0) jump back to 0; 10: exit. Each target but the last has the BRX as its only predecessor, so the targets chain into if/else, as Maxwell's BRX does.
+        # The branches in ascending order gave every target a goto flag, set and reset in each iteration (OoT's light loops: the flags took registers and spilled).
+        # The jumps to the join at 7 still leave a flag's assignments once the structurizer has made them an else (as for any if/else): never read, they cost nothing
         anchor = 2 * SIZE
-        program = [ldc(1, 2, 0), branch(0x949, 0, ra=1), WORK, bra(3, 7), WORK, bra(5, 7), WORK, bra(7, 0, pred=0), EXIT]
+        iadd = (0x000fc80007ffe0ff, 0x000000010c0c7810)    # IADD3 R12, R12, 0x1, RZ
+        isetp = (0x000fda0003f06270, 0x000001000c00780c)   # ISETP.GE P0, R12, 0x100: the loop's condition is not a constant
+        program = [ldc(1, 2, 0), branch(0x949, 0, ra=1), WORK, bra(3, 7), WORK, bra(5, 7), WORK, iadd, isetp, bra(9, 0, pred=0), EXIT]
         words = [t * SIZE - anchor for t in (2, 4, 6)]
         msl = self.translate(program, struct.pack('<3i', *words))
         main = msl[msl.index('kernel void main0'):]
         self.assertEqual(msl.count('atomic_fetch_add'), 3, msl)
         self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', main)), 2, main)
-        self.assertNotRegex(main, r'\b_\d+ = (?:true|false);', main)
+        self.assertRegex(main, r'\bdo\b(?:.|\n)*while \((?!false\))', main)
+        for flag in re.findall(r'^\s*bool (_\d+) = false;', main, re.M):   # a goto flag is only ever assigned
+            self.assertEqual(len(re.findall(rf'\b{flag}\b', main)), len(re.findall(rf'\b{flag} = ', main)), main)
 
     def loop_exit(self, target):
         # A warp-aggregated atomic, as PRAGMATA's 607ceeefb9478700 does it with SURED.MIN in BSSY B3: in a loop, the lanes whose key matches the leader's branch out

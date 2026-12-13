@@ -487,13 +487,18 @@ def uni_members(refl, ms, prefix, base, f, bools, active):
         name = prefix + mb['name']
         if len(arr) > 1: return f'uniform {name}: arrays of arrays'
         if 'members' in refl['types'].get(mb['type'], {}):
-            if arr: return f'uniform {name}: an array of structs is not implemented'
-            e = uni_members(refl, refl['types'][mb['type']]['members'], name + '.', base + mb['offset'], f, bools, active)
-            if e: return e
+            # GL exposes a separate location for each leaf, e.g. lights[1].color.
+            for i in range(arr[0] if arr else 1):
+                part = f'{name}[{i}]' if arr else name
+                offset = base + mb['offset'] + (i * mb['array_stride'] if arr else 0)
+                e = uni_members(refl, refl['types'][mb['type']]['members'], part + '.', offset, f, bools, active)
+                if e: return e
             continue
-        if name not in active: continue
+        # glslang reports lights.color once with topLevelArrayStride, without the index.
+        reflected = re.sub(r'\[\d+\]', '', name)
+        if name not in active and reflected not in active: continue
         ty = glsl_type(mb['type'], refl)
-        if ty == 'uint' and (mb['name'] in bools or name in bools): ty = 'bool'
+        if ty == 'uint' and (mb['name'] in bools or name in bools or reflected in bools): ty = 'bool'
         if ty not in VEC_TYPES: return f'uniform {name}: type {ty} (structs are not implemented)'
         f.append(f'u:{name}={base + mb["offset"]}:{ty}:{arr[0] if arr else 0}:{mb.get("array_stride", 0)}')
 
@@ -672,6 +677,21 @@ def argument_names(spv):
     instanced = {f'_{pointers[variables[v][0]]}' for v in renamed if variables[v][1] == 2 and names.get(v)}
     return textures, buffers, instanced
 
+def scalar_bool_mix(t):
+    """NVIDIA accepts a scalar bool selecting two vectors. ES reserves mix, so overload
+    a fresh name and forward standard floating-point calls to the built-in."""
+    fn = 'dm_mix'
+    while fn in t: fn += '_'
+    helpers = []
+    for ty in ('float', 'vec2', 'vec3', 'vec4'):
+        args = f'highp {ty} a, highp {ty} b'
+        helpers.append(f'highp {ty} {fn}({args}, bool c) {{ return c ? b : a; }}')
+        selectors = ['highp float']
+        if ty != 'float': selectors.extend((f'highp {ty}', f'b{ty}'))
+        for selector in selectors:
+            helpers.append(f'highp {ty} {fn}({args}, {selector} c) {{ return mix(a, b, c); }}')
+    return add_glsl_declaration(re.sub(r'\bmix(?=\s*\()', fn, t), '\n'.join(helpers))
+
 def translate(src, stage, key, tmp):
     """GLSL → MSL; returns (msl path, table fields) or an error string"""
     t = src.decode('latin1'); renamed = {}
@@ -700,6 +720,9 @@ def translate(src, stage, key, tmp):
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
+    if r.returncode and "'mix' : no matching overloaded function" in (r.stdout + r.stderr):
+        with open(g, 'w') as out: out.write(scalar_bool_mix(fixed))
+        r = subprocess.run(r.args, capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     active = active_default_uniforms(r.stdout)
     if active is None: return 'glslang: could not read active uniform reflection'

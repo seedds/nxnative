@@ -2331,6 +2331,9 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case 0x8a30: *v = 65536; return;   // MAX_UNIFORM_BLOCK_SIZE
         case 0x8a34: *v = 256; return;   // UNIFORM_BUFFER_OFFSET_ALIGNMENT, as NVIDIA's driver reports it
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *v = NUNITS; return;
+        // Desktop component limits correspond to the ES vector limits below.
+        case 0x8b49: case 0x8b4a: *v = 4096; return;   // MAX_FRAGMENT / VERTEX_UNIFORM_COMPONENTS
+        case 0x8b4b: *v = 124; return;   // MAX_VARYING_COMPONENTS
         case GL_MAX_VERTEX_UNIFORM_VECTORS: case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *v = 1024; return;
         case GL_MAX_VARYING_VECTORS: *v = 31; return;
         case GL_MAX_SAMPLES: *v = 8; return;
@@ -4665,8 +4668,9 @@ static int uni_of(const prog_t *p, GLint loc, int *el) {   // the uniform index 
 GL(glGetUniformLocation, GLint, GLuint pr, const GLchar *name) {
     prog_t *p = prog_of(pr); if (!p || !p->linked) return -1;
     char nm[64]; strlcpy(nm, name, sizeof nm); int elem = 0;
-    char *br = strchr(nm, '[');
-    if (br) { elem = atoi(br + 1); *br = 0; }
+    // Only a trailing index selects a leaf array element. Keep lights[1].color intact.
+    char *br = strrchr(nm, '[');
+    if (br && nm[strlen(nm) - 1] == ']') { elem = atoi(br + 1); *br = 0; }
     for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm)) return (elem < 0 || elem >= (p->u[i].count ? p->u[i].count : 1)) ? -1 : uni_loc(p, i, elem);
     return -1;
 }

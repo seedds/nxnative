@@ -281,6 +281,20 @@ class Sources(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
+    def test_struct_array_locations_and_scalar_bool_mix(self):
+        src = (b'#version 320 es\nprecision highp float;\n'
+               b'struct Light { vec4 color; bool enabled; float unused; }; uniform Light lights[2];\n'
+               b'out vec4 color; void main() { color = mix(mix(lights[0].color, lights[1].color, 0.5),'
+               b' vec4(1.0), lights[1].enabled); }')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '7' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = result[1]
+            self.assertIn('u:lights[0].color=0:vec4:0:0', rows)
+            self.assertIn('u:lights[1].color=32:vec4:0:0', rows)
+            self.assertIn('u:lights[1].enabled=48:bool:0:0', rows)
+            self.assertFalse(any('unused' in row for row in rows))
+
     def test_es300_preprocesses_before_promoting_for_spirv(self):
         src = (b'#version 300 es\n#if __VERSION__ != 300\n#error expected ES 3.00\n#endif\n'
                b'precision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n')

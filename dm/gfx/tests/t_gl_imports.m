@@ -567,14 +567,17 @@ static void test_sampler_objects(int gpu) {
 
     // Uniform locations: consecutive 1-based integers (OpenGL §7.6; never 0, since Mega Man Legacy Collection skips u_flip at 0, and compact enough for Core Engine's int8_t)
     GLuint pr = h_glCreateProgram(); prog_t *p = prog_of(pr); assert(p);
-    static puni_t u[3] = {
+    static puni_t u[4] = {
         {.name = "u_flip", .type = T_FLOAT, .loc = 1, .off = {-1, -1}},
         {.name = "u_arr", .type = T_VEC4, .count = 2, .loc = 2, .off = {-1, -1}},
         {.name = "T0", .type = T_SAMP2D, .loc = 4, .off = {-1, -1}},
+        {.name = "lights[1].weights", .type = T_FLOAT, .count = 2, .loc = 5, .off = {-1, -1}},
     };
-    p->linked = 1; p->nu = 3; p->u = u; GLuint was = S.prog; S.prog = pr;
+    p->linked = 1; p->nu = 4; p->u = u; GLuint was = S.prog; S.prog = pr;
     GLint lf = h_glGetUniformLocation(pr, "u_flip"), la0 = h_glGetUniformLocation(pr, "u_arr"), la1 = h_glGetUniformLocation(pr, "u_arr[1]"), lt = h_glGetUniformLocation(pr, "T0");
     assert(lf == 1 && la0 == 2 && la1 == 3 && lt == 4 && h_glGetUniformLocation(pr, "u_flip[1]") == -1 && h_glGetUniformLocation(pr, "u_arr[2]") == -1 && h_glGetUniformLocation(pr, "none") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights") == 5 && h_glGetUniformLocation(pr, "lights[1].weights[1]") == 6);
+    assert(h_glGetUniformLocation(pr, "lights[0].weights") == -1);
     h_glUniform1i(lt, 3); assert(u[2].unit == 3);
     h_glUniform1i(0, 5); h_glUniform1i(99, 5); assert(u[2].unit == 3);
     GLint back = -1; h_glGetUniformiv(pr, lt, &back); assert(back == 3);
@@ -582,7 +585,7 @@ static void test_sampler_objects(int gpu) {
     void (*set_sampler)(GLuint, GLint, GLint) = import("glProgramUniform1i");
     set_sampler(pr, lt, 4); set_sampler(pr, -1, 5);
     assert(S.prog == was && u[2].unit == 4 && h_glGetError() == GL_NO_ERROR);
-    set_sampler(pr, lt + 1, 5); assert(u[2].unit == 4 && h_glGetError() == GL_INVALID_OPERATION);
+    set_sampler(pr, 7, 5); assert(u[2].unit == 4 && h_glGetError() == GL_INVALID_OPERATION);
     p->linked = 0; p->nu = 0; p->u = NULL; h_glDeleteProgram(pr);
 }
 

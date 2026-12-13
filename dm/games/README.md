@@ -262,6 +262,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hades](0100535012974000/README.md) | `0100535012974000` | 1.0.38233 | 9.3.0 | Supergiant Games' engine (The Forge) | Vulkan | — |
 | [Hades II](0100A00019DE0000/README.md) | `0100A00019DE0000` | 1.0.141667 (and base game) | 20.5.15 (base game: 19.3.9) | Supergiant Games' engine | NVN | — |
 | [Hand of Fate 2](01003620068EA000/README.md) | `01003620068EA000` | 1.0.5 (Mac opening verified) | 4.5.0 | Unity 2017.4.0f1 IL2CPP, FMOD | NVN | — |
+| [Hitman: Absolution](010037C022390000/README.md) | `010037C022390000` | 1.4_107768 (Mac prologue verified) | 22.2.0 | IO Interactive's Glacier 2 (Feral Interactive), FMOD | NVN | <!-- frame-rate-note --> [60 fps default](010037C022390000/README.md#frame-rate) |
 | [Hogwarts Legacy](0100F7E00C70E000/README.md) | `0100F7E00C70E000` | 1.0.5 | 17.5.4 | Unreal Engine 4.27, Wwise, Bink | NVN | [60 fps target](0100F7E00C70E000/README.md#frame-rate) |
 | [Hogwarts Legacy (Switch 2)](04009570209F8000/README.md) | `04009570209F8000` | v0 (Switch 2, Mac opening verified) | 20.5.7 (Ounce) | Unreal Engine 4.27.2, Wwise, Bink 2 | NVN2 | [60 fps target](04009570209F8000/README.md#frame-rate) |
 | [Hollow Knight](0100633007D48000/README.md) | `0100633007D48000` | 1.5.12620 | 20.5.21 | Unity 6000.0.61f1 IL2CPP, FMOD | NVN | 60 fps target, [120 fps option](0100633007D48000/README.md#frame-rate) |

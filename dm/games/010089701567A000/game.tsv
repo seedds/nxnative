@@ -1,0 +1,39 @@
+# Picross S GENESIS & Master System edition, Switch update 1.1.0.
+# Unity 2019.4.8f1 IL2CPP, FMOD, Nintendo SDK 10.4.1, NVN.
+
+# ---- Identity ----
+title_id	010089701567A000
+program_id	010089701567A000
+
+# ---- App ----
+name	Picross S GENESIS & Master System edition
+ipa	PicrossSGenesisMasterSystemEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.1.0	main=3f6e693178118a4d9996a45cdc289a7a	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.metallib
+
+# ---- Memory ----
+# Startup reached +3.30 GiB in the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S GENESIS & Master System edition shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode set by nvnDeviceSetDepthMode during boot.
+depth_mode	zero

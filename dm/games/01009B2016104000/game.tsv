@@ -1,0 +1,38 @@
+# PICROSS S7, Switch update 1.2.0.
+# Unity 2019.4.29f1 IL2CPP, FMOD, Nintendo SDK 12.3.6, NVN.
+
+# ---- Identity ----
+title_id	01009B2016104000
+program_id	01009B2016104000
+
+# ---- App ----
+name	Picross S7
+ipa	PicrossS7.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.2.0	main=528b2e6d6d8a5c448471b84d4d54836f	subsdk0=c21e6cdb086c7734345cb677057749f0	sdk=26dfae95ca29ae3c49dfd84d69f8b7fd
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S7 shaders
+
+# ---- Graphics ----
+# Match the near-zero depth mode selected at boot for pipeline prebuilds.
+depth_mode	zero

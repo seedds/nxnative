@@ -990,11 +990,12 @@ static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n);
 static void res_top(const char *why) { @autoreleasepool {
     enum { N = 24 }; id<MTLAllocation> top[N] = {nil}; uint64_t total = 0, n = 0, kind[4] = {0}, count[4] = {0};
     pthread_mutex_lock(&g_res_mu);
-    for (id<MTLAllocation> o in g_res_objects.allObjects) { uint64_t z = res_bytes(o); total += z; n++;
+    NSArray<id<MTLAllocation>> *objs = g_res_objects.allObjects;
+    pthread_mutex_unlock(&g_res_mu);
+    for (id<MTLAllocation> o in objs) { uint64_t z = res_bytes(o); total += z; n++;
         int k = [(id)o conformsToProtocol:@protocol(MTLTexture)] ? 0 : [(id)o conformsToProtocol:@protocol(MTLHeap)] ? 1 : ((id<MTLBuffer>)o).storageMode == MTLStorageModeShared ? 2 : 3;
         kind[k] += z; count[k]++;
         for (int q = 0; q < N; q++) if (!top[q] || z > res_bytes(top[q])) { for (int j = N - 1; j > q; j--) top[j] = top[j - 1]; top[q] = o; break; } }
-    pthread_mutex_unlock(&g_res_mu);
     MLOG("%s: the residency set holds %llu objects, %llu MB (Metal's recommended working set %llu MB, GPU allocated %llu MB): textures %llu, %llu MB; heaps %llu, %llu MB; shared buffers %llu, %llu MB; private buffers %llu, %llu MB; the largest:", why,
          (unsigned long long)n, (unsigned long long)(total >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20), (unsigned long long)(g_dev.currentAllocatedSize >> 20),
          (unsigned long long)count[0], (unsigned long long)(kind[0] >> 20), (unsigned long long)count[1], (unsigned long long)(kind[1] >> 20), (unsigned long long)count[2], (unsigned long long)(kind[2] >> 20), (unsigned long long)count[3], (unsigned long long)(kind[3] >> 20));
@@ -6674,6 +6675,13 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
 enum { PKG_IDLE_DS = 300, PKG_IDLE_CRIT_DS = 50, PKG_SWEEP_DS = 100 };   // deciseconds: 30 s normal/warn idle threshold, 5 s on critical pressure (> 3x 1.5 s pool-mark probe interval), 10 s periodic sweep
 static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out);
 static uint64_t geo_big_trim(uint64_t idle, unsigned *n_out);
+static dispatch_queue_t mp_census_queue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.mem_census", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    return q;
+}
+static _Atomic int g_mp_census_busy;
+static void mp_census_drain(void) { dispatch_sync(mp_census_queue(), ^{}); }
 static void mem_trim(void) {
     int lv = atomic_exchange(&g_mp_want, 0);
     int from_budget = 0;
@@ -6688,7 +6696,16 @@ static void mem_trim(void) {
     if (!lv) return;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     static uint64_t g_mp_census_ns;
-    if (!g_mp_census_ns || t0 - g_mp_census_ns >= 30000000000ull) { g_mp_census_ns = t0; res_top("[mem] memory pressure"); mem_census("[mem] memory pressure"); }
+    // Run the diagnostic census off the submit thread (res_top + mem_census take ~200 ms with ~10,000 residency objects); rate-limit to 30 s on OS pressure warnings and 5 min on periodic residency-budget trims.
+    uint64_t census_iv = from_budget ? 300000000000ull : 30000000000ull;
+    if ((!g_mp_census_ns || t0 - g_mp_census_ns >= census_iv) && !atomic_exchange_explicit(&g_mp_census_busy, 1, memory_order_acq_rel)) {
+        g_mp_census_ns = t0;
+        dispatch_async(mp_census_queue(), ^{
+            res_top("[mem] memory pressure");
+            mem_census("[mem] memory pressure");
+            atomic_store_explicit(&g_mp_census_busy, 0, memory_order_release);
+        });
+    }
     unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);
     unsigned sn = 0; uint64_t sb = spare_trim(1, &sn);   // every packaged texture's spare (NvPkg)
     movie_trim(1);   // idle direct-upload movie staging buffers
@@ -35574,7 +35591,7 @@ void mem_census(const char *why) { @autoreleasepool {
             if (k == 0 && r->t.mem) { const void *key = r->t.mem; NSHashTable *set = [by_mem objectForKey:(__bridge id)key];
                 if (!set) { set = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality]; [by_mem setObject:set forKey:(__bridge id)key]; }
                 [set addObject:(__bridge id)(__bridge void *)b];
-                if (![by_flags objectForKey:(__bridge id)key]) [by_flags setObject:@(((uint64_t)(r->t.pool && r->t.pool->magic == MAGIC('P', 'O', 'O', 'L') ? r->t.pool->flags : 0) << 32) | r->t.d.flags) forKey:(__bridge id)key]; } } }
+                if (![by_flags objectForKey:(__bridge id)key]) [by_flags setObject:@(((uint64_t)(!r->gone && r->t.pool && r->t.pool->magic == MAGIC('P', 'O', 'O', 'L') ? r->t.pool->flags : 0) << 32) | r->t.d.flags) forKey:(__bridge id)key]; } } }
     os_unfair_lock_unlock(&g_rmu);
     NSHashTable *waiting = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
     pthread_mutex_lock(&g_deferred_mu); for (NvDeferredRelease *d in g_deferred) { id<MTLTexture> b = census_base(d->object); if (b) { [waiting addObject:(__bridge id)(__bridge void *)b]; [keep addObject:b]; } } pthread_mutex_unlock(&g_deferred_mu);

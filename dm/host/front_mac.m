@@ -2351,7 +2351,23 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+static void mac_power_observe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        NSProcessInfo *pi = NSProcessInfo.processInfo;
+        LOG("front end: thermal state %d, Low Power Mode %s", (int)pi.thermalState, pi.lowPowerModeEnabled ? "on" : "off");
+        [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", (int)NSProcessInfo.processInfo.thermalState, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9);
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", NSProcessInfo.processInfo.lowPowerModeEnabled ? "on" : "off", (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9);
+        }];
+    });
+}
+
 void front_run(void (*guest)(void)) {
+    mac_power_observe();
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
         dm_lan_apply_saved_peers();

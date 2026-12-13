@@ -276,6 +276,7 @@ int main(void) { @autoreleasepool {
         os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
         g_tu_now += 100;   // 10 s later (>= 5 s critical cutoff, < 30 s normal cutoff)
         g_treg[501].used = g_tu_now - 100; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = g_tu_now - 100; }
+        defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         ev0 = g_evict_n; uint64_t tr0 = atomic_load(&g_mp_trims);
         mtl_sub_begin(); finish();
@@ -287,6 +288,7 @@ int main(void) { @autoreleasepool {
         CHECK("budget-triggered mem_trim is rate-limited by PKG_SWEEP_DS", atomic_load(&g_mp_trims) == tr1);
 
         atomic_store(&g_res_alloc_bytes, saved_res);
+        mp_census_drain();
         mtl_reg_tex(501, NULL, NULL); mtl_tex_release(&tx);
         mtl_drain(); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, 1 << 20);
     }

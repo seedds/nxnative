@@ -4,6 +4,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Gx shader packages in GDAT archives
+
+- **Symptom:** `shader … is not in the shader map` and `program has no vertex shader` at boot even though the split found GLSLC outputs in the same archive.
+- **Cause:** Gx stores whole GLSLC outputs alongside compressed shader packages and individual vertex and pixel programs. Scanning the stored bytes misses the compressed entries.
+- **Fix:** `gdat_shaders` walks the little-endian offset and length pairs. In SPK, VSB and PSB entries it reads the big-endian lengths from the compression header at byte 128 and inflates just the declared stream, excluding any trailing bytes. Each NVN control section is followed by its code, as in a YEBIS effect. Both readers validate these records with `contiguous_shaders`.
+- **Found on:** [WORLD OF FINAL FANTASY MAXIMA](../../dm/games/010072000BD32000/README.md) 1.0.1.
+
 ### Jade BPAK shader archives
 
 - **Symptom:** The shader split reports that it found no shaders in `main` or the RomFS. The game's dedicated shader archive begins with `BPAK`.

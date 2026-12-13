@@ -140,6 +140,13 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_jump_solver.py`: each form with its game's instructions, the refusals, and the driver on synthetic modules. On the newest build of every supported game (457 modules of 150 games, rewritten by the old recognizers and by the solver), 453 rewrite byte-identically and four differ only where the solver proves a halfword table the recognizers left at 65,536 pads: Animal Crossing: New Horizons 3.0.3 `main` (six tables, now 608–929 pads), Pikmin 4 1.1.1 `main` (two, 451 and 562), Tears of the Kingdom 1.4.3 `main+0x680528` (667) and PRAGMATA `main` (three, 417–2,504). Manual Samuel `main` matches the rewrite of PR #2695's own patch. Rewrite time over the corpus: 12,430 s of CPU before, 10,591 s after.
 - **Limits:** a `br` it cannot read (an indirect tail call) is taken to leave the function, and code no path, table or landing pad reaches is dead to it, as both are to the rewriter's own sites. A 32-bit compare bounds a 64-bit index only where the upper half is known to be zero.
 
+### A conditional compare guarding a jump table
+
+- **Symptom:** `jump table 46077c: the index reaches 0xffffffff` stops the rewrite.
+- **Cause:** the solver discarded the flags from `ccmp w13,#13,#2,ne`. If the comparison is skipped, the literal flags set C and clear Z, so `b.hi` always skips the table. Only a comparison with an unsigned result at or below 13 can reach the load.
+- **Fix:** track both the immediate comparison and the fallback flags. For `b.hi` and `b.ls`, refine the index only on the edge the fallback cannot take. The other edge keeps the full incoming range.
+- **Found on:** [WORLD OF FINAL FANTASY MAXIMA](../../dm/games/010072000BD32000/README.md) 1.0.1.
+
 ### A guard on a wrapping 32-bit jump-table index
 
 - **Symptom:** `jump table 2c0a220: the index reaches 0xffffffffffffffff` stops the rewrite.

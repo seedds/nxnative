@@ -2695,6 +2695,10 @@ def tfxo_shaders(d, label):
     """YEBIS (Silicon Studio's post-effect library: bloom, glare, depth of field, SSAO …) keeps its compiled effects in one '.tfxo file' (Pokémon Sword 1.3.2: a 39.5 MB zlib stream in main,
     3,155 shaders, see tfxo_streams): a text header (the file length, the shader count, 'hlsl', 'TexUtil_NVN_NX', the technique list 'tech_…,vs_…,ps_…'), then the shaders, each a control section
     (its own length at +0x20: 0x850 on SDK 7) directly followed by its code area (control +0x704 bytes). The effect sets each stage as a program of its own (separable_pairs)"""
+    return contiguous_shaders(d, label, 'TFXO')
+
+def contiguous_shaders(d, label, tag):
+    """NVN control sections immediately followed by their code areas."""
     out = []
     for m in re.finditer(re.escape(CTL_MAGIC), d):
         a = m.start()
@@ -2706,7 +2710,7 @@ def tfxo_shaders(d, label):
         if not st: red(f'{label}: the control section at {a:#x} is not followed by a code area')
         why = check(label, st, ctl, code)
         if why: red(f'{label}: shader at {a:#x}: {why}')
-        out.append((f'{label}#TFXO@{a:#x}', st, ctl, code))
+        out.append((f'{label}#{tag}@{a:#x}', st, ctl, code))
     return out
 
 def tfxo_streams(d, label):
@@ -5712,13 +5716,38 @@ PAK2 = b'PAK2\x01\0\x01\0'
 PAK2_ENTRY = struct.Struct('<Q4IQ')
 PAK2_SHADER_MAX = 16 << 20
 
-def pak2_inflate(d, start, size, decoded, label):
+def inflate_exact(d, start, size, decoded, label):
     stream = zlib.decompressobj()
     try: body = stream.decompress(d[start:start + size], decoded + 1)
     except zlib.error as e: red(f'{label}: invalid zlib stream ({e})')
     if len(body) != decoded or not stream.eof or stream.unused_data:
         red(f'{label}: zlib stream does not match its stored and decoded lengths')
     return body
+
+def gdat_shaders(d, label):
+    """GxArchivedFile: little-endian offset/size pairs. Shader packages (spk) and
+    individual vertex/pixel binaries (vsb/psb) wrap NVN records in a big-endian
+    ZLIB envelope. The same archive also stores whole GLSLC outputs."""
+    count = struct.unpack_from('<I', d, 4)[0]
+    end = 8 + count * 8
+    if end > len(d): red(f'{label}: truncated GDAT index')
+    found = []
+    for i in range(count):
+        off, size = struct.unpack_from('<II', d, 8 + 8 * i)
+        where = f'{label}#GDAT@{off:#x}'
+        if off < end or off + size > len(d): red(f'{where}: invalid GDAT entry range')
+        end = off + size
+        if size < 4: continue
+        magic = d[off:off + 4]
+        if magic == GLSLC_MAGIC:
+            found.extend(glslc_shaders(d[off:end], where))
+        elif magic in (b'\0kps', b'\0bsv', b'\0bsp'):
+            if size < 144 or d[off + 128:off + 132] != b'BILZ': red(f'{where}: missing shader compression header')
+            decoded, stored = struct.unpack_from('>II', d, off + 132)
+            if stored > size - 144 or decoded > 128 << 20: red(f'{where}: invalid shader package size')
+            body = inflate_exact(d, off + 144, stored, decoded, where)
+            found.extend(contiguous_shaders(body, where, 'RAW'))
+    return found
 
 def pak2_resource_head(d, offset, size, compressed, label):
     end = offset + size
@@ -5758,8 +5787,8 @@ def pak2_shaders(d, label):
             red(f'{where}: RSC0 payload does not fit its entry')
         if max(stored, decoded, decoded_body) > PAK2_SHADER_MAX:
             red(f'{where}: shader resource exceeds {PAK2_SHADER_MAX:#x} bytes')
-        resource = pak2_inflate(d, off, stored, decoded, where) if mode else d[off:off + stored]
-        body = pak2_inflate(resource, 0x20, stored_body, decoded_body, where) if compressed_body else resource[0x20:]
+        resource = inflate_exact(d, off, stored, decoded, where) if mode else d[off:off + stored]
+        body = inflate_exact(resource, 0x20, stored_body, decoded_body, where) if compressed_body else resource[0x20:]
         if body[:4] != GLSLC_MAGIC: continue
         if len(body) < 0x48 or glslc_layout(body, 0)[0] != len(body):
             red(f'{where}: GLSLC output does not fill the RSC0 payload')
@@ -7192,6 +7221,11 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == FZLC:   # REDengine 3's static shader cache (fzlc_shaders)
         found += fzlc_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == b'GDAT' and len(head) >= 12 and struct.unpack_from('<I', head, 8)[0] == 8 + 8 * struct.unpack_from('<I', head, 4)[0]:
+        from romfs import mmap
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            found = gdat_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] == PAK2 and head[12:16] == bytes(4):   # Super Evil Megacorp PAK2 v1.1 (magic, version 1.1, zero count high word); skips unrelated PAK2 containers such as Cathode's .pak/.pak_switch
         from romfs import mmap

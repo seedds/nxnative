@@ -1235,6 +1235,14 @@ class Function:
 
     def flag_edge(self, st, cond, taken):
         kind, v, imm, w, n = st.flags
+        if kind == 'ccmp':
+            # When the compare is skipped, NZCV is literal. Only the edge that
+            # literal cannot take proves the comparison. HI means C && !Z.
+            imm, nzcv = imm
+            if cond not in ('hi', 'ls'): return True
+            fallback_hi = (nzcv & 0b0110) == 0b0010
+            fallback_taken = fallback_hi if cond == 'hi' else not fallback_hi
+            if taken == fallback_taken: return True
         if kind == 'tst':
             if cond not in ('eq', 'ne'): return True
             zero = (cond == 'eq') == taken
@@ -1361,6 +1369,11 @@ class Function:
             if sets: st.flags = None
             return
         dst = _reg(p, ops[0])
+        if m == 'ccmp':
+            st.flags = None
+            if dst not in (None, 'zr') and len(ops) == 3 and ops[1].type == ops[2].type == ARM64_OP_IMM:
+                st.flags = ('ccmp', self.val(st, dst), (ops[1].imm, ops[2].imm), dst[1], dst[0])
+            return
         if m in ('cmp', 'cmn', 'tst', 'subs', 'adds', 'ands'):
             if m in ('subs', 'adds', 'ands') and self._reads_sp(st, p): self._escape(st, k)
             flags = None

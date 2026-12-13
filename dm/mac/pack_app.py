@@ -161,6 +161,9 @@ def info_plist(a, minos, icon):
          # the launcher's commands for a front end (launcher.c; docs/frontends.md): an app without the key starts the game whatever it is given, so a front end asks only an app that lists one
          'DMLauncherCommands': ['update-prewarm']}
     if icon: p['CFBundleIconFile'] = 'AppIcon'
+    fixups = Path(a.patched) / 'main.fixups.tsv'
+    if fixups.is_file() and (bid := re.search(r'^# BUILD_ID\s+(\w+)', fixups.read_text(errors='replace'), re.M)):
+        p['DMBuildID'] = bid.group(1)   # the main module's build ID, as a game framework's Info.plist carries it (build_framework.sh)
     if getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
         p['DMPrewarmUploadURL'] = a.prewarm_upload_url
     if a.settings:

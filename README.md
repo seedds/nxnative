@@ -37,6 +37,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md) — opening and Iwatodai Station tested with the Mac development build
+- [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md) — opening tested with the Mac development build
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md) — opening and Lumiose Station tested
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md) — opening and bedroom tested with the Mac development build

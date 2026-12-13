@@ -6,6 +6,7 @@
 // (dm_thread_native_wait). Guest structures are copied field by field: Horizon's AddrInfo puts addr before canonname; SDK 4's plain addrinfo puts canonname first
 // (Mario Kart 8 Deluxe 3.0.5's DNSSerializer at sdk+0xafa94); hostent is {name, aliases, s32 family, s32 length, addresses}.
 #include "hle.h"
+#include "online.h"
 #include "hle_net.h"
 #include "net_socket.h"
 #include <arpa/inet.h>
@@ -111,6 +112,8 @@ static void res_cancel_job(void *context) {   // on the queue
 
 // The IPv4 addresses (network order) of a host name. 0, a Linux errno number, or RES_NO_ADDRESS
 static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
+    char routed[NI_MAXHOST];
+    name = dm_online_route(name, routed, sizeof routed);
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
     if (!dm_net_online_enabled()) return NX_ENETDOWN;
@@ -136,13 +139,13 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
 }
 
 uint32_t dm_net_request_cancel_handle(void) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
+    if (!dm_net_servers()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
     uint64_t id = atomic_load(&g_res_next_id);
     while (id <= UINT32_MAX) if (atomic_compare_exchange_weak(&g_res_next_id, &id, id + 1)) return (uint32_t)id;
     dm_sk_set_errno(NX_EAGAIN); return 0;   // 2^32 - 1 handles in one process
 }
 int dm_net_cancel(uint32_t id) {
-    if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
+    if (!dm_net_servers()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
     dispatch_queue_t queue = res_queue();
     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
@@ -217,10 +220,11 @@ int dm_net_getaddrinfo(const char *host, const char *service, const void *hints,
         struct in_addr literal;
         if (inet_pton(AF_INET, host, &literal) == 1) addresses[0] = literal.s_addr;
         else if (in.flags & NX_AI_NUMERICHOST) return NX_EAI_NONAME;
-        else if (!dm_net_online_enabled()) return NX_EAI_FAIL;
+        else if (!dm_net_servers()) return NX_EAI_FAIL;
         else {
             int error = res_lookup(host, 0, addresses, &count);
             if (error == RES_NO_ADDRESS) return NX_EAI_NONAME;
+            if (error == NX_ENETDOWN) return NX_EAI_FAIL;
             if (error == NX_ETIMEDOUT || error == NX_EAGAIN) return NX_EAI_AGAIN;
             if (error == NX_ENOMEM) return NX_EAI_MEMORY;
             if (error) { dm_sk_set_errno(error); return NX_EAI_SYSTEM; }

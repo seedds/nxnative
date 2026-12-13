@@ -8,8 +8,10 @@
 // numbers differently (SO_NOSIGPIPE is 0x800 on Horizon, 0x1022 here). Guest structures are always copied field by field, never cast to Darwin's.
 // Name resolution (hle_net_resolve.c), TLS (hle_ssl_apple.m, via dm_net_dup_native and dm_net_close_generation), LDN (hle_ldn.c) and the online services live in their own files.
 #include "hle.h"
+#include "online.h"
 #include "hle_net.h"
 #include "net_socket.h"
+#include "net_vlan.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +23,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
@@ -78,7 +81,9 @@ static void net_read_mode(void) {
     const char *s = getenv("DM_NETWORK");
     if (s && !strcmp(s, "lan")) g_net_mode = DM_NET_LAN;
     else if (s && !strcmp(s, "online")) g_net_mode = DM_NET_ONLINE;
+    else if (s && !strcmp(s, "vlan") && !dm_vlan_config(NULL, NULL)) g_net_mode = DM_NET_VLAN;
     else g_net_mode = DM_NET_OFF;
+    if (s && !strcmp(s, "vlan") && g_net_mode != DM_NET_VLAN) fprintf(stderr, "[dm] DM_NETWORK=vlan needs DM_VLAN_IP and DM_VLAN_RELAY: network off\n");
     if (g_net_mode == DM_NET_LAN) {
         const dm_lan_hooks_t *h = net_lan_hooks();
         if (h && h->start) h->start();
@@ -91,6 +96,7 @@ dm_net_mode_t dm_net_mode(void) {
     return g_net_mode;
 }
 int dm_net_enabled(void) { return dm_net_mode() != DM_NET_OFF; }
+int dm_net_room_gone(void) { return dm_net_vlan() && dm_vlan_config(NULL, NULL); }
 
 // Never call net_error while holding a host mutex: dm_sk_set_errno writes guest *__errno_location().
 static int net_error(int e) { dm_sk_set_errno(e); return -1; }
@@ -332,6 +338,176 @@ static void net_addr_out(void *p, unsigned *n, const struct sockaddr_in *in) {
     unsigned count = *n < sizeof a ? *n : (unsigned)sizeof a; memcpy(p, &a, count); *n = sizeof a;
 }
 
+static void net_vlan_out(void *addr, unsigned *len, uint32_t address, uint16_t port) {
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = address};
+    net_addr_out(addr, len, &a);
+}
+// What a room socket exchanged with each player: datagrams each way and when the last one came. A peer the game still sends to but has not heard for NET_QUIET_MS is
+// logged once (and again when it is heard), and Close logs the totals, so a session that ended shows whether the game had stopped hearing the other side
+#ifndef NET_QUIET_MS
+#define NET_QUIET_MS 3000
+#endif
+enum { NET_PEERS = 8 };
+typedef struct { uint32_t address; int quiet; uint64_t in, out, heard_ms; } net_peer;
+static net_peer g_peers[NET_SLOTS][NET_PEERS];
+static net_peer *net_peer_of(int slot, uint32_t address) {   // under g_net_lock
+    net_peer *p = g_peers[slot];
+    for (int i = 0; i < NET_PEERS; i++) if (p[i].address == address) return &p[i];
+    for (int i = 0; i < NET_PEERS; i++) if (!p[i].address) { p[i] = (net_peer){.address = address}; return &p[i]; }
+    return NULL;
+}
+static void net_ip_text(uint32_t address, char out[16]) {
+    uint32_t h = ntohl(address);
+    snprintf(out, 16, "%u.%u.%u.%u", h >> 24, h >> 16 & 255, h >> 8 & 255, h & 255);
+}
+static void net_peer_count(const net_ref *r, uint32_t address, int heard) {
+    if (dm_vlan_broadcast(address)) return;
+    uint64_t now = net_ms(), silent = 0, in = 0, out = 0;
+    int told = 0;
+    net_slot *s = net_lock_slot(r);
+    if (!s) return;
+    net_peer *p = net_peer_of(r->slot, address);
+    if (p && heard) {
+        if (p->quiet) { told = 2; silent = now - p->heard_ms; }
+        p->in++; p->heard_ms = now; p->quiet = 0;
+    } else if (p) {
+        p->out++;
+        if (p->in && !p->quiet && now - p->heard_ms > NET_QUIET_MS) { p->quiet = 1; told = 1; silent = now - p->heard_ms; }
+    }
+    if (p) { in = p->in; out = p->out; }
+    pthread_mutex_unlock(&g_net_lock);
+    if (!told) return;
+    char ip[16]; net_ip_text(address, ip);
+    if (told == 1) LOG("net: socket %d has heard nothing from %s for %.1f s while sending to it (%llu in, %llu out)", DM_NET_FD_BASE + r->slot, ip,
+                       silent / 1000.0, (unsigned long long)in, (unsigned long long)out);
+    else LOG("net: socket %d hears %s again after %.1f s", DM_NET_FD_BASE + r->slot, ip, silent / 1000.0);
+}
+static void net_peers_take(int slot, net_peer out[NET_PEERS]) {   // under g_net_lock
+    memcpy(out, g_peers[slot], sizeof g_peers[slot]);
+    memset(g_peers[slot], 0, sizeof g_peers[slot]);
+}
+static void net_peers_closed(int guest, const net_peer p[NET_PEERS]) {
+    char line[640] = ""; uint64_t now = net_ms();
+    for (int i = 0; i < NET_PEERS; i++) if (p[i].address) {
+        char ip[16], heard[32] = "never", one[96];
+        net_ip_text(p[i].address, ip);
+        if (p[i].in) snprintf(heard, sizeof heard, "%.1f s before", (now - p[i].heard_ms) / 1000.0);
+        snprintf(one, sizeof one, "%s%s %llu in, %llu out, last heard %s", *line ? "; " : "", ip, (unsigned long long)p[i].in,
+                 (unsigned long long)p[i].out, heard);
+        strlcat(line, one, sizeof line);
+    }
+    if (*line) LOG("net: socket %d closed: %s", guest, line);
+}
+static int net_vlan_bind(const net_ref *r, const struct sockaddr_in *a) {
+    uint32_t self;
+    if (dm_vlan_config(&self, NULL)) return ENETDOWN;
+    if (a->sin_addr.s_addr && a->sin_addr.s_addr != self && !net_loopback(a->sin_addr.s_addr)) return EADDRNOTAVAIL;
+    return dm_vlan_bind(r->fd, a->sin_port) < 0 ? errno : 0;
+}
+static int net_vlan_connect(const net_ref *r, const struct sockaddr_in *a) {
+    if (!dm_vlan_member(a->sin_addr.s_addr)) return ENETUNREACH;
+    if (r->type == 2) {
+        net_slot *s = net_lock_slot(r);
+        if (!s) return EBADF;
+        s->connection = NET_BROADCAST_PEER; s->conn_addr = a->sin_addr.s_addr; s->conn_port = a->sin_port;
+        pthread_mutex_unlock(&g_net_lock);
+        return 0;
+    }
+    int err = dm_vlan_connect(r->fd, a->sin_addr.s_addr, a->sin_port) < 0 ? errno : 0;
+    if (err == EINPROGRESS && !r->nonblock) {
+        int w = net_wait(r, POLLOUT, r->send_ms, net_ms());
+        if (w) return -w;
+        socklen_t n = sizeof err;
+        if (getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &err, &n) < 0) err = errno;
+    }
+    if (!err || err == EINPROGRESS) {
+        net_slot *s = net_lock_slot(r);
+        if (!s) return EBADF;
+        s->connection = NET_NATIVE_PEER; s->conn_addr = a->sin_addr.s_addr; s->conn_port = a->sin_port;
+        pthread_mutex_unlock(&g_net_lock);
+    }
+    return err;
+}
+static int net_vlan_accept(const net_ref *r, void *addr, unsigned *len) {
+    uint64_t start = net_ms();
+    for (;;) {
+        int fd = accept(r->fd, NULL, NULL), err = errno;
+        if (fd >= 0) {
+            uint32_t from = 0; uint16_t port = 0;
+            if (dm_vlan_accepted(fd, &from, &port) < 0) { close(fd); continue; }
+            net_slot child = {.type = 1, .nonblock = r->nonblock, .peer = -1, .ttl = 64, .connection = NET_NATIVE_PEER,
+                .conn_addr = from, .conn_port = port};
+            int result = net_register_slot(fd, child);
+            if (result >= 0) net_vlan_out(addr, len, from, port);
+            return result;
+        }
+        if (err != EAGAIN || r->nonblock) return net_error(net_errno(err));
+        int w = net_wait(r, POLLIN, r->recv_ms, start);
+        if (w) return net_error(w);
+    }
+}
+static int net_vlan_name(const net_ref *r, void *addr, unsigned *len, int peer) {
+    if (peer) {
+        net_slot *s = net_lock_slot(r);
+        if (!s) return -1;
+        net_connection c = s->connection; uint32_t a = s->conn_addr; uint16_t p = s->conn_port;
+        pthread_mutex_unlock(&g_net_lock);
+        if (c == NET_UNCONNECTED) return net_error(107);   // ENOTCONN
+        net_vlan_out(addr, len, a, p);
+        return 0;
+    }
+    struct sockaddr_in a = {0}; socklen_t n = sizeof a;
+    if (getsockname(r->fd, (struct sockaddr *)&a, &n) < 0) return net_error(net_errno(errno));
+    uint32_t self = 0;
+    (void)dm_vlan_config(&self, NULL);
+    net_vlan_out(addr, len, a.sin_port ? self : 0, a.sin_port);
+    return 0;
+}
+static long net_vlan_send(const net_ref *r, const void *buf, unsigned long len, int hostflags, int dontwait, const struct sockaddr_in *to) {
+    uint32_t address; uint16_t port;
+    if (to) { address = to->sin_addr.s_addr; port = to->sin_port; }
+    else {
+        net_slot *s = net_lock_slot(r);
+        if (!s) return -1;
+        net_connection c = s->connection; address = s->conn_addr; port = s->conn_port;
+        pthread_mutex_unlock(&g_net_lock);
+        if (c == NET_UNCONNECTED) return net_error(89);   // EDESTADDRREQ
+    }
+    if (!dm_vlan_member(address)) return net_error(101);   // ENETUNREACH
+    uint64_t start = net_ms();
+    for (;;) {
+        ssize_t sent = dm_vlan_sendto(r->fd, buf, len, hostflags, address, port); int err = errno;
+        if (sent >= 0) { net_peer_count(r, address, 0); return (long)sent; }
+        if (err != EAGAIN || r->nonblock || dontwait) return net_error(net_errno(err));
+        int w = net_wait(r, POLLOUT, r->send_ms, start);
+        if (w) return net_error(w);
+    }
+}
+static long net_vlan_recv(const net_ref *r, void *buf, unsigned long len, int hostflags, int dontwait, void *addr, unsigned *addrlen) {
+    uint64_t start = net_ms();
+    net_slot *s = net_lock_slot(r);
+    if (!s) return -1;
+    net_connection c = s->connection; uint32_t want = s->conn_addr; uint16_t want_port = s->conn_port;
+    pthread_mutex_unlock(&g_net_lock);
+    for (;;) {
+        dm_guest_write_prepare(buf, len);
+        uint32_t from = 0; uint16_t port = 0;
+        ssize_t got = dm_vlan_recvfrom(r->fd, buf, len, hostflags | MSG_DONTWAIT, &from, &port); int err = errno;
+        if (got >= 0) {
+            if (c != NET_UNCONNECTED && !dm_vlan_broadcast(want) && (from != want || port != want_port)) {
+                if (hostflags & MSG_PEEK) (void)dm_vlan_recvfrom(r->fd, NULL, 0, MSG_DONTWAIT, &from, &port);
+                continue;
+            }
+            if (addr) net_vlan_out(addr, addrlen, from, port);
+            if (!(hostflags & MSG_PEEK)) net_peer_count(r, from, 1);
+            return (long)got;
+        }
+        if (err != EAGAIN || r->nonblock || dontwait) return net_error(net_errno(err));
+        int w = net_wait(r, POLLIN, r->recv_ms, start);
+        if (w) return net_error(w);
+    }
+}
+
 int dm_net_socket(int family, int type, int protocol) {
     if (family != 2) return net_error(97);
     unsigned flags = (unsigned)type & ~0xfu; int base = type & 0xf;
@@ -347,7 +523,9 @@ int dm_net_close(int guest) {
     dm_host_mutex_lock(&g_net_lock);
     if (!g_net[slot].used) { pthread_mutex_unlock(&g_net_lock); return net_error(9); }
     int fd = g_net[slot].native, peer = g_net[slot].peer; g_net[slot].used = 0;
+    net_peer peers[NET_PEERS]; net_peers_take(slot, peers);
     pthread_mutex_unlock(&g_net_lock);
+    net_peers_closed(guest, peers);
     if (peer >= 0) close(peer);   // an event descriptor's write end
     // shutdown reaches the socket under every duplicate: a TCP waiter on another thread wakes now rather than at its next slice
     shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
@@ -370,6 +548,7 @@ int dm_net_close_generation(int guest, uint64_t generation) {
         return -1;
     }
     int fd = g_net[slot].native; g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
+    net_peer peers[NET_PEERS]; net_peers_take(slot, peers);
     pthread_mutex_unlock(&g_net_lock);
     shutdown(fd, SHUT_RDWR);
     return close(fd) < 0 ? -1 : 0;
@@ -377,6 +556,10 @@ int dm_net_close_generation(int guest, uint64_t generation) {
 int dm_net_bind(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (dm_net_vlan()) {
+        int err = net_vlan_bind(&r, &a); close(r.fd);
+        return err ? net_error(net_errno(err)) : 0;
+    }
     if (!dm_net_lan_isolated()) {
         int result = bind(r.fd, (struct sockaddr *)&a, sizeof a), err = errno; close(r.fd);
         return net_host_result(result, err);
@@ -445,6 +628,11 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
 int dm_net_connect(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (dm_net_vlan()) {
+        int err = net_vlan_connect(&r, &a); close(r.fd);
+        if (err < 0) return net_error(-err);
+        return err ? net_error(net_errno(err)) : 0;
+    }
     if (!dm_net_lan_isolated()) {
         uint64_t start = net_ms(); int result = connect(r.fd, (struct sockaddr *)&a, sizeof a), err = errno;
         if (result < 0 && err == EINPROGRESS && !r.nonblock) {   // a blocking connect: wait for the handshake, then report its own result
@@ -521,6 +709,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
     if (addr && !len) return net_error(14);
     net_ref r; if (net_borrow(guest, &r)) return -1;
     uint64_t start = net_ms();
+    if (dm_net_vlan()) { int result = net_vlan_accept(&r, addr, len); close(r.fd); return result; }
     if (!dm_net_lan_isolated()) {
         int fd; struct sockaddr_in a = {0};
         for (;;) {
@@ -564,6 +753,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
 int dm_net_name(int guest, void *addr, unsigned *len, int peer) {
     if (!addr || !len) return net_error(14);
     net_ref r; if (net_borrow(guest, &r)) return -1;
+    if (dm_net_vlan()) { int result = net_vlan_name(&r, addr, len, peer); close(r.fd); return result; }
     if (!dm_net_lan_isolated()) {
         struct sockaddr_in a = {0}; socklen_t n = sizeof a;
         int result = peer ? getpeername(r.fd, (struct sockaddr *)&a, &n) : getsockname(r.fd, (struct sockaddr *)&a, &n), err = errno; close(r.fd);
@@ -669,6 +859,9 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
     int hostflags = net_message_flags(flags, 0); if (hostflags < 0) return -1;
     net_ref r; if (net_borrow(guest, &r)) return -1;
     uint64_t start = net_ms(); long result = -1; size_t total = 0; struct sockaddr_in a = {0};
+    if (dm_net_vlan() && r.type == 2) {
+        result = net_vlan_recv(&r, buf, len, hostflags, !!(flags & NX_MSG_DONTWAIT), addr, addrlen); close(r.fd); return result;
+    }
     if (!dm_net_lan_isolated()) {
         int have_addr = 0;
         for (;;) {
@@ -800,6 +993,9 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     net_ref r; if (net_borrow(guest, &r)) return -1;
     if (r.type == 2 && len > NET_UDP_MAX) { close(r.fd); return net_error(90); }   // EMSGSIZE
     uint64_t start = net_ms();
+    if (dm_net_vlan() && r.type == 2) {
+        long result = net_vlan_send(&r, buf, len, hostflags, !!(flags & NX_MSG_DONTWAIT), addr ? &a : NULL); close(r.fd); return result;
+    }
     if (!dm_net_lan_isolated()) {
         long result;
         for (;;) {
@@ -1144,6 +1340,7 @@ int dm_net_ipconfig(uint32_t *address, uint32_t *mask) {
     if (address) *address = 0;
     if (mask) *mask = 0;
     if (!dm_net_enabled()) return -1;
+    if (dm_net_vlan()) return dm_vlan_config(address, mask);
     if (dm_net_lan_isolated()) {
         const dm_lan_hooks_t *h = net_lan_hooks();
         if (h && h->wifi_ipconfig && !h->wifi_ipconfig(address, mask)) return 0;

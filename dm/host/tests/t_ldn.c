@@ -1,4 +1,4 @@
-// nn::ldn over DM_NETWORK=lan (hle_ldn.c): offline cut verification, ldn_mitm wire codec / malformed-input bounds,
+// nn::ldn over DM_NETWORK=lan (hle_ldn.c): the wireless-off answers outside a room (ldn, nifm, settings), ldn_mitm wire codec / malformed-input bounds,
 // and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
 // SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
 #include "../hle_ldn.c"
@@ -16,7 +16,9 @@ void dm_thread_native_wait(int entering) {
     if (entering) atomic_fetch_add(&g_wait_depth, 1);
     else atomic_fetch_sub(&g_wait_depth, 1);
 }
+static int g_room_gone;
 dm_net_mode_t dm_net_mode(void) { return g_test_mode; }
+int dm_net_room_gone(void) { return g_test_mode == DM_NET_VLAN && g_room_gone; }
 int dm_net_enabled(void) { return g_test_mode != DM_NET_OFF; }
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask) {
     if (g_test_mode == DM_NET_OFF) { g_unexpected++; return -1; }
@@ -131,7 +133,10 @@ static void check_offline_hooks(void) {
         "_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) (void)hook(names[i]);
+    unsigned (*wireless_on)(void) = (unsigned (*)(void))hook("_ZN2nn4nifm30IsWirelessCommunicationEnabledEv");
+    unsigned (*wlan_on)(void) = (unsigned (*)(void))hook("_ZN2nn8settings6system20IsWirelessLanEnabledEv");
 
+    CHECK(LDN_RES_WIRELESS_OFF == 0x2ecbu, "wireless off is module 203, description 23");
     const dm_net_mode_t non_lan[] = {DM_NET_OFF, DM_NET_ONLINE};
     for (size_t i = 0; i < 2; i++) {
         g_test_mode = non_lan[i];
@@ -140,20 +145,46 @@ static void check_offline_hooks(void) {
         ldn_netinfo ni;
         ldn_netcfg cfg = {0};
         ldn_seccfg sec = {0};
-        ldn_secprm sp = {0};
-        ldn_usercfg u = {0};
-        CHECK(h_ldn_Init() == RES_FAIL, "Initialize fails outside DM_NETWORK=lan");
-        CHECK(h_ldn_State() == 0, "GetState is 0 outside DM_NETWORK=lan");
-        CHECK(h_ldn_OpenAp() == RES_FAIL && h_ldn_OpenSta() == RES_FAIL, "OpenAp/OpenSta fail outside DM_NETWORK=lan");
-        CHECK(h_ldn_Scan(&ni, &count, 1, NULL, 0) == RES_FAIL && count == 0, "Scan fails and zeros count outside DM_NETWORK=lan");
-        CHECK(h_ldn_ConnectP(&cfg, &sec, &sp, &u, 1, 0) == RES_FAIL, "ConnectPrivate fails outside DM_NETWORK=lan");
-        CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
-        CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
-        CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
-        CHECK(h_ldn_WirelessControllerRestriction(0) == RES_FAIL, "SetWirelessControllerRestriction fails outside DM_NETWORK=lan");
+        ldn_usercfg user = {0};
+        ldn_secprm prm = {0};
+        uint8_t adv[4] = {0};
+        CHECK(h_ldn_Init() == LDN_RES_WIRELESS_OFF, "Initialize answers wireless off outside a room");
+        CHECK(h_ldn_State() == 0, "GetState stays None outside a room");
+        CHECK(h_ldn_OpenAp() == LDN_RES_WIRELESS_OFF && h_ldn_OpenSta() == LDN_RES_WIRELESS_OFF, "OpenAccessPoint and OpenStation answer wireless off");
+        CHECK(h_ldn_CloseAp() == LDN_RES_WIRELESS_OFF && h_ldn_CloseSta() == LDN_RES_WIRELESS_OFF, "CloseAccessPoint and CloseStation answer wireless off");
+        CHECK(h_ldn_Scan(&ni, &count, 1, NULL, 0) == LDN_RES_WIRELESS_OFF && count == 0, "Scan answers wireless off and finds nothing");
+        count = 7;
+        CHECK(h_ldn_ScanP(&ni, &count, 1, NULL, 0) == LDN_RES_WIRELESS_OFF && count == 0, "ScanPrivate answers wireless off and finds nothing");
+        CHECK(h_ldn_Create(&cfg, &sec, &user) == LDN_RES_WIRELESS_OFF && h_ldn_CreateP(&cfg, &sec, &prm, &user, 0, NULL) == LDN_RES_WIRELESS_OFF,
+              "CreateNetwork and CreateNetworkPrivate answer wireless off");
+        CHECK(h_ldn_Connect(&ni, &sec, &user, 1, 0) == LDN_RES_WIRELESS_OFF && h_ldn_ConnectP(&cfg, &sec, &prm, &user, 1, 0) == LDN_RES_WIRELESS_OFF,
+              "Connect and ConnectPrivate answer wireless off");
+        CHECK(h_ldn_Disc() == LDN_RES_WIRELESS_OFF && h_ldn_Destroy() == LDN_RES_WIRELESS_OFF, "Disconnect and DestroyNetwork answer wireless off");
+        CHECK(h_ldn_Ip(&ip, &mask) == LDN_RES_WIRELESS_OFF && ip == 0 && mask == 0, "GetIpv4Address answers wireless off and zeros outputs");
+        CHECK(h_ldn_NetInfo(&ni) == LDN_RES_WIRELESS_OFF && h_ldn_NetInfoUpd(&ni, NULL, 0) == LDN_RES_WIRELESS_OFF, "GetNetworkInfo answers wireless off");
+        CHECK(h_ldn_SecPrm(&prm) == LDN_RES_WIRELESS_OFF && h_ldn_NetCfg(&cfg) == LDN_RES_WIRELESS_OFF, "GetSecurityParameter and GetNetworkConfig answer wireless off");
+        CHECK(h_ldn_Adv(adv, sizeof adv) == LDN_RES_WIRELESS_OFF && h_ldn_Policy(0) == LDN_RES_WIRELESS_OFF, "SetAdvertiseData and SetStationAcceptPolicy answer wireless off");
+        CHECK(h_ldn_Filter(0) == LDN_RES_WIRELESS_OFF && h_ldn_ClearFilter() == LDN_RES_WIRELESS_OFF && h_ldn_Reject(0) == LDN_RES_WIRELESS_OFF,
+              "accept filter calls and Reject answer wireless off");
+        CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside a room");
+        CHECK(h_ldn_WirelessControllerRestriction(0) == LDN_RES_WIRELESS_OFF, "SetWirelessControllerRestriction answers wireless off");
+        CHECK(wireless_on && wireless_on() == 0 && wlan_on && wlan_on() == 0, "nifm and settings report wireless off outside a room");
         h_ldn_Fini();
+        CHECK(h_ldn_State() == 0, "GetState stays None after Finalize");
     }
     CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");
+    const dm_net_mode_t rooms[] = {DM_NET_LAN, DM_NET_VLAN};
+    for (size_t i = 0; i < 2; i++) {
+        g_test_mode = rooms[i];
+        CHECK(wireless_on && wireless_on() == 1 && wlan_on && wlan_on() == 1, "nifm and settings report wireless on in a room");
+        CHECK(h_ldn_ConnectP(NULL, NULL, NULL, NULL, 1, 0) == LDN_RES_INVALID_ARG, "ConnectPrivate runs in a room (it checks its arguments)");
+    }
+    g_test_mode = DM_NET_VLAN;
+    g_room_gone = 1;
+    CHECK(h_ldn_Init() == LDN_RES_WIRELESS_OFF && h_ldn_State() == 0, "after the room is left while the game runs, Initialize answers wireless off");
+    CHECK(wireless_on && wireless_on() == 0 && wlan_on && wlan_on() == 0, "and nifm and settings report wireless off");
+    g_room_gone = 0;
+    CHECK(wireless_on && wireless_on() == 1, "a room again turns wireless on");
     g_test_mode = DM_NET_LAN;
 }
 
@@ -379,6 +410,15 @@ static void check_loopback_room(void) {
     CHECK(wait_for_nodes(&ap, 1), "AP drops to 1 node after Station 1 disconnects");
     CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_upd[1].state_change == LDN_CHANGE_DISCONNECT,
           "AP NodeLatestUpdate marks node 1 disconnected");
+
+    // Station 1 leaves on its own before its process ends (dm_ldn_leave, after the GPU was lost) -> the AP sees it go as for Disconnect
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK && ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && wait_for_nodes(&ap, 2),
+          "Station 1 joins again");
+    int signals = atomic_load(&g_sta1_signals);
+    ldn_leave(&sta1, "test");
+    CHECK(ldn_get_state(&sta1) == LDN_NONE && wait_for_nodes(&ap, 1), "a station that leaves on its own drops the AP to 1 node");
+    CHECK(atomic_load(&g_sta1_signals) > signals, "and its game hears the state change");
+    CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK, "Station 1 opens its station again after leaving");
 
     CHECK(atomic_load(&g_ap_signals) > 0 && atomic_load(&g_sta1_signals) > 0 && atomic_load(&g_sta2_signals) > 0,
           "state change events fired for AP and both stations");

@@ -1,6 +1,7 @@
 // Offline service takeovers are looked up by their SDK names in the real swforce registrations. A missing or misspelled name would let the SDK call its own service client.
 #define DM_LOG_IMPL
 #include "../hle_offline.c"
+uint64_t dm_account_identity(void) { return 0; }
 #include <mach-o/getsect.h>
 #include <stdarg.h>
 

@@ -328,5 +328,19 @@ int main(int argc, char **argv) {
         assert(front_user_default_index(all_open, 2, 1) == 2 && front_user_default_index(all_open, 2, 0) == 0);
     }
     puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
+    // In a room user 1 is the player: DM_ROOM_NICK names them, DM_ROOM_PICTURE is their profile image; other users and bad files keep the plain ones.
+    {
+        char tmpl[] = "/tmp/t_account_room.XXXXXX"; int fd = mkstemp(tmpl); assert(fd >= 0);
+        const uint8_t jpeg[] = {0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9};
+        assert(write(fd, jpeg, sizeof jpeg) == (ssize_t)sizeof jpeg); close(fd);
+        setenv("DM_ROOM_NICK", "Room Hero", 1); setenv("DM_ROOM_PICTURE", tmpl, 1);
+        char room_nick[33] = "";
+        assert(h_acc_GetNick(room_nick, &k_uid) == RES_OK && !strcmp(room_nick, "Room Hero"));
+        uint64_t len = 0; uint8_t got[16] = {0};
+        assert(h_acc_LoadImage(&len, got, sizeof got, &k_uid) == RES_OK && len == sizeof jpeg && !memcmp(got, jpeg, sizeof jpeg));
+        Uid second = user_uid(1);
+        assert(h_acc_LoadImage(&len, NULL, 0, &second) == RES_OK && len == sizeof k_profile_jpeg - 1);
+        unsetenv("DM_ROOM_NICK"); unsetenv("DM_ROOM_PICTURE"); unlink(tmpl);
+    }
     return 0;
 }

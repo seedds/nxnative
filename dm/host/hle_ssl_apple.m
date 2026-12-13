@@ -9,6 +9,7 @@
 #import <Security/SecureTransport.h>
 #include "ssl_backend.h"
 #include "hle.h"
+#include "online.h"
 #include "net_socket.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -56,6 +57,7 @@
     SSLContextRef tls;
     bool closeSent;
     short wanted;
+    _Atomic uint64_t handshakeRead, handshakeWritten;
 }
 @property(nonatomic) uint64_t identifier;
 @property(nonatomic) DmTlsContext *context;
@@ -110,7 +112,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static uint64_t nextIdentifier;
 static void initialize_registry(void) { contexts = [NSMutableDictionary new]; connections = [NSMutableDictionary new]; }
 static NSValue *key(void *object) { return [NSValue valueWithPointer:object]; }
-static BOOL enabled(void) { return dm_net_online_enabled(); }
+static BOOL enabled(void) { return dm_net_servers(); }
 static uint64_t clock_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
 static DmTlsContext *get_context(void *object) {
@@ -160,7 +162,11 @@ static OSStatus transport_io(SSLConnectionRef reference, void *bytes, size_t *si
         if (atomic_load(&c->closed)) return errSSLClosedAbort;
         int fd = atomic_load(&c->descriptor);
         ssize_t n = reading ? recv(fd, (char *)bytes + done, requested - done, 0) : send(fd, (char *)bytes + done, requested - done, 0);
-        if (n > 0) { done += (size_t)n; *size = done; continue; }
+        if (n > 0) {
+            done += (size_t)n; *size = done;
+            if (!c.established) atomic_fetch_add(reading ? &c->handshakeRead : &c->handshakeWritten, (uint64_t)n);
+            continue;
+        }
         if (!n && reading) return errSSLClosedAbort;   // Only a TLS close_notify is orderly EOF; bare TCP EOF may truncate an authenticated record.
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { c->wanted = reading ? POLLIN : POLLOUT; return errSSLWouldBlock; }
@@ -171,7 +177,16 @@ static OSStatus transport_io(SSLConnectionRef reference, void *bytes, size_t *si
 static OSStatus transport_read(SSLConnectionRef c, void *p, size_t *n) { return transport_io(c, p, n, true); }
 static OSStatus transport_write(SSLConnectionRef c, const void *p, size_t *n) { return transport_io(c, (void *)p, n, false); }
 
+// TLS to the room server is new ground for a game: say why a handshake ended, with the bytes each way (none read: the server never answered)
+static void say_room_handshake(DmTlsConnection *c, const char *how, OSStatus status) {
+    const char *host = c.hostname.UTF8String;
+    if (!host || !dm_online_trusts(host)) return;
+    LOG("[net] online: TLS with %s %s (status %d, %llu bytes sent, %llu received)", host, how, (int)status,
+        (unsigned long long)atomic_load(&c->handshakeWritten), (unsigned long long)atomic_load(&c->handshakeRead));
+}
+
 static void teardown_connection(DmTlsConnection *c) {
+    if (c.handshaking && !c.established) say_room_handshake(c, "ended before its handshake finished", 0);
     // If no operation is currently holding c->lock, send close_notify before closing the guest socket so the peer sees an orderly TLS shutdown.
     // Otherwise mark closed immediately and close the guest socket (unless DoNotCloseSocket) so a blocked Read wakes at once.
     if (pthread_mutex_trylock(&c->lock) == 0) {
@@ -427,7 +442,12 @@ uint32_t dm_ssl_set_hostname(void *object, const char *name, unsigned size) { @a
         unsigned char ch = (unsigned char)name[i];
         if (ch < 0x20 || ch >= 0x7f) return DM_SSL_FAIL;
     }
-    NSString *host = [[NSString alloc] initWithBytes:name length:size encoding:NSASCIIStringEncoding];
+    // In a room the game names its server with nsd's "%" placeholder, as for name resolution; the SNI needs the real name
+    char raw[256], expanded[256];
+    memcpy(raw, name, size);
+    raw[size] = 0;
+    const char *fqdn = dm_online_fqdn(raw, expanded, sizeof expanded);
+    NSString *host = [[NSString alloc] initWithBytes:fqdn length:strlen(fqdn) encoding:NSASCIIStringEncoding];
     if (!host) return DM_SSL_FAIL;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
@@ -559,6 +579,9 @@ static uint32_t prepare(DmTlsConnection *c) {
 }
 
 static BOOL verify_peer(DmTlsConnection *c) {
+    // In a room, Nintendo's names go to the room server, whose certificate is its own: the room's links already
+    // authenticate every member (hle_online.c)
+    if (dm_online_trusts(c.hostname.UTF8String)) return YES;
     SecTrustRef trust = NULL;
     if (SSLCopyPeerTrust(c->tls, &trust) || !trust) return NO;
     SecPolicyRef policy = SecPolicyCreateSSL(true, (__bridge CFStringRef)c.hostname);
@@ -612,11 +635,13 @@ static uint32_t handshake_locked(DmTlsConnection *c) {
             }
             c.verified = YES;
             c.established = YES;
+            say_room_handshake(c, "is up", 0);
             return error(c, 0);
         }
+        if (status != errSSLWouldBlock) say_room_handshake(c, "failed", status);
         if (status != errSSLWouldBlock || c.ioMode == 2) return status_result(c, status);
         result = wait_socket(c, c->wanted, deadline);
-        if (result) return result;
+        if (result) { say_room_handshake(c, "timed out", errSSLWouldBlock); return result; }
     }
 }
 

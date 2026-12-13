@@ -8,11 +8,14 @@
 #include <stdint.h>
 
 enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
-typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
+typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2, DM_NET_VLAN = 3 } dm_net_mode_t;
 dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
 int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
 static inline int dm_net_lan_isolated(void) { return dm_net_mode() == DM_NET_LAN; }
 static inline int dm_net_online_enabled(void) { return dm_net_mode() == DM_NET_ONLINE; }
+static inline int dm_net_vlan(void) { return dm_net_mode() == DM_NET_VLAN; }
+int dm_net_room_gone(void);                 // DM_NETWORK=vlan and the game's room was left while it runs (DM_VLAN_NETWORK with no address): it plays on with no network
+static inline int dm_net_local_play(void) { return dm_net_lan_isolated() || (dm_net_vlan() && !dm_net_room_gone()); }
 static inline int dm_net_owns(int fd) { return fd >= DM_NET_FD_BASE && fd < DM_NET_FD_END; }
 
 // Optional LAN discovery hooks registered by lan_discovery.m (or a test fixture). Points to static/process-lifetime storage, or NULL to clear.

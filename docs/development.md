@@ -29,6 +29,7 @@ A `.txt` or `.cheats.toml` dropped on the panel (from a Finder window in the bac
 Switches:
 
 - `DM_CHEATS=<folder>`: cheats folder. Default `<DM_ROOT>/cheats` (the game's work folder). A flat folder and the Atmosphère tree both work.
+- `DM_BCAT=<folder>`: the player's copy of the game's BCAT delivery cache. Default `<DM_ROOT>/bcat`. One folder per delivery directory with its files, or with a `files/` folder inside as delivery dumps lay it out ([Battle Stadium does not open](reference/services.md#battle-stadium-does-not-open-no-delivery-cache)).
 - `DM_CHEATS_ANY_BUILD=1`: with no file of this build, load the folder's single `.txt` of another build with a `[RED]` warning that addresses may be wrong.
 - `DM_CHEATS_ON=<name>,…`: cheats turned on by name at launch (case-insensitive; the `<build ID>.enabled` states still apply).
 - `DM_CHEATS_DEBUG=1`: log every write the cheats make (cheat name, bytes, value, guest address), and with no file of this build the other-build `.txt` list.

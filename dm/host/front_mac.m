@@ -38,6 +38,7 @@
 #include "pad_switch2_apple.h"
 #include "kbd_hid_mac.h"
 #include "dm_lan_peers.h"
+#include "net_socket.h"
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
 static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
@@ -2405,6 +2406,10 @@ void front_run(void (*guest)(void)) {
         DmGameView *v = [[DmGameView alloc] initWithFrame:r];
         win.contentView = v;
         v.pauseOnFocusLoss = front_mac_pause_on_focus_loss(getenv("DM_PAUSE_ON_FOCUS_LOSS"), g_focus_keep) != 0;
+        if (v.pauseOnFocusLoss && dm_net_vlan() && !dm_net_room_gone()) {   // a paused game misses the other consoles' traffic and they end the session
+            v.pauseOnFocusLoss = NO;
+            LOG("front end: Pause When Unfocused is off while in a room");
+        }
         __block int hold = FRONT_MAC_WINDOW_RUNNING;
         void (^sync_hold)(BOOL, BOOL, BOOL) = ^(BOOL pause_on_focus_loss, BOOL key, BOOL minimized) {
             int next = front_mac_window_hold(pause_on_focus_loss, key, minimized, g_text_box, atomic_load(&g_quit_waiting));

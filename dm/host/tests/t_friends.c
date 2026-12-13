@@ -1,7 +1,16 @@
 // friends service unit test: presence is accepted (Twelve Minutes stops its start-up on a failed UserPresence::Initialize, seedds/nxnative#217) and the notification queue opens
 // empty (Beach Buggy Racing 2 stops its start-up on a failed NotificationQueue::Initialize),
 // while the calls that would reach the service still fail. Expected results are hand-written, not taken from the implementation.
+#define DM_ONLINE_IMPL   // the online layer is the test's: g_room says whether the game plays in a room
 #include "../hle_friends.c"
+static int g_room;
+static int g_identity;
+int dm_online_enabled(void) { return g_room; }
+uint64_t dm_account_identity(void) { return g_room || g_identity ? 0xa0 : 0; }
+uint32_t dm_online_profiles(void *out, const uint64_t *ids, int count) { (void)out; (void)ids; (void)count; return 1; }
+uint32_t dm_online_friends(int *count, void *out, int offset, int max, const void *filter, int ids) {
+    (void)out; (void)offset; (void)max; (void)filter; (void)ids; if (count) *count = 0; return 0;
+}
 #include <mach-o/getsect.h>
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { (void)g; }
@@ -132,6 +141,25 @@ int main(void) {
         CHECK(bl_avail(&avail, uid) == RES_OK && avail == 0, "CheckBlockedUserListAvailability with Uid reports unavailable");
         CHECK(bl_avail(NULL, uid) == RES_OK, "CheckBlockedUserListAvailability with Uid tolerates null");
     }
+    // In a room the friend list is the room's (hle_online.c), so the services around it answer as on a console with a linked account:
+    // the blocked list is there and empty, and an online play session can be declared. Outside a room they stay cut (above).
+    g_room = 1;
+    if (bl_ensure_nouid) CHECK(bl_ensure_nouid(ctx) == RES_OK, "in a room EnsureBlockedUserListAvailable without Uid succeeds");
+    if (bl_ensure) CHECK(bl_ensure(ctx, uid) == RES_OK, "in a room EnsureBlockedUserListAvailable with Uid succeeds");
+    if (bl_avail) { uint8_t avail = 0; CHECK(bl_avail(&avail, uid) == RES_OK && avail == 1, "in a room the blocked list is available"); }
+    if (bl_avail_nouid) { uint8_t avail = 0; CHECK(bl_avail_nouid(&avail) == RES_OK && avail == 1, "in a room the blocked list is available without Uid"); }
+    { int n = 7; uint8_t ids[64]; CHECK(h_fr_GetBlocked(&n, ids, uid, 0, 8) == RES_OK && n == 0, "in a room the blocked list is empty, not an error"); }
+    CHECK(h_fr_OpenSession(uid) == RES_OK && h_fr_CloseSession(uid) == RES_OK, "in a room an online play session opens and closes");
+    CHECK(h_fr_OpenSessionNoUid() == RES_OK && h_fr_CloseSessionNoUid() == RES_OK, "in a room the no-Uid session calls succeed");
+    g_room = 0;
+    // Offline with an online identity: the friend list and its neighbours answer as on a console without a network;
+    // an online play session still cannot be declared
+    g_identity = 1;
+    { uint8_t avail = 0; CHECK(h_fr_ListAvailNoUid(&avail) == RES_OK && avail == 1, "offline with an online identity the friend list is available"); }
+    CHECK(h_fr_ListEnsureNoUid(ctx) == RES_OK && h_fr_AcResult(ctx) == RES_OK, "offline with an online identity EnsureFriendListAvailable succeeds");
+    { int n = 7; uint8_t ids[64]; CHECK(h_fr_GetBlocked(&n, ids, uid, 0, 8) == RES_OK && n == 0, "offline with an online identity the blocked list is empty"); }
+    CHECK(h_fr_OpenSession(uid) != RES_OK && h_fr_OpenSessionNoUid() != RES_OK, "offline no online play session is declared");
+    g_identity = 0;
     printf("t_friends: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -300,6 +300,10 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
 
 ## Found on this game
 
+- [A delivery sync in a room](../../../docs/reference/services.md#a-delivery-sync-in-a-room): Internet play stopped at 2122-0008 after the login, resolved.
+- [Battle Stadium does not open: no delivery cache](../../../docs/reference/services.md#battle-stadium-does-not-open-no-delivery-cache): Battle Stadium needs the `stadium` delivery directory, which only Nintendo's service fills; the player's copy in `<DM_ROOT>/bcat/stadium` is served.
+- [A game's own TLS checks the room server against its built-in authorities](../../../docs/reference/services.md#a-games-own-tls-checks-the-room-server-against-its-built-in-authorities): NPLN's handshake ended at once (2321-4992), resolved with the room CA.
+- [The online licence check reads the handle's session word](../../../docs/reference/services.md#the-online-licence-check-reads-the-handles-session-word): Internet play crashed at `sdk+0xa354`, resolved.
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles): the `main` duplicate-selection mismatch is resolved, 2026-11-17, with the registered shader identities preserved.
 
 - [StandardAllocators over 12 to 62 GB of address space](../../../docs/reference/memory.md#standardallocators-over-12-to-62-gb-of-address-space).

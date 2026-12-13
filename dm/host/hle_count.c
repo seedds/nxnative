@@ -8,6 +8,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <libkern/OSCacheControl.h>
+void *nettrace_wrap(const char *, void *);   // hle_nettrace.c: the network trace and the local play table, on every platform
+void nettrace_loaded(void);
 #if !TARGET_OS_IPHONE
 #define HC_MAX 8192
 static struct { const char *kind, *name; void *fn; _Atomic uint64_t n; } g_hc[HC_MAX];
@@ -23,6 +25,7 @@ static void hc_write(void) {
     fclose(f); LOG("DM_HLECOUNT: %u entries → %s", g_nhc, pth);
 }
 void *hlecount_wrap(const char *kind, const char *name, void *fn) {
+    fn = nettrace_wrap(name, fn);
     if (!hc_on() || !fn) return fn;
     if (g_hsealed) { static int once; if (!once++) LOG("[RED] DM_HLECOUNT: resolution after the pages were sealed (%s), later entries are not counted", name); return fn; }
     for (unsigned i = 0; i < g_nhc; i++) if (g_hc[i].fn == fn && !strcmp(g_hc[i].name, name)) return g_hcode + 12 * i;   // Same name and same implementation reuse one stub
@@ -40,6 +43,7 @@ void *hlecount_wrap(const char *kind, const char *name, void *fn) {
     return w;
 }
 void hlecount_seal(void) {
+    nettrace_loaded();
     if (!hc_on() || !g_hcode) return;
     if (mprotect(g_hcode, HC_MAX * 48, PROT_READ | PROT_EXEC)) die("DM_HLECOUNT mprotect");
     g_hsealed = 1;
@@ -49,8 +53,8 @@ void hlecount_seal(void) {
 void hlecount_svc(int num) { if (g_hon > 0 && num >= 0 && num < 256) atomic_fetch_add(&g_hsvc[num], 1); }
 void hlecount_flush(void) { if (hc_on() && g_hcode) hc_write(); }   // Also write a copy on the graceful exit path (SIGTERM / scene disconnect)
 #else
-void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; (void)name; return fn; }
-void hlecount_seal(void) {}
+void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; return nettrace_wrap(name, fn); }
+void hlecount_seal(void) { nettrace_loaded(); }
 void hlecount_svc(int num) { (void)num; }
 void hlecount_flush(void) {}
 #endif

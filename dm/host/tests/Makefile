@@ -83,6 +83,8 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
 	$(B)/t_account
+	$(B)/t_account_online
+	$(B)/t_bcat
 	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
@@ -411,6 +413,12 @@ $(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../dm_input.h | $(B)
 run: $(B)/t_account
 $(B)/t_account: t_account.c ../hle_account.c ../hle_account_users.c ../account_users.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_account.c ../hle_account_users.c ../hle_bigstack.c
+run: $(B)/t_account_online
+$(B)/t_account_online: t_account_online.c ../hle_account.c ../hle_account_users.c ../account_users.h ../online.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_account_online.c ../hle_account_users.c ../hle_bigstack.c
+run: $(B)/t_bcat
+$(B)/t_bcat: t_bcat.c ../hle_bcat.c ../online.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_bcat.c
 run: account-saves
 .PHONY: account-saves
 account-saves: $(B)/t_account_save
@@ -722,3 +730,41 @@ coverage:
 	@$(call cov_export,$(B)/cov)
 # loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 $(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h
+
+run: run-vlan
+.PHONY: run-vlan
+run-vlan: $(B)/t_vlan
+	$(B)/t_vlan
+run: run-localplay
+.PHONY: run-localplay
+run-localplay: $(B)/t_localplay
+	$(B)/t_localplay
+$(B)/t_localplay: t_localplay.c ../hle_localplay.c ../localplay.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_localplay.c ../hle_localplay.c
+run: run-nettrace
+.PHONY: run-nettrace
+run-nettrace: $(B)/t_nettrace
+	$(B)/t_nettrace
+$(B)/t_nettrace: t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../localplay.h ../hle_bigstack.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../hle_bigstack.c
+$(B)/t_vlan: t_vlan.c ../hle_net_vlan.c ../net_vlan.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_vlan.c ../hle_net_vlan.c
+run: run-vlan-net
+.PHONY: run-vlan-net
+run-vlan-net: $(B)/t_vlan_net
+	$(B)/t_vlan_net
+$(B)/t_vlan_net: t_vlan_net.c ../hle_net_vlan.c ../net_vlan.h $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_vlan_net.c ../hle_net_backend.c ../hle_net_vlan.c ../hle_net_resolve.c
+run: run-device-uid
+.PHONY: run-device-uid
+run-device-uid: $(B)/t_device_uid
+	$(B)/t_device_uid
+$(B)/t_device_uid: t_device_uid.c ../hle_account_users.c ../account_users.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_device_uid.c ../hle_account_users.c
+
+run: run-online
+.PHONY: run-online
+run-online: $(B)/t_online
+	$(B)/t_online
+$(B)/t_online: t_online.c ../hle_online.c ../online.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_online.c

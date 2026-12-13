@@ -2,14 +2,17 @@
 // Online accounts remain unavailable. DM_USER selects the preselected user (1..8, default 1);
 // DM_NICK overrides user 1's nickname (otherwise stored nickname or Player / Player N).
 #include "hle.h"
+#include "online.h"
 #include "front.h"
 #include "account_users.h"
+#include <stdatomic.h>
 
 typedef struct { uint64_t v[2]; } Uid;
 typedef struct { uint64_t v[3]; } UserHandle;
 _Static_assert(sizeof(Uid) == 16 && sizeof(UserHandle) == 24, "account ABI");
-static const Uid k_uid = {{DM_UID0, DM_UID1}};
-static Uid user_uid(int i) { return (Uid){{DM_UID0 + (uint64_t)i, DM_UID1}}; }
+static Uid user_uid(int i) { Uid uid; dm_user_uid(i, uid.v); return uid; }
+static const Uid *first_uid(void) { static Uid u; u = user_uid(0); return &u; }
+#define k_uid (*first_uid())
 #define RES_ACC_CANCELED (124u | 1u << 9)
 
 // The SDK's third handle word owns a session. Give each open a unique token:
@@ -86,7 +89,7 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     // qualification is required and the game forbids unqualified users.
     if (settings && settings[0x81] && !settings[0x84]) return RES_FAIL;
     if (!creator && settings && settings[0x80] && !settings[0x83] && !excluded &&
-        !(users & (users - 1)) && !settings[0x81]) { *out = k_uid; return RES_OK; }
+        !(users & (users - 1)) && !settings[0x81]) { *out = user_uid(0); return RES_OK; }
     int fresh = -1;
     for (int i = 1; i < DM_USERS; i++) if (!((users | excluded) & (1u << i))) { fresh = i; break; }
     front_user choices[DM_USERS]; int n = 0;
@@ -163,18 +166,38 @@ HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Ui
 }
 HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "stored nickname or Player / Player N (DM_NICK overrides user 1)", Result, h_acc_GetNick, char *nick, const Uid *uid) {
     int i = dm_account_user(uid); if (i < 0) return RES_FAIL;
-    user_nickname(nick, i); return RES_OK;
+    user_nickname(nick, i);
+    const char *online = NULL;
+    const char *room = i == dm_account_preselected_user() ? getenv("DM_ROOM_NICK") : NULL;   // the playing profile's name (the launcher keeps it to 32 bytes)
+    if (room && *room && dm_account_nick_valid(room)) online = room;
+    if (online) { memset(nick, 0, 33); snprintf(nick, 33, "%s", online); }
+    return RES_OK;
 }
 
 // ---------- Online accounts: cut ----------
 // The host has only local accounts. Return the result of cancelling the SDK account applet,
 // ResultCancelledByUser (2124-0001). See "The network account check is cancelled offline" in docs/reference/services.md.
-HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "offline network account check returns applet cancellation", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return RES_ACC_CANCELED; }
-HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account, out of scope; cut", Result, h_acc_GetNsaId, void *id, const UserHandle *h) { (void)id; (void)h; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
-    (void)buf; (void)sz; (void)h; if (n) *n = 0; return RES_FAIL;
+static uint64_t nsa_id(const UserHandle *h) {
+    int slot = dm_uid_user(h);
+    uint64_t v = dm_account_identity() ^ (uint64_t)(slot > 0 ? slot : 0);
+    return v ? v : 1;
 }
-HLE_FORCE("_ZN2nn7account40ShowLicenseRequirementsForNetworkServiceERKNS0_10UserHandleE", "online membership notice applet, out of scope; cut", Result, h_acc_ShowLic, const UserHandle *h) { (void)h; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "network account check: available with the player's online identity, applet cancellation for a local-only player", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return dm_account_identity() ? RES_OK : RES_ACC_CANCELED; }
+HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account: the player's, with their online identity", Result, h_acc_GetNsaId, void *id, const UserHandle *h) {
+    if (dm_account_identity() && id) { uint64_t v = nsa_id(h); memcpy(id, &v, sizeof v); return RES_OK; }
+    return RES_FAIL;
+}
+HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
+    if (dm_online_enabled()) return dm_online_id_token(nsa_id(h), dm_uid_hi(), n, buf, sz) ? RES_FAIL : RES_OK;
+    if (n) *n = 0; return RES_FAIL;
+}
+// The membership notice applet: with an online identity there is no membership to ask for, so the applet returns at once
+HLE_FORCE("_ZN2nn7account40ShowLicenseRequirementsForNetworkServiceERKNS0_10UserHandleE", "online membership notice applet; nothing to show with an online identity, cut otherwise", Result, h_acc_ShowLic, const UserHandle *h) {
+    (void)h; return dm_account_identity() ? RES_OK : RES_FAIL;
+}
+HLE_FORCE("_ZN2nn7account40ShowLicenseRequirementsForNetworkServiceERKNS0_10UserHandleERKNS_3err9ErrorCodeE", "online membership notice applet for an error; as without one", Result, h_acc_ShowLicErr, const UserHandle *h, const void *err) {
+    (void)err; return h_acc_ShowLic(h);
+}
 // The Nintendo Account's cached profile (birthday, country): no Nintendo Account is linked on the host, so loading fails and the game skips its getters (Big Brain Academy: Brain vs. Brain, main+0xab8bc)
 HLE_FORCE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm", "cached Nintendo Account info: none linked, fails", Result, h_acc_LoadNaInfo,
           void *info, const UserHandle *h, void *buf, uint64_t sz) { (void)info; (void)h; (void)buf; (void)sz; return RES_FAIL; }
@@ -186,9 +209,18 @@ HLE_FORCE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAc
 // in main (main+0x5b64f0), which the D1Ev takeover below never sees. A host constructor that wrote no memory left the allocator's bytes in the vtable word,
 // and that call jumped through them (docs/reference/services.md, "An account AsyncContext needs its SDK constructor").
 // NintendoAccountAuthorizationRequestContext has no vtable: its constructor writes no memory, and its contents are read and written only by the interfaces below.
-HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { (void)ctx; (void)h; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { (void)ctx; (void)h; return dm_online_enabled() ? RES_OK : RES_FAIL; }
+// The Nintendo Switch Online licence check (Pokémon Scarlet and Violet, before Internet play). The SDK's LoadNetworkServiceLicenseInfoAsync reads the handle's third
+// word as its account service object and calls through it, and the third word is our session token: it faulted at sdk+0xa354. The context is an
+// AsyncContext whose IPC object stays null, so its kind getter, which calls through that object, is taken over too. Online, the user holds the licence (kind 1).
+HLE_FORCE("_ZN2nn7account34LoadNetworkServiceLicenseInfoAsyncEPNS0_37AsyncNetworkServiceLicenseInfoContextERKNS0_10UserHandleE", "online licence check; licensed online, fails otherwise", Result, h_acc_LicenseAsync, void *ctx, const UserHandle *h) {
+    (void)ctx; (void)h; return dm_online_enabled() ? RES_OK : RES_FAIL;
+}
+HLE_FORCE("_ZN2nn7account37AsyncNetworkServiceLicenseInfoContext28GetNetworkServiceLicenseKindEv", "online licence kind: 1 (licensed) online, 0 otherwise", uint32_t, h_acc_LicenseKind, void *self) {
+    (void)self; return dm_online_enabled() ? 1u : 0u;
+}
 HLE_FORCE("_ZN2nn7account12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "async completion event; fires immediately", Result, h_acc_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
-HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "async result; networking is cut, always fails", Result, h_acc_AcGetRes, void *self) { (void)self; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "async result; networking is cut, always fails", Result, h_acc_AcGetRes, void *self) { (void)self; return dm_online_enabled() ? RES_OK : RES_FAIL; }
 HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextC1Ev", "Nintendo Account authorization, out of scope; the constructor writes no memory", void, h_acc_NaCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextD1Ev", "Nintendo Account authorization, out of scope", void, h_acc_NaDtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7account41CreateNintendoAccountAuthorizationRequestEPNS0_42NintendoAccountAuthorizationRequestContextERKNS0_10UserHandleERKNS0_45NintendoAccountAuthorizationRequestParametersEPvm",
@@ -234,9 +266,30 @@ static const char k_profile_jpeg[] =
     "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xd9";
+// In a room the launcher gives user 1 the player's picture as a 256x256 JPEG (DM_ROOM_PICTURE), so the other players see who they play with; a file that is
+// not a JPEG or is over 128 KiB (a console's limit for a profile image) keeps the plain one. Read once.
+static const uint8_t *room_picture(size_t *len) {
+    static int read_once; static uint8_t *data; static size_t size;
+    if (!read_once) {
+        read_once = 1;
+        const char *path = getenv("DM_ROOM_PICTURE");
+        FILE *f = path && *path ? fopen(path, "rb") : NULL;
+        if (f) {
+            uint8_t *buf = malloc(131072 + 1);
+            size_t got = buf ? fread(buf, 1, 131072 + 1, f) : 0;
+            fclose(f);
+            if (buf && got >= 4 && got <= 131072 && buf[0] == 0xff && buf[1] == 0xd8 && buf[got - 2] == 0xff && buf[got - 1] == 0xd9) { data = buf; size = got; }
+            else { free(buf); LOG("[RED] account: DM_ROOM_PICTURE %s is not a JPEG of at most 128 KiB, the plain profile image stays", path); }
+        }
+    }
+    *len = size;
+    return data;
+}
 HLE_FORCE("_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", "user profile image: the local user's, a plain 256x256 JPEG", Result, h_acc_LoadImage, uint64_t *n, void *buf, uint64_t sz, const Uid *uid) {
-    (void)uid; uint64_t len = sizeof k_profile_jpeg - 1;
-    if (buf) memcpy(buf, k_profile_jpeg, sz < len ? sz : len);
+    const uint8_t *image = (const uint8_t *)k_profile_jpeg; uint64_t len = sizeof k_profile_jpeg - 1;
+    size_t room_len = 0; const uint8_t *room = dm_account_user(uid) == dm_account_preselected_user() ? room_picture(&room_len) : NULL;
+    if (room) { image = room; len = room_len; }
+    if (buf) memcpy(buf, image, sz < len ? sz : len);
     if (n) *n = len; return RES_OK;
 }
 // The save-data thumbnail is what the system's data management screen shows next to a save (The Great Ace Attorney Chronicles, SDK 10); the host has no such screen and keeps none
@@ -244,7 +297,11 @@ HLE_FORCE("_ZN2nn7account27StoreSaveDataThumbnailImageERKNS0_3UidEPKvm", "save-d
     (void)uid; (void)img; (void)n; return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account28DeleteSaveDataThumbnailImageERKNS0_3UidE", "save-data thumbnail; the host keeps none", Result, h_acc_DeleteThumb, const Uid *uid) { (void)uid; return RES_OK; }
-HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "network service account, out of scope; always unavailable", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { (void)h; *out = 0; return RES_OK; }
+HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "network service account: available with the player's online identity", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { (void)h; *out = (uint8_t)(dm_account_identity() != 0);
+    static _Atomic int told;
+    if (*out && !atomic_exchange(&told, 1)) LOG("account: the network service account is the player's online identity");
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn7account9CloseUserERKNS0_10UserHandleE", "close exactly this session; other opens remain live", void, h_acc_CloseUser, const UserHandle *h) {
     if (!h) return;
     int user = dm_uid_user(h);

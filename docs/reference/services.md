@@ -1625,6 +1625,38 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_account`.
 - **Found on:** Taiko no Tatsujin: Rhythm Festival (`01006B0016AD6000`, update 6.2.0, Unity 2020.3.26f1 IL2CPP, SDK 13.3.2; no profile in the repository yet). Before the fix, a cheat that rewrote main's import stub for the call (`main+0x1845440`, build `7150D78C454E7C55`) to return `0x27c` got it to the main hub.
 
+### The online licence check reads the handle's session word
+
+- **Symptom:** switching to Internet play (L in the X menu) ends the game with `CRASH sig=11 addr=0x5553455200000001` at `sdk+0xa354`, `lr=main+0x268b060`, right after `account::LoadNetworkServiceAccountIdTokenCache` (Pokémon Scarlet in a room with a room server). x0 is the third word of the user handle.
+- **Cause:** `nn::account::LoadNetworkServiceLicenseInfoAsync` (`sdk+0xa330`) reads the handle's third word as the SDK's account service object (`ldr x0, [x1, #16]`) and calls its vtable slot 11. On the host that word is the session token of the open (`"USER"` and a counter). `AsyncNetworkServiceLicenseInfoContext::GetNetworkServiceLicenseKind` (`sdk+0xa2bc`) calls through the context's IPC object, null on the host, and asserts the kind is 0 or 1. The word cannot become a real object: its vtable would need guest code made at run time.
+- **Fix:** both are taken over (`hle_account.c`): online the check succeeds and the kind is 1 (licensed), otherwise the check fails and the kind is 0. `ShowLicenseRequirementsForNetworkService`, with and without an error code, returns at once online and in a room and fails otherwise. In the four local SDKs (Scarlet, Violet, Clubhouse Games, Tears of the Kingdom) every `nn::account` function that takes a `UserHandle` and reads its third word is now taken over; the `ec` shop and `olsc` backup calls read only the Uid through `GetUserId`. `NetworkServiceAccountManager` holds the same object but no game here imports it.
+- **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_account_online`.
+- **Found on:** [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md) (update v786432, sdk build ID `bb560bdf`).
+
+### A game's own TLS checks the room server against its built-in authorities
+
+- **Symptom:** in a room with a room server, the game connects to the room server and the handshake ends at once. The room server logs `TLS with 127.0.0.1:… failed: tls handshake eof`, the game shows error 2321-4992 and retries (Pokémon Scarlet, Internet mode, Union Circle). No `[net] online: TLS with …` line appears, and the trace shows no `ssl::Context` or `ssl::Connection` call, only `ssl::BuiltInManager::GetBuiltInCertificates`.
+- **Cause:** the game's NPLN client is gRPC C-core with its own TLS stack inside main, not `nn::ssl`. It takes the console's built-in authorities from `GetBuiltInCertificates` and verifies the server's chain itself. The host handed out a made-up authority that signed nothing, and the room server presented a self-signed certificate. Verification failed and the client closed the connection. NEX titles go through `nn::ssl`, whose room-server connections are trusted by name (`dm_online_trusts`), so they never needed it.
+- **Fix:** the built-in authority is the room CA, nxroomserver's `ca/room-ca.pem` (`hle_online.c`). From 0.2.3 the room server signs a certificate for each name a client asks for with it. `GetBuiltInCertificates` returns one entry per id asked for, each the room CA, enabled and trusted, followed by an empty entry. The host has none of the console's real authorities, so there is nothing to keep beside it. The CA's key is public: the room's links authenticate members.
+- **Check:** `make -C dm/host/tests GAME=<id> run-online` runs `t_online`. nxroomserver's NPLN tests verify the chain and the name against the same CA.
+- **Found on:** [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md) (update v786432, Union Circle over the Internet in a room).
+
+### A delivery sync in a room
+
+- **Symptom:** in a room with a room server, switching to Internet play logs the player in on the room server (`auth.v1.Auth/IssueToken -> ok`, then `ugcstore` calls), then `err::ShowError Result=0x107a (module 122, description 8)`: error 2122-0008, and the game stays offline (Pokémon Scarlet).
+- **Cause:** the game syncs its BCAT delivery cache before it goes online. The SDK's `bcat::RequestSyncDeliveryCache` (`sdk+0xa3ab0`) first asks `nifm::IsAnyInternetRequestAccepted(nifm::GetClientId())`, not taken over, and returns `ResultInternetRequestNotAccepted` (`0x107a`) when that is false. Had it passed, the SDK would have called the bcat service session, which the host's `Initialize` never opens.
+- **Fix:** `hle_bcat.c` takes over the delivery cache. In a room with a room server a sync is done at once with nothing delivered (the progress reports done and success, kept by the object's address), the delivery cache mounts empty, enumerating finds no directory and opening one or a file finds nothing. Offline the sync is refused with `0x107a` as the SDK refuses it, and mounting fails as before.
+- **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_bcat`.
+- **Found on:** [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md) (update v786432, Internet play in a room).
+
+### Battle Stadium does not open: no delivery cache
+
+- **Symptom:** online in a room, choosing Battle Stadium (对战竞技场) in the Poké Portal does nothing: no message, no error code, no request to the room server (Pokémon Scarlet). Union Circle, trades and link battles work.
+- **Cause:** the game builds its delivery data from the BCAT delivery cache in three loads (`Bcat Sync`, then `BcatLoad Raid`, `BcatLoad Stadium`, `BcatLoad EncountOutbreak`, task graph at `main+0x1d76ec0`), each reading one delivery directory: `raid`, `stadium`, `encountOutbreak`. Battle Stadium needs `stadium` (on Nintendo's service `terms_version`, `text` and `texture`: the terms version, the banner and its text). The delivery cache was empty, so `stadium` was not found and `Recover Stadium` found no earlier copy in the save. The season itself comes from the `timber` competition service, which the room server answers. That content is Nintendo's and the host cannot make it.
+- **Fix:** `hle_bcat.c` serves the player's copy of the delivery cache: `DM_BCAT`, else `<DM_ROOT>/bcat`, one folder per directory with its files (or a `files/` folder, as delivery dumps lay it out). Enumerating lists the folders, a directory lists its regular files sorted by name with their sizes, a file opens as `<directory>/<file>` and reads at any offset. Names with `/`, `\` or a leading dot are refused, so nothing outside the folder is reachable. When the folder exists the cache also mounts offline, as a console's cache outlives the sync. Without it nothing changes: empty in a room, no mount offline. Each directory the game opens is logged with where it came from, or `not delivered`.
+- **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_bcat`.
+- **Found on:** [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md) (update v786432, Internet play in a room).
+
 ### Creating an ssl context needs no network
 
 - **Symptom:** the game ends right after `nnMain`, with a crash in its own cleanup on an object it had not created yet (DRAGON QUEST BUILDERS 2: `CRASH sig=11 addr=0x60db0` at `main+0x2676c8`, x0 = 0, the callers `main+0x85210` and `main+0x7fabf8`). No red line.
@@ -1729,6 +1761,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_ldn` (ASan/UBSan and TSan) checks `ConnectPrivate` offline cut, null arguments, wrong states, mismatched `SessionId` rejection, and joining both `CreateNetwork` and `CreateNetworkPrivate` loopback rooms.
 - **Origins:** diagnosis and Mac–iPhone Super Smash Bros. Ultimate 13.0.5 verification by [moomof, PR #4020](https://github.com/seedds/nxnative/pull/4020).
 - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) 13.0.5 (Mac–iPhone 16 Pro Local Wireless match verified by the contributor on a `12809b7`-based build with `DM_LAN_PEERS`; live two-device retest on `main` pending).
+
+### Local wireless with wireless communication off
+
+- **Symptom:** outside `DM_NETWORK=lan` or `vlan`, opening a game's local wireless mode shows an error code instead of the game's own "local communication is unavailable" message: Clubhouse Games: 51 Worldwide Classics shows "Searching for lobbies...", then `err::ShowError` with Result `0x2a2` (2162-0001).
+- **Cause:** every `nn::ldn` call answered the host's generic failure `0x2a2`, a Result no console gives. A game's local play layer tells only the console's own "wireless off" Results apart and hands any other failure to the error applet: Clubhouse Games checks `nn::ldn::Initialize`'s Result for `0x2ECB` (203-23) and `0x30CB` (203-24) and maps each to its own message (main build `6c4bc35d955fabde`, main+0xaa44e4).
+- **Fix:** `hle_ldn.c` answers as a console in airplane mode. `Initialize` and every other `nn::ldn` call that returns a Result give `0x2ECB` (2203-0023, the Result yuzu and its successors answer when no network interface is available), `Scan` and `ScanPrivate` also report 0 found, `GetState` stays 0 (None), and the state change event never fires. `nn::nifm::IsWirelessCommunicationEnabled` and `nn::settings::system::IsWirelessLanEnabled` report off, and on under `DM_NETWORK=lan` or `vlan`, where every answer is as before. `0x2CCB` (203-22, Ryujinx's answer without a network) is not used: on a console `ldn` returns it when the platform service refuses the application ([switchbrew](https://switchbrew.org/wiki/Error_codes)), and Clubhouse Games sends it to the error applet.
+- **Check:** `t_ldn` (offline and `online` mode: `0x2ECB` from every call, state 0, wireless off from `nifm` and settings, and on in `lan`).
+- **Found on:** [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md) (local play opened without a room on iOS).
 
 ### Network mode: the game's sockets on the host's own
 

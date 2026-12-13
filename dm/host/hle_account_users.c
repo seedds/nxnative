@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define ALOG(...) do { fprintf(stderr, "[dm] " __VA_ARGS__); fputc('\n', stderr); } while (0)
@@ -326,4 +327,79 @@ int dm_account_save_dir(char *out, size_t cap, const char *save, int user) {
         if (len < 0 || (size_t)len >= cap - n) return -1;
     }
     return 0;
+}
+
+static uint64_t user_uids[DM_USERS][2];
+
+static uint64_t parse_uid_hi(const char *s) {
+    char *end = NULL;
+    uint64_t v = s && *s ? strtoull(s, &end, 16) : 0;
+    while (end && (*end == '\n' || *end == ' ')) end++;
+    return v && end && !*end ? v : 0;
+}
+static uint64_t device_uid_file(void) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) return 0;
+    char dir[1024], path[1100], tmp[1200], text[32] = "";
+    snprintf(dir, sizeof dir, "%s/Library/Application Support/nxnative", home);
+    snprintf(path, sizeof path, "%s/device-uid", dir);
+    FILE *f = fopen(path, "r");
+    if (f) { size_t n = fread(text, 1, sizeof text - 1, f); text[n] = 0; fclose(f); uint64_t v = parse_uid_hi(text); if (v) return v; }
+    uint64_t v = 0;
+    while (!v) { arc4random_buf(&v, sizeof v); }
+    char made[1024]; snprintf(made, sizeof made, "%s/Library", home); mkdir(made, 0755);
+    snprintf(made, sizeof made, "%s/Library/Application Support", home); mkdir(made, 0755);
+    mkdir(dir, 0755);
+    snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+    f = fopen(tmp, "w");
+    if (!f) return v;
+    fprintf(f, "%016llx\n", (unsigned long long)v);
+    fclose(f);
+    if (link(tmp, path)) {   // another game made it first: use theirs
+        unlink(tmp);
+        f = fopen(path, "r");
+        if (f) { size_t n = fread(text, 1, sizeof text - 1, f); text[n] = 0; fclose(f); uint64_t theirs = parse_uid_hi(text); if (theirs) return theirs; }
+        return v;
+    }
+    unlink(tmp);
+    return v;
+}
+uint64_t dm_account_identity(void) {
+    const char *s = getenv("DM_NSA_ID");
+    char *end = NULL;
+    uint64_t id = s && *s ? strtoull(s, &end, 16) : 0;
+    return end && !*end ? id : 0;
+}
+
+uint64_t dm_uid_hi(void) {
+    static _Atomic uint64_t hi;
+    uint64_t v = hi;
+    if (v) return v;
+    v = parse_uid_hi(getenv("DM_DEVICE_UID"));
+    if (!v) v = device_uid_file();
+    if (!v) v = DM_UID1_DEFAULT;
+    hi = v;
+    return v;
+}
+
+void dm_user_uid(int user, uint64_t uid[2]) {
+    if (user < 0 || user >= DM_USERS) { uid[0] = uid[1] = 0; return; }
+    pthread_mutex_lock(&g_users_lock);
+    uint64_t *value = user_uids[user];
+    if (!value[1]) {
+        value[0] = DM_UID0 + (uint64_t)user;
+        value[1] = dm_uid_hi();
+    }
+    memcpy(uid, value, sizeof user_uids[user]);
+    pthread_mutex_unlock(&g_users_lock);
+}
+
+int dm_uid_user(const void *uid) {
+    if (!uid) return -1;
+    for (int i = 0; i < DM_USERS; i++) {
+        uint64_t candidate[2];
+        dm_user_uid(i, candidate);
+        if (!memcmp(uid, candidate, sizeof candidate)) return i;
+    }
+    return -1;
 }

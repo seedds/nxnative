@@ -167,6 +167,28 @@ def _layout(module: Module) -> tuple[ResourceLayout, ...]:
     return resources
 
 
+def used_build(records: Iterable[Mapping], used: Iterable[int]) -> tuple[list[Mapping], list[int]]:
+    """Return the records of the RTCore build the used module keys belong to and the keys of the others.
+
+    make_job links one fingerprint only. A single build is kept whole. With more
+    than one, the game's use decides (the profile's rt_modules.tsv, which the host
+    writes through DM_NVN_RT_KEYS): no recorded use, or use spread over two
+    builds, fails rather than guessing which build the game needs.
+    """
+    groups: dict[bytes, list[Mapping]] = {}
+    for record in records:
+        _require(isinstance(record, Mapping) and all(k in record for k in ('key', 'control', 'code')),
+                 'RT record needs key, control and code')
+        groups.setdefault(_module(_bytes(record['control'], 'control'), _bytes(record['code'], 'code')).fingerprint, []).append(record)
+    if len(groups) < 2: return [r for g in groups.values() for r in g], []
+    used = set(used)
+    asked = sorted(fp for fp, g in groups.items() if any(_key(r['key']) in used for r in g))
+    _require(bool(asked), f'modules of {len(groups)} RTCore builds and no recorded use of any: list the keys the game asks for in rt_modules.tsv')
+    _require(len(asked) == 1, 'the game uses modules of ' + ' and '.join(
+        f'RTCore build {fp.hex()[:12]} ({" ".join(f"{k:016x}" for k in sorted(_key(r["key"]) for r in groups[fp] if _key(r["key"]) in used))})' for fp in asked))
+    return groups[asked[0]], sorted(_key(r['key']) for fp, g in groups.items() if fp != asked[0] for r in g)
+
+
 def make_job(records: Iterable[Mapping]) -> BuiltJob:
     """Return deterministic code, translator input, IDs and a named resource map.
 

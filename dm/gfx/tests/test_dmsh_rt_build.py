@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dmsh_rt import InvalidModule
-from dmsh_rt_build import make_job
+from dmsh_rt_build import make_job, used_build
 from test_dmsh_rt import Writer, replace
 
 
@@ -159,6 +159,27 @@ class RtBuild(unittest.TestCase):
                         replace(item['control'], 0x64, 'I', 16), replace(item['control'], 0x44, 'I', 16)):
             with self.subTest(control=control[:8]), self.assertRaises(InvalidModule):
                 make_job([dict(item, control=control)])
+
+    def test_used_build_takes_the_build_the_game_uses_not_the_larger(self):
+        a, b = bytes(range(16)), bytes(16)
+        records = [record(k, fingerprint=a)[0] for k in (5, 1, 3)] + [record(k, fingerprint=b)[0] for k in (4, 2)]
+        for order in (records, records[::-1]):
+            kept, left = used_build(order, {2})
+            self.assertEqual(sorted(r['key'] for r in kept), [2, 4])
+            self.assertEqual(left, [1, 3, 5])
+            make_job(kept)
+        self.assertEqual(sorted(r['key'] for r in used_build(records, {1, 5, 99})[0]), [1, 3, 5])
+
+    def test_used_build_refuses_two_builds_without_use_or_with_use_of_both(self):
+        records = [record(1, fingerprint=bytes(range(16)))[0], record(2, fingerprint=bytes(16))[0]]
+        with self.assertRaisesRegex(InvalidModule, 'modules of 2 RTCore builds and no recorded use'):
+            used_build(records, set())
+        with self.assertRaisesRegex(InvalidModule, r'uses modules of RTCore build .*\(0000000000000002\) and RTCore build .*\(0000000000000001\)'):
+            used_build(records, {1, 2})
+
+    def test_used_build_leaves_a_single_build_whole(self):
+        records = [record(k)[0] for k in (1, 2)]
+        self.assertEqual(used_build(records, set()), (records, []))
 
     def test_layout_and_fingerprint_disagreement(self):
         first, _ = record(1)

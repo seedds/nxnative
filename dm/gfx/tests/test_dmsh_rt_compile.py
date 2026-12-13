@@ -1,5 +1,7 @@
 """Universal RT build plumbing; synthetic inputs, no shader or native builds."""
 import ast
+import contextlib
+import io
 from collections import Counter
 import hashlib
 import json
@@ -283,7 +285,8 @@ class RtCompile(unittest.TestCase):
         selection = ast.Module(body=tree.body[start:start + 4], type_ignores=[])
         seen = []
         env = lift('plan_rt', build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'},
-                   dmsh_rt_build=SimpleNamespace(make_job=list),
+                   dmsh_rt_build=SimpleNamespace(make_job=list, used_build=lambda records, used: (list(records), [])),
+                   dmsh_chain=SimpleNamespace(rt_modules=lambda g: set()), GAME=None,
                    dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: seen.append((key, rec))),
                    rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
@@ -300,12 +303,39 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(env['plan_rt'](), (None, None))
         self.assertEqual(seen, [])
 
+    def test_the_used_modules_pick_the_rtcore_build(self):
+        def env_for(want, table):
+            asked = []
+            def used_build(records, used):
+                asked.append(used)
+                if not used: raise InvalidModule('modules of 2 RTCore builds and no recorded use of any')
+                return [r for r in records if r != 'c'], [0xc]
+            return asked, lift('plan_rt', BUILD_RT=True, RT_KEYS={'000000000000000a', '000000000000000b', '000000000000000c'}, want=want,
+                               rec_of=lambda key: ('rt_archive.bin', key.encode()), GAME='g',
+                               dmsh_chain=SimpleNamespace(rt_modules=lambda g: table if g == 'g' else set()),
+                               dmsh_rt_compile=SimpleNamespace(package_record=lambda key, rec: key[-1]),
+                               dmsh_rt_build=SimpleNamespace(make_job=list, used_build=used_build), sys=sys)
+        asked, env = env_for(set(), {'000000000000000a', 'ffffffffffffffff'})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(env['plan_rt'](), (['a', 'b'], None))
+        self.assertEqual(asked, [{0xa}])   # a recorded key that is no RT module of this map does not count
+        self.assertIn('[RED] RT library: 1 modules of another RTCore build, which the game was not seen using, left out: 000000000000000c', out.getvalue())
+        asked, env = env_for({'000000000000000b', 'raster'}, set())
+        with contextlib.redirect_stdout(io.StringIO()):
+            env['plan_rt']()
+        self.assertEqual(asked, [{0xb}])   # a partial build's requested module is use too
+        asked, env = env_for(set(), set())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(env['plan_rt'](), (None, 'modules of 2 RTCore builds and no recorded use of any'))
+
     def test_unsupported_rt_skips_only_rt_in_full_build_and_fails_when_requested(self):
         def make_plan_env(*, want, make_job, package_record=lambda key, rec: (key, rec)):
             return lift('plan_rt', BUILD_RT=True, RT_KEYS={'a'}, want=want,
                         rec_of=lambda key: ('rt_other.bin', key.encode()),
                         dmsh_rt_compile=SimpleNamespace(package_record=package_record),
-                        dmsh_rt_build=SimpleNamespace(make_job=make_job), sys=sys)
+                        dmsh_rt_build=SimpleNamespace(make_job=make_job, used_build=lambda records, used: (list(records), [])),
+                        dmsh_chain=SimpleNamespace(rt_modules=lambda g: set()), GAME=None, sys=sys)
         env = make_plan_env(want=set(), make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))
         self.assertEqual(env['plan_rt'](), (None, 'unsupported executable entry kind'))
         env = make_plan_env(want={'a'}, make_job=Mock(side_effect=InvalidModule('unsupported executable entry kind')))

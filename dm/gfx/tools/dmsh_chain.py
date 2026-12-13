@@ -13,7 +13,7 @@
 #       (checking the tools against dmsh_chain.lock, and rewriting it, is tool_lock.py's: the checks decide no output, so they are outside V and the shaders' cache keys)
 # Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default 1 / 1), DMSH_SCONST (dmsh_wide.constant_reads, default fp; non-default options yield a different V, which the host will not load)
 from typing import Any
-import gzip, os, sys, ast, hashlib
+import gzip, os, re, sys, ast, hashlib
 from pathlib import Path
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HERE = os.path.dirname(os.path.abspath(__file__)); GFX = os.path.dirname(HERE); HOME = os.path.expanduser('~')
@@ -142,15 +142,24 @@ def asked_mesh_pairs(g):
     """The pairs drawn (the pipeline record's G rows) or named by hand (geo_mesh.tsv): those whose mesh library failing is a red line; a variation pair no one drew only counts"""
     return table_pairs(manifest_path(g), 'G') | table_pairs(g.table('geo_mesh.tsv'))
 
+def rt_modules(g):
+    """The ray-tracing module keys the game asked for (rt_modules.tsv, one per line: the host's DM_NVN_RT_KEYS list). Read when the game ships modules of more than one RTCore
+    build, which one library cannot link: it picks the build. A missing table has none"""
+    p = g.table('rt_modules.tsv')
+    return set(re.findall(r'^[0-9a-f]{16}\b', p.read_text(errors='replace'), re.M)) if p.exists() else set()
+
 def inputs(g):
     """Digest of a game profile's inputs to its shader library: the shader tables (a missing one counts as such) and the nvn_* / shader_* keys. Of the pipeline record only its G rows
-    (mesh_pairs), and only when it has any: a profile whose record has none keeps its digest, and recording other pipelines again changes nothing"""
+    (mesh_pairs), and only when it has any: a profile whose record has none keeps its digest, and recording other pipelines again changes nothing. rt_modules.tsv likewise only when
+    it lists a key"""
     h = hashlib.sha256()
     for f in INPUT_TABLES:
         p = g.table(f)
         h.update(f'game/{f}'.encode() + b'\0' + (p.read_bytes() if p.exists() else b'missing') + b'\0')
     rec = table_pairs(manifest_path(g), 'G')
     if rec: h.update(b'game/pso_manifest.tsv G\0' + ''.join(f'{v}\t{k}\n' for v, k in sorted(rec)).encode() + b'\0')
+    rt = rt_modules(g)
+    if rt: h.update(b'game/rt_modules.tsv\0' + ''.join(k + '\n' for k in sorted(rt)).encode() + b'\0')
     h.update(profile_rows(g))
     return h.hexdigest()[:12]
 

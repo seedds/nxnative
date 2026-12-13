@@ -145,6 +145,10 @@ static NvRayLibrary *rtp_library(void) {
     res_add(o->bank0); cached = o; return o;
 }
 
+// The RT module keys programs ask for, each written once to the file DM_NVN_RT_KEYS names, present in rt_library_b or not. Committed as the profile's rt_modules.tsv, they
+// pick the RTCore build when a game ships modules of two (dmsh_rt_build.py used_build)
+static want_list g_rt_keys = {"DM_NVN_RT_KEYS", PTHREAD_MUTEX_INITIALIZER};
+
 static NSMutableDictionary<NSNumber *, NvRayProgram *> *g_rtp_recipes;
 static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
     if (!serial || !g_rtp_recipes) return nil;
@@ -166,9 +170,9 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
     if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
-    NvRayLibrary *library = rtp_library(); if (!library) return 0;
+    NvRayLibrary *library = rtp_library();
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
-    NSMutableData *membership = [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+    NSMutableData *membership = library ? [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)] : nil;
     for (int i = 0; i < count; i++) {
         NVNshaderData input; uint8_t header[0x68];
         if (!rtp_read((uint64_t)(uintptr_t)modules + (size_t)i * sizeof input, &input, sizeof input) ||
@@ -186,6 +190,8 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         NVNshaderData snapshot = {(uint64_t)(uintptr_t)code.bytes, header}; uint8_t digest[8];
         if (!nvn_shader_key(&snapshot, digest)) return rtp_error("module %d has no standard shader key", i);
         char text[17]; for (unsigned j = 0; j < 8; j++) snprintf(text + 2 * j, 3, "%02x", digest[j]); NSString *key = @(text);
+        want_note(&g_rt_keys, text);
+        if (!library) continue;
         NSDictionary *catalog = library->catalogByKey[key];
         if ((uintptr_t)input.control > UINT64_MAX - metaOffset) return rtp_error("module %d metadata address overflows", i);
         NSString *metadataSha = catalog ? rtp_metadata_sha((uintptr_t)input.control + metaOffset, metaBytes) : nil;
@@ -197,6 +203,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         [asSlots addObjectsFromArray:library->moduleAsSlots[key]];
         [snapshots addObject:@{@"key":key, @"entries":entries, @"metadata_sha256":metadataSha}];
     }
+    if (!library) return 0;
     if (asSlots.count != 1) return rtp_error("program requires %lu AS slots; the current kernel supports exactly one", (unsigned long)asSlots.count);
     NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->modules = [snapshots copy];
     rt->asSlot = asSlots.anyObject.intValue;

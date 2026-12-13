@@ -132,6 +132,19 @@ class Pairing(unittest.TestCase):
         self.assertEqual(dmsh_chain.mesh_pairs(self.g), {('1111111111111111', '2222222222222222'), ('3333333333333333', '2222222222222222')})
         self.assertEqual(dmsh_chain.inputs(self.g), recorded)   # compressed manifest produces identical profile input digest
 
+    def test_rt_modules_table(self):
+        before = dmsh_chain.inputs(self.g)
+        self.assertEqual(dmsh_chain.rt_modules(self.g), set())
+        table = self.g.table('rt_modules.tsv')
+        table.write_text('# recorded with DM_NVN_RT_KEYS\n')   # no key: the digest stays
+        self.assertEqual(dmsh_chain.inputs(self.g), before)
+        table.write_text('# recorded\n1111111111111111\n2222222222222222\tnote\n333\n')
+        self.assertEqual(dmsh_chain.rt_modules(self.g), {'1111111111111111', '2222222222222222'})
+        recorded = dmsh_chain.inputs(self.g)
+        self.assertNotEqual(recorded, before)
+        table.write_text('2222222222222222\n1111111111111111\n')
+        self.assertEqual(dmsh_chain.inputs(self.g), recorded)
+
     def test_mesh_pairs_from_the_split_geometry_pairs(self):   # every vertex / geometry pair of a variation (geo_pairs.tsv): the profile's, else the split's copy beside the package
         split_copy = self.package.parent / 'geo_pairs.tsv'
         split_copy.write_text('# kind: evidence  split\n4444444444444444\t2222222222222222\n')

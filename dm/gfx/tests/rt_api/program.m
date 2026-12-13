@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,9 @@ uint64_t nvn_new_serial(void) { return ++next_serial; }
 static void serial_put(uint64_t serial, NvProg *object) { CHECK(serial != 0 && object != nil); publications++; serials[@(serial)] = object; }
 static NvProg *serial_get(uint64_t serial) { return serials[@(serial)]; }
 static int mtl_addr_known(uint64_t a, uint64_t n) { (void)a; (void)n; return 1; }
+typedef struct { const char *env; pthread_mutex_t mu; } want_list;
+static unsigned keys_noted;
+static void want_note(want_list *w, const char *key) { CHECK(!strcmp(w->env, "DM_NVN_RT_KEYS") && strlen(key) == 16); keys_noted++; }
 #define DM_GAME_SHADER_KEY_SKIP_LEN 0
 #define DM_GAME_SHADER_KEY_SKIP_OFF 0
 /* PRODUCTION_SHADER_KEY */
@@ -93,7 +97,7 @@ static void invalid_catalogs(void) {
     m=mutable_metadata();for(NSString *k in [m[@"module_as_slots"] allKeys])m[@"module_as_slots"][k]=@[];
     load_catalog(m);unchanged_failure(inputs,3,1,0,0);
     load_catalog(base_metadata);pipeline_failure=1;unchanged_failure(inputs,3,1,0,0);pipeline_failure=0;
-    missing_shader=1;unchanged_failure(inputs,3,1,0,0);missing_shader=0;
+    unsigned noted=keys_noted;missing_shader=1;unchanged_failure(inputs,3,1,0,0);missing_shader=0;CHECK(keys_noted==noted+3);
 }
 static void success_and_handles(void) {
     load_catalog(base_metadata);prog_t p=fresh();CHECK(mtl_rt_program_set(&p,3,inputs,1,0,0));

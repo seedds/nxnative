@@ -122,6 +122,9 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
 // A pool's Finalize: its sharing-table entries go (retired, own_hook_drop; a new epoch), so do the entries of its live texture objects, whatever they hold, and every serial entry,
 // live or ghost, that names one of those textures, one of `also` (may be NULL) or a part of one (own_hook_parts), or a view of one (each a note). → how many sharing-table entries
 uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also);
+// A sparse virtual pool's unmap or overwrite of [lo, hi): overlapping sharing-table entries go (sparing live/pinned NVN_TEXTURE_FLAGS_SPARSE textures), along with every live or
+// ghost serial entry naming them. *serials (malloc'ed, caller frees; NULL when none) lists dropped serials. Caller holds g_smu. → how many sharing-table entries
+uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, uint64_t **serials, uint32_t *nserials);
 void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_key *k, id o));   // the entries that start at off in the pool (its cell of the index)
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o));
 typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at

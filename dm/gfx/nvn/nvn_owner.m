@@ -699,6 +699,53 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
     if (n) own_epoch();   // no note for the sharing table: the IDs of the pool's textures are many, and its finalize marks them gone besides (each serial entry that went has its note)
     return n;
 }
+// Sparse virtual pool unmap/overwrite of [lo, hi) (nvnMemoryPoolMapVirtual): detaching or replacing the physical backing of a virtual range invalidates non-sparse shared textures
+// overlapping [lo, hi) just as nvnMemoryPoolFinalize invalidates the whole pool. Walks only the affected 64 KB cells in g_alias_cells. Partially sparse textures (NVN_TEXTURE_FLAGS_SPARSE)
+// that are still held by a live texture object or pin are spared because their other tiles may stay mapped; finalized ones go. Caller holds g_smu.
+uint32_t own_pool_unmap_range_locked(const void *pool, int64_t lo, int64_t hi, uint64_t **serials, uint32_t *nserials) {
+    if (serials) *serials = NULL;
+    if (nserials) *nserials = 0;
+    if (!pool || !g_alias.n || hi <= lo) return 0;
+    uint32_t n = 0, cap = 0; alias_key *ks = NULL;
+    for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL; c++) {
+        uint64_t ck[2] = {(uint64_t)(uintptr_t)pool, (uint64_t)c};
+        const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
+        for (uint32_t i = 0; v && i < v->n; i++) {
+            const alias_key *k = &v->e[i].k;
+            if (k->off >= hi || v->e[i].end <= lo) continue;
+            if (c != ((k->off > lo ? k->off : lo) >> ALIAS_CELL)) continue;
+            void *val = nvn_hm_get(&g_alias, k); if (!val) continue;
+            if ((k->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && serial_table_holds(val)) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 16;
+                alias_key *nk = realloc(ks, cap * sizeof *ks);
+                if (!nk) ODIE("the unmapped virtual range's shared textures");
+                ks = nk;
+            }
+            ks[n++] = *k;
+        }
+    }
+    if (!n) return 0;
+    CFMutableSetRef gone = CFSetCreateMutable(NULL, (CFIndex)n, NULL);
+    if (!gone) ODIE("the unmapped virtual range's shared textures");
+    int dropped_held_buf = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        id o = hm_get_id(&g_alias, &ks[j]);
+        if (!o) continue;
+        if (ks[j].d.target == NVN_TEXTURE_TARGET_BUFFER && treg_table_holds((__bridge const void *)o)) dropped_held_buf = 1;
+        gone_add(gone, o);
+    }
+    uint64_t *sers = NULL; uint32_t nsers = 0;
+    if (CFSetGetCount(gone)) drop_entries_naming_locked(gone, 1, 1, &sers, &nsers);
+    CFRelease(gone);
+    for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
+    free(ks);
+    g_alias_evicted += n; g_alias_pool_entries += nsers;
+    if (dropped_held_buf) own_epoch();
+    if (serials && nserials) { *serials = sers; *nserials = nsers; }
+    else free(sers);
+    return n;
+}
 own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials) {
     own_dead_stats st = {0}; *serials = NULL; *nserials = 0;
     if (!g_alias.n) return st;

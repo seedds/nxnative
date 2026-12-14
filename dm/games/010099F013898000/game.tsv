@@ -22,5 +22,10 @@ sys_resource	0x2000000
 stdalloc_cap	0x38000000
 
 depth_mode	zero
+
+# Saber steps by elapsed time. The stock two-tick present interval limits rendering to 30 fps.
+fps_target	60
+present_interval	display
+
 shader_groups	/preload/=preload /common/=common /.nrr/=nrr
 shader_note	World War Z shaders

@@ -22,13 +22,21 @@ The shader split reads 47 indexed caches from `preload/paks/client/initial.pak`.
 
 **Resolved on the Mac in this scene.** With only that barrier, a teammate still disappeared for one frame twice after control passed to the player on the rooftop. Draw counts fell from 566 to 515 and from 563 to 516. The earlier clear (`cb6b5be14c70bb1a` at `main+0x1c87f84`) and the first atomic ORs (`5aacbcbde96baac9`) use the same visibility buffer. In alternating 120-frame intervals, six isolated drops of 24–33 draws occurred in 960 frames without ordering the clear and none in 960 frames with it. With both barriers in the rewritten game and diagnostic overrides off, a scan of 1,260 consecutive frames starting at the transition to player control found no single-frame character disappearances. The game selected a different playable character for that run.
 
+## Frame rate
+
+The default is 60 fps. Choose 30 fps in the launcher's **Frame rate** setting or set `DM_FPS_TARGET=30` for the original rate. The game asks NVN for two ticks per frame on a 60 Hz clock. The profile uses [shared NVN display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) to present every tick at 60 or every other tick at 30. These settings also apply to derived profiles. They require no executable patch.
+
+In 1.0.8 the update loop at `main+0x14ca198` subtracts the previous system tick from `nn::os::GetSystemTick()` and divides by the tick frequency. It applies the game's time scale, smoothing and limits before storing the step at `main+0x14ca6a0` and adding it to the game clock at `main+0x14ca6c4`.
+
+On the New York rooftop, the M6 Mac rendered 600 frames at the default and 300 with the 30 fps option over matching 10-second windows without screenshots. Metal recorded 599 and 300 displayed frames respectively. Over 10.001 seconds of real time the game clock advanced 10.000 seconds at 60 fps and 10.004 seconds at 30 fps. A separate burst of 60 consecutive captures at the new default showed 60 distinct frames. These are standing-still results. Loading and first-time pipeline creation still cause pauses.
+
 ## Mac validation
 
-The Mac development build on Apple M6 (macOS 27.2.1, Xcode 27.2) compiled all 44,040 shader stages with no unresolved bindings. The game requests a two-tick presentation interval on a 60 Hz clock. The profile keeps that setting.
+The Mac development build on Apple M6 (macOS 27.2.1, Xcode 27.2) compiled all 44,040 shader stages with no unresolved bindings.
 
 On first launch, Saber's licence agreement and the separate privacy agreement are required for offline play. The test used an isolated save. Press A at the title, wait for the connection attempt to finish, dismiss the offline notice with B, then select Campaign → Offline → Episode 1 New York → Descent → Ready.
 
-On the M6 Mac, the 1280 × 720 licence screen ran at 30.0 fps. The game joined the local server, played the opening sequence and reached “Find a way down” with the city, rooftop, teammates and HUD visible. Consecutive captures of the main menu, lobby and rooftop no longer showed the alternating disappearance. Standing still on the rooftop, the host measured 540 frames over 18 seconds without screenshots (30.0 fps, median 33.33 ms, 95th percentile 33.39 ms, median GPU time 11.66 ms). Including screenshot captures, the 30-second window averaged 29.9 fps (896 frames).
+At the original 30 fps cap on the M6 Mac, the 1280 × 720 licence screen ran at 30.0 fps. The game joined the local server, played the opening sequence and reached “Find a way down” with the city, rooftop, teammates and HUD visible. Consecutive captures of the main menu, lobby and rooftop no longer showed the alternating disappearance. Standing still on the rooftop, the host measured 540 frames over 18 seconds without screenshots (30.0 fps, median 33.33 ms, 95th percentile 33.39 ms, median GPU time 11.66 ms). Including screenshot captures, the 30-second window averaged 29.9 fps (896 frames).
 
 With both visibility barriers, the host again rendered 540 frames in 18 seconds. That capture run lacked usable display timestamps. A separate run placed the previously missing teammate under player control. She remained visible in samples at the handoff. Metal recorded 360 displayed frames in 12 seconds without screenshots on the rooftop (30.0 fps, 95th percentile display interval 33.33 ms, no drops).
 

@@ -371,7 +371,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
             'gl_capture': (gl and not gl_fixed and not gl_files, 'no standalone GLSL shader files in the RomFS: the game may assemble its shaders at run time (LÖVE: Balatro), captured by booting it on the Mac'),
             'glslc_capture': (not vulkan and not gl and bool(glsl_src or romfs_glsl) and 'glslcCompile' in imports and bool(glslc_mods) or nro_glslc,
                               f'the NROs the game loads call glslcCompile in {", ".join(glslc_mods)}: shaders compiled at run time (Portal), captured by booting it on the Mac' if nro_glslc and not ((glsl_src or romfs_glsl) and 'glslcCompile' in imports) else
-                              f'the RomFS holds {romfs_glsl} GLSL source files and main calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Turrican Anthology Vol. I), captured by booting it on the Mac' if romfs_glsl and not glsl_src else
+                              f'found GLSL in {romfs_glsl} RomFS file{"s" if romfs_glsl != 1 else ""} and a glslcCompile import from {", ".join(glslc_mods) or "no loaded module"}. Capturing shaders at boot on the Mac' if romfs_glsl and not glsl_src else
                               f'main holds {glsl_src} GLSL sources and calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Fire Emblem: Three Houses), captured by booting it on the Mac'),
             'ue_decode': (not vulkan and not gl and bool(unreal_paks), f'{unreal_paks} Unreal source(s) selected for shared shader archive preparation'),
             'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl or oodle_dcx or oodle_drp), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
@@ -416,12 +416,16 @@ def ue3_oodle_package(h, ext=''):
 
 
 def romfs_glsl_files(romfs):
-    """The RomFS's .vert / .frag files that hold GLSL as text (glsl_text)"""
+    """Count text .vert / .frag files and Lua scripts containing GLSL for run-time compilation."""
     n = 0
     for d, _, names in os.walk(romfs):
         for name in names:
             if name.lower().endswith(('.vert', '.frag')):
                 with open(Path(d) / name, 'rb') as f: n += glsl_text(f.read(4096))
+            elif name.lower().endswith('.lua'):
+                # Visionaire supplies #version separately. Look for a shader entry point and an output in the script.
+                with open(Path(d) / name, 'rb') as f: script = f.read(1 << 20)
+                if (b'gl_Position' in script or b'gl_FragColor' in script) and glsl_text(script) and re.search(GL_ENTRY, script): n += 1
     return n
 
 

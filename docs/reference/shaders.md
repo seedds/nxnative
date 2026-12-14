@@ -3778,12 +3778,19 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 - **Symptom:** shaders missing from the map that no game file holds.
 - **Cause:** a game whose shaders come from its own GLSLC at boot has no file holding their output. KTGL compiles 9 built-in GLSL shaders at boot with the game's own GLSLC (`glslcCompile` from `main+0x9c89f8`; the sources are strings in `main`).
-- **Fix:** they are captured once on the Mac (`DM_GLSLC_CAPTURE`): `DM_GLSLC_CAPTURE=<dir>` saves every compile's output (`hle_glslc.c`; the compile object's first word points at {status, output}), and `shader_split.py` reads `<version dir>/glslc_capture` (the NSP script makes it for any game whose `main` imports `glslcCompile` and holds GLSL sources or, with none there, whose RomFS holds `.vert` / `.frag` files). The outputs are identical on every run. `shader_split.py` asks for captured GLSLC outputs only when a module of the profile's defines `glslcCompile`, as `profile_guess.py` does.
+- **Fix:** The NSP script checks for a `glslcCompile` import in `main`, a definition in a loaded module and GLSL in the executable, loose shader files or [Lua scripts](#glsl-embedded-in-lua-scripts). During a Mac boot, `DM_GLSLC_CAPTURE=<dir>` makes `hle_glslc.c` save each compiler output. The compile object's first word points at `{status, output}`. The outputs are identical on each run, so `shader_split.py` can reuse them from `<version dir>/glslc_capture`.
 - **Found on:**
   - [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) (SDK 6.5.0): the 2D primitive, text and loading-feather shaders.
   - [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (SDK 8.2.1): its two built-in programs are captured on the Mac the same way; they compile only once the host reports the GLSLC's GPU code version ([next entry](#glslc-gpu-code-version-against-the-drivers-range)).
   - [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md): `subsdk0` is NVN's runtime GLSL compiler and `main` imports `glslcCompile*`, but up to the house, the beach and the menus every shader the game loaded was in the offline tables.
   - [Captain Toad: Treasure Tracker](../../dm/games/01009BF0072D4000/README.md) (the rule that a module must define `glslcCompile`): `main` imports `glslcCompile` and holds agl's GLSL sources, but no module defines it, so nothing is compiled at run time.
+
+### GLSL embedded in Lua scripts
+
+- **Symptom:** The shader split finds no shaders in `main` or the RomFS even though `main` imports `glslcCompile` from a loaded module.
+- **Cause:** The renderer builds shader source from Lua strings and a separate version directive. Looking for a complete source in `main` or a loose `.vert` or `.frag` misses both parts.
+- **Fix:** `profile_guess.py` also checks text Lua scripts for a GLSL entry point and either `gl_Position` or `gl_FragColor` in the first MiB. With a matching compiler import and provider, this selects the [existing GLSLC capture](#built-in-shaders-compiled-with-the-games-own-glslc).
+- **Found on:** [Ken Follett's The Pillars of the Earth](../../dm/games/010000C013C42000/README.md#found-on-this-game).
 
 ### A run-time compile that waits for a button press
 

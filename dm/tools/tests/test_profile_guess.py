@@ -260,6 +260,19 @@ class GlslSources(unittest.TestCase):
             (root / 'shaders/empty.frag').write_bytes(b'')
             self.assertEqual(pg.romfs_glsl_files(root), 2)
 
+    def test_glsl_in_lua_without_version_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'sprite.lua').write_bytes(b'local vert = [[void main () { gl_Position = position; }]]')
+            (root / 'effect.LUA').write_bytes(b'local frag = [[void main() { gl_FragColor = color; }]]')
+            (root / 'names.lua').write_bytes(b'return "gl_Position"')
+            (root / 'other.lua').write_bytes(b'local code = [[void main() {}]]')
+            (root / 'binary.lua').write_bytes(b'\x1bLua\0void main() { gl_Position = p; }')
+            count = pg.romfs_glsl_files(root)
+            self.assertEqual(count, 2)
+            imports = {'nvnBootstrapLoader', 'glslcCompile'}
+            self.assertTrue(pg.shader_sources(imports, 0, ['subsdk1'], 0, 0, romfs_glsl=count)['glslc_capture'][0])
+            self.assertFalse(pg.shader_sources(imports, 0, [], 0, 0, romfs_glsl=count)['glslc_capture'][0])
 
     def test_glsl_files_are_gl_sources(self):   # Mega Man Legacy Collection's shaders/nx/*.glsl, which gl_shaders.py reads: no run-time capture
         self.assertIn('.glsl', pg.GL_FILES)

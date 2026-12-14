@@ -908,7 +908,8 @@ class Registry(unittest.TestCase):
         import types
         emitted, sites, puts = [], [], []
         ctx = types.SimpleNamespace(
-            base=base, others=others, found=found,
+            base=base, others=others, found=found, state=slot,
+            render_scale=0, step_max=0, capabilities=set(),
             here=lambda: patch_base + 4 * len(emitted),
             emit=lambda w: emitted.append(w & 0xffffffff),
             site=lambda off, orig: sites.append((off, orig)),
@@ -1185,6 +1186,269 @@ class Registry(unittest.TestCase):
                 self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def _make_fde_import_image(self, fns, sym_plts):
+        """Build a minimal 0x6000-byte MOD0+FDE image with PLT import stubs {sym: plt_off}."""
+        import struct
+        from nso_asm import ADRP
+        out = self._make_fde_image(fns)
+        out.extend(bytes(0x2000))  # extend to 0x6000 for dynamic/plt metadata cleanly below 0x4000..0x6000
+        struct.pack_into('<i', out, 0x24, 0x4000 - 0x20)  # MOD0->DT_DYNAMIC at 0x4000
+        strtab, symtab, jmprel, got = 0x4200, 0x4400, 0x4800, 0x5000
+        str_pos = strtab + 1
+        items = list(sym_plts.items())
+        for idx, (sym, plt) in enumerate(items, 1):
+            raw = sym.encode('ascii') + b'\0'
+            out[str_pos:str_pos + len(raw)] = raw
+            struct.pack_into('<I', out, symtab + idx * 24, str_pos - strtab)
+            str_pos += len(raw)
+            slot = got + idx * 8
+            struct.pack_into('<QQq', out, jmprel + (idx - 1) * 24, slot, (idx << 32) | 1026, 0)
+            lo = slot & 0xfff
+            struct.pack_into(
+                '<4I', out, plt,
+                ADRP(16, plt, slot),
+                0xf9400211 | ((lo // 8) << 10),
+                0x91000210 | (lo << 10),
+                0xd61f0220,
+            )
+        dyn = [(5, strtab), (6, symtab), (20, 7), (23, jmprel), (2, len(items) * 24), (0, 0)]
+        for i, (t, v) in enumerate(dyn):
+            struct.pack_into('<qQ', out, 0x4000 + i * 16, t, v)
+        return out
+
+    def test_links_awakening_physx_completion_release_locator(self):
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/01006BB00C6F0000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, get_name=0x500, rel_off=0x510, with_str=True, extra_str=False, wrong_release=False):
+            a0, a1 = self._adrp_add_insns(get_name, 0x2100, 0)
+            rel_ws = [0xaa0003e0 if wrong_release else 0xf9400008, 0xf9400101, 0xd61f0020]
+            out = self._make_fde_image({get_name: [a0, a1, 0xd65f03c0], rel_off: rel_ws})
+            if with_str:
+                s = b'Substep Completion Task\0'
+                out[0x2100:0x2100 + len(s)] = s
+            if extra_str:
+                out[0x2200:0x2218] = b'Substep Completion Task\0'
+            return out
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None)
+        self.assertEqual(cuts, [(0x510, '080040f9', 'c0035fd6', cuts[0][3])])
+        for bad_img in (
+            make_img(with_str=False),
+            make_img(extra_str=True),
+            make_img(wrong_release=True),
+            make_img(rel_off=0x700),
+        ):
+            bad_logs = []
+            self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_paper_mario_ttyd_frame_step_locators(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import locate_stub, resolve
+
+        m = MODS[REPO / 'dm/games/0100ECD018EBE000/patches.py']
+        cut_rule, = m.MATCH_CUTS['main']
+        fs_rule, = m.MATCH_FRAME_STEP['main']
+        self.assertEqual(cut_rule['calls'], fs_rule['calls'])
+
+        def make_img(*, at=0x400, floor_reg=10, dup_caller=False, with_floor=True, with_step=True):
+            plts = {'_ZN2nn2oe25GetProgramTotalActiveTimeEv': 0x1c00, '_ZN2nn2os13ConvertToTickENS_8TimeSpanE': 0x1c20}
+            fn = [NOP] * 24
+            fn[1] = BL(at + 4, 0x1c00)
+            fn[2] = BL(at + 8, 0x1c20)
+            if with_floor:
+                fn[5] = 0x52800040 | floor_reg                  # mov w<reg>, #2
+                fn[7] = 0x7100091f                              # cmp w8, #2
+                fn[8] = 0x1a80c108 | (floor_reg << 16)          # csel w8, w8, w<reg>, gt
+            if with_step:
+                fn[14] = 0x91008260                             # add x0, x19, #0x20
+                fn[15] = 0xbd004660                             # str s0, [x19, #0x44]
+                fn[16] = BL(at + 64, 0x200)
+                fn[17] = 0x91016260                             # add x0, x19, #0x58
+            fns = {0x200: [0xd65f03c0], at: fn}
+            if dup_caller:
+                fns[0x700] = [BL(0x700, 0x1c00), BL(0x704, 0x1c20), 0xd65f03c0]
+            return self._make_fde_import_image(fns, plts)
+
+        img = make_img()
+        cuts = resolve(img, 0x2000, [cut_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(0x414, '4a008052', '2a008052')])
+        fs_res = locate_stub(img, 0x2000, [fs_rule], lambda _: None)
+        assert fs_res is not None
+        _, base, others, found = fs_res
+        self.assertEqual((base, found), (0x400, {'step_delta': 60, 'orig': '604600bd'}))
+        emitted, sites, puts = self._run_stub_ctx(fs_rule, base, others, found, img)
+        self.assertEqual(sites, [(0x43c, '604600bd')])
+        self.assertEqual(emitted[-1], B(0x1800 + 4 * (len(emitted) - 1), 0x440))
+        self.assertEqual(puts[0][0], 0x43c)
+
+        for bad_kw in ({'dup_caller': True}, {'with_floor': False}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [cut_rule], lambda _: None), [])
+        for bad_kw in ({'dup_caller': True}, {'with_step': False}):
+            self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [fs_rule], lambda _: None))
+
+    def test_dark_souls_remastered_limiter_and_step_locators(self):
+        import struct
+        from nso_asm import ADRP, BL, NOP
+        from nso_match import Image, resolve
+
+        m = MODS[REPO / 'dm/games/01004AB00A260000/patches.py']
+        lim_rule, step_rule = m.MATCH_CUTS['main']
+
+        # Ensure synthetic step_fn matches _step_fn_fp using a 0x3c helper stub (identical words via nso_match body).
+        # Build step_fn image first? Actually we check negative invariants + real signature logic by mocking _step_fn_fp or using exact words!
+        # Since _step_fn_fp hashes 15 exact instructions + no branches, reproduce those exact 15 words from DSR:
+        step_fn_words = [
+            0xbd402001, 0x1e203821, 0x1e202028, 0xbd002001, 0x54000065,
+            0xb900201f, 0x3900701f, 0xbd402801, 0x1e203820, 0x1e202008,
+            0xbd002800, 0x54000065, 0xb9402408, 0xb9002808, 0xd65f03c0,
+        ]
+        self.assertEqual(Image(self._make_fde_image({0x300: step_fn_words}), 0x2000).fingerprint(0x300), m._step_fn_fp)
+
+        def make_img(*, wrong_tick=False, extra_lim=False, wrong_const=False, dup_60=False):
+            plts = {'_ZN2nn2os13GetSystemTickEv': 0x1c00}
+            fns = {
+                0x300: step_fn_words,
+                0x360: [BL(0x360, 0x1c00), 0xd65f03c0] if not wrong_tick else [0xd65f03c0],
+                0x500: [NOP, 0x321f0fe1, 0xaa1303e0, BL(0x50c, 0x360), 0xf9401660, 0xd65f03c0],
+                0x600: [ADRP(8, 0x600, 0x2000), 0xbd404108, 0x4ea81d00, BL(0x60c, 0x300), 0xd65f03c0],  # +0x40 in page 0x2000
+            }
+            if extra_lim:
+                fns[0x700] = [0x321f0fe1, 0xaa1303e0, BL(0x708, 0x360), 0xf9401660, 0xd65f03c0]
+            out = self._make_fde_import_image(fns, plts)
+            struct.pack_into('<I', out, 0x2040, 0x3f800000 if wrong_const else 0x3d088889)
+            struct.pack_into('<I', out, 0x2080, 0x3c888889)  # imm12 = 0x20 -> 0xbd408108 = '088140bd'
+            if dup_60:
+                struct.pack_into('<I', out, 0x2084, 0x3c888889)
+            return out
+
+        img = make_img()
+        cuts = resolve(img, 0x2000, [lim_rule, step_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x504, 'e10f1f32', '81078052'),
+            (0x604, '084140bd', '088140bd'),
+        ])
+        for bad_kw in ({'wrong_tick': True}, {'extra_lim': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [lim_rule], lambda _: None), [])
+        for bad_kw in ({'wrong_const': True}, {'dup_60': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [step_rule], lambda _: None), [])
+
+    def test_trails_from_zero_dxvk_predicates_locator(self):
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/01001920156C2000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, count=67, omit=None, split_fail=False):
+            # Build DXVK feature checker at 0x200..0x200 + (count * 4 + 2) * 4 bytes
+            ws = []
+            fail_idx = count * 4
+            offs = [0x14 + 4 * i for i in range(count - 1)] + [0x1e0]
+            if omit is not None:
+                offs = [0x200 + i * 4 if x == omit else x for i, x in enumerate(offs)]
+            for idx, b_off in enumerate(offs):
+                base = idx * 4
+                target_idx = fail_idx + 1 if (split_fail and idx == 10) else fail_idx
+                delta_words = target_idx - (base + 3)
+                a_off = 0x75c + 4 * idx
+                ws.extend([
+                    0xb9400008 | ((a_off // 4) << 10),
+                    0x35000068,
+                    0xb9400028 | ((b_off // 4) << 10),
+                    0x35000008 | ((delta_words & 0x7ffff) << 5),
+                ])
+            ws.extend([0x52800000, 0xd65f03c0])  # fail: mov w0, #0; ret
+            return self._make_fde_image({0x200: ws})
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(cuts), 9)
+        self.assertTrue(all(c[2] == '1f2003d5' for c in cuts))
+        for bad_img in (make_img(count=40), make_img(omit=0x24), make_img(split_fail=True)):
+            self.assertEqual(resolve(bad_img, 0x2000, [rule], lambda _: None), [])
+
+    def test_xc3_malloc_region_and_arena_locator(self):
+        from nso_asm import B, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/010074F013262000/patches.py']
+        rule, = [r for r in m.MATCH_CUTS['main'] if r.get('alias_only')]
+
+        def make_img(*, wrong_region=False, extra_arena=False, missing_cap=False):
+            reg = [0xd2c001c0 if wrong_region else 0xd2c001e0, 0x52800021, 0x2a1f03e2, B(0x20c, 0x100)]
+            arena = [NOP] * 16
+            arena[2] = 0xb24083e9
+            arena[3] = 0xf2a00049
+            arena[8] = 0xb25f7be9
+            arena[9] = 0xf2bfffc9
+            arena[10] = NOP if missing_cap else 0xf2c00028
+            fns = {0x100: [0xd65f03c0], 0x200: reg, 0x400: arena}
+            if extra_arena:
+                fns[0x600] = list(arena)
+            return self._make_fde_image(fns)
+
+        alias = set()
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None, alias_only=alias)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x200, 'e001c0d2', '2000c0d2'),
+            (0x408, 'e98340b2', 'e9ff9fd2'),
+            (0x40c, '4900a0f2', '4900a4f2'),
+            (0x420, 'e97b5fb2', 'e98361b2'),
+            (0x424, 'c9ffbff2', 'c9ffbbf2'),
+            (0x428, '2800c0f2', '4800a4f2'),
+        ])
+        self.assertEqual(alias, {0x200, 0x408, 0x40c, 0x420, 0x424, 0x428})
+        for bad_kw in ({'wrong_region': True}, {'extra_arena': True}, {'missing_cap': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None), [])
+
+    def test_batman_arkham_knight_gmalloc_and_task_ring_locators(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100ACD0163D0000/patches.py']
+        gm_rule, ring_rule = m.MATCH_CUTS['main']
+        plts = {
+            '__cxa_guard_acquire': 0x1c00,
+            '__cxa_guard_release': 0x1c20,
+            '_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE': 0x1c40,
+        }
+
+        def make_img(*, guard_mismatch=False, far_push=False, with_37gb=True):
+            a0, a1 = self._adrp_add_insns(0x400, 0x2200, 0)
+            r0, r1 = self._adrp_add_insns(0x440, 0x2220 if guard_mismatch else 0x2200, 0)
+            s0, _ = self._adrp_add_insns(0x414, 0x2400, 8)
+            gm = [NOP] * 20
+            gm[0], gm[1], gm[2] = a0, a1, BL(0x408, 0x1c00)
+            gm[3], gm[4], gm[5] = NOP, 0x34000040, s0
+            gm[10], gm[11] = (0xd2a80001, 0xf2c00121) if with_37gb else (NOP, NOP)
+            gm[16], gm[17], gm[18] = r0, r1, BL(0x448, 0x1c20)
+
+            pop_fn = [
+                BL(0x800, 0x1c40), 0xf9400268, 0x52800035,
+                0xb9401e69, 0x92403d29, 0xf8697908, 0xd65f03c0,
+            ]
+            push_at = 0x1900 if far_push else 0xa00
+            push_fn = [
+                BL(push_at, 0x1c40), 0x92403d4a, 0xf82a7928,
+                0xb9401a68, 0x11000508, 0xd65f03c0,
+            ]
+            return self._make_fde_import_image({0x400: gm, 0x800: pop_fn, push_at: push_fn}, plts)
+
+        img = make_img()
+        gm_cuts = resolve(img, 0x2000, [gm_rule], lambda _: None)
+        self.assertEqual(len(gm_cuts), 1)
+        self.assertEqual(gm_cuts[0][:3], (0x414, gm_cuts[0][1], (B(0x414, 0x440) & 0xffffffff).to_bytes(4, 'little').hex()))
+        ring_cuts = resolve(img, 0x2000, [ring_rule], lambda _: None)
+        self.assertEqual(len(ring_cuts), 7)
+        self.assertEqual([c[0] for c in ring_cuts], [0xa04, 0xa08, 0xa0c, 0xa10, 0x804, 0x80c, 0x810])
+        for bad_kw in ({'guard_mismatch': True}, {'with_37gb': False}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [gm_rule], lambda _: None), [])
+        self.assertEqual(resolve(make_img(far_push=True), 0x2000, [ring_rule], lambda _: None), [])
+
     def test_sdk_wide_rules_change_what_their_names_say(self):
         # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
         # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.
@@ -1388,7 +1652,7 @@ class RewriteKey(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
-        gid = '0100ECD018EBE000'   # Paper Mario: The Thousand-Year Door: a main in its own patches.py, an sdk build in sdk_patches.py
+        gid = '01000F0002BB6000'   # Wargroove: a kept build-bound main in its own patches.py, an sdk build in sdk_patches.py
         for bid, m in builds_of(gid).items():
             if m in ('main', 'sdk'): (tmp / m).write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
         got = nsp.patch_files(REPO, tmp, ['main', 'sdk'])

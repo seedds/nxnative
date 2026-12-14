@@ -17,6 +17,12 @@
 #include "hle.h"
 #include <math.h>
 #include <stdio.h>
+
+// UIKit stores a frame as center + bounds, so reading back a fractional-width frame can differ from the set rect in the last bits
+static BOOL DuoRectsMatch(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
+           fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
+}
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
 
@@ -1127,7 +1133,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         root.view.frame = landscape;
         [root.view setNeedsLayout]; [root.view layoutIfNeeded];
         DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, fit.game));
 
         dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
         dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
@@ -1135,7 +1141,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_Y", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, custom.game));
 
         // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
         [pad setValue:@YES forKey:@"tap"];
@@ -1151,7 +1157,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_X", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, moved.game));
         XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
         DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
         [self beginTouches:@[after] onPad:pad];
@@ -1254,7 +1260,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     BOOL duo = [[root valueForKey:@"hingeStatus"] integerValue] != 0 || !CGRectIsNull(division);
     UIEdgeInsets insets = dm_game_safe_insets(root.view.bounds, root.view.safeAreaInsets, duo);
     DmLayout layout = dm_layout(root.view.bounds, insets, partiallyOpen, division, DM_PICTURE_16_9);
-    XCTAssertTrue(CGRectEqualToRect(game.frame, layout.game),
+    XCTAssertTrue(DuoRectsMatch(game.frame, layout.game),
                   @"The production game view must use the current scene bounds and native division region: actual %@, expected %@",
                   NSStringFromCGRect(game.frame), NSStringFromCGRect(layout.game));
     XCTAssertTrue(CGRectEqualToRect(pad.frame, root.view.bounds));
@@ -1434,7 +1440,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
                           @"The root must query UIKit's IncludeInactive option for the division boundary");
             XCTAssertFalse(region.isActive, @"This boundary case must use an inactive native division");
             XCTAssertTrue(expected.separated);
-            XCTAssertTrue(CGRectEqualToRect(game.frame, expected.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, expected.game),
                           @"An inactive but valid horizontal division should still separate the panels");
 
             hinge.status = UIHingeStatusFullyOpen;
@@ -1443,7 +1449,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
             DmLayout fullyOpen = dm_layout(view.bounds, dm_game_safe_insets(view.bounds, view.safeAreaInsets, YES), NO, region.frame, DM_PICTURE_16_9);
             XCTAssertEqual(fullyOpen.separated, view.bounds.size.height > view.bounds.size.width,
                            @"A fully-open landscape display overlays while portrait remains separated");
-            XCTAssertTrue(CGRectEqualToRect(game.frame, fullyOpen.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, fullyOpen.game),
                           @"Fully-open layout follows the stable portrait-split, landscape-overlay policy");
         } @finally {
             object_setClass(view, originalClass);

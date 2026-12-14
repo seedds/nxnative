@@ -738,13 +738,31 @@ class Registry(unittest.TestCase):
     def test_ocarina_movie_frame_counts_pictures(self):
         # the movie's frame, which its event's timeline (subtitles, voice, logo) follows, gained 1 per frame drawn, half the pictures once the player takes two a frame. Both draws
         # replace ldr w8, [x20, #0x2f8]; add w8, w8, #1 with ldr x8, [x20, #0x10]; ldr w8, [x8, #0xc] (the player's pictures taken), keeping the store after them
+        import struct
+        from nso_asm import BL
+        from nso_match import resolve
         m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
         rule, = [r for r in m.MATCH_CUTS['main'] if r['name'] == m.movie_frame]
-        self.assertEqual(len(rule['functions']), 2)
-        for fn in rule['functions']:
-            (delta, old, new, why), = fn['cuts']
+        self.assertTrue(callable(rule.get('locate')))
+        def draw(start):
+            return [0xf9400a80, BL(start + 4, 0x100), 0x360000c0, 0x52800028, 0x3900a688, 0xb942fa88, 0x11000508, 0xb902fa88, 0xd65f03c0]
+        fns = {0x100: [0xd65f03c0], 0x200: draw(0x200), 0x300: draw(0x300)}
+        out = bytearray(0x4000)
+        struct.pack_into('<I', out, 4, 0x20); out[0x20:0x24] = b'MOD0'
+        struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+        out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+        struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
+        struct.pack_into('<II', out, 0x3200, 16, 0); out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+        for i, (s, ws) in enumerate(sorted(fns.items())):
+            struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
+            fde = 0x3240 + i * 24
+            struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
+            struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
+        cuts = resolve(out, 0x2000, [rule], report=lambda _: None)
+        self.assertEqual(len(cuts), 2)
+        for off, old, new, why in cuts:
             self.assertEqual((old, new), ('88fa42b908050011', '880a40f9080d40b9'), why)
-            self.assertLess(delta + 8, fn['size'])
+            self.assertIn(off, (0x214, 0x314))
         self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
 
     def test_sdk_wide_rules_change_what_their_names_say(self):

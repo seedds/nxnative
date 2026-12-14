@@ -340,7 +340,7 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
-                if 'calls' in r:
+                if 'calls' in r or 'locate' in r:
                     lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
                     continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)

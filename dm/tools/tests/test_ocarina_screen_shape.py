@@ -26,7 +26,7 @@ except ImportError:
 spec = importlib.util.spec_from_file_location('ocarina_patches', Path(__file__).resolve().parents[2] / 'games/0400486024DEC000/patches.py')
 assert spec is not None and spec.loader is not None
 patch = importlib.util.module_from_spec(spec); spec.loader.exec_module(patch)
-OTHERS = patch.MATCH_FRAME_STEP['main'][0]['others']
+OTHERS = {k: {'size': 0, 'fingerprints': []} for k in patch.MATCH_FRAME_STEP['main'][0]['others']} | patch.screen_shape_functions
 FUNCTIONS = {name: 0x100000 + i * 0x10000 for i, name in enumerate(OTHERS)}
 
 
@@ -37,7 +37,7 @@ def record_hooks(others):
         cursor[0] += 4
 
     ctx = types.SimpleNamespace(here=lambda: cursor[0], emit=emit, site=sites.__setitem__, put=lambda off, words, why: None,
-                                state=0x9000000, base=0, others=others, capabilities=capabilities)
+                                state=0x9000000, base=0, others=others, found=None, capabilities=capabilities)
     patch.frame_step(ctx)
     return sites, capabilities
 
@@ -45,7 +45,7 @@ def record_hooks(others):
 class Placement(unittest.TestCase):
     def test_movie_draw_site(self):
         # the movie's draw is one of the screen shape's functions, and its stub replaces the instruction after the viewport is built (ldp x9, x8, [x19, #0x18] at +0x64)
-        self.assertEqual(OTHERS['movie draw']['size'], 0x158)
+        self.assertEqual(patch.screen_shape_functions['movie draw']['size'], 0x158)
         sites, capabilities = record_hooks(FUNCTIONS)
         self.assertEqual(sites[FUNCTIONS['movie draw'] + 0x64], '69a241a9')
         self.assertEqual(len(sites), 23)   # frame step, DRS, two render-scale hooks, and 19 aspect hooks

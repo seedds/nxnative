@@ -10,6 +10,7 @@ import importlib.util
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,8 @@ import types
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import MOVX   # noqa: E402
+from nso_asm import BL, MOVX, NOP   # noqa: E402
+from nso_match import Image, MatchError, locate_stub, resolve   # noqa: E402
 spec = importlib.util.spec_from_file_location('ocarina_patches', Path(__file__).resolve().parents[2] / 'games/0400486024DEC000/patches.py')
 assert spec is not None and spec.loader is not None
 patch = importlib.util.module_from_spec(spec)
@@ -277,6 +279,137 @@ int main(void) {
             run = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(run.stdout.strip(), 'ok')
+
+
+def _synth_image(functions):
+    out = bytearray(0x6000)
+    struct.pack_into('<I', out, 4, 0x20)
+    out[0x20:0x24] = b'MOD0'
+    struct.pack_into('<ii', out, 0x30, 0x5000 - 0x20, 0x500c + len(functions) * 8 - 0x20)
+    out[0x5000:0x5004] = bytes((1, 0x1b, 3, 0x3b))
+    struct.pack_into('<iI', out, 0x5004, 0x5200 - 0x5004, len(functions))
+    struct.pack_into('<II', out, 0x5200, 16, 0)
+    out[0x5208:0x5211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+    for i, (start, words) in enumerate(sorted(functions.items())):
+        struct.pack_into('<' + 'I' * len(words), out, start, *words)
+        fde = 0x5240 + i * 24
+        struct.pack_into('<ii', out, 0x500c + i * 8, start - 0x5000, fde - 0x5000)
+        struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x5200, start - (fde + 8), len(words) * 4)
+    return out
+
+
+def _ocarina_synth_funcs(*, fr_pad=0, rs_reg=20, rs_field=0xe5c, rs_pad=0, fr_clobber_x16=False,
+                         fr_read_s0=False, rs_read_s0=False, movie_reg=20, movie_split_helper=False):
+    ret = 0xd65f03c0
+    fr_addr, dl_addr, du_addr, rs_addr = 0x100, 0x400, 0x800, 0xc00
+    mv_h1, mv_h2, mv_d1, mv_d2 = 0x1400, 0x1440, 0x1500, 0x1600
+    fr = [NOP] * fr_pad + [
+        0x1e27d002,   # fmov s2, #30.0
+        0xbd42caa0,   # ldr s0, [x21, #0x2c8]
+        0x39493ea8,   # ldrb w8, [x21, #0x24f]
+        0x5e21d800,   # scvtf s0, s0
+        0x7200011f,   # tst w8, #1
+        0x52a84e08,   # mov w8, #0x42700000
+        0x1e270101,   # fmov s1, w8
+        0x1e220c21,   # fcsel s1, s1, s2, eq
+        0x1e201828,   # fdiv s8, s1, s0
+        0x1e202800 if fr_read_s0 else 0x1e284000,   # fadd s0,s0,s0 (live read) vs fmov s0,s8 (overwrite)
+        0xaa1f03f0 if fr_clobber_x16 else NOP,      # mov x16, xzr
+        ret,
+    ]
+    dl = [
+        0xbd407c01,   # ldr s1, [x0, #0x7c]
+        0xbd40a802,   # ldr s2, [x0, #0xa8]
+        0xbd401003,   # ldr s3, [x0, #0x10]
+        0xb941a00a,   # ldr w10, [x0, #0x1a0]
+        *[NOP] * 60,
+        ret,
+    ]
+    du = [
+        0xaa0003f3,               # mov x19, x0
+        0xbd000a61,               # str s1, [x19, #0x8]
+        0xbd001260,               # str s0, [x19, #0x10]
+        0xb9417674,               # ldr w20, [x19, #0x174]
+        BL(du_addr + 16, dl_addr),
+        0xb9017674,               # str w20, [x19, #0x174]
+        BL(du_addr + 24, dl_addr),
+        ret,
+    ]
+    a_off, b_off = rs_field - 4, rs_field - 12
+    rs = [NOP] * rs_pad + [
+        BL(rs_addr + rs_pad * 4, du_addr),
+        0xd3609c08,               # ubfx x8, x0, #32, #8
+        0x1e2c1000,               # fmov s0, #0.5
+        0x1e2d1001,               # fmov s1, #0.75
+        0x1e270000,               # fmov s0, w0
+        0xbd400001 | ((a_off // 4) << 10) | (rs_reg << 5),   # ldr s1, [xR, #a]
+        0x1e200820,               # fmul s0, s1, s0
+        0xbd400001 | ((b_off // 4) << 10) | (rs_reg << 5),   # ldr s1, [xR, #b]
+        0x1e211800,               # fdiv s0, s0, s1
+        0xbd000000 | ((rs_field // 4) << 10) | (rs_reg << 5),  # str s0, [xR, #field]
+        0x1e202800 if rs_read_s0 else 0x1e284000,
+        ret,
+    ]
+    def draw_fn(start, helper, pad):
+        return [NOP] * pad + [
+            0xf9400800 | (movie_reg << 5),         # ldr x0, [xR, #0x10]
+            BL(start + (pad + 1) * 4, helper),
+            0x360000c0,                            # tbz w0, #0, +0x18
+            0x52800028,                            # mov w8, #1
+            0x3900a408 | (movie_reg << 5),         # strb w8, [xR, #0x29]
+            0xb942f808 | (movie_reg << 5),         # ldr w8, [xR, #0x2f8]
+            0x11000508,                            # add w8, w8, #1
+            0xb902f808 | (movie_reg << 5),         # str w8, [xR, #0x2f8]
+            ret,
+        ]
+    return {
+        fr_addr: fr, dl_addr: dl, du_addr: du, rs_addr: rs,
+        mv_h1: [ret], mv_h2: [ret],
+        mv_d1: draw_fn(mv_d1, mv_h1, 2),
+        mv_d2: draw_fn(mv_d2, mv_h2 if movie_split_helper else mv_h1, 5),
+    }
+
+
+class OcarinaStructuralLocators(unittest.TestCase):
+    def test_locates_across_shifted_offsets_and_fields(self):
+        # 1.1.3-like shifted offsets and 1.0.0-like field (#0xe54) + alternative callee-saved base register x22.
+        for fr_pad, rs_reg, rs_field, rs_pad, movie_reg in (
+            (0, 20, 0xe5c, 0, 20),
+            (9, 20, 0xe5c, 2, 20),
+            (9, 22, 0xe54, 4, 21),
+        ):
+            with self.subTest(fr_pad=fr_pad, rs_reg=rs_reg, rs_field=rs_field, rs_pad=rs_pad, movie_reg=movie_reg):
+                img = _synth_image(_ocarina_synth_funcs(
+                    fr_pad=fr_pad, rs_reg=rs_reg, rs_field=rs_field, rs_pad=rs_pad, movie_reg=movie_reg,
+                ))
+                got = locate_stub(img, 0x4000, patch.MATCH_FRAME_STEP['main'], report=lambda _: None)
+                self.assertIsNotNone(got)
+                assert got is not None
+                _, start, others, found = got
+                self.assertEqual(start, 0x100)
+                self.assertEqual(found['frame_off'], (fr_pad + 8) * 4)
+                self.assertEqual(found['render_scale'], (
+                    (rs_pad + 1) * 4, (rs_pad + 9) * 4, rs_reg, rs_field,
+                ))
+                self.assertIsNone(found['screen_shape'])   # decoupled: core patches still match without screen_shape
+                self.assertEqual(others, {'dynamic resolution': 0x400, 'dynamic resolution update': 0x800, 'render scale': 0xc00})
+                cuts = resolve(img, 0x4000, [patch.MATCH_CUTS['main'][2]], report=lambda _: None)
+                self.assertEqual(len(cuts), 2)
+                self.assertEqual([c[0] for c in cuts], [0x1500 + 7 * 4, 0x1600 + 10 * 4])
+
+    def test_refuses_unsafe_registers_and_mismatched_movie_helpers(self):
+        for label, funcs in (
+            ('x16', _ocarina_synth_funcs(fr_clobber_x16=True)),
+            ('fr_s0', _ocarina_synth_funcs(fr_read_s0=True)),
+            ('rs_s0', _ocarina_synth_funcs(rs_read_s0=True)),
+        ):
+            with self.subTest(case=label):
+                img = _synth_image(funcs)
+                with self.assertRaises(MatchError):
+                    patch.locate_ocarina(Image(img, 0x4000))
+        img = _synth_image(_ocarina_synth_funcs(movie_split_helper=True))
+        with self.assertRaises(MatchError):
+            patch._locate_movie_frame(Image(img, 0x4000))
 
 
 if __name__ == '__main__':

@@ -504,6 +504,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` reads zip archives member by member in parallel ranges (`zip_jobs` / `zip_shaders`; `zipfile`), each member scanned like a loose file, whole GLSLC outputs included. `profile_guess.py` `shader_sources` asks for the run-time GLSLC capture when an NRO the game loads imports `glslcCompile` and a subsdk defines it (`glslc_capture`). Portal's map: 242 keys from the `.nvsb` files and 13 from the capture, 229 vertex and pixel pairs.
 - **Found on:** [Portal](../../dm/games/01007BB017812000/README.md).
 
+### SDK 0 GLSLC outputs in a `PK\xff\xff` zip, one control section and code area per member
+
+- **Symptom:** the shader split finds no shaders in `main` or the RomFS, though the game has 1,216 programs.
+- **Cause:** Cars 3: Driven to Win keeps them in `shaders.zip` behind a count and a hash table (a leading `PK\xff\xff` instead of `PK\x03\x04`), so no zip scan starts at the file's head, and zipfile reads it through its central directory. Each `.vp` / `.fp` / `.cp` member is one stage: 8 bytes (a control length, odd, one more than the section's 0x7d0 bytes, and 0), the control section (`CTL_MAGIC`, the code length at +0x704) and the code area (`GFX_MAGIC`), which together are the whole file.
+- **Fix:** `shader_split.py` treats `PKFF` as a zip (`zip_jobs`, `scan_file_in`), and `lenctl_shader` reads a member when the control length, the section's magic and the code length account for the whole file (`#LENCTL`, a single-stage label for the pairing). Files of another layout are left alone. `dm/tools/tests/test_split_lenctl.py` builds both layouts.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/01008D1001512000/README.md) (SDK 0). Whether the 0x7d0-byte control section matches the host's key window was not compared with a capture.
+
 ### Saber's shader caches in padded ZIP archives
 
 - **Symptom:** The shader split reports LZ4 chunk errors for ordinary `.pak` members and finds zero NVN stages, even with `paks/shader.pak` in RomFS. The split can also report `invalid indexed shader cache header` or miss the `nx64_*.sdc` files.

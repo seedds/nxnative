@@ -125,6 +125,8 @@ For a Mac app, add `--platform mac-app` and open the resulting `.app` in Finder.
 
 The first build takes 30–60 minutes and needs about twice the game's size plus 10 GB of free disk space. Rebuilding is much faster.
 
+For games with temporal upscaling, see [using an optional MFXSwitch provider](docs/development.md#mfxswitch-temporal-upscaling). Set `DM_MFXSWITCH=1` for a Mac launch or iOS build to use the registered default.
+
 ### Install
 
 Install the IPA on your iPhone or iPad with a sideloading tool such as AltStore, Sideloadly or LiveContainer. If your tool offers **Increased Memory Limit**, turn it on: the bigger games need it. Note that LiveContainer disables Game Mode and caps apps at ~6 GB even on 12 GB iPhones (versus ~8 GB when installed directly, e.g. with `--prepare-xcode` and Xcode or a tool that enables Game Mode / Increased Memory Limit); for the heaviest games (such as *Ocarina of Time*), install directly rather than through LiveContainer.

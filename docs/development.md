@@ -662,6 +662,28 @@ Why the host is a child process: macOS privacy checks (TCC) cover files on remov
 
 Signing: `pack_app.py` signs the inner host first, then the bundle (`codesign --force --sign <identity>`). It signs ad-hoc by default; `--mac-sign "<identity>"` (`MAC_SIGN` in Spyder) names a Developer ID or another identity. It never uses the hardened runtime: `--options runtime` refuses the executable memory the host maps for the game's code. Notarization needs the hardened runtime, so the app is not notarized. Gatekeeper blocks it on a Mac it was downloaded to until it is allowed in System Settings › Privacy & Security. The first launch of a large app can take minutes, and later launches start at once: Persona 5 Royal's 34 GB app on an external volume sat about four minutes in `_dyld_start`, at tens of KB of memory, before the game started (macOS presumably checking the new bundle; not traced further). `dm/tools/tests/test_nsp_mac_app.py` tests the packer and the launcher with a stand-in host, without game files.
 
+## MFXSwitch temporal upscaling
+
+Without an opted-in provider, games use system MetalFX. An MFXSwitch provider can replace temporal upscaling for games that use [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx). The separate **Upscaling** setting scales the presented image.
+
+Set `DM_MFXSWITCH=1` for a Mac launch or an iOS build to use the registered default. Leave it unset or set it to `0` to disable discovery. Only the exact value `1` enables it.
+
+The default provider can run third-party code in the game. NxNative checks the registration and paths and performs no publisher signature check. Opt in only if you trust the registry and provider. The next launch or build follows changes to the default.
+
+NxNative looks for `default` under `~/Library/Application Support/MFXSwitch/`, then under `/Library/Application Support/MFXSwitch/` only when the user entry is absent. A broken user entry selects system MetalFX. The link must point to `providers/<id>` in that registry and the v1 manifest must match the ID.
+
+**Mac.** A packaged app also accepts `DM_MFXSWITCH=1` in the player's `~/Library/Application Support/nxnative/<title ID>/env.txt`. The rendering host loads `lib/libMFXSwitch.dylib` once before creating scalers. It uses the ordinary MetalFX calls, including reactive masks. Choose the model in the provider's controls. A load message alone does not establish that the provider encoded a frame.
+
+**iOS.** Set the variable when running `scripts/build_ipa_from_nsp.py`, including with `--prepare-xcode`. The builder checks the independent iOS temporal capability, minimum OS and `mfxswitch-v1` API. It links `iOS/lib/libMFXSwitch.a` and copies the contents of `iOS/Resources/` to `dm/MFXSwitch/` in the app. Rebuild to change providers or remove the SDK.
+
+If the default lacks a compatible iOS SDK, the builder lists compatible registered IDs and continues with system MetalFX. To choose one for an IPA or Xcode project, set both `DM_MFXSWITCH=1` and `DM_MFXSWITCH_IOS_PROVIDER=<id>` when building. A user registration shadows a machine registration with the same ID. An unavailable selection uses system MetalFX. This leaves the Mac default unchanged.
+
+Before Play, **Temporal upscaler** lists multiple models from the linked provider. A single model gets a switch that selects it with the bundled resources. A provider with no model selection API or an empty catalog gets a **Custom Upscaler** switch for its built-in default. The launcher remembers the provider ID and, for explicit selections, the model ID. The iOS launcher uses the provider’s recommended model if its ID is in the catalog. Otherwise it uses the first selectable model, or **System MetalFX** if none are available. Reset uses that same default. A saved choice takes precedence while available. Failed selections use system MetalFX. The log reports configuration and changes of encode path. The app passes reactive masks to the provider and preserves them for MetalFX if the provider declines a frame.
+
+On Apple silicon, use **My Mac (Designed for iPad)** with a development signing identity and provisioning. Disable **Debug executable** in the scheme's Run options so the debugger leaves dirty-page tracking to the host. Check a physical device separately for memory limits and GPU behavior.
+
+**Checks.** Run `DM_MFXSWITCH=1 python3 dm/ios/tests/test_mfxswitch.py` for discovery, packaging and an adapter test with the installed SDK headers and test callbacks. Run `DM_MFXSWITCH=0 make -C dm/gfx/tests GAME=<title ID> check_t_dlss_mfx` for the system reference. The pixel checks measure MetalFX behavior and can differ with a replacement active.
+
 ## Build and run on a device with Xcode
 
 With an Apple developer account, Xcode can sign and install the app itself:

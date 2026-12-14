@@ -83,7 +83,7 @@ static float mean_diff(const float *x, const float *y, NSUInteger w, NSUInteger 
 }
 // A 4-pixel checkerboard, then the same board moved one pixel with motion vectors of 0 (what DLSS's bias mask is for: content the vectors do not carry), not reset. With
 // the reactive mask at 1 the scaler takes the current frame alone, as a reset does; at 0 it keeps some history. Returns the mean distance to the reset output
-static float moved_board(int net, float mask_value) {
+static float moved_board(int net, float mask_value, int skip) {
     enum { W = 480, H = 270 };
     tex_t c0 = texture(200 + 10 * net, W, H, NVN_FORMAT_RGBA16F), c1 = texture(201 + 10 * net, W, H, NVN_FORMAT_RGBA16F), d = texture(202 + 10 * net, W, H, NVN_FORMAT_DEPTH32F),
           m = texture(203 + 10 * net, W, H, NVN_FORMAT_RG16F), o = texture(204 + 10 * net, 2 * W, 2 * H, NVN_FORMAT_RGBA16F), o2 = texture(205 + 10 * net, 2 * W, 2 * H, NVN_FORMAT_RGBA16F),
@@ -99,6 +99,12 @@ static float moved_board(int net, float mask_value) {
     fill(tex_mtl(&d), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&m), MTLClearColorMake(0, 0, 0, 0), 0);
     p_dlss c = {.tex = {&c0, &d, &m, &o, &k}, .net = (uint64_t)net, .iw = W, .ih = H, .ow = 2 * W, .oh = 2 * H, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED, .reset = 1};
     for (int frame = 0; frame < 6; frame++) { mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull); c.reset = 0; }
+    if (skip) {
+        p_dlss gap = c;
+        gap.tex[DLSS_MOTION] = NULL;
+        mtl_sub_begin(); dlss_eval(&gap);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "checkerboard bilinear fallback completes");
+    }
     c.tex[DLSS_COLOR] = &c1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
     float *moved = readback(tex_mtl(&o));
     c.tex[DLSS_OUTPUT] = &o2; c.reset = 1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
@@ -252,6 +258,18 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the smaller inputs scale after the loading screen");
     CHECK(full_scaler && s_full->sc == full_scaler && s_full->staged, "staging reuses the scaler when its descriptor stays the same");
     CHECK(flat(tex_mtl(&out4), a) && alpha_flat(tex_mtl(&out4), a[3]), "the smaller input preserves color and cropped alpha with the same scaler");
+    // Bypass the temporal pass twice, then resume with no explicit game reset.
+    p_dlss gap = c4;
+    gap.reset = 0;
+    gap.tex[DLSS_DEPTH] = NULL;
+    mtl_sub_begin(); dlss_eval(&gap); dlss_eval(&gap);
+    CHECK(staged_entry && staged_entry->fresh && s_full && !s_full->fresh, "only the bypassed network loses history");
+    gap.tex[DLSS_DEPTH] = c4.tex[DLSS_DEPTH];
+    dlss_eval(&gap);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "temporal scaling resumes after bilinear frames");
+    CHECK(staged && staged_entry->sc == staged && !staged_entry->fresh, "the resumed scaler consumes the reset");
+    mtl_sub_begin(); dlss_eval(&gap);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error() && staged && !staged.reset, "the next evaluation retains history");
     // The scaler after the work before it, and the next pass after the scaler (mfx_order). Before: a slow pass writes the colour just before each evaluation and ends with no
     // barrier, as a scaler's own encoders end (the passes the host ends carry barriers of their own); behind an encoder of barriers alone the scaler read the colour before it in
     // most rounds. After: a draw pass copies the output right after the evaluation; with DM_NVN_BARRIER=game (a run of the Makefile's) it skipped its consumer barrier and read the
@@ -266,7 +284,10 @@ int main(void) { @autoreleasepool {
     CHECK(drawn == 16, "the passes around the evaluation are drawn");
     CHECK(!stale_in, "the scaler reads the colour the pass just before it wrote, in every round");
     CHECK(!stale_out, "the pass after the scaler reads its output, in every round");
-    const float kept = moved_board(10, 0), dropped = moved_board(11, 1);
+    const float kept = moved_board(10, 0, 0), dropped = moved_board(11, 1, 0);
+    const float resumed = moved_board(12, 0, 1);
+    printf("moved board after bilinear fallback, mean distance to a reset: %.6f\n", resumed);
+    CHECK(resumed < 0.001f, "the first temporal frame after a gap matches an explicit reset");
     printf("moved board, mean distance to a reset: mask 0 %.4f, mask 1 %.4f\n", kept, dropped);
     CHECK(kept > 0.02f, "with the reactive mask at 0 the scaler keeps history the motion vectors do not carry");
     CHECK(dropped < kept * 0.25f, "with the reactive mask at 1 the scaler takes the current frame, as DLSS's bias mask asks");

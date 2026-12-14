@@ -16730,7 +16730,7 @@ static _Atomic uint64_t g_arch_asks;
 @interface ArchUse : NSObject { @public NSString *path; __weak id<MTL4Archive> a; int pf, gone; uint64_t hits, keys; } @end   // keys: the pipelines its index names (0: none)
 @implementation ArchUse @end
 static char g_arch_use_tag; static NSArray<ArchUse *> *g_arch_use;
-static _Atomic int g_sweep_warm, g_sweep_pairs;   // the prewarm lists' pipelines, and every shader pair's pulling base (the prebuild), were asked for in this run
+static _Atomic int g_sweep_warm, g_sweep_pairs;   // g_sweep_warm: prewarm lists walked; g_sweep_pairs: 1 full sweep (pairs walked / no pairs), 2 plain-only (current prebuilt.tsv covers p*.mtl4a), 3 full sweep without pair walk (retiring p*.mtl4a unlinks prebuilt.tsv)
 static void arch_used(id<MTL4Archive> a) { ArchUse *u = objc_getAssociatedObject(a, &g_arch_use_tag); if (u) __atomic_fetch_add(&u->hits, 1, __ATOMIC_RELAXED); }
 // An archive file this host no longer uses, with its index: moved into DM_OBSOLETE's folder for this run, <DM_OBSOLETE>/<date time> <archive folder's name>/, which the NSP script's
 // next successful build empties (the Mac run command sets DM_OBSOLETE to <id>_build/obsolete, so what is unused is in one folder to look at or delete), else deleted (the app: nobody
@@ -17358,26 +17358,30 @@ static int arch_compact_takes(id<MTL4Archive> a) {   // a pipeline was found in 
     NSUInteger i = [g_arch_run.count ? g_arch_run : g_arch4 indexOfObjectIdenticalTo:a]; return i != NSNotFound && g_compact_state[i];   // g_arch4: a start that found no run file (the tests set it, files of no index)
 }
 // The archive files no pipeline was taken from, out of the archive (arch_retire), once every lookup that could reach one was made in this run: the prewarm lists' pipelines (every
-// pipeline a draw builds goes into pso_user.tsv, which the prewarm walks; g_sweep_warm) and every shader pair's pulling base (the prebuild's walk, which runs after a chain change, or
-// no pairs at all; g_sweep_pairs). Both, for every file: a run file can hold pulling bases beside bases with a vertex layout. A newer file that holds a key takes its lookups (the
-// index names the newest), so an older copy goes as well. Not in the bundle form of the prebuild (its work folder becomes the app's files), nor for a file the compaction
-// takes (it goes then). A pipeline a draw wants that the prewarm cannot make again (a specialized fragment it skipped) is built again when drawn, as after a compaction
+// pipeline a draw builds goes into pso_user.tsv, which the prewarm walks; g_sweep_warm) and the shader pairs' state (g_sweep_pairs: 1 when every pair was walked or there are no pairs,
+// 2 when a current prebuilt.tsv covers p*.mtl4a so only plain run files are swept, 3 when pairs were not walked and no current device prebuild stands — bundled archive covers every
+// pair, or prebuild/hybrid is off with a missing or stale prebuilt.tsv — retiring unused p*.mtl4a as well and unlinking any stale prebuilt.tsv). A newer file that holds a key takes
+// its lookups (the index names the newest), so an older copy goes as well. Not in the bundle form of the prebuild (its work folder becomes the app's files), nor for a file the
+// compaction takes (it goes then). A pipeline a draw wants that the prewarm cannot make again (a specialized fragment it skipped) is built again when drawn, as after a compaction
 static void arch_sweep(void) {
-    if (!g_arch_use.count || g_pre_out || !atomic_load(&g_sweep_warm) || !atomic_load(&g_sweep_pairs) || atomic_load(&g_warm_stop)) return;
+    int pairs = atomic_load(&g_sweep_pairs);
+    if (!g_arch_use.count || g_pre_out || !atomic_load(&g_sweep_warm) || !pairs || atomic_load(&g_warm_stop)) return;
+    int skip_pf = pairs == 2;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT; int n = 0, np = 0; unsigned long long bytes = 0;
     os_unfair_lock_lock(&lock);
     for (ArchUse *u in g_arch_use) {
-        if (u->gone || __atomic_load_n(&u->hits, __ATOMIC_RELAXED)) continue;
+        if (u->gone || (skip_pf && u->pf) || __atomic_load_n(&u->hits, __ATOMIC_RELAXED)) continue;
         id<MTL4Archive> a = u->a;
         if (a && arch_compact_takes(a)) continue;
         unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:u->path error:nil] fileSize];
         if (arch_retire(u->path)) { u->gone = 1; n++; np += u->pf; bytes += size; }
     }
+    if (np && pairs == 3 && g_arch_dir) unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
     // What the files kept hold that no lookup took: a file with some live pipelines stays whole, and only compaction (which compiles each pipeline it keeps again, about 85 ms each
     // on Ocarina of Time) would drop the rest. Counted from the indexes, once, so that whether compacting mostly unused files is worth that is a measurement, not a guess
     static int told; int kept = 0, low = 0; unsigned long long taken = 0, named = 0, low_bytes = 0;
     for (ArchUse *u in g_arch_use) {
-        if (u->gone || !u->keys) continue;
+        if (u->gone || (skip_pf && u->pf) || !u->keys) continue;
         uint64_t h = MIN(__atomic_load_n(&u->hits, __ATOMIC_RELAXED), u->keys); kept++; taken += h; named += u->keys;
         if (h * 4 < u->keys) { low++; low_bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:u->path error:nil] fileSize]; }
     }
@@ -18915,14 +18919,14 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
     }
     NSString *rp = g_arch_bundles.count ? [g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] : nil, *rest = rp ? [NSString stringWithContentsOfFile:rp encoding:NSUTF8StringEncoding error:nil] : nil;
     if (g_arch_bundles.count && pso_bundle_covers(pairs, want, zero, rest)) {   // the archive made offline holds them: only the pairs it left to the device (function constants) are built here
-        if (!rest.length) { g_pre_running = 0; return -1; }
+        if (!rest.length) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 3); arch_sweep(); return -1; }
         txt = rest; want = pre_stamp(rest, zero); pairs = pre_parse(rest); pp = rp; txt2 = nil;
     }
     if (!g_arch_cap) { g_pre_running = 0; return -1; }
     NSString *stamp = [g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"], *failp = [g_arch_dir stringByAppendingPathComponent:@"prebuild_failed.tsv"];
     int other = 0; g_pre_known = pre_fail_load(failp, want, &other); g_pre_fails = [NSMutableArray array]; g_pre_known_n = 0;
     // done, unless its failures were found on another system build: then they are tried again (the rest are taken from the archive)
-    if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; return -1; }
+    if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return -1; }
     g_pre_nolib = 0; g_pre_nolib_file = nil;
     int n = (int)pairs.count; uint64_t t0 = bp_now(); int done0 = g_pre_done; uint64_t disc0 = atomic_load(&g_arch_discarded);
     MLOG("pipeline prebuild: %d shader pairs of %s%s%s, %d workers (%s)", n, pp.UTF8String, txt2 ? " and " : "", txt2 ? pp2.UTF8String : "", threads, wait ? "tool" : prepare_on() ? "prepare step, before the first frame" : "background");
@@ -18976,9 +18980,37 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
     return n;
 }
 static int prepare_on(void);
+// Whether this device's pso_archive/prebuilt.tsv already matches the current chain, depth mode, pair lists and libraries (no Metal calls).
+// Used when prebuild is skipped (DM_PSO_PREBUILD=0 / DM_PSO_HYBRID=0) so a completed current-chain prebuild keeps its p*.mtl4a files while aborted or stale ones are swept.
+static int pre_stamp_current(void) {
+    if (!g_arch_dir) return 0;
+    NSString *have = [NSString stringWithContentsOfFile:[g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil];
+    if (!have.length) return 0;
+    shmap_load();
+    if (!g_shmap_path.length) return 0;
+    NSString *pp = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_pairs.tsv"];
+    const char *ev = getenv("DM_PSO_PAIRS");
+    NSString *pp2 = ev && *ev ? @(ev) : [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_pairs.tsv"];
+    NSString *txt = [NSString stringWithContentsOfFile:pp encoding:NSUTF8StringEncoding error:nil];
+    if (!txt) return 0;
+    NSString *txt2 = [NSString stringWithContentsOfFile:pp2 encoding:NSUTF8StringEncoding error:nil];
+    if (txt2) txt = [txt stringByAppendingString:txt2];
+    int zero = atomic_load(&g_depth_zero);
+    if (pre_stamp_done(have, pre_stamp(txt, zero))) return 1;
+    if (g_arch_bundles.count && g_bundle_dir.length) {
+        NSString *rest = [NSString stringWithContentsOfFile:[g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+        if (rest.length && pre_stamp_done(have, pre_stamp(rest, zero))) return 1;
+    }
+    return 0;
+}
+static void prebuild_skip_sweep(void) {
+    atomic_store(&g_sweep_pairs, pre_stamp_current() ? 2 : 3);
+    arch_sweep();
+}
 static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a prepare step (with one, prepare_prebuild builds them before the first frame)
-    const char *e = getenv("DM_PSO_PREBUILD"); if (e && !strcmp(e, "0")) return;
-    if (!hybrid_on() || prepare_on()) return;
+    if (prepare_on()) return;
+    const char *e = getenv("DM_PSO_PREBUILD");
+    if ((e && !strcmp(e, "0")) || !hybrid_on()) { prebuild_skip_sweep(); return; }
     int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
     pso_prebuild(pc > 4 ? pc / 2 : 2, 0, QOS_CLASS_UTILITY);
 }
@@ -19894,8 +19926,8 @@ static void arch_adopt_prebuilt(void) { arch_adopt_files(1); }
 // handed to a worker, then briefly for the last compiles and final archive flush so arch_adopt_prebuilt can open the newly written p*.mtl4a files before frame 0; a compile that
 // does not return (a base Apple's compiler cannot build, GitHub issue #294) still never holds the game's start past g_pre_tail_ms
 static void prepare_prebuild(void) {
-    const char *e = getenv("DM_PSO_PREBUILD"); if (e && !strcmp(e, "0")) return;
-    if (!hybrid_on()) return;
+    const char *e = getenv("DM_PSO_PREBUILD");
+    if ((e && !strcmp(e, "0")) || !hybrid_on()) { prebuild_skip_sweep(); return; }
     arch_batch_begin();
     int n = pso_prebuild(prepare_workers(), 0, QOS_CLASS_USER_INITIATED);
     if (n <= 0) { arch_batch_end(); return; }

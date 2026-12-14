@@ -500,6 +500,34 @@ int main(void) { @autoreleasepool {
             EXPECT("named: the prebuild's bases name the pulling library's entry points", 1, d0 != nil && d1 != nil);
             EXPECT("named: the host's base found in the archive", 1, d0 && [namedArchive newRenderPipelineStateWithDescriptor:d0 error:nil] != nil);
             EXPECT("named: no base of the near = 0 entry", 0, d1 && [namedArchive newRenderPipelineStateWithDescriptor:d1 error:nil] != nil);
+            // When a bundled archive covers every pair (no rest_pairs.tsv), pso_prebuild must still trigger arch_sweep (g_sweep_pairs = 3)
+            // so dead device plain and p*.mtl4a files (plus any superseded device prebuilt.tsv) are retired (#4075).
+            if (namedArchive) {
+                NSString *sp = [tables stringByAppendingPathComponent:@"shader_pairs.tsv"];
+                NSString *savedPairs = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
+                NSArray<id<MTL4Archive>> *savedBundles = g_arch_bundles; NSString *savedBdir = g_bundle_dir; int savedWhole = g_arch_bundle_whole;
+                NSArray<ArchUse *> *savedUse = g_arch_use; NSString *savedAdir = g_arch_dir;
+                NSString *barch = [root stringByAppendingPathComponent:@"bundle_sweep_arch"];
+                NSString *bplain = [barch stringByAppendingPathComponent:@"99994-1.mtl4a"];
+                NSString *bpf = [barch stringByAppendingPathComponent:@"p99995.mtl4a"];
+                NSString *bstamp = [barch stringByAppendingPathComponent:@"prebuilt.tsv"];
+                put(bplain, @"x"); put(bpf, @"x"); put(bstamp, @"chain\told\n");
+                put(sp, @"vn\tf1\n");
+                g_arch_bundles = @[namedArchive]; g_bundle_dir = named; g_arch_bundle_whole = 1; g_arch_dir = barch;
+                ArchUse *bu1 = [ArchUse new]; bu1->path = bplain; bu1->pf = 0;
+                ArchUse *bu2 = [ArchUse new]; bu2->path = bpf; bu2->pf = 1;
+                g_arch_use = @[bu1, bu2];
+                atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 0);
+                EXPECT("bundle-covered sweep: pso_prebuild builds nothing", -1, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+                EXPECT("bundle-covered sweep: sets full sweep mode", 3, atomic_load(&g_sweep_pairs));
+                EXPECT("bundle-covered sweep: retired unused device plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:bplain]);
+                EXPECT("bundle-covered sweep: retired unused device p*.mtl4a", 0, [NSFileManager.defaultManager fileExistsAtPath:bpf]);
+                EXPECT("bundle-covered sweep: unlinked superseded device prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:bstamp]);
+                atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+                g_arch_use = savedUse; g_arch_dir = savedAdir;
+                g_arch_bundles = savedBundles; g_bundle_dir = savedBdir; g_arch_bundle_whole = savedWhole;
+                put(sp, savedPairs);
+            }
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:root error:nil];

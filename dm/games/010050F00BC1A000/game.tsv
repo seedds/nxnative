@@ -30,7 +30,6 @@ app_pool	0xCD500000
 sys_resource	0x0
 
 # ---- Graphics (as The Great Ace Attorney Chronicles, the other MT Framework title) ----
-tex_flush_upload	on
 tex_dirty_upload	on
 depth_mode	zero
 

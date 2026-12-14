@@ -23,9 +23,8 @@ romfs_marker	PJ033/Content/Paks/PJ033-Switch.pak
 zip_store	.pak:.metallib
 
 # ---- Graphics ----
-# The texture streamer writes each unlocked mip level straight into the texture's storage, in CPU_UNCACHED pools (flags 0xe2) that need no flush; without both keys every
+# The texture streamer writes each unlocked mip level straight into the texture's storage, in CPU_UNCACHED pools (flags 0xe2) that need no flush; without tex_dirty_upload every
 # streamed texture read 0 and the 3D scene was black behind the UI
-tex_flush_upload	on
 tex_dirty_upload	on
 
 # ---- Memory ----

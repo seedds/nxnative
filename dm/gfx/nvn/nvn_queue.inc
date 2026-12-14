@@ -582,10 +582,8 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         }
         if(h.op==OP_COPY_B2T && !j->waits && mtl_b2t_snap_on() && offset<=UINT32_MAX) {
             const p_copy_b2t *copy=(const p_copy_b2t *)(n->bytes+offset+8);
-            if(!(copy->flags & DM_COPY_SNAPSHOT)) {
-                if(!n->b2tq) n->b2tq=mtl_b2tq_begin();
-                if(n->b2tq) mtl_b2tq_take(n->b2tq, copy, h.size, (uint32_t)offset);
-            }
+            if(!n->b2tq) n->b2tq=mtl_b2tq_begin();
+            if(n->b2tq) mtl_b2tq_take(n->b2tq, copy, h.size, (uint32_t)offset);
         }
         if(h.op==OP_COPY_T2B && h.size>=8+sizeof(p_copy_b2t)) {
             const p_copy_b2t *c=(const p_copy_b2t *)(n->bytes+offset+8);

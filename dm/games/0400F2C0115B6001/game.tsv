@@ -24,9 +24,8 @@ romfs_marker	Event/Movie/Dm_ZN_0033_PreRender.webm
 zip_store	.bwav:.png:.webm:.zs:.metallib
 
 # ---- Graphics ----
-# as the Switch 1 profile (0100F2C0115B6000): the game streams textures written by the CPU and published with a flush, and fills ASTC terrain arrays with no flush at all.
-# Not tested without them on this program.
-tex_flush_upload	on
+# as the Switch 1 profile (0100F2C0115B6000): the game fills ASTC terrain arrays with no flush at all.
+# Not tested without it on this program.
 tex_dirty_upload	on
 
 # ---- Memory ----

@@ -46,6 +46,5 @@ fps_target	60
 
 # ---- Graphics ----
 draw_barriers	game
-# As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
-tex_flush_upload	on
+# As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without tex_dirty_upload they stay zero: holes in the ground and the wrong materials
 tex_dirty_upload	on

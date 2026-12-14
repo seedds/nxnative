@@ -38,8 +38,7 @@ app_pool	0xCD500000
 # The engine keeps its textures in one 1000 MB CPU_CACHED | GPU_CACHED | COMPRESSIBLE pool (flags 0xa4). It reads each .tex into staging buffers (512 KB file reads) and copies the
 # texels into the texture's storage with the CPU after nvnTextureInitialize: block-linear, no packaged layout, no WriteTexels, no nvnMemoryPoolFlushMappedRange over them (only its
 # linear text textures are flushed), and main has no cache maintenance at all. tex_dirty_upload uploads a registered texture whose pages the CPU wrote after creating it; with
-# tex_flush_upload alone every texture read 0 and the screen stayed black
-tex_flush_upload	on
+# flush upload alone every texture read 0 and the screen stayed black
 tex_dirty_upload	on
 
 # ---- Shader split (shader_split.py; MT Framework SPK in an ARC archive) ----

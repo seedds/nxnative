@@ -39,7 +39,7 @@ LOCATORS = {
     'structural': ('an import anchor (`calls` + `find`), an image locator (`locate`), or an engine-discovery pass', 'code movement, callee changes and register reallocation while the verified structure holds'),
     'fingerprint + find': ('a whole-function SHA-256 fingerprint for the anchor plus a structural `find` check', 'updates only while the anchor function and its direct callees keep the same normalized code'),
     'fingerprint': ('a whole-function SHA-256 fingerprint (`size` + `fingerprints`, including direct callees)', 'updates only while every fingerprinted function and its direct callees keep the same normalized code'),
-    'fixed': ('fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, host rows, or `tex_copy_staging`)', 'nothing: redone for every update that rebuilds the module'),
+    'fixed': ('fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, or host rows)', 'nothing: redone for every update that rebuilds the module'),
 }
 
 LOCATOR_RANK = {k: i for i, k in enumerate(LOCATORS)}

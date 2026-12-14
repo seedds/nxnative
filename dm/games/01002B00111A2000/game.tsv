@@ -36,10 +36,8 @@ app_pool	0xCD500000
 # graphics heap allocation failed (main+0x8aeb4c) and nnMain returned at once. 72 MB = the image plus stacks: the heap is 0xc8c00000 (3212 MB) and the game's fifteen sub-heaps (3098 MB) fit
 mem_used	0x4800000
 
-# ---- Textures ----
 # Movie frames (VP9, NV12 to a buffer): the game copies each frame into a 1280x720 R8 and a 640x360 RG8 texture in a CPU-visible pool and publishes them with
-# nvnMemoryPoolFlushMappedRange; without the upload the intro movie stayed black under its "+ Skip" prompt
-tex_flush_upload	on
+# nvnMemoryPoolFlushMappedRange; handled by default host flush upload (DM_NVN_FLUSH_UPLOAD)
 
 # ---- Presentation ----
 # The Switch version shows 30 fps and steps the game a fixed amount per update: a KIDS task waits out 1/30 s and steps the game clock by 1/30 s, the battle steps 1 / the game's frame-rate

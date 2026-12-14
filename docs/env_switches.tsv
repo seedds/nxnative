@@ -215,6 +215,7 @@ DM_NVN_FB_TILE	switch	`0` makes such draws that sample the attachment at their o
 DM_NVN_FB_TILED	switch	`0` makes a sample the chain could not prove reads its own pixel take a snapshot after the game's `ORDER_FRAGMENTS_TILED` barrier too; `ab` alternates with `DM_AB`; by default screen-derived `tiled` calls (and plain-varying or unproven projective/pixel-position calls) read the tile there (`fb_tile_plan`)
 DM_NVN_FB_TILE_EARLY	switch	`0` makes such a draw that opens its render pass take a snapshot, as it did before; by default it reads the tile of the pass it opens, whose formats were learned from the first such draw of its program on those targets
 DM_NVN_FLUSH_FILL	switch	`0` starts a new GPU texture in a CPU-writable pool as zeros; by default one whose storage the game flushed before its first use is filled from that storage once
+DM_NVN_FLUSH_UPLOAD	switch	`0` disables host flush-based re-uploads (`ft_flush` in `hle_nvn.c`); on by default (`1`) so non-`IMAGE`/compressed/GPU-unwritten textures published with mapped-range flushes upload and refresh across every game
 DM_NVN_FRAMES	diagnostic	`=<N>` prints the NVN call table frame by frame for the first N frames (default 3)
 DM_NVN_GEOMETRY_COLOR	switch	full retains inactive geometry color attachments; default omits them only when attachment bounds and state prove equivalence.
 DM_NVN_GEOMETRY_COMPUTE	diagnostic	split ends the geometry compute encoder after each stage for comparison; default combines compatible stages.

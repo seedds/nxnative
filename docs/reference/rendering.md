@@ -3282,6 +3282,13 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `test_gl_shaders.py` exercises the packer and translator with valid pairs, snippets, an `.fs`-only directory, and separate directories whose names differ only in case.
 - **Found on:** [Slay the Spire 1.0](../../dm/games/010026300BA4A000/README.md). Its 14 files yield 11 distinct shaders.
 
+### Unused rectangle sampler precision in GLSL ES
+
+- **Symptom:** GL capture stops with `'sampler2DRect' : Reserved word` and the guest exits before its first frame.
+- **Cause:** The shader sets default precision for a desktop sampler type that glslang reserves in GLSL ES. Its only texture uses `sampler2D`. Removing the unused precision statement alone let glslang 16.7.0 compile the captured fragment.
+- **Fix:** After preprocessing ES source, `gl_shaders.py` drops the rectangle sampler precision statement only if no reference to that type remains. Desktop declarations and other precision defaults stay intact.
+- **Found on:** [The Journey Down Trilogy](../../dm/games/01008EF00C900000/README.md), chapter selector.
+
 ### A function body closed with `};`
 
 - **Symptom:** `gl_shaders.py` reports `does not translate: vert: glslang: ERROR: …: 'extraneous semicolon' : not supported with this profile: es`, and the host skips that program's draws.

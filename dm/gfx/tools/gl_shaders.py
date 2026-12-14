@@ -301,6 +301,11 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
         t = own_name(t, r'^[ \t]*in\s+vec4\s+gl_Color\s*;', 'gl_Color', 'dm_Color', 'in vec4 dm_Color;')
         t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FragColor\s*;', 'gl_FragColor', 'dm_FragColor', 'out vec4 dm_FragColor;')
     if re.match(r'#version[ \t]+\d+[ \t]+es\b', t):
+        # NVIDIA accepts a default precision for the desktop rectangle sampler in ES.
+        # glslang reserves the type. Drop the default only when nothing can use it.
+        if 'sampler2DRect' in t:
+            stripped = re.sub(r'\bprecision\s+(?:lowp|mediump|highp)\s+sampler2DRect\s*;', '', t)
+            if not re.search(r'\bsampler2DRect\b', stripped): t = stripped
         # Nintendo's GL driver also accepts the legacy output in ES 3 shaders that never declare it.
         if stage == 'frag' and re.search(r'\bgl_FragColor\b', t):
             t = rename_identifier(t, 'gl_FragColor', 'dm_FragColor', renamed)

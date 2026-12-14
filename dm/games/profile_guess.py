@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE.parent / 'tools')); import npdm as _npdm, nso_syms  
 from romfs import Path, os, open, is_image, source, reuse_descriptors
 from romfs_image import ARTIFACTS   # a dump tool's files in a RomFS folder, not game files
 sys.path.insert(0, str(HERE.parent / 'gfx/tools'))
-from shader_binary import UE3_TAG, ue3_chunk_start, ue3_package
+from shader_binary import CTL_MAGIC, UE3_TAG, ue3_chunk_start, ue3_package
 
 MAGICS = [(b'UnityFS\0', 'UnityFS'), (b'UnityWeb', 'UnityWeb'), (b'UnityRaw', 'UnityRaw'), (b'BNSH', 'BNSH'), (b'BAHS', 'BAHS'), (b'SARC', 'SARC'), (b'Yaz0', 'Yaz0'),
           (bytes.fromhex('28b52ffd'), 'zstd'), (b'FRES', 'bfres'), (b'BNTX', 'BNTX'), (b'BWAV', 'BWAV'), (b'FSAR', 'BFSAR'), (b'CPK ', 'CRI CPK'), (b'CRID', 'CRI USM'),
@@ -314,7 +314,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided at each build from the game files and any recorded runtime capture ----
-def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, oodle_dcx=0, oodle_drp=0, *, captured_gl=False, vk_gro_cache=False):
+def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, oodle_dcx=0, oodle_drp=0, *, captured_gl=False, vk_gro_cache=False, embedded_nvn=False):
     """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro or vkGetInstanceProcAddr with render commands, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
     gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (collects shaders from games with no packaged SPIR-V or with a Serious Engine cache), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
@@ -345,8 +345,11 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     shader_gl = bool(gl_names or gl_observed or (legacy_gl and (gl_src or gl_files or 'glShaderSource' in nro_imports)))
     # DOOM + DOOM II links EGL, Vulkan and NVN. It draws with NVN and loads GLSLC binaries from its Switch archive.
     packaged_nvn = egl and 'nvnBootstrapLoader' in imports and packaged_glslc and not (gl_src or gl_files)
+    # A captured EGL launcher can hand off to NVN in the same executable (The Journey Down).
+    # The packer builds the recorded GL capture alongside the NVN split.
+    mixed = egl and captured_gl and 'nvnBootstrapLoader' in imports and embedded_nvn
     gl_fixed = legacy_gl and not shader_gl
-    gl = gl_fixed or (egl and shader_gl and not (own_glslc or packaged_nvn))
+    gl = gl_fixed or (egl and shader_gl and not (own_glslc or packaged_nvn or mixed))
     nro_glslc = not vulkan and not gl and 'glslcCompile' in nro_imports and bool(glslc_mods)
     vk_reason = (f'main imports {vk} Vulkan functions' if vk else
                  'main imports vkGetInstanceProcAddr and names Vulkan render commands' if vk_named and 'vkGetInstanceProcAddr' in imports else
@@ -357,6 +360,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                         ('gl', 'main imports EGL and names OpenGL fixed-function calls, with no GLSL found') if gl_fixed else
                         ('gl', 'EGL and GLSL evidence select the host\'s OpenGL shader path (dm/gfx/gl/hle_gl.m)') if gl else
                         ('nvn', 'the NROs the game loads import nvnBootstrapLoader' if nro_nvn and 'nvnBootstrapLoader' not in imports else
+                                'main names NVN presentation and embeds GLSLC outputs alongside captured GL shaders' if mixed else
                                 'main imports nvnBootstrapLoader and the RomFS ships compiled GLSLC shaders' if packaged_nvn else
                                 'main imports nvnBootstrapLoader and compiles its GLSL with GLSLC; its EGL and glShaderSource are left unused (Rayman 30th Anniversary Edition)' if own_glslc and 'eglCreateWindowSurface' in imports and gl_names else
                                 'main imports nvnBootstrapLoader'),
@@ -514,6 +518,16 @@ def decoder_sources(roots, mains=()):
     return {'oodle_packs': sources['oodle_packs'], 'ue_legacy': sources['ue_legacy']}
 
 
+def embedded_glslc(main):
+    """An NVN compiler output in main must contain a control section within its declared size."""
+    for match in re.finditer(re.escape(GLSLC_MAGIC), main):
+        h = match.start()
+        if h + 0x48 > len(main): break
+        size = struct.unpack_from('<I', main, h + 0x44)[0]
+        if 0x760 < size <= len(main) - h and main.find(CTL_MAGIC, h + 0x48, h + size) >= 0: return True
+    return False
+
+
 def build_sources(exefs, romfs, modules, *, captured_gl=False):
     """shader_sources from an extraction (its ExeFS and RomFS folders) and the modules the profile loads"""
     exefs = Path(exefs); main = nso(exefs / 'main')[0]
@@ -555,6 +569,7 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False):
                           gl_names=gl_names, gl_src=gl_src, gl_files=gl_files, nro_imports=nro_imp,
                           romfs_glsl=romfs_glsl, gl_fixed_calls=fixed_calls, vk_named=vk_named,
                           packaged_glslc=bool(ambiguous_gl and has_packaged_glslc(romfs)), captured_gl=captured_gl,
+                          embedded_nvn=captured_gl and b'\0nvnQueuePresentTexture\0' in main and embedded_glslc(main),
                           vk_gro_cache=vk_gro_cache, **dec)
 
 

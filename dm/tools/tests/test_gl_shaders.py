@@ -53,6 +53,12 @@ class GameMakerShaders(unittest.TestCase):
 
 
 class Fixups(unittest.TestCase):
+    def test_rect_precision_only_removed_when_unused_in_es(self):
+        default = 'precision highp sampler2DRect;\n'
+        es = '#version 320 es\n' + default
+        for src in (es + 'uniform sampler2DRect image;\n', '#version 450\n' + default):
+            self.assertEqual(gl_shaders.fixups(src, 'frag'), src)
+
     def test_builtins_declared_as_varyings(self):
         v = gl_shaders.fixups(VERT, 'vert')
         self.assertNotIn('out vec4 gl_Position;', v)
@@ -281,6 +287,15 @@ class Sources(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
+    def test_es_unused_rectangle_sampler_precision(self):
+        src = (b'#version 320 es\nprecision highp float;\n#define RECT sampler2DRect\n'
+               b'precision highp RECT; precision mediump sampler2D;\n'
+               b'uniform sampler2D tex;\nout vec4 c;\nvoid main() { c = texture(tex, vec2(0.5)); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', 'a' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('t:tex=0:1:sampler2D', result[1])
+
     def test_struct_array_locations_and_scalar_bool_mix(self):
         src = (b'#version 320 es\nprecision highp float;\n'
                b'struct Light { vec4 color; bool enabled; float unused; }; uniform Light lights[2];\n'

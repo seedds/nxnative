@@ -189,6 +189,21 @@ class GlslSources(unittest.TestCase):
                 src = pg.build_sources(exefs, romfs, ['main'])
             self.assertEqual(src['graphics'][0], 'gl')
 
+    def test_gl_launcher_with_embedded_nvn_shaders(self):
+        imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface')]
+        names = b'\0glShaderSource\0nvnQueuePresentTexture\0'
+        output = pg.GLSLC_MAGIC + bytes(0x40) + struct.pack('<I', 0x900) + pg.CTL_MAGIC + bytes(0x900 - 0x4c)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports):
+            root = Path(d)
+            (root / 'main').write_bytes(b'NSO0')
+            def renderer(image, captured=True):
+                with mock.patch.object(pg, 'nso', return_value=(image, '', [0, 0, 0], 0)):
+                    return pg.build_sources(root, root, ['main'], captured_gl=captured)['graphics'][0]
+            self.assertEqual(renderer(names + output), 'nvn')
+            self.assertEqual(renderer(names + output, captured=False), 'gl')
+            self.assertEqual(renderer(names + output[:-1]), 'gl')
+            self.assertEqual(renderer(b'\0glShaderSource\0' + output), 'gl')
+
     def test_build_sources_prefers_packaged_nvn_shaders_over_gl_names(self):
         imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface', 'vkCreateInstance')]
         with tempfile.TemporaryDirectory() as d:

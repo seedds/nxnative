@@ -342,6 +342,13 @@
 - **Fix:** When both loaders are present and there are no recognized OpenGL sources, GLSLC file headers in the RomFS or in ZIP members select the existing NVN shader build. The survey sees the outer archive headers, so the packer resolves this ambiguity after extraction.
 - **Found on:** [DOOM + DOOM II](../../dm/games/01008CB01E52E000/README.md) 1.0.6. The Mac boot uses NVN 55.15. The existing ZIP splitter reads 101 GLSLC outputs from `switch.kpf` and builds all 63 distinct shaders.
 
+### An OpenGL launcher hands off to NVN
+
+- **Symptom:** The chapter selector renders, then choosing a chapter aborts with `FATAL cannot read the shader map` on the first NVN submit.
+- **Cause:** The launcher compiles GLSL through EGL. The same executable switches to NVN for gameplay. Classifying the entire program as OpenGL left out the shader map and NVN libraries.
+- **Fix:** For a profile with a recorded GL capture, `profile_guess.py` selects the NVN split when the EGL program also imports the NVN loader, names `nvnQueuePresentTexture` and contains a GLSLC output with a control signature inside its declared bounds. The packer already builds the recorded GL stages alongside the NVN libraries. The loader alone can serve a movie helper.
+- **Found on:** [The Journey Down Trilogy](../../dm/games/01008EF00C900000/README.md). All three chapter menus require the switch.
+
 ### The shader package and the shader map come from different splits
 
 - **Symptom:** `dmsh_build.py` stops with `[RED] <package> holds no record of shader <key>, which the shader map names: the package and the map come from different shader_split.py runs`, with `(its records carry no keys: it was split before they did)` for a package from before chain `3df44a5a4e0c`. Before that chain: wrong shaders wherever the game drew, such as a black screen with sound.

@@ -1218,6 +1218,72 @@ class Programs(Base):
         self.assertEqual(app6, c6)
         self.assertEqual(base6.title_id, c6)
 
+    def test_program_of_starts_the_build_in_that_program(self):   # Super Mario Party Jamboree's cartridge: Jamboree TV (the Switch 2 program) names program 0, which starts first
+        write_nup(self.path, edition())
+        def load(tid):
+            if tid == f'{S2:016X}': return mock.Mock(get=lambda k, d='': f'{S1:016X}' if k == 'program_of' else d)
+            raise SystemExit(f'no profile {tid}')
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=load):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            self.assertEqual((got, sorted(fam['nup'].siblings)), (S1, [1]))
+            got, fam = nsp.scan_nup(self.path, None, 1); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # --program still picks either
+            got, fam = nsp.scan_nup(self.path, S2); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # explicit --title-id for the Switch 2 program stays on S2 instead of flipping to S1 and failing
+            got, fam = nsp.scan_nup(self.path, S1); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S1)
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # without the key (Super Mario Bros. Wonder) the Switch 2 program, as before
+
+    @staticmethod
+    def jamboree_profiles(tid):   # the profiles of a game that starts in its Switch 1 program and packs the Switch 2 one beside it (Super Mario Party Jamboree)
+        keys = {f'{S1:016X}': {'programs': f'1={S2:016X}'}, f'{S2:016X}': {'program_of': f'{S1:016X}'}}
+        if tid not in keys: raise SystemExit(f'no profile {tid}')
+        return mock.Mock(get=lambda k, d='': keys[tid].get(k, d))
+
+    def test_program_packed_into_the_app_gets_no_copy_beside_the_other(self):   # each program of the app has its own RomFS; DM_PROGRAMS resolves sibling MountRom
+        write_nup(self.path, edition())
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp, 'PROG', mock.Mock()):
+            for program, packed_with, app, apart, own in ((None, None, S1, {1}, 400 + 2), (1, S1, S2, {0}, 3)):
+                with self.subTest(program=program):
+                    got, fam = nsp.scan_nup(self.path, None, program, packed_with); n = fam['nup']; self.addCleanup(n.close)
+                    self.assertEqual((got, n.apart, pack_nup.romfs_bytes(n, fam['base'], fam['base'])), (app, apart, own))
+                    d = nsp.extract_nup(self.dir / f'ex{program}', 'v0', fam['base'], fam['base'], got, n)
+                    self.assertFalse((d / pack_nup.PROGRAMS).exists())
+            got, fam = nsp.scan_nup(self.path, None, 1); n = fam['nup']; self.addCleanup(n.close)   # the Switch 2 program packed alone, for bring-up: the copy stays
+            self.assertEqual(n.apart, set())
+            self.assertTrue((nsp.extract_nup(self.dir / 'alone', 'v0', fam['base'], fam['base'], got, n) / 'romfs_programs/0.img').is_file())
+
+    def test_app_takes_the_switch_2_programs_name_and_icon(self):   # the Switch 2 home menu shows the Switch 2 program's; the bundle ID stays program 0's
+        write_nup(self.path, edition(nacp=program_nacp() + tlv([(pack_nup.T_ICON, b'\xff\xd8 s2 icon')])))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp, 'nacp', nacp, create=True):   # main imports nacp
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w1', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 s2 icon'))
+            self.assertEqual(nsp.extracted_app_name('', '', self.dir, self.dir, '', d), 'Test Game S2')
+            self.assertEqual(nsp.extracted_app_name('Mine', '', self.dir, self.dir, '', d), 'Mine')   # --app-name still wins
+        write_nup(self.path, edition())   # no icon of its own: the application's
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w2', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 icon'))
+        # An S2 update with no metadata of its own falls back to S2's base NACP (not S1's), and still gets the application icon fallback.
+        write_nup(self.path, edition(s2_updates=[(VER, 's2upd')]))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w2u', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 icon'))
+        # If S2 has no NACP anywhere (e.g. a standalone S2 package without NACP), never fall back to program 0's Switch 1 NACP.
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); n = fam['nup']; self.addCleanup(n.close)
+            empty_s2 = mock.Mock(meta=lambda **kw: {})
+            n.siblings[1] = (S2, None, {VER: empty_s2})
+            self.assertIsNone(nsp.edition_control(self.dir / 'w_nonacp', got, fam))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):   # without the profile's programs (Super Mario Bros. Wonder): nothing
+            got, fam = nsp.scan_nup(self.path, None, 0); self.addCleanup(fam['nup'].close)
+            self.assertIsNone(nsp.edition_control(self.dir / 'w3', got, fam))
+
     def test_script_reads_the_program_and_its_siblings(self):   # --program, --title-id (the program's or the application's), the survey's manifest, the disk estimate, the format check
         write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))
         for program, want, app in ((None, S2, S2), (0, S1, S1), (None, S1, S2)):

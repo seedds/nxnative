@@ -360,5 +360,46 @@ class PackAppProgramsTsv(unittest.TestCase):
         self.assertIn('DM_PROGRAM=6', rows[1])
 
 
+class Switch2EditionOptionalSibling(unittest.TestCase):
+    """A Switch 1 profile that also serves as program 0 of a Switch 2 Edition (e.g. Jamboree 0100… listing 1=0400…)
+    must pack program 1 only when the input actually carries that Switch 2 sibling, so standalone Switch 1 builds stay intact."""
+    S1 = 0x0100F00000010000
+    S2 = 0x0400F00000010001
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.args = nsp.parse_args([str(self.tmp)])
+
+    def test_standalone_switch1_inputs_skip_absent_switch2_sibling(self):
+        g = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_s1_only = types.SimpleNamespace(siblings={})
+        for label, fam in (
+            ('Switch 1 NSP', {'base': self.tmp / 'base.nsp', 'updates': [], 'dlc': []}),
+            ('Switch 1 NUP', {'base': object(), 'updates': [], 'dlc': [], 'nup': nup_s1_only}),
+            ('Switch 1 dump', {'base': self.tmp / 'base', 'updates': [], 'dlc': [], 'dump': True}),
+            ('existing build', {'base': None, 'updates': [], 'dlc': [], 'extracted': True}),
+        ):
+            with self.subTest(label=label), mock.patch.object(nsp, 'main', side_effect=AssertionError('must not pack absent Switch 2 sibling')):
+                self.assertEqual(nsp.other_programs(self.args, g, app=self.S1, fam=fam, nsp_dir=self.tmp), {})
+
+    def test_switch2_edition_nup_and_same_family_collection_still_pack_siblings(self):
+        g_ed = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_ed = types.SimpleNamespace(siblings={1: (self.S2, object(), {})})
+        seen = []
+        def fake_main(sub):
+            seen.append(sub.program); return {'tid': self.S2}
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            got = nsp.other_programs(self.args, g_ed, app=self.S1, fam={'nup': nup_ed}, nsp_dir=self.tmp)
+        self.assertEqual((seen, got), ([1], {1: {'tid': self.S2}}))
+
+        # Same-family Switch 1 multi-program collection (0100…000 -> 0100…001) remains strict even when absent from fam.
+        g_coll = make_profile(self.tmp / 'profiles_coll', self.S1, programs=f'1={self.S1 + 1:016X}')
+        seen.clear()
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            nsp.other_programs(self.args, g_coll, app=self.S1, fam={'base': self.tmp / 'base.nsp'}, nsp_dir=self.tmp)
+        self.assertEqual(seen, [1])
+
+
 if __name__ == '__main__':
     unittest.main()

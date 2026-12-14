@@ -886,17 +886,22 @@ def survey_extracted(src, out):
     return len(rows)
 
 
-def survey_dump(src, out):
-    """A dump's version folder as survey_nup leaves a NUP package's, including extracted Control metadata when present. Returns the files listed"""
+def survey_dump(src, out, under=None, siblings=None):
+    """A dump's version folder as survey_nup leaves a NUP package's, including extracted Control metadata and any layered or sibling RomFS when present. Returns the files listed"""
     if not pack_dump.is_version(src): raise BuildError(f'{src}: no exefs/main.npdm and romfs')
     out.mkdir(parents=True)
     pack_dump.exefs(src / 'exefs', out / 'ExeFS')
-    rows = []
-    for p, size, head in pg.romfs_files(src / 'romfs'):
-        rows.append(f'{p}\t{size}\t{head.hex()}\n')
-        if p.lower().endswith('.nro'):
-            o = out / 'romfs_nro' / p.lstrip('/'); o.parent.mkdir(parents=True, exist_ok=True)
-            pack_dump.clone(src / 'romfs' / p.lstrip('/'), o)
+    rows, seen = [], set()
+    def add_root(root, scope=''):
+        for p, size, head in pg.romfs_files(root):
+            if p in seen: continue
+            seen.add(p); rows.append(f'{p}\t{size}\t{head.hex()}' + (f'\t{scope}\n' if scope else '\n'))
+            if p.lower().endswith('.nro'):
+                o = out / 'romfs_nro' / p.lstrip('/'); o.parent.mkdir(parents=True, exist_ok=True)
+                pack_dump.clone(root / p.lstrip('/'), o)
+    add_root(src / 'romfs')
+    if under is not None: add_root(under)
+    for idx, sdir in sorted((siblings or {}).items()): add_root(sdir, f'program:{idx}')
     pack_dump.copy_control(src, out)
     (out / 'romfs_manifest.tsv').write_text(MANIFEST_HEAD + ''.join(rows))
     return len(rows)
@@ -962,7 +967,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
     if files:
         n = (survey_nup(nup, upd or fam['base'], fam['base'], tmp) if nup else
              survey_extracted(upd or fam['base'], tmp) if existing else
-             survey_dump(upd or fam['base'], tmp))
+             survey_dump(upd or fam['base'], tmp, under=fam.get('under'), siblings=fam.get('sibling_romfs')))
         say(f'  {n:,} RomFS files listed')
     else: run([nx, keys, fam['base'], upd or '-', tmp, '--manifest'] + extract_flags(app), logs / 'extract.log')
     swap_in(tmp, ex)
@@ -1675,12 +1680,36 @@ def nup_file(path):   # the NUP to pack: path when it is a .nup file, else the o
     return nups[0] if nups else None
 
 
-def scan_nup(path, want=None, program=None):
+def profile_key(app, key):   # a key of the program's profile, '' without the key or the profile
+    try: g = gamemod.load(f'{app:016X}')
+    except SystemExit: return ''   # no profile for this program
+    v = g.get(key, '') if g is not None else ''
+    return v if isinstance(v, str) else ''
+
+
+def profile_program_of(app):   # the title ID a profile's program_of names (the program its game starts in), None without one
+    v = profile_key(app, 'program_of')
+    return int(v, 16) if re.fullmatch(r'[0-9A-Fa-f]{16}', v) else None
+
+
+def profile_programs(app_or_g):   # the program IDs a profile's programs key packs into its app (takes a Game or a title ID)
+    raw = app_or_g.get('programs', '') if hasattr(app_or_g, 'get') else profile_key(app_or_g, 'programs')
+    return {int(t, 16) for t in re.findall(r'\d+=([0-9A-Fa-f]{16})', raw if isinstance(raw, str) else '')}
+
+
+def scan_nup(path, want=None, program=None, packed_with=None):
     """A NUP as scan_nsps gives a folder of NSPs, with its packages for the NSPs: (title ID, {'base', 'updates', 'dlc', 'nup': the open container}). program: of an application of several
-    programs, the index of the one to pack (default: the highest); the title ID is its program ID. want: --title-id, that program's ID or the application's"""
+    programs, the index of the one to pack (default: the highest, or the sibling a Switch 2 program's profile_program_of names unless want asks for this program); the title ID is its program ID.
+    want: --title-id, that program's ID or the application's. packed_with: the program whose app this one goes into (in_programs). A sibling packed into the same app as a program of its own
+    (the profile's programs, or packed_with) gets no copy of its RomFS beside this one's (DM_PROGRAMS already resolves sibling MountRom)"""
     try:
         n = pack_nup.Nup(path)
         app, base, vers, dlc = pack_nup.scan(n, program)
+        if program is None and want != app and (first := profile_program_of(app)) is not None:   # a profile's program_of names the program the game starts in: a sibling of this NUP is packed first
+            index = next((i for i, (pid, _, _) in n.siblings.items() if pid == first), None)
+            if index is not None: app, base, vers, dlc = pack_nup.scan(n, index)
+        own = profile_programs(app) | ({packed_with} if packed_with is not None else set())
+        n.apart = {i for i, (pid, _, _) in n.siblings.items() if pid in own}
     except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
     if want is not None and want not in (app, n.application): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {path}, which holds {app:016X}')
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
@@ -1789,10 +1818,35 @@ def check_formats(dirs):
         say(f'[RED] {msg}\npacked as they are (--allow-damaged)')
 
 
-def scan_dump(dump, want=None, package=''):
-    """Select the program of the version to pack; the dump's DLC belongs to the base application."""
+def scan_dump(dump, want=None, package='', program=None, packed_with=None):
+    """Select the program of the version to pack; the dump's DLC belongs to the base application.
+    For a KaiDump of a Switch 2 Edition (pack_dump.programs: game_switch1/ and game_switch2/), default program selection matches scan_nup:
+    the Switch 2 program by default, or program 0 when its profile's program_of names program 0 (unless --program or --title-id asks for the Switch 2 program).
+    A Switch 2 program with program_of (or packed_with) matching program 0 lays its RomFS over program 0's (under); other Switch 2 programs keep program 0 beside them in romfs_programs/."""
     try:
         app, vers, dlc = pack_dump.scan(dump)
+        progs = pack_dump.programs(dump)
+        if progs:
+            if program is None:
+                sel = max(progs)
+                pid = pack_dump.program_id(progs[sel] / 'exefs/main.npdm')
+                if want != pid and (first := profile_program_of(pid)) is not None:
+                    match = next((i for i, p in sorted(progs.items()) if pack_dump.program_id(p / 'exefs/main.npdm') == first), None)
+                    if match is not None: sel, pid = match, first
+            else:
+                if program not in progs: raise BuildError(f'{dump} holds no program {program}')
+                sel = program
+                pid = pack_dump.program_id(progs[sel] / 'exefs/main.npdm')
+            if package and package != 'v0':
+                raise BuildError('the version to pack (-p / PACKAGE) is not in the folder, which holds v0')
+            if want is not None and want not in (app, pid):
+                raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {pid:016X}')
+            _, aoc_base = pack_dump.identities(dump, app, vers)
+            fam = {'base': progs[sel], 'updates': [], 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
+            if sel != 0:
+                if packed_with == app or profile_program_of(pid) == app: fam['under'] = progs[0] / 'romfs'
+                else: fam['sibling_romfs'] = {0: progs[0] / 'romfs'}
+            return pid, fam
         base = pack_dump.base_of(dump)
         versions = {f'v{v}': src for v, src in vers.items()}
         if base is not None: versions.setdefault('v0', base)
@@ -1808,13 +1862,15 @@ def scan_dump(dump, want=None, package=''):
     return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
 
 
-def extract_dump(ex, name, src, app, total=None):   # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
+def extract_dump(ex, name, src, app, total=None, under=None, siblings=None):   # one version of a dump folder (src: base/, updates/<version>/, or game_switch*/) into the layout extract makes; the code modules and the image are kept while unchanged
     dst = ex / name; part = dst / 'RomFS.img.part'
     def poll():
         try: return {'done': part.stat().st_size}
         except OSError: return None
-    PROG.stage(f'pack {name}', poll=poll, unit='B', total=tree_size(src / 'romfs')[1] if total is None else total, est=True)
-    try: pack_dump.pack_version(src, app, dst, say=lambda s: None)
+    if total is None:
+        total = (pack_dump.layered_size(under, src / 'romfs') if under is not None else tree_size(src / 'romfs')[1]) + sum(tree_size(d)[1] for d in (siblings or {}).values())
+    PROG.stage(f'pack {name}', poll=poll, unit='B', total=total, est=True)
+    try: pack_dump.pack_version(src, app, dst, say=lambda s: None, under=under, siblings=siblings)
     except pack_dump.Error as e: raise BuildError(str(e)) from e
     PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))
     return dst
@@ -3976,14 +4032,34 @@ def finalize_provisional_programs(g, runs, provisional):
     return g
 
 
-def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None):
+def _sibling_present(idx, pid, fam, nsp_dir):
+    """Whether an optional Switch 2 sibling (idx, pid) listed in a Switch 1 profile's programs key is present in this build's input."""
+    if fam is None: return True   # caller did not pass fam (unit tests)
+    if (n := fam.get('nup')) is not None:
+        return idx in n.siblings and n.siblings[idx][0] == pid
+    if fam.get('dump') and nsp_dir is not None:
+        src = pack_dump.programs(nsp_dir).get(idx)
+        return src is not None and pack_dump.program_id(src / 'exefs/main.npdm') == pid
+    return False
+
+
+def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None, fam=None, nsp_dir=None):
     """A game of several programs (the profile's key programs, Super Mario 3D All-Stars, or sibling programs discovered for a provisional profile) is one package: its first program's
     build packs each of the others, each from its own profile into its own build folder (main with in_programs: it stops where the package would be made, and returns what the package takes).
-    {program index: that}, empty for a game of one program"""
+    A Switch 2 sibling (0400...) listed in a Switch 1 profile's programs key (a Switch 2 Edition whose game starts in program 0) is packed only when the input actually carries it, so standalone
+    Switch 1 inputs keep building as a single-program app. {program index: that}, empty for a game of one program"""
     global PROGRAM_INDEX
     if getattr(args, 'in_programs', None) is not None: return {}
     if g.get('programs', ''):
-        targets, auto = [(int(n), None) for n, _ in g.pairs('programs')], False
+        base_tid = app if app is not None else g.title_id
+        targets, auto = [], False
+        for n, ref in g.pairs('programs'):
+            idx = int(n)
+            pid = int(ref, 16) if re.fullmatch(r'[0-9A-Fa-f]{16}', ref) else None
+            if base_tid >> 56 == 0x01 and pid is not None and pid >> 56 == 0x04 and not _sibling_present(idx, pid, fam, nsp_dir):
+                continue
+            targets.append((idx, None))
+        if not targets: return {}
     elif provisional and discovered:
         targets, auto = [(int(n), info) for n, info in sorted(discovered.items())], True
     else:
@@ -4096,9 +4172,37 @@ def mac_app_name(name):   # the app's file name: the game name with the characte
     return re.sub(r'\s*[:/]\s*', ' - ', name).strip(' .-') or 'nxnative'
 
 
-def extracted_app_name(requested, configured, game, base, profile_name=''):
-    """The display name, with a profile fallback for inputs whose extraction has no control metadata."""
-    return requested or configured or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp') or profile_name
+def extracted_app_name(requested, configured, game, base, profile_name='', edition=None):
+    """The display name, with a profile fallback for inputs whose extraction has no control metadata. edition: edition_control's folder, whose name comes before the packed program's"""
+    return (requested or configured or (nacp.name(edition / 'control.nacp') if edition else '') or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp')
+            or profile_name)
+
+
+def edition_control(work, app, fam, dump_dir=None, g=None):
+    """A Switch 1 program packed with its Switch 2 program into one app (the profile's programs: a Nintendo Switch 2 Edition whose game starts in the Switch 1 program, Super Mario Party
+    Jamboree) is shown with the Switch 2 program's name and icon, as the Switch 2 home menu shows it. That program's control data → work/edition_control (control.nacp, icon.jpg; from a
+    NUP, an update's missing metadata falls back to its own base package, and an icon it lacks comes from the application's records without taking program 0's Switch 1 NACP). The bundle ID
+    stays the packed program's. Returns the folder, or None for any other game"""
+    s2 = sorted(pid for pid in profile_programs(g if g is not None else app) if pid >> 56 == 0x04)
+    if app >> 56 != 0x01 or not s2: return None
+    out = work / 'edition_control'
+    shutil.rmtree(out, ignore_errors=True)
+    if (n := fam.get('nup')) is not None:
+        idx = next((i for i, (pid, _, _) in sorted(n.siblings.items()) if pid == s2[0]), None)
+        if idx is None: return None
+        k, sbase = pack_nup.sibling_package(n, idx)
+        if k is None: return None
+        app_pkg = pack_nup.app_package(n)
+        fallback = sbase if sbase is not None else (app_pkg if n.tree_bytes(app_pkg.root) == 0 else None)
+        out.mkdir(parents=True)
+        pack_nup.control(k, out, fallback, app_pkg, say=lambda s: None)
+    elif dump_dir is not None:
+        src = next((p for p in pack_dump.programs(dump_dir).values() if pack_dump.program_id(p / 'exefs/main.npdm') == s2[0]), None)
+        if src is None: return None
+        out.mkdir(parents=True)
+        pack_dump.copy_control(src, out)
+    else: return None
+    return out if (out / 'control.nacp').is_file() else None
 
 
 def mac_shader_library(repo, msl, gfx):
@@ -4204,7 +4308,7 @@ def parse_args(argv):
         epilog='example: python3 scripts/build_ipa_from_nsp.py ~/nsp/"Super Mario Bros Wonder" -k ~/keys/prod.keys')
     ap.add_argument('nsp_dir', nargs='?', help='folder holding one game\'s NSPs, its files as a dump (scripts/pack_dump.py lists the layout), an existing build folder with extract/v*/, or one NUP container (a .nup file; the file itself may be given) (default: the NSP_DIR setting, else asked)')
     ap.add_argument('-k', '--keys', help='path of prod.keys, not needed for a dump folder, NUP or existing build folder (default: the PROD_KEYS setting, else asked)')
-    ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP without embedded DLC')
+    ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP or dump folder without embedded DLC')
     ap.add_argument('--title-id', help='the game to pack when the folder holds several (a cartridge dump with two games): its title ID, 16 hex digits (default: the TITLE_ID setting)')
     ap.add_argument('--expect-title-id', help='require the resolved program title ID to equal this 16-hex-digit ID before building (used by in-place app rebuilds)')
     ap.add_argument('-p', '--package', help='version packed into the IPA, e.g. v327680 / v0 (default: the newest in the folder)')
@@ -4506,11 +4610,11 @@ def _main(args, cleanup):
     nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     aoc_dir = None
     if args.aoc_dir is not None:
-        if not nup: raise BuildError('--aoc-dir requires a NUP without embedded DLC')
         aoc_dir = Path(args.aoc_dir).expanduser().resolve()
         if not aoc_dir.is_dir(): raise BuildError(f'no such DLC image directory (--aoc-dir): {aoc_dir}')
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
+    if aoc_dir is not None and not dump: raise BuildError('--aoc-dir requires a NUP without embedded DLC, or a dump folder without DLC of its own')
     existing = False if dump else existing_build_folder(nsp_dir)
     explicit_work = work_dir(args)
     if existing:
@@ -4555,10 +4659,12 @@ def _main(args, cleanup):
     expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
     if expect_raw and not re.fullmatch(r'[0-9A-Fa-f]{16}', expect_raw): raise BuildError(f'--expect-title-id takes a title ID, 16 hex digits: {expect_raw}')
     expect_tid = int(expect_raw, 16) if expect_raw else None
-    if PROGRAM_INDEX and (dump == 'folder' or existing):
+    if PROGRAM_INDEX and (existing or (dump == 'folder' and PROGRAM_INDEX not in pack_dump.programs(nsp_dir))):
         raise BuildError(f'--program / PROGRAM_INDEX picks a program from a multi-program application\'s NSPs or NUP; {"an existing build folder" if existing else "a dump folder"} is read as one program\'s files')
+    in_progs = getattr(args, 'in_programs', None)
+    packed_with = in_progs.get('program_of') if isinstance(in_progs, dict) else None
     if nup:
-        app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program)
+        app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program, packed_with)
         if expect_tid is not None and app != expect_tid:
             fam['nup'].close()
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
@@ -4571,13 +4677,18 @@ def _main(args, cleanup):
                 say(f'program {app & 0xFFF} of multi-program application {fam["nup"].application:016X}; sibling program(s) '
                     + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())))
             else:
-                say(f'program {app & 0xFFF} of application {fam["nup"].application:016X}; the RomFS of its program(s) '
-                    + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())) + f' go beside its own ({pack_nup.PROGRAMS}/), --program picks another')
+                apart = getattr(fam['nup'], 'apart', set())
+                def listed(want_apart): return ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items()) if (i in apart) == want_apart)
+                say(f'program {app & 0xFFF} of application {fam["nup"].application:016X}'
+                    + (f'; the RomFS of its program(s) {listed(False)} go beside its own ({pack_nup.PROGRAMS}/)' if len(apart) < len(fam['nup'].siblings) else '')
+                    + (f'; its program(s) {listed(True)} go into the app as programs of their own, with their own RomFS' if apart else '') + ', --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
-        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)
+        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE, explicit_program, packed_with)
         if expect_tid is not None and app != expect_tid:
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
+        if aoc_dir is not None and fam['dlc']:
+            raise BuildError(f'--aoc-dir requires a dump folder without DLC of its own: {nsp_dir}/dlc')
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
     elif existing:
         app, fam = scan_existing_build(nsp_dir, int(want, 16) if want else None)
@@ -4676,18 +4787,21 @@ def _main(args, cleanup):
         programs_file = work_tmp / 'programs.tsv'
         programs_file.write_text(f'0\tDM_ROMFS={parent_romfs}\n', encoding='utf-8')
         env['DM_PROGRAMS'] = str(programs_file)
+    dump_under, dump_sibs = fam.get('under'), fam.get('sibling_romfs')
     romfs_sizes = ({} if existing else {ver: pack_nup.romfs_bytes(fam['nup'], u or b, b) for ver, (b, u) in picks.items()} if nup else
-                   {ver: tree_size((u or b) / 'romfs')[1] for ver, (b, u) in picks.items()} if dump else {})
+                   {ver: (pack_dump.layered_size(dump_under, (u or b) / 'romfs') if dump_under is not None else tree_size((u or b) / 'romfs')[1])
+                    + sum(tree_size(d)[1] for d in (dump_sibs or {}).values()) for ver, (b, u) in picks.items()} if dump else {})
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
     PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
     nx = None if (dump or existing) else find_nx_extract(repo, env)
     dirs = {}
+    dump_extra = {**({'under': dump_under} if dump_under is not None else {}), **({'siblings': dump_sibs} if dump_sibs else {})}
     for ver in versions:   # each merged version streams directly into its own image
         b, u = picks[ver]
         dirs[ver] = ((u or b) if existing else extract_nup(ex, ver, u or b, b, app, fam['nup'], total=romfs_sizes[ver]) if nup else
-                     extract_dump(ex, ver, u or b, app, total=romfs_sizes[ver]) if dump else
+                     extract_dump(ex, ver, u or b, app, total=romfs_sizes[ver], **dump_extra) if dump else
                      extract(nx, keys, ex, ver, b, u, logs, app, repo))
         if not nup and not dump and not existing: extract_html(nx, keys, dirs[ver], b, u, logs, app, repo)
     check_formats(dirs)
@@ -4742,7 +4856,8 @@ def _main(args, cleanup):
         g = reconcile_provisional_marker(g, game_romfs)
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name comes from the packed version's control data, else the base's, and the bundle ID from the title ID; a setting / the command line overrides them
-    app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '')   # a dump, NUP or existing build may have no NACP
+    edition = edition_control(work, app, fam, nsp_dir if dump == 'folder' else None, g=g) if getattr(args, 'in_programs', None) is None else None
+    app_name = extracted_app_name(args.app_name, APP_NAME, game, base, g.get('name') if (dump or existing) else '', edition)   # a dump, NUP or existing build may have no NACP
     if not app_name and not (mac and not mac_pack):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')
         raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')
@@ -4754,10 +4869,11 @@ def _main(args, cleanup):
     app_version = app_version_of(game, None if nup else base, g, pkg_ver, nup_label, nup_base=fam['base'] if nup else None)
     if mac_pack and not out_file: out_ipa = out_home / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
     kept = False
-    if mac_pack and getattr(args, 'in_programs', None) is None and not user_icon and not spare_icon and not any((d / 'icon.jpg').exists() for d in (game, base)) and out_ipa and Path(out_ipa).is_dir():
+    icon_dirs = (*([edition] if edition else []), game, base)
+    if mac_pack and getattr(args, 'in_programs', None) is None and not user_icon and not spare_icon and not any((d / 'icon.jpg').exists() for d in icon_dirs) and out_ipa and Path(out_ipa).is_dir():
         spare_icon = kept_icon(Path(out_ipa), work)
         kept = spare_icon is not None
-    icon, stand_in = app_icon(user_icon, spare_icon, game, base)
+    icon, stand_in = app_icon(user_icon, spare_icon, *icon_dirs)
     disposable_work = cleanable_build_folder(
         work, explicit_work=explicit_work, existing=existing, prepare_xcode=prepare_xcode,
         romfs_mode=romfs_mode, raw_input=raw_input, out_ipa=None if prepare_xcode else out_ipa,
@@ -4878,7 +4994,7 @@ def _main(args, cleanup):
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
-        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
+        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4910,7 +5026,7 @@ def _main(args, cleanup):
             rmtree(work / 'tmp')
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
                     'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders and gfx == 'nvn', 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
-        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
+        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
         g = finalize_provisional_programs(g, child_runs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in child_runs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4933,7 +5049,7 @@ def _main(args, cleanup):
 
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
         rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'row': (PROGRAM_INDEX, g.id, patched, romfs, ios, gfx), 'ex': ex, 'keep': keep}
-    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
+    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')

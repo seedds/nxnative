@@ -58,7 +58,7 @@ int dm_net_close_generation(int fd, uint64_t generation);
 // nifm: the IPv4 address and mask of the default-route eligible interface (or first eligible if none matches). 0 on success; with DM_NETWORK off returns -1 without opening anything
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask);
 // Name resolution in network mode (hle_net_resolve.c): DM_NETWORK=online enables cancellable IPv4 DNS via DNSServiceGetAddrInfo;
-// DM_NETWORK=lan resolves numeric literals and null-host loopback/passive addresses without external DNS queries. Offline answers EAI_FAIL / NULL.
+// DM_NETWORK=lan resolves numeric literals and null-host loopback/passive addresses without external DNS queries. Offline GetHostByName parses IPv4 literals locally, while GetAddrInfo returns EAI_FAIL.
 enum { DM_NET_AI_MODERN = 0, DM_NET_AI_SDK4 = 1, DM_NET_AI_C = 2 };
 int dm_net_getaddrinfo(const char *host, const char *service, const void *hints, void **result, int layout);
 void dm_net_freeaddrinfo(void *result);

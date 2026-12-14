@@ -154,10 +154,11 @@ int main(void) {
     int both = h_sk_Socket(2, SK_SOCK_CLOEXEC | SK_SOCK_NONBLOCK | 2, 17); assert(both >= 0 && h_sk_Fcntl(both, 1, 0) == 1 && h_sk_Fcntl(both, 3, 0) == SK_NONBLOCK);
     assert(h_sk_Close(immediate) == 0 && h_sk_Close(close_on_exec) == 0 && h_sk_Close(both) == 0);
     assert(h_sk_Socket(2, 0x40000002, 0) == -1 && h_sk_Socket(2, SK_SOCK_NONBLOCK | 1, 0) == -1);
-    // Offline name resolution and cancel handles keep EAI_FAIL / ENETDOWN (50) and create no resolver queue.
+    // Offline host entries accept IPv4 literals. DNS and cancel handles stay unavailable.
     void *ai_res = (void *)1;
     assert(h_sk_GetAddrInfo("127.0.0.1", "80", NULL, &ai_res) == 4 && ai_res == NULL);
-    dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("127.0.0.1") == NULL && dm_sk_errno() == SK_ENETDOWN);
+    assert(h_sk_GetHostEnt21("127.0.0.1") && h_sk_GetHostByName("0.0.0.0"));
+    dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("example.test") == NULL && dm_sk_errno() == SK_ENETDOWN);
     dm_sk_set_errno(0); assert(h_sk_RequestCancel() == 0 && dm_sk_errno() == SK_ENETDOWN);
     dm_sk_set_errno(0); assert(h_sk_Cancel(0) == -1 && dm_sk_errno() == SK_ENETDOWN);
     puts("ok t_net_loopback"); return 0;

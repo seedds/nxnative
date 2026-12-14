@@ -80,7 +80,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 26 `fixed` (`build`-bound) patches, 88 `fingerprint` / `fingerprint + find` groups (38 already carrying multiple variants), and 14 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 26 `fixed` (`build`-bound) patches, 89 `fingerprint` / `fingerprint + find` groups (38 already carrying multiple variants), and 14 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -1355,6 +1355,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
 | Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |
+| Saber visibility barrier | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
 | id Tech adaptive gameplay present interval | `fingerprint + find` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
 | id Tech immediate adaptive tick scale | `fingerprint + find` | yes | in-place stub | 1 | 1 | `fde`, `in_place` |
 | gsys ModelResource command pool request rounded to backing pool size | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
@@ -1400,6 +1401,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `programs 1=0100DCD01E9EE001 2=0100DCD01E9EE002` | [LUNAR Remastered Collection (0100DCD01E9EE000)](../../dm/games/0100DCD01E9EE000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `pso_mtl4 on` | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game` → `host`, gap | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
 | `shader_key_skip 0x770+0x78` | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | `game`, at goal | the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key |
+| `stdalloc_cap 0x38000000` | [World War Z](../../dm/games/010099F013898000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0x50000000` | [Bluey: The Videogame](../../dm/games/01008C2019598000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0x90000000` | [Disco Elysium - The Final Cut](../../dm/games/01006C5015E84000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0xb8000000` | [INAZUMA ELEVEN: Victory Road](../../dm/games/0100B36008F90000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |

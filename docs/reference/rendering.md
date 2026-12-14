@@ -2409,6 +2409,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Open:** reporter confirmation on `01003D100E9C6000` 4.04d passed on `main` (sunlit blow-out gone); follow-up on a separate `0100E67012924000` 4.04b report (missing build/run logs) remains open in [issue #3048](https://github.com/seedds/nxnative/issues/3048).
 - **Found on:** [The Witcher 3: Wild Hunt — Complete Edition](../../dm/games/0100A0800E9C4000/README.md), [The Witcher 3: Wild Hunt](../../dm/games/0100E67012924000/README.md), [issue #3048](https://github.com/seedds/nxnative/issues/3048).
 
+### Saber visibility tests race compaction
+
+- **Symptom:** the 3D character blinks in and out behind steady menus. In gameplay the characters and HUD can appear against an empty sky.
+- **Cause:** Saber's indirect visibility test writes a bitset through storage binding 2. Its next dispatch reads that buffer to compact the visible list. The engine records no NVN barrier between them, so Metal can run the reader before the writes finish.
+- **Fix:** `saber_visibility_barrier` in `dm/tools/engine_patches.py` matches the visibility function, its indirect dispatcher and the engine code that calls the NVN barrier. The stub runs the original indirect test and calls the engine's barrier entry with `ORDER_PRIMITIVES | INVALIDATE_SHADER` before compaction. It changes only this pair of passes. The shared dispatchers and host ordering policy stay unchanged.
+- **Check:** in one stationary scene, placing a barrier immediately before compaction restored the environment in each of three trials. Moving the barrier before the indirect dispatch or the earlier culling pass brought back missing scenery. The rewritten game passed the same scene without diagnostic overrides.
+- **Found on:** [World War Z](../../dm/games/010099F013898000/README.md) 1.0.8.
+
 ### Indirect instance count clear races terrain culling
 
 - **Symptom:** near terrain disappears and water covers the same area. The terrain draw's instance count drops to zero in the wet frames.

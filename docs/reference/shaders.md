@@ -483,6 +483,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** such an output is read by its section headers (+0x4c section count, section *i*'s header at +0x90 + 0x90 *i*, type 0 = GPU code; `glslc_program`; the same headers SDK 4's outputs are read through, [GLSLC outputs read through their section headers](#glslc-outputs-read-through-their-section-headers)), and its stages are paired with each other, not as single-stage programs. The NSP script now stops at the split when it finds none.
 - **Found on:** [Baba Is You](../../dm/games/01002CD00A51C000/README.md#shaders).
 
+### NVN stages in YCD packs
+
+- **Symptom:** the shader split finds zero shaders while the game requests NVN programs at boot.
+- **Cause:** Yacht Club Games' YCD v8 `.pak.yc` archives store separate `.vert.bin` and `.frag.bin` members. Each holds two lengths followed by the raw control section and code. The generic scan looks for complete shader containers and misses these records.
+- **Fix:** `shader_split.py` reads the YCD directory, resolving the name and data offsets relative to their respective descriptors. It checks the member bounds, lengths and NVN stage against the filename, then uses the [single-stage cover](#single-stage-programs-paired-with-a-cover) for vertex outputs.
+- **Found on:** [Mina the Hollower](../../dm/games/0100DCD01F306000/README.md) 1.0.6.
+
 ### Paired NVN stages in GLSLCOBJ files
 
 - **Symptom:** the shader split finds zero shaders even though RomFS contains loose `.glslcobj` files.

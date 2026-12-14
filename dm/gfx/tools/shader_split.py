@@ -81,6 +81,7 @@
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
 #   · Kha / Kinc (CrossCode): Haxe Unserializer Bytes strings (s<len>:<haxe-base64>) in main, each decoding to {u32 control_len, control, u32 code_len, code, reflection}, see kha_shaders
 #   · CPCK (CryEngine, Crysis 2 / 3 Remastered): shader cache files (.fxcb) inside backslash-named .pak zip archives, v10 tail directory, Okumura space-filled LZSS, bare GLSLC code + control records, see local_zip_member and cpck_shaders
+#   · YCD v8 (Yacht Club Games, Mina the Hollower): separate NVN stages in .pak.yc archives, see ycd_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -723,6 +724,39 @@ def glslc_stage(ctl, code):
     if nvn2_ctl(ctl): return nvn2_stage(ctl, code)
     headerless_cs = code[:4] not in (CS_MAGIC, GFX_MAGIC) and len(ctl) >= 0x754 and all(struct.unpack_from('<3I', ctl, 0x748))
     return 'cs' if code[:4] == CS_MAGIC or headerless_cs else sph_stage(code) if code[:4] == GFX_MAGIC and len(code) >= 0x34 else None
+
+
+def ycd_shaders(data, label):
+    """YCD v8 packs have two 16-byte descriptors per entry. Each offset is relative to its descriptor's second half."""
+    index, payload, end = field(data, '<3Q', 0x28, label)
+    table_size, words, stride, start = field(data, '<4I', index, label)
+    table = index + 8 + start
+    names = table + 2 * table_size
+    if (index < 0xc0 or stride != 16 or start != 8 or table_size != words * 4 or table_size % 16
+            or not names <= payload <= end == len(data)):
+        red(f'{label}: invalid YCD directory')
+    found = []
+    for pos in range(table, names, 32):
+        name_size, name_rel, size, offset = struct.unpack_from('<4xI4xII8xI', data, pos)
+        name_at, at = pos + 8 + name_rel, pos + 24 + offset
+        if not names <= name_at < name_at + name_size < payload or data[name_at + name_size] != 0:
+            red(f'{label}: invalid YCD name at entry {pos:#x}')
+        name = data[name_at:name_at + name_size]
+        if not name.endswith((b'.vert.bin', b'.frag.bin')): continue
+        where = f'{label}#{name.decode("utf-8")}#NVN@{at:#x}'
+        if at < payload or size < 8 or at + size > end:
+            red(f'{where}: invalid YCD shader range')
+        cn, kn = struct.unpack_from('<2I', data, at)
+        if 8 + cn + kn != size:
+            red(f'{where}: inconsistent YCD shader lengths')
+        ctl, code = data[at + 8:at + 8 + cn], data[at + 8 + cn:at + size]
+        stage = 'vs' if name.endswith(b'.vert.bin') else 'ps'
+        if glslc_stage(ctl, code) != stage:
+            red(f'{where}: YCD shader stage disagrees with its name')
+        if why := check(where, stage, ctl, code):
+            red(f'{where}: {why}')
+        found.append((where, stage, ctl, code))
+    return found
 
 
 def glslcobj_shaders(data, label):
@@ -7012,6 +7046,11 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), {}
     with open(path, 'rb') as f:
         head = f.read(16)
+        if head[:8] == b'YCD\0\x08\0\0\0' and path.lower().endswith('.pak.yc'):
+            from romfs import mmap
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                found = ycd_shaders(data, '/' + rel)
+            return rel, uniq_keys(found), set(), {}
         if head[:8] == iga.MAGIC:
             found = []
             for name, data in iga.shader_members(f, '/' + rel):

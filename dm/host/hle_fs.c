@@ -26,6 +26,7 @@ __attribute__((weak)) void dm_session_events_commit(int user, int n) { (void)use
 #include <ctype.h>
 #include <fts.h>
 #include "save_sync.h"
+#define NO_SYNC (-2)   // a mount with no sync part (SS_DEVICE is -1)
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
@@ -71,7 +72,7 @@ typedef struct {
     int releasable;                  // save data, add-on content and cache storage release their names at Unmount
     int released;                    // a releasable entry after its Unmount: kept for open handles and a later mount of its target, matched by no name (mnt_is)
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
-    int sync_user;                   // cloud-sync slot (0..DM_USERS-1) for save mounts, or -1
+    int sync_user;                   // the save's sync part (a user 0..DM_USERS-1 or SS_DEVICE, save_sync.h) for save mounts, or NO_SYNC
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t work_gen;       // bumped when rollback swaps out the working tree, invalidating prior writable handles
     _Atomic uint64_t mount_gen;      // bumped on mount/reuse/unmount to invalidate stale archive cache entries
@@ -277,7 +278,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         m->txn_root = root;
         m->sync_user = g_mnt[root].sync_user;
     } else if (txn) {
-        m->commit[0] = 0; m->txn_root = -1; m->sync_user = -1;
+        m->commit[0] = 0; m->txn_root = -1; m->sync_user = NO_SYNC;
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
         mkdir(dir, 0755);
         save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's snapshot takes (dm_fs_snapshot_committed)
@@ -296,7 +297,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             atomic_fetch_add(&m->work_gen, 1);
             atomic_store(&m->first_write_ns, 0);
             strlcpy(m->dir, work, sizeof m->dir); }
-    } else { m->commit[0] = 0; m->txn_root = -1; m->sync_user = -1; strlcpy(m->dir, dir, sizeof m->dir); }
+    } else { m->commit[0] = 0; m->txn_root = -1; m->sync_user = NO_SYNC; strlcpy(m->dir, dir, sizeof m->dir); }
     m->img = NULL;
     struct stat ist;
     if (ro && !txn) {   // game files: a RomFS folder, or a RomFS image file in its place
@@ -313,15 +314,15 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     return RES_OK;
 }
 static Result mount_save_ex(const char *name, const char *dir, int ro, int txn, int sync_user) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, sync_user); }
-static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, -1); }
-static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL, -1); }
+static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, NO_SYNC); }
+static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL, NO_SYNC); }
 
 // Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
 // AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
 // storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file names its entry by index (IMG_HANDLE): Unmount
 // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
 // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
-static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
+static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, NO_SYNC); }
 // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
 // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
 static int host_unmount(const char *name) {
@@ -637,7 +638,7 @@ static void log_ro_write(const char *path) {
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
-    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"), -1);
+    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"), NO_SYNC);
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
 // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -701,7 +702,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
         return RES_TARGET_NOT_FOUND;
     }
-    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index), -1);
+    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index), NO_SYNC);
 }
 // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
 // RomFS files, mounted read-only. Without it, the Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
@@ -957,7 +958,7 @@ HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Stable per-user save paths (account_users.h). Unknown UIDs never fall back to user 1.
-// User 1 syncs account + device save through save.dmsync; users 2..8 sync their account save through save_userN.dmsync.
+// Which cloud file each save syncs with is save_sync.c's (save_sync.h); the device save's folder is <DM_SAVE>_device (save_sync_part_dir).
 static int user_save_dir(char *dd, size_t cap, const char *save, int user) {
     return dm_account_save_dir(dd, cap, save, user);
 }
@@ -1006,8 +1007,8 @@ static int save_size_path(char *out, size_t cap, int device, int user) {
     const char *d = getenv("DM_SAVE");
     if (!d || !*d) return -1;
     char dd[1024];
-    if (user_save_dir(dd, sizeof dd, d, device ? 0 : user)) return -1;
-    int len = snprintf(out, cap, "%s%s.size", dd, device ? "_device" : "");
+    if (save_sync_part_dir(d, device ? SS_DEVICE : user, dd, sizeof dd)) return -1;
+    int len = snprintf(out, cap, "%s.size", dd);
     return len < 0 || (size_t)len >= cap ? -1 : 0;
 }
 static int save_size_read_locked(const char *p, int64_t *size, int64_t *journal) {
@@ -1074,7 +1075,8 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     if (size < 0 || journal < 0) return RES_INVALID_SIZE;
     const char *d = getenv("DM_SAVE");
     char lock_base[1024], p[1100];
-    if (!d || !*d || user_save_dir(lock_base, sizeof lock_base, d, device ? 0 : user) || save_size_path(p, sizeof p, device, user)) {
+    int part = device ? save_sync_device_part() : user;   // the device save's store is its own with DM_SAVE_SYNC_USERS, user 1's without
+    if (!d || !*d || save_sync_part_dir(d, part, lock_base, sizeof lock_base) || save_size_path(p, sizeof p, device, user)) {
         LOG("[RED] fs extend %s save data: DM_SAVE is unset or too long, cannot record size", device ? "device" : "account");
         return RES_FAIL;
     }
@@ -1120,7 +1122,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     pthread_mutex_unlock(&g_lock);
     save_store_release(lock_tok);
     if (bad) return RES_FAIL;
-    save_sync_committed_user(device ? 0 : user);
+    save_sync_committed_user(part);
     LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
     return RES_OK;
 }
@@ -1202,8 +1204,8 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
-static Result save_sync_or_stop(const char *dd, int user) {
-    int r = save_sync_mount_user(dd, DM_GAME_ID, user, user == dm_account_preselected_user());
+static Result save_sync_or_stop(const char *dd, int part) {
+    int r = save_sync_mount_user(dd, DM_GAME_ID, part, part == SS_DEVICE || part == dm_account_preselected_user());
     if (r == SS_LOCK_BUSY) {
         LOG("[RED] save %s is in use by another process: not mounted", dd);
         return RES_TARGET_LOCKED;
@@ -1249,22 +1251,25 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each regis
     return mount_save_ex(name, dd, 0, 1, user);
 }
 // Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
-// has one player, so it is the host save directory with its transaction, as the account save. Its size and extension follow the account save's.
+// had one player, so it is the host save directory with its transaction, as the account save. Its size and extension follow the account save's.
 // A game that mounts both is given two saves, as on Horizon: the device save is <DM_SAVE>_device, a transaction of its own. Mario Kart 8 Deluxe mounts CommonSave (device) and then
 // UserSave (account, main+0x8b0c84), and at boot its save manager deletes CommonSave:/userdata.dat (main+0x8b1910, through its file device's DeleteFile); in one shared directory that
-// was UserSave's own userdata.dat, so every boot started a new save. Decided by main's imports: of the games on hand only this one imports both, and ACNH's islands stay where they are
-HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → the host save directory (one player, as the account save), or a save of its own when main mounts account save data too", Result, h_fs_MountDeviceSave, const char *name) { dm_thread_service_request();
-    if (!dm_game_imports("_ZN2nn2fs13MountSaveData")) return h_fs_MountSave(name, NULL);
+// was UserSave's own userdata.dat, so every boot started a new save. Decided by main's imports: of the games on hand only this one imports both, and ACNH's islands stay where they are.
+// With DM_SAVE_SYNC_USERS the front end has several people on one device and the device save syncs on its own (save_sync.h): it is <DM_SAVE>_device for every game, since
+// <DM_SAVE> is user 1's, a person's
+HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → the host save directory (one player, as the account save), or a save of its own when main mounts account save data too or the front end names its players", Result, h_fs_MountDeviceSave, const char *name) { dm_thread_service_request();
+    int part = save_sync_device_part();
+    if (part != SS_DEVICE && !dm_game_imports("_ZN2nn2fs13MountSaveData")) return h_fs_MountSave(name, NULL);
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
-    char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
-    int lr = save_store_acquire(dd);
-    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount device save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
-    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount device save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
-    Result sr = save_sync_or_stop(dd, 0);   // the primary cloud save holds both, so it comes in at whichever of the two mounts first
+    char store[1024], dd[1024];
+    if (save_sync_part_dir(d, part, store, sizeof store) || save_sync_part_dir(d, SS_DEVICE, dd, sizeof dd)) return RES_FAIL;
+    int lr = save_store_acquire(store);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount device save data %s: save %s is in use by another process", name, store); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount device save data %s: cannot lock save %s (errno=%d)", name, store, errno); return RES_FAIL; }
+    Result sr = save_sync_or_stop(store, part);   // without DM_SAVE_SYNC_USERS user 1's cloud save holds both, so it comes in at whichever of the two mounts first
     if (sr != RES_OK) return sr;
-    if (strlcat(dd, "_device", sizeof dd) >= sizeof dd) return RES_FAIL;
-    return mount_save_ex(name, dd, 0, 1, 0);
+    return mount_save_ex(name, dd, 0, 1, part);
 }
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }
 HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, 0, size, journal); }
@@ -1296,7 +1301,7 @@ static void snapshot_commit(int user, int n) {
     char base[1024], dd[1100];
     if (!d || !getenv("DM_SAVE_SNAPSHOTS")) return;
     strlcpy(base, d, sizeof base); size_t L = strlen(base); while (L > 1 && base[L - 1] == '/') base[--L] = 0;
-    if (!user_save_dir(dd, sizeof dd, base, user)) save_sync_snapshot_unlocked(dd, user, n);
+    if (!save_sync_part_dir(base, user, dd, sizeof dd)) save_sync_snapshot_unlocked(dd, user, n);
 }
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
@@ -1358,9 +1363,9 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
-        if (g_mnt[txn].sync_user >= 0) snapshot_commit(g_mnt[txn].sync_user, n);   // DM_SAVE_SNAPSHOTS: this commit's copy, before its DM_EVENTS line
-        if (g_mnt[txn].sync_user >= 0) dm_session_events_commit(g_mnt[txn].sync_user, n);   // DM_EVENTS: what the front end reads committed saves on
-        if (g_mnt[txn].sync_user >= 0) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
+        if (g_mnt[txn].sync_user != NO_SYNC) snapshot_commit(g_mnt[txn].sync_user, n);   // DM_SAVE_SNAPSHOTS: this commit's copy, before its DM_EVENTS line
+        if (g_mnt[txn].sync_user != NO_SYNC) dm_session_events_commit(g_mnt[txn].sync_user, n);   // DM_EVENTS: what the front end reads committed saves on
+        if (g_mnt[txn].sync_user != NO_SYNC) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }
     return r;
 }

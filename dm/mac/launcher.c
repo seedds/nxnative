@@ -394,6 +394,9 @@ int main(int argc, char **argv) {
             }
             if (!save_sync_after_exit_user(user_save, id, u)) synced = 0;
         }
+        char device_save[PATH_MAX];   // on its own with DM_SAVE_SYNC_USERS (save_sync.h); without it user 1's file carries it
+        if (sync_on && save_sync_device_part() == SS_DEVICE && !save_sync_part_dir(base_save, SS_DEVICE, device_save, sizeof device_save) &&
+            !save_sync_after_exit_user(device_save, id, SS_DEVICE)) synced = 0;
         if (!synced) fprintf(stderr, "launcher: the save did not reach the cloud; it goes at the next start\n");
     }
     if (WIFSIGNALED(status)) { fprintf(stderr, "launcher: the host stopped on signal %d\n", WTERMSIG(status)); return 128 + WTERMSIG(status); }

@@ -102,6 +102,19 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[1], "--corrupt")) {
             assert(h_acc_ListAll(&n, list, 8) == RES_FAIL && n == 0);
             choice = FRONT_USER_CREATE; assert(h_acc_ShowCreator() == RES_FAIL && calls == 0);
+        } else if (!strcmp(argv[1], "--gaps")) {
+            // A front end removed user 1 and keeps users 2 and 3 where they are: the registry holds, the lowest registered user is preselected, and the
+            // lowest free slot is the next one added
+            UserHandle h; Uid u3 = user_uid(2);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 2 && !memcmp(&list[0], &u2, 16) && !memcmp(&list[1], &u3, 16));
+            assert(dm_account_user(&k_uid) == -1);
+            unsetenv("DM_USER");
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 1);
+            h_acc_CloseUser(&h);
+            setenv("DM_USER", "1", 1);
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 1);
+            h_acc_CloseUser(&h);
+            assert(dm_account_add_user(NULL) == 0 && (dm_account_users() & 7u) == 7u);
         } else if (!strcmp(argv[1], "--preselect")) {
             // Fresh process with DM_USER=2 and persisted UTF-8 nicknames in nxnative-users-2
             char nick[33];
@@ -299,6 +312,10 @@ int main(int argc, char **argv) {
     {
         FILE *f = fopen(path, "w"); assert(f); fputs("nxnative-users-2 03\nname 5 Ghost\n", f); fclose(f);
         child(argv[0], "--corrupt", save);
+    }
+    {
+        FILE *f = fopen(path, "w"); assert(f); fputs("nxnative-users-2 06\nname 2 Second\n", f); fclose(f);
+        child(argv[0], "--gaps", save);
     }
     FILE *f = fopen(path, "w"); assert(f); fputs("broken registry\n", f); fclose(f);
     child(argv[0], "--corrupt", save);

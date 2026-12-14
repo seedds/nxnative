@@ -19,9 +19,9 @@ unsigned dm_account_users(void);
 unsigned dm_account_users_reload(void);
 // Registered UID -> slot (0..DM_USERS-1), -1 for an unknown UID. NULL is not a guest account.
 int dm_account_user(const void *uid);
-// Register an unused slot (1..DM_USERS-1) durably before exposing it to a game. 0 on success, -1 on failure.
+// Register an unused slot (0..DM_USERS-1) durably before exposing it to a game. 0 on success, -1 on failure.
 int dm_account_create_user(int user);
-// Register the next free slot (1..DM_USERS-1) with an optional custom nickname (NULL or "" keeps the default).
+// Register the lowest free slot (0..DM_USERS-1) with an optional custom nickname (NULL or "" keeps the default).
 // Returns the 0-based slot on success, or -1 if full, invalid nickname, or I/O error.
 int dm_account_add_user(const char *nick);
 // Set or clear (NULL or "") the custom nickname for a registered slot (0..DM_USERS-1). 0 on success, -1 on failure.
@@ -35,7 +35,7 @@ void dm_account_nickname(int user, char *out, size_t cap);
 int dm_account_custom_nickname(int user, char *out, size_t cap);
 // Parse 1-based DM_USER string ("1".."8") into 0-based slot (0..7), or -1 if unset or invalid.
 int dm_account_parse_user_env(const char *value);
-// Effective preselected user slot (0..DM_USERS-1) from DM_USER, falling back to 0 when unset, invalid, or unregistered.
+// Effective preselected user slot (0..DM_USERS-1) from DM_USER, falling back to the lowest registered slot when unset, invalid, or unregistered.
 int dm_account_preselected_user(void);
 // Per-user committed save directory: slot 0 -> <save>, slot 1..7 -> <save>_user<slot+1> (trailing slashes stripped).
 // 0 on success, -1 on invalid arguments or buffer overflow.

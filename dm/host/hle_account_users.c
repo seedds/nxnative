@@ -80,7 +80,7 @@ static int users_parse_buf(const char *buf, size_t total, unsigned *mask_out, ch
     if (sscanf(line, "nxnative-users-1 %x %c", &mask, &extra) == 1) version = 1;
     else if (sscanf(line, "nxnative-users-2 %x %c", &mask, &extra) == 1) version = 2;
     else return 0;
-    if (!(mask & 1u) || mask >= (1u << DM_USERS)) return 0;
+    if (!mask || mask >= (1u << DM_USERS)) return 0;   // any users: a front end that removed user 1 keeps the others where they are
     memset(nicks_out, 0, DM_USERS * (DM_NICK_MAX + 1));
     unsigned seen_name = 0;
     p = nl ? nl + 1 : end;
@@ -218,7 +218,7 @@ int dm_account_user(const void *uid) {
 }
 
 int dm_account_create_user(int user) {
-    if (user < 1 || user >= DM_USERS) return -1;
+    if (user < 0 || user >= DM_USERS) return -1;
     pthread_mutex_lock(&g_users_lock); users_load_locked(0);
     int result = -1;
     if (g_users_mask && g_users_path[0] && !(g_users_mask & (1u << user))) {
@@ -236,7 +236,7 @@ int dm_account_add_user(const char *nick) {
     pthread_mutex_lock(&g_users_lock); users_load_locked(1);
     int slot = -1;
     if (g_users_mask && g_users_path[0]) {
-        for (int i = 1; i < DM_USERS; i++) if (!(g_users_mask & (1u << i))) { slot = i; break; }
+        for (int i = 0; i < DM_USERS; i++) if (!(g_users_mask & (1u << i))) { slot = i; break; }
         if (slot >= 0) {
             char nicks[DM_USERS][DM_NICK_MAX + 1];
             memcpy(nicks, g_users_nick, sizeof nicks);
@@ -304,17 +304,18 @@ int dm_account_parse_user_env(const char *value) {
 
 int dm_account_preselected_user(void) {
     const char *env = getenv("DM_USER");
-    if (!env || !*env) return 0;
-    int slot = dm_account_parse_user_env(env);
     unsigned mask = dm_account_users();
+    int first = mask ? __builtin_ctz(mask) : 0;
+    if (!env || !*env) return first;
+    int slot = dm_account_parse_user_env(env);
     if (slot >= 0 && (mask & (1u << slot))) return slot;
     pthread_mutex_lock(&g_users_lock);
     if (strcmp(g_bad_user_logged, env) != 0) {
         strlcpy(g_bad_user_logged, env, sizeof g_bad_user_logged);
-        ALOG("account: DM_USER=%s is %s; using user 1", env, slot < 0 ? "invalid (expected 1..8)" : "not registered");
+        ALOG("account: DM_USER=%s is %s; using user %d", env, slot < 0 ? "invalid (expected 1..8)" : "not registered", first + 1);
     }
     pthread_mutex_unlock(&g_users_lock);
-    return 0;
+    return first;
 }
 
 int dm_account_save_dir(char *out, size_t cap, const char *save, int user) {
@@ -382,15 +383,41 @@ uint64_t dm_uid_hi(void) {
     return v;
 }
 
+// DM_USER_UIDS: one entry per user 1..8, comma-separated: 32 hex digits (the upper half, as DM_DEVICE_UID, then the lower) for a UID the front end keeps the same on every
+// device the person plays (games that tie data to the user, as Animal Crossing's residents), or empty or '-' for this device's own (DM_UID0 + slot, dm_uid_hi()). An entry that is
+// not 32 hex digits, has a zero half, or is another user's UID is told and not used: the user keeps this device's
+static int uid_entry(const char *p, size_t len, uint64_t uid[2]) {
+    char half[17] = {0};
+    if (len != 32 || strspn(p, "0123456789abcdefABCDEF") < 32) return 0;
+    memcpy(half, p, 16); uid[1] = strtoull(half, NULL, 16);
+    memcpy(half, p + 16, 16); uid[0] = strtoull(half, NULL, 16);
+    return uid[0] && uid[1];
+}
+static void user_uids_fill_locked(void) {
+    uint64_t own[DM_USERS][2], given[DM_USERS][2]; int has[DM_USERS] = {0}, bad = 0;
+    for (int i = 0; i < DM_USERS; i++) { own[i][0] = DM_UID0 + (uint64_t)i; own[i][1] = dm_uid_hi(); }
+    const char *list = getenv("DM_USER_UIDS"), *p = list;
+    for (int i = 0; p && *p && i < DM_USERS; i++) {
+        size_t len = strcspn(p, ",");
+        if (len && !(len == 1 && *p == '-') && !(has[i] = uid_entry(p, len, given[i]))) bad = 1;
+        p = p[len] ? p + len + 1 : NULL;
+    }
+    if (p && *p) bad = 1;
+    for (int i = 0; i < DM_USERS; i++) {
+        int clash = 0;
+        for (int j = 0; has[i] && j < DM_USERS; j++)
+            if (j != i && !memcmp(given[i], has[j] ? given[j] : own[j], sizeof given[i])) clash = 1;
+        if (clash) bad = 1;
+        memcpy(user_uids[i], has[i] && !clash ? given[i] : own[i], sizeof user_uids[i]);
+    }
+    if (bad) ALOG("[RED] account: DM_USER_UIDS=%s: an entry that is not 32 hex digits, has a zero half, or is another user's UID; those users keep this device's UID", list);
+}
 void dm_user_uid(int user, uint64_t uid[2]) {
+    static int filled;
     if (user < 0 || user >= DM_USERS) { uid[0] = uid[1] = 0; return; }
     pthread_mutex_lock(&g_users_lock);
-    uint64_t *value = user_uids[user];
-    if (!value[1]) {
-        value[0] = DM_UID0 + (uint64_t)user;
-        value[1] = dm_uid_hi();
-    }
-    memcpy(uid, value, sizeof user_uids[user]);
+    if (!filled) { user_uids_fill_locked(); filled = 1; }
+    memcpy(uid, user_uids[user], sizeof user_uids[user]);
     pthread_mutex_unlock(&g_users_lock);
 }
 

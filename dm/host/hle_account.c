@@ -1,5 +1,5 @@
 // nn::account: durable local profiles, process-local open sessions, and the native user selector.
-// Online accounts remain unavailable. DM_USER selects the preselected user (1..8, default 1);
+// Online accounts remain unavailable. DM_USER selects the preselected user (1..8, default the lowest registered); DM_USER_UIDS gives users UIDs that follow the person (hle_account_users.c);
 // DM_NICK overrides user 1's nickname (otherwise stored nickname or Player / Player N).
 #include "hle.h"
 #include "online.h"
@@ -89,9 +89,9 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     // qualification is required and the game forbids unqualified users.
     if (settings && settings[0x81] && !settings[0x84]) return RES_FAIL;
     if (!creator && settings && settings[0x80] && !settings[0x83] && !excluded &&
-        !(users & (users - 1)) && !settings[0x81]) { *out = user_uid(0); return RES_OK; }
+        !(users & (users - 1)) && !settings[0x81]) { *out = user_uid(__builtin_ctz(users)); return RES_OK; }
     int fresh = -1;
-    for (int i = 1; i < DM_USERS; i++) if (!((users | excluded) & (1u << i))) { fresh = i; break; }
+    for (int i = 0; i < DM_USERS; i++) if (!((users | excluded) & (1u << i))) { fresh = i; break; }
     front_user choices[DM_USERS]; int n = 0;
     pthread_mutex_lock(&g_account_lock); unsigned opened = opened_users(); pthread_mutex_unlock(&g_account_lock);
     for (int i = 0; i < DM_USERS; i++) if (eligible & (1u << i)) {

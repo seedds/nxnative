@@ -1101,6 +1101,36 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     dm_set_opmode(0);
 }
 
+- (void)testTouchControlSettingsTakeEffectAtOnce {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    [root.view layoutIfNeeded];
+    UIView *pad = [root valueForKey:@"pad"];
+    XCTNSPredicateExpectation *ready = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithFormat:@"padOff == NO"] object:pad];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[ready] timeout:5.0], XCTWaiterResultCompleted);
+    const char *shaping[] = {"DM_TOUCH_SIZE", "DM_TOUCH_OPACITY", "DM_TOUCH_SWAP_FACE", "DM_TOUCH_LEFT_STICK", "DM_TOUCH_DPAD", "DM_TOUCH_RIGHT_STICK", "DM_TOUCH_STICK_BUTTONS"};
+    for (size_t i = 0; i < sizeof shaping / sizeof *shaping; i++) XCTAssertTrue(dm_setting_live(shaping[i], NULL), @"%s", shaping[i]);
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_SIZE", "120"));
+    XCTAssertEqual(dm_pad_scale(), 120);
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_OPACITY", "50"));
+    XCTAssertEqual(dm_pad_opacity(), 50);
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_SWAP_FACE", "1"));
+    XCTAssertTrue(dm_pad_swap_face());
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_STICK_BUTTONS", "0"));
+    XCTAssertFalse(dm_pad_control_shown(3));
+
+    dm_set_opmode(0);
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_TAP", "1"));
+    XCTAssertTrue(dm_pad_tap());
+    XCTAssertFalse(dm_setting_live("DM_TOUCH_SIZE", NULL), @"In Tap there are no touch controls to shape");
+    XCTAssertTrue(dm_setting_live("DM_TOUCH_TAP", "0"));
+    XCTAssertFalse(dm_pad_tap());
+    dm_set_opmode(1); dm_gamepad_opmode_changed();
+    XCTAssertFalse(dm_setting_live("DM_TOUCH_TAP", NULL), @"Docked, the game reads no touch screen");
+    dm_set_opmode(0);
+    dm_pad_custom_reset();
+}
+
 - (void)testInGameMenuSettingsTakeEffectAtOnce {
     UIViewController *root = [self harnessRootViewController];
     XCTAssertNotNil(root);

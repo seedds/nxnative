@@ -1,5 +1,5 @@
 // Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
-//   One unified virtual gamepad layout (Pro Controller style), plus Tap mode in handheld mode, configured in the in-game menu (GameMenu.swift); choices are kept in NSUserDefaults (each game is its own app, so per game); the first launch starts in Tap when the game profile sets pad_layout touch (DM_GAME_PAD_LAYOUT == 2).
+//   One unified virtual gamepad layout (Pro Controller style), plus Tap mode in handheld mode: launcher settings (settings.tsv DM_TOUCH_*), which the in-game menu changes live (dm_pad_setting); a start without them uses the choices kept in NSUserDefaults (each game is its own app, so per game) unless DM_SAVED_CHOICES=0, and the first launch starts in Tap when the game profile sets pad_layout touch (DM_GAME_PAD_TAP).
 //   The menu button starts at the top centre and can be dragged within the safe area (saved per game; dropping near top centre snaps back to default). DM_MENU_BUTTON selects its idle behaviour (startup-only):
 //     dim (default) dims to 25% after three idle seconds and brightens when touched; fade hides to 0% after three idle seconds until any touch reveals it (without opening the menu); off hides it completely.
 //   Tap (touch): no control but the menu button, every other touch goes to the game's local touch viewport; offered only while the game is in handheld mode, the only one in which it reads the touch screen (Balatro, played by touch).
@@ -299,6 +299,15 @@ static BOOL isExactInt(id value, int *out) {
     *out = (int)d;
     return YES;
 }
+static BOOL envInt(const char *name, int *out) {
+    const char *v = getenv(name);
+    if (!v || !*v) return NO;
+    char *end; long n = strtol(v, &end, 10);
+    if (*end || n < INT_MIN || n > INT_MAX) return NO;
+    *out = (int)n;
+    return YES;
+}
+static const char *const k_shown_env[P_N] = {"DM_TOUCH_LEFT_STICK", "DM_TOUCH_DPAD", "DM_TOUCH_RIGHT_STICK", "DM_TOUCH_STICK_BUTTONS"};   // settings.tsv, in P_* order
 static BOOL validScale(int pct) { return pct == 80 || pct == 100 || pct == 120; }
 static BOOL validOpacity(int pct) { return pct == 25 || pct == 50 || pct == 75 || pct == 100; }
 static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
@@ -353,6 +362,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             _menuMoved = YES;
         }
         [self loadCustomPrefs];
+        [self loadLauncherChoices];
         void *menu = dm_game_menu();   // an app that hosts the engine draws its own menu: none here, and the button opens the app's (front_menu_open)
         if (menu) { _menu.menu = CFBridgingRelease(menu); _menu.showsMenuAsPrimaryAction = YES; }
         else [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; front_menu_open(); }] forControlEvents:UIControlEventPrimaryActionTriggered];
@@ -369,9 +379,10 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         else _menuMode = DmMenuModeDim;
         _menu.hidden = _menuMode == DmMenuModeOff;   // read once per start: the gear is the only way into the in-game menu, so that menu does not offer this switch
         [self showMenu];
-        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
-        int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
-        _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
+        NSNumber *saved = _ignoreSaved ? nil : [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+        const char *tap = getenv("DM_TOUCH_TAP");
+        BOOL want = tap ? atoi(tap) != 0 : saved ? saved.integerValue == 2 : DM_GAME_PAD_TAP;
+        _tap = want && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         [self applyOpacity];
         [self applyLayout];
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -435,6 +446,14 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         }
         if (ok) memcpy(_hidden, h, sizeof _hidden);
     }
+}
+// The launcher's touch-control settings (settings.tsv DM_TOUCH_*), set for this start: they win over the choices saved here, so an app that keeps them itself is their one source
+- (void)loadLauncherChoices {
+    int n;
+    if (envInt("DM_TOUCH_SWAP_FACE", &n)) _swapFace = n != 0;
+    if (envInt("DM_TOUCH_SIZE", &n) && validScale(n)) _padScale = n;
+    if (envInt("DM_TOUCH_OPACITY", &n) && validOpacity(n)) _padOpacity = n;
+    for (int c = 0; c < P_N; c++) if (envInt(k_shown_env[c], &n)) _hidden[c] = n == 0;
 }
 - (void)saveShowPrefs {
     if (_ignoreSaved) return;
@@ -521,7 +540,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     BOOL want = on && dm_opmode() == 0;
     [self reset];
     _tap = want;
-    [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
+    if (!_ignoreSaved) [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
     [self applyLayout]; [self setNeedsLayout];
 }
 - (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
@@ -1439,6 +1458,21 @@ void dm_pad_scale_set(int pct) { [g_view setPadScale:pct]; }
 int dm_pad_opacity(void) { return g_view ? [g_view padOpacity] : 100; }
 void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
 bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
+int dm_pad_setting(const char *env, const char *value) {
+    int n = value ? atoi(value) : 0;
+    if (!strcmp(env, "DM_TOUCH_TAP")) { if (!dm_pad_tap_offered()) return 0; if (value) dm_pad_tap_set(n != 0); return 1; }
+    int control = -1;
+    for (int c = 0; c < P_N; c++) if (!strcmp(env, k_shown_env[c])) control = c;
+    BOOL custom = control >= 0 || !strcmp(env, "DM_TOUCH_SWAP_FACE") || !strcmp(env, "DM_TOUCH_SIZE") || !strcmp(env, "DM_TOUCH_OPACITY");
+    if (!custom) return -1;
+    if (!dm_pad_custom_offered()) return 0;
+    if (!value) return 1;
+    if (control >= 0) dm_pad_control_set(control, n != 0);
+    else if (!strcmp(env, "DM_TOUCH_SWAP_FACE")) dm_pad_swap_face_set(n != 0);
+    else if (!strcmp(env, "DM_TOUCH_SIZE")) dm_pad_scale_set(n);
+    else dm_pad_opacity_set(n);
+    return 1;
+}
 void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
 void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport
     dispatch_async(dispatch_get_main_queue(), ^{

@@ -38,8 +38,8 @@ void dm_game_hold_input(int hold);
 // Never returns. Any thread
 void dm_game_stop(void);
 
-// The touch controls and the settings a running game takes at once, for the app's menu, are the functions of DmGameMenu.h (dm_pad_*, dm_setting_live,
-// front_screenshot_take), exported by the framework as well.
+// The settings a running game takes at once, the touch controls among them (DM_TOUCH_*), and a clean screenshot, for the app's menu, are dm_setting_live
+// and front_screenshot_take of DmGameMenu.h, exported by the framework as well.
 
 #ifdef __cplusplus
 }

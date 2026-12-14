@@ -356,6 +356,8 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
+    int pad = dm_pad_setting(env, value);
+    if (pad >= 0) return pad;
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
         if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
         return true;

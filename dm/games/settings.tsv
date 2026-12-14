@@ -40,6 +40,14 @@ DM_ROTATION	choice	auto=Automatic,landscape=Landscape,portrait=Portrait	auto	pla
 DM_SHOW_FPS	toggle	-	build:DM_SHOW_FPS	platform:ios	Game	Frame-rate counter
 DM_TOUCH_HAPTICS	toggle	-	1	platform:ios	Controls	Touch feedback
 DM_MENU_BUTTON	choice	dim=Dimmed,fade=Auto-hide,off=Off	dim	platform:ios	Controls	Menu button
+DM_TOUCH_TAP	toggle	-	DM_GAME_PAD_TAP	platform:ios	Controls	Tap	No touch controls: every touch goes to the game's touch screen. Handheld mode only.
+DM_TOUCH_SIZE	choice	80=80%,100=100%,120=120%	100	platform:ios	Controls	Touch control size
+DM_TOUCH_OPACITY	choice	25=25%,50=50%,75=75%,100=100%	100	platform:ios	Controls	Touch control opacity
+DM_TOUCH_SWAP_FACE	toggle	-	0	platform:ios	Controls	Swap A/B and X/Y
+DM_TOUCH_LEFT_STICK	toggle	-	1	platform:ios	Controls	Left stick
+DM_TOUCH_DPAD	toggle	-	1	platform:ios	Controls	D-pad
+DM_TOUCH_RIGHT_STICK	toggle	-	1	platform:ios	Controls	Right stick
+DM_TOUCH_STICK_BUTTONS	toggle	-	1	platform:ios	Controls	L3 / R3
 DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic
 DM_RUMBLE_GAIN	range	0:16:0.5	1.0	always	Controls	Rumble strength		needs=DM_RUMBLE=1
 DM_RUMBLE_MIN	range	0:0.9:0.05	0	always	Controls	Rumble cutoff

@@ -321,6 +321,13 @@
 - **Fix:** read layout -12 with 64-bit path hashes and preserve all offset bits. The existing bounded RFPK decoder reads its compressed shader members.
 - **Found on:** [The LEGO NINJAGO Movie Video Game](../../dm/games/01007FC00206E000/README.md) 1.0.2. The five indices identify 2,166 RFPK shader members. All decoded and the split rose from 431 to 7,716 unique stages with no unreadable archives.
 
+### TT Games CC4 index rejects a non-shader duplicate file hash
+
+- **Symptom:** the shader split stops with `duplicate CC4 file hash` on a TT Games `.DAT` archive even though no `.nnx_shaders` member collides.
+- **Cause:** `ttdat.py` rejected any repeated hash anywhere in the CC4 index. Non-shader entries can share a hash (particularly in 32-bit layout -11 indices), and the reader only resolves `.nnx_shaders` members.
+- **Fix:** record repeated hashes while scanning the index and raise (`its CC4 file hash is shared by several files`) only when a `.nnx_shaders` member looks up a shared hash.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) (`01003A30012C0000`, `v196608`, `GAME0.DAT`, [PR #4077](https://github.com/seedds/nxnative/pull/4077)). With the fix, the reporter built all 24,063 of 24,063 iOS shaders.
+
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
 - **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).

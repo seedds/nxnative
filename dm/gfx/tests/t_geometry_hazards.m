@@ -164,8 +164,166 @@ static void dependency(int mode) {
     }
     mtl_tex_release(&target);mtl_pool_del(cmd);mtl_drain();free(cmd);
 }
+// GPU-side geometry setup (nvn_geometry.inc geo_draw_gpu): indirect arrays, zero counts,
+// GPU-written direct indexed (u8/u16/u32), indirect indexed, overflow fallback, and escape hatch.
+enum { GGPU_IND_ARRAYS, GGPU_IND_ZERO, GGPU_IDX_U8, GGPU_IDX_U16, GGPU_IDX_U32, GGPU_IDX_IND, GGPU_OVERFLOW, GGPU_OFF };
+static void gpu_setup_case(int mode) {
+    id<MTLLibrary> l = library(@"#include <metal_stdlib>\nusing namespace metal;\n"
+      "struct W{device uint*ind[[id(0)]];device uchar*ib[[id(1)]];};\n"
+      "kernel void write_ind(constant W&w[[buffer(0)]],uint t[[thread_position_in_grid]]){\n"
+      " if(t)return;\n"
+      " uint m=w.ind[15];\n"
+      " if(m==0u||m==7u){w.ind[0]=2u;w.ind[1]=2u;w.ind[2]=1u;w.ind[3]=3u;}\n"
+      " else if(m==1u){w.ind[0]=0u;w.ind[1]=2u;w.ind[2]=0u;w.ind[3]=0u;w.ind[4]=2u;w.ind[5]=0u;w.ind[6]=0u;w.ind[7]=0u;}\n"
+      " else if(m==2u){w.ib[0]=5u;w.ib[1]=7u;}\n"
+      " else if(m==3u){device ushort*p=reinterpret_cast<device ushort*>(w.ib);p[0]=5u;p[1]=7u;}\n"
+      " else if(m==4u){device uint*p=reinterpret_cast<device uint*>(w.ib);p[0]=5u;p[1]=7u;}\n"
+      " else if(m==5u){device ushort*p=reinterpret_cast<device ushort*>(w.ib);p[0]=99u;p[1]=5u;p[2]=7u;w.ind[0]=2u;w.ind[1]=2u;w.ind[2]=1u;w.ind[3]=as_type<uint>(-2);w.ind[4]=1u;}\n"
+      " else if(m==6u){w.ind[0]=5000000u;w.ind[1]=1u;w.ind[2]=0u;w.ind[3]=0u;w.ind[4]=1u;w.ind[5]=1u;w.ind[6]=2u;w.ind[7]=4u;}\n"
+      "}\n"
+      "struct C{device uint*dst;uint4 info;uint stride;short slot[144];};\n"
+      "vertex float4 unused(){return float4(0,0,0,1);}\n"
+      "vertex void capture(uint v[[vertex_id]],uint i[[instance_id]],constant C&c[[buffer(13)]]){\n"
+      " uint4 ci=c.info; if(v-ci.x>=ci.y||i-ci.z>=ci.w)return;\n"
+      " device uint*p=c.dst+(ulong(i-ci.z)*ci.y+v-ci.x)*c.stride;\n"
+      " p[0]=as_type<uint>(float(v)); p[1]=as_type<uint>(float(i)); p[2]=0u; p[3]=0x3f800000u;\n"
+      "}\n"
+      "struct G{device uint*in[[id(0)]];device float4*out[[id(1)]];device uint*ix[[id(2)]];constant uint4*info[[id(3)]];device uint*map[[id(4)]];device atomic_uint*cnt[[id(5)]];};\n"
+      "kernel void geometry(constant G&g[[buffer(0)]],uint3 tid[[thread_position_in_grid]]){\n"
+      " uint np=g.info[1].x, span=g.info[0].x, icnt=g.info[0].y;\n"
+      " if(tid.x>=np||tid.y>=icnt||tid.z>=1u)return;\n"
+      " uint idx=g.map[tid.x];\n"
+      " device uint*rec=g.in+(ulong(tid.y)*span+idx)*144u;\n"
+      " float fv=as_type<float>(rec[0]), fi=as_type<float>(rec[1]);\n"
+      " atomic_fetch_add_explicit(&g.cnt[0],1u,memory_order_relaxed);\n"
+      " uint grp=tid.y*np+tid.x; uint vb=grp*3u, ib=grp*4u;\n"
+      " float cx=-0.875f+fv*0.25f, cy=-0.875f+fi*0.25f;\n"
+      " g.out[vb+0]=float4(cx-0.08f,cy-0.08f,0,1); g.out[vb+1]=float4(cx+0.08f,cy-0.08f,0,1); g.out[vb+2]=float4(cx,cy+0.08f,0,1);\n"
+      " g.ix[ib+0]=vb+0; g.ix[ib+1]=vb+1; g.ix[ib+2]=vb+2; g.ix[ib+3]=0xffffffffu;\n"
+      "}\n"
+      "struct V{device float4*p[[id(0)]];};struct ROut{float4 pos[[position]];};vertex ROut reader(uint v[[vertex_id]],constant V&a[[buffer(0)]]){return {a.p[v]};}\n"
+      "fragment float4 red(){return float4(1,0,0,1);}\n");
+    int wh[] = {0, 1}, gh[] = {0, 1, 2, 3, 4}, rh[] = {1};
+    NvProg *cpr = [NvProg new];
+    cpr->sh[5] = shader(l, @"write_ind", 5, NULL, 0);
+    NvShader *cs = cpr->sh[5];
+    cs->rf.tg[0] = 1; cs->rf.tg[1] = 1; cs->rf.tg[2] = 1;
+    cs->rf.nb = 2;
+    cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0, .rw = 1};
+    cs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 1, .aid = 1, .rw = 1};
+    cs->ae = [cs->fn newArgumentEncoderWithBufferIndex:0]; cs->arg_len = cs->ae.encodedLength;
+    (void)wh;
+
+    NvProg *pr = [NvProg new];
+    pr->sh[0] = shader(l, @"unused", 0, NULL, 0);
+    pr->sh[0]->geo_fn = [l newFunctionWithName:@"capture"];
+    pr->sh[1] = shader(l, @"red", 1, NULL, 0);
+    pr->sh[2] = shader(l, @"geometry", 2, gh, 5);
+    NvShader *gs = pr->sh[2];
+    gs->rf.b[gs->rf.nb++] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 5, .rw = 1};
+    gs->ae = [gs->fn newArgumentEncoderWithBufferIndex:0]; gs->arg_len = gs->ae.encodedLength;
+    snprintf(gs->key, sizeof gs->key, "11223344556677%02x", mode);
+    gs->geo_vertices = 3; gs->geo_invocations = 1; gs->geo_output = 7; gs->geo_stride = 4; gs->geo_index_stride = 4;
+    g_shcache = [NSMutableDictionary dictionary];
+    g_shcache[[NSString stringWithFormat:@"%.16s_bg0", gs->key]] = gs;
+    g_shcache[[NSString stringWithFormat:@"%.16s_bgv", gs->key]] = shader(l, @"reader", 0, rh, 1);
+
+    prog_t cprog = {.serial = 9850 + mode * 2}, gprog = {.serial = 9851 + mode * 2};
+    serial_put(cprog.serial, cpr); serial_put(gprog.serial, pr);
+    uint8_t *cmd; posix_memalign((void **)&cmd, getpagesize(), 65536); memset(cmd, 0, 65536); mtl_pool_add(cmd, 65536);
+    uint32_t *ind_mem = (uint32_t *)(cmd + 32768);
+    uint8_t *ib_mem = cmd + 36864;
+    uint32_t *cnt_mem = (uint32_t *)(cmd + 40960);
+    ind_mem[15] = (uint32_t)mode;
+    size_t used = 0;
+    #define EMIT(OP, X) do { size_t z = (8 + sizeof(X) + 7) & ~7ull; op_hdr h = {OP, (uint32_t)z}; memcpy(cmd + used, &h, 8); memcpy(cmd + used + 8, &(X), sizeof(X)); used += z; } while (0)
+    tex_t target = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 9900 + mode, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
+    p_set_rt rt = {.n = 1}; rt.color[0] = &target; EMIT(OP_SET_RT, rt);
+    p_viewports vp = {.n = 1}; vp.v[0][2] = vp.v[0][3] = 64; EMIT(OP_VIEWPORTS, vp);
+    p_clear_color cl = {.mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cl);
+    p_bind_program bcp = {&cprog, 0x20}; EMIT(OP_BIND_PROGRAM, bcp);
+    p_bind_buf bs0 = {.stage = 5, .index = 0, .addr = (uint64_t)ind_mem, .size = 64}; EMIT(OP_BIND_SSBO, bs0);
+    p_bind_buf bs1 = {.stage = 5, .index = 1, .addr = (uint64_t)ib_mem, .size = 64}; EMIT(OP_BIND_SSBO, bs1);
+    p_dispatch dp = {.x = 1, .y = 1, .z = 1}; EMIT(OP_DISPATCH, dp);
+    p_bind_program bgp = {&gprog, 7}; EMIT(OP_BIND_PROGRAM, bgp);
+    p_bind_buf bgs = {.stage = 2, .index = 0, .addr = (uint64_t)cnt_mem, .size = 16}; EMIT(OP_BIND_SSBO, bgs);
+    if (mode == GGPU_IND_ARRAYS || mode == GGPU_OFF) {
+        p_draw d = {.prim = 0, .ind = (uint64_t)ind_mem}; EMIT(OP_DRAW, d);
+    } else if (mode == GGPU_IND_ZERO) {
+        p_draw d0 = {.prim = 0, .ind = (uint64_t)ind_mem}; EMIT(OP_DRAW, d0);
+        p_draw d1 = {.prim = 0, .ind = (uint64_t)(ind_mem + 4)}; EMIT(OP_DRAW, d1);
+    } else if (mode == GGPU_IDX_U8 || mode == GGPU_IDX_U16 || mode == GGPU_IDX_U32) {
+        int it = mode == GGPU_IDX_U8 ? 0 : mode == GGPU_IDX_U16 ? 1 : 2;
+        p_draw_idx di = {.prim = 0, .itype = it, .count = 2, .instances = 2, .base_vertex = -2, .base_instance = 1, .ibuf = (uint64_t)ib_mem};
+        EMIT(OP_DRAW_IDX, di);
+    } else if (mode == GGPU_IDX_IND) {
+        p_draw_idx di = {.prim = 0, .itype = 1, .ibuf = (uint64_t)ib_mem, .ind = (uint64_t)ind_mem};
+        EMIT(OP_DRAW_IDX, di);
+    } else if (mode == GGPU_OVERFLOW) {
+        p_draw d0 = {.prim = 0, .ind = (uint64_t)ind_mem}; EMIT(OP_DRAW, d0);
+    }
+    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
+    #undef EMIT
+
+    if (g_geo_gpu_stat) memset(g_geo_gpu_stat.contents, 0, 16);
+    g_geo_gpu_on = mode == GGPU_OFF ? 0 : 1;
+    uint64_t w0 = g_mdi_waits;
+    state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(200 + mode); mtl_sub_begin(); mtl_exec(cmd);
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared]; res_add(rb);
+    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:64 * 4 destinationBytesPerImage:64 * 64 * 4];
+    finish();
+    const uint8_t *px = rb.contents;
+    int (^px_red)(int, int) = ^(int vx, int iy) {
+        int x = vx * 8 + 4, y = (7 - iy) * 8 + 4;
+        return px[(y * 64 + x) * 4] > 200;
+    };
+    const uint32_t *st = g_geo_gpu_stat ? (const uint32_t *)g_geo_gpu_stat.contents : NULL;
+    if (mode == GGPU_IND_ARRAYS) {
+        EXPECT("indirect arrays: zero mdi_wait", 0, (int)(g_mdi_waits - w0));
+        EXPECT("indirect arrays: gpu setup recorded", 1, st && st[1] == 1 && st[0] == 0);
+        EXPECT("indirect arrays: 4 GS invocations", 4, (int)cnt_mem[0]);
+        EXPECT("indirect arrays: all 4 (v,i) quads rendered", 1, px_red(1, 3) && px_red(2, 3) && px_red(1, 4) && px_red(2, 4));
+    } else if (mode == GGPU_IND_ZERO) {
+        EXPECT("indirect zero: zero mdi_wait", 0, (int)(g_mdi_waits - w0));
+        EXPECT("indirect zero: zero overflows", 1, st && st[0] == 0);
+        EXPECT("indirect zero: zero GS invocations", 0, (int)cnt_mem[0]);
+        int any = 0; for (int i = 0; i < 64 * 64; i++) any |= px[i * 4];
+        EXPECT("indirect zero: frame stays black", 0, any);
+    } else if (mode == GGPU_IDX_U8 || mode == GGPU_IDX_U16 || mode == GGPU_IDX_U32 || mode == GGPU_IDX_IND) {
+        EXPECT("indexed gpu setup: zero mdi_wait", 0, (int)(g_mdi_waits - w0));
+        EXPECT("indexed gpu setup: gpu setup recorded", 1, st && st[1] == 1 && st[0] == 0);
+        EXPECT("indexed gpu setup: 4 GS invocations", 4, (int)cnt_mem[0]);
+        EXPECT("indexed gpu setup: (v=3,5 x i=1,2) quads rendered", 1, px_red(3, 1) && px_red(5, 1) && px_red(3, 2) && px_red(5, 2));
+    } else if (mode == GGPU_OVERFLOW) {
+        EXPECT("overflow: zero mdi_wait on tripping draw", 0, (int)(g_mdi_waits - w0));
+        EXPECT("overflow: flagged in g_geo_gpu_stat[0]", 1, st && st[0] == 1);
+        EXPECT("overflow: zero GS invocations (no OOB)", 0, (int)cnt_mem[0]);
+        // Subsequent valid indirect draw after overflow must fall back cleanly to CPU geo_prep and render
+        size_t u2 = 0;
+        #define E2(OP, X) do { size_t z = (8 + sizeof(X) + 7) & ~7ull; op_hdr h = {OP, (uint32_t)z}; memcpy(cmd + u2, &h, 8); memcpy(cmd + u2 + 8, &(X), sizeof(X)); u2 += z; } while (0)
+        E2(OP_SET_RT, rt); E2(OP_VIEWPORTS, vp); E2(OP_CLEAR_COLOR, cl); E2(OP_BIND_PROGRAM, bcp); E2(OP_BIND_SSBO, bs0); E2(OP_BIND_SSBO, bs1); E2(OP_DISPATCH, dp);
+        E2(OP_BIND_PROGRAM, bgp); E2(OP_BIND_SSBO, bgs);
+        p_draw d2 = {.prim = 0, .ind = (uint64_t)(ind_mem + 4)}; E2(OP_DRAW, d2);
+        memcpy(cmd + u2, &end, 8);
+        #undef E2
+        uint64_t w1 = g_mdi_waits;
+        state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(250); mtl_sub_begin(); mtl_exec(cmd);
+        [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:64 * 4 destinationBytesPerImage:64 * 64 * 4];
+        finish();
+        EXPECT("after overflow: falls back to CPU mdi_wait", 1, (int)(g_mdi_waits - w1));
+        EXPECT("after overflow: fallback renders (v=2,i=4)", 1, cnt_mem[0] == 1 && px_red(2, 4));
+        memset(g_geo_gpu_stat.contents, 0, 16);
+    } else if (mode == GGPU_OFF) {
+        EXPECT("DM_NVN_GEOMETRY_GPU=0: falls back to mdi_wait", 1, (int)(g_mdi_waits - w0));
+        EXPECT("DM_NVN_GEOMETRY_GPU=0: renders identical 4 quads", 1, cnt_mem[0] == 4 && px_red(1, 3) && px_red(2, 3) && px_red(1, 4) && px_red(2, 4));
+    }
+    g_geo_gpu_on = 1;
+    res_remove(rb);
+    mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd);
+}
 int main(int argc,char **argv){@autoreleasepool{
     if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
     access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+    for(int m=GGPU_IND_ARRAYS;m<=GGPU_OFF;m++)gpu_setup_case(m);
     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

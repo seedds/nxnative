@@ -578,6 +578,9 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
+        else if (!strcmp(key, "UE_MALLOC_OBJ")) m->ue_malloc_obj = v;
+        else if (!strcmp(key, "UE_MALLOC_CUT")) m->ue_malloc_cut = v;
+        else if (!strcmp(key, "UE_MALLOC_CUT_INSN")) m->ue_malloc_cut_insn = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
         else if (!strcmp(key, "LANOIRE_RENDER_SKIP")) m->lanoire_render_skip = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
@@ -585,6 +588,10 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
+        else if (!strcmp(key, "NLG_LIMIT_MS")) m->nlg_limit_ms = v;
+        else if (!strcmp(key, "CRITERION_MODE_OFF")) m->criterion_mode_off = v;
+        else if (!strcmp(key, "CRITERION_STEP_PTR")) m->criterion_step_ptr = v;
+        else if (!strcmp(key, "CRITERION_TICKS_OFF")) m->criterion_ticks_off = (uint32_t)v;
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, B, BL, LDRX
+from nso_asm import ADRP, ADDI, B, BL, LDRX, MOVX, NOP
 import fps_target
 
 RET = 0xd65f03c0
@@ -378,6 +378,167 @@ class FromSoftwareCSFlipperTest(unittest.TestCase):
             tbl, cnt, why = fps_target.fromsoft_flipper_table(bytes(img), TEXT, RO, DATA)
         self.assertIsNone(tbl)
         self.assertEqual(cnt, 0)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
+class NlgLimiterTest(unittest.TestCase):
+    FN = 0x1200
+    TARGET = RO + 0x180
+    TARGET2 = RO + 0x184
+
+    def make_image(self, *, val=1000.0 / 30.0, with_cmp=True, extra_read=False, second_fn=False):
+        img = image()
+        strs = b'\0_ZN2nn2os11SleepThreadENS_8TimeSpanE\0_ZN2nn2os13GetSystemTickEv\0_ZN2nn2os11GetTlsValueENS0_7TlsSlotE\0'
+        img[RO:RO + len(strs)] = strs
+        struct.pack_into('<f', img, self.TARGET, val)
+        struct.pack_into('<f', img, self.TARGET2, val)
+
+        def emit_limiter(at, tgt):
+            code = [0x7101043f if with_cmp else NOP]
+            code += [
+                BL(at + 4, 0x500), BL(at + 8, 0x520), BL(at + 12, 0x540),
+                ADRP(8, at + 16, tgt),
+                0xbd400101 | (((tgt & 0xfff) // 4) << 10),  # ldr s1, [x8, #lo]
+                RET,
+            ]
+            struct.pack_into(f'<{len(code)}I', img, at, *code)
+
+        emit_limiter(self.FN, self.TARGET)
+        if extra_read:
+            at = self.FN + 0x80
+            struct.pack_into('<3I', img, at, ADRP(8, at, self.TARGET),
+                             0xbd400101 | (((self.TARGET & 0xfff) // 4) << 10), RET)
+        if second_fn:
+            emit_limiter(self.FN + 0xc0, self.TARGET2)
+        return img
+
+    def _callers(self, img, second=False):
+        fns = {self.FN: self.FN + 0x40}
+        if second:
+            fns[self.FN + 0xc0] = self.FN + 0x100
+        return fns
+
+    def test_finds_nlg_limiter_at_shifted_offset(self):
+        img = self.make_image()
+        callers = {self.FN: [4]}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = self._callers(img)
+            inst.callers.side_effect = lambda s: callers
+            got, why = fps_target.find_nlg_limiter(bytes(img), TEXT, RO, DATA)
+        self.assertEqual(got, self.TARGET, why)
+
+    def test_rejects_missing_cmp_bad_float_external_read_and_ambiguity(self):
+        cases = (
+            (self.make_image(with_cmp=False), False, False, 'with_cmp=False'),
+            (self.make_image(val=16.666666), False, False, 'val=16.666666'),
+            (self.make_image(extra_read=True), False, True, 'extra_read=True'),
+            (self.make_image(second_fn=True), True, True, 'second_fn=True'),
+        )
+        for img, second, expect_red, label in cases:
+            callers = {self.FN: [4]}
+            if second:
+                callers[self.FN + 0xc0] = [4]
+            with patch('nso_match.Image') as MockImg:
+                inst = MockImg.return_value
+                inst.functions = self._callers(img, second)
+                inst.callers.side_effect = lambda _s, callers=callers: callers
+                got, why = fps_target.find_nlg_limiter(bytes(img), TEXT, RO, DATA)
+            self.assertIsNone(got, label)
+            self.assertEqual(why.startswith('[RED] '), expect_red, f'{label}: {why}')
+
+
+class CriterionTimingTest(unittest.TestCase):
+    SPIN = 0x1000
+    TICK = 0x1400
+    MAIN = 0x1800
+    SETUP = 0x1c00
+    GETTER = 0x800
+    PLT_TICK = 0x500
+
+    def make_image(self, *, timer_off=0x123400, step_ptr=0xa200, mode_off=0xec, include_step=True):
+        img = bytearray(0xe000)
+        strs = b'\0_ZN2nn2os13GetSystemTickEv\0'
+        img[RO:RO + len(strs)] = strs
+        env_base = step_ptr + 0x6e0
+
+        # mode_getter
+        struct.pack_into('<3I', img, self.GETTER, 0xf9400408, 0xf9400100 | ((0x200 // 8) << 10), RET)
+
+        # spin_fn: calls GetSystemTick twice with a loop back to the second call, ldr [x19,#0x20], ldpsw [x19,#0x28]
+        spin_code = [
+            0xaa0003f3,  # mov x19, x0
+            BL(self.SPIN + 4, self.PLT_TICK),
+            0xf9401268,  # ldr x8, [x19, #0x20]
+            BL(self.SPIN + 12, self.PLT_TICK),
+            0x54ffffcc,  # b.gt self.SPIN + 12 (imm = -2 -> -8? wait -1 is 0x7ffff -> imm=-1*4=-4: b.gt at +16 -> +12)
+            0x69452668,  # ldpsw x8, x9, [x19, #0x28]
+            RET,
+        ]
+        # imm7=-1 for +12 from +16: (-1 & 0x7ffff) << 5 | 0xc = 0x54ffffec
+        spin_code[4] = 0x54ffffec
+        struct.pack_into(f'<{len(spin_code)}I', img, self.SPIN, *spin_code)
+
+        # tick_fn: mov x19, x0; bl getter; ldr w10,[x0,#mode_off]; cmp w10,#1; movz+movk / add x0,x19,x8; bl spin; ldp s0,s1,[x19,#0x50]; ret
+        tick_code = [
+            0xaa0003f3,  # mov x19, x0
+            BL(self.TICK + 4, self.GETTER),
+            0xb940000a | ((mode_off // 4) << 10),  # ldr w10, [x0, #mode_off]
+            0x7100055f,  # cmp w10, #1
+            0x52800008 | ((timer_off & 0xffff) << 5),
+            0x72a00008 | (((timer_off >> 16) & 0xffff) << 5),
+            0x8b080260,  # add x0, x19, x8
+            BL(self.TICK + 28, self.SPIN),
+            0x2d4a0660 if include_step else NOP,  # ldp s0, s1, [x19, #0x50]
+            RET,
+        ]
+        struct.pack_into(f'<{len(tick_code)}I', img, self.TICK, *tick_code)
+
+        # fn_main: env_base init x2, adrp x21 setup_ptr page, bl SETUP, ldr x0, [x21, #(step_ptr+8)&0xfff], bl TICK, ret
+        main_code = [
+            ADRP(19, self.MAIN, env_base), ADDI(19, 19, env_base & 0xfff),
+            MOVX(0, 19), BL(self.MAIN + 12, self.GETTER),
+            MOVX(0, 19), BL(self.MAIN + 20, self.GETTER),
+            ADRP(21, self.MAIN + 24, step_ptr + 8),
+            BL(self.MAIN + 28, self.SETUP),
+            LDRX(0, 21, ((step_ptr + 8) & 0xfff) // 8),
+            BL(self.MAIN + 36, self.TICK),
+            RET,
+        ]
+        struct.pack_into(f'<{len(main_code)}I', img, self.MAIN, *main_code)
+
+        # setup_fn: adrp/add step_ptr into x21; add x19, x21, #0x6e0; str x0, [x21]; str x20, [x21, #8]; ret
+        setup_code = [
+            ADRP(21, self.SETUP, step_ptr), ADDI(21, 21, step_ptr & 0xfff),
+            0x91000000 | (0x6e0 << 10) | (21 << 5) | 19,  # add x19, x21, #0x6e0
+            0xf90002a0,  # str x0, [x21]
+            0xf90006b4,  # str x20, [x21, #8]
+            RET,
+        ]
+        struct.pack_into(f'<{len(setup_code)}I', img, self.SETUP, *setup_code)
+        return img
+
+    def test_finds_criterion_timing(self):
+        img = self.make_image(timer_off=0x123400, step_ptr=0xa200, mode_off=0xec)
+        fns = {self.GETTER: self.GETTER + 12, self.SPIN: self.SPIN + 32,
+               self.TICK: self.TICK + 44, self.MAIN: self.MAIN + 48, self.SETUP: self.SETUP + 28}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = fns
+            inst.callers.return_value = {self.SPIN: [4, 12]}
+            got, why = fps_target.find_criterion_timing(bytes(img), TEXT, DATA, 0xe000)
+        self.assertEqual(got, (0xa200 + 0x6e0 + 0xec, 0xa200, 0x123400 + 0x18), why)
+
+    def test_rejects_missing_step_read_with_red(self):
+        img = self.make_image(include_step=False)
+        fns = {self.GETTER: self.GETTER + 12, self.SPIN: self.SPIN + 32,
+               self.TICK: self.TICK + 44, self.MAIN: self.MAIN + 48, self.SETUP: self.SETUP + 28}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = fns
+            inst.callers.return_value = {self.SPIN: [4, 12]}
+            got, why = fps_target.find_criterion_timing(bytes(img), TEXT, DATA, 0xe000)
+        self.assertIsNone(got)
         self.assertTrue(why.startswith('[RED] '), why)
 
 

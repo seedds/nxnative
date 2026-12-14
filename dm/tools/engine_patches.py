@@ -195,6 +195,111 @@ sonic_forces_render_binding = [{
 }]
 
 
+def _locate_lunar_control_buffer(module):
+    """Locate LUNAR's NVN command-buffer recording cursor and verify cur2's dedicated 1 MiB allocation."""
+    from nso_match import _signed
+
+    img = module.image
+    words = memoryview(img[:min(module.text_end, len(img)) // 4 * 4]).cast('I')
+
+    def adrp_tgt(pc, w):
+        return (pc & ~0xfff) + (_signed(((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3), 21) << 12)
+
+    rec_hits = []
+    block1_tail = (0x52808002, 0xf9400109, 0x8b090009, 0xaa1403e0, 0xd1000529, 0x8a0a0121, 0xf9000101)
+    for start, end in module.functions.items():
+        if end - start < 0x180:
+            continue
+        si, ei = start // 4, end // 4
+        for idx in range(si, ei - 24):
+            # Buffer 1: mov w3, #0x100000 ... adrp x8, p1; neg x10, x0; ldr x8, [x8, #imm1]; mov w2, #0x400 ... str x1, [x8]
+            if words[idx] != 0x52a00203:
+                continue
+            for j in range(idx + 6, min(idx + 18, ei - 10)):
+                w_a, w_n, w_l1 = words[j], words[j + 1], words[j + 2]
+                if ((w_a & 0x9f00001f) != 0x90000008 or w_n != 0xcb0003ea
+                        or (w_l1 & 0xffc003ff) != 0xf9400108
+                        or tuple(words[j + 3:j + 10]) != block1_tail):
+                    continue
+                p1 = adrp_tgt(j * 4, w_a)
+                imm1 = ((w_l1 >> 10) & 0xfff) * 8
+                # Buffer 2 follows with its own 1 MiB slice and 1 KiB AddControlMemory reservation.
+                for k in range(j + 12, min(j + 30, ei - 14)):
+                    if words[k] != 0x52a00203:
+                        continue
+                    for m in range(k + 6, min(k + 18, ei - 5)):
+                        wa2, wn2, wl2, wm2 = words[m], words[m + 1], words[m + 2], words[m + 3]
+                        if ((wa2 & 0x9f00001f) != 0x90000008 or wn2 != 0xcb0003ea
+                                or (wl2 & 0xffc003ff) != 0xf9400108 or wm2 != 0x52808002):
+                            continue
+                        p2 = adrp_tgt(m * 4, wa2)
+                        imm2 = ((wl2 >> 10) & 0xfff) * 8
+                        cur1 = p1 + imm1
+                        cur2 = p2 + imm2
+                        if p1 == p2 and cur1 != cur2:
+                            rec_hits.append((start, j * 4 + 8, (j + 9) * 4, w_l1, m * 4 + 8, cur2, imm2))
+    if len(rec_hits) != 1:
+        raise MatchError(f'expected 1 LUNAR control-buffer recording site, found {len(rec_hits)}')
+    rec_fn, ldr_off, str_off, old_ldr_w, ldr2_off, cur2, imm2 = rec_hits[0]
+
+    # Verify cur2 is referenced solely by: initializer (writes NULL), 1 MiB allocator (writes 0x100000 alloc), and rec_fn[ldr2_off].
+    cur2_page, cur2_off = cur2 & ~0xfff, cur2 & 0xfff
+    by_fn = {}
+    for s, e in module.functions.items():
+        regs = {}
+        for p in range(s, e, 4):
+            w = words[p // 4]
+            if (w & 0x9f000000) == 0x90000000:
+                regs[w & 31] = adrp_tgt(p, w)
+            elif (w & 0xffc00000) == 0xf9400000:
+                rn = (w >> 5) & 31
+                if rn in regs and regs[rn] == cur2_page and ((w >> 10) & 0xfff) * 8 == cur2_off:
+                    by_fn.setdefault(s, []).append((p, w & 31))
+    if len(by_fn) != 3 or rec_fn not in by_fn:
+        raise MatchError(f'cur2 at {cur2:#x} has unexpected user functions: {[hex(x) for x in sorted(by_fn)]}')
+    if [p for p, _ in by_fn[rec_fn]] != [ldr2_off]:
+        raise MatchError(f'unexpected cur2 access inside recording function {rec_fn:#x}')
+
+    has_init = has_alloc = False
+    for fn, accs in by_fn.items():
+        if fn == rec_fn:
+            continue
+        p_load, r_cur = accs[-1]
+        fn_end = module.functions[fn]
+        slice_words = words[p_load // 4:min(p_load + 0x20, fn_end) // 4]
+        if any(w == (0xf900001f | (r_cur << 5)) for w in slice_words):
+            has_init = True
+        if any(w == (0xf9000000 | (r_cur << 5)) for w in slice_words):
+            back = words[max(fn, p_load - 0x40) // 4:p_load // 4]
+            if any(back[idx] == 0x52a00200 and (back[idx + 1] & 0xfc000000) == 0x94000000 for idx in range(len(back) - 1)):
+                has_alloc = True
+    if not (has_init and has_alloc):
+        raise MatchError(f'failed cur2 1 MiB allocation/reset proof (init={has_init}, alloc={has_alloc})')
+
+    new_ldr_w = (old_ldr_w & 0xffc003ff) | ((imm2 // 8) << 10)
+    return rec_fn, [
+        (ldr_off - rec_fn, struct.pack('<I', old_ldr_w).hex(), struct.pack('<I', new_ldr_w).hex(),
+         'load the control-only cursor instead of the state cursor'),
+        (str_off - rec_fn, '010100f9', '21001091',
+         'add x1, x1, #0x400 instead of storing back the aligned cursor'),
+    ]
+
+
+lunar_control_buffer_cursor = {
+    'name': 'separate NVN control memory from persistent blend states',
+    'locate': _locate_lunar_control_buffer,
+}
+
+lunar_control_buffer_cursor_binding = [{
+    'what': lunar_control_buffer_cursor['name'],
+    'now': 'game',
+    'goal': 'game',
+    'purpose': 'rendering',
+    'checked': '1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002)',
+    'why': 'both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it',
+}]
+
+
 # Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
 # import this rule through their MATCH_STUBS.
 #

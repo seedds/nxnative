@@ -1885,5 +1885,98 @@ class RewriteKey(unittest.TestCase):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide + [mine])
 
 
+class LunarControlBufferTest(unittest.TestCase):
+    def _build_image(self, *, cur1_off=0x100, cur2_off=0x280, same_cur=False, extra_ref=False, bad_alloc=False):
+        import struct
+        from types import SimpleNamespace
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_lunar_control_buffer']
+        img = bytearray(0x4000)
+        page = 0x3000
+        rec_fn, init_fn, alloc_fn, malloc_fn = 0x200, 0x600, 0x700, 0x900
+        text_end = 0x1000
+
+        def adrp_x8(pc, tgt):
+            imm = ((tgt & ~0xfff) - (pc & ~0xfff)) >> 12
+            return 0x90000008 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+
+        def ldr_x(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def bl(pc, tgt):
+            return 0x94000000 | (((tgt - pc) // 4) & 0x3ffffff)
+
+        if same_cur:
+            cur2_off = cur1_off
+
+        # Recording function (>= 0x180 bytes): two sequential control-memory reservations
+        rec = [0xd503201f] * 0x60
+        b1 = 8
+        rec[b1:b1 + 17] = [
+            0x52a00203,  # mov w3, #0x100000
+            *[0xd503201f] * 6,
+            adrp_x8(rec_fn + (b1 + 7) * 4, page),
+            0xcb0003ea,  # neg x10, x0
+            ldr_x(8, 8, cur1_off),
+            0x52808002,  # mov w2, #0x400
+            0xf9400109,  # ldr x9, [x8]
+            0x8b090009,  # add x9, x0, x9
+            0xaa1403e0,  # mov x0, x20
+            0xd1000529,  # sub x9, x9, #1
+            0x8a0a0121,  # and x1, x9, x10
+            0xf9000101,  # str x1, [x8]
+        ]
+        b2 = 30
+        rec[b2:b2 + 12] = [
+            0x52a00203,
+            *[0xd503201f] * 6,
+            adrp_x8(rec_fn + (b2 + 7) * 4, page),
+            0xcb0003ea,
+            ldr_x(8, 8, cur2_off),
+            0x52808002,
+            0xd503201f,
+        ]
+        struct.pack_into(f'<{len(rec)}I', img, rec_fn, *rec)
+
+        # Initializer: loads cur2 and writes NULL
+        init = [adrp_x8(init_fn, page), ldr_x(8, 8, cur2_off), 0xf900011f, 0xd65f03c0]  # str xzr, [x8]; ret
+        struct.pack_into(f'<{len(init)}I', img, init_fn, *init)
+
+        # 1 MiB allocator: allocates 0x100000 bytes (or bad size), stores x0 into cur2
+        alloc = [
+            0x52a00400 if bad_alloc else 0x52a00200,  # mov w0, #0x100000 (or #0x200000)
+            bl(alloc_fn + 4, malloc_fn),
+            adrp_x8(alloc_fn + 8, page),
+            ldr_x(8, 8, cur2_off),
+            0xf9000100,  # str x0, [x8]
+            0xd65f03c0,
+        ]
+        struct.pack_into(f'<{len(alloc)}I', img, alloc_fn, *alloc)
+
+        funcs = {rec_fn: rec_fn + len(rec) * 4, init_fn: init_fn + 0x20, alloc_fn: alloc_fn + 0x20}
+        if extra_ref:
+            ext_fn = 0x800
+            struct.pack_into('<3I', img, ext_fn, adrp_x8(ext_fn, page), ldr_x(8, 8, cur2_off), 0xd65f03c0)
+            funcs[ext_fn] = ext_fn + 0x10
+
+        mod = SimpleNamespace(image=bytes(img), text_end=text_end, functions=funcs)
+        return locate, mod, rec_fn, rec_fn + (b1 + 9) * 4, rec_fn + (b1 + 16) * 4
+
+    def test_finds_shifted_lunar_cursor_and_fails_closed(self):
+        locate, mod, rec_fn, ldr_off, str_off = self._build_image(cur1_off=0x120, cur2_off=0x300)
+        start, cuts = locate(mod)
+        self.assertEqual(start, rec_fn)
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(cuts[0][0], ldr_off - rec_fn)
+        self.assertEqual(cuts[1][0], str_off - rec_fn)
+        self.assertEqual(cuts[1][2], '21001091')
+
+        from nso_match import MatchError
+        for kw in ({'same_cur': True}, {'extra_ref': True}, {'bad_alloc': True}):
+            locate_bad, mod_bad, _, _, _ = self._build_image(**kw)
+            with self.assertRaises(MatchError):
+                locate_bad(mod_bad)
+
+
 if __name__ == '__main__':
     unittest.main()

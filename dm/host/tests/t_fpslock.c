@@ -131,6 +131,36 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 74) {
+        uint8_t crit_obj[0x200] = {0};
+        g_mod[0].ro_off = 0x1000000; g_mod[0].data_off = which == 75 ? 0x1500000 : 0xe00000; g_mod[0].guest_size = len;
+        if (which == 75) {
+            g_mod[0].nlg_limit_ms = 0x1600000;   // outside rodata [ro_off, data_off)
+            assert(dm_fps_lock_engine() == 0);
+            dm_fps_lock_tick();
+            assert(writes == 0);
+            munmap(base, len); return;
+        }
+        g_mod[0].criterion_mode_off = 0xf0043c;
+        g_mod[0].criterion_step_ptr = 0xeffc60;
+        g_mod[0].criterion_ticks_off = 0x118;
+        *(uintptr_t *)(base + 0xeffc60) = (uintptr_t)crit_obj;
+        *(uint32_t *)(base + 0xf0043c) = 0;
+        *(uint32_t *)(crit_obj + 0x120) = 640000;
+        *(uint32_t *)(crit_obj + 0x118) = 64000;
+        *(float *)(crit_obj + 0x30) = 1.0f / 30.0f;
+        *(float *)(crit_obj + 0x50) = 1.0f / 30.0f;
+        setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == 1);
+        dm_fps_lock_tick();
+        assert(*(uint32_t *)(base + 0xf0043c) == 1);
+        assert(*(uint32_t *)(crit_obj + 0x120) == 320000);
+        assert(*(uint32_t *)(crit_obj + 0x118) == 32000);
+        assert(fabsf(*(float *)(crit_obj + 0x30) - 1.0f / 60.0f) < 1e-6f);
+        assert(fabsf(*(float *)(crit_obj + 0x50) - 1.0f / 60.0f) < 1e-6f);
+        assert(writes == 5);
+        munmap(base, len); return;
+    }
     if (which >= 69) {
         check_frostbite_inline(base, which);
         munmap(base, len); return;
@@ -249,7 +279,7 @@ static void check(int which) {
         *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
         f = (float *)(object + 0x434); *f = 30;
     } else if (which == 7) {
-        strcpy(g_mod[0].build_id, "79e5950ffa85acf63e28c9aec051eac2");
+        g_mod[0].ro_off = 0x1000000; g_mod[0].data_off = 0x1500000; g_mod[0].nlg_limit_ms = 0x13c94dc;
         f = (float *)(base + 0x13c94dc); *f = 1000.0f / 30;
     } else if (which == 8) {   // Octopath Traveler 0: the frame limit and the present interval, and a variable the host does not write
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
@@ -453,7 +483,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 74; i++) {
+    for (int i = 0; i < 76; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

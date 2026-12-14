@@ -40,15 +40,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `host` | CPU-written textures uploaded without a flush | rendering | gap | judgement | 17 | `tex_dirty_upload`: [Batman: Arkham Asylum](../../dm/games/0100E870163CA000/README.md), [Borderlands 3](../../dm/games/01009970122E4000/README.md), [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md), [Ghost Trick: Phantom Detective](../../dm/games/010029B018432000/README.md), [Kirby Air Riders](../../dm/games/040077201BE50000/README.md), [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md), [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md), [OCTOPATH TRAVELER](../../dm/games/010057D006492000/README.md), [Persona 3 Portable](../../dm/games/0100DCD01525A000/README.md), [Resident Evil](../../dm/games/010050F00BC1A000/README.md), [SD GUNDAM G GENERATION CROSS RAYS](../../dm/games/010055700CEA8000/README.md), [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md), [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), [Yoshi's Crafted World](../../dm/games/01006000040C2000/README.md) | unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games |
 | `game` → `host` | MapPhysicalMemory limited to the application pool | memory | gap | judgement | 6 | `mem_map_limit`: [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md), [Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md), [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md), [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md) | Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix |
 | `game` → `host` | StandardAllocator blocks of 64 KB and more aligned to 64 KB | memory | gap | judgement | 5 | `alloc_big_align`: [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md), [13 Sentinels: Aegis Rim (Asia)](../../dm/games/01008D7016438000/README.md), [13 Sentinels: Aegis Rim (Japan)](../../dm/games/010045C014650000/README.md), [Unicorn Overlord](../../dm/games/010069401ADB8000/README.md), [Unicorn Overlord (Asia)](../../dm/games/010054B01AD92000/README.md) | the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game |
-| `build` → `game` | separate NVN control memory from persistent blend states | rendering | gap | checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state | 2 | [LUNAR Remastered Collection (0100DCD01E9EE001)](../../dm/games/0100DCD01E9EE001/README.md); [LUNAR Remastered Collection (0100DCD01E9EE002)](../../dm/games/0100DCD01E9EE002/README.md) | the game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation. |
 | `game` → `host` | CPU vertex conversion over the vertices a draw reads | power | gap | judgement | 1 | `vconv_range`: [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the same vertices as the whole range, for less work; DM_NVN_VCONV_CHECK checks it: a default for every game after `regress.py check` on the games |
 | `game` → `host` | draw passes ordered by the game's own barriers | frame rate | gap | judgement | 1 | `draw_barriers`: [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | what NVN specifies: a default for every game after `regress.py check` on the games |
 | `game` → `host` | MTL4Compiler pipelines on iOS | rendering | gap | judgement | 1 | `pso_mtl4`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
 | `game` → `host` | present snapshots | rendering | gap | judgement | 1 | `present_snap`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with: a default for every game after `regress.py check` on the games |
-| `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
-| `build` → `engine` | Criterion's 60 fps mode, frame ticks and game step at fixed addresses | frame rate | blocked: one game on that engine here | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the studio's engine, which its other games ship |
-| `build` → `engine` | Next Level Games' frame limiter target at a fixed address | frame rate | blocked: one game on that engine here | judgement | 1 | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | the studio's engine, which its other games ship |
 | `build` → `game` | 60 fps frame step on 1.3.0 (the same stub at its known addresses) | frame rate | blocked: 1.3.0's main is on neither drive to fingerprint (v458752 is the update on them) | judgement | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the stub above, placed at 1.3.0's addresses: the matched rule would serve it once its functions are fingerprinted |
 | `game` → `engine` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
 | `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
@@ -67,7 +63,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 11 `fixed` (`build`-bound) patches, 89 `fingerprint` / `fingerprint + find` groups (38 already carrying multiple variants), and 32 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 7 `fixed` (`build`-bound) patches, 89 `fingerprint` / `fingerprint + find` groups (38 already carrying multiple variants), and 34 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -95,7 +91,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `game` | `structural` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
 | [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
-| [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 1 | `game` ×2, `build` → `game` | `structural`, `fixed` |
+| [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
 | [Crysis 2 Remastered](#crysis-2-remastered) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
@@ -119,9 +115,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
 | [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
-| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` | `fingerprint` (2 fns, 2 variants), `fixed` |
-| [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
-| [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
+| [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `fingerprint` (6 fns) |
@@ -130,7 +126,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `fingerprint` (5 fns, 2 variants) |
 | [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
-| [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 0 | 0 | 0 | 1 | 5 | `game`, `build` → `engine` | `structural`, `fixed` |
+| [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
 | [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
 | [Nintendo Switch Sports](#nintendo-switch-sports) | 0 | 0 | 2 | 1 | 0 | `game` ×3 | `fingerprint` (2 fns, 2 variants) |
@@ -344,10 +340,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, race, at goal, checked: 1.0.5 (main+0xc5adbc, main+0xc5ab30) structural match and rewrite parity offline: task ring push and pop barriers. A data race in the game's own task ring
 - **`game`**, address space, at goal, checked: 1.0.5 (main+0x192eb30) structural match and rewrite parity offline: UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c). UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply
-- **`build` → `game`**, address space, gap, judgement: UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c). UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply
 
-- **1.0.5 `main`** `feae83dc…`
-  - host [hle_uemalloc.c:50](../../dm/host/hle_uemalloc.c#L50): Unreal's allocator on a host malloc zone
 - **anchored cut** (`main` of builds without CUTS): UE3's GMalloc setup skipped: its image-anchored locator
 - **anchored cut** (`main` of builds without CUTS): task ring push and pop barriers: its image-anchored locator
 
@@ -564,10 +557,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md), `0100DCA0064A6000`, [patches.py](../../dm/games/0100DCA0064A6000/patches.py).
 
 - **`game`**, runtime, at goal, checked: base 1.0.0 (v0) and update 1.4.0 (v327680) mains: RenderManager::RenderFrame, handle-free routine, handle-table initialization and component 0x3cd verified by disassembly, full rewrites and Unicorn replay of valid, freed/odd, reallocated/wrong-generation, zero-generation, null-slot, zero-count and missing-bone paths (2026-11-28): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672). The game's own RenderManager::RenderFrame billboard pass omits the handle generation check used by 113 other skeleton lookups and dereferences index -1 on a missing bone hash; function-matched (MATCH_STUBS) across 1.0.0 and 1.4.0 with handle-table layout assertion
-- **`build` → `engine`**, frame rate, blocked: one game on that engine here, judgement: Next Level Games' frame limiter target at a fixed address. The studio's engine, which its other games ship
 
-- **1.4.0 `main`** `79e5950f…`
-  - host [hle_fpslock.c:34](../../dm/host/hle_fpslock.c#L34): engine frame limit set to fps_target: NLG frame limiter target
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x144a0 bytes, `+0xda34`, `+0xdacc`, `+0xdadc` in it
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x1130c bytes, `+0xc758`, `+0xc7f0`, `+0xc800` in it
 
@@ -575,21 +565,17 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [LUNAR Remastered Collection (0100DCD01E9EE001)](../../dm/games/0100DCD01E9EE001/README.md), `0100DCD01E9EE001`, [patches.py](../../dm/games/0100DCD01E9EE001/patches.py).
 
-- **`build` → `game`**, rendering, gap, checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state: separate NVN control memory from persistent blend states. The game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation.
+- **`game`**, rendering, at goal, checked: 1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002): separate NVN control memory from persistent blend states. Both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it
 
-- **1.0.3 `main`** `13ce0943…` ([patches.py:4](../../dm/games/0100DCD01E9EE001/patches.py#L4))
-  - cut `+0x184a60`: load the control-only cursor instead of the state cursor
-  - cut `+0x184a7c`: add x1, x1, #0x400 instead of storing back the aligned cursor
+- **anchored cut** (`main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
 
 ### LUNAR Remastered Collection (0100DCD01E9EE002)
 
 [LUNAR Remastered Collection (0100DCD01E9EE002)](../../dm/games/0100DCD01E9EE002/README.md), `0100DCD01E9EE002`, [patches.py](../../dm/games/0100DCD01E9EE002/patches.py).
 
-- **`build` → `game`**, rendering, gap, checked: 1.0.3 allocation and recording disassembly and a write watch on the overwritten blend state: separate NVN control memory from persistent blend states. The game passes overlapping ranges. Matching the recording function alone cannot establish the size and exclusive use of the second allocation.
+- **`game`**, rendering, at goal, checked: 1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002): separate NVN control memory from persistent blend states. Both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it
 
-- **1.0.3 `main`** `339936de…` ([patches.py:4](../../dm/games/0100DCD01E9EE002/patches.py#L4))
-  - cut `+0x159330`: load the control-only cursor instead of the state cursor
-  - cut `+0x15934c`: add x1, x1, #0x400 instead of storing back the aligned cursor
+- **anchored cut** (`main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
 
 ### Mario Kart World
 
@@ -668,14 +654,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md), `010029B0118E8000`, [patches.py](../../dm/games/010029B0118E8000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: verified exact cut parity on 1.0.3 (799d1061182c1302) and structural match on 1.0.0 (3515e683e1d5e5a1): frame limiter spin: its branch back cut. Located structurally via nn::os::GetSystemTick busy-wait loop; carried across builds cleanly
-- **`build` → `engine`**, frame rate, blocked: one game on that engine here, judgement: Criterion's 60 fps mode, frame ticks and game step at fixed addresses. The studio's engine, which its other games ship
 
-- **1.0.3 `main`** `799d1061…`
-  - host [hle_fpslock.c:39](../../dm/host/hle_fpslock.c#L39): engine frame limit set to fps_target: Criterion 60 fps mode
-  - host [hle_fpslock.c:40](../../dm/host/hle_fpslock.c#L40): engine frame limit set to fps_target: Criterion frame ticks
-  - host [hle_fpslock.c:41](../../dm/host/hle_fpslock.c#L41): engine frame limit set to fps_target: Criterion frame ticks / 10
-  - host [hle_fpslock.c:42](../../dm/host/hle_fpslock.c#L42): engine frame limit set to fps_target: Criterion 2D game step
-  - host [hle_fpslock.c:43](../../dm/host/hle_fpslock.c#L43): engine frame limit set to fps_target: Criterion 3D game step
 - **anchored cut** (`main` of builds without CUTS): frame limiter spin: its branch back cut: its image-anchored locator
 
 ### NieR:Automata The End of YoRHa Edition (010056B015FE8000)
@@ -695,7 +674,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
   - cut `+0x9bf4d4`: dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (second load)
   - cut `+0x9bf4f8`: dynamic resolution: good frame cost 30 -> 15 ms at 60 fps
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:60](../../dm/host/hle_fpslock.c#L60): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:44](../../dm/host/hle_fpslock.c#L44): frame interval and dynamic-resolution floor
 
 ### NieR:Automata The End of YoRHa Edition (0100B8E016F76000)
 
@@ -714,7 +693,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
   - cut `+0x9c08e8`: dynamic resolution lower bound follows the selected preset
   - cut `+0x9c08f4`: dynamic resolution lower bound follows the selected preset
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:61](../../dm/host/hle_fpslock.c#L61): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:45](../../dm/host/hle_fpslock.c#L45): frame interval and dynamic-resolution floor
 
 ### Nintendo Switch Sports
 

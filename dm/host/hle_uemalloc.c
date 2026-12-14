@@ -45,10 +45,6 @@ static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_reallo
     [UE4_24] = { 17, 19, 3, 0, 4, 0, 5, 6, 7, { 8, 10 }, { 9, 14 } },
     [UE4_27_ASYNC_TRIM] = { 23, 25, 3, 4, 5, 6, 7, 8, 9, { 12, 13, 16 }, { 14, 15 } },
 };
-static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves
-    // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)
-    { "feae83dc9e9fb34c77d0a62f1fa9ae9f", "Batman: Arkham Knight 1.0.5", UE3, 0x51818c0, 0x329a408, 0x192ec14, 0x140004a4 },
-};
 enum { NSLOT = 32 };
 
 static malloc_zone_t *g_zone;
@@ -226,7 +222,24 @@ static void fill(const uint8_t *vtable, int L, const char *what) {
 void dm_ue_malloc_install(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         const module_t *m = &g_mod[i]; uint8_t *b = m->base;
-        if (m->ue_malloc_vt) {   // found by the rewriter (ue_malloc.py)
+        if (m->ue_malloc_obj && m->ue_malloc_vt) {   // UE3 GMalloc found by the rewriter (ue_malloc.py find_ue3)
+            if (!m->ue_malloc_cut || !m->ue_malloc_cut_insn || m->ue_malloc_cut > m->text_end - 4 ||
+                *(uint32_t *)(b + m->ue_malloc_cut) != m->ue_malloc_cut_insn) {
+                LOG("[RED] main %.8s: main is rewritten without the allocator cut (its patches.py): Unreal's own allocator runs", m->build_id);
+                return;
+            }
+            if (m->ue_malloc_obj < m->data_off || m->ue_malloc_obj + sizeof(void *) > m->guest_size ||
+                m->ue_malloc_vt < m->ro_off || m->ue_malloc_vt + (uint64_t)k_lay[UE3].nslot * sizeof(void *) > m->guest_size) {
+                LOG("[RED] main %.8s: UE3 allocator fixups out of range: Unreal's own allocator runs", m->build_id);
+                return;
+            }
+            static char what[64]; snprintf(what, sizeof what, "main %.8s", m->build_id);
+            fill(b + m->ue_malloc_vt, UE3, what);
+            *(void **)(b + m->ue_malloc_obj) = g_vtable.slots;
+            LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", what, (unsigned long long)m->ue_malloc_obj);
+            return;
+        }
+        if (m->ue_malloc_vt) {   // FMallocBinned3 found by the rewriter (ue_malloc.py)
             int L = -1;
             for (int k = 0; k < (int)(sizeof k_lay / sizeof k_lay[0]); k++) if (k_lay[k].name == (int)m->ue_malloc_slot) L = k;
             if (L < 0) { LOG("[RED] main: Unreal's FMallocBinned3 has its name getter at slot %u, a layout the host does not know: Unreal's own allocator runs on cut code", m->ue_malloc_slot); return; }
@@ -235,12 +248,6 @@ void dm_ue_malloc_install(void) {
             fill(b + m->ue_malloc_vt, L, what);
             gate_obs_set(OBS_UE_MALLOC, obj_made);
             return;
-        }
-        for (int k = 0; k < (int)(sizeof k_ue / sizeof k_ue[0]); k++) if (!strcmp(m->build_id, k_ue[k].build)) {
-            if (*(uint32_t *)(b + k_ue[k].cut) != (k_ue[k].cut_insn ? k_ue[k].cut_insn : 0xd503201f)) { LOG("[RED] %s: main is rewritten without the allocator cut (its patches.py): Unreal's own allocator runs", k_ue[k].what); return; }
-            fill(b + k_ue[k].vtable, k_ue[k].layout, k_ue[k].what);
-            *(void **)(b + k_ue[k].obj) = g_vtable.slots;
-            LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
         }
     }
 }

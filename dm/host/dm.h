@@ -114,8 +114,11 @@ typedef struct {
     uint8_t *span_slot;        // Mac contiguous startup reservation slot (start of pre-base patch area + image); NULL for JIT-placed or NRO modules
     size_t span_len;
     uint64_t text_end, ro_off, data_off, key_page_off, key_page_size;   // From the rewriter fixups header
-    uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
+    uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3/UE3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
     unsigned ue_malloc_slot;   // the slot of its name getter, which names the slot layout
+    uint64_t ue_malloc_obj;    // UE3's static GMalloc object in main's bss (ue_malloc.py find_ue3); 0 = UE4/5 Binned3 (OBS_UE_MALLOC) or none
+    uint64_t ue_malloc_cut;    // UE3 GMalloc constructor skip cut offset and instruction word checked before installing
+    uint32_t ue_malloc_cut_insn;
     struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
@@ -123,6 +126,9 @@ typedef struct {
     uint64_t fps_interval_u8;   // live frame interval byte in main's writable data (fps_target.py); 0 = none
     uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
     uint32_t fromsoft_flipper_count;
+    uint64_t nlg_limit_ms;     // Next Level Games' 33.333 ms frame-limiter target float in main's rodata (fps_target.py); 0 = none
+    uint64_t criterion_mode_off, criterion_step_ptr;   // Criterion's 60 fps mode flag and game step/timer root pointer (fps_target.py); 0 = none
+    uint32_t criterion_ticks_off;   // ticks/10 (+0) and ticks (+8) offsets within [criterion_step_ptr]
     uint64_t fps_startup_interval;   // timing-page byte the engine's startup interval read selects; 0 = no stub
     uint64_t fps_cut_mode;     // timing-page byte selecting runtime 60 fps MATCH_CUTS (1 = 60 fps, 0 = original); 0 = none
     uint32_t fps_target_field;

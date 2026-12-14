@@ -290,6 +290,15 @@ FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
 if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
 elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
+NLG_LIMIT_MS, nlg_why = fps_target.find_nlg_limiter(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, '')
+if NLG_LIMIT_MS is not None: print(f'{NAME}: {nlg_why} (fps_target.py)')
+elif nlg_why.startswith('[RED] '): print(f'[RED] {NAME}: {nlg_why[6:]}: the host cannot write it')
+CRITERION_TIMING, criterion_why = (
+    fps_target.find_criterion_timing(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, DATA_OFF, DATA_END)
+    if NAME == 'main' else (None, '')
+)
+if CRITERION_TIMING is not None: print(f'{NAME}: {criterion_why} (fps_target.py)')
+elif criterion_why.startswith('[RED] '): print(f'[RED] {NAME}: {criterion_why[6:]}: the host cannot write it')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -323,6 +332,18 @@ for _c in UE_CALLS or ():
     struct.pack_into('<I', IMG, _c, NOP)
 if UE_CALLS: print(f'{NAME}: {ue_why}')
 elif ue_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_why[6:]}: Unreal\'s own allocator runs')
+UE3_MALLOC, ue3_why = (
+    ue_malloc.find_ue3(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if not UE_CALLS and not ue_why.startswith('[RED] ') else (None, '')
+)
+if UE3_MALLOC:
+    if struct.unpack_from('<I', IMG, UE3_MALLOC[2])[0] != UE3_MALLOC[3]:
+        print(f'[RED] {NAME}: {ue3_why}: rewritten without the allocator cut; Unreal\'s own allocator runs')
+        UE3_MALLOC = None
+    else:
+        print(f'{NAME}: {ue3_why}')
+elif ue3_why.startswith('[RED] '):
+    print(f'[RED] {NAME}: {ue3_why[6:]}: Unreal\'s own allocator runs')
 
 # ---- Unity's ALLOC_BUCKET BucketAllocator (main: dm/tools/unity_bucket.py finds its construction by the allocator's name, without a build ID) ----
 # Unity 2019 reserves (255 + 1) x 4 MB for it at once; its block limit is cut to what 256 MB holds (a platform limit: an iPhone's alias region is 4.375 GB)
@@ -2178,12 +2199,17 @@ with open(P('fixups.tsv'), 'w') as f:
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
+    elif UE3_MALLOC:
+        f.write(f'# UE_MALLOC_VT\t{UE3_MALLOC[1]:#x}\n# UE_MALLOC_OBJ\t{UE3_MALLOC[0]:#x}\n# UE_MALLOC_CUT\t{UE3_MALLOC[2]:#x}\n# UE_MALLOC_CUT_INSN\t{UE3_MALLOC[3]:#x}\n')
     if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
+    if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
+    if CRITERION_TIMING is not None:
+        f.write(f'# CRITERION_MODE_OFF\t{CRITERION_TIMING[0]:#x}\n# CRITERION_STEP_PTR\t{CRITERION_TIMING[1]:#x}\n# CRITERION_TICKS_OFF\t{CRITERION_TIMING[2]:#x}\n')
     if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
     if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')

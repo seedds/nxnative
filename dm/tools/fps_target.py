@@ -721,6 +721,326 @@ def _sites(img, pattern, end):
         at = img.find(pattern, at + 1, end)
 
 
+def _bl_targets(img, text_end):
+    """Map branch target -> sorted list of direct bl sites in [0, text_end)."""
+    out = {}
+    for at in range(0, text_end, 4):
+        w = struct.unpack_from('<I', img, at)[0]
+        if w >> 26 == 0x25:
+            imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+            out.setdefault(at + imm * 4, []).append(at)
+    return out
+
+
+def find_nlg_limiter(img, text_end, ro_off, data_off):
+    """Find Next Level Games' 33.333332f ms frame-limiter target in .rodata.
+
+    Anchored on the unique function calling nn::os::SleepThread, GetSystemTick,
+    and GetTlsValue that bounds a 65-slot table (cmp wN, #0x41) and reads an
+    unpooled 33.333332f constant from .rodata.
+    """
+    need = (
+        b'_ZN2nn2os11SleepThreadENS_8TimeSpanE\0',
+        b'_ZN2nn2os13GetSystemTickEv\0',
+        b'_ZN2nn2os11GetTlsValueENS0_7TlsSlotE\0',
+    )
+    if not all(s in img for s in need):
+        return None, ''
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import nso_match
+
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, ''
+    cands = sorted(
+        set(module.callers('_ZN2nn2os11SleepThreadENS_8TimeSpanE'))
+        & set(module.callers('_ZN2nn2os13GetSystemTickEv'))
+        & set(module.callers('_ZN2nn2os11GetTlsValueENS0_7TlsSlotE'))
+    )
+    if not cands:
+        return None, ''
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+    hits = {}
+    for start in cands:
+        end = module.functions[start]
+        if not any((word(pc) & 0xfffffc1f) == 0x7101041f for pc in range(start, end, 4)):  # cmp wN, #0x41
+            continue
+        pages = {}
+        addrs = set()
+        for pc in range(start, end, 4):
+            w = word(pc)
+            if is_adrp(w):
+                pages[w & 31] = adrp_page(w, pc)
+                continue
+            if (w & 0xffc00000) == 0xbd400000:  # ldr sT, [xB, #imm]
+                rn = (w >> 5) & 31
+                if rn in pages:
+                    addr = pages[rn] + ((w >> 10) & 0xfff) * 4
+                    if ro_off <= addr <= data_off - 4 and (addr & 3) == 0:
+                        fval = struct.unpack_from('<f', img, addr)[0]
+                        if abs(fval - 1000.0 / 30.0) < 0.001:
+                            addrs.add(addr)
+            r = writes(w)
+            if r is not None:
+                pages.pop(r, None)
+        if len(addrs) == 1:
+            hits[next(iter(addrs))] = (start, end)
+        elif len(addrs) > 1:
+            return None, f'[RED] NLG frame limiter: {len(addrs)} targets inside {start:#x}'
+
+    if not hits:
+        return None, ''
+    if len(hits) != 1:
+        desc = ', '.join(f'main+{a:#x}' for a in sorted(hits))
+        return None, f'[RED] NLG frame limiter: ambiguous targets {desc}'
+    target, (fn_start, fn_end) = next(iter(hits.items()))
+
+    # Confirm no instruction outside fn_start..fn_end reads the same .rodata float.
+    pages = {}
+    for pc in range(0, text_end, 4):
+        w = word(pc)
+        if is_adrp(w):
+            pages[w & 31] = adrp_page(w, pc)
+            continue
+        if (w & 0xffc00000) == 0xbd400000:
+            rn = (w >> 5) & 31
+            if rn in pages and pages[rn] + ((w >> 10) & 0xfff) * 4 == target and not (fn_start <= pc < fn_end):
+                return None, f'[RED] NLG frame limiter: main+{target:#x} is also read at main+{pc:#x}'
+        r = writes(w)
+        if r is not None:
+            pages.pop(r, None)
+    return target, f'NLG frame limiter target at main+{target:#x} (in main+{fn_start:#x})'
+
+
+def find_criterion_timing(img, text_end, data_off, data_end=None):
+    """Find Criterion's 60 fps mode flag, game step pointer, and frame ticks offset.
+
+    Walks the call chain:
+      spin_wait (calls nn::os::GetSystemTick >= 2x with spin loop & ldpsw [xB,#0x28])
+        <- fn_tick (passes x19 + timer_off, reads mode_getter()->+mode_field == 1, loads [x19,#0x50])
+        <- fn_main (initializes env_base, calls setup_fn which publishes step_ptr and env_base)
+    Returns ((mode_off, step_ptr, ticks_off), reason) where:
+      - main + mode_off holds the uint32 60 fps mode flag
+      - [main + step_ptr] + 0x30 / + 0x50 hold the 2D and 3D game steps
+      - [main + step_ptr] + ticks_off and +(ticks_off + 8) hold ticks/10 and ticks
+    """
+    if b'_ZN2nn2os13GetSystemTickEv\0' not in img:
+        return None, ''
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bisect
+    import nso_match
+
+    try:
+        module = nso_match.Image(img, text_end)
+    except nso_match.MatchError:
+        return None, ''
+    gt_callers = module.callers('_ZN2nn2os13GetSystemTickEv')
+    if not gt_callers:
+        return None, ''
+
+    word = lambda a: struct.unpack_from('<I', img, a)[0]
+
+    def fn_of(pc):
+        if pc in module.functions:
+            return pc
+        i = bisect.bisect_right(starts, pc) - 1
+        if i >= 0 and starts[i] <= pc < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    def mov_imm32(lo, hi, reg):
+        # Decode `movz wR, #imm` or `movz wR, #lo; movk wR, #hi, lsl #16`, or None.
+        if (hi & 0xffe0001f) == (0x72a00000 | reg) and (lo & 0xffe0001f) == (0x52800000 | reg):
+            return ((lo >> 5) & 0xffff) | (((hi >> 5) & 0xffff) << 16)
+        if (hi & 0xffe0001f) == (0x52800000 | reg):
+            return (hi >> 5) & 0xffff
+        return None
+
+    def reg_plus_offset_into_x0(call_pc, base_reg):
+        # Decode x0 = x<base_reg> + const_off immediately before call_pc.
+        for back in range(4, 48, 4):
+            pc = call_pc - back
+            if pc < 0:
+                break
+            w = word(pc)
+            # add x0, x<base_reg>, #imm12{, lsl #12}
+            if (w & 0xff8003ff) == (0x91000000 | (base_reg << 5)):
+                sh = 12 if ((w >> 22) & 1) else 0
+                return ((w >> 10) & 0xfff) << sh
+            # add x0, x<base_reg>, xM (32-bit unsigned offset built in wM/xM just before)
+            if (w & 0xffe0ffff) == (0x8b206000 | (base_reg << 5)) or (w & 0xffe0ffff) == (0x8b000000 | (base_reg << 5)):
+                mreg = (w >> 16) & 31
+                if pc >= 8:
+                    v = mov_imm32(word(pc - 8), word(pc - 4), mreg)
+                    if v is not None:
+                        return v
+        return None
+
+    starts = sorted(module.functions)
+    spin_cands = []
+    for f in sorted(gt_callers):
+        offs = gt_callers[f]
+        if len(offs) < 2:
+            continue
+        end = module.functions[f]
+        # Verify saved x0 -> x19 (or xB), spin backward loop around GetSystemTick,
+        # ldr x*, [xB, #0x20], and ldpsw x*, x*, [xB, #0x28].
+        base_reg = None
+        for pc in range(f, min(f + 64, end), 4):
+            w = word(pc)
+            if (w & 0xffffffe0) == 0xaa0003e0:  # mov xB, x0
+                base_reg = w & 31
+        if base_reg is None:
+            continue
+        has_20 = any((word(pc) & 0xffc003e0) == (0xf9400000 | (base_reg << 5)) and ((word(pc) >> 10) & 0xfff) * 8 == 0x20 for pc in range(f, end, 4))
+        has_28 = any((word(pc) & 0xffc003e0) == (0x69400000 | (base_reg << 5)) and (((word(pc) >> 15) & 0x7f) * 4 == 0x28) for pc in range(f, end, 4))
+        has_back_loop = False
+        for off in offs:
+            bl_pc = f + off
+            for pc in range(bl_pc + 4, min(bl_pc + 48, end), 4):
+                w = word(pc)
+                if (w & 0xff000010) == 0x54000000:  # b.cond
+                    imm = ((w >> 5) & 0x7ffff)
+                    if imm & 0x40000:
+                        imm -= 0x80000
+                    if f <= pc + imm * 4 <= bl_pc:
+                        has_back_loop = True
+                        break
+        if has_20 and has_28 and has_back_loop:
+            spin_cands.append(f)
+
+    if not spin_cands:
+        return None, ''
+    if len(spin_cands) != 1:
+        return None, f'[RED] Criterion timing: expected 1 spin waiter, found {len(spin_cands)}'
+    spin_fn = spin_cands[0]
+
+    bls = _bl_targets(img, text_end)
+    tick_sites = bls.get(spin_fn, [])
+    tick_fns = sorted({f for pc in tick_sites if (f := fn_of(pc)) is not None})
+    if len(tick_fns) != 1 or len(tick_sites) != 1:
+        return None, f'[RED] Criterion timing: expected 1 tick caller of {spin_fn:#x}, found {len(tick_fns)}'
+    tick_fn = tick_fns[0]
+    spin_call = tick_sites[0]
+    tick_end = module.functions[tick_fn]
+
+    # Identify self register saved from x0 at entry of tick_fn (after mov x20, x0 / mov x19, x0)
+    self_regs = [word(pc) & 31 for pc in range(tick_fn, min(tick_fn + 48, tick_end), 4) if (word(pc) & 0xffffffe0) == 0xaa0003e0]
+    if not self_regs:
+        return None, f'[RED] Criterion timing: no self register in {tick_fn:#x}'
+    timer_off = None
+    for sr in reversed(self_regs):
+        timer_off = reg_plus_offset_into_x0(spin_call, sr)
+        if timer_off is not None:
+            self_reg = sr
+            break
+    if timer_off is None:
+        return None, f'[RED] Criterion timing: cannot decode timer offset before {spin_call:#x}'
+
+    # Confirm tick_fn reads [x<self_reg>, #0x50] (ldp s0, s1, [xSelf, #0x50])
+    has_step_read = any((word(pc) & 0xffc003e0) == (0x2d400000 | (self_reg << 5)) and (((word(pc) >> 15) & 0x7f) * 4 == 0x50) for pc in range(spin_call + 4, tick_end, 4))
+    if not has_step_read:
+        return None, f'[RED] Criterion timing: missing step pair load in {tick_fn:#x}'
+
+    # Identify mode_field from ldr wM, [x0, #mode_field]; ...; cmp wM, #1 after calling a 3-insn getter
+    mode_fields = set()
+    for pc in range(tick_fn, spin_call, 4):
+        w = word(pc)
+        if w >> 26 != 0x25:
+            continue
+        imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+        callee = pc + imm * 4
+        if not (0 <= callee <= text_end - 12):
+            continue
+        g0, g1, g2 = struct.unpack_from('<3I', img, callee)
+        if g2 != 0xd65f03c0 or g0 != 0xf9400408 or (g1 & 0xffc003ff) != 0xf9400100:
+            continue  # ldr x8,[x0,#8]; ldr x0,[x8,#imm]; ret
+        for q in range(pc + 4, min(pc + 32, spin_call), 4):
+            u = word(q)
+            if (u & 0xffc003e0) == 0xb9400000:  # ldr wM, [x0, #imm]
+                mreg = u & 31
+                foff = ((u >> 10) & 0xfff) * 4
+                if any(word(r) == (0x7100041f | (mreg << 5)) for r in range(q + 4, min(q + 24, spin_call), 4)):
+                    mode_fields.add(foff)
+                break
+    if len(mode_fields) != 1:
+        return None, f'[RED] Criterion timing: expected 1 mode field in {tick_fn:#x}, found {len(mode_fields)}'
+    mode_field = mode_fields.pop()
+
+    # Follow caller of tick_fn -> fn_main
+    main_calls = bls.get(tick_fn, [])
+    main_fns = sorted({f for pc in main_calls if (f := fn_of(pc)) is not None})
+    if len(main_fns) != 1:
+        return None, f'[RED] Criterion timing: expected 1 caller of {tick_fn:#x}, found {len(main_fns)}'
+    fn_main = main_fns[0]
+    first_tick_call = min(main_calls)
+
+    # Extract env_base from repeated `adrp xR; add xR, xR, #lo; mov x0, xR; bl ...` in fn_main
+    env_bases = set()
+    for pc in range(fn_main, first_tick_call - 12, 4):
+        tgt = nso_match.adrp_add_target(img, pc)
+        if tgt is None or tgt < data_off:
+            continue
+        reg = word(pc) & 31
+        u0, b0, u1, b1 = struct.unpack_from('<4I', img, pc + 8)
+        if u0 == (0xaa0003e0 | (reg << 16)) and (b0 >> 26) == 0x25 and u1 == u0 and (b1 >> 26) == 0x25:
+            env_bases.add(tgt)
+    if len(env_bases) != 1:
+        return None, f'[RED] Criterion timing: expected 1 env base in {fn_main:#x}, found {len(env_bases)}'
+    env_base = env_bases.pop()
+
+    # Right before the first tick_fn loop, setup_fn populates step_ptr and fn_main loads [step_ptr + 8]
+    step_ptrs = set()
+    for pc in range(max(fn_main, first_tick_call - 32), first_tick_call, 4):
+        w = word(pc)
+        if w >> 26 != 0x25:
+            continue
+        imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)
+        setup_fn = pc + imm * 4
+        if not (0 <= setup_fn < text_end) or setup_fn not in module.functions:
+            continue
+        setup_end = module.functions[setup_fn]
+        # Verify post-call load [step_ptr + 8] in fn_main and matching base inside setup_fn
+        load_targets = set()
+        for q in range(pc + 4, first_tick_call, 4):
+            wq = word(q)
+            if (wq & 0xffc0001f) == 0xf9400000:  # ldr x0, [xB, #imm]
+                breg = (wq >> 5) & 31
+                imm8 = ((wq >> 10) & 0xfff) * 8
+                for k in range(q - 4, max(fn_main - 4, q - 36), -4):
+                    wk = word(k)
+                    if is_adrp(wk) and (wk & 31) == breg:
+                        load_targets.add(adrp_page(wk, k) + imm8)
+                        break
+                    if writes(wk) == breg:
+                        break
+        for q in range(setup_fn, setup_end - 8, 4):
+            cand = nso_match.adrp_add_target(img, q)
+            if cand is None or cand < data_off:
+                continue
+            r_ptr = word(q) & 31
+            # Expect `str x?, [x<r_ptr>]` and `str x?, [x<r_ptr>, #8]` and `cand + 8` in load_targets
+            if cand + 8 not in load_targets:
+                continue
+            has_st0 = any((word(r) & 0xffffffe0) == (0xf9000000 | (r_ptr << 5)) for r in range(q + 8, setup_end, 4))
+            has_st8 = any((word(r) & 0xffffffe0) == (0xf9000400 | (r_ptr << 5)) for r in range(q + 8, setup_end, 4))
+            has_env = any(cand + ((word(r) >> 10) & 0xfff) == env_base for r in range(q + 8, min(q + 24, setup_end), 4) if (word(r) & 0xffc003e0) == (0x91000000 | (r_ptr << 5)))
+            if has_st0 and has_st8 and has_env:
+                step_ptrs.add(cand)
+    if len(step_ptrs) != 1:
+        return None, f'[RED] Criterion timing: expected 1 step pointer via {fn_main:#x}, found {len(step_ptrs)}'
+    step_ptr = step_ptrs.pop()
+
+    end_limit = len(img) if data_end is None else data_end
+    mode_off = env_base + mode_field
+    ticks_off = timer_off + 0x18
+    if not (data_off <= mode_off <= end_limit - 4 and data_off <= step_ptr <= end_limit - 16):
+        return None, f'[RED] Criterion timing: mode {mode_off:#x} or step_ptr {step_ptr:#x} outside writable data'
+    return (mode_off, step_ptr, ticks_off), f'Criterion timing: mode main+{mode_off:#x}, step [main+{step_ptr:#x}], ticks +{ticks_off:#x}'
+
+
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import nso
@@ -729,5 +1049,11 @@ if __name__ == '__main__':
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         img = bytes(m.image)
         g, f, why = find_float(img, m.text_end, m.segments[2][0], len(img) + m.bss)
-        if not why: g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '): g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
+        if g is None and not why.startswith('[RED] '):
+            t, t_why = find_nlg_limiter(img, m.text_end, m.segments[1][0], m.segments[2][0])
+            if t_why: why = t_why
+            else:
+                c, c_why = find_criterion_timing(img, m.text_end, m.segments[2][0], len(img) + m.bss)
+                if c_why: why = c_why
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

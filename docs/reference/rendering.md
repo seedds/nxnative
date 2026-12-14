@@ -2411,10 +2411,10 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### Saber visibility tests race compaction
 
-- **Symptom:** the 3D character blinks in and out behind steady menus. In gameplay the characters and HUD can appear against an empty sky.
-- **Cause:** Saber's indirect visibility test writes a bitset through storage binding 2. Its next dispatch reads that buffer to compact the visible list. The engine records no NVN barrier between them, so Metal can run the reader before the writes finish.
-- **Fix:** `saber_visibility_barrier` in `dm/tools/engine_patches.py` matches the visibility function, its indirect dispatcher and the engine code that calls the NVN barrier. The stub runs the original indirect test and calls the engine's barrier entry with `ORDER_PRIMITIVES | INVALIDATE_SHADER` before compaction. It changes only this pair of passes. The shared dispatchers and host ordering policy stay unchanged.
-- **Check:** in one stationary scene, placing a barrier immediately before compaction restored the environment in each of three trials. Moving the barrier before the indirect dispatch or the earlier culling pass brought back missing scenery. The rewritten game passed the same scene without diagnostic overrides.
+- **Symptom:** the 3D character blinks in and out behind steady menus. In gameplay the characters and HUD can appear against an empty sky, or a single character can disappear for one frame.
+- **Cause:** Saber clears a visibility bitset at storage binding 2, sets bits with atomic ORs, then reads it to compact the visible list. The engine omits two NVN barriers. A late clear can erase newly set bits, and compaction can read the bitset before the indirect test finishes writing.
+- **Fix:** `saber_visibility_barrier` in `dm/tools/engine_patches.py` matches the visibility function, its direct and indirect dispatchers and the engine code that calls the NVN barrier. After the original clear and again after the indirect test, it calls the engine's barrier entry with `ORDER_PRIMITIVES | INVALIDATE_SHADER`. The shared dispatchers and host ordering policy stay unchanged.
+- **Check:** ordering the indirect test before compaction restored the environment in three trials. Moving that barrier earlier brought back missing scenery. With that barrier in place, ordering the clear before the first atomic writes eliminated intermittent character draw losses. Ordering only the start of the indirect test left those losses visible.
 - **Found on:** [World War Z](../../dm/games/010099F013898000/README.md) 1.0.8.
 
 ### Indirect instance count clear races terrain culling

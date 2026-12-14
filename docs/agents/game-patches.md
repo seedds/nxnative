@@ -98,6 +98,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | `fingerprint` | 4 | 1 | 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) |
 | `fingerprint` | 4 | 1 | engine region 62 GB → 4 GB (11 instructions in four functions) | [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) |
 | `fingerprint` | 4 | 1 | Fenrir frame step through the game timing setters | [Valkyria Chronicles 4](../../dm/games/01005C600AC68000/README.md) |
+| `fingerprint` | 4 | 1 | Saber visibility barrier | [engine_patches.py](../../dm/tools/engine_patches.py) |
 
 ## Summary
 
@@ -1355,7 +1356,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
 | Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |
-| Saber visibility barrier | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
+| Saber visibility barrier | `fingerprint` | yes | trampoline stub | 4 | 1 | `fde`, `trampoline` |
 | id Tech adaptive gameplay present interval | `fingerprint + find` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
 | id Tech immediate adaptive tick scale | `fingerprint + find` | yes | in-place stub | 1 | 1 | `fde`, `in_place` |
 | gsys ModelResource command pool request rounded to backing pool size | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |

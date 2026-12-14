@@ -71,9 +71,12 @@ static class P {
         // always names the one it packs. Without it every Application content meta's NCAs are kept and the lowest Program NCA is the game
         ulong? app = null; int ai = Array.IndexOf(a, "--app");
         if (ai >= 0 && ai + 1 < a.Length) { app = Convert.ToUInt64(a[ai + 1], 16); var rest = new List<string>(a); rest.RemoveRange(ai, 2); a = rest.ToArray(); }
-        if (a.Length >= 3 && a[1] == "--contents") return Contents(ExternalKeyReader.ReadKeyFile(a[0]), a[2..]);
+        // --control <dir>: with --contents, each package's control data goes to <dir>/<package index>/<title ID>/ (control.nacp and every icon_<language>.jpg), for front ends that show a game before it is built
+        string control = null; int ci = Array.IndexOf(a, "--control");
+        if (ci >= 0 && ci + 1 < a.Length) { control = a[ci + 1]; var rest = new List<string>(a); rest.RemoveRange(ci, 2); a = rest.ToArray(); }
+        if (a.Length >= 3 && a[1] == "--contents") return Contents(ExternalKeyReader.ReadKeyFile(a[0]), a[2..], control);
         if (a.Length >= 3 && a[1] == "--keys") return Keys(ExternalKeyReader.ReadKeyFile(a[0]), a[2..]);
-        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [base RomFS dir] [--app <title ID>] [--program=<title ID>] [--list] [--html] [--romfs-image|--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir or image> [<DLC title ID>] [--romfs-image]\n       nx_extract <prod.keys> --contents <nsp|nsz|xci|xcz>...\n       nx_extract <prod.keys> --keys <nsp|nsz|xci|xcz>..."); return 2; }
+        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [base RomFS dir] [--app <title ID>] [--program=<title ID>] [--list] [--html] [--romfs-image|--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir or image> [<DLC title ID>] [--romfs-image]\n       nx_extract <prod.keys> --contents <nsp|nsz|xci|xcz>... [--control <dir>]\n       nx_extract <prod.keys> --keys <nsp|nsz|xci|xcz>..."); return 2; }
         KeySet ks = ExternalKeyReader.ReadKeyFile(a[0]);
         if (a[1] == "--aoc") return Aoc(ks, a[2], a[3], image, a.Length > 4 ? Convert.ToUInt64(a[4], 16) : null);
         // each by its own content meta: a merged package (base game + update + DLC in one NSP, a cartridge dump with its update) is given as both the base game and the update,
@@ -229,7 +232,7 @@ static class P {
     }
 
     // Every content meta of each package (the header says what is printed): the NSP script's scan of an NSP folder, one run for all its packages. Only headers and the meta NCAs are read
-    static int Contents(KeySet ks, string[] paths) {
+    static int Contents(KeySet ks, string[] paths, string control) {
         var pkgs = new List<List<Nca>>(); var why = new List<string>();
         foreach (string p in paths) {
             try { pkgs.Add(OpenNsp(ks, p)); why.Add(null); }
@@ -248,8 +251,27 @@ static class P {
                 catch (Exception e) when (e is not KeysMissing) { why[i] = e.Message; lines.Clear(); }
             if (lines.Count == 0) { Console.WriteLine($"[RED] {name}: {why[i] ?? "no content meta"}"); bad++; }
             foreach (string l in lines) Console.WriteLine(l);
+            if (control != null && lines.Count > 0) foreach (Nca n in pkgs[i].FindAll(m => m.Header.ContentType == NcaContentType.Control)) ControlData(n, Path.Combine(control, $"{i}", $"{n.Header.TitleId:x16}"));
         }
         return bad > 0 ? 5 : 0;
+    }
+
+    // A Control NCA's control.nacp and every icon_<language>.dat in it, the icons as icon_<language>.jpg; prints "control <title ID> <icon count>"
+    static void ControlData(Nca ctrl, string dir) {
+        try {
+            IFileSystem fs = ctrl.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, "control.nacp"), Nacp(ctrl));
+            int icons = 0;
+            foreach (DirectoryEntryEx e in fs.EnumerateEntries("icon_*.dat", SearchOptions.Default)) {
+                using var f = new UniqueRef<IFile>();
+                fs.OpenFile(ref f.Ref, e.FullPath.ToU8Span(), OpenMode.Read).ThrowIfFailure();
+                f.Get.GetSize(out long n).ThrowIfFailure();
+                byte[] v = new byte[n]; f.Get.Read(out _, 0, v, ReadOption.None).ThrowIfFailure();
+                File.WriteAllBytes(Path.Combine(dir, Path.ChangeExtension(e.Name, ".jpg")), v); icons++;
+            }
+            Console.WriteLine($"control {ctrl.Header.TitleId:x16} {icons}");
+        } catch (Exception e) when (e is not KeysMissing) { Console.WriteLine($"[RED] control {ctrl.Header.TitleId:x16}: {e.Message}"); }
     }
 
     static int Keys(KeySet ks, string[] paths) {

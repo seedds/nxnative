@@ -23,6 +23,7 @@
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
+# The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
@@ -42,6 +43,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
+FSL_MAGIC = b'@FSL'
+FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 OP_DECORATE, OP_MEMBER_DECORATE, OP_TYPE_ARRAY, OP_TYPE_RTARRAY, OP_TYPE_STRUCT = 71, 72, 28, 29, 30
@@ -121,6 +124,25 @@ def ucfb_modules(f):
                 if len(data) == size and whole_module(data, 0, size): yield start, data
 
 
+def fsl_modules(data):
+    """Read SPIR-V derivatives from a The Forge @FSL shader binary."""
+    if len(data) < 36 or data[:4] != FSL_MAGIC: return
+    count = struct.unpack_from('<I', data, 4)[0]
+    if not count: return
+    for header_size in FSL_HEADER_SIZES:
+        table_end = header_size + 24 * count
+        if table_end > len(data): continue
+        entries = [struct.unpack_from('<QQQ', data, header_size + 24 * i) for i in range(count)]
+        pos = table_end
+        if any(offset < pos or (pos := offset + size) > len(data) for _, offset, size in entries):
+            continue
+        modules = [(offset, data[offset:offset + size]) for _, offset, size in entries
+                   if whole_module(data, offset, offset + size)]
+        if modules:
+            yield from modules
+            return
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -131,6 +153,7 @@ def shader_inputs(root):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
+            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
@@ -155,6 +178,9 @@ def embedded_modules(path, kind):
             yield from ucfb_modules(f)
             return
         data = f.read()
+    if kind == 'fsl':
+        yield from fsl_modules(data)
+        return
     if kind == 'nso': data = nso.load(data, path).image
     yield from bgfx_modules(data)
 

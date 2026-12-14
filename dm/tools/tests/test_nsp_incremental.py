@@ -1418,6 +1418,16 @@ class LayerShaders(Base):
         write(cache, member, b'LOMS' + bytes(29) + b'\x01')
         self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
 
+    def test_loose_vulkan_fsl_digest_tracks_shader_content(self):
+        root = self.tmp / 'fsl'; root.mkdir()
+        shader = root / 'pass.frag'
+        shader.write_bytes(b'@FSL' + bytes(64))
+        initial = nsp.layer_shader_content(root, 'vk')
+        (root / 'texture.bin').write_bytes(b'TEX0' + bytes(64))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        shader.write_bytes(b'@FSL' + bytes(63) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)

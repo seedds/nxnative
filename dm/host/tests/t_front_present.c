@@ -63,6 +63,10 @@ int main(void) {
     CHECK(front_mac_window_top("0") == 0, "DM_WINDOW_TOP=0 -> off");
     CHECK(front_mac_window_top("bogus") == 0, "DM_WINDOW_TOP non-numeric -> off");
     CHECK(front_mac_window_top("1") == 1, "DM_WINDOW_TOP=1 -> on");
+    CHECK(front_mac_window_background(NULL) == 0, "DM_WINDOW_BACKGROUND unset -> off");
+    CHECK(front_mac_window_background("") == 0, "DM_WINDOW_BACKGROUND empty -> off");
+    CHECK(front_mac_window_background("0") == 0, "DM_WINDOW_BACKGROUND=0 -> off");
+    CHECK(front_mac_window_background("1") == 1, "DM_WINDOW_BACKGROUND=1 -> on");
     CHECK(front_mac_window_top("2") == 1, "DM_WINDOW_TOP nonzero -> on");
 
     CHECK(front_mac_want_fullscreen(NULL, 0) == 0, "DM_FULLSCREEN unset -> window");

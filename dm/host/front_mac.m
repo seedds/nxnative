@@ -2386,7 +2386,8 @@ void front_run(void (*guest)(void)) {
         // macOS throttles the display link (Breath of the Wild stepped up to 3 vsyncs at boot and stayed at 20 fps). A floating window still pinned to one Space is throttled
         // the same way when the user switches Spaces; joining every Space needs FullScreenAuxiliary instead of FullScreenPrimary (AppKit forbids combining CanJoinAllSpaces and
         // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP is set.
-        int want_top = front_mac_window_top(getenv("DM_WINDOW_TOP"));
+        int want_back = front_mac_window_background(getenv("DM_WINDOW_BACKGROUND"));   // DM_WINDOW_BACKGROUND=1: opened at the back, never activated or key; wins over DM_WINDOW_TOP
+        int want_top = !want_back && front_mac_window_top(getenv("DM_WINDOW_TOP"));
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
         int asked_fs = front_mac_want_fullscreen(fs, 0);
         int want_fs = front_mac_want_fullscreen(fs, want_top);
@@ -2481,11 +2482,13 @@ void front_run(void (*guest)(void)) {
             }
             free(info);
         }
-        [win makeKeyAndOrderFront:nil];
+        if (want_back) [win orderBack:nil];
+        else [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
-        [NSApp activateIgnoringOtherApps:YES];
+        if (want_back) LOG("front end: window opened at the back, app not activated (DM_WINDOW_BACKGROUND)");
+        else [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP=1 orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
             [win orderFrontRegardless];

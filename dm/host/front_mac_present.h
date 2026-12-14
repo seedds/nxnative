@@ -65,6 +65,13 @@ static inline int front_mac_window_top(const char *env) {
     return env && atoi(env) != 0;
 }
 
+// Background window mode (DM_WINDOW_BACKGROUND=1, front_mac.m): the game window opens at the back of the window list and the app is not activated,
+// so a run on a Mac someone is working on neither covers their windows nor takes the keyboard. The host paces covered presents by its own clock
+// (nvn_mtl.m link_sync), so the game still renders at full rate. It wins over DM_WINDOW_TOP, which asks for the opposite.
+static inline int front_mac_window_background(const char *env) {
+    return env && atoi(env) != 0;
+}
+
 static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
     return !window_top && fs_env && strcmp(fs_env, "0") != 0;
 }

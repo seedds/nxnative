@@ -349,7 +349,7 @@ class BuildCase(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0)
 
     def main(self, *extra):
-        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *extra]
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), *(() if '--base-jobs' in extra else ('--base-jobs', '1')), *extra]
         with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
             return po.main(args)
 
@@ -820,6 +820,19 @@ class Build(BuildCase):
             self.main('--os-min', '27.0')
             self.assertEqual(observed, before, 'the normal packer must reuse the complete merged archive')
             self.assertIn('bases\t5\n', (self.out/'archive.tsv').read_text())
+
+    def test_groups_of_bases_compile_in_parallel_and_merge_in_order(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        merged = []
+        def recording(cmd, **kw):
+            if 'metal-pack' in cmd: merged.append([Path(x).parent.name for x in cmd if x.endswith('.mtl4a') and '-o' != x and x != cmd[cmd.index('-o') + 1]])
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', recording), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--base-jobs', '3')
+        self.assertEqual(sorted(names for kind, names in observed if kind == 'compile'), [['vertex0', 'vertex1'], ['vertex2', 'vertex3'], ['vertex4']])
+        self.assertEqual(merged, [['00001', '00002', '00003']])
+        self.assertIn('bases\t5\n', (self.out/'archive.tsv').read_text())
 
     def test_batch_failure_preserves_completed_work_and_publishes_nothing(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]

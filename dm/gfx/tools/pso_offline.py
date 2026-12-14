@@ -86,6 +86,7 @@ BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime foo
 MAX_FAILED = 8   # minimum per-group failure cap before a run counts as failed (isolate / _fail_limits)
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
 JOBS = max(1, (os.cpu_count() or 2) // 2)
+BASE_JOBS = max(1, min((os.cpu_count() or 3) // 3, (os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')) // (4 << 30)))   # metal-tt runs at a time for the groups of bases: each keeps about three cores busy and needs up to about 2 GiB (BATCH), so a third of the CPUs and 4 GiB of memory each
 # The most one archive file holds (parts_of). A metal-tt / metal-pack archive is a 64-bit Mach-O whose __AIR_DATA comes first, then __TEXT (__reflection, __vertex, __fragment / __compute,
 # __descriptor, and __metallib last). AIR_OBJECT records (36 bytes each) store 32-bit file offsets to __reflection and the shader code sections, and Mach-O section_64.offset is uint32_t
 # (max 4 GiB): once everything before __metallib crosses 4 GiB, those offsets wrap modulo 4 GiB and Metal fails lookups ("Internal error during archive lookup"). Metroid Prime 4 Beyond's
@@ -899,30 +900,39 @@ def files_note(files):   # '820 MB', or '16012 MB in 4 files'
     return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None):
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0, scratch=None, base_jobs=1):
     """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
     (failed_bases, failed_computes, partials) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
     This bounds input count, not memory: a single pipeline can still exceed Apple's compiler resources.
     On M2, merged archives passed archive-only lookups of two synthetic pipelines and all 32,864 Odyssey bases.
     Other workloads and compiler versions can have different resource use.
-    The groups of bases run one after the other, as before; the compute groups, small, jobs at a time, each in its own folder (its TMPDIR).
+    The groups of bases run base_jobs at a time, the compute groups, small, jobs at a time, each in its own folder (its TMPDIR).
     """
     groups = groups_of(bases, computes, batch_size, compute_size); total = len(groups); names = {name for name, _, _ in groups}
     failed = ([], [])   # what the groups left out (compile_isolating), returned
     known_bad, ever_clean = set(), set()   # functions that failed alone in earlier base batches (not seen clean): pre-tested alone in later base batches
+    lock = threading.Lock()   # the groups run on several threads: each starts from a copy of what the finished ones learned, and adds its own outcome when it ends
+    stopped = threading.Event()   # a group failed: no other starts
     for old in [*(work / f'batches.{arch}').glob('[0-9]*'), *(work / f'batches.{arch}').glob('c[0-9]*')]:   # the groups of a longer list than this one
         if old.name not in names: shutil.rmtree(old)
     def one(index, name, group, cgroup):
         print(f'pso_offline: {arch}: batch {index}/{total}: {f"{len(group)} bases" if group else f"{len(cgroup)} compute pipelines"}, compiling or checking cache', flush=True)
-        kb, ec = (known_bad, ever_clean) if group else (None, None)
-        piece, reused = compile_batch(lib_dir, group, work / f'batches.{arch}' / name, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec)
+        if stopped.is_set(): raise concurrent.futures.CancelledError(name)
+        with lock: kb, ec = (set(known_bad), set(ever_clean)) if group else (None, None)
+        try: piece, reused = compile_batch(lib_dir, group, work / f'batches.{arch}' / name, arch, platform, osmin, toolchain, cgroup, scratch=scratch, known_bad=kb, ever_clean=ec)
+        except BaseException:
+            stopped.set(); raise
         print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
-        fb, fc = read_failed(work / f'batches.{arch}' / name, arch); failed[0].extend(fb); failed[1].extend(fc)
-        if reused and group: _record_batch_outcome(group, fb, known_bad, ever_clean)
+        fb, fc = read_failed(work / f'batches.{arch}' / name, arch)
+        with lock:
+            failed[0].extend(fb); failed[1].extend(fc)
+            if group: _record_batch_outcome(group, fb, known_bad, ever_clean)
         return piece
     base_groups, compute_groups = [(i, g) for i, g in enumerate(groups, 1) if g[1]], [(i, g) for i, g in enumerate(groups, 1) if not g[1]]
-    pieces = [one(i, *g) for i, g in base_groups]
+    with concurrent.futures.ThreadPoolExecutor(max(1, base_jobs)) as pool:   # a failed group starts no other; the merge takes the pieces in the groups' order
+        futures = [pool.submit(one, i, *g) for i, g in base_groups]
+        pieces = [f.result() for f in futures]
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool:   # a failed group stops the build once the others under way have finished (their pieces stay cached)
         futures = [pool.submit(one, i, *g) for i, g in compute_groups]
         pieces += [f.result() for f in futures]
@@ -1373,6 +1383,7 @@ def main(argv=None):
     ap.add_argument('--manifest', action='append', help='pso_manifest.tsv: its C rows first (default: the profile\'s)')
     ap.add_argument('--no-compute', action='store_true', help='no compute pipelines, the bases alone')
     ap.add_argument('--jobs', type=int, default=JOBS, help=f'metal-tt runs at a time for the compute pipelines (default {JOBS}, half the logical CPUs)')
+    ap.add_argument('--base-jobs', type=int, default=BASE_JOBS, help=f'metal-tt runs at a time for the groups of bases (default {BASE_JOBS}: a third of the logical CPUs, at most one per 4 GiB of memory)')
     ap.add_argument('--prewarm-host', help='a Mac host built from this checkout for this profile (make -C dm/host GAME=<id>): its prebuild tool makes the prewarm lists\' R and M rows\' '
                                            'pipelines from these libraries, and metal-tt compiles them for each --gpu (<arch>-prewarm-<NN>.mtl4a with its index); without it there are none')
     a = ap.parse_args(argv)
@@ -1454,7 +1465,7 @@ def build(a, lib_dir, out, work, scratch):
         run_work = None
         try:
             if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-                fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch)
+                fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch, base_jobs=a.base_jobs)
             else:
                 run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
                 cdir = run_work or work

@@ -113,30 +113,46 @@ def find_re_engine(img, text_end, data_off):
     """Find the float MaxFps of via.Application through its timing loop and native accessors."""
     if not all(name in img for name in (b'via.Application\0', b'get_MaxFps\0', b'set_MaxFps\0')):
         return None, None, ''
-    # The reviewed GameThread loop compares elapsed frame units with base / MaxFps.
-    # Its fixed-step branch divides the same fields. The two paths supply the
-    # step without changing the base rate, which the game uses as a time unit.
-    wait = struct.pack('<3I', 0x1e2119af, 0xbd041e60, 0x1e2021e0)  # fdiv s15,s13,s1; str s0,[x19,#0x41c]; fcmp s15,s0
-    fixed = struct.pack('<2I', 0xf9000bf9, 0x1e2019a1)              # str x25,[sp,#0x10]; fdiv s1,s13,s0
+    # The reviewed GameThread loop compares elapsed frame units (stored to [x19, #0x41c]
+    # immediately before or after the compare) with BaseFps / MaxFps. Its fixed-step
+    # branch divides the same pair of fields inside the same FDE without changing BaseFps.
     from nso_code import fde_ranges
     import bisect
     ranges = fde_ranges(img)
     starts = [start for start, _ in ranges]
-    words = struct.Struct('<I')
+    elapsed_store = 0xbd041e60  # str s0,[x19,#0x41c]
+    store_bytes = struct.pack('<I', elapsed_store)
     fields = set()
-    for at in _sites(img, wait, text_end):
-        i = bisect.bisect_right(starts, at) - 1
-        if i < 0: continue
-        start, end = ranges[i]
-        if at - 4 < start or at + len(wait) > end: continue
-        cap = words.unpack_from(img, at - 4)[0]
-        if cap & 0xffc003ff != 0xbd400261: continue   # ldr s1,[x19,#MaxFps]
-        limit = (cap >> 10 & 0xfff) * 4
-        if limit < 4: continue
-        base = struct.pack('<I', (cap & 0x003ffc00) - 0x400 | 0xbd40026d)  # ldr s13,[x19,#BaseFps]
-        same_limit = struct.pack('<I', cap - 1) + fixed                    # ldr s0,[x19,#MaxFps]
-        if img.rfind(base, start, at - 4) != -1 and img.find(same_limit, at + len(wait), end) != -1:
-            fields.add(limit)
+    for at in _sites(img, store_bytes, text_end):
+        for pos, expect_store_first in ((at - 8, True), (at - 12, False)):
+            if pos < 4 or pos + 16 > text_end: continue
+            cap, div_w, w2, w3 = struct.unpack_from('<4I', img, pos)
+            if cap & 0xffc003ff != 0xbd400261: continue                  # ldr s1,[x19,#MaxFps]
+            if (div_w & 0xffe0fc00) != 0x1e201800 or (div_w >> 16 & 31) != 1: continue  # fdiv sD,sB,s1
+            d, b = div_w & 31, (div_w >> 5) & 31
+            fcmp = 0x1e202000 | d << 5                                   # fcmp sD,s0
+            if (w2, w3) != ((elapsed_store, fcmp) if expect_store_first else (fcmp, elapsed_store)): continue
+            limit = (cap >> 10 & 0xfff) * 4
+            if limit < 4: continue
+            i = bisect.bisect_right(starts, pos) - 1
+            if i < 0: continue
+            start, end = ranges[i]
+            if pos < start or pos + 16 > end: continue
+            base_load = ((cap & 0x003ffc00) - 0x400) | 0xbd400260 | b    # ldr sB,[x19,#BaseFps]
+            if not any(struct.unpack_from('<I', img, k)[0] == base_load for k in range(start, pos, 4)): continue
+            fixed_load = cap - 1                                         # ldr s0,[x19,#MaxFps]
+            fdiv_fixed0 = 0x1e201800 | b << 5                            # fdiv s0,sB,s0
+            fdiv_fixed1 = 0x1e201801 | b << 5                            # fdiv s1,sB,s0
+            matched_fixed = False
+            for k in range(pos + 16, end - 8, 4):
+                if struct.unpack_from('<I', img, k)[0] != fixed_load: continue
+                nxt = struct.unpack_from('<3I', img, k + 4) if k + 16 <= end else struct.unpack_from('<2I', img, k + 4)
+                if nxt[:2] == (0xf9000bf9, fdiv_fixed1):
+                    matched_fixed = True; break
+                if nxt[0] == fdiv_fixed0 and elapsed_store in nxt[1:]:
+                    matched_fixed = True; break
+            if matched_fixed:
+                fields.add(limit)
     if not fields: return None, None, ''
 
     # Four neighboring accessors get/set the base and get/set MaxFps through

@@ -245,7 +245,7 @@ static void check(int which) {
         *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
         double *d = (double *)(object + 8); d[0] = d[1] = 30;
     } else if (which == 6) {
-        strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
+        g_mod[0].fps_target_ptr = 0x1295b3f0; g_mod[0].fps_target_field = 0x434; g_mod[0].fps_target_f32 = 1;
         *(uintptr_t *)(base + 0x1295b3f0) = (uintptr_t)object;
         f = (float *)(object + 0x434); *f = 30;
     } else if (which == 7) {

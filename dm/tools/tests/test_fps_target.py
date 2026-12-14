@@ -222,14 +222,24 @@ class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
 
-    def make_image(self, *, other_slot=False, other_fixed_rate=False):
+    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, base_mismatch=False):
         img = image()
         names = b'via.Application\0get_MaxFps\0set_MaxFps\0'
         img[RO:RO + len(names)] = names
         limit = FIELD + 4
-        loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
-                0xbd041e60, 0x1e2021e0, ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9, fdiv(1, 13, 0)]
-        struct.pack_into('<8I', img, self.LOOP, *loop)
+        if rise_schedule:
+            base_reg = 14
+            fixed_base = 13 if base_mismatch else base_reg
+            loop = [ldr_s(base_reg, 19, FIELD), ldr_s(1, 19, limit), fdiv(11, base_reg, 1),
+                    0x1e202160, 0xbd041e60,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), fdiv(0, fixed_base, 0),
+                    0xaa1803fa, 0xbd041e60]
+        else:
+            loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
+                    0xbd041e60, 0x1e2021e0,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9,
+                    fdiv(1, 12 if base_mismatch else 13, 0)]
+        struct.pack_into(f'<{len(loop)}I', img, self.LOOP, *loop)
         for j, field in enumerate((FIELD, FIELD, limit, limit)):
             at = self.ACCESSORS + j * 20
             load = ldr_s(0, 8, field)
@@ -240,14 +250,17 @@ class REEngineTest(unittest.TestCase):
         return img
 
     def test_re_engine_rate_and_global(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            ptr, field, why = fps_target.find_float(bytes(self.make_image()), TEXT, DATA, END)
-        self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
+        for kw in ({}, {'rise_schedule': True}):
+            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+                ptr, field, why = fps_target.find_float(bytes(self.make_image(**kw)), TEXT, DATA, END)
+            self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            for img in (self.make_image(other_slot=True), self.make_image(other_fixed_rate=True)):
-                self.assertIsNone(fps_target.find_re_engine(bytes(img), TEXT, DATA)[0])
+        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+            for kw in ({'other_slot': True}, {'other_fixed_rate': True}, {'base_mismatch': True},
+                       {'rise_schedule': True, 'other_fixed_rate': True},
+                       {'rise_schedule': True, 'base_mismatch': True}):
+                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
 
 
 class HedgehogEngineTest(unittest.TestCase):

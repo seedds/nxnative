@@ -11,13 +11,25 @@ A patch's binding is what its correctness is anchored to, from the loosest. A pa
 | `host` | Horizon / NVN / Vulkan semantics | nothing in the binary | every game and update |
 | `sdk` | Nintendo SDK code (the `sdk` module) | a symbol, or a fingerprint of a reviewed SDK implementation | any game shipping that implementation |
 | `engine` | middleware code: Unreal, Unity, Snowdrop, KTGL, sead, PhysX | a registered name, a string, or a fingerprint per engine version | any game on that engine version |
-| `game` | the game's own code, or its profile's data | a function fingerprint (`MATCH_CUTS`), or a profile key | the game's updates that keep the function |
+| `game` | the game's own code, or its profile's data | a structural locator (`calls`/`locate`), a function fingerprint (`MATCH_*`), or a profile key | the game's updates that keep the matched structure or function |
 | `build` | fixed offsets | the NSO build ID | nothing: redone for every update |
 
 - Status: **at goal** (the binding now is the goal), **gap** (it could be looser: the work list), **blocked** (a gap with the reason it cannot close yet), **kept** (a gap left open on purpose, with the decision) or **unreviewed** (a game's own build-bound patch whose goal nobody has judged yet, which a bring-up may leave rather than guess).
 - Locators fail closed: a patch that finds its place in the binary (a function fingerprint, a registered name, a string) applies only where it finds exactly one match with its assumptions checked, and changes nothing otherwise, with a red line where it was expected to match (a profile's own `MATCH_CUTS`, a host search) and a plain one where a module may not need it (an SDK-wide rule). That is what makes a looser binding safe on builds nobody has seen ([function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)).
 - Evidence: **checked** (what was checked on game files, and when) or **judgement** (the goal is reasoned from the code and notes, not checked on game files).
 - Purposes: address space, memory, race, frame rate, power, rendering, shaders, runtime.
+
+### Update resilience (locators)
+
+Scope (`Binding`) and update resilience (`Locator`) are tracked separately. A `game`-bound patch that hashes 20 whole functions still breaks on updates when the compiler moves blocks or changes a direct callee; a `structural` locator survives those changes. Every locator below is derived automatically from the patch code (no extra field in `BINDING`):
+
+| Locator | Finds its target by | Survives |
+|---|---|---|
+| `runtime` | host semantics or a profile switch (no binary lookup) | every update |
+| `structural` | an import anchor (`calls` + `find`), an image locator (`locate`), or an engine-discovery pass | code movement, callee changes and register reallocation while the verified structure holds |
+| `fingerprint + find` | a whole-function SHA-256 fingerprint for the anchor plus a structural `find` check | updates only while the anchor function and its direct callees keep the same normalized code |
+| `fingerprint` | a whole-function SHA-256 fingerprint (`size` + `fingerprints`, including direct callees) | updates only while every fingerprinted function and its direct callees keep the same normalized code |
+| `fixed` | fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, host rows, or `tex_copy_staging`) | nothing: redone for every update that rebuilds the module |
 
 ## Gaps
 
@@ -68,106 +80,129 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
 | `build` → `game` | render scale, screen aspect, HUD and captures | rendering | kept: the render sites and vtables have only been verified at their 1.9.0 addresses | checked: 40 graphics sites in the 1.9.0 executable | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | these stubs use the game's render passes, layout methods and vtables |
 
+## Fingerprint watch list
+
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 28 `fixed` (`build`-bound) patches, 90 `fingerprint` / `fingerprint + find` groups (40 already carrying multiple variants), and 11 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+
+| Locator | Functions | Variants | Patch | Where |
+|---|---:|---:|---|---|
+| `fingerprint` | 14 | 2 | script and transition timing under the Unity 60 fps target | [Romancing SaGa 3](../../dm/games/0100D0400D27A000/README.md) |
+| `fingerprint` | 4 | 5 | Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | [engine_patches.py](../../dm/tools/engine_patches.py) |
+| `fingerprint + find` | 13 | 1 | VFR frame step | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) |
+| `fingerprint` | 1 | 13 | AddressRegionManager node area 1 GB → 62 MB | [sdk_patches.py](../../dm/tools/sdk_patches.py) |
+| `fingerprint` | 3 | 4 | player camera angular step follows the native interval | [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md), [Xenoblade Chronicles 2: Torna - The Golden Country](../../dm/games/0100C9F009F7A000/README.md) |
+| `fingerprint` | 5 | 2 | CFlat gameplay ticks under the Unity 60 fps target | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](../../dm/games/0100CE4010AAC000/README.md) |
+| `fingerprint` | 5 | 2 | Storm Connections native 60 fps, logo clock and stage selection | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](../../dm/games/0100D2D0190A4000/README.md) |
+| `fingerprint` | 4 | 2 | camera angular integration uses elapsed time | [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md) |
+| `fingerprint` | 4 | 2 | Romance XIV 60 fps startup | [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](../../dm/games/0100ED7012DB2000/README.md) |
+| `fingerprint` | 7 | 1 | 60 Hz gameplay timing and presentation | [Persona 5 Strikers](../../dm/games/0100801011C3E000/README.md) |
+| `fingerprint` | 7 | 1 | Unity renderer cleanup after culling | [engine_patches.py](../../dm/tools/engine_patches.py) |
+| `fingerprint` | 1 | 7 | AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20 | [sdk_patches.py](../../dm/tools/sdk_patches.py) |
+| `fingerprint` | 6 | 1 | render-thread synchronization | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](../../dm/games/010099801C4FA001/README.md), [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](../../dm/games/0100C6F01C4F8001/README.md) |
+| `fingerprint` | 4 | 1 | 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) |
+| `fingerprint` | 4 | 1 | engine region 62 GB → 4 GB (11 instructions in four functions) | [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) |
+| `fingerprint` | 4 | 1 | Fenrir frame step through the game timing setters | [Valkyria Chronicles 4](../../dm/games/01005C600AC68000/README.md) |
+
 ## Summary
 
-| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding |
-|---|---|---|---|---|---|---|
-| [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `build` → `game` |
-| [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` |
-| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
-| [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Crysis 2 Remastered](#crysis-2-remastered) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [Crysis 3 Remastered](#crysis-3-remastered) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Crysis Remastered](#crysis-remastered) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
-| [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
-| [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
-| [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 3 | 0 | `game` ×2 |
-| [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 |
-| [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` |
-| [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 7 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `build` → `game` |
-| [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
-| [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` |
-| [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 |
-| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 |
-| [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 |
-| [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` |
-| [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` |
-| [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` |
-| [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
-| [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
-| [Nintendo Switch Sports](#nintendo-switch-sports) | 0 | 0 | 2 | 1 | 0 | `game` ×3 |
-| [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `build` → `engine` |
-| [Paper Mario: The Origami King](#paper-mario-the-origami-king) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 1 | 0 | 1 | 0 | 0 | `build` → `game` |
-| [Persona 5 Strikers](#persona-5-strikers) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
-| [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` |
-| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` |
-| [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](#romance-of-the-three-kingdoms-xiv-diplomacy-and-strategy-expansion-pack) | 0 | 0 | 4 | 0 | 0 | `game` |
-| [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
-| [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Sonic Generations](#sonic-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [Sonic Racing: CrossWorlds](#sonic-racing-crossworlds) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` |
-| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
-| [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` |
-| [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
-| [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` |
-| [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 9 | 0 | 0 | 0 | 0 | `build` → `engine` |
-| [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 58 | 0 | 0 | `game`, `build` → `game` |
-| [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
-| [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 4 | 3 | 0 | `game` ×7 |
-| [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
-| [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
-| [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` |
-| [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` |
-| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 2 | 0 | 0 | `build` → `game`, `game` |
-| [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
-| [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` |
+| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |
+|---|---|---|---|---|---|---|---|
+| [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `build` → `game` | `fixed` |
+| [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
+| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
+| [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
+| [Crysis 2 Remastered](#crysis-2-remastered) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
+| [Crysis 3 Remastered](#crysis-3-remastered) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Crysis Remastered](#crysis-remastered) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
+| [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` | `fixed` |
+| [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` | `fingerprint`, `fixed` |
+| [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
+| [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 fns, 2 variants) |
+| [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
+| [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` (5 fns, 2 variants) |
+| [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
+| [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
+| [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
+| [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 7 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `build` → `game` | `fixed` |
+| [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
+| [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` | `fingerprint` (4 fns), `fixed` |
+| [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
+| [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
+| [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
+| [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` | `fingerprint` (2 fns, 2 variants), `fixed` |
+| [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
+| [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
+| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `fingerprint` (6 fns) |
+| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `fingerprint` (6 fns) |
+| [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
+| [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` | `fixed` |
+| [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `fingerprint` (5 fns, 2 variants) |
+| [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` | `fixed` |
+| [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
+| [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
+| [Nintendo Switch Sports](#nintendo-switch-sports) | 0 | 0 | 2 | 1 | 0 | `game` ×3 | `fingerprint` (2 fns, 2 variants) |
+| [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `build` → `engine` | `fixed` |
+| [Paper Mario: The Origami King](#paper-mario-the-origami-king) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
+| [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 1 | 0 | 1 | 0 | 0 | `build` → `game` | `fixed` |
+| [Persona 5 Strikers](#persona-5-strikers) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (7 fns) |
+| [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `build` → `game` | `fixed` |
+| [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
+| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
+| [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
+| [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` | `fingerprint` (2 variants) |
+| [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
+| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](#romance-of-the-three-kingdoms-xiv-diplomacy-and-strategy-expansion-pack) | 0 | 0 | 4 | 0 | 0 | `game` | `fingerprint` (4 fns, 2 variants) |
+| [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` | `fingerprint` (14 fns, 2 variants) |
+| [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
+| [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
+| [Sonic Generations](#sonic-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `fingerprint` |
+| [Sonic Racing: CrossWorlds](#sonic-racing-crossworlds) | 1 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `fingerprint` (2 fns, 2 variants) |
+| [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `fingerprint` |
+| [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (4 fns) |
+| [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
+| [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` | `fixed` |
+| [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 2 variants) |
+| [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` | `fingerprint + find` |
+| [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 9 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
+| [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 58 | 0 | 0 | `game`, `build` → `game` | `fingerprint + find` (13 fns), `fixed` |
+| [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
+| [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 4 | 3 | 0 | `game` ×7 | `structural`, `fingerprint` |
+| [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 | `structural` |
+| [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
+| [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
+| [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
+| [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` |
+| [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (4 fns) |
+| [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
+| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 4 variants) |
+| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 4 variants) |
+| [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 2 | 0 | 0 | `build` → `game`, `game` | `fingerprint` (3 fns, 2 variants), `fixed` |
+| [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 | `fingerprint` (4 fns, 2 variants) |
+| [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 
 ## Games
 

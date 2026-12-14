@@ -14,6 +14,7 @@ import game   # noqa: E402
 
 OUT = REPO / 'docs' / 'agents' / 'game-patches.md'
 SDK = REPO / 'dm/tools/sdk_patches.py'
+ENGINE = REPO / 'dm/tools/engine_patches.py'
 HOST = ['dm/host', 'dm/gfx', 'dm/ios']   # tracked files only: dm/host/gen and other build output are git-ignored
 HOST_EXT = ('.c', '.m', '.mm', '.h', '.inc', '.swift')
 # What a build-keyed host table does (the table's name in the source; a row of another table is listed under its own name)
@@ -26,13 +27,21 @@ NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_
 # open on purpose: a decision, not an oversight), and an optional 'checked' (what was checked on game files, and when; without it the goal is a judgement); the host's build-keyed rows,
 # translator rules and profile switches have their entries below, since they have no patch file. Every one must be classified: the page is not written otherwise. A bring-up need not guess
 # the goal: a game's own build-bound patch may say goal 'unreviewed' (listed under Gaps, after the reviewed ones); nothing shared (sdk_patches.py, host rows, translator rules, switches) may
-BINDINGS = {   # binding: (anchored to, found by, survives)
+BINDINGS = {   # binding (scope): (anchored to, found by, survives)
     'host': ('Horizon / NVN / Vulkan semantics', 'nothing in the binary', 'every game and update'),
     'sdk': ('Nintendo SDK code (the `sdk` module)', 'a symbol, or a fingerprint of a reviewed SDK implementation', 'any game shipping that implementation'),
     'engine': ('middleware code: Unreal, Unity, Snowdrop, KTGL, sead, PhysX', 'a registered name, a string, or a fingerprint per engine version', 'any game on that engine version'),
-    'game': ("the game's own code, or its profile's data", 'a function fingerprint (`MATCH_CUTS`), or a profile key', "the game's updates that keep the function"),
+    'game': ("the game's own code, or its profile's data", 'a structural locator (`calls`/`locate`), a function fingerprint (`MATCH_*`), or a profile key', "the game's updates that keep the matched structure or function"),
     'build': ('fixed offsets', 'the NSO build ID', 'nothing: redone for every update'),
 }
+LOCATORS = {   # update resilience (derived automatically from each patch's code, not BINDING): (how it finds its target, survives)
+    'runtime': ('host semantics or a profile switch (no binary lookup)', 'every update'),
+    'structural': ('an import anchor (`calls` + `find`), an image locator (`locate`), or an engine-discovery pass', 'code movement, callee changes and register reallocation while the verified structure holds'),
+    'fingerprint + find': ('a whole-function SHA-256 fingerprint for the anchor plus a structural `find` check', 'updates only while the anchor function and its direct callees keep the same normalized code'),
+    'fingerprint': ('a whole-function SHA-256 fingerprint (`size` + `fingerprints`, including direct callees)', 'updates only while every fingerprinted function and its direct callees keep the same normalized code'),
+    'fixed': ('fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, host rows, or `tex_copy_staging`)', 'nothing: redone for every update that rebuilds the module'),
+}
+LOCATOR_RANK = {k: i for i, k in enumerate(LOCATORS)}
 RANK = {b: i for i, b in enumerate(BINDINGS)}
 PURPOSES = ('address space', 'memory', 'race', 'frame rate', 'power', 'rendering', 'shaders', 'runtime')
 UNREVIEWED = 'unreviewed'   # a goal nobody has judged yet
@@ -207,6 +216,86 @@ def anchor_description(rule):
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
 
 
+def rule_locator(rule):
+    if 'locate' in rule or 'calls' in rule:
+        return 'structural'
+    if 'find' in rule:
+        return 'fingerprint + find'
+    return 'fingerprint'
+
+
+def rule_fns(rule):
+    if 'functions' in rule:
+        return sum(1 + int('called_by' in f) for f in rule['functions'])
+    return 1 + int('called_by' in rule) + len(rule.get('others', ()))
+
+
+def rule_fp_variants(rule):
+    if 'functions' in rule:
+        vals = []
+        for f in rule['functions']:
+            vals.append(len(f.get('fingerprints', ())))
+            if 'called_by' in f:
+                vals.append(len(f['called_by'].get('fingerprints', ())))
+        return max(vals, default=1)
+    others = rule.get('others', {})
+    vals = [len(rule.get('fingerprints', ()))]
+    if 'called_by' in rule:
+        vals.append(len(rule['called_by'].get('fingerprints', ())))
+    if isinstance(others, dict):
+        vals.extend(len(v.get('fingerprints', ())) for v in others.values())
+    return max(vals, default=1)
+
+
+def match_groups(mod):
+    """[(table, module, name, locator, max_fns, fp_variants)] for every MATCH_* patch group in mod."""
+    out = []
+    for tbl in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
+        for mname, rules in getattr(mod, tbl, {}).items():
+            by_name = {}
+            for r in rules:
+                by_name.setdefault(r['name'], []).append(r)
+            for name, rs in by_name.items():
+                locs = sorted({rule_locator(r) for r in rs}, key=LOCATOR_RANK.__getitem__)
+                loc = locs[-1]   # most fragile locator in the group
+                fns = max(rule_fns(r) for r in rs)
+                variants = sum(max(1, rule_fp_variants(r)) for r in rs) if 'fingerprint' in loc else len(rs)
+                out.append((tbl, mname, name, loc, fns, variants))
+    return out
+
+
+def format_locator(loc, fns=1, variants=1):
+    if 'fingerprint' not in loc:
+        return f'`{loc}`'
+    bits = []
+    if fns > 1:
+        bits.append(f'{fns} fns')
+    if variants > 1:
+        bits.append(f'{variants} variants')
+    return f'`{loc}` ({", ".join(bits)})' if bits else f'`{loc}`'
+
+
+def game_locators(m, es, n_host):
+    """Auto-derived update-resilience summary for one game's patches."""
+    groups = match_groups(m) if m else []
+    by_loc = {}
+    for _, _, _, loc, fns, variants in groups:
+        prev = by_loc.get(loc)
+        rank = (fns * variants, fns, variants)
+        if prev is None or rank > (prev[0] * prev[1], prev[0], prev[1]):
+            by_loc[loc] = (fns, variants)
+    has_fixed = bool(n_host or any(e['now'] == 'build' for e in es))
+    if m and not has_fixed:
+        has_fixed = bool(getattr(m, 'OBS', {})) or any(
+            getattr(m, fix, {}) and not getattr(m, mat, {})
+            for fix, mat in (('CUTS', 'MATCH_CUTS'), ('FRAME_STEP', 'MATCH_FRAME_STEP'), ('STUBS', 'MATCH_STUBS'))
+        )
+    parts = [format_locator(loc, *by_loc[loc]) for loc in sorted(by_loc, key=LOCATOR_RANK.__getitem__)]
+    if has_fixed:
+        parts.append('`fixed`')
+    return ', '.join(parts) if parts else '`runtime`'
+
+
 def reviewed_sites(record):
     sites, _, others, _ = record
     head = ', '.join(f'`{off:+#x}`' for off, _ in sites)
@@ -288,10 +377,24 @@ def page():
     files = {p.parent.name: p for p in sorted((REPO / 'dm/games').glob('*/patches.py'))}
     mods = {gid: load(p, n) for n, (gid, p) in enumerate(files.items())}
     sdk = load(SDK, 'sdk'); sdk_text = SDK.read_text()
+    engine = load(ENGINE, 'engine')
     host_games = {}
     for bid, rows in host.items():
         for g, _, _ in builds.get(bid, []): host_games.setdefault(g.id, set()).add(bid)
     gaps = []   # (entry, where, the IDs of the games it reaches)
+    watch = {}   # (name, loc, fns, variants) -> [where labels]
+    loc_totals = {k: 0 for k in LOCATORS}
+    multi_variant_fp = 0
+    def record_match_groups(m, where_label):
+        nonlocal multi_variant_fp
+        for _, _, rname, loc, fns, variants in match_groups(m):
+            loc_totals[loc] += 1
+            if 'fingerprint' in loc:
+                if variants > 1: multi_variant_fp += 1
+                if variants >= 3 or fns >= 4:
+                    key = (rname, loc, fns, variants)
+                    w = watch.setdefault(key, [])
+                    if where_label not in w: w.append(where_label)
     def gap(e):
         x = next((t for t in gaps if same(t[0]) == same(e)), None)
         if x is None: x = (e, [], set()); gaps.append(x)
@@ -380,11 +483,16 @@ def page():
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ('; native frame targets require the complete correction' if r.get('fps_required') else ''))
         sections += lines + ['']
+        if m: record_match_groups(m, note(g))
         n_host = sum(len(host.get(b, [])) for b in bids)
         kinds = {}
         for e in es: kinds[arrow(e)] = kinds.get(arrow(e), 0) + 1
         summary.append(f'| [{name(g)}](#{slug(name(g))}) | {sum(map(len, cuts.values()))} | {sum(map(len, obs.values()))} | {n_fs} | '
-                       f'{sum(len(v) for v in mc.values())} | {n_host} | {", ".join(k + (f" ×{n}" if n > 1 else "") for k, n in kinds.items())} |')
+                       f'{sum(len(v) for v in mc.values())} | {n_host} | {", ".join(k + (f" ×{n}" if n > 1 else "") for k, n in kinds.items())} | '
+                       f'{game_locators(m, es, n_host)} |')
+
+    record_match_groups(sdk, link(SDK))
+    record_match_groups(engine, link(ENGINE))
 
     orphans = [f'- {short(bid)}: {link(p, n)}: {what}' for bid, rows in host.items() if bid not in builds for p, n, what, _ in rows]
     sdk_bind = bound(sdk, rel(SDK))
@@ -405,6 +513,8 @@ def page():
             where.append(f'`{k}`: ' + ', '.join(note(g) for g in gl))
     gaps.sort(key=payoff)
     n_unreviewed = sum(e['goal'] == UNREVIEWED for e, _, _ in gaps)
+    n_fixed_gaps = sum(1 for e, _, _ in gaps if e['now'] == 'build')
+    watch_rows = sorted(watch.items(), key=lambda kv: (-(kv[0][2] * kv[0][3]), -kv[0][2], -kv[0][3], kv[0][0].casefold()))
 
     sdk_lines = []
     for bid, cuts in getattr(sdk, 'CUTS', {}).items():
@@ -442,13 +552,25 @@ def page():
          'module may not need it (an SDK-wide rule). That is what makes a looser binding safe on builds nobody has seen ([function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)).',
          '- Evidence: **checked** (what was checked on game files, and when) or **judgement** (the goal is reasoned from the code and notes, not checked on game files).',
          f'- Purposes: {", ".join(PURPOSES)}.', '',
+         '### Update resilience (locators)', '',
+         'Scope (`Binding`) and update resilience (`Locator`) are tracked separately. A `game`-bound patch that hashes 20 whole functions still breaks on updates when the compiler '
+         'moves blocks or changes a direct callee; a `structural` locator survives those changes. Every locator below is derived automatically from the patch code (no extra field in `BINDING`):', '',
+         '| Locator | Finds its target by | Survives |', '|---|---|---|',
+         *[f'| `{k}` | {h} | {s} |' for k, (h, s) in LOCATORS.items()], '',
          '## Gaps', '',
          'Every patch bound tighter than it could be: the open gaps, then the blocked, kept and unreviewed ones; in each, those reaching the most games first (the games whose profiles '
          'register the builds it touches), then those farthest from their goal.' + (f' {n_unreviewed} patch{"es have" if n_unreviewed > 1 else " has"} no reviewed goal yet.' if n_unreviewed else ''), '',
          '| Now → goal | Patch | Purpose | Status | Evidence | Games | Where | Why |', '|---|---|---|---|---|---|---|---|',
          *[f'| {arrow(e)} | {e["what"]} | {e["purpose"]} | {status(e)} | {checked(e)} | {len(ids) or "—"} | {"; ".join(w)} | {e["why"]} |' for e, w, ids in gaps], '',
+         '## Fingerprint watch list', '',
+         f'High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, {link(SDK)} and {link(ENGINE)}, sorted by '
+         f'functions × variants. Across all patch files: {n_fixed_gaps} `fixed` (`build`-bound) patches, {loc_totals["fingerprint"] + loc_totals["fingerprint + find"]} '
+         f'`fingerprint` / `fingerprint + find` groups ({multi_variant_fp} already carrying multiple variants), and {loc_totals["structural"]} `structural` groups. '
+         'These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.', '',
+         '| Locator | Functions | Variants | Patch | Where |', '|---|---:|---:|---|---|',
+         *[f'| `{loc}` | {fns} | {variants} | {rname} | {", ".join(where)} |' for (rname, loc, fns, variants), where in watch_rows], '',
          '## Summary', '',
-         '| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding |', '|---|---|---|---|---|---|---|',
+         '| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', '|---|---|---|---|---|---|---|---|',
          *summary, '',
          '## Games', '', *sections,
          '## SDK cuts', '',

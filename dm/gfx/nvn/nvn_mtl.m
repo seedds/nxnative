@@ -35697,10 +35697,12 @@ int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) {
     g_link_waiter = 0;
     uint64_t w1 = now_ns(), drained = 0;
     atomic_store(&g_link_blocked_ns, w1 - w0);
-    if (drain > 0) {   // the standing frames go to the screen on these ticks; a link that goes silent meanwhile ends the drain after two tick periods each
+    if (drain > 0) {   // the standing frames go to the screen on these ticks; a link that goes silent meanwhile ends the drain after two tick periods each (never less than two 60 Hz periods, so a moved 120 Hz callback does not cut a 1-tick drain short)
         const uint64_t until = g_link_tick_n + (uint64_t)drain;
         const double tick_s = nvn_link_tick_period(mtl_link_rate(), g_link_vperiod, front_screen_max_fps(), front_screen_variable_refresh());
-        ts = link_deadline((uint64_t)((double)drain * 2.0 * (tick_s > 0 ? tick_s : 1.0 / 60.0) * 1e9));
+        double drain_to = (double)drain * 2.0 * (tick_s > 0 ? tick_s : 1.0 / 60.0);
+        if (drain_to < 2.0 / 60.0) drain_to = 2.0 / 60.0;
+        ts = link_deadline((uint64_t)(drain_to * 1e9));
         if (into_latch) { g_link_waiter = until; g_link_waiter_end = 1; }   // by its end tick the queue has run empty, and that callback latches this frame's present
         while (g_link_tick_n < until) if (pthread_cond_timedwait(&g_link_cv, &g_link_mu, &ts) == ETIMEDOUT) break;
         g_link_waiter = 0; g_link_waiter_end = 0;

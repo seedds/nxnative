@@ -3719,10 +3719,14 @@ def layer_shaders(py, repo, api, name, roots, sh, key, logs, env, mac, options=(
         require_complete(ios, 'iOS')
         require_complete(mac_out, 'Mac')
     log_text = log.read_text(errors='replace')
-    m_mac = re.search(r'macosx: (\d+)', log_text)
-    m_ios = re.search(r'iphoneos: (\d+)', log_text)
-    mac_note = f'{int(m_mac.group(1)):,} shaders for the Mac' if m_mac else ''
-    ios_note = f'{int(m_ios.group(1)):,} shaders for the Mac and iOS' if m_ios else ''
+    def summary_note(sdk, target):
+        m = re.search(rf'{sdk}: (\d+)[^\n]*', log_text)
+        if not m: return ''
+        f = re.search(r'; (\d+) failed\b', m.group(0))
+        failed = f'; {int(f.group(1)):,} failed, reasons in {log}' if f and int(f.group(1)) else ''
+        return f'{int(m.group(1)):,} shaders for {target}{failed}'
+    mac_note = summary_note('macosx', 'the Mac')
+    ios_note = summary_note('iphoneos', 'the Mac and iOS')
     note = mac_note if mac else ios_note
     if key:
         kmac.write_text(f'{key}\n{mac_note}\n')

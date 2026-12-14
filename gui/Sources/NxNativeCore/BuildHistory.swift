@@ -172,6 +172,14 @@ public struct BuildHistory: @unchecked Sendable {
         writeSharedFile(configData: data, titleID: tid)
     }
 
+    /// Updates `iconPath` in the saved Mac build recipe for `titleID`, if one exists,
+    /// preserving its `buildFolder` and all other saved build settings.
+    public func updateSavedIconPath(_ iconPath: String, titleID: String) {
+        guard var saved = load(titleID: titleID) else { return }
+        saved.iconPath = iconPath
+        save(saved, titleID: titleID)
+    }
+
     /// Loads the saved Mac rebuild recipe for `titleID`, ignoring legacy or current iOS-only records.
     public func load(titleID: String) -> BuildJobConfig? {
         let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -247,7 +255,12 @@ public struct BuildHistory: @unchecked Sendable {
     }
 
     /// Derives an in-place Mac rebuild config from an already-loaded saved config.
-    public static func rebuildConfig(from saved: BuildJobConfig, appURL: URL, fallbackKeysPath: String = "") -> BuildJobConfig {
+    public static func rebuildConfig(
+        from saved: BuildJobConfig,
+        appURL: URL,
+        fallbackKeysPath: String = "",
+        managedCustomIconURL: URL? = nil
+    ) -> BuildJobConfig {
         var config = saved
         config.platform = .macApp
         config.outputPath = appURL.path
@@ -255,6 +268,14 @@ public struct BuildHistory: @unchecked Sendable {
         let fallbackKeys = fallbackKeysPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if savedKeys.isEmpty && !fallbackKeys.isEmpty && config.likelyRequiresKeys {
             config.keysPath = fallbackKeys
+        }
+        if let managedCustomIconURL {
+            let savedIcon = config.iconPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !savedIcon.isEmpty,
+               URL(fileURLWithPath: savedIcon).standardizedFileURL == managedCustomIconURL.standardizedFileURL,
+               !FileManager.default.isReadableFile(atPath: managedCustomIconURL.path) {
+                config.iconPath = ""
+            }
         }
         return config
     }

@@ -28,6 +28,7 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var canUpdatePrewarm: Bool { launcherCommands.contains("update-prewarm") }
     public let iconURL: URL?
+    public let iconModificationDate: Date?
     public let launcherJSONURL: URL?
     public let bundleEnvURL: URL
 
@@ -59,6 +60,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var prewarmManifestURL: URL {
         applicationSupportURL.appendingPathComponent("pso_manifest.tsv.gz")
+    }
+
+    public var customIconURL: URL {
+        applicationSupportURL.appendingPathComponent("custom_icon.png")
     }
 
     public var logURL: URL {
@@ -154,6 +159,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             }
         }
 
+        let iconModificationDate: Date? = iconURL.flatMap {
+            (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }
+
         return GameBundle(
             id: standardized.path,
             appURL: standardized,
@@ -172,6 +181,7 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             supportsPrewarmManifest: supportsPrewarmManifest,
             supportsPrewarmUpload: supportsPrewarmUpload,
             iconURL: iconURL,
+            iconModificationDate: iconModificationDate,
             launcherJSONURL: launcherJSONURL,
             bundleEnvURL: bundleEnvURL
         )

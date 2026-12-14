@@ -45,9 +45,18 @@ struct GameDetailView: View {
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
     @State private var copiedBuildID: String?
+    @State private var isHoveringArtwork = false
+
+    private var currentGame: GameBundle {
+        state.games.first(where: { $0.id == game.id }) ?? game
+    }
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
+    }
+
+    private var isChangingIcon: Bool {
+        state.changingIconGameIDs.contains(game.id)
     }
 
     var body: some View {
@@ -102,6 +111,14 @@ struct GameDetailView: View {
         } message: {
             Text(cheatImportError ?? "")
         }
+        .alert("Unable to Change Icon", isPresented: Binding(
+            get: { state.iconChangeError != nil },
+            set: { if !$0 { state.iconChangeError = nil } }
+        )) {
+            Button("OK", role: .cancel) { state.iconChangeError = nil }
+        } message: {
+            Text(state.iconChangeError?.message ?? "")
+        }
         .confirmationDialog("Move \(game.name) to Trash?", isPresented: $showingTrashConfirmation, titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive) {
                 onBack()
@@ -128,7 +145,37 @@ struct GameDetailView: View {
 
     private var headerSection: some View {
         HStack(spacing: 16) {
-            GameArtworkView(iconURL: game.iconURL, size: 76)
+            Button {
+                if let imageURL = pickGameIconImage(for: currentGame.name) {
+                    state.changeIcon(of: currentGame, to: imageURL)
+                }
+            } label: {
+                GameArtworkView(
+                    iconURL: currentGame.iconURL,
+                    iconModificationDate: currentGame.iconModificationDate,
+                    revision: state.iconRevisions[currentGame.id] ?? 0,
+                    size: 76
+                )
+                .overlay {
+                    if isChangingIcon {
+                        RoundedRectangle(cornerRadius: 76 * 0.18, style: .continuous)
+                            .fill(.black.opacity(0.45))
+                            .overlay { ProgressView().controlSize(.small).colorScheme(.dark) }
+                    } else if isHoveringArtwork && state.canChangeIcon(currentGame) {
+                        RoundedRectangle(cornerRadius: 76 * 0.18, style: .continuous)
+                            .fill(.black.opacity(0.42))
+                            .overlay {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.canChangeIcon(currentGame))
+            .onHover { isHoveringArtwork = $0 }
+            .help("Change app icon…")
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
@@ -208,7 +255,7 @@ struct GameDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(rebuilding)
+                    .disabled(rebuilding || isChangingIcon)
 
                     Button {
                         switch state.rebuild(game) {
@@ -228,7 +275,7 @@ struct GameDetailView: View {
                               systemImage: "hammer")
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
-                    .disabled(rebuilding || queued)
+                    .disabled(rebuilding || queued || isChangingIcon)
                     .help(state.savedBuild(for: game).map { "Rebuild over this app with its saved build settings (input \($0.inputPath))" }
                           ?? "Choose this game's source folder or .nup file and rebuild over this app in place")
 
@@ -236,7 +283,13 @@ struct GameDetailView: View {
                         Button("Launch with Native Settings Window") {
                             state.launchGame(game, showNativeLauncher: true)
                         }
-                        .disabled(rebuilding)
+                        .disabled(rebuilding || isChangingIcon)
+                        Button(isChangingIcon ? "Changing Icon…" : "Change Icon…") {
+                            if let imageURL = pickGameIconImage(for: currentGame.name) {
+                                state.changeIcon(of: currentGame, to: imageURL)
+                            }
+                        }
+                        .disabled(!state.canChangeIcon(currentGame))
                         Button("Reveal .app in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
                         }

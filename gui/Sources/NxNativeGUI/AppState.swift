@@ -83,9 +83,12 @@ public final class AppState {
     private var libraryScanGeneration: UInt64 = 0
     public var runningGameIDs: Set<String> = []
     public var trashingGameIDs: Set<String> = []
+    public var changingIconGameIDs: Set<String> = []
+    public var iconRevisions: [String: Int] = [:]
     public var lastSessionResults: [String: GameSessionResult] = [:]
     public var launchErrorMessage: String?
     public var trashError: (game: GameBundle, message: String)?
+    public var iconChangeError: (game: GameBundle, message: String)?
 
     // Builder State
     public var buildConfig = BuildJobConfig()
@@ -414,6 +417,59 @@ public final class AppState {
             && !isRebuilding(game)
             && !isRebuildQueued(game)
             && !trashingGameIDs.contains(game.id)
+            && !changingIconGameIDs.contains(game.id)
+    }
+
+    public func canChangeIcon(_ game: GameBundle) -> Bool {
+        !runningGameIDs.contains(game.id)
+            && !isRebuilding(game)
+            && !isRebuildQueued(game)
+            && !trashingGameIDs.contains(game.id)
+            && !changingIconGameIDs.contains(game.id)
+    }
+
+    /// Replaces `game`'s `.app` bundle icon off the main thread, re-signing the top-level bundle
+    /// and persisting a PNG copy in Application Support so future Rebuilds keep the custom icon.
+    public func changeIcon(of game: GameBundle, to imageURL: URL) {
+        guard canChangeIcon(game) else { return }
+        iconChangeError = nil
+        changingIconGameIDs.insert(game.id)
+        let appURL = game.appURL
+        let titleID = game.titleID
+        let persistedPNG = game.customIconURL
+        let history = buildHistory
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try AppIconUpdater.replaceIcon(
+                    of: appURL,
+                    with: imageURL,
+                    persistPNGTo: persistedPNG
+                )
+                if let writtenPNG = result.persistedPNGURL {
+                    history.updateSavedIconPath(writtenPNG.path, titleID: titleID)
+                }
+                let refreshed = GameBundle.inspect(appURL: appURL)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.changingIconGameIDs.remove(game.id)
+                    self.iconRevisions[game.id, default: 0] &+= 1
+                    if let refreshed {
+                        if let idx = self.games.firstIndex(where: { $0.id == game.id }) {
+                            self.games[idx] = refreshed
+                        }
+                        if self.selectedGameForSheet?.id == game.id {
+                            self.selectedGameForSheet = refreshed
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.changingIconGameIDs.remove(game.id)
+                    self.iconChangeError = (game: game, message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     public func removePinnedApp(_ game: GameBundle) {
@@ -456,7 +512,10 @@ public final class AppState {
     // MARK: - Launching Games
 
     public func launchGame(_ game: GameBundle, showNativeLauncher: Bool = false) {
-        guard !runningGameIDs.contains(game.id), !isRebuilding(game), !trashingGameIDs.contains(game.id) else { return }
+        guard !runningGameIDs.contains(game.id),
+              !isRebuilding(game),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return }
         launchErrorMessage = nil
         let options = LaunchOptions(skipNativeLauncher: !showNativeLauncher)
         do {
@@ -645,7 +704,9 @@ public final class AppState {
     /// now, or after the builds already queued.
     @discardableResult
     public func rebuild(_ game: GameBundle) -> RebuildAttempt {
-        guard !runningGameIDs.contains(game.id), !trashingGameIDs.contains(game.id) else { return .running }
+        guard !runningGameIDs.contains(game.id),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return .running }
         guard let saved = buildHistory.load(titleID: game.titleID) else {
             return .noSavedBuild
         }
@@ -656,7 +717,8 @@ public final class AppState {
         let config = BuildHistory.rebuildConfig(
             from: saved,
             appURL: game.appURL,
-            fallbackKeysPath: effectiveKeysPath
+            fallbackKeysPath: effectiveKeysPath,
+            managedCustomIconURL: game.customIconURL
         )
         enqueue(QueuedBuild(
             title: game.name,
@@ -671,19 +733,27 @@ public final class AppState {
     /// Rebuilds `game` over its app in place using a newly chosen source folder or `.nup` file, remembering it on success.
     @discardableResult
     public func rebuild(_ game: GameBundle, withInputPath inputPath: String) -> Bool {
-        guard !runningGameIDs.contains(game.id), !trashingGameIDs.contains(game.id) else { return false }
+        guard !runningGameIDs.contains(game.id),
+              !trashingGameIDs.contains(game.id),
+              !changingIconGameIDs.contains(game.id) else { return false }
         let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        var remember = buildHistory.load(titleID: game.titleID) ?? BuildJobConfig()
+        let existingSaved = buildHistory.load(titleID: game.titleID)
+        var remember = existingSaved ?? BuildJobConfig()
+        if existingSaved == nil, FileManager.default.isReadableFile(atPath: game.customIconURL.path) {
+            remember.iconPath = game.customIconURL.path
+        }
         remember.inputPath = trimmed
         remember.platform = .macApp
         remember.outputPath = ""
         let config = BuildHistory.rebuildConfig(
             from: remember,
             appURL: game.appURL,
-            fallbackKeysPath: effectiveKeysPath
+            fallbackKeysPath: effectiveKeysPath,
+            managedCustomIconURL: game.customIconURL
         )
         remember.keysPath = config.keysPath
+        remember.iconPath = config.iconPath
         enqueue(QueuedBuild(
             title: game.name,
             config: config,

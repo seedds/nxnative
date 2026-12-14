@@ -2246,14 +2246,19 @@ def saber_sdc_blocks(d, label, combined):
         streams = [(12, second, third)]
     else:
         data = len(d) - third
-        if not 16 <= data <= len(d) or not 0 < first <= (data - 16) // 8 or field(d, '<I', 12, label)[0] != 1:
+        if not 16 <= data <= len(d) or not 0 < first <= (data - 16) // 8:
             red(f'{label}: invalid indexed shader cache header')
         streams, at, index_count, offset = [], 16, 0, data
         for i in range(first):
             size, entries = field(d, '<2I', at, label)
-            at += 8 + entries * 12
-            if at > data or not 0 < size <= len(d) - offset:
+            at += 8
+            if at + entries * 12 > data or not 0 < size <= len(d) - offset:
                 red(f'{label}: invalid shader cache block {i}')
+            # Equal hashes can carry different suffixes. Each index entry is
+            # hash, decoded size, suffix length, then that many bytes.
+            for _ in range(entries):
+                at += 12 + field(d, '<I', at + 8, label)[0]
+                if at > data: red(f'{label}: invalid shader cache block {i}')
             streams.append((offset, size, None))
             index_count += entries
             offset += size
@@ -2397,7 +2402,7 @@ def zip_shaders(path, rel, names, out):
             d = zip_member(z, nm, viper)
             label = f'/{rel}/{nm}'
             name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            if name == 'shadercachenx.sdc' or name.startswith('common_nx64_') and name.endswith('.sdc'):
+            if name == 'shadercachenx.sdc' or name.startswith(('common_nx64_', 'nx64_')) and name.endswith('.sdc'):
                 out.extend(saber_sdc_shaders(d, label, combined=name == 'shadercachenx.sdc'))
                 continue
             n = len(out)

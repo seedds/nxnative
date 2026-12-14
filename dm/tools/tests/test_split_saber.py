@@ -20,10 +20,11 @@ def record(stage, control_tail=b''):
     return struct.pack('<4Q', 0x20, len(control), len(code), 0x20 + len(control)) + control + code
 
 
-def indexed(bodies):
+def indexed(bodies, suffix=b''):
     chunks = [zlib.compress(body) for body in bodies]
-    header = struct.pack('<4I', len(chunks), len(chunks), sum(map(len, chunks)), 1)
-    index = b''.join(struct.pack('<5I', len(chunk), 1, 0, 0, 0) for chunk in chunks)
+    header = struct.pack('<4I', len(chunks), len(chunks), sum(map(len, chunks)), 28 if suffix else 1)
+    index = b''.join(struct.pack('<5I', len(chunk), 1, 0, len(body), len(suffix)) + suffix
+                     for chunk, body in zip(chunks, bodies))
     return header + index + b''.join(chunks)
 
 
@@ -55,7 +56,8 @@ class SaberShaders(unittest.TestCase):
         struct.pack_into('<I', code, 0x48, 1)  # Pixel input location 0.
         pixel = control, bytes(code)
         records = [
-            (r'[project]\prebuild\nx64\common_nx64_ui.sdc', indexed([record(fz.VS), record(pixel, bytes(24))])),
+            (r'[project]\prebuild\nx64\common_nx64_ui.sdc', indexed([record(fz.VS)])),
+            (r'[project]\prebuild\nx64\nx64_glt.sdc', indexed([record(pixel, bytes(24))])),
             (r'[project]\prebuild\shadercachenx.sdc', combined(b'index' + record(fz.VS))),
         ]
         with tempfile.TemporaryDirectory() as root:
@@ -71,6 +73,17 @@ class SaberShaders(unittest.TestCase):
                          [ss.skey(*stage) for stage in (fz.VS, pixel, fz.VS)])
         pixel_key = ss.skey(*pixel)
         self.assertEqual(ss.separable_pairs(ss.uniq_keys(found)), ({(ss.skey(*fz.VS), pixel_key)}, [pixel_key]))
+
+    def test_indexed_cache_skips_variable_hash_suffixes(self):
+        data = indexed([record(fz.VS), record(fz.PS)], suffix=bytes([1, 2, 5]))
+        stages = ss.saber_sdc_shaders(data, 'fixture.sdc', combined=False)
+        self.assertEqual([stage for _, stage, _, _ in stages], ['vs', 'ps'])
+
+    def test_indexed_cache_bounds_hash_suffix(self):
+        data = bytearray(indexed([record(fz.VS)]))
+        struct.pack_into('<I', data, 32, 1)
+        with self.assertRaisesRegex(SystemExit, 'invalid shader cache block 0'):
+            ss.saber_sdc_shaders(data, 'fixture.sdc', combined=False)
 
     def test_indexed_cache_bounds_each_block(self):
         data = bytearray(indexed([record(fz.VS)]))

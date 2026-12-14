@@ -258,3 +258,18 @@ Most commits have none, and commits from before this section have none either. A
 ## What a front end cannot see yet
 
 Session start and final outcomes have the `DM_EVENTS` JSON-lines interface above. Everything else while a game runs—periodic frame-rate and timing summaries, a controller that connects or goes away, shader/pipeline preparation progress (outside an embedded `front_progress_hook`), and red diagnostic lines—is still written only to the log as text meant for people; treat those log lines as diagnostics, not as a stable interface.
+
+### Person data a front end cannot pass yet
+
+The account and friends services take each user's name, the preselected user's picture, the users' IDs, the player's network service account and a friend list ([Rooms and online play](#rooms-and-online-play), [Local users and the account selector](#local-users-and-the-account-selector)). What follows has no input yet; each row says what it would take.
+
+| What | Today | Would need |
+|---|---|---|
+| Friends' pictures | the friends service's image calls are not taken over; a game shows no picture for a friend | a JPEG per friend (say `<account>.jpg` beside the `DM_ONLINE_FRIENDS` file, read at the call) and takeovers of those calls |
+| Friends' presence beyond online and in this room | the status only; a friend's presence fields (the game they play, a game's own presence data) stay empty | another column in the friend list and those fields of `nn::friends::Friend` filled |
+| Friend requests, sent and received | the request lists and counts are not taken over; the request applets are cut | a request list file like the friend list (account, nickname, direction) and takeovers of the list and count calls |
+| Blocked users | `GetBlockedUserList` answers an empty list | a list of blocked accounts the call reads |
+| Play history (the people met) | `AddPlayHistory` is accepted and dropped | a file the host appends to and the front end reads, and the history list calls answered from it |
+| Pictures of users other than the preselected one | `LoadProfileImage` gives them the plain picture | a picture per slot, as `DM_USER_UIDS` gives an ID per slot |
+| The other users' network service accounts | user N's is the player's account folded with N | an account per slot, as `DM_USER_UIDS` |
+| A name or picture changed while the game runs | `<DM_SAVE>.users` is read at the start (and again only when the game registers a user), `DM_ROOM_PICTURE` once, and `DM_ROOM_NICK` from the environment at each call, which only a front end in the same process can change, and not safely | a file the front end rewrites, read again at the next call, as the friend list is |

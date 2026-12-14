@@ -40,6 +40,22 @@ def _signed(n, bits):
     return n - (1 << bits) if n & (1 << (bits - 1)) else n
 
 
+def adrp_add_target(img, at):
+    """Decode `adrp xR, page; add xR, xR, #imm` at module offset `at`, or return None."""
+    w0, w1 = struct.unpack_from('<II', img, at)
+    if (w0 & 0x9f000000) != 0x90000000 or (w1 & 0xff800000) != 0x91000000:
+        return None
+    rd = w0 & 0x1f
+    if (w1 & 0x1f) != rd or ((w1 >> 5) & 0x1f) != rd:
+        return None
+    imm = ((w0 >> 5) & 0x7ffff) << 2 | ((w0 >> 29) & 3)
+    page = (at & ~0xfff) + (_signed(imm, 21) << 12)
+    off = (w1 >> 10) & 0xfff
+    if (w1 >> 22) & 1:
+        off <<= 12
+    return page + off
+
+
 def _relative(w):
     """(immediate-bit mask, signed byte displacement) for direct branches."""
     if w & 0x7c000000 == 0x14000000: return 0x03ffffff, _signed(w & 0x3ffffff, 26) * 4

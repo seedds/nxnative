@@ -904,6 +904,287 @@ class Registry(unittest.TestCase):
                 self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800):
+        import types
+        emitted, sites, puts = [], [], []
+        ctx = types.SimpleNamespace(
+            base=base, others=others, found=found,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+            address=lambda off, lo_off=None: slot,
+        )
+        rule['stub'](ctx)
+        for off, orig in sites:
+            want = bytes.fromhex(orig)
+            self.assertEqual(bytes(img[off:off + len(want)]), want)
+        return emitted, sites, puts
+
+    def test_pikmin4_sequence_fade_rate_locator(self):
+        import struct
+        from nso_asm import B, LDRX, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100B7C00933A000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(sites=(0x500,), *, with_player=True, with_time_fields=True):
+            out = self._make_fde_image({})
+            for s in sites:
+                ws = [NOP] * 25
+                if with_player:
+                    ws[0] = 0xf9401e69                               # ldr x9, [x19, #0x38]
+                    ws[1] = 0xb4000049                               # cbz x9, .+8
+                if with_time_fields:
+                    ws[4] = 0x91165128                               # add x8, x9, #0x594
+                    ws[5] = 0xbd447921                               # ldr s1, [x9, #0x478]
+                    ws[6] = 0x9111d128                               # add x8, x9, #0x474
+                ws[18:25] = [
+                    0x1e224c29, 0xb9400115, 0x90000008, 0xf9400908,
+                    0xbd47a901, 0x1e210800, 0x1e380016,
+                ]
+                struct.pack_into(f'<{len(ws)}I', out, s - 0x48, *ws)
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        self.assertFalse([line for line in logs if line.startswith('[RED]')], logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x500, {}))
+        emitted, _, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(emitted[2], LDRX(8, 19, 7))
+        self.assertEqual(emitted[-2], 0x1e210800)
+        self.assertEqual(emitted[-1], B(0x1800 + 4 * (len(emitted) - 1), 0x518))
+        self.assertEqual(puts, [(0x500, [B(0x500, 0x1800)], rule['name'])])
+
+        for label, bad_img in (
+            ('missing_player', make_img(with_player=False)),
+            ('missing_fields', make_img(with_time_fields=False)),
+            ('ambiguous', make_img(sites=(0x400, 0x800))),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def _adrp_add_insns(self, pc, target, reg):
+        page_delta = ((target & ~0xfff) - (pc & ~0xfff)) >> 12
+        w0 = 0x90000000 | ((page_delta & 3) << 29) | (((page_delta >> 2) & 0x7ffff) << 5) | reg
+        w1 = 0x91000000 | ((target & 0xfff) << 10) | (reg << 5) | reg
+        return w0, w1
+
+    def test_tetris_effect_eos_delegate_guard_locator(self):
+        import struct
+        from nso_asm import B, MOVX, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100DE501433A000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(sites=(0x440,), *, reg=22, eos=True, bad_epilogue=False):
+            out = self._make_fde_image({})
+            if eos:
+                s = 'RedpointEOS\0'.encode('utf-16-le')
+                out[0x2100:0x2100 + len(s)] = s
+            for base in sites:
+                ws = [NOP] * 32
+                ws[0], ws[1] = self._adrp_add_insns(base - 0x20, 0x2100, 1)
+                ws[8], ws[9] = 0xf9402d08, 0xd63f0100            # ldr x8, [x8, #0x58]; blr x8
+                ws[10] = 0xaa0003e0 | reg                        # mov x<reg>, x0
+                ws[11], ws[12], ws[13] = 0xaa1f03e0, 0x52800601, 0x2a1f03e2
+                ws[16] = 0xf9400008 | (reg << 5)
+                ws[17] = 0xf940bd08
+                ws[18] = 0xaa0003e0 | (reg << 16)
+                ws[19] = 0xd63f0100
+                ws[24] = 0xa9427bfd                              # ldp x29, x30, [sp, #0x20]
+                ws[25] = 0xb9000008 if bad_epilogue else 0x9100c3ff
+                ws[26] = 0xd65f03c0                              # ret
+                struct.pack_into(f'<{len(ws)}I', out, base - 0x20, *ws)
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['reg'], found['leave_delta']), (0x448, 22, 0x38))
+        emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(emitted, [0xb5000040, B(0x1804, 0x480), MOVX(22, 0), B(0x180c, 0x44c)])
+        self.assertEqual(puts[0][0], 0x448)
+
+        for label, bad_img in (
+            ('missing_string', make_img(eos=False)),
+            ('caller_saved_reg', make_img(reg=9)),
+            ('bad_epilogue', make_img(bad_epilogue=True)),
+            ('ambiguous', make_img(sites=(0x440, 0x840))),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_crossworlds_single_player_rate_locator(self):
+        import struct
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/01006E001823C000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def add_leaf(out, at, k=9, *, with_tbl_ref=True):
+            ws = [0x7100041f, 0x52800020 | k, 0x1a80c400 | (k << 16) | (k << 5), 0xd65f03c0]
+            struct.pack_into('<4I', out, at, *ws)
+            if with_tbl_ref:
+                struct.pack_into('<2I', out, at - 0x40, *self._adrp_add_insns(at - 0x40, 0x2200, 9))
+
+        def add_inline(out, at, k=11, d=12, mode2=14, g_reg=13, *, with_tail=True):
+            a0, a1 = self._adrp_add_insns(at + 12, 0x2400, g_reg)
+            ws = [
+                0x52800040 | mode2, 0x7100041f | (k << 5),
+                0x52800020 | k, 0x1a80c400 | (k << 16) | (k << 5) | d,
+                a0, a1,
+                0x39000400 | (g_reg << 5) | d,
+                0x39000000 | (g_reg << 5) | mode2,
+                (0x39000800 if with_tail else 0xd503201f) | ((g_reg << 5) | mode2 if with_tail else 0),
+            ]
+            struct.pack_into(f'<{len(ws)}I', out, at, *ws)
+
+        # Positive 1: standalone leaf (1.00 layout)
+        leaf_img = self._make_fde_image({})
+        leaf_img[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(leaf_img, 0x500, k=9)
+        matched = locate_stubs(leaf_img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['k'], found['d']), (0x504, 9, 0))
+        emitted, _, puts = self._run_stub_ctx(rule, base, others, found, leaf_img)
+        self.assertEqual(emitted, [])
+        self.assertEqual(puts, [(0x504, [0x52800089, 0x1a9fd520], m.single_player_rate)])
+
+        # Positive 2: inlined selector (1.41 layout) with shifted k/d/mode2/g_reg
+        inl_img = self._make_fde_image({})
+        inl_img[0x2200:0x22a0] = m._timing_table_sig
+        add_inline(inl_img, 0x700, k=11, d=12, mode2=14, g_reg=13)
+        matched = locate_stubs(inl_img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['k'], found['d']), (0x708, 11, 12))
+        _, _, puts = self._run_stub_ctx(rule, base, others, found, inl_img)
+        self.assertEqual(puts, [(0x708, [0x5280008b, 0x1a9fd56c], m.single_player_rate)])
+
+        bad_no_tbl = self._make_fde_image({})
+        add_leaf(bad_no_tbl, 0x500, with_tbl_ref=True)
+        bad_dup_tbl = self._make_fde_image({})
+        bad_dup_tbl[0x2200:0x22a0] = m._timing_table_sig
+        bad_dup_tbl[0x2300:0x23a0] = m._timing_table_sig
+        add_leaf(bad_dup_tbl, 0x500)
+        bad_no_ref = self._make_fde_image({})
+        bad_no_ref[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(bad_no_ref, 0x500, with_tbl_ref=False)
+        bad_tail = self._make_fde_image({})
+        bad_tail[0x2200:0x22a0] = m._timing_table_sig
+        add_inline(bad_tail, 0x700, with_tail=False)
+        bad_both = self._make_fde_image({})
+        bad_both[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(bad_both, 0x500)
+        add_inline(bad_both, 0x700)
+        for label, bad_img in (
+            ('missing_table', bad_no_tbl),
+            ('dup_table', bad_dup_tbl),
+            ('no_tbl_ref', bad_no_ref),
+            ('missing_tail_strb', bad_tail),
+            ('ambiguous_both', bad_both),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_grime2_order_first_run_loads_locator(self):
+        import struct
+        from nso_asm import ADRP, B, BL, STRX
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/010003402954C000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, in_fde=True, with_splash_read=True, with_accepted=True, extra_anchor=False):
+            s_reg, self_reg, boot_reg, obj_reg, load_reg, splash_off = 9, 19, 21, 23, 10, 0x50
+            preload_off = splash_off + 1
+            fn = [0xd503201f] * 36
+            fn[0] = 0xb9401000 | (self_reg << 5) | s_reg             # ldr w<s_reg>, [x19, #0x10]
+            fn[1] = 0x2a1f03e0
+            fn[2] = 0x7100081f | (s_reg << 5)                        # cmp w<s_reg>, #2
+            fn[3] = 0xf9401400 | (self_reg << 5) | boot_reg          # ldr x<boot_reg>, [x19, #0x28]
+            if with_splash_read:
+                fn[4] = 0x39400000 | (splash_off << 10) | (boot_reg << 5) | s_reg
+            fn[8] = 0x52800080 | s_reg                               # mov w<s_reg>, #4
+            fn[9] = B(0x400 + 36, 0x400 + 30 * 4)                    # b store_return
+            fn[10] = 0x7100141f | (s_reg << 5)                       # cmp w<s_reg>, #5
+            fn[11] = 0x54000041                                      # b.ne .+8
+            fn[14] = 0x39000000 | (preload_off << 10) | (obj_reg << 5) | 20  # strb w20, [x<obj>, #preload_off]
+            fn[16] = 0x90000000 | load_reg                           # adrp x<load_reg>, ...
+            fn[17] = 0xf9400000 | (load_reg << 5)                    # ldr x0, [x<load_reg>, #0]
+            fn[20:25] = [0x2a1f03e1, 0x2a1f03e2, 0x52800c83, 0x2a1f03e4, 0xaa1f03e5]
+            fn[30] = 0xb9001000 | (self_reg << 5) | s_reg            # store_return: str w<s>, [x19, #0x10]
+            fn[31] = 0x52800020                                      # mov w0, #1
+            fn[32] = 0xd65f03c0
+
+            splash = [0xd503201f] * 12
+            if with_accepted:
+                splash[2] = 0xaa1f03e0
+                splash[3] = BL(0x800 + 12, 0x200)                    # get_Accepted at 0x200
+                splash[4] = 0x36000080                               # tbz w0, #0, ...
+                splash[6] = 0x39000000 | (splash_off << 10) | (obj_reg << 5) | 20
+            fns = {0x200: [0xd65f03c0], 0x800: splash}
+            if in_fde:
+                fns[0x400] = fn
+            out = self._make_fde_image(fns)
+            if not in_fde:
+                struct.pack_into(f'<{len(fn)}I', out, 0x400, *fn)
+            if extra_anchor:
+                struct.pack_into('<5I', out, 0xc00, *fn[20:25])
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        _, base, others, found = matched[0]
+        self.assertEqual(base, 0x400)
+        self.assertEqual(
+            (found['load_delta'], found['resume_delta'], found['store_delta'], found['get_accepted']),
+            (0x40, 0x28, 0x78, 0x200),
+        )
+        self.assertEqual((found['state_reg'], found['boot_reg'], found['obj_reg'], found['splash_off']), (9, 21, 23, 0x50))
+        emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img, slot=0x2800)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(emitted[1], BL(0x1804, 0x200))
+        self.assertEqual(emitted[3], 0x394142e9)                       # ldrb w9, [x23, #0x50]
+        self.assertEqual(emitted[5], STRX(31, 19, 3))
+        self.assertEqual(emitted[7], B(0x181c, 0x478))
+        self.assertEqual(emitted[8], ADRP(10, 0x1820, 0x2800))
+        self.assertEqual(puts[0][0], 0x440)
+        self.assertEqual(puts[1][0], 0x428)
+
+        for label, bad_img in (
+            ('outside_fde', make_img(in_fde=False)),
+            ('missing_splash_read', make_img(with_splash_read=False)),
+            ('missing_accepted', make_img(with_accepted=False)),
+            ('ambiguous_anchor', make_img(extra_anchor=True)),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_sdk_wide_rules_change_what_their_names_say(self):
         # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
         # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.

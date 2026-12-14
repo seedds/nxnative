@@ -763,7 +763,7 @@ def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, comput
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
     configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
-    js = work / 'bases.mtl4-json'; write_script(js, configuration)
+    js = work / 'bases.mtl4-json'
     key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
     del configuration
     dst, kf = work / f'{arch}.mtl4a', work / f'key.{arch}'
@@ -971,7 +971,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
 # as it takes a render one; pso_offline.py's own plan leaves the mesh pairs out, as they have no base). The pair archive above holds neither, so a device built every listed one
 # itself at its first start's prepare step, and kept it in its own archive, which it refuses after an OS update (iPhone 17, iOS 27.2.1: 121 files "not usable"). A base with a vertex
 # layout depends on the descriptor pso_desc makes from a row's pipeline key and the shader's reflection, which only the host knows, so the host exports them without compiling any
-# pipeline (nvn_mtl.m mtl_pso_prebuild_tool with DM_PSO_PREBUILD=export): it writes prewarm_export.json (the descriptors in manifest order with each pipeline's arch_key and library
+# pipeline (nvn_mtl.m mtl_pso_prebuild_tool with DM_PSO_PREBUILD=export): it writes prewarm_export.json (the descriptors grouped by shader pair with each pipeline's arch_key and library
 # SHA-256 digests) and prewarm.tsv in seconds. pso_offline.py then splits those descriptors into sequential batches of --batch-size, caches each batch by content hash (descriptor JSON,
 # referenced library SHA-256s, arch, platform, os_min, toolchain), compiles only missing or changed batches with metal-tt (for both macOS and iOS), and writes an exact DMPSOIX2 .keys
 # index of only the pipelines that compiled beside each <arch>-prewarm-<NN>.mtl4a. A host rebuild that does not change descriptors re-exports in seconds and compiles 0 batches;
@@ -1157,10 +1157,34 @@ def compile_script(config, dst, work, arch, platform, osmin, batch_size):
     return bad
 
 
-def write_keys_file(path, keys, complete):
-    """Write a host archive index (<file>.keys: DMPSOIX2, complete and count as uint32, then uint64 keys) atomically"""
-    path = Path(path); part = path.with_name(path.name + '.partial')
-    data = b'DMPSOIX2' + struct.pack('<II', 1 if complete else 0, len(keys)) + b''.join(struct.pack('<Q', k) for k in keys)
+def prewarm_positions(entries):
+    """The Metal script groups descriptors by kind. A cached omission keeps its position within that kind even when the host interleaves kinds differently."""
+    counts = {}
+    for e in entries:
+        kind = e['kind']; i = counts.get(kind, 0); counts[kind] = i + 1
+        yield i, e
+
+
+def prewarm_omissions(path):
+    """An older nonempty .failed file only names kinds. Recompile that batch once to learn exactly which descriptors were omitted."""
+    if not path.is_file(): return None
+    rows = []
+    for line in path.read_text().splitlines():
+        fields = line.split('\t', 2)
+        if len(fields) != 3 or not fields[0].isdigit(): return None
+        rows.append((int(fields[0]), fields[1], fields[2]))
+    return rows
+
+
+def update_prewarm_keys(path, entries):
+    """Host lookup keys can change independently of the Metal script. Keep an unchanged index in place for the app packers."""
+    keys = [key for e in entries if (key := int(e.get('key') or '0', 16))]
+    if not keys:
+        path.unlink(missing_ok=True)
+        return
+    data = b'DMPSOIX2' + struct.pack(f'<II{len(keys)}Q', len(keys) == len(entries), len(keys), *keys)
+    if path.is_file() and path.read_bytes() == data: return
+    part = path.with_name(path.name + '.partial')
     part.write_bytes(data); os.replace(part, path)
 
 
@@ -1194,18 +1218,45 @@ def prewarm_batch_key(config, arch, platform, osmin, toolchain):
     canon = dict(config, libraries=[{'label': lib['label'].upper(), 'path': lib['label'].upper() + '.metallib'} for lib in config['libraries']])
     inputs = {'format': 1, 'config': canon, 'arch': arch, 'platform': platform, 'os_min': osmin, 'toolchain': toolchain}
     h = hashlib.sha256(b'prewarm-batch-1')
-    for chunk in json.JSONEncoder(sort_keys=True, separators=(',', ':')).iterencode(inputs): h.update(chunk.encode())
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'))
+    if sum(map(len, config['pipeline_descriptors'].values())) <= BATCH:
+        h.update(encoder.encode(inputs).encode())
+    else:   # --batch-size 0 can put a whole game in one script
+        for chunk in encoder.iterencode(inputs): h.update(chunk.encode())
     return h.hexdigest()
 
 
-def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch, platform, osmin, lib_dir):
-    """Compile one bounded prewarm batch with metal-tt (isolating any pipeline metal-tt refuses) and write its archive, exact .keys index of only the compiled pipelines, and .failed list"""
+def prewarm_batches(entries, size, out, archs, pw):
+    """Keep intact full batches. The host groups rows by shader pair, so even an append can insert a pipeline near the start.
+    The work folder keeps the indexes even after a failed export or a build without prewarm clears the published files. Only prewarm_batch_key authorizes reuse."""
+    pending = {int(e['key'], 16): e for e in entries if e.get('key')}
+    if len(pending) != len(entries) or size > len(entries):
+        return [entries[i:i + size] for i in range(0, len(entries), size)]
+    batches = []
+    header = b'DMPSOIX2' + struct.pack('<II', 1, size)
+    # Also take the published indexes of builds from before the work folder kept them in batch order.
+    for arch in archs:
+        for folder, pattern in ((pw / arch, 'batch-*.keys'), (out, f'{arch}-prewarm-*.keys')):
+            if len(pending) < size: break
+            for path in sorted(folder.glob(pattern), key=lambda p: (len(p.name), p.name)):
+                try: data = path.read_bytes()
+                except OSError: continue
+                if len(data) != 16 + 8 * size or not data.startswith(header): continue
+                keys = struct.unpack_from(f'<{size}Q', data, 16)
+                if len(set(keys)) == size and all(k in pending for k in keys):
+                    batches.append([pending.pop(k) for k in keys])
+    tail = list(pending.values())
+    return batches + [tail[i:i + size] for i in range(0, len(tail), size)]
+
+
+def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib_dir):
+    """Compile one bounded prewarm batch with metal-tt (isolating any pipeline metal-tt refuses) and return its omissions"""
     work = Path(work); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
     try:
         js_in = work / 'batch.mtl4-json'; write_script(js_in, config)
         script_libraries([js_in], lib_dir, work / 'libraries')
         resolved = json.loads(js_in.read_text())
-        items = [(i, e['kind'], e['desc']) for i, e in enumerate(entries)]
+        items = [(i, e['kind'], e['desc']) for i, e in prewarm_positions(entries)]
         js_run, part = work / 'run.mtl4-json', work / f'{arch}.mtl4a'
         def run(sub):
             pd = {}
@@ -1227,15 +1278,8 @@ def compile_prewarm_batch(config, entries, dst, keys_dst, failed_dst, work, arch
                 merge_pieces=lambda ps: pack_pieces(ps, part, work, arch, platform),
             )
         except IsolateFailed as e: raise PrewarmFailed(str(e)[-2000:]) from e
-        bad_idx = {i for (i, _, _), _ in bad}
-        kept_keys = [int(e['key'], 16) if e.get('key') else 0 for i, e in enumerate(entries) if i not in bad_idx]
-        complete = bool(kept_keys) and all(k != 0 for k in kept_keys)
-        non_zero = [k for k in kept_keys if k != 0]
         publish(part, dst)
-        if non_zero: write_keys_file(keys_dst, non_zero, complete)
-        else: Path(keys_dst).unlink(missing_ok=True)
-        Path(failed_dst).write_text(''.join(f'{k}\t{compiler_line(why)}\n' for (_, k, _), why in bad))
-        return [(k, d, why) for (_, k, d), why in bad]
+        return [(i, kind, compiler_line(why)) for (i, kind, _), why in bad]
     except (LookupError, OSError, ValueError) as e:
         raise PrewarmFailed(str(e)) from e
     finally:
@@ -1254,7 +1298,7 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
     lfns_by_label = {fn['label']: fn for fn in fds.get('library_function_descriptors', [])}
     sfns_by_label = {fn['label']: fn for fn in fds.get('specialized_function_descriptors', [])}
     size = batch_size or len(entries)
-    batches = [entries[i:i + size] for i in range(0, len(entries), size)]
+    batches = prewarm_batches(entries, size, out, archs, pw)
     batch_cfgs = [prewarm_batch_script(libs_by_label, lfns_by_label, sfns_by_label, b) for b in batches]
     total = len(batches)
     files, failed, publish = {}, [], {}
@@ -1264,29 +1308,39 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
         for bi, (batch, cfg) in enumerate(zip(batches, batch_cfgs), 1):
             bkey = prewarm_batch_key(cfg, arch, platform, osmin, toolchain)
             stem = bkey[:24]; used_stems.add(stem)
-            cache, ckeys, cfailed, ckf = arch_dir / f'{stem}.mtl4a', arch_dir / f'{stem}.keys', arch_dir / f'{stem}.failed', arch_dir / f'{stem}.key'
+            cache, cfailed, ckf = arch_dir / f'{stem}.mtl4a', arch_dir / f'{stem}.failed', arch_dir / f'{stem}.key'
+            omitted = None
             if cache.is_file() and cache.stat().st_size and ckf.is_file() and ckf.read_text().strip() == bkey:
+                omitted = prewarm_omissions(cfailed)
+            if omitted is not None:
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: ready (reused)', flush=True)
             else:
-                ckf.unlink(missing_ok=True); cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
+                ckf.unlink(missing_ok=True); cache.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: {len(batch)} pipelines, compiling ...', flush=True); t0 = time.time()
                 try:
                     bwork = (scratch.sub(f'prewarm-{arch}-{stem}', space_needed(len(batch))) if scratch else None) or (arch_dir / f'{stem}.work')
-                    bad = compile_prewarm_batch(cfg, batch, cache, ckeys, cfailed, bwork, arch, platform, osmin, lib_dir)
+                    omitted = compile_prewarm_batch(cfg, batch, cache, bwork, arch, platform, osmin, lib_dir)
                 except PrewarmFailed as e:
-                    cache.unlink(missing_ok=True); ckeys.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
+                    cache.unlink(missing_ok=True); cfailed.unlink(missing_ok=True)
                     if platform != 'macos' or len(archs) == 1: raise
                     print(f'[RED] pso_offline: prewarm: {arch}: batch {bi}/{total} failed ({e}); that GPU builds those pipelines on its first start', flush=True)
                     arch_ok = False; break
+                cfailed.write_text(''.join(f'{i}\t{kind}\t{why}\n' for i, kind, why in omitted))
                 ckf.write_text(bkey + '\n')
                 print(f'pso_offline: prewarm: {arch}: batch {bi}/{total}: ready (compiled, {cache.stat().st_size / 2**20:.0f} MB in {time.time() - t0:.0f} s'
-                      + (f', {len(bad)} left out' if bad else '') + ')', flush=True)
-            omitted = cfailed.read_text().splitlines() if cfailed.is_file() else []
+                      + (f', {len(omitted)} left out' if omitted else '') + ')', flush=True)
+            # Two groups may share a Metal binary but have different host keys.
+            ckeys = arch_dir / f'batch-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)
+            update_prewarm_keys(ckeys, batch)
+            if omitted:   # retain the full group for the next build, publish only what this GPU compiled
+                skipped = {(i, kind) for i, kind, _ in omitted}
+                ckeys = arch_dir / f'kept-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)
+                update_prewarm_keys(ckeys, [e for i, e in prewarm_positions(batch) if (i, e['kind']) not in skipped])
             name = f'{arch}-prewarm-{bi - 1:02d}'
             arch_publish[f'{name}.mtl4a'] = cache
             if ckeys.is_file(): arch_publish[f'{name}.keys'] = ckeys
             arch_files.append(out / f'{name}.mtl4a')
-            arch_failed += [(arch, f'prewarm-{bi - 1:02d}', *row.split('\t', 1)) for row in omitted]
+            arch_failed += [(arch, f'prewarm-{bi - 1:02d}', kind, why) for _, kind, why in omitted]
         if arch_ok:
             publish.update(arch_publish); files[arch] = arch_files; failed += arch_failed
             for p in arch_dir.iterdir():

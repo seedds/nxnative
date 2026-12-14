@@ -7,7 +7,7 @@
 // Async-signal-safety: init pre-opens the descriptor and pre-formats the escaped metadata suffix once;
 // start and all end paths format into a fixed stack buffer using integer arithmetic and emit via write(2).
 #include "session_events.h"
-#include "dm.h"
+#include "session_end.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <errno.h>

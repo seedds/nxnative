@@ -372,13 +372,7 @@ void dm_host_shutdown(const char *why);   // Graceful exit (hle_lifecycle.c): st
 // (its threads suspended for good, its timers, observers, devices and sockets stopped, its signal actions put back, guest memory given back) and done(arg) runs on the calling thread,
 // which then stays parked. On a failure or past its deadline the process exits with 0 as a quit does. dm_dormant: from the quiesce on, every callback into this image returns at once
 void dm_host_end(const char *why, void (*done)(void *), void *arg);
-int dm_dormant(void);
-// A subsystem that started a thread, timer, dispatch source, observer, device or socket registers how it stops for good: DM_END_WAKE before the guest threads are paused, to make
-// a blocking host call they wait in return (a socket shut down, a lookup cancelled), DM_END_STOP after they are and before the image's threads are suspended, DM_END_RELEASE after
-// that, to give back what it holds, DM_END_UNMAP last, for memory that Metal buffers or textures may stand on until RELEASE let them go (pages under a live no-copy buffer stay
-// charged past munmap). Each runs once, on the end's thread, in reverse order of registration
-enum { DM_END_WAKE, DM_END_STOP, DM_END_RELEASE, DM_END_UNMAP };
-void dm_end_on(int stage, const char *what, void (*fn)(void));
+#include "session_end.h"   // dm_dormant, DM_END_* and dm_end_on
 struct sigaction;
 int dm_sigaction_keep(int sig, const struct sigaction *sa);   // sigaction, keeping the action it replaces for the end to put back
 int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK (hle_dormant.c): a SIGTERM ends the session as dm_game_end does, watches the dormant process, then exits

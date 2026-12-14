@@ -35,6 +35,13 @@ The game may also write into an NVN object directly, without an NVN call, throug
 - **Found on:** [LEGO Star Wars: The Skywalker Saga, issue #723](https://github.com/seedds/nxnative/issues/723), 1.10.0, SDK 12.3.6, main build `ec593a5f9552100a9fe95c4ca9e34873` (reporter's trace). This is a general object ABI correction; no game profile is needed.
 - **Check:** `t_nvn.c` initializes a buffer through the public API, retargets it repeatedly with raw byte writes, and checks address, size, mapping, pool and offset queries, builder independence and neighbouring-object guards. It also retargets a CPU-inaccessible buffer. Validation uses synthetic memory only; the reported game's rendering has not been retested.
 
+### A command memory callback that records through the buffer it is filling
+
+- **Symptom:** the game freezes, then crashes with `CRASH sig=10` at the host stack's end (`dm_bigstack_enter_n`). The backtrace repeats `cmd_alloc` → `h_nvnCommandBufferFenceSync` → the game's memory callback. `DM_NVN_CBLOG=1` shows `command memory callback #N … need 16` over and over. Once that is stopped, `FATAL NVN command memory: … host-lent segments reached 1024 MB` follows within a few hundred frames.
+- **Cause:** the SDK 0 game's callback (on an out-of-command-memory event) calls `nvnCommandBufferFenceSync` on the same command buffer to guard the chunk it is retiring, before it adds new memory. A console keeps room for such a record. `cmd_alloc` had none and called the callback again, without end. Even with that stopped, each nested fence record took a 256 KB host segment with no guest range, which no block of the game ever reclaims (about five a frame).
+- **Fix:** `cmd_t.in_cb` is set while the game's callback runs; `cmd_alloc` and `ctl_put` then go straight to a host segment instead of calling it again, and `cmd_alloc` makes that segment 4 KB (`HOSTSEG_SMALL`). `hostseg_take` frees a busy segment that has no guest range after 300 frames.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/01008D1001512000/README.md) (SDK 0), at the "Press A" menu and on the first button press in play.
+
 ### Games hash a sampler's bytes from 8 on
 
 A game may tell NVN objects apart by their bytes, without an NVN call. A host record stored in place must then keep all of its state in the bytes the game reads, and the same state must give the same bytes.

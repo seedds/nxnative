@@ -445,6 +445,97 @@ int main(void) { @autoreleasepool {
         mtl_drain(); munmap(p0m, SEG); munmap(p1m, SEG);
     }
 
+    // 7. Decoupled g_vbuf_gen (no g_pool_gen/gmem_map churn on NVNbuffer init/finalize or non-last texture finalize) and 4 MiB cell-indexed vrange_tab
+    {
+        uint8_t *p0m = pages(SEG), *p1m = pages(SEG);
+        pool_t p0, p1, virt;
+        pool_init_sz(&p0, p0m, SEG, PHYS);
+        pool_init_sz(&p1, p1m, SEG, PHYS);
+        pool_init_sz(&virt, NULL, 64 * MB, VIRT_GPU);
+        uint64_t va = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
+        CHECK("map seg0..1 for vbuf_gen/vtex_del test", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG));
+        // Build gmem_map once so both segments are admitted (gmem_skip == 0)
+        id<MTLBuffer> gm0 = gmem_map();
+        uint64_t pgen0 = atomic_load(&g_pool_gen);
+
+        // NVNbuffer init/finalize on already-admitted segments must NOT bump g_pool_gen or rebuild gmem_map
+        NVNbuffer b_small, b_span;
+        buf_builder_t bb_s = {.pool = &virt, .off = 0, .size = 64 * 1024};
+        buf_builder_t bb_m = {.pool = &virt, .off = 2 * MB, .size = 4 * MB};
+        CHECK("init small NVNbuffer on admitted seg0", h_nvnBufferInitialize(&b_small, (const NVNbufferBuilder *)&bb_s));
+        CHECK("small NVNbuffer init keeps g_pool_gen and gmem_map unchanged", atomic_load(&g_pool_gen) == pgen0 && gmem_map() == gm0);
+
+        // Cache an MTL_LEN_UNKNOWN lookup in t_pc bounded by b_small (stays in seg0)
+        void *ub = NULL; uint64_t uo = 0, ug = 0, ulen = 0;
+        CHECK("MTL_LEN_UNKNOWN inside b_small stays in seg0", mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "vbuf-gen-1") && ulen == SEG && count_span_entries() == 0);
+        // Finalize b_small: g_pool_gen stays unchanged, but g_vbuf_gen invalidates MTL_LEN_UNKNOWN in t_pc
+        h_nvnBufferFinalize(&b_small);
+        CHECK("NVNbuffer finalize keeps g_pool_gen and gmem_map unchanged", atomic_load(&g_pool_gen) == pgen0 && gmem_map() == gm0);
+        CHECK("pc_get misses MTL_LEN_UNKNOWN after b_small finalize", pc_get(va + 0x1000, MTL_LEN_UNKNOWN) == NULL);
+        // Explicit-size lookup still hits t_pc cleanly even after g_vbuf_gen bumped
+        CHECK("pc_get still hits explicit-size lookup after g_vbuf_gen bump", pc_get(va + 0x1000, 0x1000) != NULL);
+        // Re-running MTL_LEN_UNKNOWN now sees the full 2-segment contiguous span (no live b_small)
+        CHECK("MTL_LEN_UNKNOWN after b_small finalize expands to full 2-segment REACH_SPAN", mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "vbuf-gen-2") && ulen == 2 * SEG && uo == 0x1000 && count_span_entries() == 1);
+
+        // Adding b_span on already-admitted segments also leaves g_pool_gen unchanged while invalidating MTL_LEN_UNKNOWN
+        uint64_t pgen1 = atomic_load(&g_pool_gen);
+        id<MTLBuffer> gm1 = gmem_map();
+        CHECK("init cross-segment NVNbuffer on admitted seg0..1", h_nvnBufferInitialize(&b_span, (const NVNbufferBuilder *)&bb_m));
+        CHECK("cross-segment NVNbuffer init keeps g_pool_gen and gmem_map unchanged", atomic_load(&g_pool_gen) == pgen1 && gmem_map() == gm1);
+        h_nvnBufferFinalize(&b_span);
+        CHECK("cross-segment NVNbuffer finalize keeps g_pool_gen unchanged", atomic_load(&g_pool_gen) == pgen1);
+
+        // Two textures in the same skipped 4 MiB segment: finalizing the first must NOT clear gmem_skip or bump g_pool_gen; finalizing the second MUST
+        NVNtextureBuilder tb; NVNtexture tx0, tx1;
+        uint8_t *p2m = pages(SEG); pool_t p2; pool_init_sz(&p2, p2m, SEG, PHYS);
+        CHECK("map seg2 for multi-texture skip test", map_req1(&virt, &p2, 2 * SEG, 0, SEG));
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
+        CHECK("init tx0 in seg2", h_nvnTextureInitialize(&tx0, &tb));
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG + 2 * MB);
+        CHECK("init tx1 in seg2", h_nvnTextureInitialize(&tx1, &tb));
+        CHECK("seg2 excluded from gmem_map with two live textures", !in_table(va + 2 * SEG + 4096));
+        uint64_t pgen_tex = atomic_load(&g_pool_gen);
+        id<MTLBuffer> gm_tex = gmem_map();
+        h_nvnTextureFinalize(&tx0);
+        pthread_mutex_lock(&g_mu);
+        int i2 = pool_peek(va + 2 * SEG);
+        CHECK("finalizing non-last texture keeps seg2 gmem_skip and g_pool_gen unchanged", i2 >= 0 && g_pools[i2].gmem_skip && atomic_load(&g_pool_gen) == pgen_tex && gmem_map() == gm_tex);
+        pthread_mutex_unlock(&g_mu);
+        h_nvnTextureFinalize(&tx1);
+        CHECK("finalizing last texture clears seg2 gmem_skip and bumps g_pool_gen", atomic_load(&g_pool_gen) != pgen_tex && in_table(va + 2 * SEG + 4096));
+
+        // Direct unit checks on 4 MiB cell-indexed vrange_tab (single-cell, multi-cell, large > 256 MiB, update, find_max, drop_range, drop_pool)
+        vrange_tab vt = {.map = {.klen = 8}, .cells = {.klen = 8}};
+        const void *pa = (const void *)0x1001, *pb = (const void *)0x1002;
+        uintptr_t base = 0x100000000ull;
+        CHECK("vrange_put single/multi/large",
+              vrange_put(&vt, 1, pa, base + 0x1000, base + 0x20000) &&
+              vrange_put(&vt, 2, pa, base + 0x1000, base + 6 * MB) &&
+              vrange_put(&vt, 3, pb, base + 10 * MB, base + 12 * MB) &&
+              vrange_put(&vt, 4, pb, base + 16 * MB, base + 300 * MB));   // > 64 cells -> large
+        uintptr_t flo = 0, fhi = 0;
+        CHECK("vrange_find_max picks widest overlapping cell entry", vrange_find_max(&vt, base + 0x5000, &flo, &fhi) && flo == base + 0x1000 && fhi == base + 6 * MB);
+        CHECK("vrange_find_max finds large (>256 MiB) entry", vrange_find_max(&vt, base + 200 * MB, &flo, &fhi) && flo == base + 16 * MB && fhi == base + 300 * MB);
+        CHECK("vrange_overlaps exact inside cell and across large", vrange_overlaps(&vt, base + 5 * MB, base + 7 * MB) && !vrange_overlaps(&vt, base + 6 * MB, base + 10 * MB) && vrange_overlaps(&vt, base + 299 * MB, base + 301 * MB));
+        // Update key 2 to shrink inside cell 0
+        CHECK("vrange_put update re-indexes cells", vrange_put(&vt, 2, pa, base + 0x1000, base + 0x30000) && !vrange_overlaps(&vt, base + 4 * MB, base + 6 * MB));
+        // drop_range spanning cell 2..3 and touching large entry 4
+        CHECK("vrange_drop_range drops overlapping cell and large entries", vrange_drop_range(&vt, base + 11 * MB, base + 20 * MB) && !vrange_overlaps(&vt, base + 10 * MB, base + 12 * MB) && !vrange_overlaps(&vt, base + 200 * MB, base + 201 * MB) && vt.large_n == 0);
+        // drop_pool removes remaining pa entries and leaves zero cells behind
+        CHECK("vrange_drop_pool empties table and frees all cells", vrange_drop_pool(&vt, pa) && vt.n == 0 && vt.cells.n == 0 && vt.large_n == 0);
+        free(vt.ent); free(vt.large); nvn_hm_clear(&vt.map, NULL); nvn_hm_clear(&vt.cells, NULL);
+
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
+        mtl_drain(); munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG);
+    }
+
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

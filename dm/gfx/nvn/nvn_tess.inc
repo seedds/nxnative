@@ -204,6 +204,7 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "            gc_info[0] = 0u; gc_info[1] = 0u; gc_info[2] = p.binst; gc_info[3] = 0u;\n"
 "            draw_args[0] = 0u; draw_args[1] = 0u; draw_args[2] = 0u; draw_args[3] = p.binst;\n"
 "            atomic_fetch_add_explicit(&st[37], 1u, memory_order_relaxed);\n"
+"            atomic_fetch_max_explicit(&st[38], span, memory_order_relaxed);\n"
 "        }\n"
 "    }\n"
 "    if (!ok) return;\n"
@@ -297,9 +298,10 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     }
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     lc_land(); rp_flush(); rp_end(); ubd_land();
-    if (ggs) geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
     // compute [lo, hi] and build the control-point index list on the GPU instead whenever the index buffer and vertex streams bind directly.
+    // Unbounded vertex streams (e.g. 32-bit indices with SSBO vertex pulling) clamp to TESS_GPU_BUDGET inside geo_big_take's reusable 64 MiB
+    // private scratch block; dm_tess_idx validates the real GPU span and trips st[37] to fall back to CPU reads if a draw ever exceeds it.
     int gpu_idx = 0; uint64_t igpu = 0, span = 0; uint32_t lo = UINT32_MAX, hi = 0;
     if (di && !drained && geo_index_wait(di->ibuf, (uint64_t)ncp * (1u << di->itype))) {
         int size = 1 << di->itype; uint64_t bytes = (uint64_t)ncp * size;
@@ -324,13 +326,17 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
                 if (vcnt < cap_slots) cap_slots = vcnt;
             }
         }
+        static const uint64_t TESS_GPU_BUDGET = 60ull << 20;   // fits inside geo_big_take's single 64 MiB private block
         uint64_t per_slot = (uint64_t)ni * GEO_CAPTURE_WORDS * 4;
-        uint64_t budget_slots = per_slot ? (64ull << 20) / per_slot : 0;
-        if (ok && cap_slots > 0 && cap_slots <= budget_slots && cap_slots <= UINT32_MAX && !((const volatile uint32_t *)g_tess_stats.contents)[37]) {
-            gpu_idx = 1; span = cap_slots;
-            static int logged; if (!logged++) MLOG("tessellation GPU-indexed setup: ncp=%u ni=%u itype=%d cap_slots=%llu (%.1f MB)", ncp, ni, di->itype, (unsigned long long)cap_slots, (cap_slots * per_slot) / 1048576.0);
+        uint64_t budget_slots = per_slot ? TESS_GPU_BUDGET / per_slot : 0;
+        const volatile uint32_t *tst = (const volatile uint32_t *)g_tess_stats.contents;
+        if (ok && cap_slots > 0 && budget_slots > 0 && !tst[37]) {
+            uint64_t clamped = MIN(cap_slots, budget_slots);
+            if (clamped > UINT32_MAX) clamped = UINT32_MAX;
+            gpu_idx = 1; span = clamped;
+            static int logged; if (!logged++) MLOG("tessellation GPU-indexed setup: ncp=%u ni=%u itype=%d cap_slots=%llu%s (%.1f MB)", ncp, ni, di->itype, (unsigned long long)span, cap_slots > span ? " (clamped)" : "", (span * per_slot) / 1048576.0);
         } else if (ok) {
-            static int logged_skip; if (!logged_skip++) MLOG("tessellation GPU-indexed setup skipped: ncp=%u ni=%u itype=%d cap_slots=%llu budget=%llu over=%u", ncp, ni, di->itype, (unsigned long long)cap_slots, (unsigned long long)budget_slots, ((const volatile uint32_t *)g_tess_stats.contents)[37]);
+            static int logged_skip; if (!logged_skip++) MLOG("tessellation GPU-indexed setup skipped: ncp=%u ni=%u itype=%d cap_slots=%llu budget=%llu over=%u max_span=%u", ncp, ni, di->itype, (unsigned long long)cap_slots, (unsigned long long)budget_slots, tst[37], tst[38]);
         }
     }
     uint32_t *cpi = NULL;
@@ -353,9 +359,10 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
     uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
     if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || !K || K > 32) { free(cpi); tess_refuse(pr, dw, di, "too large"); return; }
+    if (ggs || gpu_idx) geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry / GPU-indexed tess draws are done
     id<MTLBuffer> b_cap, b_idx, b_out, b_par, b_ka;
-    size_t o_cap = arena_alloc(512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
-    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
+    size_t o_cap = arena_alloc(gpu_idx ? 512 : 512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
+    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = gpu_idx ? geo_big_take(cap_bytes) : (g_cap + 512), g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
     if (!gpu_idx) {
         uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);   // instance i's control point = its own record block (the capture writes (instance - base) * span + vertex - first)
         for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
@@ -366,7 +373,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
     memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
     geo_job gj; if (ggs && !geo_prep_gpu(pr, ds, ggs, greader, lcap * 2, binst, &gj)) { tess_refuse(pr, dw, di, "geometry shader after the domain: its job"); return; }
-    nvn_geo_capture gc = {g_cap + 512, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
+    nvn_geo_capture gc = {g_cap_buf, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
     for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;
     memcpy((uint8_t *)b_cap.contents + o_cap, &gc, sizeof gc);
     uint64_t g_cap_args = 0;
@@ -380,7 +387,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         enc_c_pso(ie, g_tess_ipso);
         enc_c_args(ie, igpu, 0); enc_c_args(ie, g_idx, 1); enc_c_args(ie, g_cap + 16, 2);
         enc_c_args(ie, g_cap_args, 3); enc_c_args(ie, b_ip.gpuAddress + o_ip, 4); enc_c_args(ie, g_tess_stats.gpuAddress, 5);
-        NSUInteger tn = MIN((NSUInteger)256, g_tess_ipso.maxTotalThreadsPerThreadgroup);
+        NSUInteger tn = 256; while (tn > g_tess_ipso.maxTotalThreadsPerThreadgroup) tn >>= 1;
         enc_c_dispatch(ie, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
     }
     // 1. control points through the vertex shader's capture entry
@@ -406,7 +413,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     // the shared compute / copy encoder, as dispatch(): a texture upload or upgrade encode_args needs lands in this same open encoder
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
     enc_c_pso(ce, hs->geo_pso); args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
-    enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap + 512, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
+    enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap_buf, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
     [ce setThreadgroupMemoryLength:((NSUInteger)ps * hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
     enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(threads, 1, 1));
     // 3. the expansion kernel: per patch its factors -> entries in the list, the count into the draw's indirect arguments

@@ -32,7 +32,7 @@ static float rndf(void) { return (float)(rnd() % 1000000) / 1000000.0f; }
 #define PICK(a) ((a)[rnd() % (sizeof(a) / sizeof((a)[0]))])
 
 static id<MTLDevice> g_dev; static id<MTLCommandQueue> g_q;
-static id<MTLComputePipelineState> g_tris, g_cull, g_expand, g_geo;
+static id<MTLComputePipelineState> g_tris, g_cull, g_expand, g_geo, g_idx;
 static int g_fail;
 static void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void fail(const char *fmt, ...) {
@@ -435,6 +435,66 @@ static void part_e(void) {
     printf("E. dm_tess_geo: %d cases, %d wrong (primitive count, group count, both dispatches; neighbouring job words untouched)\n", n, bad);
 }
 
+// ---- F: dm_tess_idx, GPU-side indexed control-point setup (including 32-bit clamped cap_slots and overflow fallback) ----
+static void part_f(void) {
+    struct { uint32_t ncp, ni, itype, binst, cap_slots; int32_t base_vertex; } par;
+    int bad = 0, cases = 0;
+
+    // 1. 32-bit indices (itype=2) with clamped cap_slots (109226, matching 60 MiB / 576 B) and non-zero lo
+    {
+        uint32_t idx[53];
+        for (uint32_t i = 0; i < 53; i++) idx[i] = 4000u + (i * 17u) % 500u;
+        uint32_t lo = 0xffffffffu, hi = 0;
+        for (uint32_t i = 0; i < 53; i++) { if (idx[i] < lo) lo = idx[i]; if (idx[i] > hi) hi = idx[i]; }
+        uint32_t span = hi - lo + 1u;
+        par = (typeof(par)){53, 1, 2, 7, 109226, -100};
+        uint32_t cpi_init[53]; for (int i = 0; i < 53; i++) cpi_init[i] = 0xDEADBEEF;
+        uint32_t gc[4] = {0}, da[4] = {0}, st[64] = {0};
+        id<MTLBuffer> bib = buf(idx, sizeof idx), bcpi = buf(cpi_init, sizeof cpi_init), bgc = buf(gc, 16), bda = buf(da, 16), bp = buf(&par, sizeof par), bst = buf(st, sizeof st);
+        run1(g_idx, @[bib, bcpi, bgc, bda, bp, bst], NULL, 0, NULL, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), 1);
+        const uint32_t *G = bgc.contents, *D = bda.contents, *C = bcpi.contents, *S = bst.contents;
+        int ok = G[0] == (uint32_t)(lo - 100) && G[1] == span && G[2] == 7 && G[3] == 1 &&
+                 D[0] == span && D[1] == 1 && D[2] == (uint32_t)(lo - 100) && D[3] == 7 && S[37] == 0 && S[38] == 0;
+        for (uint32_t i = 0; ok && i < 53; i++) if (C[i] != idx[i] - lo) ok = 0;
+        if (!ok) { bad++; fail("dm_tess_idx 32-bit clamped case failed: G=%u,%u,%u,%u D=%u,%u,%u,%u over=%u max=%u", G[0], G[1], G[2], G[3], D[0], D[1], D[2], D[3], S[37], S[38]); }
+        cases++;
+    }
+    // 2. 16-bit indices (itype=1), multi-instance (ni=3), positive base_vertex
+    {
+        uint16_t idx[12] = {100, 105, 102, 110, 100, 103, 109, 104, 101, 106, 107, 108};
+        uint32_t lo = 100, span = 11;
+        par = (typeof(par)){12, 3, 1, 2, 65536, 50};
+        uint32_t cpi_init[36]; for (int i = 0; i < 36; i++) cpi_init[i] = 0xDEADBEEF;
+        uint32_t gc[4] = {0}, da[4] = {0}, st[64] = {0};
+        id<MTLBuffer> bib = buf(idx, sizeof idx), bcpi = buf(cpi_init, sizeof cpi_init), bgc = buf(gc, 16), bda = buf(da, 16), bp = buf(&par, sizeof par), bst = buf(st, sizeof st);
+        run1(g_idx, @[bib, bcpi, bgc, bda, bp, bst], NULL, 0, NULL, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), 1);
+        const uint32_t *G = bgc.contents, *D = bda.contents, *C = bcpi.contents, *S = bst.contents;
+        int ok = G[0] == 150 && G[1] == span && G[2] == 2 && G[3] == 3 &&
+                 D[0] == span && D[1] == 3 && D[2] == 150 && D[3] == 2 && S[37] == 0;
+        for (uint32_t inst = 0; ok && inst < 3; inst++)
+            for (uint32_t c = 0; ok && c < 12; c++)
+                if (C[inst * 12 + c] != inst * span + (idx[c] - lo)) ok = 0;
+        if (!ok) { bad++; fail("dm_tess_idx 16-bit multi-instance case failed"); }
+        cases++;
+    }
+    // 3. 32-bit overflow (span > cap_slots): zeroes draw_args/gc_info, trips st[37], records span in st[38], leaves cpi_out untouched
+    {
+        uint32_t idx[4] = {10, 200010, 50, 100};   // span = 200001 > cap_slots (109226)
+        par = (typeof(par)){4, 1, 2, 5, 109226, 0};
+        uint32_t cpi_init[4] = {0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF};
+        uint32_t gc[4] = {9, 9, 9, 9}, da[4] = {9, 9, 9, 9}, st[64] = {0};
+        id<MTLBuffer> bib = buf(idx, sizeof idx), bcpi = buf(cpi_init, sizeof cpi_init), bgc = buf(gc, 16), bda = buf(da, 16), bp = buf(&par, sizeof par), bst = buf(st, sizeof st);
+        run1(g_idx, @[bib, bcpi, bgc, bda, bp, bst], NULL, 0, NULL, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), 1);
+        const uint32_t *G = bgc.contents, *D = bda.contents, *C = bcpi.contents, *S = bst.contents;
+        int ok = G[0] == 0 && G[1] == 0 && G[2] == 5 && G[3] == 0 &&
+                 D[0] == 0 && D[1] == 0 && D[2] == 0 && D[3] == 5 &&
+                 S[37] == 1 && S[38] == 200001 && C[0] == 0xDEADBEEF && C[3] == 0xDEADBEEF;
+        if (!ok) { bad++; fail("dm_tess_idx overflow case failed: G=%u,%u,%u,%u D=%u,%u,%u,%u over=%u max=%u", G[0], G[1], G[2], G[3], D[0], D[1], D[2], D[3], S[37], S[38]); }
+        cases++;
+    }
+    printf("F. dm_tess_idx: %d cases, %d wrong (32-bit clamped, 16-bit multi-instance, overflow fallback + max_span)\n", cases, bad);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: t_tess <tess_test.metal> [seed]\n"); return 2; }
@@ -444,14 +504,14 @@ int main(int argc, char **argv) {
         if (!src) { fprintf(stderr, "t_tess: cannot read %s\n", argv[1]); return 2; }
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&e];
         if (!lib) { fprintf(stderr, "t_tess: %s\n", e.localizedDescription.UTF8String); return 1; }
-        id<MTLComputePipelineState> __strong *ps[4] = {&g_tris, &g_cull, &g_expand, &g_geo}; const char *names[4] = {"t_tris", "t_cull", "dm_tess_expand", "dm_tess_geo"};
-        for (int i = 0; i < 4; i++) {
+        id<MTLComputePipelineState> __strong *ps[5] = {&g_tris, &g_cull, &g_expand, &g_geo, &g_idx}; const char *names[5] = {"t_tris", "t_cull", "dm_tess_expand", "dm_tess_geo", "dm_tess_idx"};
+        for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:@(names[i])];
             if (!f) { fprintf(stderr, "t_tess: %s is not in the fixture\n", names[i]); return 1; }
             *ps[i] = [g_dev newComputePipelineStateWithFunction:f error:&e];
             if (!*ps[i]) { fprintf(stderr, "t_tess: %s: %s\n", names[i], e.localizedDescription.UTF8String); return 1; }
         }
-        part_a(); part_b(); part_c(); part_d(); part_e();
+        part_a(); part_b(); part_c(); part_d(); part_e(); part_f();
         if (g_fail) printf("%d FAILURES\n", g_fail); else printf("ALL PASSED\n");
         return g_fail ? 1 : 0;
     }

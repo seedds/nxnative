@@ -55,14 +55,45 @@ static NSString *rtp_metadata_sha(uint64_t address, size_t length) {
     return @(text);
 }
 
-static NvRayLibrary *rtp_library(void) {
-    static NvRayLibrary *cached;
+static int rtp_lib_name_ok(id value) {
+    if (![value isKindOfClass:NSString.class]) return 0;
+    NSString *s = value;
+    if (![s hasPrefix:@"rt_library"] || ![s hasSuffix:@"_b"] || s.length < 12 || s.length >= 24) return 0;
+    const char *p = s.UTF8String;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_')) return 0;
+    }
+    return 1;
+}
+static int rtp_library_name(NSString *moduleKey, NSString **outName) {
     shmap_load();
-    NvShader *shader = shader_get(@"rt_library_b", NVN_RT_RESOURCE_STAGE);
-    if (!shader) { rtp_error("the universal rt_library_b library did not load"); return nil; }
+    NSData *data = g_msl_dir ? msl_data([NSString stringWithFormat:@"%@/rt_library_b_index.json", g_msl_dir]) : nil;
+    if (!data) { *outName = @"rt_library_b"; return 1; }
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    uint32_t version = 0;
+    if (![j isKindOfClass:NSDictionary.class] || !rtp_u32(j[@"version"], &version) || version != 1)
+        return rtp_error("rt_library_b_index.json is invalid or unsupported");
+    if (![j[@"chain"] isEqual:@DMSH_CHAIN])
+        return rtp_error("rt_library_b_index.json has translation chain version %s, but this host expects %s",
+                         [[j[@"chain"] description] UTF8String], DMSH_CHAIN);
+    NSDictionary *libs = j[@"libraries"];
+    if (![libs isKindOfClass:NSDictionary.class]) return rtp_error("rt_library_b_index.json has no libraries map");
+    id value = libs[moduleKey];
+    if (!value) return rtp_error("module key %s is absent from rt_library_b_index.json", moduleKey.UTF8String);
+    if (!rtp_lib_name_ok(value)) return rtp_error("rt_library_b_index.json names an invalid library for module %s", moduleKey.UTF8String);
+    *outName = value; return 1;
+}
+
+static NvRayLibrary *rtp_library(NSString *name) {
+    static NSMutableDictionary<NSString *, NvRayLibrary *> *cachedByName;
+    shmap_load();
+    NvShader *shader = shader_get(name, NVN_RT_RESOURCE_STAGE);
+    if (!shader) { rtp_error("the RT library %s did not load", name.UTF8String); return nil; }
+    NvRayLibrary *cached = cachedByName[name];
     if (cached && cached->shader == shader) return cached;
     NSDictionary *rt = shader->rtMetadata;
-    if (![rt isKindOfClass:NSDictionary.class]) { rtp_error("rt_library_b has no runtime catalog"); return nil; }
+    if (![rt isKindOfClass:NSDictionary.class]) { rtp_error("%s has no runtime catalog", name.UTF8String); return nil; }
     uint32_t version, imageBase, memberBase;
     NvRayLibrary *o = [NvRayLibrary new]; o->shader = shader;
     if (!rtp_u32(rt[@"version"], &version) || version != 1 ||
@@ -75,17 +106,17 @@ static NvRayLibrary *rtp_library(void) {
         (o->coreOffset & 63) || o->coreOffset > 0x10000 - DMSH_RT_CORE_BYTES ||
         (o->descriptorOffset & 15) || o->descriptorOffset > 0x10000 - DMSH_RT_DESCRIPTOR_BYTES ||
         (o->coreOffset < o->descriptorOffset + DMSH_RT_DESCRIPTOR_BYTES && o->descriptorOffset < o->coreOffset + DMSH_RT_CORE_BYTES)) {
-        rtp_error("rt_library_b runtime extents/layout are invalid"); return nil;
+        rtp_error("%s runtime extents/layout are invalid", name.UTF8String); return nil;
     }
     NSDictionary *catalog = rt[@"catalog"], *entries = rt[@"module_entries"], *asSlots = rt[@"module_as_slots"];
-    if (![catalog isKindOfClass:NSDictionary.class]) { rtp_error("rt_library_b has no module catalog"); return nil; }
+    if (![catalog isKindOfClass:NSDictionary.class]) { rtp_error("%s has no module catalog", name.UTF8String); return nil; }
     NSArray *catalogModules = catalog[@"modules"];
     uint32_t catalogVersion;
     if (![catalog isKindOfClass:NSDictionary.class] || !rtp_u32(catalog[@"version"], &catalogVersion) || catalogVersion != 1 ||
         ![catalogModules isKindOfClass:NSArray.class] || !catalogModules.count ||
         ![entries isKindOfClass:NSDictionary.class] || ![asSlots isKindOfClass:NSDictionary.class] ||
         entries.count != catalogModules.count || asSlots.count != catalogModules.count) {
-        rtp_error("rt_library_b module catalog or AS dependencies are missing/inconsistent"); return nil;
+        rtp_error("%s module catalog or AS dependencies are missing/inconsistent", name.UTF8String); return nil;
     }
     NSMutableDictionary *byKey = [NSMutableDictionary dictionary]; NSMutableDictionary<NSNumber *, NSDictionary *> *byId = [NSMutableDictionary dictionary];
     uint32_t maxId = 0;
@@ -137,12 +168,14 @@ static NvRayLibrary *rtp_library(void) {
     }
     o->moduleEntries = [entries copy]; o->moduleAsSlots = [asSlots copy]; o->catalogByKey = [byKey copy];
     NSError *error = nil; o->pipeline = cps_new(shader->fn, &error);
-    if (!o->pipeline) { rtp_error("rt_library_b pipeline failed: %s", error.localizedDescription.UTF8String); return nil; }
+    if (!o->pipeline) { rtp_error("%s pipeline failed: %s", name.UTF8String, error.localizedDescription.UTF8String); return nil; }
     o->bank0 = [g_dev newBufferWithLength:0x10000 options:MTLResourceStorageModeShared];
     if (!o->bank0) { rtp_error("could not allocate the readonly RT bank0"); return nil; }
     memset(o->bank0.contents, 0, o->bank0.length);
     uint32_t softwareK = o->localBias + o->localBytes; memcpy((uint8_t *)o->bank0.contents + 0x28, &softwareK, sizeof softwareK);
-    res_add(o->bank0); cached = o; return o;
+    res_add(o->bank0);
+    if (!cachedByName) cachedByName = [NSMutableDictionary dictionary];
+    cachedByName[name] = o; return o;
 }
 
 static NSMutableDictionary<NSNumber *, NvRayProgram *> *g_rtp_recipes;
@@ -166,9 +199,9 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
     if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
-    NvRayLibrary *library = rtp_library(); if (!library) return 0;
+    NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
-    NSMutableData *membership = [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+    NSMutableData *membership = nil;
     for (int i = 0; i < count; i++) {
         NVNshaderData input; uint8_t header[0x68];
         if (!rtp_read((uint64_t)(uintptr_t)modules + (size_t)i * sizeof input, &input, sizeof input) ||
@@ -186,17 +219,23 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         NVNshaderData snapshot = {(uint64_t)(uintptr_t)code.bytes, header}; uint8_t digest[8];
         if (!nvn_shader_key(&snapshot, digest)) return rtp_error("module %d has no standard shader key", i);
         char text[17]; for (unsigned j = 0; j < 8; j++) snprintf(text + 2 * j, 3, "%02x", digest[j]); NSString *key = @(text);
+        if (!library) {
+            if (!rtp_library_name(key, &libraryName)) return 0;
+            library = rtp_library(libraryName); if (!library) return 0;
+            membership = [NSMutableData dataWithLength:(library->parameterWords - DMSH_RT_MEMBERSHIP) * sizeof(uint32_t)];
+        }
         NSDictionary *catalog = library->catalogByKey[key];
         if ((uintptr_t)input.control > UINT64_MAX - metaOffset) return rtp_error("module %d metadata address overflows", i);
         NSString *metadataSha = catalog ? rtp_metadata_sha((uintptr_t)input.control + metaOffset, metaBytes) : nil;
         if (!catalog || [catalog[@"length"] unsignedIntValue] != codeBytes || ![catalog[@"metadata_sha256"] isEqual:metadataSha])
-            return rtp_error("module %d key %s or metadata is absent/different in rt_library_b", i, text);
+            return rtp_error("module %d key %s or metadata is absent/different in %s", i, text, libraryName.UTF8String);
         NSArray *entries = library->moduleEntries[key];
         uint32_t *mask = membership.mutableBytes;
         for (NSDictionary *entry in entries) { unsigned logical = [entry[@"id"] unsignedIntValue]; mask[logical / 32] |= 1u << (logical & 31); }
         [asSlots addObjectsFromArray:library->moduleAsSlots[key]];
         [snapshots addObject:@{@"key":key, @"entries":entries, @"metadata_sha256":metadataSha}];
     }
+    if (!library) return 0;
     if (asSlots.count != 1) return rtp_error("program requires %lu AS slots; the current kernel supports exactly one", (unsigned long)asSlots.count);
     NvRayProgram *rt = [NvRayProgram new]; rt->library = library; rt->membership = [membership copy]; rt->modules = [snapshots copy];
     rt->asSlot = asSlots.anyObject.intValue;

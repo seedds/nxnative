@@ -20,13 +20,22 @@ static id<MTLDevice> g_dev;
 @interface NvProg : NSObject { @public NvRayProgram *raytracing; } @end
 @implementation NvProg @end
 static NvShader *test_shader;
+static NSMutableDictionary<NSString *, NvShader *> *shaders_by_name;
+static NSMutableDictionary<NSString *, NSNumber *> *shader_loads;
+static NSString *g_msl_dir;
+static NSMutableDictionary<NSString *, NSData *> *msl_files;
 static NSMutableDictionary<NSNumber *, NvProg *> *serials;
 static uint64_t next_serial;
 static unsigned publications, resident_buffers, pipeline_calls;
 static void shmap_load(void) {}
+static NSData *msl_data(NSString *path) { return msl_files[path]; }
 static NvShader *shader_get(NSString *key, int stage) {
-    CHECK([key isEqual:@"rt_library_b"] && stage == NVN_RT_RESOURCE_STAGE);
-    return missing_shader ? nil : test_shader;
+    CHECK(stage == NVN_RT_RESOURCE_STAGE);
+    shader_loads[key] = @([shader_loads[key] unsignedIntValue] + 1);
+    if (missing_shader) return nil;
+    if (shaders_by_name[key]) return shaders_by_name[key];
+    CHECK([key isEqual:@"rt_library_b"]);
+    return test_shader;
 }
 static id<MTLComputePipelineState> cps_new(id<MTLFunction> fn, NSError **error) {
     pipeline_calls++; if (pipeline_failure) return nil;
@@ -37,6 +46,7 @@ uint64_t nvn_new_serial(void) { return ++next_serial; }
 static void serial_put(uint64_t serial, NvProg *object) { CHECK(serial != 0 && object != nil); publications++; serials[@(serial)] = object; }
 static NvProg *serial_get(uint64_t serial) { return serials[@(serial)]; }
 static int mtl_addr_known(uint64_t a, uint64_t n) { (void)a; (void)n; return 1; }
+#define DMSH_CHAIN "synthetic-catalog"
 #define DM_GAME_SHADER_KEY_SKIP_LEN 0
 #define DM_GAME_SHADER_KEY_SKIP_OFF 0
 /* PRODUCTION_SHADER_KEY */
@@ -134,12 +144,58 @@ static void success_and_handles(void) {
     CHECK(restored!=nil && restored->raytracing!=nil && restored->raytracing->tag==p.serial && restored->raytracing->asSlot==3 &&
           restored->raytracing->modules.count==3 && [restored->raytracing->membership isEqual:rt->membership] && serial_get(p.serial)==restored);
 }
+static void multi_build_index_and_isolation(void) {
+    load_inputs();
+    NSDictionary *multi = fixture[@"multi"];
+    NSString *libA = multi[@"lib_a"], *libB = multi[@"lib_b"], *indexPath = [g_msl_dir stringByAppendingPathComponent:multi[@"index_name"]];
+    NvShader *shA = [NvShader new]; shA->fn = fixture_function; shA->rtMetadata = multi[@"rt_a"];
+    NvShader *shB = [NvShader new]; shB->fn = fixture_function; shB->rtMetadata = multi[@"rt_b"];
+    shaders_by_name[libA] = shA; shaders_by_name[libB] = shB;
+    NVNshaderData inputsB[2];
+    NSMutableArray<NSMutableData *> *ctlB = [NSMutableArray array], *codeB = [NSMutableArray array];
+    for (unsigned i = 0; i < 2; i++) {
+        [ctlB addObject:[[NSMutableData alloc] initWithContentsOfFile:[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"multi_b%u.ctl", i]]]];
+        [codeB addObject:[[NSMutableData alloc] initWithContentsOfFile:[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"multi_b%u.code", i]]]];
+        inputsB[i] = (NVNshaderData){(uintptr_t)codeB[i].bytes, ctlB[i].bytes};
+    }
+    msl_files[indexPath] = [NSJSONSerialization dataWithJSONObject:multi[@"index"] options:0 error:nil];
+    [shader_loads removeAllObjects];
+    // Program A loads only build A; build B stays unloaded.
+    prog_t pa = fresh(); CHECK(mtl_rt_program_set(&pa, 3, inputs, 1, 0, 0));
+    CHECK([shader_loads[libA] unsignedIntValue] == 1 && [shader_loads[libB] unsignedIntValue] == 0);
+    // Mixing a module from build A and a module from build B in one program fails.
+    NVNshaderData mixed[2] = {inputs[0], inputsB[0]};
+    unchanged_failure(mixed, 2, 1, 0, 0);
+    // Program B lazily loads build B; both programs keep distinct libraries and valid handles.
+    prog_t pb = fresh(); CHECK(mtl_rt_program_set(&pb, 2, inputsB, 1, 0, 0));
+    CHECK([shader_loads[libB] unsignedIntValue] == 1);
+    NvRayProgram *rtA = serial_get(pa.serial)->raytracing, *rtB = serial_get(pb.serial)->raytracing;
+    CHECK(rtA->library != rtB->library && rtA->library->shader == shA && rtB->library->shader == shB);
+    uint32_t token[8] = {0}; int32_t first[3] = {0, -1, -1}; mtl_rt_group_handle(&pb, first, token);
+    NSDictionary *primaryB = multi[@"primary_b"][0];
+    CHECK(token[0] == ([primaryB[@"kind"] unsignedIntValue] << 16 | [primaryB[@"id"] unsignedIntValue]) &&
+          token[2] == (uint32_t)pb.serial && token[3] == (uint32_t)(pb.serial >> 32));
+    // Invalid index payloads fail cleanly.
+    NSArray *badIndexes = @[
+        @{@"version": @2, @"chain": @DMSH_CHAIN, @"libraries": multi[@"index"][@"libraries"]},
+        @{@"version": @1, @"chain": @"wrong-chain", @"libraries": multi[@"index"][@"libraries"]},
+        @{@"version": @1, @"chain": @DMSH_CHAIN, @"libraries": @{}},
+        @{@"version": @1, @"chain": @DMSH_CHAIN, @"libraries": @{fixture[@"module_keys"][0]: @"../rt_library_b"}},
+    ];
+    for (NSDictionary *bad in badIndexes) {
+        msl_files[indexPath] = [NSJSONSerialization dataWithJSONObject:bad options:0 error:nil];
+        unchanged_failure(inputs, 3, 1, 0, 0);
+    }
+    [msl_files removeObjectForKey:indexPath];
+}
 int main(int argc,char **argv) { @autoreleasepool {
     if(argc!=2)return 2;directory=@(argv[1]);g_dev=MTLCreateSystemDefaultDevice();if(!g_dev)return 77;
     NSError *error=nil;id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void main0(uint tid [[thread_position_in_grid]]) {(void)tid;}" options:nil error:&error];
     fixture_function=[lib newFunctionWithName:@"main0"];if(!fixture_function){fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);return 2;}
     fixture=[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:@"fixture.json"]] options:0 error:nil];
-    base_metadata=fixture[@"rt"];serials=[NSMutableDictionary dictionary];load_inputs();load_catalog(base_metadata);
-    invalid_inputs();invalid_catalogs();success_and_handles();CHECK(resident_buffers>0 && pipeline_calls>0);
+    base_metadata=fixture[@"rt"];serials=[NSMutableDictionary dictionary];shaders_by_name=[NSMutableDictionary dictionary];
+    shader_loads=[NSMutableDictionary dictionary];msl_files=[NSMutableDictionary dictionary];g_msl_dir=@"/synthetic/msl";
+    load_inputs();load_catalog(base_metadata);
+    invalid_inputs();invalid_catalogs();success_and_handles();multi_build_index_and_isolation();CHECK(resident_buffers>0 && pipeline_calls>0);
     printf("RT program catalog: %d checks, %d failures\n",checks,failures);return failures!=0;
 } }

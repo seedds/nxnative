@@ -279,7 +279,7 @@ def cache_outputs(key, digest, cached=False):
         directory = stage_dir(label)
         if not directory: continue
         # fin(), paired vertex padding and the profile tables also need these on an iOS-only cache hit.
-        required = [key + '_b.json'] + ([key + '_b.metal'] if label == 'mac' or key == dmsh_rt_compile.KEY else [])
+        required = [key + '_b.json'] + ([key + '_b.metal'] if label == 'mac' or dmsh_rt_compile.is_rt_key(key) else [])
         if label in TARGETS: required.append(key + '_b.metallib')
         have = STORE.names(f'{root}/{label}/') if cached else set()
         names = required + [key + s + ext for s in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv', '_bl0', '_bl1', '_bl3') for ext in ('.metallib', '.json', '.metal')
@@ -1105,10 +1105,10 @@ BATCH = 4 * NJ   # shaders translated and finished together: the next batch is t
 # The stamp goes too, and a full build writes it at the end; a partial build keeps it only while it names the profile's current inputs.
 # A full build also removes the image (as the NSP script does before it): a stopped build leaves no library, rather than one with old shaders for those it had not reached. A partial build
 # builds on the image (OLD_IMAGE), less the outputs of the keys it builds, which publish_library leaves out
-OUT_KEY = re.compile(r'([0-9a-f]{16}|rt_library)_b')
+OUT_KEY = re.compile(r'([0-9a-f]{16}|rt_library(?:_[0-9a-f]{10})?)_b')
 STAMP_BEFORE = {label: shader_lib.read_stamp(label_dir(label)).get('inputs') for label in ('mac', 'ios') if label_dir(label)}
 def owned_output(label, key):
-    if key != dmsh_rt_compile.KEY: return key in want
+    if not dmsh_rt_compile.is_rt_key(key): return key in want
     # Keep an unrequested RT catalog only when a full build stamped this target for these inputs.
     return BUILD_RT or not RT_KEYS or STAMP_BEFORE[label] != INPUTS
 OLD_IMAGE = {}
@@ -1195,16 +1195,43 @@ def rec_of(key):
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
 def plan_rt():
-    """Plan the universal RT library; an unsupported RT subset skips only it in a full build."""
-    if not BUILD_RT: return None, None
+    """Plan one RT library per RTCore fingerprint; unsupported groups skip only themselves in a full build."""
+    if not BUILD_RT: return [], []
     try: records = [dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)]
     except ValueError as e: sys.exit(f'[RED] RT library inputs: {e}')
-    try: return dmsh_rt_build.make_job(records), None
+    try: groups, unparsed = dmsh_rt_build.group_records(records)
     except ValueError as e:
         if want: sys.exit(f'[RED] RT library inputs: {e}')
         print(f'[RED] RT library skipped: {e}', flush=True)
-        return None, str(e)
-RT_PLAN, RT_SKIP = plan_rt()
+        return [], [(dmsh_rt_compile.KEY, str(e))]
+    want_int = {int(k, 16) for k in want & RT_KEYS}
+    plans, skips = [], []
+    if unparsed:
+        if want_int:
+            for mod_key, err in unparsed:
+                if mod_key in want_int: sys.exit(f'[RED] RT library inputs: {err}')
+        elif not groups:
+            print(f'[RED] RT library skipped: {unparsed[0][1]}', flush=True)
+            return [], [(dmsh_rt_compile.KEY, unparsed[0][1])]
+        else:
+            for mod_key, err in unparsed:
+                print(f'[RED] RT module {mod_key:016x} skipped: {err}', flush=True)
+                skips.append((f'{dmsh_rt_compile.KEY}:{mod_key:016x}', err))
+    multi = len(groups) > 1 or bool(unparsed)
+    seen_keys = set()
+    for fp, group in groups.items():
+        if want_int and not any(r['key'] in want_int for r in group): continue
+        key = dmsh_rt_compile.library_key(fp) if multi else dmsh_rt_compile.KEY
+        if key in seen_keys: sys.exit(f'[RED] RT library inputs: duplicate library key {key}')
+        seen_keys.add(key)
+        try: plans.append((key, dmsh_rt_build.make_job(group)))
+        except ValueError as e:
+            if want: sys.exit(f'[RED] RT library inputs: {e}')
+            label = f' {key}' if multi else ''
+            print(f'[RED] RT library{label} skipped: {e}', flush=True)
+            skips.append((key, str(e)))
+    return plans, skips
+RT_PLANS, RT_SKIPS = plan_rt()
 for key in keys: digests[key] = shader_key(key, *rec_of(key))
 def plain_digest(k):   # a paired pixel shader's key, also when it is not built this time
     if k in digests: return digests[k]
@@ -1340,10 +1367,10 @@ except cf.process.BrokenProcessPool:
     sys.exit(f'[RED] a shader build worker process stopped (killed, or out of memory) with {len(keys) - len(res)} of {len(keys)} shaders unfinished; run the build again, '
              f'with fewer workers (DMSH_PROCS) if memory ran out, or with DMSH_PROCS=0 (threads) if it stops again: what it finished is in the cache')
 if px: px.shutdown()
-def rt_finish(plan):
-    """One cache/staging product across all RT modules; no variation grouping."""
-    key = dmsh_rt_compile.KEY
-    digests[key] = dmsh_rt_compile.cache_digest(plan, TOOL_FP, CODE_FP, PROFILE_ROWS)
+def rt_finish(plan, key=None):
+    """One cache/staging product per RTCore build; no variation grouping."""
+    key = dmsh_rt_compile.KEY if key is None else key
+    digests[key] = dmsh_rt_compile.cache_digest(plan, TOOL_FP, CODE_FP, PROFILE_ROWS, key=key)
     rule_fps[key] = 'universal-rt-v1'
     hit, _ = cache_lookup(key, digests[key], rule_fps[key], CODE_FP)
     if hit and restore_cache(key, digests[key]):
@@ -1355,7 +1382,7 @@ def rt_finish(plan):
             refl = dmsh_rt_compile.build_library(plan, work=w, outputs={'mac': stage_dir('mac'), **({'ios': stage_dir('ios')} if IOSOUT else {})},
                 targets=TARGETS, xlate=XLATE, cross=SPIRV_CROSS, chain=CHAIN,
                 debug=os.environ.get('XLATE_DEBUG', '1') != '0', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
-                compile_metal=MTL.compile, with_compiler=MTL.with_compiler)
+                compile_metal=MTL.compile, with_compiler=MTL.with_compiler, key=key)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             digests.pop(key, None)
             return key, 'RT failed', str(e), None
@@ -1363,25 +1390,35 @@ def rt_finish(plan):
     commit(key)
     return key, 'ok', '', refl
 def finish_rt_step():
-    if RT_SKIP is not None:
-        res.append((dmsh_rt_compile.KEY, 'RT failed', RT_SKIP, None))
+    for key, err in RT_SKIPS:
+        res.append((key, 'RT failed', err, None))
+    if not RT_PLANS:
         return
-    if not RT_PLAN:
-        return
-    progress('compiling RT library', 0, 1, force=True)
-    result = rt_finish(RT_PLAN); res.append(result)
-    if result[1] != 'ok':
-        if want:
-            # Ordinary completed shaders remain in CAS. Never publish a partial
-            # build whose explicitly requested RT product failed.
-            atomic_json(os.path.join(out, '_b_build.json'), [{'key': r[0], 'st': r[1], 'err': r[2]} for r in res])
-            shutil.rmtree(w, ignore_errors=True)
-            if PROGRESS:
-                try: os.unlink(PROGRESS)
-                except FileNotFoundError: pass
-            sys.exit('[RED] ' + result[2])
-        print(f'[RED] RT library skipped: {result[2]}', flush=True)
-    progress('compiling RT library', 1, 1, force=True)
+    built = []
+    progress('compiling RT library', 0, len(RT_PLANS), force=True)
+    for i, (key, plan) in enumerate(RT_PLANS, 1):
+        result = rt_finish(plan, key=key); res.append(result)
+        if result[1] != 'ok':
+            if want:
+                # Ordinary completed shaders remain in CAS. Never publish a partial
+                # build whose explicitly requested RT product failed.
+                atomic_json(os.path.join(out, '_b_build.json'), [{'key': r[0], 'st': r[1], 'err': r[2]} for r in res])
+                shutil.rmtree(w, ignore_errors=True)
+                if PROGRESS:
+                    try: os.unlink(PROGRESS)
+                    except FileNotFoundError: pass
+                sys.exit('[RED] ' + result[2])
+            label = f' {key}' if key != dmsh_rt_compile.KEY else ''
+            print(f'[RED] RT library{label} skipped: {result[2]}', flush=True)
+        else:
+            built.append((key, plan))
+        progress('compiling RT library', i, len(RT_PLANS), force=True)
+    if built and any(key != dmsh_rt_compile.KEY for key, _ in built):
+        index = dmsh_rt_compile.index_document(built, CHAIN)
+        for label in ('mac', 'ios'):
+            sd = stage_dir(label)
+            if sd: atomic_json(os.path.join(sd, dmsh_rt_compile.INDEX), index)
+        commit(names=[dmsh_rt_compile.INDEX])
 finish_rt_step()
 # Passthrough geometry as mesh shaders (dmsh_mesh.py): <vertex key>_<geometry key>_m3 for each pair dmsh_chain.mesh_pairs names (the split's geo_pairs.tsv, every vertex / geometry
 # pair of a shader variation; the pipeline record's G rows, the pairs the game drew with no mesh library; and the profile's geo_mesh.tsv) whose vertex library and lean kernel exist (a

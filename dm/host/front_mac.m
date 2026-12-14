@@ -693,7 +693,7 @@ static int g_mouse_down;   // touch owner in DmGameView: 0 = none, 1 = left mous
 // Nothing the controllers pressed stays pressed (focus lost, minimized, modal dialog, or the Home quit prompt open)
 static void touch_publish(void);
 static void pads_release(void) {
-    if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
+    if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); touch_publish(); return; }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
     for (hid_pad *d = g_hidpads; d; d = d->next) { int p = pad_slot_of(&g_slots, d); if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
     for (gip_pad *d = g_gippads; d; d = d->next) { int p = pad_slot_of(&g_slots, d); if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
@@ -716,10 +716,11 @@ static void pads_reread(void) {
     for (triton_pad *d = g_tripads; d; d = d->next) if (d->live) tripad_read(d);
 }
 static void hq_close(void);
+static void mouse_release(void) { if (g_mouse_down) { g_mouse_down = 0; touch_publish(); } }   // only the mouse's fingers: a Steam Controller's trackpad keeps its own
 static void kbd_release(void) {
     key_state_clear(&g_key_state); push();
     kbd_hid_release();
-    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+    mouse_release();
 }
 static int g_s2_cap_held;
 static int s2_capture_down(void) {
@@ -946,7 +947,7 @@ static void tripad_read(triton_pad *d) {
     if (hq_blocks_input(g_hq.phase)) return;
     int p = tripad_player(d); const triton_state *s = &d->st;
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
-        if (!g_press_to_join || !s->buttons || (p = pad_join(d, d->name)) < 0) return;
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, s->buttons) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_triton_rumble);   // its rumble goes over HID, not to a Core Haptics engine
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
@@ -1058,7 +1059,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     case HQ_PROMPT: {
         pads_release();   // nothing the game held stays pressed while the prompt has the controllers
-        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
+        mouse_release();
         dm_focus_set(2);
         GCExtendedGamepad *g = holder.extendedGamepad;
         g_hq_prompt = hq_prompt_view(cv.bounds, @(g_hq_text[HQ_TEXT_TITLE]), @(g_hq_text[HQ_TEXT_NOTE]), @(g_hq_text[HQ_TEXT_QUIT]), @(g_hq_text[HQ_TEXT_CANCEL]),
@@ -1162,10 +1163,9 @@ int front_ctrl_support(int min, int max) {
     dispatch_async(dispatch_get_main_queue(), ^{
         key_state_clear(&g_key_state); push();   // nothing the game held stays pressed while the prompt has the input
         kbd_hid_release();
-        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
-        pads_release();
         int a, b; cp_buttons(&a, &b);
-        g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
+        g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);   // before the release: the prompt up keeps a Steam Controller's trackpad finger out of the set
+        mouse_release(); pads_release();
         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
         cp_show(); cp_poll();
     });
@@ -1208,7 +1208,7 @@ static void pads_reassign(void) {
         dm_joy_attach(p, 0);
         dm_pad_set_player(p, 0, 0, 0, 0, 0);
     }
-    jc1_rumble_clear_all(); hidpad_rumble_clear_all();
+    jc1_rumble_clear_all(); hidpad_rumble_clear_all(); triton_rumble_clear_all();
     for (hid_pad *d = g_hidpads; d; d = d->next) { d->sink = 0; hidpad_lights(d, -1); }
     pad_slots_reset(&g_slots);
     for (GCController *c in GCController.controllers)
@@ -1219,6 +1219,8 @@ static void pads_reassign(void) {
         if (d->st.buttons) pad_slot_hold_until_release(&g_slots, d);
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && pad_map_apply(&g_padmap, m)) pad_slot_hold_until_release(&g_slots, d); }
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { uint64_t m; int32_t s[4]; if (jc1_pad_state(d, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
+    for (triton_pad *d = g_tripads; d; d = d->next) if (d->live && d->st.buttons) pad_slot_hold_until_release(&g_slots, d);
+    touch_publish();   // no player, no trackpad finger
     if (g_kbd_own) pad_slot_take(&g_slots, &g_kbd_owner, "keyboard");
     g_press_to_join = 1;
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1_pad_sync(d);
@@ -1341,7 +1343,7 @@ static double g_pinch_scale;
         g_pinch_scale = 1; g_mouse_down = 3;
     }
     if (g_mouse_down != 3) return;
-    if (e.phase == NSEventPhaseEnded || e.phase == NSEventPhaseCancelled) { g_mouse_down = 0; touch_publish(); return; }
+    if (e.phase == NSEventPhaseEnded || e.phase == NSEventPhaseCancelled) { mouse_release(); return; }
     g_pinch_scale = fmin(fmax(g_pinch_scale * (1 + e.magnification), 0.2), 4);
     float d = (float)(0.08 * g_pinch_scale);   // half the finger spread, in picture widths
     g_mouse_touch[0] = (dm_touch){0, fmaxf(g_pinch_centre.x - d, 0), g_pinch_centre.y}; g_mouse_touch[1] = (dm_touch){1, fminf(g_pinch_centre.x + d, 0.999f), g_pinch_centre.y};
@@ -1349,10 +1351,10 @@ static double g_pinch_scale;
 }
 - (void)mouseDown:(NSEvent *)e { [self touchMouse:e fingers:1]; }
 - (void)mouseDragged:(NSEvent *)e { if (g_mouse_down == 1) [self touchMouse:e fingers:1]; }
-- (void)mouseUp:(NSEvent *)e { if (g_mouse_down == 1) { g_mouse_down = 0; touch_publish(); } }
+- (void)mouseUp:(NSEvent *)e { if (g_mouse_down == 1) mouse_release(); }
 - (void)rightMouseDown:(NSEvent *)e { [self touchMouse:e fingers:2]; }
 - (void)rightMouseDragged:(NSEvent *)e { if (g_mouse_down == 2) [self touchMouse:e fingers:2]; }
-- (void)rightMouseUp:(NSEvent *)e { if (g_mouse_down == 2) { g_mouse_down = 0; touch_publish(); } }
+- (void)rightMouseUp:(NSEvent *)e { if (g_mouse_down == 2) mouse_release(); }
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {

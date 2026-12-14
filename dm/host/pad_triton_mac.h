@@ -8,7 +8,8 @@
 // The settings that turn the firmware's mouse and keys off and its IMU on go out at once and every TRITON_KEEPALIVE_NS; the firmware puts its mouse and keys back a few
 // seconds after this process stops sending them. Motion goes to dm_motion_set_hid, rumble comes from the player's sink (dm_haptics_apple_set_sink) and goes out every
 // TRITON_RUMBLE_TICK_NS while it lasts. Output reports go out on a serial queue of their own, so a slow write never holds up the run loop.
-// Left alone while Steam holds it (hidpad_steam_held, as Valve's first controller): reading it beside Steam would only add to Steam's own input.
+// Left alone while Steam holds it (hidpad_steam_held, as Valve's first controller) or when Steam started the game with Steam Input on for it (triton_listed): reading it
+// beside Steam would only add to Steam's own input.
 // DM_STEAM_HID=0 leaves the controller to GameController (and pad_hid_mac.h). The sticks' dead zone is DM_STICK_DEADZONE_L / _R's, as every controller's (pad_triton.h).
 #pragma once
 #import <IOKit/hid/IOHIDManager.h>
@@ -17,6 +18,7 @@
 #import <GameController/GCSyntheticDeviceKeys.h>
 #include <os/lock.h>
 #include "pad_triton.h"
+#include "pad_steam.h"   // pad_steam_listed
 #include "hle_haptics.h"
 
 typedef struct triton_pad {
@@ -70,11 +72,14 @@ static int triton_interface(IOHIDDeviceRef hid) {
     if (v) { if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberLongType, &n); CFRelease(v); }
     return (int)n;
 }
-// Whether pad_hid_mac.h leaves this HID device alone: one of the controller's interfaces is read here (pad_hid_mac.h g_hidpad_triton)
+// Steam started this game with Steam Input on for the controller: the game reads Steam's virtual pad. Known before Steam opens the controller's interface
+static int triton_listed(int vid, int pid) { return pad_steam_listed(getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES"), vid, pid); }
+// Whether pad_hid_mac.h leaves this HID device alone: one of the controller's interfaces is read here, or Steam Input sends it (pad_hid_mac.h g_hidpad_triton)
 static int triton_any(void) { for (triton_pad *d = g_tripads; d; d = d->next) if (d->live) return 1; return 0; }   // a controller is read here
 static int triton_claims(IOHIDDeviceRef hid) {
     int vid = (int)triton_num(hid, CFSTR(kIOHIDVendorIDKey)), pid = (int)triton_num(hid, CFSTR(kIOHIDProductIDKey));
     if (!triton_pid(vid, pid)) return 0;
+    if (triton_listed(vid, pid)) return 1;
     char g[96]; triton_group(hid, pid, g, sizeof g);
     for (triton_pad *d = g_tripads; d; d = d->next) if (d->hid == hid || (*g && !strcmp(d->group, g))) return 1;
     return 0;
@@ -138,11 +143,14 @@ static void dm_triton_rumble(const dm_haptic_state *st) {
     for (int m = 0; m < 2; m++) g_tri_rv[st->player][m] = fmaxf(st->motor[m].amplitude_low, st->motor[m].amplitude_high);
     os_unfair_lock_unlock(&g_tri_rv_lock);
 }
-// A buzz goes out every tick while it lasts (the motors stop by themselves without it), then three reports of silence, then nothing
+static void triton_rumble_clear_all(void) { os_unfair_lock_lock(&g_tri_rv_lock); memset(g_tri_rv, 0, sizeof g_tri_rv); os_unfair_lock_unlock(&g_tri_rv_lock); }
+// A buzz goes out every tick while it lasts (the motors stop by themselves without it), then three reports of silence, then nothing. A controller that lost its player
+// mid-buzz (Reassign Players) gets its silence too
 static void triton_rumble_tick(void) {
     for (triton_pad *d = g_tripads; d; d = d->next) {
-        int p = d->live ? tripad_player(d) : -1; if (p < 0 || p >= DM_PLAYERS) continue;
-        float v[2]; os_unfair_lock_lock(&g_tri_rv_lock); v[0] = g_tri_rv[p][0]; v[1] = g_tri_rv[p][1]; os_unfair_lock_unlock(&g_tri_rv_lock);
+        if (!d->live) continue;
+        int p = tripad_player(d); float v[2] = {0, 0};
+        if (p >= 0 && p < DM_PLAYERS) { os_unfair_lock_lock(&g_tri_rv_lock); v[0] = g_tri_rv[p][0]; v[1] = g_tri_rv[p][1]; os_unfair_lock_unlock(&g_tri_rv_lock); }
         uint16_t l = triton_motor(v[0], 0), r = triton_motor(v[1], 0);
         if (l || r) d->rumble_off = 3;
         else if (d->rumble_off > 0) d->rumble_off--;
@@ -161,10 +169,12 @@ static void triton_timers_sync(void) {   // they run while a controller is read 
 static void triton_live(triton_pad *d, int live) {
     if (d->live == live) return;
     d->live = live;
-    if (live) { LOG("controller '%s' (Steam Controller 2026, pid 0x%04x): read from its own reports (buttons, sticks, trackpads, motion, rumble)", d->name, d->pid); triton_settings(d); tripad_attach(d); }
-    else { memset(&d->st, 0, sizeof d->st); d->rumble_off = 0; tripad_detach(d); }
+    // GameController's controller of it is left unread from now on, or given back. First when it comes, so the player that one held is free for it; last when it goes
+    if (live) {
+        LOG("controller '%s' (Steam Controller 2026, pid 0x%04x): read from its own reports (buttons, sticks, trackpads, motion, rumble)", d->name, d->pid);
+        triton_settings(d); triton_models_changed(); tripad_attach(d);
+    } else { memset(&d->st, 0, sizeof d->st); d->rumble_off = 0; tripad_detach(d); triton_models_changed(); }
     triton_timers_sync();
-    triton_models_changed();   // GameController's controller of it is left unread from now on, or given back
 }
 static void triton_report(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t report_id, uint8_t *r, CFIndex len) {
     (void)sender; (void)report_id;
@@ -187,6 +197,11 @@ static void triton_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     if (!triton_device(vid, pid, iface)) return;   // a Puck's other interfaces
     NSString *ns = (__bridge NSString *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDProductKey));
     char name[64]; snprintf(name, sizeof name, "%s", ns.UTF8String ?: "Steam Controller");
+    if (triton_listed(vid, pid)) {
+        if (!g_tri_steam_said++) LOG("controller '%s' (Steam Controller 2026): Steam started this game with Steam Input, which sends this controller as Steam's virtual pad "
+            "(SDL_GAMECONTROLLER_IGNORE_DEVICES): read through that pad, not here", name);
+        return;
+    }
     if (HIDPAD_STEAM_HELD(hid)) {
         if (!g_tri_steam_said++) LOG("controller '%s' (Steam Controller 2026): Steam holds it, so it is left to Steam (start the game from Steam, or quit Steam first to read it here)", name);
         return;

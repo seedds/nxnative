@@ -765,6 +765,138 @@ class Registry(unittest.TestCase):
             self.assertIn(off, (0x214, 0x314))
         self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
 
+    def test_cyberpunk_shader_cache_loader_locator(self):
+        # Structural MATCH_STUBS locator for Cyberpunk 2077's shader-cache loader: locates reserve/typed/regular/compute/epilogue
+        # on shifted offsets and reallocated registers, and fails closed on missing, ambiguous, clobbered, or extra-exit code.
+        import struct
+        import types
+        from nso_asm import B, BL, CBNZW, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0400DDB020648000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_image(fns):
+            out = bytearray(0x4000)
+            struct.pack_into('<I', out, 4, 0x20)
+            out[0x20:0x24] = b'MOD0'
+            struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+            out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
+            struct.pack_into('<II', out, 0x3200, 16, 0)
+            out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (s, ws) in enumerate(sorted(fns.items())):
+                struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
+                fde = 0x3240 + i * 24
+                struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
+            return out
+
+        def bcond(cond, frm, to):
+            return 0x54000000 | ((((to - frm) >> 2) & 0x7ffff) << 5) | cond
+
+        def loader(start, *, ref_reg=23, rb_reg=None, mode_reg=11, res_rt=9,
+                   with_lookup=True, post_res=None, extra_exit=False,
+                   clobber_ref=False, clobber_comp_ref=False, epilogue_reads=()):
+            if rb_reg is None:
+                rb_reg = ref_reg
+            # Layout (all sizes >= 32 words):
+            # 0..5: lookup loop (ldapr; cmp #1; b.lt; casal; nop; nop)
+            # 6..11: reserve (mov w9,#1; swpal w9, w<rt>, [x<ref>]; stlrb wzr,[x22]; post_res; bl helper; nop)
+            # 12..15: body / clobber / extra_exit
+            # 16..18: mode dispatch (cmp w<mode>,#2; b.eq comp; cbnz w<mode>, ret)
+            # 19..21: regular load (nop; nop; b ret)
+            # 22..25: rollback (mov w8,#-1; swpal w8,w8,[x<rb>]; mov w19,wzr; stlrb wzr,[x20])
+            # 26..26+E: epilogue (optional reads of scratch regs; mov w0, w19; retab)
+            # comp..comp+4: compute block (optional ref clobber; blr x8; nop; nop; b ret)
+            ep_extra = [0xaa0003e0 | (r << 16) for r in epilogue_reads]   # mov x0, x<r>
+            ret_i = 26
+            comp_i = ret_i + len(ep_extra) + 2
+            end_i = comp_i + 5
+            ws = [NOP] * end_i
+            if with_lookup:
+                ws[0] = 0xb8bfc18e                   # ldapr w14, [x12]
+                ws[1] = 0x710005df                   # cmp w14, #1
+                ws[2] = bcond(0xb, start + 8, start) # b.lt start
+                ws[3] = 0x88f0fd8f                   # casal w16, w15, [x12]
+            ws[6] = 0x52800029                       # mov w9, #1
+            ws[7] = 0xb8e98000 | (ref_reg << 5) | res_rt  # swpal w9, w<res_rt>, [x<ref_reg>]
+            ws[8] = 0x089ffedf                       # stlrb wzr, [x22]
+            ws[9] = post_res if post_res is not None else NOP
+            ws[10] = BL(start + 40, 0x100)
+            if clobber_ref:
+                ws[12] = 0xd2800000 | ref_reg        # mov x<ref_reg>, #0
+            if extra_exit:
+                ws[13] = B(start + 52, start + 4 * ret_i)
+            ws[16] = 0x7100081f | (mode_reg << 5)    # cmp w<mode>, #2
+            ws[17] = bcond(0x0, start + 68, start + 4 * comp_i)
+            ws[18] = CBNZW(mode_reg, start + 72, start + 4 * ret_i)
+            ws[21] = B(start + 84, start + 4 * ret_i)
+            ws[22] = 0x12800008                      # mov w8, #-1
+            ws[23] = 0xb8e88008 | (rb_reg << 5)      # swpal w8, w8, [x<rb_reg>]
+            ws[24] = 0x2a1f03f3                      # mov w19, wzr
+            ws[25] = 0x089ffe9f                      # stlrb wzr, [x20]
+            for k, ins_w in enumerate(ep_extra):
+                ws[ret_i + k] = ins_w
+            ws[ret_i + len(ep_extra)] = 0x2a1303e0   # mov w0, w19
+            ws[ret_i + len(ep_extra) + 1] = 0xd65f0fff  # retab
+            if clobber_comp_ref:
+                ws[comp_i] = 0xd2800000 | ref_reg
+            ws[comp_i + 1] = 0xd63f0100              # blr x8
+            ws[end_i - 1] = B(start + 4 * (end_i - 1), start + 4 * ret_i)
+            return ws
+
+        # Positive: shifted offset (0x400), reallocated ref_reg=23, mode_reg=11, and w8 read in epilogue -> picks w9.
+        img = make_image({0x100: [0xd65f03c0], 0x400: loader(0x400, epilogue_reads=(8,))})
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        self.assertFalse([line for line in logs if line.startswith('[RED]')], logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x400, {}))
+        self.assertEqual((found['ref_reg'], found['mode_reg'], found['scratch_reg']), (23, 11, 9))
+        self.assertEqual(
+            (found['reserve_off'], found['finish_typed_off'], found['finish_regular_off'],
+             found['return_handle_off'], found['finish_compute_off']),
+            (28, 72, 84, 104, 132),
+        )
+        emitted, sites, puts = [], [], []
+        patch_base = 0x1000
+        ctx = types.SimpleNamespace(
+            base=base, others=others, found=found,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+        )
+        rule['stub'](ctx)
+        self.assertEqual(len(sites), 4)
+        self.assertEqual(emitted[:2], [0x52800029, 0x889ffee9])   # mov w9, #1; stlr w9, [x23]
+        self.assertEqual(emitted[2], B(patch_base + 8, base + 104))
+        self.assertEqual(emitted[3], CBNZW(11, patch_base + 12, patch_base))
+        self.assertEqual(emitted[4], B(patch_base + 16, base + 76))
+        self.assertEqual([p[0] for p in puts], [base + 28, base + 72, base + 84, base + 132])
+        self.assertEqual(puts[0][1], [NOP])
+
+        # Fail-closed negatives: missing, ambiguous, clobbered ref_reg, live swpal output, extra exit, wrong rollback reg, no lookup, no dead scratch.
+        negatives = [
+            ('missing', {0x100: [0xd65f03c0]}),
+            ('ambiguous', {0x100: [0xd65f03c0], 0x400: loader(0x400), 0x800: loader(0x800)}),
+            ('clobber_ref', {0x100: [0xd65f03c0], 0x400: loader(0x400, clobber_ref=True)}),
+            ('clobber_comp_ref', {0x100: [0xd65f03c0], 0x400: loader(0x400, clobber_comp_ref=True)}),
+            ('live_reserve_rt', {0x100: [0xd65f03c0], 0x400: loader(0x400, post_res=0x11000520)}),   # add w0, w9, #1
+            ('extra_exit', {0x100: [0xd65f03c0], 0x400: loader(0x400, extra_exit=True)}),
+            ('mismatch_rollback_reg', {0x100: [0xd65f03c0], 0x400: loader(0x400, rb_reg=24)}),
+            ('no_lookup', {0x100: [0xd65f03c0], 0x400: loader(0x400, with_lookup=False)}),
+            ('no_dead_scratch', {0x100: [0xd65f03c0], 0x400: loader(0x400, epilogue_reads=tuple(range(8, 16)))}),
+        ]
+        for label, fns in negatives:
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_sdk_wide_rules_change_what_their_names_say(self):
         # The modern rules replace the node area with 62 MB and the three large-region alignments with 2 MB, keeping the destination register.
         # The older VammManager rules patch the reservation and alignment together. Check the exact replacements in each function.

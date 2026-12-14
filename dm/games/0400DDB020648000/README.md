@@ -12,7 +12,7 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 | `romfs_marker archive/emporium/ep1/ep1_3_nightcity_gi.archive`, `zip_store .archive:.bin:.cache:.nro:.redscripts:.metallib` | `game.tsv` | RomFS is 59.83 GB of REDengine archives and caches |
 | `shader_groups /archive/=archive /engine/=engine /r6/=r6 /nro/=nro /.nrr/=nrr` | `game.tsv` | shaders live in [REDengine 4 shader caches](../../../docs/reference/shaders.md#redengine-4-shader-caches) |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 |
-| `publish_shader_after_initialization` | [`patches.py`](patches.py) | build-gated (`afd670b6ba27b9e68d268e601bf91acd`, v262144): REDengine reserves a shader-cache slot and sets its reference count to 1 at `main+0x84dd30` before filling the record, so another worker can read a null control pointer (`mtl_prog_prefetch` abort); the patch keeps the count nonpositive until the three load paths finish and publishes it with `stlr` |
+| `publish_shader_after_initialization` | [`patches.py`](patches.py) | structural `MATCH_STUBS` (verified on `v0` and `v262144`): REDengine reserves a shader-cache slot and sets its reference count to 1 before filling the record, so another worker can read a null control pointer (`mtl_prog_prefetch` abort); the patch keeps the count nonpositive until the three load paths finish and publishes it with `stlr` |
 
 [`pso_manifest.tsv`](pso_manifest.tsv.gz) seeds pipeline prewarm from Mac captures covering the opening, Dogtown, and Nomad gameplay.
 
@@ -43,4 +43,4 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 - **Sustained 60 fps (`~16.7 ms`):** standing Nomad currently sits at `~28.9 ms` GPU p50 (`34.6 fps`). Active targets include G-buffer `fb_pool_depth` snapshots / pass splits (`6–7` full 1920×1080 D32S8 copies per frame), remaining compute/deferred shader hotspots, and CPU submit time.
 - **First 3D frame after loading:** streaming still hits ~21,000 dirty-page faults and ~50–60 ms of GPU work on the first scene frame.
 - **iPhone/iPad:** not tested; guest virtual alias regions reach +38.66 GB (past the 4.375 GB iPhone alias layout in `game.tsv`).
-- **Base build (`v0`):** untested; `patches.py` is gated to `v262144` (`afd670b6ba27b9e68d268e601bf91acd`).
+- **Base build (`v0`):** runtime-untested on Mac; `patches.py` matches `v0` (`36c60f7604f6ed61a4d84b4521bb0b44`, `main+0x84ae20`) structurally offline.

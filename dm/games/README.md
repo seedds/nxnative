@@ -161,6 +161,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Crysis Remastered](0100E66010ADE000/README.md) | `0100E66010ADE000` | 1.8.0 (Mac opening verified) | 10.8.0 | Saber's CryEngine port | NVN | <!-- frame-rate-note --> [60 fps patch](0100E66010ADE000/README.md#frame-rate) |
 | [Cubic Cosmos](01000500296CA000/README.md) | `01000500296CA000` | 1.3 (Mac opening verified) | 19.3.16 | Unity 2022.3.62f3 IL2CPP, FMOD | NVN | — |
 | [Cult of the Lamb](01002E7016C46000/README.md) | `01002E7016C46000` | 1.5.28 | 19.3.14 | Unity 2022.3.62f3 IL2CPP, FMOD | NVN | — |
+| [Cultist Simulator: Initiate Edition](01006F40119B6000/README.md) | `01006F40119B6000` | 1.0 (Mac opening verified) | 10.4.1 | Unity 2019.3.15f1 IL2CPP, FMOD | NVN | [60 fps target](01006F40119B6000/README.md#frame-rate) |
 | [Cuphead](0100A5C00D162000/README.md) | `0100A5C00D162000` | 1.3.7 | 5.5.0 | Unity 2017.4.9f1 IL2CPP | NVN | — |
 | [Curious Expedition](010079500E0DA000/README.md) | `010079500E0DA000` | 1.0.4 | 9.3.1 | Unity 2018.4.11f1 IL2CPP, FMOD | NVN | — |
 | [Curious Expedition 2](010033500E0DC000/README.md) | `010033500E0DC000` | 3.3.2 | 12.3.6 | Unity 2020.3.14f1 IL2CPP, FMOD | NVN | — |

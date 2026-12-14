@@ -1,0 +1,36 @@
+# Cultist Simulator: Initiate Edition 1.0, Unity 2019.3.15f1 IL2CPP, Nintendo SDK 10.4.1, NVN.
+
+# ---- Identity ----
+title_id	01006F40119B6000
+program_id	01006F40119B6000
+
+# ---- App ----
+name	Cultist Simulator: Initiate Edition
+ipa	CultistSimulatorInitiateEdition.ipa
+app_category	public.app-category.games
+fps_target	60
+
+# ---- Versions ----
+build	v0	1.0	main=ad5c87a48757584b98ec7c63253b4c49	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets3.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Cultist Simulator: Initiate Edition shaders
+
+# Match the game's NVN depth mode when prebuilding pipelines.
+depth_mode	zero

@@ -118,6 +118,17 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
+# The NSP builder fingerprints the compile line. Track the same switch for
+# incremental make builds, including when returning to the default.
+MFX_ENABLED := 0
+ifeq ($(value DM_MFXSWITCH),1)
+MFX_ENABLED := 1
+endif
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += -DDM_MFXSWITCH=$(MFX_ENABLED)
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(OBJ_DIR)/mfxswitch.flag
+$(OBJ_DIR)/mfxswitch.flag: FORCE
+	@mkdir -p $(dir $@)
+	@echo $(MFX_ENABLED) | cmp -s - $@ || echo $(MFX_ENABLED) > $@
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(HOST_GEN_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@

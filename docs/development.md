@@ -666,13 +666,13 @@ Signing: `pack_app.py` signs the inner host first, then the bundle (`codesign --
 
 Without an opted-in provider, games use system MetalFX. An MFXSwitch provider can replace temporal upscaling for games that use [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx). The separate **Upscaling** setting scales the presented image.
 
-Set `DM_MFXSWITCH=1` for a Mac launch or an iOS build to use the registered default. Leave it unset or set it to `0` to disable discovery. Only the exact value `1` enables it.
+Set `DM_MFXSWITCH=1` in the build environment for macOS or iOS. Leave it unset or set it to `0` to disable discovery. Only the exact value `1` enables it.
 
 The default provider can run third-party code in the game. NxNative checks the registration and paths and performs no publisher signature check. Opt in only if you trust the registry and provider. The next launch or build follows changes to the default.
 
 NxNative looks for `default` under `~/Library/Application Support/MFXSwitch/`, then under `/Library/Application Support/MFXSwitch/` only when the user entry is absent. A broken user entry selects system MetalFX. The link must point to `providers/<id>` in that registry and the v1 manifest must match the ID.
 
-**Mac.** A packaged app also accepts `DM_MFXSWITCH=1` in the player's `~/Library/Application Support/nxnative/<title ID>/env.txt`. The rendering host loads `lib/libMFXSwitch.dylib` once before creating scalers. It uses the ordinary MetalFX calls, including reactive masks. Choose the model in the provider's controls. A load message alone does not establish that the provider encoded a frame.
+**Mac.** Set the flag when building with `--platform mac-app`, `--platform mac` or `make -C dm/host`. Changing it at launch or in `env.txt` has no effect. Rebuild to enable or disable support. An enabled host looks up the current default at each launch. The rendering host loads `lib/libMFXSwitch.dylib` once before creating scalers. It uses the ordinary MetalFX calls, including reactive masks. Choose the model in the provider's controls. A load message alone does not establish that the provider encoded a frame.
 
 **iOS.** Set the variable when running `scripts/build_ipa_from_nsp.py`, including with `--prepare-xcode`. The builder checks the independent iOS temporal capability, minimum OS and `mfxswitch-v1` API. It links `iOS/lib/libMFXSwitch.a` and copies the contents of `iOS/Resources/` to `dm/MFXSwitch/` in the app. Rebuild to change providers or remove the SDK.
 

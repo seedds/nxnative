@@ -125,7 +125,7 @@ For a Mac app, add `--platform mac-app` and open the resulting `.app` in Finder.
 
 The first build takes 30–60 minutes and needs about twice the game's size plus 10 GB of free disk space. Rebuilding is much faster.
 
-For games with temporal upscaling, see [using an optional MFXSwitch provider](docs/development.md#mfxswitch-temporal-upscaling). Set `DM_MFXSWITCH=1` for a Mac launch or iOS build to use the registered default.
+For games with temporal upscaling, see [using an optional MFXSwitch provider](docs/development.md#mfxswitch-temporal-upscaling). Set `DM_MFXSWITCH=1` when building for macOS or iOS to enable provider support.
 
 ### Install
 

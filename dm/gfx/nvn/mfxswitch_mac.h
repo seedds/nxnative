@@ -1,4 +1,5 @@
 // Called once in the rendering process before the first scaler.
+#if DM_MFXSWITCH
 #include <sys/stat.h>
 #include <errno.h>
 #import <Foundation/Foundation.h>
@@ -11,9 +12,6 @@ static NSString *mfxswitch_real(NSString *path) {
 }
 
 static void mfxswitch_load(void) {
-    const char *enabled = getenv("DM_MFXSWITCH");
-    if (!enabled || strcmp(enabled, "1")) return;
-
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *machine = @"/Library/Application Support/MFXSwitch";
     NSString *registry = [NSHomeDirectory() stringByAppendingPathComponent:machine];
@@ -54,3 +52,6 @@ static void mfxswitch_load(void) {
         fprintf(stderr, "MFXSwitch: loaded %s\n", key.UTF8String);
     else fprintf(stderr, "MFXSwitch: using system MetalFX (%s)\n", dlerror());
 }
+#else
+static inline void mfxswitch_load(void) {}
+#endif

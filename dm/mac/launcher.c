@@ -101,7 +101,7 @@ static void mkdirs(const char *path) {   // mkdir -p
     mkdir(p, 0755);
 }
 
-static void env_file(const char *path, int bundled) {   // KEY=VALUE lines, # starts a comment; a variable already set stays
+static void env_file(const char *path) {   // KEY=VALUE lines, # starts a comment; a variable already set stays
     FILE *f = fopen(path, "r"); if (!f) return;
     char ln[4096];
     while (fgets(ln, sizeof ln, f)) {
@@ -110,7 +110,6 @@ static void env_file(const char *path, int bundled) {   // KEY=VALUE lines, # st
         char *eq = strchr(s, '=');
         if (*s == '#' || !eq || eq == s) continue;
         *eq = 0; char *k = s; for (char *t = eq - 1; t > k && (*t == ' ' || *t == '\t'); t--) *t = 0;
-        if (bundled && !strcmp(k, "DM_MFXSWITCH")) continue;   // only the player's file or launch environment can authorize a provider
         if (!getenv(k)) { setenv(k, eq + 1, 0); add_key(&g_file_keys, k); fprintf(stderr, "launcher: env %s=%s (%s)\n", k, eq + 1, path); }
     }
     fclose(f);
@@ -279,9 +278,9 @@ int main(int argc, char **argv) {
         char sup[PATH_MAX] = "";
         if (h && *h) {
             snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", h, id);
-            snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p, 0);
+            snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p);
         }
-        snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p, 1);
+        snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
         free(g_file_keys); g_file_keys = NULL;
         if (!resolve_save_env(sup)) return 1;
         return dm_prewarm_manifest_update_cli();
@@ -319,8 +318,8 @@ int main(int argc, char **argv) {
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); setvbuf(stdout, NULL, _IOLBF, 0); }
     fprintf(stderr, "launcher: %s (%s), host %s\n", name, id, host);
     dm_mac_record_launch_keys();   // the settings the launch environment already set: fixed across env files and launcher defaults
-    snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p, 0);
-    snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p, 1);
+    snprintf(p, sizeof p, "%s/env.txt", sup); env_file(p);
+    snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
     setenv("DM_ENV_FILE_KEYS", g_file_keys ? g_file_keys : "", 1);
     free(g_file_keys);
     resolve_save_env(sup);   // before the window, account selection, cloud check and prewarm: anchors relative DM_SAVE to sup

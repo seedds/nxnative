@@ -146,22 +146,24 @@ class RegistryTests(unittest.TestCase):
         lib.parent.mkdir()
         (self.root / 'lib').mkdir()
         (self.root / 'lib/libMFXSwitch.dylib').symlink_to('../../../Frameworks/libMFXSwitch.dylib')
-        subprocess.run(['clang', '-fobjc-arc', '-framework', 'Foundation', '-I', IOS.parent / 'gfx/nvn',
-                        '-x', 'objective-c', '-', '-o', exe], check=True, text=True,
-                       input='#include "mfxswitch_mac.h"\nint main(void) { @autoreleasepool { mfxswitch_load(); } }')
+        disabled = self.home / 'disabled'
+        for target, flags in ((exe, ['-DDM_MFXSWITCH=1']), (disabled, [])):
+            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Foundation', '-I', IOS.parent / 'gfx/nvn',
+                            *flags, '-x', 'objective-c', '-', '-o', target], check=True, text=True,
+                           input='#include "mfxswitch_mac.h"\nint main(void) { @autoreleasepool { mfxswitch_load(); } }')
         subprocess.run(['clang', '-dynamiclib', '-x', 'c', '-', '-o', lib], input=b'int test;', check=True)
 
-        def loaded(flag="1"):
+        def loaded(target=exe, flag="0"):
             env = dict(os.environ, CFFIXED_USER_HOME=str(self.home), HOME=str(self.home), DM_MFXSWITCH=flag)
-            return b'MFXSwitch: loaded test.local' in subprocess.run([exe], env=env, capture_output=True, check=True).stderr
+            return b'MFXSwitch: loaded test.local' in subprocess.run([target], env=env, capture_output=True, check=True).stderr
 
         path = self.root / 'manifest.json'
         for changes in ({}, {'schemaVersion': True}, {'id': 'other.id'}, {'overrides': ['frame-generation']}):
             path.write_text(json.dumps(self.manifest | {'overrides': ['temporal-upscaling']} | changes))
             self.assertEqual(loaded(), not changes)
         path.write_text(json.dumps(self.manifest | {'overrides': ['temporal-upscaling']}))
-        for flag in ('0', '01', 'yes', str(self.root)):
-            self.assertFalse(loaded(flag))
+        self.assertTrue(loaded(flag="0"))
+        self.assertFalse(loaded(disabled, flag="1"))
         lib.rename(self.home / 'outside')
         lib.symlink_to(self.home / 'outside')
         self.assertFalse(loaded())

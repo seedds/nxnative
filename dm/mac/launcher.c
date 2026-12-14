@@ -4,7 +4,7 @@
 // Bundle layout: the signed data bundles in Contents/PlugIns hold RomFS (GameData), shader libraries (ShaderLibraries), DLC (AddOnContent), the pipeline archive (PipelineArchive) and
 // other programs' RomFS (GameDataPrograms) (pack_app.py). Older apps hold them in Contents/Resources. Resources/dm holds the rewritten modules, the shader tables and pairs, font/ and env.txt;
 // Resources/control.nacp and Resources/html stay in Resources (passed as DM_CONTROL_NACP and DM_HTML). Saves, the pipeline list and temporary files go to ~/Library/Application Support/nxnative/<title ID>/, the host's output to ~/Library/Logs/nxnative/<title ID>.log
-// (the previous run's kept as <title ID>.prev.log). Environment switches: one KEY=VALUE per line in <Application Support folder>/env.txt, then Resources/dm/env.txt (the first one wins; neither
+// (the previous run's kept as <title ID>.prev.log), or to the file DM_LOG names. Environment switches: one KEY=VALUE per line in <Application Support folder>/env.txt, then Resources/dm/env.txt (the first one wins; neither
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then dm/mac/Launcher.swift (sharing dm/ios/Sources/LauncherSettings.swift's LauncherModel)
 // resolves the app's settings from Resources/dm/launcher.json: saved choices (launcher.<VAR> strings in the app's preferences domain, checked against launcher.json; DM_SAVED_CHOICES=0
 // ignores them) and, for any unset setting, launcher.json's tested default.
@@ -316,9 +316,14 @@ int main(int argc, char **argv) {
     snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", home, id);
     snprintf(save, sizeof save, "%s/save", sup); snprintf(temp, sizeof temp, "%s/temp", sup);
     snprintf(logs, sizeof logs, "%s/Library/Logs/nxnative", home);
-    snprintf(log, sizeof log, "%s/%s.log", logs, id); snprintf(prev, sizeof prev, "%s/%s.prev.log", logs, id);
-    mkdirs(save); mkdirs(temp); mkdirs(logs);
-    rename(log, prev);
+    mkdirs(save); mkdirs(temp);
+    const char *chosen = getenv("DM_LOG");
+    if (chosen && *chosen) snprintf(log, sizeof log, "%s", chosen);   // an embedder running several games at once gives each its own file and keeps what it wants
+    else {
+        snprintf(log, sizeof log, "%s/%s.log", logs, id); snprintf(prev, sizeof prev, "%s/%s.prev.log", logs, id);
+        mkdirs(logs);
+        rename(log, prev);
+    }
     int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); setvbuf(stdout, NULL, _IOLBF, 0); }
     fprintf(stderr, "launcher: %s (%s), host %s\n", name, id, host);

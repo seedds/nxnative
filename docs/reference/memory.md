@@ -76,6 +76,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md) v0 (`1.4RC9`, SDK 8.2.0, [issue #3730](https://github.com/seedds/nxnative/issues/3730)), both on a derived profile and on a provisional profile during GLSLC capture.
 - **Check:** `make -C dm/host/tests GAME=010015100B514000 memory memory-tsan memory-profile` verifies the 2 GB Mac default, `DM_STACK_SIZE` compact-region override and exhaustion/reclaim behavior, `mem_alias_align` preservation, and `reserve_guest_as` entitled/unentitled/borderline/override iOS probe paths.
 
+### SDK 0 builds nn::os's address space allocators from 36-bit constants
+
+- **Symptom:** an `nn::diag` abort under `nn::os::detail::ThreadManager::CreateThread`; every `MapMemory` of a thread's stack is refused with `0xdc01` and a destination below 2 GB, outside the stack region. `DM_SVC=1` shows no `MapMemory` before the abort.
+- **Cause:** `nnosInitialize` of SDK 0 never asks `svcGetInfo` for the ASLR and stack regions. It constructs `AddressSpaceAllocator(this, 0x8000000, 0x1000000000, 0x4000)` and `(this, 0x8000000, 0x80000000, 0x4000)`, the 36-bit process's layout. The constructor stores `start = base >> 12` and `end = guard + (arg2 >> 12)`, so its second size-like argument is the region's end address, not a length.
+- **Fix:** `hle_oldlayout.c` takes over the `AddressSpaceAllocator` constructor. For exactly those two constant pairs it passes the host's region base and end (`dm_guest_regions`, `hle_svc.c`); any other call goes through to the SDK's constructor. Passing a length instead of an end makes `AllocateSpace` fail its first range check and the abort stays.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/01008D1001512000/README.md) (SDK 0, `nnSdk-0_12_17`).
+
 ### Shared memory maps in the ASLR region
 
 - **Symptom:** after creating `hid:ar`, the SDK calls `nn::os::MapSharedMemory` and aborts with `Result 0xdc01`.

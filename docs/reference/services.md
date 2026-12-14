@@ -72,6 +72,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Super Nintendo Entertainment System – Nintendo Classics](../../dm/games/01008D300C50C000/README.md) (`01008D300C50C000`, 6.0.0, SDK 20.5.21), when starting a game from the list. [PR #2164](https://github.com/seedds/nxnative/pull/2164) reports the original abort and Mac gameplay with the separate friends hook and game profile.
 - **Check:** `make -C dm/host/tests GAME=<id> build/t_sf`, then `dm/host/tests/build/t_sf`, checks initialization with the PID/reserved input, event submission with the `Uid` and input buffer, success without output data or handles, untouched input, and refusal of the other `mnpp` service names. The same test retains its existing offline-service, alarm and camera checks.
 
+### SDK 0 leaves address bits 36 to 38 out of HIPC buffer descriptors
+
+- **Symptom:** a `SIGBUS` in a host service (`sv_renderer` for `audren:r` command 7) on an address a few GB below the guest block, or a white window after the first audio request.
+- **Cause:** SDK 0 is built for a 36-bit process and writes only address bits 0 to 35 into the X, A, B and W descriptors; the host guest block lies above 2^36.
+- **Fix:** `sf_desc_addr` (`hle_sf.c`): a nonzero address with no high bits that is outside the guest block takes the bits 36 to 38 that put it inside, tried in order. The block spans under 64 GB, so one value fits. Other SDKs, and Arm32, are unchanged.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/01008D1001512000/README.md), `audren:r` command 7.
+
 ## SDK names that changed between versions
 
 ### Older SDK names for the same calls

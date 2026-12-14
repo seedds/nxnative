@@ -53,6 +53,7 @@ static uint64_t *g_alias_rel, *g_alias_aged;   // guest files: host pages of the
 static uint8_t *g_stack; static size_t g_stack_cap;
 static _Atomic uint64_t g_alias_hw;   // how far into the alias region the game has mapped (its end's offset)
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
+void dm_guest_regions(uint64_t *as, uint64_t *as_n, uint64_t *stack, uint64_t *stack_n) { *as = (uint64_t)(uintptr_t)g_as; *as_n = g_reserve; *stack = (uint64_t)(uintptr_t)g_stack; *stack_n = g_stack_cap; }
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
 
 // A size switch: bytes (decimal or 0x hex), or whole K / M / G (DM_GUEST_FILE_CHUNK=1G); 0 when unset. At least min, in whole units of align

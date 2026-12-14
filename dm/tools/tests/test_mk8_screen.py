@@ -173,6 +173,39 @@ class ScreenSize(unittest.TestCase):
                     else:
                         self.assertEqual(result, view)
 
+    def test_fade_capture(self):
+        # The static capture before a white or black fade must span the same
+        # width as the image displaying it. The live blur has its own sizing.
+        def capture(width, *, size=(1280, 720), offset=(0, 0), key=b'CaptureOn\0', count=1, name_at=12):
+            assert arm is not None
+            self.u.mem_write(self.state + 0xa4, struct.pack('<I', width))
+            self.u.mem_write(self.resource, struct.pack('<4s40xff', b'pan1', *offset))
+            self.u.mem_write(self.data + 0x48, struct.pack('<4f', 1, 1, *size))
+            # Put the last byte against the end of mapped memory so that an
+            # overread of an absent or truncated name fails the test.
+            block = struct.pack('<4sIHHI8x', b'usd1', 24 + len(key), count, 0, name_at) + key
+            address = 0x20000 - len(block)
+            self.u.mem_write(address, block)
+            self.u.mem_write(self.data + 0xa8, struct.pack('<Q', address))
+            self.u.reg_write(arm.UC_ARM64_REG_X19, self.data)
+            self.u.reg_write(arm.UC_ARM64_REG_X21, self.resource)
+            self.u.emu_start(0x122f4, 0x122f8, count=100)
+            self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_PC), 0x122f8)
+            self.assertEqual(self.u.mem_read(address, len(block)), block)
+            return struct.unpack('<4f', self.u.mem_read(self.data + 0x48, 16))
+
+        for width in (0, 1560, 1568, 1680, 1800):
+            with self.subTest(width=width):
+                self.assertEqual(capture(width), (1, 1, width or 1280, 720))
+        for size in ((512, 608), (1280, 100), (640, 720)):
+            self.assertEqual(capture(1568, size=size), (1, 1, *size))
+        for offset in ((1, 0), (0, 1)):
+            self.assertEqual(capture(1568, offset=offset), (1, 1, 1280, 720))
+        for key in (b'DynamicCaptureOn\0', b'CaptureOnly\0', b'CaptureOn', b''):
+            self.assertEqual(capture(1568, key=key), (1, 1, 1280, 720))
+        self.assertEqual(capture(1568, count=0), (1, 1, 1280, 720))
+        self.assertEqual(capture(1568, name_at=0xffffffff), (1, 1, 1280, 720))
+
     def test_layout(self):
         assert arm is not None
         for width in (0, 1560, 1680):

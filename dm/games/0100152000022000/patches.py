@@ -1,7 +1,7 @@
 """Mario Kart 8 Deluxe. Keep graphics setup, UI projection and capture dimensions in sync."""
 import struct
 
-from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, CMPR, LDP, LDP_POST, LDUR, STP_PRE, STRX
+from nso_asm import ADDI, ADDR, ADRP, B, BEQ, BL, CBNZW, CMPR, LDP, LDP_POST, LDRX, LDUR, STP_PRE, STRX
 from nso_match import MatchError
 
 
@@ -150,12 +150,12 @@ def layout(ctx, site):
     emit(0xbd004a62)  # str s2,[x19,#0x48]
     emit(B(ctx.here(), done))
 
-    # FLYT names are zero-padded. Compare 16 bytes including the terminator
-    # of each name here, within this record. The title art already has cover.
+    # Compare zero-padded FLYT names and the static capture property as
+    # two words. The title pictures already have cover.
     pictures = {'P_Border_T': scale_x, 'P_Border_B': scale_x,
                 'P_TiteleBG_00': done, 'P_TiteleBG_01': done}
     names = {}
-    for name in ('N_Monogram_00', *pictures):
+    for name in ('N_Monogram_00', 'CaptureOn', *pictures):
         names[name] = ctx.here()
         for word in struct.unpack('<4I', name.encode().ljust(16, b'\0')):
             emit(word)
@@ -167,6 +167,44 @@ def layout(ctx, site):
         emit(CMPR(10, 12))
         emit(0xfa4d0160)  # ccmp x11,x13,#0,eq
         emit(BEQ(ctx.here(), target))
+
+    def compare_tag(tag):
+        word, = struct.unpack('<I', tag)
+        emit(0x5280000d | ((word & 0xffff) << 5))  # movz w13,low
+        emit(0x72a0000d | ((word >> 16) << 5))  # movk w13,high,lsl #16
+        emit(CMPR(12, 13))
+
+    expand = ctx.here()
+    emit(0xbd005260)  # str s0,[x19,#0x50] (width, not child scale)
+    emit(B(ctx.here(), done))
+
+    # The fade freezes a full-canvas pan1 before drawing it through a pic1.
+    # A 1280-wide capture in a wider layout samples only the centre. Match
+    # the first usd1 property, CaptureOn, leaving DynamicCaptureOn alone.
+    capture = ctx.here()
+    emit(0xb940566c)  # ldr w12,[x19,#0x54] (height)
+    emit(0x52a8868d)  # mov w13,#720.0f
+    emit(CMPR(12, 13))
+    emit(BEQ(ctx.here(), done) | 1)
+    emit(0xb94032ac)  # ldr w12,[x21,#48] (translation Y)
+    emit(0x531f798c)  # accept both signs of zero
+    emit(CBNZW(12, ctx.here(), done))
+    emit(LDRX(12, 19, 0xa8 // 8))  # pane user data, optional
+    emit(CBNZW(12, ctx.here(), done) ^ 0x81000000)  # cbz x12,done
+    emit(0xb940058d)  # ldr w13,[x12,#4] (block size)
+    emit(0x710061bf)  # cmp w13,#24 (header and first entry)
+    emit(BEQ(ctx.here(), done) | 3)  # b.lo
+    emit(0x7940118e)  # ldrh w14,[x12,#8] (entry count)
+    emit(CBNZW(14, ctx.here(), done) ^ 0x01000000)
+    emit(0xb9400d8e)  # ldr w14,[x12,#12] (name offset from entry)
+    emit(ADDI(15, 14, 12 + len(b'CaptureOn\0')))
+    emit(CMPR(15, 13))
+    emit(BEQ(ctx.here(), done) | 8)  # b.hi: name outside block
+    emit(ADDR(12, 12, 14))
+    emit(LDUR(10, 12, 12))
+    emit(0x7940298b)  # ldrh w11,[x12,#20] (last letter and terminator)
+    match('CaptureOn', expand)
+    emit(B(ctx.here(), done))
 
     ctx.site(site, 'e923416d')
     ctx.put(site, [B(site, ctx.here())], 'menu proportions and full-width backgrounds')
@@ -183,20 +221,18 @@ def layout(ctx, site):
     emit(0xb940526c)  # ldr w12,[x19,#0x50]
     emit(CMPR(12, 9))
     emit(BEQ(ctx.here(), done) | 1)
-    # Only centered, canvas-wide pictures can expand. Resize the three
-    # patterned loading strips without touching the moving karts or text.
-    emit(0xb94002ac)  # ldr w12,[x21] (record type)
-    emit(0x528d2e0d)  # mov w13,#0x6970
-    emit(0x72a62c6d)  # movk w13,#0x3163,lsl #16 ('pic1')
-    emit(CMPR(12, 13))
-    emit(BEQ(ctx.here(), done) | 1)
     emit(0xb9402eac)  # ldr w12,[x21,#44] (translation X)
     emit(0x531f798c)  # lsl w12,w12,#1 (accept both signs of zero)
     emit(CBNZW(12, ctx.here(), done))
+    emit(0xb94002ac)  # ldr w12,[x21] (record type)
+    compare_tag(b'pan1')
+    emit(BEQ(ctx.here(), capture))
+    # Resize the three patterned loading strips without moving the karts.
+    compare_tag(b'pic1')
+    emit(BEQ(ctx.here(), done) | 1)
     for name, effect in pictures.items():
         match(name, effect)
-    emit(0xbd005260)  # str s0,[x19,#0x50] (width, not child scale)
-    emit(B(ctx.here(), done))
+    emit(B(ctx.here(), expand))
 
 
 MATCH_FRAME_STEP = {'main': [

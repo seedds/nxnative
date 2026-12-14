@@ -770,10 +770,26 @@ class Registry(unittest.TestCase):
             self.assertIn(off, (0x214, 0x314))
         self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
 
+    def _make_fde_image(self, fns):
+        import struct
+        out = bytearray(0x4000)
+        struct.pack_into('<I', out, 4, 0x20)
+        out[0x20:0x24] = b'MOD0'
+        struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+        out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+        struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
+        struct.pack_into('<II', out, 0x3200, 16, 0)
+        out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+        for i, (s, ws) in enumerate(sorted(fns.items())):
+            struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
+            fde = 0x3240 + i * 24
+            struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
+            struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
+        return out
+
     def test_cyberpunk_shader_cache_loader_locator(self):
         # Structural MATCH_STUBS locator for Cyberpunk 2077's shader-cache loader: locates reserve/typed/regular/compute/epilogue
         # on shifted offsets and reallocated registers, and fails closed on missing, ambiguous, clobbered, or extra-exit code.
-        import struct
         import types
         from nso_asm import B, BL, CBNZW, NOP
         from nso_match import locate_stubs
@@ -782,21 +798,7 @@ class Registry(unittest.TestCase):
         rule, = m.MATCH_STUBS['main']
         self.assertTrue(callable(rule.get('locate')))
 
-        def make_image(fns):
-            out = bytearray(0x4000)
-            struct.pack_into('<I', out, 4, 0x20)
-            out[0x20:0x24] = b'MOD0'
-            struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
-            out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
-            struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
-            struct.pack_into('<II', out, 0x3200, 16, 0)
-            out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
-            for i, (s, ws) in enumerate(sorted(fns.items())):
-                struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
-                fde = 0x3240 + i * 24
-                struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
-                struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
-            return out
+        make_image = self._make_fde_image
 
         def bcond(cond, frm, to):
             return 0x54000000 | ((((to - frm) >> 2) & 0x7ffff) << 5) | cond
@@ -903,11 +905,11 @@ class Registry(unittest.TestCase):
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_sdk_wide_rules_change_what_their_names_say(self):
-        # The modern rules replace the node area with 62 MB and the three large-region alignments with 2 MB, keeping the destination register.
-        # The older VammManager rules patch the reservation and alignment together. Check the exact replacements in each function.
+        # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
+        # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.
+        import nso_asm, nso_match
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
-        words = {m.node_area: ({'08fca752', '09fca752', 'e8230b32', 'e9230b32'}, {'087ca052', '097ca052'}),
-                 m.alignment: ({'0808a052', 'e8030a32', '0b40a052', 'eb030732', '0a00a852', 'ea030232'}, {'0804a052', '0b04a052', '0a04a052'})}
+        rules = {r['name']: r for r in m.MATCH_CUTS['sdk']}
         for rule in m.MATCH_CUTS['sdk']:
             with self.subTest(rule=rule['name']):
                 if rule['name'] == m.old_vamm:
@@ -916,10 +918,77 @@ class Registry(unittest.TestCase):
                         [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
                     )
                     continue
-                old_words, new_words = words[rule['name']]
-                for _, old, new, why in rule['cuts']:
-                    self.assertIn(old, old_words, why); self.assertIn(new, new_words, why)
-                    self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)
+                self.assertTrue(callable(rule.get('locate')))
+
+        NOP = 0xd503201f
+
+        make_sdk_image = self._make_fde_image
+
+        def make_node_fn(start, *, rd0=8, rd1=9, orr=False, stp_limit=False, with_stp12=True, with_limit_store=True):
+            ws = [NOP] * 50
+            c0 = (0x320b23e0 if orr else 0x52a7fc00) | rd0
+            c1 = (0x320b23e0 if orr else 0x52a7fc00) | rd1
+            ws[4] = c0
+            ws[6] = 0x8b000020 | (rd0 << 16) | rd0   # add x<rd0>, x1, x<rd0>
+            if with_stp12:
+                ws[8] = 0xa9000801                    # stp x1, x2, [x0]
+            if with_limit_store:
+                ws[10] = (0xa9028000 | rd0) if stp_limit else (0xf9001400 | rd0)
+            ws[12] = nso_asm.BL(start + 48, 0x100)
+            ws[30] = c1
+            ws[32] = 0xa9020000 | (rd1 << 10)         # stp x0, x<rd1>, [x0, #0x20]
+            ws[49] = 0xd65f03c0
+            return ws
+
+        def make_align_fn(*, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True):
+            ws = [NOP] * 60
+            ws[10] = 0xd35efc00 | (sz_hi << 5) | 10   # lsr x10, x<sz_hi>, #0x1e
+            ws[11] = 0xd359fc00 | (sz_mid << 5) | 9   # lsr x9, x<sz_mid>, #0x19
+            ws[12] = (0x320703e0 if orr else 0x52a04000) | r32m
+            ws[14] = (0x320203e0 if orr else 0x52a80000) | r1g
+            ws[16] = (0x320a03e0 if orr else 0x52a00800) | r4m
+            if with_csel:
+                ws[17] = 0x9a800000 | (r1g << 16) | (r32m << 5) | mid
+                ws[19] = 0x9a800000 | (mid << 16) | (r4m << 5) | out
+            if with_guard:
+                ws[24] = 0xb2402c00 | (out << 5) | 9   # orr x9, x<out>, #0xfff
+                ws[25] = 0xcb0003e0 | (out << 16) | out
+            ws[59] = 0xd65f03c0
+            return ws
+
+        node_rule, align_rule = rules[m.node_area], rules[m.alignment]
+        for label, fns, exp_offs, exp_news in [
+            ('node_mov_reallocated_regs', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, rd0=12, rd1=14)},
+             [0x400 + 16, 0x400 + 120], ['0c7ca052', '0e7ca052']),
+            ('node_orr_stp_limit', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, orr=True, stp_limit=True)},
+             [0x400 + 16, 0x400 + 120], ['087ca052', '097ca052']),
+        ]:
+            with self.subTest(pos=label):
+                cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [node_rule], lambda _: None, red=False)
+                self.assertEqual([c[0] for c in cuts], exp_offs)
+                self.assertEqual([c[2] for c in cuts], exp_news)
+
+        for label, fns, exp_news in [
+            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(r32m=15, r1g=14, r4m=13, mid=12, out=11)},
+             ['0f04a052', '0e04a052', '0d04a052']),
+            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True)},
+             ['0b04a052', '0a04a052', '0804a052']),
+        ]:
+            with self.subTest(pos=label):
+                cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [align_rule], lambda _: None, red=False)
+                self.assertEqual([c[2] for c in cuts], exp_news)
+
+        for label, rule, fns in [
+            ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
+            ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),
+            ('node_ambiguous', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400), 0x600: make_node_fn(0x600)}),
+            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(sz_hi=20, sz_mid=19)}),
+            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_csel=False)}),
+            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_guard=False)}),
+            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(), 0x600: make_align_fn()}),
+        ]:
+            with self.subTest(neg=label):
+                self.assertEqual(nso_match.resolve(make_sdk_image(fns), 0x2000, [rule], lambda _: None, red=False), [])
 
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():

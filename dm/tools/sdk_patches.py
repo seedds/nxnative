@@ -119,20 +119,140 @@
 #   placement aligns to 2 MB itself, so the alignment rule finds nothing). Unity 6 takes all its memory itself through nn::os::AllocateAddressRegion and AllocateMemoryPages, and without
 #   the cut its regions start after the node area: the alias region's high-water mark was +1.00 GB at nninitStartup and +3.00 GB in the first room of play, with 1.51 GB mapped. The
 #   constructor is at sdk+0x145bec (the movs at +0x145bfc and +0x145c68)
+import struct
+
+from nso_match import MatchError
+
 node_area, alignment = 'AddressRegionManager node area 1 GB → 62 MB', 'AllocateAddressRegion: regions of 4 MB and more aligned to 2 MB, as SDK 20'
-def mov(old, value):   # the original mov / orr of a constant, as the registered reasons name it (its destination register: the word's low 5 bits)
-    rd = int(old[:2], 16) & 31
-    return f'orr w{rd},wzr,#{value:#x}' if int(old[6:8], 16) == 0x32 else f'mov w{rd},#{value:#x}'
-def node(size, fingerprints, limit, limit_old, limit_new, occupied, occupied_old, occupied_new):
-    return {'name': node_area, 'size': size, 'fingerprints': fingerprints, 'cuts': [
-        (limit, limit_old, limit_new, f'AddressRegionManager constructor: node area limit {mov(limit_old, 0x3fe00000)} → {mov(limit_new, 0x3e00000)}'),
-        (occupied, occupied_old, occupied_new,
-         f'AddressRegionManager constructor: length of the node area registered as an occupied region {mov(occupied_old, 0x3fe00000)} → {mov(occupied_new, 0x3e00000)}')]}
-def align(size, fingerprints, old_32m, old_1g, old_4m):   # the three large classes' constants, at the same offsets in every implementation
-    return {'name': alignment, 'size': size, 'fingerprints': fingerprints, 'cuts': [
-        (0x64, old_32m, '0b04a052', f'AllocateAddressRegion: alignment of regions from 32 MB to 1 GB {mov(old_32m, 0x2000000)} → mov w11,#0x200000 (2 MB, as SDK 20)'),
-        (0x6c, old_1g, '0a04a052', f'AllocateAddressRegion: alignment of regions of 1 GB and more {mov(old_1g, 0x40000000)} → mov w10,#0x200000 (2 MB, as SDK 20)'),
-        (0x70, old_4m, '0804a052', f'AllocateAddressRegion: alignment of regions from 4 MB to 32 MB {mov(old_4m, 0x400000)} → mov w8,#0x200000 (2 MB, as SDK 20)')]}
+
+_node_mov, _node_orr, _node_new = 0x52a7fc00, 0x320b23e0, 0x52a07c00     # 0x3fe00000 → 0x3e00000
+_c32m = (0x52a04000, 0x320703e0)   # 0x2000000
+_c1g = (0x52a80000, 0x320203e0)    # 0x40000000
+_c4m = (0x52a00800, 0x320a03e0)    # 0x400000
+_align_new = 0x52a00400            # 0x200000
+
+
+def _le_hex(word):
+    return struct.pack('<I', word).hex()
+
+
+def _mov_asm(word, value):
+    rd = word & 31
+    return f'orr w{rd},wzr,#{value:#x}' if (word >> 24) == 0x32 else f'mov w{rd},#{value:#x}'
+
+
+def _locate_node_area(module):
+    """Locate AddressRegionManager::AddressRegionManager structurally across SDK 7–22 (Switch 1 & Switch 2)."""
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    matches = []
+    for s, e in module.functions.items():
+        if not (160 <= e - s <= 512) or e > module.text_end:
+            continue
+        si, ei = s // 4, e // 4
+        hits = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in (_node_mov, _node_orr)]
+        if len(hits) != 2:
+            continue
+        i0, i1 = hits
+        w0, w1 = words[i0], words[i1]
+        rd0, rd1 = w0 & 31, w1 & 31
+        if rd0 == 31 or rd1 == 31:
+            continue
+        bls = [i for i in range(i0 + 1, i1) if (words[i] & 0xfc000000) == 0x94000000]
+        if not bls:
+            continue
+        first_bl = bls[0]
+        # Limit calculation adds arg1 (x1) + 0x3fe00000, initializes [x0] = (x1, x2), and stores the limit at [x0, #0x28].
+        has_add_base = any(
+            (words[i] & 0xff20fc00) == 0x8b000000 and {((words[i] >> 5) & 31), ((words[i] >> 16) & 31)} == {1, rd0}
+            for i in range(i0 + 1, first_bl)
+        )
+        has_stp_1_2 = any(words[i] == 0xa9000801 for i in range(si, first_bl))
+        has_limit_store = any(
+            ((words[i] & 0xffffffe0) == 0xf9001400) or ((words[i] & 0xffff83e0) == 0xa9028000)
+            for i in range(i0 + 1, first_bl)
+        )
+        # Occupied region stores [node, #0x20] / #0x28 with rd1 after allocating the first node.
+        has_occ_store = any(
+            ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
+            for i in range(bls[-1] + 1, ei)
+        )
+        if not (has_add_base and has_stp_1_2 and has_limit_store and has_occ_store):
+            continue
+        matches.append((s, [
+            (4 * (i0 - si), _le_hex(w0), _le_hex(_node_new | rd0),
+             f'AddressRegionManager constructor: node area limit {_mov_asm(w0, 0x3fe00000)} → mov w{rd0},#0x3e00000'),
+            (4 * (i1 - si), _le_hex(w1), _le_hex(_node_new | rd1),
+             f'AddressRegionManager constructor: length of the node area registered as an occupied region {_mov_asm(w1, 0x3fe00000)} → mov w{rd1},#0x3e00000'),
+        ]))
+    if len(matches) != 1:
+        raise MatchError(f'{node_area}: expected 1 match, got {len(matches)}')
+    return matches[0]
+
+
+def _locate_allocate_alignment(module):
+    """Locate VammManager::AllocateAddressRegion's large-region size classes structurally (fails closed on SDK 20+)."""
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    matches = []
+    for s, e in module.functions.items():
+        if not (200 <= e - s <= 600) or e > module.text_end:
+            continue
+        si, ei = s // 4, e // 4
+        c32m = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in _c32m]
+        c1g = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in _c1g]
+        c4m = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in _c4m]
+        if len(c32m) != 1 or len(c1g) != 1 or len(c4m) != 1:
+            continue
+        i32m, i1g, i4m = c32m[0], c1g[0], c4m[0]
+        r32m, r1g, r4m = words[i32m] & 31, words[i1g] & 31, words[i4m] & 31
+        if len({r32m, r1g, r4m, 31}) != 4:
+            continue
+        # Must shift the same size register by 30 (1 GB) and 25 (32 MB).
+        hi_regs = {(words[i] >> 5) & 31 for i in range(si, ei) if (words[i] & 0xfffffc00) == 0xd35efc00}
+        mid_shift_regs = {(words[i] >> 5) & 31 for i in range(si, ei) if (words[i] & 0xfffffc00) == 0xd359fc00}
+        if not (hi_regs & mid_shift_regs):
+            continue
+        # Followed by a two-step csel chain combining 1 GB / 32 MB / 4 MB alignments, then orr #0xfff and neg.
+        last_const = max(i32m, i1g, i4m)
+        csels = [(i, words[i]) for i in range(last_const + 1, min(ei, last_const + 16))
+                 if (words[i] & 0xffe00c00) == 0x9a800000 and ((words[i] >> 12) & 15) in (0, 1)]
+        mid_regs = {cw & 31 for _, cw in csels if {((cw >> 5) & 31), ((cw >> 16) & 31)} == {r32m, r1g}}
+        out_regs = {(ci, cw & 31) for ci, cw in csels
+                    if {((cw >> 5) & 31), ((cw >> 16) & 31)} & {r4m} and {((cw >> 5) & 31), ((cw >> 16) & 31)} & mid_regs}
+        if not out_regs:
+            continue
+        last_csel_i, align_reg = max(out_regs)
+        has_orr_fff = any(
+            (words[i] & 0xfffffc00) == 0xb2402c00 and ((words[i] >> 5) & 31) == align_reg
+            for i in range(last_csel_i + 1, min(ei, last_csel_i + 24))
+        )
+        has_neg = any(
+            (words[i] & 0xffe0ffe0) == 0xcb0003e0 and ((words[i] >> 16) & 31) == align_reg
+            for i in range(last_csel_i + 1, min(ei, last_csel_i + 24))
+        )
+        if not (has_orr_fff and has_neg):
+            continue
+        w32m, w1g, w4m = words[i32m], words[i1g], words[i4m]
+        matches.append((s, [
+            (4 * (i32m - si), _le_hex(w32m), _le_hex(_align_new | r32m),
+             f'AllocateAddressRegion: alignment of regions from 32 MB to 1 GB {_mov_asm(w32m, 0x2000000)} → mov w{r32m},#0x200000 (2 MB, as SDK 20)'),
+            (4 * (i1g - si), _le_hex(w1g), _le_hex(_align_new | r1g),
+             f'AllocateAddressRegion: alignment of regions of 1 GB and more {_mov_asm(w1g, 0x40000000)} → mov w{r1g},#0x200000 (2 MB, as SDK 20)'),
+            (4 * (i4m - si), _le_hex(w4m), _le_hex(_align_new | r4m),
+             f'AllocateAddressRegion: alignment of regions from 4 MB to 32 MB {_mov_asm(w4m, 0x400000)} → mov w{r4m},#0x200000 (2 MB, as SDK 20)'),
+        ]))
+    if len(matches) != 1:
+        raise MatchError(f'{alignment}: expected 1 match, got {len(matches)}')
+    return matches[0]
+
+
+def node():
+    """Structural AddressRegionManager node-area rule."""
+    return {'name': node_area, 'locate': _locate_node_area}
+
+
+def align():
+    """Structural AllocateAddressRegion 2 MB alignment rule."""
+    return {'name': alignment, 'locate': _locate_allocate_alignment}
 
 
 old_vamm = 'Older VammManager: 64 MB node area and 32 MB large-region alignment'
@@ -156,51 +276,18 @@ MATCH_CUTS = {'sdk': [
     vamm(288, 0xb8, '1afa13cc6a6b823fde0b57f324da45b2dfbebfacb0d8dd09158a150d3d006609', '3726c7d94ae67a37e2c30df6ccf76e8ca7e9204a83b05cedb7a7631e8b3b5bab'),
     # SDK 4.4.0 (Kingdom Battle 1.9.589692). Reproduces all three original cut sites and replacement bytes.
     vamm(284, 0xb4, '4f75a781115b851e83adab390e7280d2b83750be14c5bee8e3936ebdbae14164', '4b4883a77c04ac0837a0d879215e7fdcd52796ed2dad6086adbbdbf5cb5d4dbb'),
-    # SDK 7.3.2 (DRAGON QUEST XI S), 8.2.1 (Super Smash Bros. Ultimate), 8.3.1 (Paper Mario: The Origami King)
-    node(276, ['5c81bb821d119d00ffcda6c3a4f1b827fc08c084fa53995e3a6262b5bf37cded'], 0x10, 'e9230b32', '097ca052', 0xb0, 'e9230b32', '097ca052'),
-    # SDK 10.4.1 (Advance Wars 1+2), 10.4.8 (Pikmin 4)
-    node(272, ['6fe2b1b95eced45e081611b786a8ff80b656bdcad6bd58082ee3264f5163ec44'], 0x10, 'e8230b32', '087ca052', 0xac, 'e9230b32', '097ca052'),
-    # SDK 11.4.3 (Pokémon Brilliant Diamond), 12.3.2 (OCTOPATH TRAVELER II), 12.3.9 (Xenoblade Chronicles 3), 13.3.5 (Mario + Rabbids Sparks of Hope), 14.3.0 (Batman: Arkham Knight)
-    node(272, ['3ab9bc1471da6658c861c809d8aa43b3be34fd78a65f7136cb346e442a52968b', '14660c33f9b064a429405d34d1ab0d1b8fd3867d5b335e2831afb59c2a399746'],
-         0x10, '08fca752', '087ca052', 0xac, '09fca752', '097ca052'),
-    # SDK 15.3.2 (Paper Mario: The Thousand-Year Door), 16.2.0 (Sea of Stars), 16.2.4 (Brain Memory Training Academy), 17.5.3 (Ace Attorney Investigations Collection),
-    # 18.3.2 (Absolum), 18.3.5 (Super Mario Galaxy)
-    node(240, ['cd7fb0efd387e5676d349376acf368b706116e089c30485f2d33970d9fb23145', 'd16909674e7f982f2fe1c765f7cd366341c2aaa9eb56a28c52a48d3c1057a126',
-               '3549234b3e27a013791bbd834b5ff7dd501a5826c4216c80961bd996eef556ea'], 0x10, '08fca752', '087ca052', 0xa4, '09fca752', '097ca052'),
-    # SDK 19.3.11 (Pokémon Legends: Z-A), 19.3.13 (Octopath Traveler 0), 20.5.19 (BALL x PIT), 20.5.22 (Tears of the Kingdom)
-    node(244, ['b02f0514e2cc25a65261ec23cefa9a1fe7b244b3db741f183deb334935541eee'], 0x10, '08fca752', '087ca052', 0x7c, '09fca752', '097ca052'),
-    # SDK 21.4.4 (Graveyard Keeper 2: sdk 14839413…), 21.4.7 (Super Woden Rally Edge, Silver Pines, Volcano Princess, Warhammer Survivors: sdk ab3835b2…, constructor at sdk+0x14fbe0),
-    # 22.2.0 (EA SPORTS FC 27, Well Dweller): the SDK 19 / 20 constructor, instruction for instruction up to its cold path, which gives each failing result its own abort (32 bytes more).
-    # Unity 6 takes all its memory as address regions (Hollow Knight: Silksong's reason); region placement on SDK 21.4 aligns to 64 KB or 2 MB only (sdk+0x14fd00)
-    node(276, ['5bd99a6aa6e6f4be9dcc6bef7a506abd9d0e5cd83e7d55bfa3efb9906a86c758', '8960fe237061c387226a3775daf750a646dd0ee12eccf3d1340248683a6a7d78'],
-         0x10, '08fca752', '087ca052', 0x7c, '09fca752', '097ca052'),
-    # SDK 22.2.0 built for the Switch 2 (Fire Emblem Fortune's Weave): the constructor at sdk+0x16ba30 with return address signing and its own frame. The host's StandardAllocator cap counts on the
-    # 62 MB (alias_room): with 1 GB the capped region did not fit the alias region
-    node(328, ['5f2f7a70fa5c25aeb7020f75dc785fd6ffe6c2f5c72d8fcb30e0ea9a0bb4bbc5'], 0x18, '08fca752', '087ca052', 0xa4, '09fca752', '097ca052'),
-    # SDK 19.3.3 (Mario Kart World), 20.5.15 (Yoshi and the Mysterious Book, Hyrule Warriors: Age of Imprisonment), 20.5.19 (Donkey Kong Bananza) built for the Switch 2: the constructor at sdk+0x14df00 on 20.5.15, with
-    # return address signing. Unreal's engine region takes what the alias region has room for, counting on the 62 MB (alias_room): with 1 GB nninitStartup's AllocateAddressRegion fails and it exits
-    node(300, ['224e86858a769644c9ebfe39c77e214c7ac5f853c156118dd3136eba25ed64bf'], 0x18, '08fca752', '087ca052', 0xa4, '09fca752', '097ca052'),
-    # SDK 21.4.1 (Sonic Frontiers Definitive Edition), 21.4.2 (Orbitals), 21.4.3 (Resident Evil 4), 21.4.4 (Splatoon Raiders) built for the Switch 2: the constructor at sdk+0x16db70
-    # in all four, with return address signing: the 20.5 build's instructions in another order, with 32 more bytes on its cold path (an abort code per failing result). Unreal's
-    # engine region counts on the 62 MB (alias_room), as Yoshi and the Mysterious Book's. Region placement aligns to 64 KB or 2 MB only (sdk+0x16dd14), as SDK 20
-    node(332, ['6d2c1d5b09b45ecc467fb4a5d7a4c7c88015ba19798969418def4eaf83e6774d'], 0x18, '08fca752', '087ca052', 0xa4, '09fca752', '097ca052'),
-    # SDK 7.3.2 (DRAGON QUEST XI S), 8.2.1 (Super Smash Bros. Ultimate), 8.3.1 (Paper Mario: The Origami King), 10.4.1 (Advance Wars 1+2), 10.4.8 (Pikmin 4)
-    align(352, ['006abd214d94c93386735550cee4fe7708bc1f0d1812663123cfa3b9611f1533', '42167e4d3c710e11937e45a9e420fdd0ed9a410386c17da4d1d896b847d3b0d6'], 'eb030732', 'ea030232', 'e8030a32'),
-    # SDK 11.4.0 (Pokémon Legends: Arceus, Kirby and the Forgotten Land): the next rule's size classes with 8 more bytes of body; the 4 GB StandardAllocator region of Arceus's nninitStartup
-    # (the host's cap) fits after the 62 MB node area only with it
-    align(360, ['b8c0853dcad6b42ca2d504945c9944dd913a991297499e700a97a85bcf5a77c2'], '0b40a052', '0a00a852', '0808a052'),
-    # SDK 12.3.2 (OCTOPATH TRAVELER II), 12.3.9 (Xenoblade Chronicles 3), 13.3.5 (Mario + Rabbids Sparks of Hope), 14.3.0 (Batman: Arkham Knight), 15.3.2 (Paper Mario: The Thousand-Year Door)
-    align(352, ['4bec18d9a1f8c73408e95b54d971b2ae87ccb5451b185e3378c05801ad03fa39', '57ad718ebd4e8ebf49a3199c62e1ba2002867df5d124cfee6b4d30aeffee0b8d'], '0b40a052', '0a00a852', '0808a052'),
-    # SDK 16.2.0 (Sea of Stars), 18.3.2 (Absolum), 18.3.5 (Super Mario Galaxy)
-    align(388, ['bb9debe722dc0807c947365b7acfb1aa84f82af125e981f31b1d02b44d8032c8', '58845d068f4e828c39e03f66fbe03487387404183b0bcc14068eb45b571d2c02'], '0b40a052', '0a00a852', '0808a052'),
+    # SDK 7–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
+    node(),
+    # SDK 7–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
+    align(),
 ]}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
     {'what': 'node area 1 GB → 62 MB and regions of 4 MB and more aligned to 2 MB, as SDK 20: the SDK-wide rules', 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
-     'checked': '20 registered builds rewritten byte-identical with the rules alone, 2026-10-29 and 2026-10-30; the 2 MB alignment on every sdk build on the drive, 2026-10-30',
-     'why': 'one rule per reviewed implementation; every sdk build without CUTS gets them'},
+     'checked': '20 registered builds rewritten byte-identical with the rules alone, 2026-10-29 and 2026-10-30; structural locators verified byte-identical across all 23 unique sdk build IDs on drive (node area 23/23, 2 MB alignment 3/3 pre-SDK-20), 2026-12-14',
+     'why': 'structural locators cover modern Switch 1 and Switch 2 SDK implementations and fail closed on SDK 20+ alignment; every sdk build without CUTS gets them'},
     {'what': old_vamm, 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
      'why': 'the two older SDK implementations need smaller reservations and alignment to fit the iPhone alias region after the Snowdrop metadata reservation',
      'checked': 'both function pairs reproduced all three exact cuts on the two original SDK builds, with six more equivalent implementations found in 48 distinct SDK builds'},

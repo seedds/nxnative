@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -359,6 +360,14 @@ int dm_amiibo_scan(const char *path) {
     if (g_nfp_state == NFP_STATE_FOUND || g_nfp_state == NFP_STATE_MOUNTED) {
         LOG("nfp: %s ignored: %s is still active on the reader (remove it or wait for the game to finish)", path, g_tag.name);
         pthread_mutex_unlock(&g_nfp_mu); return -1;
+    }
+    // DM_AMIIBO_RANDOM_UID=1: each scan is a new tag with a random NXP UID (its two check bytes recomputed), so a game that allows each amiibo once a day
+    // takes it as another amiibo; the application area the host keeps per UID starts empty
+    const char *rnd = getenv("DM_AMIIBO_RANDOM_UID");
+    if (rnd && !strcmp(rnd, "1")) {
+        uint8_t u[7]; arc4random_buf(u, sizeof u); u[0] = 0x04;
+        raw[0] = u[0]; raw[1] = u[1]; raw[2] = u[2]; raw[3] = 0x88 ^ u[0] ^ u[1] ^ u[2];
+        raw[4] = u[3]; raw[5] = u[4]; raw[6] = u[5]; raw[7] = u[6]; raw[8] = u[3] ^ u[4] ^ u[5] ^ u[6];
     }
     memcpy(g_tag.dump, raw, sizeof raw); g_tag.present = 1; g_tag.lift_ns = 0; g_tag.gen++;
     const char *base = strrchr(path, '/'); snprintf(g_tag.name, sizeof g_tag.name, "%s", base ? base + 1 : path);

@@ -191,6 +191,18 @@ int main(void) {
         dm_amiibo_remove();
         CHECK(device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && tag_info(out, &h) == NFP_RES_TAG_NOT_FOUND, "taking the amiibo away signals deactivate and moves to removed");
         CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "scanning again after removal during detection finds the new tag");
+        uint8_t own_uid[7], uid[7]; nfp_uid(own_uid);
+        dm_amiibo_remove();
+        setenv("DM_AMIIBO_RANDOM_UID", "1", 1);
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "a scan with random amiibo IDs is found");
+        nfp_uid(uid);
+        CHECK(memcmp(uid, own_uid, 7) && uid[0] == 0x04 && g_tag.dump[3] == (0x88 ^ uid[0] ^ uid[1] ^ uid[2]) && g_tag.dump[8] == (uid[3] ^ uid[4] ^ uid[5] ^ uid[6]),
+              "DM_AMIIBO_RANDOM_UID=1: the scan is a new NXP tag, its two check bytes recomputed");
+        unsetenv("DM_AMIIBO_RANDOM_UID");
+        dm_amiibo_remove();
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "a scan without the switch is found");
+        nfp_uid(uid);
+        CHECK(!memcmp(uid, own_uid, 7), "without the switch the scan keeps the dump's own UID");
         // Timed virtual tap lifecycle and Horizon Mount state contract
         atomic_store(&signal_count, 0);
         atomic_fetch_add(&test_now, 10 * NFP_TAP_HOLD_NS);

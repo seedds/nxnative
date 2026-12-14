@@ -1,0 +1,35 @@
+# Touhou Danmaku Kagura Phantasia Lost 1.18.1 (v2490368), Unity 6000.0.68f1 IL2CPP, Nintendo SDK 21.4.0, NVN 55.15.
+
+# ---- Identity ----
+title_id	010082301EC24000
+program_id	010082301EC24000
+
+# ---- App ----
+name	Touhou Danmaku Kagura Phantasia Lost
+ipa	TouhouDanmakuKaguraPhantasiaLost.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v2490368	1.18.1	main=789f6cf7c6d07c4a7c384677ea166d4b	subsdk0=d1770b1cd0a7973d003e8db801800d79	sdk=cff2680fe74cb7d8d13b525730d1a7fd
+package	v2490368
+shader_versions	v2490368
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/prefab/heqetworld/texture/chip.xab
+zip_store	.awb:.bundle:.db:.ress:.usme:.xab:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity maps memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Match the game's NVN near depth when prebuilding pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Touhou Danmaku Kagura Phantasia Lost shaders

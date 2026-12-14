@@ -428,6 +428,48 @@ static void budget_stop_case(NSString *dir) {
     g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
 }
 
+static WarmTask *make_warm_task(int kind, NSString *vkey, NSString *fkey, NSString *tkey, NSUInteger nrows) {
+    WarmTask *t = [WarmTask new];
+    t->kind = kind;
+    if (kind == 2) { t->key = vkey; t->stage = 5; }
+    else {
+        t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
+        t->rs = [NSMutableArray arrayWithCapacity:nrows];
+        NSData *dummy = [NSData dataWithBytes:"x" length:1];
+        for (NSUInteger i = 0; i < nrows; i++) [t->rs addObject:dummy];
+    }
+    return t;
+}
+
+static void warm_order_case(void) {
+    EXPECT("warm_order: empty array stays empty", 0, warm_order(@[]).count);
+    WarmTask *solo = make_warm_task(2, @"c_only", nil, nil, 1);
+    NSArray<WarmTask *> *one = warm_order(@[solo]);
+    EXPECT("warm_order: single task stays unchanged", 1, one.count == 1 && one[0] == solo);
+
+    // Interleave C, R, and M tasks:
+    //   ts_big (M, task shader): 4 rows (t4, t6, t8, t10) — outranks all R chains (#4074)
+    //   vs_a (R): 1 + 2 = 3 rows (t3, t9) and vs_b (R): 2 + 1 = 3 rows (t1, t7) — equal counts grouped by key in list order
+    //   ms_solo (M, mesh shader): 2 rows (t2 without task + t8 with ts_big) — t2 ranks by mesh count (2) ahead of singletons
+    //   single-row tasks (t0 C, t5 R, t11 M): keep original list order
+    WarmTask *t0 = make_warm_task(2, @"c0", nil, nil, 1);
+    WarmTask *t1 = make_warm_task(1, @"vs_b", @"fs0", nil, 2);
+    WarmTask *t2 = make_warm_task(3, @"ms_solo", @"fs0", nil, 1);
+    WarmTask *t3 = make_warm_task(1, @"vs_a", @"fs0", nil, 1);
+    WarmTask *t4 = make_warm_task(3, @"ms0", @"fs0", @"ts_big", 1);
+    WarmTask *t5 = make_warm_task(1, @"vs_single", @"fs0", nil, 1);
+    WarmTask *t6 = make_warm_task(3, @"ms1", @"fs0", @"ts_big", 1);
+    WarmTask *t7 = make_warm_task(1, @"vs_b", @"fs1", nil, 1);
+    WarmTask *t8 = make_warm_task(3, @"ms_solo", @"fs1", @"ts_big", 1);
+    WarmTask *t9 = make_warm_task(1, @"vs_a", @"fs1", nil, 2);
+    WarmTask *t10 = make_warm_task(3, @"ms2", @"fs0", @"ts_big", 1);
+    WarmTask *t11 = make_warm_task(3, @"ms_one", @"fs0", nil, 1);
+
+    NSArray<WarmTask *> *got = warm_order(@[t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]);
+    NSArray<WarmTask *> *want = @[t4, t6, t8, t10, t3, t9, t1, t7, t2, t0, t5, t11];
+    EXPECT("warm_order: longest claimed-shader chains first across R/M/C, grouped stably", 1, [got isEqualToArray:want]);
+}
+
 static NSString *compile_only_manifest(NSString *dir) {
     pso_key k0 = {0}, k1 = {0}, k_depth = {0};
     k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
@@ -650,6 +692,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     native_mesh(@(dir));
     geometry_reader(@(dir));
     budget_stop_case(@(dir));
+    warm_order_case();
     if (g_comp4) run_compile_only_suite(argv[0], @(dir));
     const char *mode = getenv("DM_PSO_MTL4");
     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);

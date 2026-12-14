@@ -19787,8 +19787,61 @@ static int prepare_workers(void) {
     if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
     return n;
 }
+// Compile-only prewarm task order (mirroring pre_order for pso_prebuild): hand out tasks by the total row count of their
+// longest fn_claim-serialized shader function, most first, grouping each bottleneck shader's tasks together in list order.
+// Covers render (vertex), mesh (max of task and mesh: fn_ids claims both) and compute (kernel) so long serial chains start
+// at t = 0 and overlap with other workers via warm_later_take instead of piling up single-threaded at the end (#4074).
+static NSArray<WarmTask *> *warm_order(NSArray<WarmTask *> *tasks) {
+    NSUInteger n = tasks.count;
+    if (n <= 1) return tasks;
+    NSMutableDictionary<NSString *, NSNumber *> *vc = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *tc = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *mc = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *cc = [NSMutableDictionary dictionary];
+    for (WarmTask *t in tasks) {
+        NSUInteger rows = t->kind == 2 ? 1 : t->rs.count;
+        if (t->kind == 1 && t->vkey) vc[t->vkey] = @(vc[t->vkey].unsignedIntegerValue + rows);
+        else if (t->kind == 3) {
+            if (t->vkey) mc[t->vkey] = @(mc[t->vkey].unsignedIntegerValue + rows);
+            if (t->tkey) tc[t->tkey] = @(tc[t->tkey].unsignedIntegerValue + rows);
+        } else if (t->kind == 2 && t->key) cc[t->key] = @(cc[t->key].unsignedIntegerValue + rows);
+    }
+    NSUInteger *cnt = calloc(n, sizeof(NSUInteger));
+    uint8_t *tag = calloc(n, sizeof(uint8_t));
+    if (!cnt || !tag) { free(cnt); free(tag); return tasks; }
+    for (NSUInteger i = 0; i < n; i++) {
+        WarmTask *t = tasks[i];
+        if (t->kind == 1 && t->vkey) {
+            cnt[i] = vc[t->vkey].unsignedIntegerValue; tag[i] = 1;
+        } else if (t->kind == 3) {
+            NSUInteger m = t->vkey ? mc[t->vkey].unsignedIntegerValue : 0;
+            NSUInteger k = t->tkey ? tc[t->tkey].unsignedIntegerValue : 0;
+            if (k >= m && t->tkey) { cnt[i] = k; tag[i] = 2; }
+            else if (t->vkey) { cnt[i] = m; tag[i] = 3; }
+        } else if (t->kind == 2 && t->key) {
+            cnt[i] = cc[t->key].unsignedIntegerValue; tag[i] = 4;
+        }
+    }
+    NSMutableArray<NSNumber *> *ord = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) [ord addObject:@(i)];
+    [ord sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        NSUInteger ia = a.unsignedIntegerValue, ib = b.unsignedIntegerValue;
+        if (cnt[ia] != cnt[ib]) return cnt[ia] > cnt[ib] ? NSOrderedAscending : NSOrderedDescending;
+        if (cnt[ia] <= 1) return NSOrderedSame;   // single-row shaders keep list order
+        if (tag[ia] != tag[ib]) return tag[ia] < tag[ib] ? NSOrderedAscending : NSOrderedDescending;
+        NSString *ka = tag[ia] == 2 ? tasks[ia]->tkey : tag[ia] == 4 ? tasks[ia]->key : tasks[ia]->vkey;
+        NSString *kb = tag[ib] == 2 ? tasks[ib]->tkey : tag[ib] == 4 ? tasks[ib]->key : tasks[ib]->vkey;
+        return ka && kb ? [ka compare:kb] : NSOrderedSame;
+    }];
+    NSMutableArray<WarmTask *> *out = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) [out addObject:tasks[ord[i].unsignedIntegerValue]];
+    free(cnt); free(tag);
+    return out;
+}
 static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
-    int workers = prepare_workers(); long n = (long)tasks.count;
+    int workers = prepare_workers();
+    NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
+    long n = (long)ordered.count;
     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
     arch_batch_begin();
     warm_later_reset();
@@ -19802,7 +19855,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
             if (wl) { warm_run_later(wl); continue; }
             long i = atomic_fetch_add(&next, 1);
             if (i >= n) break;
-            warm_task(tasks[(NSUInteger)i]);
+            warm_task(ordered[(NSUInteger)i]);
         }
         for (WarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
@@ -19983,7 +20036,7 @@ static NSArray<NSString *> *warm_paths(const char *e) {
 // libraries, the same descriptor pso_desc makes from a row's pso_skey and the shader's reflection, which only this code knows), as the R rows' bases, the C rows' compute pipelines
 // and the M rows' mesh pipelines. No specialization (pso_build: none is archived). Returns the lines
 static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
-    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
+    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_order(warm_parse(paths, &lines));
     MLOG("pipeline prebuild: %ld prewarm lines of %s in %lu tasks, %d workers", lines, [paths componentsJoinedByString:@" and "].UTF8String, (unsigned long)tasks.count, threads);
     uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived; __block _Atomic long next = 0; long n = (long)tasks.count;
     warm_later_reset();

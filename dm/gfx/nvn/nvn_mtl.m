@@ -16857,9 +16857,32 @@ static int arch_retire(NSString *p) {
 // (state == 1): files written in this process or listed in arch_compat.tsv under the current (gpu, os) header start at 1;
 // unverified files (state == 0, e.g. after an OS update) probe once via direct MTL4Archive without compiling, promoting to
 // 1 on hit or -1 on miss.
-@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state; } @end
-@implementation ArchCompat @end
+// An archive's first use in lookupArchives makes the driver open the file again by its path (AGX Metal4To3ConversionUtility::convertBinaryArchives, macOS 26.6: an MTLBinaryArchive made
+// under a call_once in the MTL4Archive, so the result, also nil, is kept for the archive's life), and a file no longer at that path is an exception there (nil put into an array). The
+// archive itself needs no path once it is open. So before a file an open archive was made from leaves its path (arch_compact_finish, arch_sweep), arch_path_gone marks it: from there
+// its pipelines come from the MTL4Archive directly, unless the driver has already opened the file (opened). path: held shared over the first such use, exclusively to mark it gone, so
+// the file is never removed between the check and the driver's open; a lookup never waits for it (arch_fast_begin: the direct way serves it meanwhile)
+@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state, opened; int gone; pthread_rwlock_t path; } @end
+@implementation ArchCompat
+- (instancetype)init { if ((self = [super init])) pthread_rwlock_init(&path, NULL); return self; }
+- (void)dealloc { pthread_rwlock_destroy(&path); }
+@end
 static char g_arch_compat_tag;
+enum { ARCH_FAST_NO, ARCH_FAST_OPENED, ARCH_FAST_LOCKED };   // arch_fast_begin: lookupArchives may not be used, may be, may be with c->path held until arch_fast_end
+static int arch_fast_begin(ArchCompat *c) {
+    if (atomic_load_explicit(&c->opened, memory_order_acquire)) return ARCH_FAST_OPENED;
+    if (pthread_rwlock_tryrdlock(&c->path)) return ARCH_FAST_NO;
+    if (!c->gone) return ARCH_FAST_LOCKED;
+    pthread_rwlock_unlock(&c->path); return ARCH_FAST_NO;
+}
+static void arch_fast_end(ArchCompat *c, int how) {
+    if (how != ARCH_FAST_LOCKED) return;
+    atomic_store_explicit(&c->opened, 1, memory_order_release); pthread_rwlock_unlock(&c->path);
+}
+static void arch_path_gone(id<MTL4Archive> a) {   // call before the file of an archive that lookups can still reach is removed or moved
+    ArchCompat *c = a ? objc_getAssociatedObject(a, &g_arch_compat_tag) : nil; if (!c) return;   // none: never used in lookupArchives
+    pthread_rwlock_wrlock(&c->path); c->gone = 1; pthread_rwlock_unlock(&c->path);
+}
 static os_unfair_lock g_arch_compat_lock = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_arch_compat_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_arch_compat_dir;
@@ -16958,7 +16981,9 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
         int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
         if (st < 0) return nil;
-        id ps = (st == 1 && g_comp4) ? ask_comp(named) : nil;
+        int fast = st == 1 && g_comp4 ? arch_fast_begin(c) : ARCH_FAST_NO;
+        id ps = fast != ARCH_FAST_NO ? ask_comp(named) : nil;
+        if (fast != ARCH_FAST_NO) arch_fast_end(c, fast);
         if (!ps) ps = ask(named);
         if (c) {
             if (ps) { if (st == 0) arch_compat_mark_ok(c); }
@@ -17470,6 +17495,7 @@ static void arch_sweep(void) {
         id<MTL4Archive> a = u->a;
         if (a && arch_compact_takes(a)) continue;
         unsigned long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:u->path error:nil] fileSize];
+        arch_path_gone(a);   // the index still names it: a later draw may want a pipeline in it
         if (arch_retire(u->path)) { u->gone = 1; n++; np += u->pf; bytes += size; }
     }
     if (np && pairs == 3 && g_arch_dir) unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
@@ -18237,7 +18263,8 @@ static void arch_note_new(void) {   // a base was compiled: try a flush after on
 static void arch_compact_finish(void) {   // after every period that may hold recaptured bases is written (arch_write): the old files go once their bases are in the new ones
     if (!g_compact_files || !g_compacted) return;
     if (g_compact_bad) { MLOG("[RED] pipeline archive: compaction left the old files (a flush failed, or a base was not captured again)"); g_compact_files = nil; return; }   // once, as below
-    int gone = 0; for (NSUInteger i = 0; i < g_compact_files.count; i++) if (!g_compact_state || g_compact_state[i]) { unlink(g_compact_files[i].fileSystemRepresentation); unlink(arch_keys_path(g_compact_files[i]).fileSystemRepresentation); gone++; }
+    NSArray<id<MTL4Archive>> *run = g_arch_run.count ? g_arch_run : g_arch4;   // in g_compact_files' order (arch_compact_takes)
+    int gone = 0; for (NSUInteger i = 0; i < g_compact_files.count; i++) if (!g_compact_state || g_compact_state[i]) { if (i < run.count) arch_path_gone(run[i]); unlink(g_compact_files[i].fileSystemRepresentation); unlink(arch_keys_path(g_compact_files[i]).fileSystemRepresentation); gone++; }
     MLOG("pipeline archive compacted: %d files of bases with a vertex layout gave %d bases to the files just written and were removed", gone, (int)g_compacted);
     g_compact_files = nil;
 }

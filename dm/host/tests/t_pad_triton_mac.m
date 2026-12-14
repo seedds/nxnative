@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include "../dm_input.h"
 #include "../pad_triton.h"
+#include "../pad_slots.h"
 
 @interface TestDev : NSObject
 @property int vid, pid, iface; @property uint64_t entry; @property NSString *name, *unique;
@@ -130,11 +131,19 @@ static int (*g_hidpad_triton)(IOHIDDeviceRef);   // pad_hid_mac.h's
 static int attached, detached, reads, motions, changes, player = -1;
 static uint64_t buttons;
 static int tripad_player(const triton_pad *d) { (void)d; return player; }
-static void tripad_attach(triton_pad *d) { (void)d; attached++; player = 0; }
-static void tripad_detach(triton_pad *d) { assert(!d->live); detached++; player = -1; }
+static pad_slots slots; static int triton_slot;
+static void tripad_attach(triton_pad *d) { attached++; player = 0; triton_slot = pad_slot_take(&slots, d, d->name); }
+static void tripad_detach(triton_pad *d) { assert(!d->live); detached++; player = -1; pad_slot_free(&slots, d); }
 static void tripad_read(triton_pad *d) { reads++; buttons = d->st.buttons; }
 static void tripad_motion(triton_pad *d, const float acc[3], const float rot[3], uint64_t ns) { (void)d; (void)acc; (void)rot; (void)ns; motions++; }
-static void triton_models_changed(void) { changes++; }
+// GameController's controller of it, a player since it connected: as pads_changed, its slot is freed while it is left unread and taken again when it is given back
+static TestGC *g_gc;
+static void triton_models_changed(void) {
+    changes++;
+    if (!g_gc) return;
+    if (triton_gc_unread((GCController *)g_gc)) pad_slot_free(&slots, (__bridge const void *)g_gc);
+    else pad_slot_take(&slots, (__bridge const void *)g_gc, g_gc.vendorName.UTF8String);
+}
 static int cleared;
 void dm_motion_clear_hid(int p) { assert(p == 0); cleared++; }
 static void drain(void) { dispatch_sync(g_tri_out, ^{}); }
@@ -171,6 +180,12 @@ int main(void) {
         TestDev *busy = dev(TRITON_PID_USB, 0, nil, TRITON_STATE_LEN - 1); busy.refuse = kIOReturnExclusiveAccess; found(busy); assert(!g_tripads && !seized);
         // Steam holds it: left alone, not even opened
         steam_running = 1; found(dev(TRITON_PID_USB, 0, nil, TRITON_STATE_LEN - 1)); assert(!g_tripads && !seized); steam_running = 0;
+        // Steam Input sends it (SDL_GAMECONTROLLER_IGNORE_DEVICES), Steam not holding it yet: left alone, by pad_hid_mac.h too; another controller listed changes nothing
+        setenv("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x028e,0x28de/0x1302", 1);
+        TestDev *listed = dev(TRITON_PID_USB, 0, nil, TRITON_STATE_LEN - 1);
+        found(listed); assert(!g_tripads && !seized && triton_claims((__bridge IOHIDDeviceRef)listed));
+        setenv("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x028e", 1); assert(!triton_claims((__bridge IOHIDDeviceRef)listed));
+        unsetenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
         // Not its controller interface (a Puck's interface 1), and a sibling without the state report: not opened
         found(dev(TRITON_PID_PUCK, 1, nil, TRITON_STATE_LEN - 1));
         found(dev(TRITON_PID_BT, -1, @"bt-c", 16));
@@ -179,6 +194,7 @@ int main(void) {
         // A controller over Bluetooth: opened exclusively and scheduled, its settings sent; a controller from its first report
         TestGC *gc = [TestGC new]; gc.vendorName = @"Steam Controller";
         assert(!triton_gc_unread((GCController *)gc));
+        g_gc = gc; assert(pad_slot_take(&slots, (__bridge const void *)gc, "Steam Controller") == 0);   // GameController listed it first: player 1
         TestDev *bt = dev(TRITON_PID_BT, -1, @"bt-d", TRITON_STATE_LEN - 1);
         found(bt); drain();
         assert(seized == 1 && bt.opened == 1 && bt.scheduled == 1 && g_tripads && !g_tripads->live && nfeats == 2);
@@ -186,6 +202,7 @@ int main(void) {
         found(bt); assert(seized == 1);   // matched again: nothing more
         state(bt, 1u << TRITON_B_EAST); drain();
         assert(attached == 1 && reads == 1 && buttons == DM_BTN_A && motions == 1 && g_tripads->live && changes == 1 && nfeats == 4);
+        assert(triton_slot == 0 && pad_slot_mask(&slots) == 1);   // it takes that player over, alone
         // GameController's controller of it is unread now; pad_hid_mac.h leaves its other interfaces alone (same physical device), not another controller's
         assert(triton_gc_unread((GCController *)gc));
         TestGC *other = [TestGC new]; other.vendorName = @"Xbox Wireless Controller"; assert(!triton_gc_unread((GCController *)other));
@@ -201,12 +218,18 @@ int main(void) {
         hs.motor[0].amplitude_low = 0; hs.motor[1].amplitude_high = 0; dm_triton_rumble(&hs);
         for (int i = 0; i < 6; i++) triton_rumble_tick();
         drain(); assert(nrumbles == 5 && !rumbles[4][5] && !rumbles[4][8]);
+        // Its player lost mid-buzz (Reassign Players): the three silent reports still go out, then nothing
+        hs.motor[0].amplitude_low = 1; dm_triton_rumble(&hs); triton_rumble_tick(); player = -1;
+        for (int i = 0; i < 6; i++) triton_rumble_tick();
+        drain(); assert(nrumbles == 9 && rumbles[5][5] == 0xFF); for (int i = 6; i < 9; i++) assert(!rumbles[i][4] && !rumbles[i][5] && !rumbles[i][7] && !rumbles[i][8]);
+        player = 0; triton_rumble_clear_all(); triton_rumble_tick(); drain(); assert(nrumbles == 9);
         // Out of focus: no more motion
         triton_active(0); assert(cleared == 1); state(bt, 0); assert(motions == 1 && reads == 2); triton_active(1);
 
         // Removed: no longer a controller, closed after its writes, GameController's controller read again
         triton_removed(NULL, kIOReturnSuccess, NULL, (__bridge IOHIDDeviceRef)bt);
         assert(detached == 1 && !g_tripads && !bt.opened && !bt.scheduled && !bt.callback && !triton_gc_unread((GCController *)gc));
+        assert(pad_slot_of(&slots, (__bridge const void *)gc) == 0); g_gc = nil;   // given back, the same player
 
         // A Puck port: opened, no controller until it connects; its disconnect event makes it no controller, the device staying open
         TestDev *puck = dev(TRITON_PID_PUCK, 3, nil, TRITON_STATE_LEN - 1);

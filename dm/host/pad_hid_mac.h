@@ -69,7 +69,8 @@ static hid_pad *g_hidpads, *g_hidpads_waiting;   // waiting: GameController says
 static hid_pad *g_hidpads_gc;                    // GameController reads them: kept, unread, to count identical pads
 static hid_pad *g_hidpads_steam_idle;            // Steam Controller wireless receiver interfaces with no controller connected yet
 // pad_triton_mac.h, when it runs: whether it reads the Steam Controller (2026) this HID device belongs to. Its devices wait HIDPAD_TRITON_WAIT before they are
-// considered here, so that one it opens exclusively is never opened here first; one it does not read (Input Monitoring refused, Steam holding it) is then read as before
+// considered here, so that one it opens exclusively is never opened here first; one it does not read (Input Monitoring refused, Steam holding it) is then read as before,
+// except one Steam Input sends as its virtual pad
 static int (*g_hidpad_triton)(IOHIDDeviceRef);
 #define HIDPAD_TRITON_WAIT 1.0
 #define HIDPAD_GC_WAIT 2.0

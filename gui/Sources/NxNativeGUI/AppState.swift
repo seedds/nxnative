@@ -82,8 +82,10 @@ public final class AppState {
     private var libraryScanTask: Task<Void, Never>?
     private var libraryScanGeneration: UInt64 = 0
     public var runningGameIDs: Set<String> = []
+    public var trashingGameIDs: Set<String> = []
     public var lastSessionResults: [String: GameSessionResult] = [:]
     public var launchErrorMessage: String?
+    public var trashError: (game: GameBundle, message: String)?
 
     // Builder State
     public var buildConfig = BuildJobConfig()
@@ -275,21 +277,33 @@ public final class AppState {
 
     // MARK: - Library Management
 
-    public func refreshLibrary() {
+    public var libraryScanRootURLs: [URL] {
+        let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]))
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0) }
+    }
+
+    public func refreshLibrary(showProgress: Bool = true) {
         libraryScanTask?.cancel()
         libraryScanGeneration &+= 1
         let generation = libraryScanGeneration
-        let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        let urls = (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]) + pinnedAppPaths)
+        let urls = libraryScanRootURLs + pinnedAppPaths
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: $0) }
-        isScanningLibrary = true
+        if showProgress {
+            isScanningLibrary = true
+        }
         libraryScanTask = Task.detached(priority: .userInitiated) { [weak self] in
             let discovered = GameBundle.discover(in: urls, isCancelled: { Task.isCancelled })
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, !Task.isCancelled, self.libraryScanGeneration == generation else { return }
                 self.games = discovered
+                if let sheetGame = self.selectedGameForSheet,
+                   !discovered.contains(where: { $0.id == sheetGame.id }) {
+                    self.selectedGameForSheet = nil
+                }
                 self.isScanningLibrary = false
                 self.refreshFreshness()
                 self.refreshCleanableBuildFolders()
@@ -388,15 +402,61 @@ public final class AppState {
         refreshLibrary()
     }
 
+    /// True when `game` was pinned individually and is not covered by any scanned library folder,
+    /// so unpinning will actually remove it from Your Games.
+    public func canRemoveFromLibrary(_ game: GameBundle) -> Bool {
+        pinnedAppPaths.contains { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+            && !GameBundle.isApp(game.appURL, coveredBy: libraryScanRootURLs)
+    }
+
+    public func canTrash(_ game: GameBundle) -> Bool {
+        !runningGameIDs.contains(game.id)
+            && !isRebuilding(game)
+            && !isRebuildQueued(game)
+            && !trashingGameIDs.contains(game.id)
+    }
+
     public func removePinnedApp(_ game: GameBundle) {
-        pinnedAppPaths.removeAll { $0 == game.id }
-        refreshLibrary()
+        pinnedAppPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+        if selectedGameForSheet?.id == game.id {
+            selectedGameForSheet = nil
+        }
+        refreshLibrary(showProgress: false)
+    }
+
+    /// Moves `game`'s `.app` bundle to the macOS Trash off the main thread, leaving saves, cheats, and settings intact.
+    public func trashGame(_ game: GameBundle) {
+        guard canTrash(game) else { return }
+        trashError = nil
+        trashingGameIDs.insert(game.id)
+        let appURL = game.appURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                _ = try GameBundle.trashBundle(at: appURL)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.trashingGameIDs.remove(game.id)
+                    self.pinnedAppPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == game.id }
+                    self.games.removeAll { $0.id == game.id }
+                    if self.selectedGameForSheet?.id == game.id {
+                        self.selectedGameForSheet = nil
+                    }
+                    self.refreshLibrary(showProgress: false)
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.trashingGameIDs.remove(game.id)
+                    self.trashError = (game: game, message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     // MARK: - Launching Games
 
     public func launchGame(_ game: GameBundle, showNativeLauncher: Bool = false) {
-        guard !runningGameIDs.contains(game.id), !isRebuilding(game) else { return }
+        guard !runningGameIDs.contains(game.id), !isRebuilding(game), !trashingGameIDs.contains(game.id) else { return }
         launchErrorMessage = nil
         let options = LaunchOptions(skipNativeLauncher: !showNativeLauncher)
         do {
@@ -585,7 +645,7 @@ public final class AppState {
     /// now, or after the builds already queued.
     @discardableResult
     public func rebuild(_ game: GameBundle) -> RebuildAttempt {
-        guard !runningGameIDs.contains(game.id) else { return .running }
+        guard !runningGameIDs.contains(game.id), !trashingGameIDs.contains(game.id) else { return .running }
         guard let saved = buildHistory.load(titleID: game.titleID) else {
             return .noSavedBuild
         }
@@ -611,7 +671,7 @@ public final class AppState {
     /// Rebuilds `game` over its app in place using a newly chosen source folder or `.nup` file, remembering it on success.
     @discardableResult
     public func rebuild(_ game: GameBundle, withInputPath inputPath: String) -> Bool {
-        guard !runningGameIDs.contains(game.id) else { return false }
+        guard !runningGameIDs.contains(game.id), !trashingGameIDs.contains(game.id) else { return false }
         let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         var remember = buildHistory.load(titleID: game.titleID) ?? BuildJobConfig()

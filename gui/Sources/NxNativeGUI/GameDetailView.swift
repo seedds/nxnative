@@ -40,6 +40,7 @@ struct GameDetailView: View {
     @State private var logRedOnly = false
     @State private var logSearch = ""
     @State private var missingSourcePath: String?
+    @State private var showingTrashConfirmation = false
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
@@ -100,6 +101,14 @@ struct GameDetailView: View {
             Button("OK", role: .cancel) { cheatImportError = nil }
         } message: {
             Text(cheatImportError ?? "")
+        }
+        .confirmationDialog("Move \(game.name) to Trash?", isPresented: $showingTrashConfirmation, titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                onBack()
+                state.trashGame(game)
+            }
+        } message: {
+            Text("\(game.appURL.path)\n\nMoves the .app bundle to the Trash. Your saves, cheats, and settings in Application Support are kept.")
         }
         .onChange(of: selectedTab) { _, newTab in
             if newTab == .logs {
@@ -238,13 +247,17 @@ struct GameDetailView: View {
                         Button("Open Screenshots Folder") {
                             openOrCreateDirectory(game.albumURL)
                         }
-                        if state.pinnedAppPaths.contains(game.id) {
-                            Divider()
+                        Divider()
+                        if state.canRemoveFromLibrary(game) {
                             Button("Remove from Library", role: .destructive) {
                                 state.removePinnedApp(game)
                                 onBack()
                             }
                         }
+                        Button("Move .app to Trash…", role: .destructive) {
+                            showingTrashConfirmation = true
+                        }
+                        .disabled(!state.canTrash(game))
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }

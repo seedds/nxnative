@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
     @State private var gameToClean: GameBundle?
+    @State private var gameToTrash: GameBundle?
     @State private var missingSourceGame: (game: GameBundle, path: String)?
     @State private var rebuildBatchReport: RebuildBatchReport?
 
@@ -103,6 +104,20 @@ struct ContentView: View {
         } message: {
             Text(state.launchErrorMessage ?? "")
         }
+        .alert("Unable to Move App to Trash", isPresented: Binding(
+            get: { state.trashError != nil },
+            set: { if !$0 { state.trashError = nil } }
+        )) {
+            Button("Reveal .app in Finder") {
+                if let game = state.trashError?.game {
+                    NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
+                }
+                state.trashError = nil
+            }
+            Button("OK", role: .cancel) { state.trashError = nil }
+        } message: {
+            Text(state.trashError?.message ?? "")
+        }
         .alert("Saved source not found", isPresented: Binding(
             get: { missingSourceGame != nil },
             set: { if !$0 { missingSourceGame = nil } }
@@ -143,6 +158,17 @@ struct ContentView: View {
             }
         } message: {
             Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+        }
+        .confirmationDialog("Move \(gameToTrash?.name ?? "") to Trash?", isPresented: Binding(
+            get: { gameToTrash != nil },
+            set: { if !$0 { gameToTrash = nil } }
+        ), titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                if let game = gameToTrash { state.trashGame(game) }
+                gameToTrash = nil
+            }
+        } message: {
+            Text("\(gameToTrash?.appURL.path ?? "")\n\nMoves the .app bundle to the Trash. Your saves, cheats, and settings in Application Support are kept.")
         }
     }
 
@@ -756,13 +782,16 @@ struct ContentView: View {
                     ForEach(filteredGames) { game in
                         let rebuilding = state.isRebuilding(game)
                         let queued = state.isRebuildQueued(game)
+                        let trashing = state.trashingGameIDs.contains(game.id)
                         SimpleGameCard(
                             game: game,
                             isRunning: state.runningGameIDs.contains(game.id),
                             isRebuilding: rebuilding,
                             freshness: state.freshness[game.id],
                             canClean: !state.isBuildBusy && state.cleanableBuildFolder(for: game) != nil,
-                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued,
+                            canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued && !trashing,
+                            canRemoveFromLibrary: state.canRemoveFromLibrary(game),
+                            canTrash: state.canTrash(game),
                             rebuildLabel: rebuilding ? "Rebuilding…"
                                 : queued ? "Rebuild (queued)"
                                 : state.isBuildBusy ? "Queue Rebuild"
@@ -772,7 +801,9 @@ struct ContentView: View {
                             onConfigure: { state.selectedGameForSheet = game },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
                             onClean: { gameToClean = game },
-                            onRebuild: { handleRebuild(game) }
+                            onRebuild: { handleRebuild(game) },
+                            onRemoveFromLibrary: { state.removePinnedApp(game) },
+                            onTrash: { gameToTrash = game }
                         )
                     }
                 }
@@ -962,6 +993,8 @@ private struct SimpleGameCard: View {
     let freshness: AppFreshness?
     let canClean: Bool
     let canRebuild: Bool
+    let canRemoveFromLibrary: Bool
+    let canTrash: Bool
     let rebuildLabel: String
     let onPlay: () -> Void
     let onStop: () -> Void
@@ -969,6 +1002,8 @@ private struct SimpleGameCard: View {
     let onReveal: () -> Void
     let onClean: () -> Void
     let onRebuild: () -> Void
+    let onRemoveFromLibrary: () -> Void
+    let onTrash: () -> Void
     @State private var isHovering = false
 
     var body: some View {
@@ -1062,6 +1097,12 @@ private struct SimpleGameCard: View {
                 .disabled(!canRebuild)
             Button("Clean Build Folder…", action: onClean)
                 .disabled(!canClean)
+            Divider()
+            if canRemoveFromLibrary {
+                Button("Remove from Library", role: .destructive, action: onRemoveFromLibrary)
+            }
+            Button("Move .app to Trash…", role: .destructive, action: onTrash)
+                .disabled(!canTrash)
             if let freshness {
                 Divider()
                 Text(freshness.summary)

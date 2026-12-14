@@ -286,6 +286,121 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(visited, [rootA.standardizedFileURL.path])
     }
 
+    func testGameBundleScanRootCoverageMatchesDiscovery() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("nxnative-coverage-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func makeApp(at appURL: URL, name: String, titleID: String) throws {
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleName": name,
+                "CFBundleIdentifier": "org.nxnative.\(titleID.lowercased())",
+                "CFBundleShortVersionString": "1.0.0",
+                "CFBundleExecutable": "nxnative",
+                "DMTitleID": titleID
+            ]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        let scanRoot = tmp.appendingPathComponent("Apps", isDirectory: true)
+        let outsideRoot = tmp.appendingPathComponent("Outside", isDirectory: true)
+        let symlinkRoot = tmp.appendingPathComponent("AppsLink", isDirectory: true)
+        try fm.createDirectory(at: scanRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkRoot, withDestinationURL: scanRoot)
+
+        let direct = scanRoot.appendingPathComponent("Direct.app", isDirectory: true)
+        let maxDepthApp = scanRoot.appendingPathComponent("a/b/c/MaxDepth.app", isDirectory: true)
+        let tooDeepApp = scanRoot.appendingPathComponent("a/b/c/d/TooDeep.app", isDirectory: true)
+        let hiddenDirApp = scanRoot.appendingPathComponent(".hidden/HiddenDir.app", isDirectory: true)
+        let hiddenApp = scanRoot.appendingPathComponent(".Hidden.app", isDirectory: true)
+        let nestedInsideApp = direct.appendingPathComponent("Contents/Inner.app", isDirectory: true)
+        let outsideApp = outsideRoot.appendingPathComponent("Outside.app", isDirectory: true)
+
+        try makeApp(at: direct, name: "Direct", titleID: "0100000000000001")
+        try makeApp(at: maxDepthApp, name: "MaxDepth", titleID: "0100000000000002")
+        try makeApp(at: tooDeepApp, name: "TooDeep", titleID: "0100000000000003")
+        try makeApp(at: hiddenDirApp, name: "HiddenDir", titleID: "0100000000000004")
+        try makeApp(at: hiddenApp, name: "Hidden", titleID: "0100000000000005")
+        try makeApp(at: nestedInsideApp, name: "Inner", titleID: "0100000000000006")
+        try makeApp(at: outsideApp, name: "Outside", titleID: "0100000000000007")
+
+        let discoveredIDs = Set(GameBundle.discover(in: [scanRoot], maxDepth: 3).map(\.id))
+        let allApps = [direct, maxDepthApp, tooDeepApp, hiddenDirApp, hiddenApp, nestedInsideApp, outsideApp]
+        for app in allApps {
+            let expectedDiscovered = discoveredIDs.contains(app.standardizedFileURL.path)
+            XCTAssertEqual(
+                GameBundle.isApp(app, coveredBy: [scanRoot], maxDepth: 3),
+                expectedDiscovered,
+                "Coverage mismatch for \(app.path)"
+            )
+        }
+
+        XCTAssertTrue(GameBundle.isApp(direct, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertTrue(GameBundle.isApp(maxDepthApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(tooDeepApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(hiddenDirApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(hiddenApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(nestedInsideApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(outsideApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertTrue(GameBundle.isApp(direct, coveredBy: [symlinkRoot], maxDepth: 3))
+    }
+
+    func testGameBundleTrashBundleMovesValidAppAndRefusesNonNxNativePaths() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("nxnative-trash-test-\(UUID().uuidString)", isDirectory: true)
+        var trashedURL: URL?
+        defer {
+            if let trashedURL { try? fm.removeItem(at: trashedURL) }
+            try? fm.removeItem(at: tmp)
+        }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // Plain directory is refused
+        let plainDir = tmp.appendingPathComponent("NotAnApp", isDirectory: true)
+        try fm.createDirectory(at: plainDir, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try GameBundle.trashBundle(at: plainDir))
+        XCTAssertTrue(fm.fileExists(atPath: plainDir.path))
+
+        // Non-nxnative .app (no DMTitleID) is refused
+        let otherApp = tmp.appendingPathComponent("Other.app", isDirectory: true)
+        let otherContents = otherApp.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: otherContents, withIntermediateDirectories: true)
+        let otherPlist: [String: Any] = ["CFBundleName": "Other", "CFBundleIdentifier": "com.example.other"]
+        try PropertyListSerialization.data(fromPropertyList: otherPlist, format: .xml, options: 0)
+            .write(to: otherContents.appendingPathComponent("Info.plist"))
+        XCTAssertThrowsError(try GameBundle.trashBundle(at: otherApp))
+        XCTAssertTrue(fm.fileExists(atPath: otherApp.path))
+
+        // Already-absent path returns nil without error
+        let missingApp = tmp.appendingPathComponent("Missing.app", isDirectory: true)
+        XCTAssertNil(try GameBundle.trashBundle(at: missingApp))
+
+        // Valid nxnative .app is moved to Trash
+        let validApp = tmp.appendingPathComponent("ValidGame.app", isDirectory: true)
+        let validContents = validApp.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: validContents, withIntermediateDirectories: true)
+        let validPlist: [String: Any] = [
+            "CFBundleName": "Valid Game",
+            "CFBundleIdentifier": "org.nxnative.0400486024dec000",
+            "CFBundleShortVersionString": "1.1.1",
+            "CFBundleExecutable": "nxnative",
+            "DMTitleID": "0400486024DEC000"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: validPlist, format: .xml, options: 0)
+            .write(to: validContents.appendingPathComponent("Info.plist"))
+
+        trashedURL = try GameBundle.trashBundle(at: validApp)
+        XCTAssertFalse(fm.fileExists(atPath: validApp.path))
+        let moved = try XCTUnwrap(trashedURL)
+        XCTAssertTrue(fm.fileExists(atPath: moved.path))
+    }
+
     func testRepairActionSummariesAndRunner() {
         let metal = RepairAction.downloadMetalToolchain
         XCTAssertTrue(metal.isAutomated)

@@ -1187,6 +1187,35 @@ def anvil_indirect_count_barrier(ctx):
     ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
 
 
+# Saber's visibility pass dispatches an indirect test (2), then compacts its bitset (3)
+# without ordering the storage writes. The same pair handles static and dynamic objects.
+# Insert the missing barrier at their call boundary, leaving the shared dispatchers alone.
+def saber_visibility_barrier(ctx):
+    indirect, barrier_path = ctx.others['indirect'], ctx.others['barrier']
+    if indirect is None or barrier_path is None:
+        return
+    call = ctx.base + 0x4b8
+    ctx.site(call, nso_asm.BL(call, indirect).to_bytes(4, 'little').hex())
+    ctx.site(call - 8, '815a45f9e0031f32')  # indirect buffer and pass 2
+    ctx.site(call + 4, 'e0070032e103182ae2030032')  # pass 3, group count, 1
+    ctx.site(call + 0x14, '201f43f9')  # renderer from the global slot on x25's page
+    ctx.site(barrier_path + 0x70, '68f254f9')  # current context at renderer + 0x29e0
+    ctx.site(barrier_path + 0x80, '0081029120013fd6')  # command buffer at +0xa0, blr x9
+    barrier = ctx.address(barrier_path + 0x74, barrier_path + 0x7c)
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
+    ctx.emit(nso_asm.BL(ctx.here(), indirect))
+    ctx.emit(nso_asm.LDRX(8, 25, 0x638 // 8))
+    ctx.emit(nso_asm.LDRX(8, 8, 0x29e0 // 8))
+    ctx.emit(nso_asm.ADDI(0, 8, 0xa0))
+    ctx.emit(0x52800421)  # mov w1, #0x21 (ORDER_PRIMITIVES | INVALIDATE_SHADER)
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), barrier))
+    ctx.emit(nso_asm.LDRX(9, 9, (barrier & 0xfff) // 8))
+    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
+    ctx.emit(nso_asm.BR(9))
+    ctx.put(call, [nso_asm.BL(call, entry)], 'Saber: order visibility writes before compaction')
+
+
 def unity_wait_before_renderer_release(ctx):
     render = ctx.others['render cameras']
     release = ctx.others['release renderers']
@@ -1491,6 +1520,14 @@ def idtech_immediate_tick_scale(ctx):
 
 
 MATCH_STUBS = {'main': [
+    {'name': 'Saber visibility barrier',
+     'size': 0x6d8,
+     'fingerprints': ['75044f870207ce347383abe61be110e529584e1d6a867db6de2b901c8e8bd83e'],
+     'stub': saber_visibility_barrier,
+     'others': {
+         'indirect': {'size': 0x270, 'fingerprints': ['730b52ac51d8b2374e35f00deef08a267e7bfa3327af04d38d68e60897819aa1']},
+         'barrier': {'size': 0x104, 'fingerprints': ['8b956e49c8041cf11db94ad3fbdaa6882ea9f39736651c6b7d35504656dcc1fa']},
+     }},
     {'name': 'id Tech adaptive gameplay present interval',
      'size': 0x224,
      'fingerprints': ['ac7d0bf422079b7b8ce6631b4955f074c6ff285092042e388288ce626b3f8c08'],

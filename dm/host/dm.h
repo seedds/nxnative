@@ -375,8 +375,9 @@ void dm_host_end(const char *why, void (*done)(void *), void *arg);
 int dm_dormant(void);
 // A subsystem that started a thread, timer, dispatch source, observer, device or socket registers how it stops for good: DM_END_WAKE before the guest threads are paused, to make
 // a blocking host call they wait in return (a socket shut down, a lookup cancelled), DM_END_STOP after they are and before the image's threads are suspended, DM_END_RELEASE after
-// that, to give back what it holds. Each runs once, on the end's thread, in reverse order of registration
-enum { DM_END_WAKE, DM_END_STOP, DM_END_RELEASE };
+// that, to give back what it holds, DM_END_UNMAP last, for memory that Metal buffers or textures may stand on until RELEASE let them go (pages under a live no-copy buffer stay
+// charged past munmap). Each runs once, on the end's thread, in reverse order of registration
+enum { DM_END_WAKE, DM_END_STOP, DM_END_RELEASE, DM_END_UNMAP };
 void dm_end_on(int stage, const char *what, void (*fn)(void));
 struct sigaction;
 int dm_sigaction_keep(int sig, const struct sigaction *sa);   // sigaction, keeping the action it replaces for the end to put back

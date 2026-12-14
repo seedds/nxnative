@@ -2,7 +2,10 @@
 // that loaded it goes on, and a later session runs from another copy of the framework (another image, with its own statics). Nothing here starts the engine again.
 // The image never runs again: every guest thread is paused as SetThreadActivity pauses it, with no resume (dm_threads_park); every subsystem that started a thread, timer,
 // observer, device or socket stops it (dm_end_on); then every thread still running code of this image is suspended by Mach at a safe point (below) and stays so; the signal
-// actions it installed go back to those it found (dm_sigaction_keep), and what holds memory is given back (the graphics' buffers over guest memory, then guest memory).
+// actions it installed go back to those it found (dm_sigaction_keep), and what holds memory is given back (DM_END_RELEASE: the graphics' buffers over guest memory, the GPU's
+// allocations, pipelines, shaders and command memory; DM_END_UNMAP: the pools' storage outside guest memory, the modules' images; then guest memory). What stays: the image's
+// code and statics, the suspended threads' stacks and thread-local storage, and what the graphics layer's caches still name in malloc (a session's state is not owned by one
+// object that could let it all go); malloc keeps pages that freed blocks share with live ones.
 // Callbacks into the image (blocks, timers, notifications, atexit) return at once from the start of the quiesce on (dm_dormant).
 // A thread is suspended only where it cannot hold a lock another image or the app needs: stopped in a system call (its pc just past `svc #0x80`), with every frame of its
 // stack in this image, in guest code, or in the system libraries that hold no process-wide lock across a wait (the kernel's, pthread's and the platform's; sleep calls of
@@ -38,6 +41,8 @@ void dm_end_on(int stage, const char *what, void (*fn)(void)) {
     else if (!dup) LOG("[RED] the end: no room to register the stop of %s; the end falls back to exiting if it keeps running", what);
     pthread_mutex_unlock(&g_end_mu);
 }
+void dm_memstat_log(const char *when);   // memstat.m
+int dm_end_check_seconds(void);
 static void end_run(int stage) {   // in reverse order of registration, as atexit
     pthread_mutex_lock(&g_end_mu); int n = g_nend; pthread_mutex_unlock(&g_end_mu);
     for (int i = n - 1; i >= 0; i--) {
@@ -46,6 +51,7 @@ static void end_run(int stage) {   // in reverse order of registration, as atexi
         g_end[i].fn();
         uint64_t ms = (now_ns() - t0) / 1000000;
         if (ms >= 50) LOG("the end: stopping %s took %llu ms", g_end[i].what, (unsigned long long)ms);
+        if (stage >= DM_END_RELEASE && dm_end_check_seconds()) { char w[128]; snprintf(w, sizeof w, "after %s", g_end[i].what); dm_memstat_log(w); }   // the Mac's check: each piece's share
     }
 }
 
@@ -204,7 +210,9 @@ int dm_host_quiesce(uint64_t deadline_ns) {
     end_run(DM_END_STOP);
     if (sweep(deadline_ns)) return -1;
     signals_restore();
+    if (dm_end_check_seconds()) dm_memstat_log("before the release");
     end_run(DM_END_RELEASE);
+    end_run(DM_END_UNMAP);
     dm_guest_memory_release();
     LOG("the end: the image is dormant (%.3f s)", (now_ns() - t0) / 1e9);
     dm_memstat_log("after the end");
@@ -247,7 +255,10 @@ void dm_end_check(void *arg) {
     int s = dm_end_check_seconds(), na = thr_cpu_list(a, CAP), suspended = 0;
     for (int i = 0; i < na; i++) suspended += a[i].suspended;
     LOG("end check: %d threads, %d of them suspended; watching %d s", na, suspended, s);
-    sleep((unsigned)s);
+    // The GPU's pages that the release marked empty leave the footprint over the next seconds, not at once: the footprint 1 s and 3 s after the end says how soon the room is there
+    int slept = 0;
+    for (int at = 1; at <= 3 && at < s; at += 2) { sleep((unsigned)(at - slept)); slept = at; char w[32]; snprintf(w, sizeof w, "%d s after the end", at); dm_memstat_log(w); }
+    sleep((unsigned)(s - slept));
     int nb = thr_cpu_list(b, CAP), busy = 0; uint64_t total = 0;
     for (int j = 0; j < nb; j++) {
         uint64_t before = 0; int known = 0;

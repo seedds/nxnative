@@ -1331,7 +1331,7 @@ static void mod_span_init(int n) { (void)n; }
 uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }
 #else
 static uint8_t *g_mod_span;
-static size_t g_mod_span_page;
+static size_t g_mod_span_page, g_mod_span_len;
 
 uint8_t *dm_mod_rtld_slot(size_t *page_out) {
     if (!g_mod_span) return NULL;
@@ -1370,7 +1370,7 @@ static void mod_span_init(int n) {
     if (count) {
         uint8_t *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (base != MAP_FAILED) {
-            g_mod_span = base; g_mod_span_page = pg;
+            g_mod_span = base; g_mod_span_page = pg; g_mod_span_len = total;
             for (int i = 0; i < n; i++) if (lens[i]) { g_mod[i].span_slot = base + offs[i]; g_mod[i].span_len = lens[i]; }
         }
     }
@@ -1515,7 +1515,28 @@ static void init_rtld_manual_lookup(module_t *m) {
         *(void ***)(m->base + s->st_value) = &lookup;
 }
 
+// The session's end (hle_dormant.c), DM_END_UNMAP: the modules' images go with the reservations they were placed in (the jit layout's, the span of the startup modules with
+// the stand-in rtld's pages) and the translated code of 32-bit modules. The guest threads that ran their code are suspended for good; anything the game's pools placed in a
+// module's data or bss was a Metal buffer, which DM_END_RELEASE let go. On iOS the code is a mapping of the framework's own pages (clean, file-backed) and the data a copy
+// made on write: the copy goes here, and the framework's pages were never written
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c (t_symbols and t_nro link this file without it)
+static void modules_unmap(void) {
+    uint64_t gone = 0;
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (m->tr_map && m->tr_map_size && !munmap(m->tr_map, m->tr_map_size)) gone += m->tr_map_size;
+        if (!m->base || m->is_arm32) continue;
+        uint64_t pre = m->patch_off < 0 ? (uint64_t)-m->patch_off : 0;
+        if (!munmap(m->base - pre, pre + m->size)) gone += pre + m->size;
+    }
+#if !TARGET_OS_IPHONE
+    if (g_mod_span && g_mod_span_len) munmap(g_mod_span, g_mod_span_len);
+#endif
+    if (g_jit_base && g_jit_span) munmap(g_jit_base, g_jit_span);
+    LOG("the end: %d modules given back (%.1f MB of images)", g_nmod, gone / 1048576.0);
+}
 void load_modules(const char *dir, const char **names, int n) {
+    dm_end_on(DM_END_UNMAP, "the game's modules", modules_unmap);
     strlcpy(g_module_dir, dir, sizeof g_module_dir);
     // Map everything and parse the symbol tables first, then relocate all at once (cross-module symbols must all be in place first)
     // DM_BOOTPROF: breakdown of ① host loading (milliseconds), to set the upper bound for ③ pre-relocation / mmap

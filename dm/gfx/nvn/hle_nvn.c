@@ -282,6 +282,7 @@ static uint8_t *pool_cpu_map(const pool_t *p) {
     // Neither is a CPU mapping in NVN, even after a virtual pool aliases physical pages.
     return (p->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) ? NULL : p->mem;
 }
+static void pools_unmap_on(void);   // the session's end: the pools' storage outside guest memory (below)
 static uint8_t *vpool_reserve(pool_t *o); static void vpool_release(pool_t *o); static void vpool_taken(const pool_t *o); static void vshadow_drop_phys(const uint8_t *mem, uint64_t size);   // sparse virtual pools, see MapVirtual
 static void *grow_pool_table(void *table, size_t *cap, size_t elem_size, size_t initial, const char *name) {
     if (*cap > SIZE_MAX / elem_size / 2) die("%s table capacity overflow", name);
@@ -309,6 +310,7 @@ static uint8_t *reback_take(const uint8_t *mem, size_t *alen_out) {
 }
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
+    pools_unmap_on();
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
     uint8_t *share_mem = o->mem;
     // Physical pool the CPU cannot access, starting inside a host page (4 KB Switch alignment under a 16 KB host page): back with host-page-aligned storage so vm_remap into sparse virtual pools is zero-copy
@@ -4105,6 +4107,20 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     return a;
 }
 static void vshadow_free(struct vshadow *e);
+// The session's end (hle_dormant.c), DM_END_UNMAP: the pools' storage outside the guest's block goes as that block does, once the Metal buffers over it are gone (DM_END_RELEASE):
+// every virtual pool's range with the shadow copies in it and the aliases of guest pages its shadows keep (an alias keeps those pages past the guest block's munmap), and the
+// page-aligned copies of physical pools (reback). Without a lock: a suspended thread may hold g_vp_mu or g_reback_mu, and nothing changes the tables after the sweep
+static void pools_unmap(void) {
+    uint64_t gone = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        struct vpool *v = g_vp[i]; if (!v) continue;
+        for (size_t k = 0; k < v->nsh; k++) vshadow_free(&v->sh[k]);
+        if (!munmap(v->base, v->len)) gone += v->len;
+    }
+    for (size_t i = 0; i < g_nreback; i++) if (!munmap(g_reback[i].mem, g_reback[i].alen)) gone += g_reback[i].alen;
+    LOG("the end: %d virtual pools and %zu aligned pool copies given back (%.1f MB of address space)", g_nvp, g_nreback, gone / 1048576.0);
+}
+static void pools_unmap_on(void) { static _Atomic int on; if (!atomic_exchange(&on, 1)) dm_end_on(DM_END_UNMAP, "the pools' storage outside guest memory", pools_unmap); }
 static _Atomic uint64_t g_sh_bytes;
 static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     struct vpool *v = o->vp; if (!v) return;

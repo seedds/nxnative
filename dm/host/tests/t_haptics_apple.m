@@ -34,6 +34,8 @@ static IOReturn test_device_report(IOHIDDeviceRef d, IOHIDReportType t, CFIndex 
 #define IOHIDDeviceClose test_device_close
 #define IOHIDDeviceSetReport test_device_report
 #import "../haptics_apple.m"
+int dm_dormant(void) { return 0; }   // hle_dormant.c: the session's end (no end in this test)
+void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 #undef IOServiceGetMatchingServices
 #undef IOIteratorNext
 #undef IOObjectRelease

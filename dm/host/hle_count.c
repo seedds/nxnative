@@ -17,6 +17,7 @@ static unsigned g_nhc; static uint32_t *g_hcode; static int g_hon = -1, g_hseale
 static _Atomic uint64_t g_hsvc[256];
 static int hc_on(void) { if (g_hon < 0) { g_hpath = getenv("DM_HLECOUNT"); g_hon = g_hpath != NULL; } return g_hon; }
 static void hc_write(void) {
+    if (dm_dormant()) return;   // atexit of an app that goes on: the end's flush wrote it (hlecount_flush)
     char pth[1024]; snprintf(pth, sizeof pth, g_hpath, (int)getpid());   // %d in the path is replaced with the process id (parallel runs each write their own copy)
     FILE *f = fopen(pth, "w"); if (!f) { LOG("[RED] DM_HLECOUNT cannot write %s", pth); return; }
     fprintf(f, "kind\tname\tcount\n");

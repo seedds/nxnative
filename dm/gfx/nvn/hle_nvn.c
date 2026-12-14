@@ -2255,9 +2255,11 @@ static void gfx_archive_worker(void *unused) {
     atomic_store(&g_archive_handoff, 0);
 }
 static void gfx_suspend_timeout(void *step) {
+    if (dm_dormant()) return;   // the session has ended
     LOG("[RED] suspend: graphics did not drain in 3 s while waiting for %s; new work stays paused until the drain finishes and the app is in the foreground", (const char *)step);
 }
 void dm_gfx_suspend(int on) {
+    if (dm_dormant()) return;   // the session has ended: graphics stay suspended for good (nothing resumes them)
     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 3000000000ull;
     pthread_mutex_lock(&g_susp_mu);
     if (!on) {
@@ -3158,10 +3160,12 @@ static void rt_stall_check(uint64_t now) {
     pthread_mutex_unlock(&g_rt_mu);
 }
 #ifndef RT_STALL_NO_TIMER   // t_rt_comp and t_rt_stall drive rt_stall_check themselves: a late timer on a loaded machine would change the policy counts they check
-static void rt_stall_tick(void *unused) { (void)unused; rt_stall_check(now_ns()); }
+static void rt_stall_tick(void *unused) { (void)unused; if (!dm_dormant()) rt_stall_check(now_ns()); }
 static dispatch_source_t g_rt_stall_timer;   // held for good: this file is also built under ARC by tests that include it, where a local would end the timer
+static void rt_stall_end(void) { dispatch_source_cancel(g_rt_stall_timer); }   // the session's end (DM_END_STOP)
 static void rt_stall_init(void *unused) {
     (void)unused; g_rt_stall_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dm_end_on(DM_END_STOP, "the acquire threads' stall timer", rt_stall_end);
     dispatch_source_set_timer(g_rt_stall_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler_f(g_rt_stall_timer, rt_stall_tick); dispatch_resume(g_rt_stall_timer);
 }

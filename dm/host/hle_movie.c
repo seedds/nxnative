@@ -70,7 +70,8 @@ HLE_FORCE("_ZN5movie9Extractor13SetDataSourceEPKc", "movie demuxer: the host doe
 #define MD_FMT_PCM16 1
 #define MD_PCM_CAP (8192 * 8 * 2)   // bytes per audio output: a Vorbis packet gives at most 4096 samples per channel (blocksize 8192), 8 channels at most
 
-typedef struct {
+typedef struct mdec {
+    struct mdec *next;                           // the live decoders (g_md_live), for the session's end
     pthread_mutex_t mu;                          // guards the queues and slots below
     int type, fmt, mode, nout;                   // nout: output slots, MD_NOUT_VIDEO for video, MD_NOUT_AAC for AAC, MD_NOUT for Vorbis (see the constructor)
     int out_align;                               // SDK 3's GetOutputBufferSize puts an alignment in its second output where later SDKs put the mode; 0 = the mode (h_movie_Decoder3)
@@ -103,6 +104,19 @@ typedef struct {
     uint64_t dec_n, dec_ns, dec_max;            // decode timing (on the host thread, per packet)
     unsigned long ncall[24];
 } mdec_t;
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the movie tests link this file alone
+static mdec_t *g_md_live;
+static pthread_mutex_t g_md_live_mu = PTHREAD_MUTEX_INITIALIZER;
+static void md_end(void);
+static void md_live_add(mdec_t *d) {
+    dm_end_on(DM_END_STOP, "the movie decoders", md_end);   // once: dm_end_on skips a function it has
+    pthread_mutex_lock(&g_md_live_mu); d->next = g_md_live; g_md_live = d; pthread_mutex_unlock(&g_md_live_mu);
+}
+static void md_live_del(mdec_t *d) {
+    pthread_mutex_lock(&g_md_live_mu);
+    for (mdec_t **p = &g_md_live; *p; p = &(*p)->next) if (*p == d) { *p = d->next; break; }
+    pthread_mutex_unlock(&g_md_live_mu);
+}
 
 // OMX.Nvidia.h264.decode initializes its input port with 10 buffers (NintendoSDK_movie 8.2.0 and 9.3.1).
 // With four, Shantae's extractor stops on the full video port before it can feed the audio track that advances playback.
@@ -847,6 +861,7 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
     if (pthread_create(&d->wk, &a, md_worker, d)) die("movie: failed to create the decoder thread");
     pthread_attr_destroy(&a);
+    md_live_add(d);
     if (g_is_arm32) ((uint32_t *)self)[1] = md32_put(d);
     else ((void **)self)[1] = d;
     LOG("[movie] decoder %p: type %d output %d mode %d priority %d", (void *)self, type, fmt, mode, prio);
@@ -871,8 +886,9 @@ HLE_FORCE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
           void *self, int type, int fmt, int mode) { h_movie_Decoder4(self, type, fmt, mode); }
 HLE_FORCE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE", "movie decoder (SDK 3, base-object constructor): host implementation", void, h_movie_Decoder3_C2,
           void *self, int type, int fmt) { h_movie_Decoder3(self, type, fmt); }
-static void md_free(void *self) {
-    mdec_t *d = md_of(self); if (!d) return;
+// self: the guest's object, NULL at the session's end (the guest is gone; md_clear_self ignores it)
+static void md_destroy(mdec_t *d, void *self) {
+    md_live_del(d);
     movie_vt_cancel(&d->vt);
     // The pump thread first, before its pending signals are dropped, the decoder thread is told to quit and any buffer is freed: a pump still running queues signals for
     // this decoder (md_defer_at), and one queued after the drop would reach the deferred thread after free(d)
@@ -889,6 +905,15 @@ static void md_free(void *self) {
     free(d->bgra); free(d->vhdr[0]); free(d->vhdr[1]); free(d->hold);
     pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
     pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->dmu); pthread_mutex_destroy(&d->wmu); pthread_cond_destroy(&d->wcv); free(d);
+}
+static void md_free(void *self) { mdec_t *d = md_of(self); if (d) md_destroy(d, self); }
+// The session's end (DM_END_STOP): the decoders the game left are destroyed as it would destroy them, so their threads end and their codecs (VideoToolbox, libvpx) and frames go
+static void md_end(void) {
+    for (;;) {
+        pthread_mutex_lock(&g_md_live_mu); mdec_t *d = g_md_live; pthread_mutex_unlock(&g_md_live_mu);
+        if (!d) return;
+        md_destroy(d, NULL);
+    }
 }
 HLE_FORCE("_ZN5movie7DecoderD2Ev", "movie decoder destructor: frees the host object", void, h_movie_DecD2, void *self) { md_free(self); }
 // complete-object destructor (D1): Metroid Dread calls it directly (main+0x225a08); without the take-over the SDK destroys the host object as a DecoderImpl and crashes

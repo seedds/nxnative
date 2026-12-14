@@ -1,13 +1,14 @@
 // The C interface of a game framework, DmGame.framework (dm/ios/tools/build_framework.sh, scripts/build_ipa_from_nsp.py --platform ios-framework): one game with
-// its own host and game view, for an iOS app that hosts the engine. The app dlopens the framework and looks these up with dlsym; one game runs per
-// process, and the process ends with it. What the app sets before dm_game_start and what it gets back: docs/frontends.md, "A game framework on iOS".
+// its own host and game view, for an iOS app that hosts the engine. The app dlopens the framework and looks these up with dlsym. One game runs per
+// loaded image: dm_game_end ends it and leaves the image dormant while the app goes on, and another game runs from another copy of the framework (a copy at
+// another path loads as another image). What the app sets before dm_game_start and what it gets back: docs/frontends.md, "A game framework on iOS".
 #pragma once
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define DM_GAME_API 1
+#define DM_GAME_API 2
 
 typedef enum {
     DM_GAME_EVENT_FIRST_FRAME = 1,   // the game's first frame is on screen: the session is playable (DM_EVENTS has its frame line)
@@ -17,7 +18,7 @@ typedef enum {
 int dm_game_api(void);   // DM_GAME_API of this framework: an app refuses a framework of another
 
 // Reads the launch environment (DM_ROOT and DM_ROMFS at least), fills in what the framework carries, and starts loading the game in the background.
-// NULL when it started; otherwise why it cannot (DM_EVENTS has boot_failed) and nothing runs. Main thread, once per process
+// NULL when it started; otherwise why it cannot (DM_EVENTS has boot_failed) and nothing runs. Main thread, once per image
 const char *dm_game_start(void);
 
 // The game's view controller (a UIViewController *): make it the root of a window; the game starts when it appears. NULL before dm_game_start succeeded
@@ -34,8 +35,16 @@ void dm_game_focus(int event);
 // 1: a panel of the app over the game takes the controllers and touches; the game keeps running and keeps its focus. 0: they go back to the game
 void dm_game_hold_input(int hold);
 
+// Ends the game as a quit does (the saves go out to the cloud, graphics drain, the pipeline archive is written, DM_EVENTS gets its end line with outcome quit,
+// local play is left), then leaves this image dormant: its threads stopped for good, its timers, observers, controllers' handlers, audio unit, files and sockets
+// closed, guest memory given back, and the environment, working directory and stderr as dm_game_start found them. Returns at once; done(ctx) runs on the main
+// thread when the image is dormant: the app then takes the game's view controller out of its window and calls nothing of this image again but dm_game_api.
+// If the end fails or overruns its deadline (about 13 s after the saves went out), the process exits with 0 as dm_game_stop's does and done never runs.
+// Any thread; the first call counts. Not after DM_GAME_EVENT_GPU_LOST: the drain cannot finish then, so that path stays dm_game_stop
+void dm_game_end(void (*done)(void *ctx), void *ctx);
+
 // Ends the game as a quit does: the saves go out, graphics drain, the pipeline archive is written, DM_EVENTS gets its end line, and the process exits with 0.
-// Never returns. Any thread
+// Never returns. Any thread. The GPU-lost path's end, and an app of API 1's
 void dm_game_stop(void);
 
 // The settings a running game takes at once, the touch controls among them (DM_TOUCH_*), and a clean screenshot, for the app's menu, are dm_setting_live

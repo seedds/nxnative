@@ -7,6 +7,7 @@
 // Async-signal-safety: init pre-opens the descriptor and pre-formats the escaped metadata suffix once;
 // start and all end paths format into a fixed stack buffer using integer arithmetic and emit via write(2).
 #include "session_events.h"
+#include "dm.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -141,7 +142,15 @@ static void emit_end(const char *outcome, int has_sig, int sig, int has_exit, in
     write_all(fd, buf, b.n);
 }
 
-static void events_atexit(void) { dm_session_events_end_quit(); }
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_session_events links this file without it
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
+// atexit of an app that outlives the session: the end line is written already (dm_host_end), and the image does nothing more
+static void events_atexit(void) { if (!dm_dormant()) dm_session_events_end_quit(); }
+// The session's end (DM_END_STOP): the descriptor goes back; a later emit finds none
+static void events_close(void) {
+    int fd = atomic_exchange_explicit(&g_fd, -1, memory_order_acq_rel);
+    if (fd >= 0) close(fd);
+}
 
 void dm_session_events_init(const char *base_dir, const char *fallback_title_id, int register_atexit) {
     if (atomic_load_explicit(&g_inited, memory_order_acquire)) return;
@@ -194,6 +203,7 @@ void dm_session_events_init(const char *base_dir, const char *fallback_title_id,
     }
     if (register_atexit) atexit(events_atexit);
     atomic_store_explicit(&g_fd, fd, memory_order_release);
+    dm_end_on(DM_END_STOP, "the events file", events_close);
     atomic_store_explicit(&g_inited, 1, memory_order_release);
     pthread_mutex_unlock(&g_init_mu);
 }

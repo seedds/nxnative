@@ -24,6 +24,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; t_ldn links this file alone
+static void ldn_wake(void);
+static void ldn_end(void);
 
 // Horizon nn::ldn ABI layouts (switchbrew / libnx / ldn_mitm)
 typedef struct { uint8_t raw[6]; } ldn_mac;
@@ -847,7 +850,7 @@ static void ldn_stop_sta_locked(ldn_ctx *ctx) {
 // ---------- Core operations (used by HLE_FORCE hooks and unit tests) ----------
 static Result ldn_init(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
-    if (ctx == &g_ldn) dm_net_set_ldn_peers(ldn_global_room_peers);
+    if (ctx == &g_ldn) { dm_net_set_ldn_peers(ldn_global_room_peers); dm_end_on(DM_END_WAKE, "local wireless", ldn_wake); dm_end_on(DM_END_STOP, "local wireless", ldn_end); }
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_INIT;
@@ -1684,3 +1687,7 @@ static void ldn_leave(ldn_ctx *ctx, const char *why) {
     LOG("local wireless: left (%s; it was %s)", why, st == LDN_AP_CREATED ? "hosting a network" : st == LDN_STA_CONNECTED ? "in a network" : "not in a network");
 }
 void dm_ldn_leave(const char *why) { ldn_leave(&g_ldn, why); }
+// The session's end: the other consoles see this one leave, and the access point's or station's thread and sockets are given back. At DM_END_WAKE, so a guest thread waiting in a
+// connect or a scan returns before the guest threads are paused; again at DM_END_STOP, for a network the game began in between (leaving one that is left does nothing)
+static void ldn_wake(void) { ldn_leave(&g_ldn, "the session ended"); }
+static void ldn_end(void) { ldn_leave(&g_ldn, "the session ended"); }

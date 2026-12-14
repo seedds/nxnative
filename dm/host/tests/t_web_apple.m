@@ -3,6 +3,8 @@
 #import "../web_apple.m"
 #include <assert.h>
 #include <stdio.h>
+int dm_dormant(void) { return 0; }   // hle_dormant.c: the session's end (no end in this test)
+void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 
 static int ended, url_set;
 static uint32_t last_reason;

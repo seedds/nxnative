@@ -9,6 +9,12 @@
 #if __has_include("game_profile.h")
 #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
 #include "hle.h"            // dm_control_read: the game's control data
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_lan_discovery links this file alone
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
+#define LAN_END_ON(fn) dm_end_on(DM_END_STOP, "local network discovery", fn)
+#else
+static int dm_dormant(void) { return 0; }   // the Mac launcher has no session to end
+#define LAN_END_ON(fn) ((void)0)
 #endif
 #include <stdio.h>
 #include <arpa/inet.h>
@@ -100,6 +106,7 @@ static nw_connection_t g_in_conn[LAN_IN_MAX];
 static int64_t g_in_due[LAN_IN_MAX];
 
 static int lan_wanted(void) {
+    if (dm_dormant()) return 0;   // the session has ended: no entry point starts or asks anything
     const char *v = getenv("DM_NETWORK");
     return v && !strcmp(v, "lan");
 }
@@ -115,11 +122,13 @@ static const char *ip_text(uint32_t addr_be, char *buf) {
 }
 static int prefix_of(uint32_t mask_be) { return __builtin_popcount(mask_be); }
 
+static void lan_end(void);
 static dispatch_queue_t lan_queue(void) {
     pthread_mutex_lock(&g_life);
     if (!g_queue) {
         g_queue = dispatch_queue_create("dm.lan", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(g_queue, g_queue_key, (void *)1, NULL);
+        LAN_END_ON(lan_end);
     }
     dispatch_queue_t q = g_queue;
     pthread_mutex_unlock(&g_life);
@@ -1141,6 +1150,14 @@ void dm_lan_request_access(void) { if (lan_wanted()) on_queue_sync(lan_queue(), 
 void dm_lan_discovery_stop(void) {
     dispatch_queue_t q = lan_queue_if_made();
     if (q) on_queue_sync(q, ^{ session_stop(); });
+}
+
+// The session's end (DM_END_STOP): the discovery stops as dm_lan_discovery_stop does, then its queue is suspended for good: the cancelled
+// connections, browsers and DNS-SD references still answer on it (their cancelled state), and none of that runs in the image once it is dormant
+static void lan_end(void) {
+    dm_lan_discovery_stop();
+    dispatch_queue_t q = lan_queue_if_made();
+    if (q) dispatch_suspend(q);
 }
 
 int dm_lan_wifi_ipconfig(uint32_t *address, uint32_t *mask) {

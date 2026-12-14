@@ -113,7 +113,13 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 - (void)begin {
     [_peripheral discoverServices:nil];
     __weak S2Session *w = self;   // a controller that connects but never finishes the handshake is dropped
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ S2Session *s = w; if (s && !s->_handshaken) [s fail:@"handshake timed out"]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ S2Session *s = w; if (s && !s->_handshaken && !dm_dormant()) [s fail:@"handshake timed out"]; });
+}
+// The end of the session (s2_end): no tick, no delegate call and no connection is left to this controller
+- (void)end {
+    if (_tick) { dispatch_source_cancel(_tick); _tick = nil; }
+    _peripheral.delegate = nil;
+    [g_central cancelPeripheralConnection:_peripheral];
 }
 - (void)fail:(NSString *)why {
     LOG("[sw2] %s: %s", s2_kind(_pid), why.UTF8String);
@@ -153,7 +159,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     _pending = YES; _pendingCmd = c.cmd; _cb = c.done; NSUInteger mine = ++_seq; uint8_t id = c.cmd;
     __weak S2Session *w = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        S2Session *s = w; if (!s || !s->_pending || s->_seq != mine) return;
+        S2Session *s = w; if (!s || !s->_pending || s->_seq != mine || dm_dormant()) return;
         if (!s->_viaVc && !s->_replied && s->_vc && s->_pid != S2_PID_PRO) {   // no answer to the first command on the shared channel: resend on the console's channel and take its side report
             LOG("[sw2] %s: command 0x%02x got no answer on the command channel: commands go to the vibration + command channel, as the console sends them", s2_kind(s->_pid), id);
             s->_viaVc = YES; s->_pending = NO; s->_cb = nil; [s->_queue insertObject:c atIndex:0];
@@ -366,7 +372,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     __weak S2Session *w = self;   // the link drops after about ten seconds without a write from the host, so the LEDs are written once a second
     if (_tick) dispatch_source_cancel(_tick);
     _tick = s2_every(1.0, 0.1, ^{
-        S2Session *s = w; if (!s) return;
+        S2Session *s = w; if (!s || dm_dormant()) return;
         int pl = s2_player(s->_pad); uint8_t l[4] = {s2_led_pattern[pl >= 0 && pl < 8 ? pl : 0], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
         CBCharacteristic *ch = s->_viaVc ? s->_vc : s->_wr;
         size_t n = [s frameCmd:f cap:sizeof f cmd:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:l len:4];
@@ -494,10 +500,12 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 }
 // ---- CBPeripheralDelegate ----
 - (void)peripheral:(CBPeripheral *)p didDiscoverServices:(NSError *)e {
+    if (dm_dormant()) return;
     if (e) { [self fail:[NSString stringWithFormat:@"service discovery: %@", e.localizedDescription]]; return; }
     for (CBService *s in p.services) [p discoverCharacteristics:nil forService:s];
 }
 - (void)peripheral:(CBPeripheral *)p didDiscoverCharacteristicsForService:(CBService *)s error:(NSError *)e {
+    if (dm_dormant()) return;
     if (e) { [self fail:[NSString stringWithFormat:@"characteristic discovery: %@", e.localizedDescription]]; return; }
     CBUUID *wr = [CBUUID UUIDWithString:@S2_UUID_CMD_WR], *rs = [CBUUID UUIDWithString:@S2_UUID_CMD_RSP], *in = [CBUUID UUIDWithString:@S2_UUID_INPUT];
     CBUUID *vr = [CBUUID UUIDWithString:@S2_UUID_VIB_JOYCON_R], *vl = [CBUUID UUIDWithString:@S2_UUID_VIB_JOYCON_L], *vp = [CBUUID UUIDWithString:@S2_UUID_VIB_PRO];
@@ -512,11 +520,12 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     if (_wr && _rsp && _inp && !_handshaken && !_live) [p setNotifyValue:YES forCharacteristic:_rsp];
 }
 - (void)peripheral:(CBPeripheral *)p didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)c error:(NSError *)e {
+    if (dm_dormant()) return;
     if (e) { [self fail:[NSString stringWithFormat:@"notifications: %@", e.localizedDescription]]; return; }
     if (c == _rsp && !_live) [self handshake];
 }
 - (void)peripheral:(CBPeripheral *)p didUpdateValueForCharacteristic:(CBCharacteristic *)c error:(NSError *)e {
-    if (e || !c.value.length) return;
+    if (e || !c.value.length || dm_dormant()) return;
     if (c == _inp) { if (!_viaVc) [self report:c.value]; return; }
     if (c == _side) { if (_viaVc && _pid != S2_PID_PRO) [self sideReport:c.value]; return; }
     if (c == _rsp && _pending && s2_reply_is(c.value.bytes, c.value.length, _pendingCmd)) {
@@ -525,7 +534,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
         [self pump];
     }
 }
-- (void)peripheral:(CBPeripheral *)p didModifyServices:(NSArray<CBService *> *)invalidated { (void)invalidated; [self fail:@"the controller reset the link"]; }
+- (void)peripheral:(CBPeripheral *)p didModifyServices:(NSArray<CBService *> *)invalidated { (void)invalidated; if (!dm_dormant()) [self fail:@"the controller reset the link"]; }
 @end
 
 static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeObjectForKey:s.peripheral.identifier]; s2_rumble_timer(); }
@@ -541,6 +550,7 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     LOG("[sw2] Switch 2 controllers: press a button on a paired one; to pair one, hold its Sync button until the player lights sweep");
 }
 - (void)centralManagerDidUpdateState:(CBCentralManager *)c {
+    if (dm_dormant()) return;
     if (c.state == CBManagerStatePoweredOn) {
 #if TARGET_OS_OSX
         static BOOL asked;
@@ -552,6 +562,7 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
                 uint8_t le[6]; for (int i = 0; i < 6; i++) le[i] = ok ? (uint8_t)a[5 - i] : 0;
                 NSData *leData = [NSData dataWithBytes:le length:6];
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (dm_dormant()) return;
                     if (ok) { memcpy(g_host, leData.bytes, 6); g_host_known = 1; }
                     else LOG("[sw2] this Mac's Bluetooth address could not be read: controllers are used without pairing (DM_SW2_HOST=aa:bb:cc:dd:ee:ff names it)");
                     CBCentralManager *cm = wc; if (cm && cm.state == CBManagerStatePoweredOn) [self scan:cm];
@@ -565,6 +576,7 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     else if (c.state == CBManagerStatePoweredOff) LOG("[sw2] Bluetooth is off");
 }
 - (void)centralManager:(CBCentralManager *)c didDiscoverPeripheral:(CBPeripheral *)p advertisementData:(NSDictionary<NSString *, id> *)ad RSSI:(NSNumber *)rssi {
+    if (dm_dormant()) return;
     NSData *d = ad[CBAdvertisementDataManufacturerDataKey];
     if (d.length < 18 || s2_u16(d.bytes) != S2_COMPANY_ID || g_sessions[p.identifier]) return;
     s2_advert a; if (!s2_advert_parse((const uint8_t *)d.bytes + 2, d.length - 2, &a)) return;
@@ -591,16 +603,19 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     [c connectPeripheral:p options:opts];
     NSUUID *id = p.identifier; __weak CBCentralManager *wc = c;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (dm_dormant()) return;
         S2Session *t = g_sessions[id];
         if (t && t.peripheral.state != CBPeripheralStateConnected) { LOG("[sw2] connecting timed out"); [wc cancelPeripheralConnection:t.peripheral]; s2_session_closed(t); }
     });
 }
-- (void)centralManager:(CBCentralManager *)c didConnectPeripheral:(CBPeripheral *)p { [g_sessions[p.identifier] begin]; }
+- (void)centralManager:(CBCentralManager *)c didConnectPeripheral:(CBPeripheral *)p { if (!dm_dormant()) [g_sessions[p.identifier] begin]; }
 - (void)centralManager:(CBCentralManager *)c didFailToConnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
+    if (dm_dormant()) return;
     LOG("[sw2] connect failed: %s", e.localizedDescription.UTF8String ?: "unknown");
     S2Session *s = g_sessions[p.identifier]; if (s) s2_session_closed(s);
 }
 - (void)centralManager:(CBCentralManager *)c didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
+    if (dm_dormant()) return;
     S2Session *s = g_sessions[p.identifier]; if (!s) return;
     LOG("[sw2] %s disconnected%s%s", s2_kind(s.pid), e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
     s2_session_closed(s);
@@ -621,6 +636,7 @@ static void s2_rumble_timer(void) {
     if (g_rumble_timer) return;
     memset(&g_rstat, 0, sizeof g_rstat);
     g_rumble_timer = s2_every(S2_RUMBLE_TICK_S, 0.001, ^{
+        if (dm_dormant()) return;
         uint64_t now = now_ns();
         if (g_rstat.last && now - g_rstat.last > g_rstat.maxgap) g_rstat.maxgap = now - g_rstat.last;
         g_rstat.last = now; g_rstat.ticks++;
@@ -630,6 +646,18 @@ static void s2_rumble_timer(void) {
             if (g_verbose && g_rstat.sent) LOG("[sw2] rumble: %llu ticks (longest gap %.1f ms), %llu packets, %llu while Bluetooth was not ready", (unsigned long long)g_rstat.ticks, g_rstat.maxgap / 1e6, (unsigned long long)g_rstat.sent, (unsigned long long)g_rstat.busy);
             g_rstat.ticks = g_rstat.sent = g_rstat.busy = g_rstat.maxgap = 0; g_rstat.t0 = now;
         }
+    });
+}
+
+// The end of the session (dm_end_on, hle_dormant.c): the scan stops, the connections close and the pads go, with no word to the front end, which is dormant as well. Main thread
+static void s2_end(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        g_active = 0;
+        if (g_rumble_timer) { dispatch_source_cancel(g_rumble_timer); g_rumble_timer = nil; }
+        g_central.delegate = nil; [g_central stopScan];
+        for (S2Session *s in g_sessions.allValues) [s end];
+        [g_sessions removeAllObjects]; g_central = nil; g_delegate = nil;
+        while (g_pads) { s2_pad *next = g_pads->next; free(g_pads); g_pads = next; }
     });
 }
 
@@ -650,6 +678,7 @@ int dm_switch2_start(const dm_switch2_front *front) {
     g_delegate = [S2Central new];
     unsigned v[6]; char sep; e = getenv("DM_SW2_HOST");
     if (e && sscanf(e, "%x%c%x%c%x%c%x%c%x%c%x", &v[0], &sep, &v[1], &sep, &v[2], &sep, &v[3], &sep, &v[4], &sep, &v[5]) == 11) { for (int i = 0; i < 6; i++) g_host[i] = (uint8_t)v[5 - i]; g_host_known = 1; }
+    dm_end_on(DM_END_STOP, "the Switch 2 controllers", s2_end);
     s2_central_start();   // the main queue: the pad callbacks run where the front end's do. On the Mac this Mac's address is read once Bluetooth is allowed (centralManagerDidUpdateState)
     return 1;
 }

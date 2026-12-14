@@ -55,7 +55,13 @@ static res_job *g_res_jobs[RES_JOBS];
 static _Atomic uint64_t g_res_next_id = 1;
 static pthread_once_t g_res_once = PTHREAD_ONCE_INIT;
 static dispatch_queue_t g_res_queue;
-static void res_queue_init(void) { g_res_queue = dispatch_queue_create("org.nxnative.resolver", DISPATCH_QUEUE_SERIAL); }
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the net tests link this file alone
+static void res_wake(void);
+static void res_end(void);
+static void res_queue_init(void) {
+    g_res_queue = dispatch_queue_create("org.nxnative.resolver", DISPATCH_QUEUE_SERIAL);
+    if (g_res_queue) { dm_end_on(DM_END_WAKE, "the name resolver", res_wake); dm_end_on(DM_END_STOP, "the name resolver", res_end); }
+}
 static dispatch_queue_t res_queue(void) { pthread_once(&g_res_once, res_queue_init); return g_res_queue; }
 
 static void res_release(res_job *job) {
@@ -109,6 +115,13 @@ static void res_cancel_job(void *context) {   // on the queue
     res_finish(job, NX_ECANCELED);
     res_release(job);   // the reference dm_net_cancel took
 }
+static void res_cancel_all(void *unused) {   // on the queue
+    (void)unused;
+    for (unsigned i = 0; i < RES_JOBS; i++) {
+        pthread_mutex_lock(&g_res_lock); res_job *job = g_res_jobs[i]; if (job) atomic_fetch_add(&job->references, 1); pthread_mutex_unlock(&g_res_lock);
+        if (job) res_cancel_job(job);
+    }
+}
 
 // The IPv4 addresses (network order) of a host name. 0, a Linux errno number, or RES_NO_ADDRESS
 static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
@@ -138,6 +151,13 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
     return error;
 }
 
+// The session's end. DM_END_WAKE: the lookups under way end as cancelled, so a guest thread waiting for an answer returns before the guest threads are paused (a lookup can wait seconds).
+// DM_END_STOP: the same for one begun since, then the queue is suspended for good: nothing queued or answered through dns_sd runs in the image afterwards
+static void res_wake(void) { dispatch_sync_f(g_res_queue, NULL, res_cancel_all); }
+static void res_end(void) {
+    dispatch_sync_f(g_res_queue, NULL, res_cancel_all);
+    dispatch_suspend(g_res_queue);
+}
 uint32_t dm_net_request_cancel_handle(void) {
     if (!dm_net_servers()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return 0; }
     uint64_t id = atomic_load(&g_res_next_id);

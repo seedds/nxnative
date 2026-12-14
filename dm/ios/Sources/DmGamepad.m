@@ -140,7 +140,7 @@ static void motion_start(void) {
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
     __block double gx = 0, gy = 0, gz = 0, last = -1, peak = 0; __block BOOL init = NO;
     [g_motion startAccelerometerUpdatesToQueue:q withHandler:^(CMAccelerometerData *d, NSError *err) {
-        (void)err; if (!d) return;
+        (void)err; if (!d || dm_dormant()) return;
         CMAcceleration a = d.acceleration;
         if (!init) { gx = a.x; gy = a.y; gz = a.z; init = YES; }
         double dx = a.x - gx, dy = a.y - gy, dz = a.z - gz, g = sqrt(dx * dx + dy * dy + dz * dz);
@@ -179,7 +179,7 @@ static void phone_motion_start(UIView *body) {
     if (@available(iOS 27.0, *)) { g_motion.deviceMotionBody = body; g_motion_body = YES; LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)"); }
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
     [g_motion startDeviceMotionUpdatesToQueue:q withHandler:^(CMDeviceMotion *d, NSError *err) {
-        (void)err; if (!d) return;
+        (void)err; if (!d || dm_dormant()) return;
         float a[3] = {(float)(d.gravity.x + d.userAcceleration.x), (float)(d.gravity.y + d.userAcceleration.y), (float)(d.gravity.z + d.userAcceleration.z)};
         float w[3] = {(float)d.rotationRate.x, (float)d.rotationRate.y, (float)d.rotationRate.z}, as[3], ws[3];
         int o = g_motion_body ? 1 : atomic_load(&g_iface_orient);   // the body's frame is already the picture's: the portrait map, which leaves it as it is
@@ -365,13 +365,13 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [self loadLauncherChoices];
         void *menu = dm_game_menu();   // an app that hosts the engine draws its own menu: none here, and the button opens the app's (front_menu_open)
         if (menu) { _menu.menu = CFBridgingRelease(menu); _menu.showsMenuAsPrimaryAction = YES; }
-        else [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; front_menu_open(); }] forControlEvents:UIControlEventPrimaryActionTriggered];
+        else [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; if (!dm_dormant()) front_menu_open(); }] forControlEvents:UIControlEventPrimaryActionTriggered];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenu:)];
         pan.maximumNumberOfTouches = 1;
         [_menu addGestureRecognizer:pan];
         __weak DmGamepad *weakSelf = self;
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf showMenu]; }] forControlEvents:UIControlEventTouchDown];
-        [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; kbd_reset(); }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
+        [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; if (dm_dormant()) return; [weakSelf reset]; kbd_reset(); }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
         [self addSubview:_menu];
         const char *menuMode = getenv("DM_MENU_BUTTON");
         if (menuMode && !strcmp(menuMode, "off")) _menuMode = DmMenuModeOff;
@@ -565,7 +565,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
                      animations:^{ self->_menu.alpha = target; } completion:nil];
 }
 - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
-- (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
+- (void)menuOpen:(BOOL)open { if (dm_dormant()) return; _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
 - (void)setTouchFeedback:(BOOL)on {
     if (!on) { _touchFeedback = nil; return; }
     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
@@ -828,6 +828,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     return t.type != UITouchTypeIndirect && t.type != UITouchTypeIndirectPointer;
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    if (dm_dormant()) return;
     BOOL game = NO;
     if (_menuMode == DmMenuModeFade) [self showMenu];
     if (_kbHidden && !_padConnected) {
@@ -861,6 +862,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     [self recompute];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    if (dm_dormant()) return;
     BOOL game = NO;
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
@@ -874,6 +876,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     [self recompute];
 }
 - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
+    if (dm_dormant()) return;
     BOOL game = NO;
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
@@ -990,6 +993,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     return YES;
 }
 - (void)handleKeyboard:(GCKeyboardInput *)keyboard keyCode:(GCKeyCode)keyCode pressed:(BOOL)pressed {
+    if (dm_dormant()) return;
     if (![self keyboardAllowed]) { kbd_reset(); return; }
     if (cp_handle_key(keyCode, pressed)) return;
     BOOL cmd = [keyboard buttonForKeyCode:GCKeyCodeLeftGUI].isPressed || [keyboard buttonForKeyCode:GCKeyCodeRightGUI].isPressed;
@@ -1001,6 +1005,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     }
 }
 - (void)keyboardChanged:(NSNotification *)note {
+    if (dm_dormant()) return;
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self keyboardChanged:note]; });
         return;
@@ -1026,7 +1031,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
         now.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *keyboard, GCDeviceButtonInput *key, GCKeyCode keyCode, BOOL pressed) {
             (void)key;
             DmGamepad *view = weakSelf;
-            if (!view || g_view != view || keyboard != view->_keyboard.keyboardInput) return;
+            if (!view || g_view != view || keyboard != view->_keyboard.keyboardInput || dm_dormant()) return;
             [view handleKeyboard:keyboard keyCode:keyCode pressed:pressed];
         };
     } else if (g_kbd_owner == self) {
@@ -1058,6 +1063,7 @@ static pad_slots g_slots;
 static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge, g_press_to_join;
+static NSMutableArray<GCController *> *g_listening;   // the controllers whose handlers pad_listen set (not one the app set before us): the end clears exactly those
 static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
 static void npad_name(int p, char *out, size_t cap);
@@ -1110,6 +1116,7 @@ static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
     return m;
 }
 static void read_pad(GCController *c) {
+    if (dm_dormant()) return;
     GCExtendedGamepad *g = c.extendedGamepad;
     if (!g) {
         GCControllerLiveInput *input = pad_live_input(c);
@@ -1156,9 +1163,12 @@ static BOOL pad_listen(GCController *c) {
             if (controller && state.elementValueDidChangeHandler) read_pad(controller);
         };
     }
+    if (!g_listening) g_listening = [NSMutableArray new];
+    [g_listening addObject:c];
     return YES;
 }
 static void pad_unlisten(GCController *c) {
+    [g_listening removeObject:c];
     if (c.extendedGamepad) {
         c.extendedGamepad.valueChangedHandler = nil;
         c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
@@ -1257,6 +1267,7 @@ static void pads_reread(void) {
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
 }
 - (void)padsChanged:(NSNotification *)note {
+    if (dm_dormant()) return;
     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
     if (gone) pad_unlisten(gone);   // even a controller still waiting for its first press can have a handler
     if (c) {
@@ -1265,10 +1276,25 @@ static void pads_reread(void) {
     }
     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (dm_dormant()) return;
         if (self->_padConnected && !any) self->_kbHidden = NO;
         self->_padConnected = any;
         [self updateControlsVisibility];
     });   // the touch gamepad hides while any controller is connected or after a mapped keyboard key press; recheck the gear when controls return
+}
+// The end of the session (gamepad_end), on the main thread: every handler, observer and sensor this view set goes, and the controllers are as the app had them
+- (void)end {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    if (g_kbd_owner == self) { _keyboard.keyboardInput.keyChangedHandler = nil; g_kbd_owner = nil; }
+    _keyboard = nil; _touchFeedback = nil;
+    [g_motion stopAccelerometerUpdates]; [g_motion stopDeviceMotionUpdates]; g_motion = nil;
+    for (GCController *c in [g_listening copy]) {
+        pad_unlisten(c);
+        if (c.extendedGamepad) for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateEnabled;   // pad_listen turned them off
+    }
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) { dm_motion_detach(g_held[p], p); dm_pad_lights(g_held[p], -1); g_held[p] = nil; }
+    if (g_merge) for (GCController *c in GCController.controllers) if (pad_usable(c)) { dm_motion_detach(c, 0); dm_pad_lights(c, -1); }   // every controller was player 1
 }
 @end
 
@@ -1370,6 +1396,7 @@ int front_ctrl_support(int min, int max) {
     if (!front_metal_layer()) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (dm_dormant()) return;
         [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
         pads_release();
         int a, b; cp_buttons(&a, &b);
@@ -1377,7 +1404,7 @@ int front_ctrl_support(int min, int max) {
         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
         cp_show(); cp_poll();
     });
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    while (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) if (dm_dormant()) return 0;   // the end: a thread in libdispatch's wait cannot be paused
     return g_cp_ok;
 }
 static int s2pad_player(s2_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
@@ -1441,10 +1468,21 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
 }
 static const dm_switch2_front g_s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
 
-UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v; }
+// The end of the session (dm_end_on, hle_dormant.c): the view's own stop and the controller prompt's card. Runs before the Switch 2 transport's, which pads_start registered first
+static void gamepad_end(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [g_view end];
+        [g_cp_view removeFromSuperview]; g_cp_view = nil; g_cp_count = nil; g_cp_done_btn = nil; g_cp_target = nil;
+    });
+}
+UIView *dm_gamepad_view(CGRect frame) {
+    DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v;
+    dm_end_on(DM_END_STOP, "the touch gamepad and the controllers", gamepad_end);
+    return v;
+}
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
-void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+void dm_gamepad_touch_feedback(bool on) { if (!dm_dormant()) [g_view setTouchFeedback:on]; }
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
 bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
 void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }
@@ -1476,16 +1514,19 @@ int dm_pad_setting(const char *env, const char *value) {
 void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
 void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (dm_dormant()) return;
         for (GCController *c in GCController.controllers) dm_motion_rearm(c);
         g_s2_off = 0; dm_switch2_active(1);
         for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
     });
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
-    dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
+    if (dm_dormant()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (dm_dormant()) return; g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
-    dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
+    if (dm_dormant()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (dm_dormant()) return; [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }

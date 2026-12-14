@@ -323,7 +323,9 @@ static uint64_t nfp_lift_locked(const char *why) {
     }
     return ev;
 }
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_system_event links this file without it
 static void nfp_tap_timer(void *ctx) {
+    if (dm_dormant()) return;   // queued before the session's end: no guest event is signaled
     uint64_t gen = (uint64_t)(uintptr_t)ctx, ev = 0;
     pthread_mutex_lock(&g_nfp_mu);
     if (g_tag.present && g_tag.gen == gen && !g_tag.area_dirty && g_tag.lift_ns && now_ns() >= g_tag.lift_ns)
@@ -626,9 +628,11 @@ static void *vsync_thread(void *arg) {
     const char *e = getenv("DM_VSYNC_HZ"); double hz = e ? atof(e) : 60.0; if (hz <= 0) hz = 60.0;
     uint64_t period = (uint64_t)(1e9 / hz), next = now_ns() + period, seen = 0;
     for (;;) {
+        if (dm_dormant()) return NULL;   // the session has ended: no guest event is signaled (v stays in the table, which nothing reads again)
         if (!e) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // follows 120 fps (a game that waits for each vblank is held to its rate)
-        if (!e && mtl_link_wait_vsync(&seen, 2 * period)) { if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
+        if (!e && mtl_link_wait_vsync(&seen, 2 * period)) { if (dm_dormant()) return NULL; if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
         vsync_sleep_until(next);
+        if (dm_dormant()) return NULL;
         if (!vsync_tick(v)) break;
         next += period; uint64_t after = now_ns(); if (after >= next) next = after + period;   // do not fire back-to-back catch-up ticks after a stall
     }

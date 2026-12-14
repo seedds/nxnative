@@ -30,6 +30,8 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the net tests link this file alone
+static void net_end(void);
 
 // A blocking call waits in slices of this length, so a Close on another thread ends it with EBADF within one slice even when the socket gives no wakeup (UDP)
 enum { NET_SLOTS = DM_NET_FD_END - DM_NET_FD_BASE, NX_NONBLOCK = 0x800, NX_SOCK_NONBLOCK = 0x20000000, NX_SOCK_CLOEXEC = 0x10000000, NET_SLICE_MS = 100 };
@@ -277,6 +279,7 @@ static int net_register_slot(int fd, net_slot s) {
         (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
         int e = errno; close(fd); return net_error(net_errno(e));
     }
+    dm_end_on(DM_END_STOP, "the game's sockets", net_end);   // once: dm_end_on skips a function it has
     dm_host_mutex_lock(&g_net_lock);
     int i = 0; while (i < NET_SLOTS && g_net[i].used) i++;
     if (i < NET_SLOTS) {
@@ -530,6 +533,14 @@ int dm_net_close(int guest) {
     // shutdown reaches the socket under every duplicate: a TCP waiter on another thread wakes now rather than at its next slice
     shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
     return net_host_result(result, err);
+}
+// The session's end (DM_END_STOP, the guest threads paused): every socket the game left open is closed as a Close would, which also ends a wait on it (shutdown). A TLS connection
+// (hle_ssl_apple.m) runs on a duplicate of its own
+static void net_end(void) {
+    for (int i = 0; i < NET_SLOTS; i++) {
+        pthread_mutex_lock(&g_net_lock); int used = g_net[i].used; pthread_mutex_unlock(&g_net_lock);
+        if (used) dm_net_close(DM_NET_FD_BASE + i);
+    }
 }
 // nn::ssl's Connection runs TLS on a duplicate of the socket's native descriptor, so a Close on another thread never closes a descriptor TLS is using, and Destroy closes
 // the guest's socket only while its slot still holds that same socket generation. Neither helper clobbers guest socket errno.

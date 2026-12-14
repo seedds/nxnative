@@ -363,10 +363,11 @@ void crash_thread_init(void) {
     stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&ss, 0);
     pthread_setspecific(g_altstack_key, ss.ss_sp);
 }
+__attribute__((weak)) int dm_sigaction_keep(int sig, const struct sigaction *sa) { return sigaction(sig, sa, NULL); }   // hle_dormant.c: the end puts the app's actions back (the crash tests link this file alone)
 void crash_install(void) {
     crash_thread_init();
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigaction(SIGALRM, &sa, 0);
+    dm_sigaction_keep(SIGALRM, &sa);
     // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
     // Found by reading the code: iOS main.m did setenv DM_WATCH=30 by default → the player's launch was killed by SIGALRM at 30 s; the no-progress watchdog defaulted to 15 s → the pause menu (ticks stopped) was killed at 15 s.
     // DM_STALL_LOG (default 10 s, 0 off) is non-killing, armed lazily on the first presented frame, and held off whenever unfocused, behind a library applet, or host-paused (issue #2886).
@@ -378,8 +379,8 @@ void crash_install(void) {
         atomic_store(&g_watch_last_ns, watch_now_ns());
         watchdog_start();
     }
-    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
+    dm_sigaction_keep(SIGSEGV, &sa); dm_sigaction_keep(SIGBUS, &sa); dm_sigaction_keep(SIGILL, &sa); dm_sigaction_keep(SIGTRAP, &sa);
     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
     // in the log and no crash report, so where it came from was lost
-    sigaction(SIGABRT, &sa, 0);
+    dm_sigaction_keep(SIGABRT, &sa);
 }

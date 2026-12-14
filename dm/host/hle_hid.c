@@ -18,6 +18,8 @@
 #include <time.h>
 #include <math.h>
 #include "motion_fusion.h"
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; the host tests link this file without it
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 
 // The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
 // (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
@@ -117,12 +119,13 @@ static void *keys_main(void *arg) {
     for (int i = 0; i < g_nsteps; i++) {
         const key_step *s = &g_steps[i];
         for (;;) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); double el = (t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9;
+                   if (dm_dormant()) return NULL;   // the session has ended: no key is pressed
                    if (s->frame ? (double)dm_guest_frame() >= s->at && (int64_t)dm_guest_frame() > released : el >= s->at) break; usleep(5000); }
         LOG("DM_KEYS: %s%.2f press %#llx (hold %.2f %s)", s->frame ? "frame " : "", s->at, (unsigned long long)s->btn, s->hold, s->fhold ? "frames" : "s");
         if (s->tap) { dm_touch t = {0, s->tx, s->ty}; dm_touch_script(&t, 1); } else if (touching) dm_touch_script(NULL, 0);
         script_set(s->btn, s->lx, s->ly, s->rx, s->ry);
         uint64_t end = 0;
-        if (s->fhold) { end = (s->frame ? (uint64_t)s->at : dm_guest_frame()) + (uint64_t)s->hold; while (dm_guest_frame() < end) usleep(5000); }
+        if (s->fhold) { end = (s->frame ? (uint64_t)s->at : dm_guest_frame()) + (uint64_t)s->hold; while (dm_guest_frame() < end && !dm_dormant()) usleep(5000); }
         else usleep((useconds_t)(s->hold * 1e6));
         // Hand over without a release only to a step that begins where this hold ends (DM_REC's consecutive states), not to one that is merely due by now: a gap in the list is a release
         int next = s->fhold && i + 1 < g_nsteps && g_steps[i + 1].frame && g_steps[i + 1].at <= (double)end;
@@ -252,10 +255,10 @@ static void *ctl_main(void *arg) {
     if (getenv("DM_PREV_PROGRAM") || getenv("DM_RELAUNCH")) {   // oe::ExecuteProgram or oe::RequestToRelaunchApplication started this program in the last one's place: that program acted on what the file holds
         FILE *f0 = fopen(path, "r"); if (f0) { if (!fseek(f0, 0, SEEK_END)) off = ftell(f0); fclose(f0); }
     }
-    for (;;) {
+    for (; !dm_dormant();) {   // the session's end stops the reader
         FILE *f = fopen(path, "r");
         if (f && !fseek(f, off, SEEK_SET)) {
-            while (fgets(line, sizeof line, f)) {
+            while (!dm_dormant() && fgets(line, sizeof line, f)) {
                 size_t n = strlen(line); if (!n || line[n - 1] != '\n') break;   // a line still being written: read it next time
                 off += (long)n; line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
                 if (!n || line[0] == '#') continue;
@@ -609,7 +612,7 @@ static void rec_flush(void) {   // the text so far to the file, outside the inpu
 // At exit (exit, SIGTERM through dm_host_shutdown): the open state ends at the current frame, or after the last frame read when that is later (a state its reads saw lasts through
 // them), and everything goes to the file. A kill loses at most the last REC_FLUSH_MS
 void dm_rec_finish(void) {
-    if (!atomic_load(&g_rec_on)) return;
+    if (!atomic_load(&g_rec_on) || dm_dormant()) return;   // dormant: the end wrote it already (atexit of an app that goes on)
     pthread_mutex_lock(&g_rec_mu);
     uint64_t last = g_rec_have ? g_rec_at + 1 : 0; rec_frame_done();
     uint64_t f = dm_guest_frame(); if (f < last) f = last;
@@ -618,7 +621,13 @@ void dm_rec_finish(void) {
     pthread_mutex_unlock(&g_rec_mu);
     rec_flush();
 }
-static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1000); rec_flush(); } return NULL; }
+static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1000); if (dm_dormant()) break; rec_flush(); } return NULL; }
+static void rec_end(void) {   // the session's end (DM_END_STOP): the file is closed, nothing writes to it again
+    pthread_mutex_lock(&g_rec_io);
+    atomic_store(&g_rec_on, 0);
+    if (g_rec_file) { fclose(g_rec_file); g_rec_file = NULL; }
+    pthread_mutex_unlock(&g_rec_io);
+}
 static int rec_open(const char *path) {   // a new recording (the file starts empty: one file, one run's timeline)
     if (!(g_rec_file = fopen(path, "w"))) { LOG("[RED] DM_REC: cannot write %s", path); return 0; }
     atomic_store(&dm_touch_observer, rec_touch);
@@ -629,6 +638,7 @@ static void rec_start(void) {
     const char *e = getenv("DM_REC"); if (!e || !*e || !rec_open(e)) return;
     pthread_t th; if (!pthread_create(&th, NULL, rec_main, NULL)) pthread_detach(th);
     atexit(dm_rec_finish);
+    dm_end_on(DM_END_STOP, "DM_REC", rec_end);
     LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps in presented frames", e);
 }
 

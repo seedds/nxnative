@@ -3,6 +3,7 @@
 // Environment switches: DM_OPMODE=0 handheld / 1 console (default: the profile's op_mode, console unless set; console corresponds to the console-mode render profile); DM_LANG=language code (default: first supported language in control.nacp, else en-US; the apps set it from Info.plist DMLanguage).
 #include "hle.h"
 #include "front.h"
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_oe and t_notify_sched do not link it
 
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
@@ -523,6 +524,7 @@ static void *oe_script(void *arg) {
         if (sscanf(tok, "%15[a-z]=%d@%lf", key, &v, &at) != 3) die("DM_OE_SCRIPT entry '%s' should be key=value@seconds", tok);
         uint64_t due = t0 + (uint64_t)(at * 1e9), now = now_ns();
         if (due > now) usleep((useconds_t)((due - now) / 1000));
+        if (dm_dormant()) return NULL;   // the session has ended: no state change is scripted into it
         if (!strcmp(key, "focus")) dm_focus_set(v);
         else if (!strcmp(key, "opmode")) dm_set_opmode(v);
         else if (!strcmp(key, "bg")) script_bg(v);

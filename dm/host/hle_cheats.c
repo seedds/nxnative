@@ -64,6 +64,8 @@
 #include <mach/vm_prot.h>
 #endif
 #include <dispatch/dispatch.h>   // the state files are written off the presenting thread (files_queue)
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_cheats links this file without it
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -980,7 +982,7 @@ static void note_settle(cheat_t *c) {
 // operation or another pass runs is simply skipped (the next frame / tick applies again). The master switch stops
 // everything; safe mode holds the masters back too; a "set" cheat turns itself off after its pass
 static void cheats_pass(void) {
-    if (!atomic_load(&g_active) || !atomic_load(&g_master)) return;
+    if (dm_dormant() || !atomic_load(&g_active) || !atomic_load(&g_master)) return;   // dormant: the session has ended, no guest memory is written
     if (pthread_mutex_trylock(&g_lock)) return;
     if (!atomic_load(&g_master)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
     int fired = 0, ran = 0;
@@ -1012,6 +1014,7 @@ static void *cheat_tick_thread(void *arg) {
     (void)arg;
     for (;;) {
         usleep(16667);   // ~60 Hz
+        if (dm_dormant()) break;
         if (now_ns() - atomic_load(&g_present_ns) < 250000000ull) continue;   // presenting again: the hook applies
         cheats_pass();
     }
@@ -1039,6 +1042,7 @@ static void cheat_key(const cheat_t *c, char *out, size_t n) {
 
 
 // The folder's flag files carry this game's title ID: one cheats folder may serve several games (an SD card's tree)
+static void cheats_end(void);
 static void watch_start(void);   // the live watcher of <build>.enabled and the master flag (below, after the toggles)
 static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, "%s/.cheats-%s-%s", g_dir, what, g_tid); }
 
@@ -1893,6 +1897,7 @@ void dm_cheats_init(void) {
         folder_flags();
         if (g_main_mod) { pthread_mutex_lock(&g_lock); load_all(); pthread_mutex_unlock(&g_lock); }   // load_all maps the writable alias once a file is picked
         atexit(dm_cheats_exit);   // exit() paths (⌘Q, closing the window); dm_host_exit's _exit calls it itself
+        dm_end_on(DM_END_STOP, "the cheats", cheats_end);
     }
 }
 
@@ -1900,8 +1905,9 @@ static _Atomic(dispatch_source_t) g_watch;
 static dispatch_queue_t g_watch_q;
 static int g_watch_started;
 
-// A clean exit: no cheat runs any more, so the safe-mode flag goes (atexit, and dm_host_exit before its _exit)
+// A clean exit: no cheat runs any more, so the safe-mode flag goes (atexit, and dm_host_exit before its _exit). After the session's end the image does nothing at an exit() of the app's
 void dm_cheats_exit(void) {
+    if (dm_dormant()) return;
     atomic_store(&g_exiting, 1);   // a pass still running on another thread must not write the flag back
     dispatch_source_t w = atomic_load(&g_watch);
     if (w) dispatch_source_cancel(w);
@@ -2038,7 +2044,7 @@ static void states_follow(const char *path) {
     if (changed || woke) report_build();
 }
 static void watch_tick(void) {
-    if (atomic_load(&g_exiting) || !atomic_load(&g_active) || !g_dir[0] || !g_build[0]) return;
+    if (dm_dormant() || atomic_load(&g_exiting) || !atomic_load(&g_active) || !g_dir[0] || !g_build[0]) return;
     char path[1400]; snprintf(path, sizeof path, "%s/%s.enabled", g_dir, g_build);
     char flag[1100]; flag_file(flag, sizeof flag, "off");
     stamp_t s; stamp_of(path, &s);
@@ -2069,6 +2075,15 @@ static void watch_start(void) {
     dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(t, ^{ watch_tick(); });
     dispatch_resume(t);   // runs until dm_cheats_exit
+}
+// The session's end (DM_END_STOP): the watcher is cancelled and its queue waited for, a pass under way finishes (later ones return at once: dormant), the queued state files land,
+// and the writable alias of main goes (Mac), so the pages can be freed with guest memory. The 60 Hz thread ends by itself at its next tick
+static void cheats_end(void) {
+    dispatch_source_t w = atomic_exchange(&g_watch, NULL);
+    if (w) { dispatch_source_cancel(w); dispatch_sync(g_watch_q, ^{}); dispatch_release(w); }
+    pthread_mutex_lock(&g_lock); pthread_mutex_unlock(&g_lock);
+    files_drain();
+    if (g_alias) { dm_code_alias_unmap(g_main_mod, g_alias); g_alias = NULL; }
 }
 
 // "Reload cheats": re-read the file (the same path), so edits during play do not need a re-launch

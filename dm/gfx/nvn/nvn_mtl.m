@@ -99,6 +99,9 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 // Function parameters in this file are never retained again in the callee (the caller / global tables already hold them, and lifetime is guaranteed by defer_obj_release): saves a retain / release pair per call on the hot path
 #pragma clang attribute push(__attribute__((objc_externally_retained)), apply_to = function)
 
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; the graphics tests that include this file do not link it
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
+static void gfx_end(void), gfx_release(void);   // the session's end: DM_END_STOP and DM_END_RELEASE (near link_sync, below)
 #define MLOG(...) dm_log("[dm] [nvn-mtl] " __VA_ARGS__)   // one line under one lock, written on the host stack when the caller is on a guest stack (dm.h dm_log): command recording runs on the game thread's stack
 #define MDIE(...) do { MLOG("FATAL " __VA_ARGS__); abort(); } while (0)
 static void *realloc_or_die(void *p, size_t bytes, const char *what) {   // for a table the host cannot go on without: never NULL, so the caller cannot write through it or lose the old one
@@ -892,12 +895,14 @@ static void mem_pressure_event(int lv) {   // lv: 0 normal, 1 warn, 2 critical (
          act ? "trimming at the next submission" : lv ? "no trim at this level here" : "");
     if (act) { int cur = atomic_load(&g_mp_want); while (lv > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, lv)) {} }
 }
+static dispatch_source_t g_mp_src;   // held for good (cancelled by the session's end, gfx_end)
 static void mem_pressure_start(void) {
-    static dispatch_source_t src;
-    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+    dispatch_source_t src;
+    g_mp_src = src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
                                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     if (!src) { MLOG("[RED] memory pressure: no dispatch source; memory is not trimmed on pressure"); return; }
     dispatch_source_set_event_handler(src, ^{ @autoreleasepool {
+        if (dm_dormant()) return;
         unsigned long d = dispatch_source_get_data(src);
         mem_pressure_event(d & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : d & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0);
     } });
@@ -1173,8 +1178,9 @@ static void defer_kick(void) {
     if (atomic_exchange(&queued, 1)) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
         atomic_store(&queued, 0);   // before the drain: an entry queued during it kicks again
+        if (dm_dormant()) return;   // the session has ended: the pools' buffers are given back by gfx_end's release (no drain or commit runs after it)
         int back = defer_drain(); res_commit();
-        if (back) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ defer_kick(); });
+        if (back) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ if (!dm_dormant()) defer_kick(); });
     } });
 }
 // What a drain takes out of the residency set leaves it, and is released, at the set's next commit, which the next submission makes. With none open none may come: the drain is
@@ -1399,6 +1405,7 @@ static void mtl_init_once(void) {
     if (!g_dev) MDIE("no Metal device");
     if (!g_dev.hasUnifiedMemory) MDIE("needs a unified-memory device (zero-copy memory pools)");
     mem_pressure_start();
+    dm_end_on(DM_END_STOP, "the graphics threads and timers", gfx_end); dm_end_on(DM_END_RELEASE, "the graphics memory over guest memory", gfx_release);
     g_q = [g_dev newCommandQueue];
     g_present_readbacks = dispatch_group_create();
     // A device without Metal 4 (the paravirtualized GPU of a virtual Mac, such as GitHub's macos-26 runner: no residency set, no MTL4CommandQueue) cannot run the NVN layer. The GL and
@@ -6492,7 +6499,7 @@ static void up_flush(void) {
             // The feedback queue can run later completions while the worker waits for the commit lock.
             dispatch_async(res_commit_q(), ^{
                 @autoreleasepool {
-                    res_commit_retiring(staging);
+                    if (!dm_dormant()) res_commit_retiring(staging);   // dormant: the session has ended, no Metal call
                     [staging removeAllObjects];
                 }
                 up_complete(slot);
@@ -17546,6 +17553,7 @@ static void pso4_init_once(void) {
                 if (lock_fd < 0) MLOG("[RED] pipeline archive: no lock beside %s: Metal's build folders there are left alone this run, and this run's may go with another copy's start", gd.UTF8String);
                 else if (!old) MLOG("pipeline archive: another copy of this app is running: Metal's build folders in %s are left alone", gd.UTF8String);
                 if (old.count) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    if (dm_dormant()) return;
                     uint64_t t0 = bp_now(); int n = nvn_gpuarchiver_remove(gd, old);
                     MLOG("pipeline archive: %d of %lu of Metal's build folders left by earlier runs removed from %s in %.1f s", n, (unsigned long)old.count, gd.UTF8String, (bp_now() - t0) / 1e9);
                 });
@@ -17667,6 +17675,7 @@ static void arch_harvest(MTL4PipelineDescriptor *d, int compact) {
     if (!arch_capturing()) { if (compact) g_compact_bad = 1; return; }
     if (compact) atomic_fetch_add(&g_compact_harvests, 1);
     dispatch_async(arch_harvest_q(), ^{ @autoreleasepool {
+        if (dm_dormant()) { if (compact) atomic_fetch_sub(&g_compact_harvests, 1); return; }   // the session has ended: no capture begins (one under way is waited for by the end's sweep)
         NSError *ce = nil; int cap = 0, compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
         id ps = compute ? (id)arch_capture_cs((MTL4ComputePipelineDescriptor *)d, &ce, &cap) : (id)arch_capture(d, &ce, 0, &cap);
         if (cap) { if (compact) g_compacted++; arch_note_new(); }
@@ -17745,6 +17754,19 @@ static void arch_write_batch(int gate_held) {
         else arch_finish_epoch(ep);
     }
     if (!live.count) { if (gate_held) ser_end(); return; }
+    if (dm_dormant()) {   // the session has ended: no write begins (one under way is waited for by the end's sweep); these periods are dropped, their pipelines built again at a later start
+        for (ArchEpoch *ep in live) {
+            int n = atomic_load(&ep->n), vd = atomic_load(&ep->vd);
+            ep->ser = nil;
+            atomic_fetch_add(&g_arch_discarded, 1);
+            arch_pkg_period_done(ep, 0);
+            atomic_fetch_sub(&g_arch_new, n); atomic_fetch_sub(&g_arch_new_vd, vd);
+            if (ep->compacting) g_compact_bad = 1;   // the old files keep the bases this period would have held
+            arch_finish_epoch(ep);
+        }
+        if (gate_held) ser_end();
+        return;
+    }
     int plain = gate_held ? 0 : ser_begin();   // a plain compile may report service death only after Metal's retries: an expired wait cannot certify these periods
     uint64_t deaths = atomic_load(&g_arch_deaths);
     NSMutableArray<ArchEpoch *> *work = [NSMutableArray arrayWithCapacity:live.count];
@@ -17783,6 +17805,7 @@ static void arch_write_batch(int gate_held) {
     NSString *pre_out = g_pre_out;
     if (any_compact) arch_mark(1);
     void (^write_one)(size_t) = ^(size_t i) { @autoreleasepool {
+        if (dm_dormant()) { oks[i] = NO; return; }   // the session has ended: this file is not begun (no .tmp is left: nothing was written)
         uint64_t wt0 = bp_now();
         ArchEpoch *ep = work[i];
         if (pre_out) prewarm_script(ep->ser, paths[i]);   // the prebuild tool's bundle form: the period as a pipelines script too, for the other GPUs
@@ -17810,7 +17833,7 @@ static void arch_write_batch(int gate_held) {
         if (!ok && keyed) unlink(kp.fileSystemRepresentation);
         if (!ok || !keyed) atomic_fetch_add(&g_arch_discarded, 1);
         arch_pkg_period_done(ep, ok && keyed);
-        if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
+        if (!ok) { if (!dm_dormant()) MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
             if (keyed) arch_compat_note(path.lastPathComponent, fsz);
@@ -17866,6 +17889,7 @@ static int arch_warm_flush_due(void) {
 enum ArchFlush { ARCH_FLUSH_NORMAL, ARCH_FLUSH_NOW, ARCH_FLUSH_TIMER, ARCH_FLUSH_FULL };
 // Returns 1 when a windowed timer needs to try again. The timer claims the Metal serialization gate before detaching the period and writes it on this queue right away.
 static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+    if (dm_dormant()) return 0;   // the session has ended: no period is handed over (a new one would make a compiler), the end handed over what there was before
     int warm_due = 0, batchable = mode == ARCH_FLUSH_FULL;
     // Bulk prebuild and prepare waves (g_pre_tool, prepare_prebuild, warm_prepare) write full ARCH_PERIOD_MAX periods in parallel waves and drain the remainder at each pass's end.
     // The 10 s idle-play timer armed by pso_build_ex and arch_harvest must not cut partial files or bump g_arch_flush_gen during those passes (otherwise pre_warm_lists leaves
@@ -17945,7 +17969,7 @@ void mtl_arch_save(int wait_ms, int ending) {
     if (n || late) MLOG("pipeline archive at exit: %d pipelines not written yet, %s (%d left, %.0f ms)", n,
                         late ? "not all written in time: those left are built again at the next start" : !wait_ms ? "not waited for" : "written", atomic_load(&g_arch_new), (bp_now() - t0) / 1e6);
 }
-static void arch_at_exit(void) { mtl_warm_stop(); mtl_arch_save(MTL_QUIT_ARCH_MS, 1); }
+static void arch_at_exit(void) { if (dm_dormant()) return; mtl_warm_stop(); mtl_arch_save(MTL_QUIT_ARCH_MS, 1); }   // dormant: the end did it, and the app's exit() is not this image's
 // What the harvest queue holds captured, then a flush, then every period handed over is written (not on g_arch_q, which writes them, nor on the harvest queue)
 static void arch_flush_wait(void) { arch_harvest_wait(DISPATCH_TIME_FOREVER); arch_flush(); arch_batch_drain(); if (g_arch_pending) dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER); }
 // Recaptures offline packaging keys lost when a flush period was discarded or a capture fell back to plain compilation.
@@ -18017,6 +18041,7 @@ static void arch_note_new(void) {   // a base was compiled: try a flush after on
     // during a prewarm the game plays through, the flush waits for the period's age (arch_warm_flush_due): look again 10 s later while captures wait, new ones or not
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCH_FLUSH_INTERVAL_S * (int64_t)NSEC_PER_SEC), g_arch_q, ^{
         atomic_store(&g_arch_sched, 0);
+        if (dm_dormant()) return;   // the session has ended: the end handed over what there was (mtl_arch_save)
         int deferred = arch_hand_over(nil, ARCH_FLUSH_TIMER);
         if ((deferred || (atomic_load(&g_warm_running) && atomic_load(&g_warm_bg))) && atomic_load(&g_arch_new) > 0) arch_note_new();
     });
@@ -18362,6 +18387,7 @@ static int pso_pend_slot(const pso_key *k, int spec, uint32_t *gen) {
 static void pso_pend_start(int slot, uint32_t gen, MTLRenderPipelineDescriptor *d, uint64_t off, dispatch_queue_t q) {
     pthread_mutex_lock(&g_pp_mu); if (g_pp[slot].gen == gen) { g_pp[slot].d = d; g_pp[slot].off = off; } pthread_mutex_unlock(&g_pp_mu);   // only the submit thread takes a queued build, so none has yet
     dispatch_async(q, ^{ @autoreleasepool {   // The global queues and pp_bg_queue do not drain worker temporaries after each build.
+        if (dm_dormant()) return;   // the session has ended: no build begins
         pthread_mutex_lock(&g_pp_mu);
         int go = g_pp[slot].used && g_pp[slot].gen == gen && !g_pp[slot].run; if (go) { g_pp[slot].run = 1; g_pp[slot].d = nil; }
         pthread_mutex_unlock(&g_pp_mu);
@@ -18468,7 +18494,7 @@ static void hy_base_kick(MTLRenderPipelineDescriptor *d, uint64_t off) {
     pbase_key bk; pbase_key_of(d, off, &bk); NSData *kd = [NSData dataWithBytes:&bk length:sizeof bk];
     os_unfair_lock_lock(&g_hy_lock); if (!g_hy_kick_set) g_hy_kick_set = [NSMutableSet set];
     int fresh = ![g_hy_kick_set containsObject:kd]; if (fresh) [g_hy_kick_set addObject:kd]; os_unfair_lock_unlock(&g_hy_lock);
-    if (fresh) { g_hy_kicked++; dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { NSError *be = nil; (void)pso_build(d, off, &be); } }); }
+    if (fresh) { g_hy_kicked++; dispatch_async(pp_bg_queue(), ^{ @autoreleasepool { if (dm_dormant()) return; NSError *be = nil; (void)pso_build(d, off, &be); } }); }
 }
 static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvShader *fs) {
     __unsafe_unretained id<MTLRenderPipelineState> h = hm_get_id(&g_pso_hy, k);
@@ -18905,7 +18931,7 @@ static id<MTLRenderPipelineState> sm_amp_get(const pso_key *k, NvShader *vs, NvS
     g_sm_amp[i].k = *k; g_sm_amp[i].ps = nil; g_sm_amp[i].done = 0; g_sm_amp_n++; os_unfair_lock_unlock(&g_sm_amp_lock);
     MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); uint64_t off = pso_off(k, fs, 0);
     int face = k->fsfn == FSP_MARK;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, off, &e);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (dm_dormant()) return; NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, off, &e);
         if (!ps) MLOG("[RED] %s: no amplified pipeline for vertex %s fragment %s: %s (%s)", face ? "face-split draw" : "slice-merged pass", vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String,
                       face ? "those draws keep a target per layer" : "those passes stay apart");
         os_unfair_lock_lock(&g_sm_amp_lock); g_sm_amp[i].ps = ps; g_sm_amp[i].done = 1; os_unfair_lock_unlock(&g_sm_amp_lock); } });
@@ -20418,6 +20444,7 @@ static void warm_start(void) {
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
     atomic_store(&g_warm_bg, 1);
     dispatch_async(q, ^{ @autoreleasepool {
+        if (dm_dormant()) return;
         long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
         if (skipped_community) atomic_store(&g_warm_capped, 1);
         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
@@ -24251,6 +24278,7 @@ static dispatch_queue_t bgl_queue(void) {
 static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, MTLRenderPipelineDescriptor *pull, uint64_t off, uint64_t pull_off, int spec, PsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
     pso_key kc = *k; g_bgl_n++;
     dispatch_async(bgl_queue(), ^{ @autoreleasepool {
+        if (dm_dormant()) return;
         uint64_t t0 = bp_now(); NSError *e = nil;
         id<MTLRenderPipelineState> ps = pso_build_ex(full, off, &e, 0);
         if (!ps && pull) { ps = pso_build_ex(pull, pull_off, &e, 0); if (!ps) hy_base_kick(pull, pull_off); }
@@ -25403,7 +25431,7 @@ static int fb_tile_ready(NvShader *vs, NvShader *fs, id<MTLFunction> fn, const u
     if (g_fb_tp_n >= FB_TP_MAX) { os_unfair_lock_unlock(&g_fb_tp_lock); static int once; if (!once++) MLOG("same-pass feedback sampling: %d tile-reading pipelines built; later ones keep the snapshot", FB_TP_MAX); return 0; }
     g_fb_tp[i].k = k; g_fb_tp[i].ps = nil; g_fb_tp[i].done = 0; g_fb_tp_n++; os_unfair_lock_unlock(&g_fb_tp_lock);
     MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, fn, 1); uint64_t off = pso_off(&k, fs, 1);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, off, &e);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (dm_dormant()) return; NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(d, off, &e);
         if (!ps) MLOG("[RED] same-pass feedback sampling: no tile-reading pipeline for vertex %s fragment %s: %s (its draws keep the snapshot)", vs->key, fs->key, e.localizedDescription.UTF8String);
         os_unfair_lock_lock(&g_fb_tp_lock); g_fb_tp[i].ps = ps; g_fb_tp[i].done = 1; os_unfair_lock_unlock(&g_fb_tp_lock); } });
     return 0;
@@ -28862,6 +28890,7 @@ void mtl_prog_prefetch(const prog_t *cp) {
         NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
         if (!progpf_first(ck)) continue;
         dispatch_async(progpf_queue(), ^{ @autoreleasepool {
+            if (dm_dormant()) return;
             NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
             if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);   // its pulling entry too, as the prewarm does (warm_shader)
             if (!sh) return;
@@ -34381,6 +34410,7 @@ static void *link_main(void *arg) {   // Display link thread: started when switc
     return NULL;
 }
 static void link_sync(void) {   // Called every frame by the game's present thread: aligns the display link object's state to g_dm_present_link and the power-saving mode (can change at run time)
+    if (dm_dormant()) return;   // the session has ended: no display link is made again (gfx_end took the one there was)
     static int applied;
     pthread_mutex_lock(&g_pq_mu);
     int want = g_dm_present_link;
@@ -34460,6 +34490,57 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     applied = want;
     pthread_mutex_lock(&g_pq_mu); pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
 }
+// The session's end (hle_dormant.c). DM_END_STOP, the guest threads paused and the GPU drained: the memory pressure source is cancelled, and the display link's thread leaves its run loop
+// (CFRunLoopRun is a wait inside CoreFoundation, which the end's sweep cannot suspend a thread in; the way is link_sync's own, to mode 0). The present, encode and copy threads wait in this file's
+// own conditions and need nothing; compiles and archive writes under way are waited for by the sweep, and none begins (the guards on their blocks)
+static void gfx_end(void) {
+    if (g_mp_src) dispatch_source_cancel(g_mp_src);
+    pthread_mutex_lock(&g_pq_mu);
+    CAMetalDisplayLink *link = g_link; CFRunLoopRef rl = g_link_rl; g_link = nil;
+    int started = g_link_started;
+    pthread_mutex_unlock(&g_pq_mu);
+    for (int i = 0; started && !(link && rl) && i < 200; i++) {   // the thread is still starting: it publishes its run loop under g_pq_mu
+        usleep(5000);
+        pthread_mutex_lock(&g_pq_mu); link = g_link; rl = g_link_rl; g_link = nil; started = g_link_started; pthread_mutex_unlock(&g_pq_mu);
+    }
+    if (!link || !rl) return;
+    CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ [link invalidate]; pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); CFRunLoopStop(rl); });
+    CFRunLoopWakeUp(rl);
+    for (int i = 0; i < 400 && __atomic_load_n(&g_link_started, __ATOMIC_ACQUIRE); i++) usleep(2500);   // at most a second; the thread then ends its function
+}
+// DM_END_RELEASE, the threads of the image suspended and the GPU drained: what holds the guest's memory goes. The Metal buffers over it (g_pools, the chunks of the big pools, g_keep) are
+// no-copy: Metal keeps the pages mapped for as long as one lives, past the munmap that gives the memory back. They go with every texture that is a view of one (tex_buffer, tex_linear:
+// its serial's entry, a package's parts and the sharing table's, its cached views), with the deferred releases that name them and with the residency sets, which hold every resource of the run and are named on
+// command buffers only, which nothing makes again. The caches, textures and pipelines that do not stand on guest memory stay: releasing them is a step of its own
+static int mu_free(pthread_mutex_t *m) { if (pthread_mutex_trylock(m)) return 0; pthread_mutex_unlock(m); return 1; }
+static int unfair_free(os_unfair_lock *l) { if (!os_unfair_lock_trylock(l)) return 0; os_unfair_lock_unlock(l); return 1; }
+static void gfx_release(void) { @autoreleasepool {
+    // A thread suspended in a syscall may hold one of these for good: leave everything as it is then (the pages stay mapped) rather than wait for a lock that is never given back.
+    if (!mu_free(&g_mu) || !mu_free(&g_smu) || !mu_free(&g_res_mu) || !mu_free(&g_deferred_mu) || !unfair_free(&g_rmu) || !unfair_free(&g_big_retire_lk)) { MLOG("the end: a graphics lock is held by a suspended thread; the Metal buffers over guest memory stay"); return; }
+    NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_npool; i++) if (g_pools[i].buf) [bufs addObject:g_pools[i].buf];
+    for (id<MTLBuffer> b in g_keep) [bufs addObject:b];
+    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_big_retire_lk); for (id<MTLBuffer> b in g_big_retire) [bufs addObject:b]; os_unfair_lock_unlock(&g_big_retire_lk);
+    big_drop_chunk_textures(bufs, 0);   // the textures, views and sharing-table entries standing on them (the routine that a promoted pool uses for its old chunks)
+    pthread_mutex_lock(&g_deferred_mu); [g_deferred removeAllObjects]; pthread_mutex_unlock(&g_deferred_mu);   // retired objects waiting for a fence that no submission makes
+    pthread_mutex_lock(&g_mu);
+    NSUInteger nb = bufs.count; int np = g_npool;
+    for (int i = 0; i < g_npool; i++) g_pools[i].buf = nil;
+    g_npool = 0; free(g_pools); g_pools = NULL; g_cap = 0; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_res_n = 0;
+    for (int k = 0; k < g_nbig; k++) free(g_big[k].chunk);
+    g_nbig = 0; atomic_store(&g_big_n, 0); atomic_store(&g_big_chunked_n, 0);
+    [g_keep removeAllObjects];
+    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_big_retire_lk); [g_big_retire removeAllObjects]; atomic_store_explicit(&g_big_retire_n, 0, memory_order_release); os_unfair_lock_unlock(&g_big_retire_lk);
+    pthread_mutex_lock(&g_res_mu);
+    [g_res_objects removeAllObjects];
+    g_res = nil; g_snap_res = nil; atomic_store(&g_res_alloc_bytes, 0);
+    pthread_mutex_unlock(&g_res_mu);
+    bufs = nil;
+    MLOG("the end: %lu Metal buffers over %d memory pools given back, with the textures standing on them and the residency sets", (unsigned long)nb, np);
+} }
 // Before going to the background (mtl_drain): when the display link drives presents, frames queued but not yet presented can only be taken by the display-link callback, and in the background the system no longer calls back --
 // waiting as-is for "the present queue to empty" would wait forever, the enter-background callback would not return, and the system would kill the process (the process disappears within 22 seconds after switching to another App).
 // These frames will not be seen anyway: discard them directly (accounted as dropped frames) and only wait for the one present already submitted to the GPU to finish.
@@ -34757,6 +34838,7 @@ static void *gpu_keep_main(void *arg) {
     return NULL;
 }
 static void gpu_keep_quit(void) {   // atexit and mtl_warm_stop (dm_gfx_quit_begin): no spin left running or committed as the process goes
+    if (dm_dormant()) return;   // the end's mtl_warm_stop stopped it already
     pthread_mutex_lock(&g_gk_mu);
     atomic_store(&g_gk_stop, 1);
     int wait = g_gk_started && !g_gk_joined;

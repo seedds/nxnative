@@ -15,6 +15,7 @@ static void *fdstat_main(void *arg) {
     int every = (int)(intptr_t)arg; char prev[1024] = "";
     for (unsigned round = 1;; round++) {
         sleep((unsigned)every);
+        if (dm_dormant()) break;   // the session has ended
         struct rlimit rl = {0}; getrlimit(RLIMIT_NOFILE, &rl); int max = getdtablesize(); if (max > 8192) max = 8192;
         int total = 0, romfs = 0, save = 0, logf = 0, cache = 0, dev = 0, sock = 0, pipe_ = 0, kq = 0, dir = 0, other = 0, hi = -1; char sample[400] = ""; int sk = 0;
         for (int fd = 0; fd < max; fd++) { struct stat st; if (fstat(fd, &st)) continue; total++; hi = fd;

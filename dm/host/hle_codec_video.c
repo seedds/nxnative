@@ -293,6 +293,7 @@ static void cv_open(cv_dec *d) {   // (re)creates the codec state: a new stream 
     if (!d->vpx_ok) LOG("[RED] nn::codec %s decoder: libvpx init failed", k_cv_name[d->codec]);
 }
 static void *cv_worker(void *arg);
+static void cv_end(void);
 static Result cv_dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in, uint32_t out, const void *csd, uint64_t csd_n) {
     cv_dec *d = calloc(1, sizeof *d);
     d->magic = CV_MAGIC; d->codec = codec; d->w = w; d->h = h; pthread_mutex_init(&d->mu, NULL); pthread_cond_init(&d->work, NULL);
@@ -302,6 +303,7 @@ static Result cv_dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t i
     for (int i = 0; i < 16; i++) if (!g_cv[i]) { g_cv[i] = d; d->id = (uint32_t)i + 1; break; }
     pthread_mutex_unlock(&g_cv_mu);
     if (!d->id) die("nn::codec: more than 16 video decoders");
+    dm_end_on(DM_END_STOP, "the codec video decoders", cv_end);   // once: dm_end_on skips a function it has
     d->event = (uint8_t *)t + CV_EVENT_OFF; hle_bind_system_event(d->event, 0); hle_signal_system_event(d->event);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);   // libvpx decodes on it, as on the movie decoder's thread (hle_movie.c)
     if (pthread_create(&d->th, &a, cv_worker, d)) die("nn::codec: cannot start a video decoder's thread");
@@ -311,9 +313,8 @@ static Result cv_dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t i
         d->csd_n ? ", with parameter sets" : "", codec == CV_AV1 ? mav1_backend(d->av1) : codec == CV_H264 ? "VideoToolbox" : "libvpx");
     return 0;
 }
-static Result cv_dec_fin(void *t) {
-    cv_dec *d = cv_of(t); if (!d) return 0;
-    dm_host_mutex_lock(&g_cv_mu); g_cv[d->id - 1] = NULL; dm_host_mutex_lock(&d->mu); d->quit = 1; pthread_cond_signal(&d->work); pthread_mutex_unlock(&d->mu); pthread_mutex_unlock(&g_cv_mu);   // no sync handle lookup is still inside
+// The decoder's thread ends and its codec state goes (the caller has taken it out of g_cv and told its thread to quit): what Finalize and the session's end share
+static void cv_release(cv_dec *d) {
     movie_vt_cancel(&d->vt);
     dm_host_thread_join(d->th, NULL);   // a packet it decodes ends first (a codec cannot be stopped inside one); its pictures are dropped
     dm_movie_stopped(d);
@@ -325,6 +326,23 @@ static Result cv_dec_fin(void *t) {
     for (int i = 0; i < d->nheld; i++) vpx_img_free(d->held[i]);
     for (uint32_t k = 0; k < d->qcount; k++) free(d->q[(d->qhead + k) % CV_HOLD].data);
     free(d->csd); d->magic = 0;
+}
+// The session's end (DM_END_STOP): the decoders the game left are released; its event and pointer to the decoder are the guest's, which does not run again
+static void cv_end(void) {
+    for (int i = 0; i < 16; i++) {
+        pthread_mutex_lock(&g_cv_mu);
+        cv_dec *d = g_cv[i]; g_cv[i] = NULL;
+        if (d) { pthread_mutex_lock(&d->mu); d->quit = 1; pthread_cond_signal(&d->work); pthread_mutex_unlock(&d->mu); }
+        pthread_mutex_unlock(&g_cv_mu);
+        if (!d) continue;
+        cv_release(d);
+        pthread_cond_destroy(&d->work); pthread_mutex_destroy(&d->mu); free(d);
+    }
+}
+static Result cv_dec_fin(void *t) {
+    cv_dec *d = cv_of(t); if (!d) return 0;
+    dm_host_mutex_lock(&g_cv_mu); g_cv[d->id - 1] = NULL; dm_host_mutex_lock(&d->mu); d->quit = 1; pthread_cond_signal(&d->work); pthread_mutex_unlock(&d->mu); pthread_mutex_unlock(&g_cv_mu);   // no sync handle lookup is still inside
+    cv_release(d);
     // The submission-ready event goes with the decoder, as in the SDK. Kept, it stayed in the host's bound-event table, so the next decoder initialised in the same memory found its
     // event "bound" and was not given one: the game had cleared that memory, and nn::os aborted on the uninitialised event (Donkey Kong Bananza, its second movie)
     static void (*destroy)(void *); if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");

@@ -13,6 +13,8 @@
 #if TARGET_OS_IPHONE
 int dm_ios_output_channels(void);   // front_ios.m: the audio session's output channel count
 #endif
+__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; the audio tests link this file alone
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 
 enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000, STAGED_FRAMES = RATE / 100 };
 enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
@@ -117,6 +119,7 @@ static void *event_notify(void *p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
+        if (dm_dormant()) break;   // the session has ended: no guest event is signaled
         if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
             hle_signal_system_event(a->event);
         // Acquire a producer that saw the old armed=1, so the pending recheck
@@ -287,8 +290,8 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
 // A route check off the calling thread (dm_audio_route_changed): once for a burst of requests, since the flag is cleared before the check reads the route
 static void audio_route_check(int from_front);
 static _Atomic int g_route_queued;
-static void route_check(void *unused) { (void)unused; atomic_store(&g_route_queued, 0); audio_route_check(0); }
-static void route_queue(void) { if (!atomic_exchange(&g_route_queued, 1)) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, route_check); }
+static void route_check(void *unused) { (void)unused; atomic_store(&g_route_queued, 0); if (!dm_dormant()) audio_route_check(0); }
+static void route_queue(void) { if (!dm_dormant() && !atomic_exchange(&g_route_queued, 1)) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, route_check); }
 #if !TARGET_OS_IPHONE
 // Mac DefaultOutput's default 512 device frames can exceed the PCM a game has queued, producing zero-filled gaps.
 // Request about 5 ms of device frames, as front_ios.m asks of the iOS audio session; reapply on device or output-rate changes within the supported range.
@@ -417,17 +420,19 @@ static int device_has_surround(AudioDeviceID d, int channels) {
 // HLE entries already run on the host stack; a separate thread just to read Core Audio is unnecessary.
 static _Atomic int g_route;
 static pthread_mutex_t g_route_mu = PTHREAD_MUTEX_INITIALIZER;
-static void route_notify(void *unused) { (void)unused; dm_audio_device_changed(); }
+static void route_notify(void *unused) { (void)unused; if (!dm_dormant()) dm_audio_device_changed(); }
 #if !TARGET_OS_IPHONE
 static AudioDeviceID g_route_device;
 static int g_route_moved;   // kept until the route check, even if an open refreshed the cache first
+static int g_route_listening;   // the system-wide default output listener is registered (route_listen)
+static const AudioObjectPropertySelector g_route_watched[] = {kAudioDevicePropertyStreamFormat, kAudioDevicePropertyPreferredChannelLayout};   // on g_route_device
 static OSStatus route_device_changed(AudioObjectID id, UInt32 n, const AudioObjectPropertyAddress *pa, void *ctx) {
     (void)id; (void)n; (void)pa; (void)ctx; route_queue(); return noErr;
 }
 static void route_listen(void) {
     AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     OSStatus st = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &pa, route_device_changed, NULL);
-    if (st) LOG("[RED] audio: cannot listen for the default output device (status %d)", (int)st);
+    if (st) LOG("[RED] audio: cannot listen for the default output device (status %d)", (int)st); else g_route_listening = 1;
 }
 #endif
 static int audio_output_channels(int *moved) {
@@ -440,9 +445,8 @@ static int audio_output_channels(int *moved) {
     static pthread_once_t listener = PTHREAD_ONCE_INIT; pthread_once(&listener, route_listen);
     AudioDeviceID device = out_device();
     if (device != g_route_device) {
-        static const AudioObjectPropertySelector watched[] = {kAudioDevicePropertyStreamFormat, kAudioDevicePropertyPreferredChannelLayout};
-        for (size_t i = 0; i < sizeof watched / sizeof *watched; i++) {
-            AudioObjectPropertyAddress pa = {watched[i], kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+        for (size_t i = 0; i < sizeof g_route_watched / sizeof *g_route_watched; i++) {
+            AudioObjectPropertyAddress pa = {g_route_watched[i], kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
             if (g_route_device) AudioObjectRemovePropertyListener(g_route_device, &pa, route_device_changed, NULL);
             if (device) {
                 OSStatus st = AudioObjectAddPropertyListener(device, &pa, route_device_changed, NULL);
@@ -583,7 +587,8 @@ static void au_request_start(aout *a);
 // AudioOutputUnitStop under g_aos_lock before null_start froze audren's render thread for seconds and
 // tripped Nintendo aal's 61-frame audio watchdog (Nintendo Switch Sports: permanent mute + RemoveEffect deadlock).
 // Quiesce the callback and start the silent sink immediately, then stop the unit on a GCD worker.
-static void au_stop_device(void *p) {
+static _Atomic int g_au_busy;   // start and stop workers queued or running; audio_end waits for them, a thread inside the HAL cannot be suspended
+static void au_stop_work(void *p) {
     aout *a = p;
     AudioOutputUnitStop(a->au);
     pthread_mutex_lock(&g_aos_lock);
@@ -593,19 +598,29 @@ static void au_stop_device(void *p) {
         return;
     }
     a->start_phase = AU_IDLE;
-    if (a->reset_pending) au_replace(a, dm_audio_output_channels());
+    if (a->reset_pending && !dm_dormant()) au_replace(a, dm_audio_output_channels());
     if (a->backend == BK_NULL && !a->retry_at && !a->route_until) au_request_start(a);
     pthread_mutex_unlock(&g_aos_lock);
 }
+static void au_stop_device(void *p) { au_stop_work(p); atomic_fetch_sub(&g_au_busy, 1); }
 static void au_request_stop(aout *a) {
     if (!a->au || a->start_phase == AU_STOPPING) return;
     a->start_phase = AU_STOPPING;
+    atomic_fetch_add(&g_au_busy, 1);
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), a, au_stop_device);
 }
 // A HAL start can block for seconds. Each output keeps consuming on the silent sink while its
 // own start is in flight. Stop/suspend cancel it without waiting; Close leaves the unit and the output to this worker.
-static void au_start_device(void *p) {
+static void au_start_work(void *p) {
     aout *a = p;
+    if (dm_dormant()) {   // queued before the session's end and not begun: it never starts (audio_end waits for it, then stops and disposes the unit)
+        pthread_mutex_lock(&g_aos_lock);
+        int closed = a->closed;
+        if (!closed) a->start_phase = AU_IDLE;
+        pthread_mutex_unlock(&g_aos_lock);
+        if (closed) aout_free(a);
+        return;
+    }
     OSStatus st = AudioOutputUnitStart(a->au);
     pthread_mutex_lock(&g_aos_lock);
     if (a->closed) {   // unregistered by Close, which no other path reaches: stop and free outside the lock
@@ -618,11 +633,11 @@ static void au_start_device(void *p) {
         if (!st) {
             a->start_phase = AU_STOPPING;
             pthread_mutex_unlock(&g_aos_lock);
-            au_stop_device(a);
+            au_stop_work(a);
             return;
         }
         a->start_phase = AU_IDLE;
-        if (a->reset_pending) au_replace(a, dm_audio_output_channels());
+        if (a->reset_pending && !dm_dormant()) au_replace(a, dm_audio_output_channels());
         if (a->backend == BK_NULL && !a->retry_at && !a->route_until) au_request_start(a);
     } else if (st) {
         if (!a->stalled) LOG("[RED] audio #%d: the AudioUnit did not start (status %d): the silent sink stands in, retrying", a->id, (int)st);
@@ -633,9 +648,11 @@ static void au_start_device(void *p) {
     }
     pthread_mutex_unlock(&g_aos_lock);
 }
+static void au_start_device(void *p) { au_start_work(p); atomic_fetch_sub(&g_au_busy, 1); }
 static void au_request_start(aout *a) {
-    if (!a->au || g_suspended || g_paused || a->start_phase != AU_IDLE) return;
+    if (!a->au || g_suspended || g_paused || dm_dormant() || a->start_phase != AU_IDLE) return;
     a->start_phase = AU_STARTING;
+    atomic_fetch_add(&g_au_busy, 1);
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), a, au_start_device);
 }
 // Watchdog (real output only): an AudioUnit that is started while the app is in focus must keep calling back. iOS stops calling back without telling the AudioUnit when another audio session takes over
@@ -719,6 +736,7 @@ static void *au_watchdog(void *p) {
     (void)p; uint64_t last = now_ns();
     for (;;) {
         usleep(WD_TICK_MS * 1000);
+        if (dm_dormant()) break;   // the session has ended: no sink or unit is started again
         pthread_mutex_lock(&g_aos_lock);
         uint64_t t = now_ns(), gap = t - last; last = t;
         for (int i = 0; i < AOMAX; i++) {
@@ -752,6 +770,7 @@ static int os_rate_ok(int rate) {
         default: return 0;
     }
 }
+static void audio_end(void);
 static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *param, void *lr, int source) {
     static _Atomic int nopen;
     int ch = *(const uint16_t *)(param + 4); int rate = *(const int32_t *)param;
@@ -767,6 +786,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     }
     aout *a = calloc(1, sizeof *a);
     if (!a) return RES_FAIL;
+    dm_end_on(DM_END_STOP, "audio outputs", audio_end);   // once: dm_end_on skips a function it has
     (void)dm_audio_muted();   // latch DM_AUDIO_MUTE off the real-time callback thread before starting any AudioUnit
     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->rate = rate ? rate : RATE; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;
@@ -1100,6 +1120,7 @@ static void *ain_worker(void *p) {
     ain *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);
     for (;;) {
         dispatch_semaphore_wait(a->wake_sem, DISPATCH_TIME_FOREVER);
+        if (dm_dormant()) break;   // the session has ended: no guest buffer is written, no event signaled
         if (atomic_exchange_explicit(&a->wake_pending, 0, memory_order_acq_rel)) {
             if (ain_service(a) && a->event) hle_signal_system_event(a->event);
         }
@@ -1133,6 +1154,7 @@ static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *par
             LOG("audio input %s: unavailable (enable Microphone / DM_MIC=1), the open fails (call site %s)", name ? name : "(default)", site(lr, sb, sizeof sb));
         return RES_FAIL;
     }
+    dm_end_on(DM_END_STOP, "audio outputs", audio_end);   // the capture unit stops there too
     ain *a = calloc(1, sizeof *a);
     if (!a) { dm_audio_input_close(stream); return RES_FAIL; }
     a->wake_sem = dispatch_semaphore_create(0);
@@ -1492,6 +1514,7 @@ static void *istream_worker(void *p) {
     int need = is->threshold > 0 ? is->threshold : 1;
     for (;;) {
         dispatch_semaphore_wait(is->wake_sem, DISPATCH_TIME_FOREVER);
+        if (dm_dormant()) break;   // the session has ended: no guest event is signaled
         if (atomic_exchange_explicit(&is->wake_pending, 0, memory_order_acq_rel) &&
             atomic_load_explicit(&is->run, memory_order_acquire) &&
             dm_audio_input_filled(is->stream) >= need) {
@@ -1528,6 +1551,7 @@ static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int f
         LOG("audio input: OpenInputStream failed (format=%d channels=%d rate=%d capacity=%d)", f.format, f.channels, f.rate, frames);
         return RES_FAIL;
     }
+    dm_end_on(DM_END_STOP, "audio outputs", audio_end);
     istream *is = calloc(1, sizeof *is);
     if (!is) { dm_audio_input_close(stream); return RES_FAIL; }
     pthread_mutex_init(&is->name_lock, NULL);
@@ -1712,6 +1736,7 @@ void *dm_pcmout_released(void *k) { return au_pop_released(ao(k), NULL); }
 // Front-end lifecycle / audio session interruption: suspend real audio output, with the silent sink taking over real-time consumption meanwhile (pacing unbroken); switch back to the AudioUnit on resume.
 // The front end calls with 1 on going to background / interruption began, and with 0 on returning to foreground / interruption ended (shouldResume).
 void dm_audio_suspend(int on) {
+    if (dm_dormant()) return;
     pthread_mutex_lock(&g_aos_lock);
     if (g_suspended != on) {
         g_suspended = on;
@@ -1732,6 +1757,7 @@ void dm_audio_suspend(int on) {
 // Preserve the playback state and queues while stopping both Core Audio and the silent sink.
 // A HAL stop already in flight will restart the device after unpausing once the silent sink is running again.
 void dm_audio_pause(int on) {
+    if (dm_dormant()) return;
     pthread_mutex_lock(&g_aos_lock);
     if (g_paused != on) {
         g_paused = on;
@@ -1770,6 +1796,7 @@ static void au_remake(aout *a, int route, const char *why) {
 }
 // The media services were reset (iOS): every AudioUnit is invalid. Create each output's unit again and restart the ones that were playing; the front end has set the audio session up again first
 void dm_audio_reset(void) {
+    if (dm_dormant()) return;
     pthread_mutex_lock(&g_aos_lock);
     int route = dm_audio_output_channels();
     for (int i = 0; i < AOMAX; i++) {
@@ -1802,6 +1829,7 @@ static void route_sync(int route, int moved) {
     }
 }
 static void audio_route_check(int from_front) {
+    if (dm_dormant()) return;
     pthread_mutex_lock(&g_aos_lock);
     int moved = from_front;
     int route = audio_output_channels(&moved);   // read the route and consume a move together
@@ -1809,3 +1837,46 @@ static void audio_route_check(int from_front) {
     pthread_mutex_unlock(&g_aos_lock);
 }
 void dm_audio_route_changed(void) { audio_route_check(1); }
+#if !TARGET_OS_IPHONE
+static void route_unlisten(void) {   // no Core Audio notification calls this image after the end
+    pthread_mutex_lock(&g_route_mu);
+    AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    if (g_route_listening) AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &pa, route_device_changed, NULL);
+    g_route_listening = 0;
+    for (size_t i = 0; g_route_device && i < sizeof g_route_watched / sizeof *g_route_watched; i++) {
+        AudioObjectPropertyAddress da = {g_route_watched[i], kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListener(g_route_device, &da, route_device_changed, NULL);
+    }
+    g_route_device = 0;
+    pthread_mutex_unlock(&g_route_mu);
+}
+#endif
+// The session's end (DM_END_STOP, with the guest threads paused): every output stops for good. Its unit is stopped and disposed (a Core Audio thread inside au_render cannot be suspended),
+// its silent sink and its notifier thread end, its dump file closes. The outputs stay allocated: a paused guest thread may still sleep on their semaphores. Nothing here starts again: the
+// entry points and the queued workers return at once once the image is dormant, and the watchdog ends
+static void audio_end(void) {
+    for (int i = 0; i < 1500 && atomic_load(&g_au_busy); i++) usleep(1000);   // start and stop workers in a HAL call; those not begun skip it
+    if (atomic_load(&g_au_busy)) LOG("[RED] the end: an AudioUnit start or stop is still inside Core Audio");
+    AudioUnit units[AOMAX]; aout *notified[AOMAX]; int nu = 0, nn = 0;
+    pthread_mutex_lock(&g_aos_lock);
+    for (int i = 0; i < AOMAX; i++) {
+        aout *a = g_aos[i]; if (!a) continue;
+        if (a->au) au_quiesce_device(a);
+        if (a->backend == BK_NULL) null_stop(a);
+        a->backend = BK_NONE;
+        if (a->au) { units[nu++] = a->au; a->au = NULL; }
+        if (a->notify_sem && atomic_load_explicit(&a->notify_run, memory_order_acquire)) {
+            atomic_store_explicit(&a->notify_run, 0, memory_order_release);
+            dispatch_semaphore_signal(a->notify_sem);
+            notified[nn++] = a;
+        }
+        if (a->dump) { fclose(a->dump); a->dump = NULL; }
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+    for (int k = 0; k < nu; k++) { AudioOutputUnitStop(units[k]); au_dispose(units[k]); }   // outside the lock, as every stop is: the HAL can take seconds
+    for (int k = 0; k < nn; k++) pthread_join(notified[k]->notify_th, NULL);
+    dm_audio_input_end();
+#if !TARGET_OS_IPHONE
+    route_unlisten();
+#endif
+}

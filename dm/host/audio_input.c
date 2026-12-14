@@ -168,6 +168,14 @@ static int input_start_capture_locked(void) {
     return 0;
 }
 
+// The session's end (hle_audio.c audio_end): the capture unit stops for good, so no callback of the platform's (dm_audio_input_process) is inside the image
+void dm_audio_input_end(void) {
+    pthread_mutex_lock(&input_lock);
+    input_started_count = 0;
+    input_close_capture_locked();
+    pthread_mutex_unlock(&input_lock);
+}
+
 // The route listener runs on its own control queue. Preserve the streams and their start requests
 // through a missing device or failed reopen, so a later device event or Start can bring them back.
 void dm_audio_input_watch(void) { dm_audio_input_platform_listen(); }

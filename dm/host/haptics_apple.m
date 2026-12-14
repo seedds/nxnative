@@ -17,6 +17,11 @@
 #include <pthread.h>
 #include <time.h>
 
+// The session's end (hle_dormant.c, dm.h): this file does not include dm.h, which declares now_ns as the host's, and a test builds it alone
+int dm_dormant(void);   // from the start of the end, every callback into this image returns at once
+void dm_end_on(int stage, const char *what, void (*fn)(void));
+enum { END_STOP = 0 };   // DM_END_STOP
+
 @interface DmRumbleChannel : NSObject
 @property(nonatomic) CHHapticEngine *engine;
 @property(nonatomic) id<CHHapticPatternPlayer> pattern;
@@ -36,6 +41,8 @@
 @property(nonatomic) dm_haptic_level level;   // the level the next pulse starts at
 - (void)apply:(dm_haptic_level)level;
 - (void)stop;
+- (NSTimeInterval)silence;
+- (void)close;
 @end
 
 static dispatch_queue_t queue;
@@ -139,7 +146,7 @@ static void report(NSError *e, NSString *target, const char *stage) {
         if (left > 0) {
             __weak DmRumbleChannel *weak = self; CHHapticEngine *engine = self.engine;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 0.05) * NSEC_PER_SEC)), queue, ^{
-                DmRumbleChannel *c = weak; if (c && c.engine == engine && c.pattern) return;   // a new effect took the engine meanwhile
+                DmRumbleChannel *c = weak; if (dm_dormant() || (c && c.engine == engine && c.pattern)) return;   // a new effect took the engine meanwhile
                 @try { [engine stopWithCompletionHandler:nil]; }
                 @catch (NSException *x) { if (c && c.engine == engine) [c stoppedEngine:x stage:"stop engine"]; }   // one no channel holds is gone anyway
             });
@@ -160,7 +167,7 @@ static void report(NSError *e, NSString *target, const char *stage) {
     NSTimeInterval wait = MAX(0, self.pulseEnd - PULSE_LEAD - self.engine.currentTime);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), queue, ^{
         DmRumbleChannel *c = weak;
-        if (!c || c.generation != generation || c.pattern != next || c.level.intensity == 0) return;   // stopped, replaced or silent
+        if (!c || c.generation != generation || c.pattern != next || c.level.intensity == 0 || dm_dormant()) return;   // stopped, replaced or silent
         [c guarded:"pulse" work:^{ NSError *e = nil; if (![c pulse:&e]) [c failed:e stage:"pulse"]; }];
     });
     return YES;
@@ -189,7 +196,7 @@ static void report(NSError *e, NSString *target, const char *stage) {
     uint64_t generation = ++self.generation;
     void (^reset)(void) = ^{
         dispatch_async(queue, ^{
-            DmRumbleChannel *c = weak; if (!c || c.generation != generation) return;
+            DmRumbleChannel *c = weak; if (!c || c.generation != generation || dm_dormant()) return;
             [c stop];
             dm_haptics_clear(c.player);   // queued effects from before an interruption cannot restart
         });
@@ -261,9 +268,25 @@ static void report(NSError *e, NSString *target, const char *stage) {
         // Reuse a warm player for nearby pulses, then release idle hardware. This never times out an active effect.
         __weak DmRumbleChannel *weak = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{
-            DmRumbleChannel *c = weak; if (c && c.silenceGeneration == silence) [c stop];
+            DmRumbleChannel *c = weak; if (c && c.silenceGeneration == silence && !dm_dormant()) [c stop];
         });
     }
+}
+// The end of the session (haptics_end): silence now, and how long a plain player's pulse has still to run, so its engine is not stopped in the middle of one (PULSE)
+- (NSTimeInterval)silence {
+    __block NSTimeInterval left = 0;
+    [self guarded:"end" work:^{
+        if (self.simple && self.engine) left = MAX(0, self.pulseEnd - self.engine.currentTime);
+        [self halt];
+    }];
+    return left;
+}
+// ... then the engine goes: stopped (halt left a plain player's running) and let go, with every block that could reach this channel again
+- (void)close {
+    CHHapticEngine *engine = self.engine;
+    self.generation++; self.silenceGeneration++;
+    self.engine = nil; self.pattern = nil; self.previous = nil; self.createEngine = nil; self.fallback = nil; self.merge = nil;
+    if (self.simple) @try { [engine stopWithCompletionHandler:nil]; } @catch (NSException *x) { (void)x; }   // an engine that already stopped raises
 }
 @end
 
@@ -791,8 +814,9 @@ static void sink_apply(dm_haptic_state s) {   // on the queue: Rumble strength a
 }
 static void sink_silence(int p) { dm_haptic_state z = {0}; z.player = p; if (sinks[p]) sinks[p](&z); }
 static void apply(dm_haptic_state s) {
+    if (dm_dormant()) return;
     dispatch_async(queue, ^{ @autoreleasepool {
-        if (s.epoch != dm_haptics_epoch(s.player)) return;
+        if (dm_dormant() || s.epoch != dm_haptics_epoch(s.player)) return;
         if (sinks[s.player]) { sink_apply(s); return; }   // the player is in range, as channels[] below assumes (hle_haptics.c)
         NSArray<DmRumbleChannel *> *out = channels[s.player];
 #if !TARGET_OS_IPHONE
@@ -877,14 +901,14 @@ static void configure(int p, GCController *controller) {
     dm_haptics_route(p, channels[p].count != 0);
 }
 void dm_haptics_apple_set_sink(int p, void (*sink)(const dm_haptic_state *)) {
-    if (!queue || p < 0 || p >= DM_PLAYERS) return;
+    if (!queue || dm_dormant() || p < 0 || p >= DM_PLAYERS) return;
     pthread_mutex_lock(&routeLock);
     dm_haptics_route(p, 0);   // invalidate queued work before changing the output
     dispatch_sync(queue, ^{ sink_silence(p); sinks[p] = sink; configure(p, controllers[p]); });
     pthread_mutex_unlock(&routeLock);
 }
 void dm_haptics_apple_controller(int p, GCController *controller) {
-    if (!queue || p < 0 || p >= DM_PLAYERS) return;
+    if (!queue || dm_dormant() || p < 0 || p >= DM_PLAYERS) return;
     pthread_mutex_lock(&routeLock);
     if (controllers[p] != controller) {
         controllers[p] = controller;
@@ -912,11 +936,36 @@ static void suspend(unsigned reason, BOOL on) {
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }
 void dm_haptics_apple_shutdown(void) {
-    if (!queue) return;
+    if (!queue || dm_dormant()) return;
     suspend(DM_HAPTICS_INACTIVE, YES);
 #if !TARGET_OS_IPHONE
     // HID motors keep running until the next report: wait up to 1 s for queued stops to finish without hanging exit on a timed-out BLE device.
     dispatch_group_wait(erm_hid_grp(), dispatch_walltime(NULL, NSEC_PER_SEC));
+#endif
+}
+static NSMutableArray *observers;   // the notification observers below: the end removes them
+static void observe(NSNotificationName name, void (^block)(NSNotification *n)) {
+    [observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) { if (!dm_dormant()) block(n); }]];
+}
+// The end of the session (dm_end_on, hle_dormant.c): the players are silenced, the engines and the HID devices let go, and the app's notifications no longer reach the adapter.
+// A plain player's last pulse is waited for first (silence), as a stop does
+static void haptics_end(void) {
+    for (id o in observers) [NSNotificationCenter.defaultCenter removeObserver:o];
+    observers = nil;
+    dispatch_sync(queue, ^{
+        NSTimeInterval left = 0;
+        for (int p = 0; p < DM_PLAYERS; p++) { for (DmRumbleChannel *c in channels[p]) left = MAX(left, [c silence]); sink_silence(p); }
+        if (left > 0) [NSThread sleepForTimeInterval:left + 0.05];
+        for (int p = 0; p < DM_PLAYERS; p++) {
+            for (DmRumbleChannel *c in channels[p]) [c close];
+            channels[p] = nil; sinks[p] = NULL; controllers[p] = nil;
+#if !TARGET_OS_IPHONE
+            ds4_release(p); pro_release(p); erm_hid_release(p);
+#endif
+        }
+    });
+#if !TARGET_OS_IPHONE
+    dispatch_group_wait(erm_hid_grp(), dispatch_walltime(NULL, NSEC_PER_SEC));   // the HID motors' last stops, as dm_haptics_apple_shutdown waits
 #endif
 }
 void dm_haptics_apple_init(void) {
@@ -937,22 +986,23 @@ void dm_haptics_apple_init(void) {
         phoneSupported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
 #endif
         dispatch_sync(queue, ^{ configure(0, nil); });
-        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        observers = [NSMutableArray new];
 #if TARGET_OS_IPHONE
-        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
-        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); }];
-        [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); }];
-        [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        observe(UIApplicationWillResignActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); });
+        observe(UIApplicationDidBecomeActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); });
+        observe(UIApplicationWillTerminateNotification, ^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); });
+        observe(AVAudioSessionInterruptionNotification, ^(NSNotification *n) {
             suspend(DM_HAPTICS_INTERRUPTED, [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan);
-        }];
-        [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        });
+        observe(AVAudioSessionRouteChangeNotification, ^(NSNotification *n) {
             (void)n; dm_haptics_clear(0);
-        }];
+        });
 #else
-        [nc addObserverForName:NSApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
-        [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); }];
-        [nc addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); }];
+        observe(NSApplicationWillResignActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); });
+        observe(NSApplicationDidBecomeActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); });
+        observe(NSApplicationWillTerminateNotification, ^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); });
 #endif
         atexit(dm_haptics_apple_shutdown);
+        dm_end_on(END_STOP, "haptics", haptics_end);
     });
 }

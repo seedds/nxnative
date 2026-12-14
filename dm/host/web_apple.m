@@ -296,12 +296,12 @@ static NSString *const SHIM = @R"JS(
 @end
 @implementation DmWebRelay
 - (void)webView:(WKWebView *)wv startURLSchemeTask:(id<WKURLSchemeTask>)t {
-    (void)wv; DmWebBox *b = _box;
+    (void)wv; DmWebBox *b = dm_dormant() ? nil : _box;
     if (b) [b serve:t];
     else { [t didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]]; }
 }
 - (void)webView:(WKWebView *)wv stopURLSchemeTask:(id<WKURLSchemeTask>)t { (void)wv; (void)t; }
-- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m { (void)uc; [_box script:m]; }
+- (void)userContentController:(WKUserContentController *)uc didReceiveScriptMessage:(WKScriptMessage *)m { (void)uc; if (!dm_dormant()) [_box script:m]; }
 @end
 static DmWebBox *g_box;          // the page shown (main thread)
 static _Atomic int g_touch;      // a page is shown: touches on no control of the iPhone's gamepad go to it (front_web_touch)
@@ -403,6 +403,7 @@ static NSString *mime(NSString *ext) {
 
 - (void)webView:(WKWebView *)wv decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))done {
     (void)wv; NSString *u = a.request.URL.absoluteString;
+    if (dm_dormant()) { done(WKNavigationActionPolicyCancel); return; }
     if (_callback.length && [u hasPrefix:_callback]) {   // the page's end: the URL is its last URL
         done(WKNavigationActionPolicyCancel);
         if (!_closed) { _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(3, u.UTF8String); }
@@ -414,18 +415,18 @@ static NSString *mime(NSString *ext) {
     done(WKNavigationActionPolicyCancel);
 }
 - (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)n {
-    (void)wv; (void)n; if (_loaded) return;
+    (void)wv; (void)n; if (_loaded || dm_dormant()) return;
     _loaded = YES;
     for (NSString *m in _pending) [self deliver:m];
     [_pending removeAllObjects];
 }
-- (void)failed:(NSError *)e { if (!_loaded && !_closed) dm_web_failed(e.localizedDescription.UTF8String); }
+- (void)failed:(NSError *)e { if (!_loaded && !_closed && !dm_dormant()) dm_web_failed(e.localizedDescription.UTF8String); }
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; dm_web_ended(4, NULL); } }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; if (dm_dormant()) return; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; dm_web_ended(4, NULL); } }
 
 - (void)script:(WKScriptMessage *)m {
-    if (_closed || ![m.body isKindOfClass:NSDictionary.class]) return;
+    if (_closed || dm_dormant() || ![m.body isKindOfClass:NSDictionary.class]) return;
     NSDictionary *b = m.body; NSString *k = b[@"k"];
     if ([k isEqualToString:@"msg"]) { const char *s = [b[@"d"] description].UTF8String ?: ""; dm_web_message(s, strlen(s)); }
     else if ([k isEqualToString:@"back"] && _web.canGoBack) [_web goBack];   // B: back, or the end from the first page (exit reason 1)
@@ -438,6 +439,7 @@ static NSString *mime(NSString *ext) {
 
 // Input while shown: hle_hid.c's state (the keyboard, every controller, DM_CTL) at 60 Hz, sent when it changes; buttons held as the page appears are left out until released
 - (void)poll {
+    if (dm_dormant()) return;
     uint64_t b; int32_t a[4]; dm_input_peek(&b, a);
     _mask &= b; b &= ~_mask;
     for (int i = 0; i < 4; i++) if (abs(a[i]) < DM_STICK_MAX / 8) a[i] = 0;   // a resting stick
@@ -461,10 +463,16 @@ static NSString *mime(NSString *ext) {
 }
 @end
 
+// The end of the session (dm_end_on, hle_dormant.c): the page on show closes, which stops its input timer and ends its web view's process
+static void web_end(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{ if (g_box) { [g_box close]; g_box = nil; } });
+}
 int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts) {
     if (!front_metal_layer()) return -1;   // no window: the stand-in answers
+    static dispatch_once_t once; dispatch_once(&once, ^{ dm_end_on(DM_END_STOP, "the offline web page", web_end); });
     NSString *d = @(dir), *p = @(path), *cb = @(callback); dm_web_opts o = opts ? *opts : (dm_web_opts){0, 0};
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (dm_dormant()) return;
         if (g_box) { [g_box close]; g_box = nil; }
         DmWebBox *box = g_box = [[DmWebBox alloc] initWithDir:d callback:cb opts:o];
         NSArray *parts = [p componentsSeparatedByString:@"/"]; if (parts.count > 1) box.top = parts[0];
@@ -478,7 +486,7 @@ int front_web_open(const char *dir, const char *path, const char *callback, int 
 }
 void front_web_show(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        DmWebBox *b = g_box; if (!b || b.closed || b.shown) return;
+        DmWebBox *b = g_box; if (!b || b.closed || b.shown || dm_dormant()) return;
         b.shown = YES; g_touch = 1; [b setHiddenState:NO];
 #if !TARGET_OS_IPHONE
         [b.window makeFirstResponder:b.web];   // the page's focused element shows as focused only in the window's focused view (the game's key monitor still takes the keys)
@@ -488,7 +496,7 @@ void front_web_show(void) {
 }
 void front_web_send(const char *msg, size_t n) {
     NSString *m = [[NSString alloc] initWithBytes:msg length:n encoding:NSUTF8StringEncoding] ?: @"";
-    dispatch_async(dispatch_get_main_queue(), ^{ if (g_box && !g_box.closed) [g_box send:m]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_box && !g_box.closed && !dm_dormant()) [g_box send:m]; });
 }
 // DM_CTL "webshot <path>": the page as a PNG (Mac; a screenshot of the game has only the game's picture)
 void front_web_shot(const char *path) {

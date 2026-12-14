@@ -368,3 +368,17 @@ void dm_gfx_capture_cancel(uint64_t id);         // cancel a pending dm_gfx_capt
 void dm_shot_written(const char *path, int ok);   // The graphics side finished writing a screenshot to disk (diag.c: DM_TICK_HOLD=E:SHOT unfreezes on this)
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg);   // The same, then(arg) in place of the last _exit(0) (oe::ExecuteProgram: execve of the next program)
 void dm_host_shutdown(const char *why);   // Graceful exit (hle_lifecycle.c): stop background threads and audio, stop the pipeline prewarm, drain graphics, write the pipeline archive, then _exit(0); used by SIGTERM and oe::ExecuteProgram
+// The session's end without the process's (hle_lifecycle.c, hle_dormant.c; a game framework's dm_game_end): the graceful exit's order and its end line, then this image goes dormant
+// (its threads suspended for good, its timers, observers, devices and sockets stopped, its signal actions put back, guest memory given back) and done(arg) runs on the calling thread,
+// which then stays parked. On a failure or past its deadline the process exits with 0 as a quit does. dm_dormant: from the quiesce on, every callback into this image returns at once
+void dm_host_end(const char *why, void (*done)(void *), void *arg);
+int dm_dormant(void);
+// A subsystem that started a thread, timer, dispatch source, observer, device or socket registers how it stops for good: DM_END_WAKE before the guest threads are paused, to make
+// a blocking host call they wait in return (a socket shut down, a lookup cancelled), DM_END_STOP after they are and before the image's threads are suspended, DM_END_RELEASE after
+// that, to give back what it holds. Each runs once, on the end's thread, in reverse order of registration
+enum { DM_END_WAKE, DM_END_STOP, DM_END_RELEASE };
+void dm_end_on(int stage, const char *what, void (*fn)(void));
+struct sigaction;
+int dm_sigaction_keep(int sig, const struct sigaction *sa);   // sigaction, keeping the action it replaces for the end to put back
+int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK (hle_dormant.c): a SIGTERM ends the session as dm_game_end does, watches the dormant process, then exits
+void dm_memstat_log(const char *when);   // memstat.m: one line of the process's memory (footprint, Metal, charged memory by class)

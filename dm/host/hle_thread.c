@@ -538,10 +538,48 @@ void thr_svc_leave(void) {
     t->paused = 0; atomic_fetch_and(&t->svc_state, ~1); atomic_store(&t->svc_regs, NULL);
     g_unlock();
 }
+__attribute__((weak)) int dm_sigaction_keep(int sig, const struct sigaction *sa) { return sigaction(sig, sa, NULL); }   // hle_dormant.c (the thread tests link this file alone)
 static void pause_install(void) {
     struct sigaction sa = {.sa_sigaction = on_pause_sig, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR2, &sa, NULL);
+    dm_sigaction_keep(SIGUSR2, &sa);
+}
+// The session's end (hle_dormant.c): every guest thread pauses as SetThreadActivity pauses it, and no resume comes. A thread inside an SVC counts as paused at once (its guest context
+// is fixed; it waits at the SVC's exit), one in guest code stops in the signal handler, one in host code outside an SVC is signalled again until it is in one of the two, a thread not
+// started yet never runs guest code. With the deadline passed, one pass (the sweep's, between its own). Returns how many still ran at the deadline: one waiting in host code
+// outside an SVC is left to the safe-point sweep, which suspends it where it waits. References are kept: these threads are never freed
+static _Atomic int g_parked;
+int dm_threads_park(uint64_t deadline_ns, int report) {
+    atomic_store(&g_parked, 1);
+    enum { SIG_MAX = 256 }; pthread_t sig[SIG_MAX]; int nsig, left;
+    for (;;) {   // again on every pass: a thread still inside an SVC may create and start another before it waits
+        if (report) g_lock();
+        else if (pthread_mutex_trylock(&G)) return -1;   // the sweep's pass: a thread it suspended may hold G (it signals a condition under G), so never wait for G there
+        nsig = 0; left = 0;
+        for (thr_t *t = g_all; t; t = t->all) {
+            if (t->exited) continue;
+            if (!atomic_load(&t->pause_req)) {
+                t->refs++; atomic_store(&t->pause_req, 1); hand_signal(t);
+                if (atomic_fetch_or(&t->svc_state, 2) & 1) t->paused = 1;
+            }
+            if (t->paused || !t->started) continue;
+            left++;
+            if (nsig < SIG_MAX) sig[nsig++] = t->pt;
+        }
+        if (!left || now_ns() >= deadline_ns) break;
+        g_unlock();
+        for (int i = 0; i < nsig; i++) pthread_kill(sig[i], SIGUSR2);
+        usleep(100);
+    }
+    int n = 0; for (thr_t *t = g_all; t; t = t->all) n += !t->exited;
+    for (thr_t *t = g_all; t && left && report; t = t->all) if (!t->exited && !t->paused && t->started) {
+        char name[64] = ""; pthread_getname_np(t->pt, name, sizeof name);
+        LOG("the end: guest thread %#x '%s'%s not paused (in host code outside an SVC; last SVC %#x)", t->handle, name, t->host_owned ? " (the host's)" : "", t->last_svc);
+    }
+    g_unlock();
+    for (int i = 0; i < nsig; i++) pthread_kill(sig[i], SIGUSR2);
+    if (report) LOG("the end: %d guest threads paused for good", n - left);
+    return left;
 }
 // Horizon svc::ThreadContext (arm64, 0x320 bytes)
 typedef struct { uint64_t r[29], fp, lr, sp, pc; uint32_t pstate, pad; __uint128_t v[32]; uint32_t fpcr, fpsr; uint64_t tpidr; } hz_ctx_t;
@@ -1347,6 +1385,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
                     if (t->act_waiters) pthread_cond_broadcast(&t->pcv);
                 }
             } else if (!atomic_load(&t->pause_req)) r = R_BAD_STATE;
+            else if (atomic_load(&g_parked)) {}   // the session has ended (dm_threads_park): no thread resumes
             else { atomic_store(&t->pause_req, 0); atomic_fetch_and(&t->svc_state, ~2); t->paused = 0; pthread_cond_broadcast(&t->pcv); }
             thr_put(t);
         }

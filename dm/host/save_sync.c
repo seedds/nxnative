@@ -1381,6 +1381,10 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_sender_started;
 static int g_confirmed;   // under g_mu: the game showed its first frame (save_sync_confirm)
+static int g_ended;       // under g_mu: the session has ended (sync_end): the sender sends nothing more
+// The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, a weak fallback, the stage as a number
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
+enum { SS_END_STOP = 0 };   // DM_END_STOP
 // DM_SAVE_FIRST_FRAME=1: a front end that starts the game in a view asks for a session's saves to wait for its first frame (save_sync.h); a run without one (the tools,
 // a windowless regression run) shows none, so it is off by default
 static int hold_for_frame(void) { const char *e = getenv("DM_SAVE_FIRST_FRAME"); return e && !strcmp(e, "1"); }
@@ -1394,7 +1398,7 @@ static sync_slot_t g_slots[SS_PARTS] = {   // by part_index
 };
 
 static int sender_next_slot_locked(void) {
-    if (!confirmed_locked()) return -1;
+    if (g_ended || !confirmed_locked()) return -1;
     for (int i = 0; i < SS_PARTS; i++) {
         if (atomic_load(&g_slots[i].on) && g_slots[i].want) return i;
     }
@@ -1431,6 +1435,19 @@ static void *sender(void *arg) {
         pthread_cond_broadcast(&g_cv);
     }
     return NULL;
+}
+
+// DM_END_STOP: a send under way finishes (a thread inside the platform's coordinated write cannot be suspended) and the sender starts none after; the wait is bounded
+static void sync_end(void) {
+    pthread_mutex_lock(&g_mu);
+    g_ended = 1;
+    struct timespec ts; deadline(1500, &ts);
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < SS_PARTS; i++) busy |= g_slots[i].busy;
+        if (!busy || pthread_cond_timedwait(&g_cv, &g_mu, &ts) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 
 // The first save mount of `user`: an interrupted pull put right first, whatever the sync setting (a player may have turned sync off since), before the staging folder is cleared
@@ -1550,6 +1567,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         if (pthread_create(&th, NULL, sender, NULL)) { pthread_mutex_unlock(&g_mu); SRED("cannot start the sender: saves are not sent this session"); return 0; }
         pthread_detach(th);
         g_sender_started = 1;
+        dm_end_on(SS_END_STOP, "the save sender", sync_end);
     }
     atomic_store(&sl->on, 1);
     if (want) pthread_cond_broadcast(&g_cv);

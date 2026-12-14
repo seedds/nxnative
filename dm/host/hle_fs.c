@@ -80,6 +80,8 @@ typedef struct {
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
 static int g_nmnt;
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the file system tests link this file alone
+static void fs_end(void);
 // Whether entry m is mounted under the n-byte name s; a released entry (host_unmount) is under none
 static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
@@ -170,6 +172,13 @@ static int dm_fs_test_fail(const char *pt) {
     return 0;
 }
 static int rm_tree(const char *p);
+// The session's end (DM_END_STOP, the guest threads paused): the files the game left open (a handle's descriptor is its host descriptor, g_fmode) and the RomFS images go back
+static void fs_end(void) {
+    pthread_mutex_lock(&g_lock);
+    for (int k = 0; k < 65536; k++) if (g_fmode[k]) { close(k); g_fmode[k] = 0; }
+    for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].img) { romfs_image_close(g_mnt[i].img); g_mnt[i].img = NULL; }
+    pthread_mutex_unlock(&g_lock);
+}
 // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image
 static romfs_img *img_open(const char *path) {
     romfs_img *m = romfs_image_open(path);
@@ -299,6 +308,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
             strlcpy(m->dir, work, sizeof m->dir); }
     } else { m->commit[0] = 0; m->txn_root = -1; m->sync_user = NO_SYNC; strlcpy(m->dir, dir, sizeof m->dir); }
     m->img = NULL;
+    dm_end_on(DM_END_STOP, "the game's files", fs_end);   // once: dm_end_on skips a function it has
     struct stat ist;
     if (ro && !txn) {   // game files: a RomFS folder, or a RomFS image file in its place
         // A path that is neither is a stale or mistyped one (an old run command still naming the RomFS folder a rebuild replaced with RomFS.img): stop here, not at the game's

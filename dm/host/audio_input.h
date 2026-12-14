@@ -49,6 +49,7 @@ int dm_audio_input_free(const dm_audio_input_stream *stream);
 int dm_audio_input_read(dm_audio_input_stream *stream, void *dst, int frames);
 float dm_audio_input_gain(const dm_audio_input_stream *stream);
 void dm_audio_input_set_gain(dm_audio_input_stream *stream, float gain);
+void dm_audio_input_end(void);   // The session's end: stops the platform capture for good (the streams stay allocated)
 
 // Optional lock-free wakeup invoked once per capture callback after new frames are published to stream.
 // Passing NULL detaches and waits for any in-flight callback to finish before returning.

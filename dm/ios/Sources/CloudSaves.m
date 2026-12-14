@@ -1,6 +1,7 @@
 // See CloudSaves.h.
 
 #import "CloudSaves.h"
+#include "dm.h"
 
 static NSString *const kCloudSaves = @"cloudSavesBookmark";
 
@@ -49,6 +50,7 @@ NSString *dm_cloud_saves_path(BOOL *stale) {
             return nil;
         }
         opened = url;
+        dm_end_on(DM_END_RELEASE, "the cloud-save folder's access", close_scope);   // once the sends have stopped: the next copy of the framework opens its own
     }
     if (isStale) {
         // The system still resolves it but asks for a rewrite. Same signature, so a fresh bookmark sticks.

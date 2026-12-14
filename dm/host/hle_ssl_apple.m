@@ -216,8 +216,13 @@ uint32_t dm_ssl_finalize(void) { @autoreleasepool {
     return 0;
 } }
 
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; t_ssl links this file alone
+// The session's end (DM_END_STOP): the connections and contexts the game left are finalized as nn::ssl's Finalize does, which sends close_notify and gives back their descriptors
+static void ssl_end(void) { (void)dm_ssl_finalize(); }
+
 uint32_t dm_ssl_context_create(void *object, unsigned version) { @autoreleasepool {
     if (!object) return DM_SSL_BAD_POINTER;
+    dm_end_on(DM_END_STOP, "TLS connections", ssl_end);   // once: dm_end_on skips a function it has
     // Horizon SslVersion flags: Auto (1), TlsV10 (8), TlsV11 (16), TlsV12 (32), TlsV13 (64) in the low 16 bits; bits 16..31 carry the SDK API version tag
     // (major in 24..31 on SDK 11+, e.g. 0x02000001..0x05000001, plus minor in 16..23 on SDK 20.5+, e.g. 0x05010001). Reject unknown protocol bits and TLS 1.3-only (SecureTransport caps at TLS 1.2).
     unsigned flags = version & 0xffffu;

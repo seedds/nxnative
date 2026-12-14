@@ -40,6 +40,18 @@ static uint8_t *dm_code_alias_map(const module_t *m) {
 #endif
 }
 
+// Give an alias made by dm_code_alias_map back (the session's end: the pages are freed only when no mapping of them is left)
+static void dm_code_alias_unmap(const module_t *m, uint8_t *alias) {
+#if TARGET_OS_IPHONE
+    (void)m; (void)alias;
+#else
+    if (!m || !alias) return;
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 0x4000;
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)alias, ((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1));
+#endif
+}
+
 // Sorted non-overlapping {offset, length} runs of text words the rewriter changed or moved (<module>.changed.tsv).
 // state: 0 unread, 1 valid, -1 missing / OOM / build ID mismatch (code writes refused).
 typedef struct {

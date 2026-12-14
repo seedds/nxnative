@@ -6,6 +6,8 @@
 #include "pad_switch2_apple.h"
 #include <pthread.h>
 #include <string.h>
+int dm_dormant(void) { return 0; }   // hle_dormant.c: the session's end (no end in this test)
+void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 
 NSString * const DuoHarnessInputDidChangeNotification = @"DuoHarnessInputDidChange";
 

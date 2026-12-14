@@ -125,6 +125,9 @@ static pthread_mutex_t g_view_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { const module_t *m; dm_changed_t changed; uint8_t *alias; } code_t;
 static code_t g_code[16];
 static int g_ncode;
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; t_exl does not link it
+// The session's end (DM_END_RELEASE: the threads are suspended, so no lock is taken): the writable aliases go, so guest memory's pages can be freed (Mac only; iOS makes no alias)
+static void exl_end(void) { for (int i = 0; i < g_ncode; i++) { dm_code_alias_unmap(g_code[i].m, g_code[i].alias); g_code[i].alias = NULL; } }
 
 static code_t *code_find_locked(const module_t *m) {
     for (int i = 0; i < g_ncode; i++) if (g_code[i].m == m) return &g_code[i];
@@ -148,6 +151,7 @@ void dm_exl_code_prepare(uint64_t src) {
     pthread_mutex_lock(&g_view_mu);
     if (!code_find_locked(m) && g_ncode < (int)(sizeof g_code / sizeof *g_code)) {
         g_code[g_ncode++] = (code_t){m, ch, alias};
+        if (alias) dm_end_on(DM_END_RELEASE, "the exlaunch code aliases", exl_end);
         ch.run = NULL; alias = NULL;
     }
     pthread_mutex_unlock(&g_view_mu);

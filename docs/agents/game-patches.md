@@ -1360,6 +1360,25 @@ Applied to the `sdk` of any build without CUTS, found by function fingerprint ([
 - regions of 4 MB and more aligned to 2 MB, as SDK 20: SDK 12.3.2 (OCTOPATH TRAVELER II), 12.3.9 (Xenoblade Chronicles 3), 13.3.5 (Mario + Rabbids Sparks of Hope), 14.3.0 (Batman: Arkham Knight), 15.3.2 (Paper Mario: The Thousand-Year Door)
 - regions of 4 MB and more aligned to 2 MB, as SDK 20: SDK 16.2.0 (Sea of Stars), 18.3.2 (Absolum), 18.3.5 (Super Mario Galaxy)
 
+## Engine-wide rules
+
+Applied automatically across every game's `main` module ([engine_patches.py](../../dm/tools/engine_patches.py), classified by `dm/tools/patch_classify.py` as `engine`-bound):
+
+| Patch | Locator | FDE | Mechanism | Functions | Variants | Effects |
+|---|---|---|---|---:|---:|---|
+| Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | `fingerprint` | yes | inline cut | 4 | 5 | `fde` |
+| REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
+| Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
+| Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |
+| id Tech adaptive gameplay present interval | `fingerprint + find` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
+| id Tech immediate adaptive tick scale | `fingerprint + find` | yes | in-place stub | 1 | 1 | `fde`, `in_place` |
+| gsys ModelResource command pool request rounded to backing pool size | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
+| KTGL compressed stream parallel inflate batching | `fingerprint` | yes | trampoline stub | 1 | 1 | `fde`, `trampoline` |
+| HAL Basil BaseSystem initialization precedes Info setup | `fingerprint` | yes | trampoline stub | 3 | 2 | `fde`, `trampoline` |
+| Unity renderer cleanup after culling | `fingerprint` | yes | trampoline stub | 7 | 1 | `fde`, `trampoline` |
+| Anvil indirect culling count barrier | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
+| REDengine 3 luminance histogram clear barrier | `fingerprint` | yes | in-place stub, trampoline stub | 2 | 2 | `fde`, `in_place`, `trampoline` |
+
 ## Translator rules keyed by a shader's code
 
 - [Program.cs:317](../../dm/gfx/tools/dmsh_xlate/Program.cs#L317): Tears of the Kingdom 1.4.3 visibility counter (one vertex shader, exact code SHA-256 below) (**`game` → `host`**, kept: one shader in one game, already handled; a general lowering is a chain change (every game's shaders rebuilt) for no measured gain: revisit when a vertex shader with subgroup operations fails in another game: a general lowering of subgroup ballots in vertex shaders (subgroups of one invocation: ballots, votes, lane ids and counts, refusing shuffles that exchange data between lanes) would cover any shader that counts that way)

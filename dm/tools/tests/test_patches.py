@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
+import types
 from typing import Any
 import runpy
 import unittest
@@ -87,6 +88,10 @@ class Registry(unittest.TestCase):
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
             for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
+
+    def test_patch_classification_invariants(self):
+        import patch_classify
+        self.assertEqual(patch_classify.audit(), [])
 
     def test_unreviewed_goals_stay_in_a_games_own_build_bound_patches(self):
         e = {'what': 'a cut', 'now': 'build', 'goal': 'unreviewed', 'purpose': 'memory', 'why': 'found at bring-up'}
@@ -251,7 +256,7 @@ class Registry(unittest.TestCase):
                              0xf9400611 if valid_plt else 0xd503201f,
                              0x91002210,
                              0xd61f0220)
-            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
+            return types.SimpleNamespace(image=img, text_end=0x1000)
 
         check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
         with self.assertRaises(MatchError):
@@ -694,7 +699,7 @@ class Registry(unittest.TestCase):
                         for off, why in got: self.assertTrue(0 <= off < rule['others'][label]['size'], f'{p}: {label} site {off:#x} outside its function')
                     if rule.get('others'):   # none found: the stub leaves those parts out
                         rest = []
-                        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
+                        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
                                                                  state=0x9000000, render_scale=0, step_max=0, base=0x100000, others={label: None for label in rule['others']}, capabilities=set(), fps_ready=False)
                         rule['stub'](ctx)
                         self.assertTrue(all(0x100000 <= off < 0x100000 + rule['size'] for off in rest), f'{p}: {rule["name"]} writes outside its function without its others')
@@ -705,7 +710,7 @@ class Registry(unittest.TestCase):
         # steps 2 (slow motion) and loses the debt it pays back with a step of 3
         m = MODS[REPO / 'dm/games/0400C3F00006E000/patches.py']
         words = []
-        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
+        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
                                                  render_scale=0, step_max=0, base=0x100000, others={}, found=None, capabilities=set(), address=lambda off: 0)
         m.MATCH_FRAME_STEP['main'][0]['stub'](ctx)
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap

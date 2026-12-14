@@ -6,11 +6,34 @@
 # FRAME_STEP function against a recording context (no game files). Run it after changing a patch file, a build-keyed host table or a profile key; --check only reports whether the page is
 # current (dm/tools/tests/test_docs.py runs it).
 # Usage: docs_patches.py [--check]
-import importlib.util, inspect, re, subprocess, sys, pathlib, types
+import inspect, re, subprocess, sys, pathlib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/games'))
 import game   # noqa: E402
+from patch_classify import (   # noqa: E402
+    BINDINGS,
+    LOCATOR_RANK,
+    LOCATORS,
+    OTHER_BASE as OTHER_BASE,
+    OTHER_STEP as OTHER_STEP,
+    PURPOSES,
+    UNREVIEWED,
+    arrow,
+    binding_error,
+    checked,
+    classify_module_rules,
+    frame_step_sites,
+    load_module as load,
+    match_groups,
+    payoff,
+    reason,
+    rule_fns as rule_fns,
+    rule_fp_variants as rule_fp_variants,
+    rule_locator as rule_locator,
+    same,
+    status,
+)
 
 OUT = REPO / 'docs' / 'agents' / 'game-patches.md'
 SDK = REPO / 'dm/tools/sdk_patches.py'
@@ -21,59 +44,6 @@ HOST_EXT = ('.c', '.m', '.mm', '.h', '.inc', '.swift')
 TABLES = {'k_locks': 'engine frame limit set to fps_target', 'k_ue': "Unreal's allocator on a host malloc zone", 'k_nier_dr': 'frame interval and dynamic-resolution floor'}
 # Profile keys that are not behaviour switches: per-game data or controls, not something the host does differently
 NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_versions', 'shader_covers'}
-
-# ---- Binding: what a patch's correctness is anchored to, from the loosest (GitHub issue #635). A patch is at its goal when its binding is the loosest it could have; the gap between the two
-# is the work list. A patch file's BINDING is a list of {'what', 'now', 'goal', 'purpose', 'why'} with an optional 'blocked' (why the gap cannot close yet) or 'kept' (why it stays
-# open on purpose: a decision, not an oversight), and an optional 'checked' (what was checked on game files, and when; without it the goal is a judgement); the host's build-keyed rows,
-# translator rules and profile switches have their entries below, since they have no patch file. Every one must be classified: the page is not written otherwise. A bring-up need not guess
-# the goal: a game's own build-bound patch may say goal 'unreviewed' (listed under Gaps, after the reviewed ones); nothing shared (sdk_patches.py, host rows, translator rules, switches) may
-BINDINGS = {   # binding (scope): (anchored to, found by, survives)
-    'host': ('Horizon / NVN / Vulkan semantics', 'nothing in the binary', 'every game and update'),
-    'sdk': ('Nintendo SDK code (the `sdk` module)', 'a symbol, or a fingerprint of a reviewed SDK implementation', 'any game shipping that implementation'),
-    'engine': ('middleware code: Unreal, Unity, Snowdrop, KTGL, sead, PhysX', 'a registered name, a string, or a fingerprint per engine version', 'any game on that engine version'),
-    'game': ("the game's own code, or its profile's data", 'a structural locator (`calls`/`locate`), a function fingerprint (`MATCH_*`), or a profile key', "the game's updates that keep the matched structure or function"),
-    'build': ('fixed offsets', 'the NSO build ID', 'nothing: redone for every update'),
-}
-LOCATORS = {   # update resilience (derived automatically from each patch's code, not BINDING): (how it finds its target, survives)
-    'runtime': ('host semantics or a profile switch (no binary lookup)', 'every update'),
-    'structural': ('an import anchor (`calls` + `find`), an image locator (`locate`), or an engine-discovery pass', 'code movement, callee changes and register reallocation while the verified structure holds'),
-    'fingerprint + find': ('a whole-function SHA-256 fingerprint for the anchor plus a structural `find` check', 'updates only while the anchor function and its direct callees keep the same normalized code'),
-    'fingerprint': ('a whole-function SHA-256 fingerprint (`size` + `fingerprints`, including direct callees)', 'updates only while every fingerprinted function and its direct callees keep the same normalized code'),
-    'fixed': ('fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, host rows, or `tex_copy_staging`)', 'nothing: redone for every update that rebuilds the module'),
-}
-LOCATOR_RANK = {k: i for i, k in enumerate(LOCATORS)}
-RANK = {b: i for i, b in enumerate(BINDINGS)}
-PURPOSES = ('address space', 'memory', 'race', 'frame rate', 'power', 'rendering', 'shaders', 'runtime')
-UNREVIEWED = 'unreviewed'   # a goal nobody has judged yet
-
-
-def binding_error(e, own=False):   # what is wrong with a BINDING entry (own: in a game's own patches.py), or None
-    if not isinstance(e, dict) or set(e) - {'what', 'now', 'goal', 'purpose', 'why', 'blocked', 'kept', 'checked'} or \
-            not all(isinstance(e.get(k), str) and e[k] for k in ('what', 'now', 'goal', 'purpose', 'why')) or not all(isinstance(e[k], str) and e[k] for k in ('blocked', 'kept', 'checked') if k in e):
-        return f'not {{what, now, goal, purpose, why[, blocked or kept][, checked]}} strings: {e!r}'
-    if e['goal'] == UNREVIEWED:
-        if not own or e['now'] != 'build': return f'{e["what"]}: only a game\'s own build-bound patch may leave its goal unreviewed'
-        if 'blocked' in e or 'kept' in e: return f'{e["what"]}: an unreviewed goal has no gap to block or keep'
-    elif e['now'] not in RANK or e['goal'] not in RANK: return f'{e["what"]}: bindings are {", ".join(BINDINGS)}'
-    elif RANK[e['goal']] > RANK[e['now']]: return f'{e["what"]}: the goal {e["goal"]} is tighter than the binding now, {e["now"]}'
-    if e['purpose'] not in PURPOSES: return f'{e["what"]}: purposes are {", ".join(PURPOSES)}'
-    if ('blocked' in e or 'kept' in e) and e['now'] == e['goal']: return f'{e["what"]}: blocked and kept are reasons a gap stays open; this patch is at its goal'
-    if 'blocked' in e and 'kept' in e: return f'{e["what"]}: a gap is blocked or kept, not both'
-    return None
-
-
-def same(e): return (e['what'], e['now'], e['goal'], e['purpose'])   # one patch, wherever it is listed (several games, or a cut and its host row)
-def status(e):
-    if e['goal'] == UNREVIEWED: return UNREVIEWED
-    return 'at goal' if e['now'] == e['goal'] else f'blocked: {e["blocked"]}' if 'blocked' in e else f'kept: {e["kept"]}' if 'kept' in e else 'gap'
-def checked(e): return f'checked: {e["checked"]}' if 'checked' in e else 'judgement'
-def reason(e): return e["why"][:1].upper() + e["why"][1:]
-def arrow(e): return f'`{e["now"]}`' if e['now'] == e['goal'] else f'`{e["now"]}` → {UNREVIEWED}' if e['goal'] == UNREVIEWED else f'`{e["now"]}` → `{e["goal"]}`'
-def payoff(gap):   # the Gaps order: open gaps, then blocked, kept and unreviewed ones; in each, the most games reached first, then the farthest from the goal
-    e, _, ids = gap
-    group = 3 if e['goal'] == UNREVIEWED else 1 if 'blocked' in e else 2 if 'kept' in e else 0
-    return group, -max(1, len(ids)), RANK.get(e['goal'], 0) - RANK[e['now']], e['what'].casefold()
-
 
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
@@ -169,13 +139,6 @@ def short(bid): return f'`{bid[:8]}…`'
 def lineno(text, needle): i = text.find(needle); return text.count('\n', 0, i) + 1 if i >= 0 else None
 
 
-def load(path, n):
-    spec = importlib.util.spec_from_file_location(f'patches_doc_{n}', path)
-    if spec is None or spec.loader is None: raise ImportError(f'cannot load {path}')
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    return m
-
-
 def games():
     return [game.Game(d) for d in sorted((REPO / 'dm/games').iterdir()) if (d / 'game.tsv').is_file()]
 
@@ -189,22 +152,6 @@ def build_rows(gs):   # {build ID: [(game, display version, module)]}
     return out
 
 
-OTHER_STEP = 0x200000
-OTHER_BASE = 0x4000000   # Place matched dependencies 2 MiB apart, within branch reach of the primary function and the patch area.
-
-
-def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of each site a FRAME_STEP function (or a MATCH_FRAME_STEP stub, its function at base) writes, whether it marks a
-    pos, puts = [0x6000000], []                    # render-scale stub, the sites in each of the rule's other functions ({label: [(offset, reason)]}) and the capabilities it declares
-    def emit(w): pos[0] += 4
-    at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
-    ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
-                                others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0,
-                                unity_qs=(0, 0, 0, 4, 0), unity_target=0, ue_cvars={'t.MaxFPS': 0x1000})
-    fn(ctx)
-    in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + OTHER_STEP) for label, a in at.items()}
-    return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)
-
-
 def anchor_description(rule):
     if 'locate' in rule:
         return rule.get('anchor', 'its image-anchored locator')
@@ -214,54 +161,6 @@ def anchor_description(rule):
             return f'the one function that calls `{calls}`'
         return 'the one function that calls ' + ' and '.join(f'`{s}`' for s in calls)
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
-
-
-def rule_locator(rule):
-    if 'locate' in rule or 'calls' in rule:
-        return 'structural'
-    if 'find' in rule:
-        return 'fingerprint + find'
-    return 'fingerprint'
-
-
-def rule_fns(rule):
-    if 'functions' in rule:
-        return sum(1 + int('called_by' in f) for f in rule['functions'])
-    return 1 + int('called_by' in rule) + len(rule.get('others', ()))
-
-
-def rule_fp_variants(rule):
-    if 'functions' in rule:
-        vals = []
-        for f in rule['functions']:
-            vals.append(len(f.get('fingerprints', ())))
-            if 'called_by' in f:
-                vals.append(len(f['called_by'].get('fingerprints', ())))
-        return max(vals, default=1)
-    others = rule.get('others', {})
-    vals = [len(rule.get('fingerprints', ()))]
-    if 'called_by' in rule:
-        vals.append(len(rule['called_by'].get('fingerprints', ())))
-    if isinstance(others, dict):
-        vals.extend(len(v.get('fingerprints', ())) for v in others.values())
-    return max(vals, default=1)
-
-
-def match_groups(mod):
-    """[(table, module, name, locator, max_fns, fp_variants)] for every MATCH_* patch group in mod."""
-    out = []
-    for tbl in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
-        for mname, rules in getattr(mod, tbl, {}).items():
-            by_name = {}
-            for r in rules:
-                by_name.setdefault(r['name'], []).append(r)
-            for name, rs in by_name.items():
-                locs = sorted({rule_locator(r) for r in rs}, key=LOCATOR_RANK.__getitem__)
-                loc = locs[-1]   # most fragile locator in the group
-                fns = max(rule_fns(r) for r in rs)
-                variants = sum(max(1, rule_fp_variants(r)) for r in rs) if 'fingerprint' in loc else len(rs)
-                out.append((tbl, mname, name, loc, fns, variants))
-    return out
 
 
 def format_locator(loc, fns=1, variants=1):
@@ -581,6 +480,12 @@ def page():
          '### SDK-wide function-matched rules', '',
          'Applied to the `sdk` of any build without CUTS, found by function fingerprint ([function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
          *rule_lines, '',
+         *(['## Engine-wide rules', '',
+            f'Applied automatically across every game\'s `main` module ({link(ENGINE)}, classified by `dm/tools/patch_classify.py` as `engine`-bound):', '',
+            '| Patch | Locator | FDE | Mechanism | Functions | Variants | Effects |',
+            '|---|---|---|---|---:|---:|---|',
+            *[f'| {r["name"]} | `{r["locator"]}` | {"yes" if r["fde_required"] else "no"} | {r["mechanism"]} | {r["fns"]} | {r["variants"]} | {", ".join(f"`{fx}`" for fx in r["effects"])} |'
+              for r in classify_module_rules(engine, source_kind="engine")], '']),
          *(['## Host rows of builds no profile registers', '', 'Dead code unless such a build is run; a candidate for removal, or for a build row in its profile.', '', *orphans, ''] if orphans else []),
          '## Translator rules keyed by a shader\'s code', '',
          *[f'- {link(p, n)}: {c} (**{arrow(e)}**, {status(e)}: {e["why"]})' for p, n, c, e in shaders], '',

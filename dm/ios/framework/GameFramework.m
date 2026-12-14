@@ -66,8 +66,16 @@ const char *dm_game_start(void) {
     if (!r || !*r) return "DM_ROOT is not set: the folder this game keeps its saves, log and settings in";
     NSString *root = @(r);
     if (![fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil]) return "DM_ROOT cannot be made";
-    NSString *log = [root stringByAppendingPathComponent:@"log.txt"], *prev = [root stringByAppendingPathComponent:@"log.prev.txt"];
-    [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
+    const char *chosen = getenv("DM_LOG");
+    NSString *log;
+    if (chosen && *chosen) {   // the app names each session's file and keeps what it wants, as with the Mac launcher
+        log = @(chosen);
+        [fm createDirectoryAtPath:log.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    } else {
+        log = [root stringByAppendingPathComponent:@"log.txt"];
+        NSString *prev = [root stringByAppendingPathComponent:@"log.prev.txt"];
+        [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
+    }
     if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     bundle_switches(dm);
     dm_session_events_init(r, dm_save_title(), 1);

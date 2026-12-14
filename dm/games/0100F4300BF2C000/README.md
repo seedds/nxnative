@@ -9,6 +9,7 @@ The game's virtual memory regions reached 4.46 GiB into the alias space during t
 ## Found on this game
 
 - [Shader databases in little-endian DRP packs](../../../docs/reference/shaders.md#shader-databases-in-little-endian-drp-packs) (resolved). The initial split found just eight stages in main. The 2,626 shader databases in `nx/Pack/Resident/master/Resident.drp` and `resource/nx/resource.drp` added 3,482 unique stages, covering all 66 missing keys from the early boot log. All 3,490 stages built for Mac.
+- [A pipeline lookup aborts after its archive file was removed](../../../docs/reference/rendering.md#a-pipeline-lookup-aborts-after-its-archive-file-was-removed) (resolved). The second start compacted the first one's 20 small archive files and aborted about 7 s later, at the first draw that wanted a base from one of them.
 
 ## Mac testing
 

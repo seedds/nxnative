@@ -1317,6 +1317,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `hle_nvn.c` accepts the three calls and records nothing. Shading every pixel is the most any rate asks for, so the picture is the same or sharper, and the only cost is GPU time where the game meant to save it. This drops a feature rather than emulating it, and the choice is a platform limit.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md), every frame; [Splatoon Raiders](../../dm/games/0400380020056000/README.md), the palette.
 
+### Build-gated wider screen dimensions
+
+- **Symptom:** A wide phone shows bars around a 16:9 game. Expanding the presentation rectangle alone stretches the picture.
+- **Cause:** The guest must allocate wider buffers and derive its cameras from matching logical dimensions. An unsized display layer still presents at 16:9 even when the game draws a wider frame.
+- **Fix:** Only a rewrite advertising `SCREEN_WIDE` in its fixups exposes `DM_WIDE_ASPECT`. The loader keeps the height at 720 logical and 1080 output lines, rounds the logical width to eight pixels and writes the output width, logical width and logical height at +0xa0/+0xa4/+0xa8. It sets the same shape through [the existing layer size](#a-crop-only-picks-texels-the-picture-has-the-layers-shape) before the game starts. A later explicit layer size takes precedence.
+- **Check:** `t_screen_shape` covers the capability, rounding, layer size and native fallback. Launcher tests check the platform defaults and choices.
+- **Found on:** [Mario Kart 8 Deluxe — wider screen](../../dm/games/0100152000022000/README.md#wider-screen).
+
 ### Screenshots of a cropped window held what lay outside the crop
 
 - **Symptom:** `regress.py` flagged Bastion as a REGRESSION on a screenshot (RGB difference about 30) whose game picture was the same on both sides: a strip beside the picture was black in some runs and purple (68, 34, 136) in others, on the baseline as well as the candidate.

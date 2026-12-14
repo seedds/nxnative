@@ -58,11 +58,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 58 `fingerprint` / `fingerprint + find` groups (25 already carrying multiple variants), and 67 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 59 `fingerprint` / `fingerprint + find` groups (25 already carrying multiple variants), and 67 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
 | `fingerprint + find` | 17 | 1 | VFR frame step | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) |
+| `fingerprint + find` | 5 | 1 | wider screen | [Mario Kart 8 Deluxe (0100152000022000)](../../dm/games/0100152000022000/README.md) |
 
 ## Summary
 
@@ -99,6 +100,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
 | [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
+| [Mario Kart 8 Deluxe (0100152000022000)](#mario-kart-8-deluxe-0100152000022000) | 0 | 0 | 5 | 0 | 0 | `game` | `fingerprint + find` (5 fns) |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
@@ -548,6 +550,14 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, rendering, at goal, checked: 1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002): separate NVN control memory from persistent blend states. Both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it
 
 - **anchored cut** (`structural`, `main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
+
+### Mario Kart 8 Deluxe (0100152000022000)
+
+[Mario Kart 8 Deluxe (0100152000022000)](../../dm/games/0100152000022000/README.md), `0100152000022000`, [patches.py](../../dm/games/0100152000022000/patches.py).
+
+- **`game`**, rendering, at goal, checked: 4.0.0 and 4.0.1 match the same graphics setup, output getter, pane constructor, layout reader and UI projection: wider screen dimensions. Graphics setup, the shared logical size and layout conventions belong to the game
+
+- **anchored frame step** (`fingerprint + find`, `main` of builds without FRAME_STEP): wider screen: the unique 0x264-byte function with the reviewed fingerprint, its sites checked in each build's code; on the reviewed builds `+0x124` in it (output: `+0x8`; pane: `+0x2f4`; canvas: `+0x30c`; project: `+0x10c`); launcher capabilities: SCREEN_WIDE
 
 ### Mario Kart World
 

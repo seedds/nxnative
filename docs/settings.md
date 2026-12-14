@@ -122,6 +122,10 @@ iPhone and iPad, off by default. Turn **Custom viewport** on to size the landsca
 
 Turn it on under **Advanced settings** on the start screen or in the in-game gear menu. The three adjustment rows appear while **Custom viewport** is on; in the gear menu, each pick applies at once and is saved for the next launch. Portrait, tabletop and external TV displays keep their fitted layouts. [Render scale](#render-scale) independently controls the game's 3D render resolution where the profile supports it.
 
+### Picture shape
+
+[Mario Kart 8 Deluxe 4.0.0 and 4.0.1](../dm/games/0100152000022000/README.md#wider-screen) can show more of the course on either side. **Match screen** follows the wider landscape window on iOS. The fixed **19.5:9** and **21:9** ratios are available on Mac and iOS. Select **16:9** for the original framing.
+
 ### Rotation
 
 iPhone and iPad. **Automatic**, the default, turns with the device as before: landscape either way on an iPhone, any way on an iPad. **Landscape** stays in landscape, either way up. **Portrait** stays upright, with the picture above the touch controls (or centred when a controller is connected). The screen turns as soon as you pick it, on the settings screen or in the in-game menu.
@@ -373,6 +377,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Custom viewport (iPhone and iPad) | `DM_VIEWPORT_CUSTOM` | `1` enables the custom landscape viewport settings, `0` centered Fit (default) |
 | Picture size | `DM_VIEWPORT_SCALE` | `0.60` to `1.00` of Fit, default `1.00` |
 | Picture position | `DM_VIEWPORT_X`, `DM_VIEWPORT_Y` | `-1.00` to `1.00` of the travel from center to the edge on each axis, default `0` |
+| Picture shape | `DM_WIDE_ASPECT` | On supported builds, `auto` follows a wider iOS app window. Use `2.166667` for 19.5:9, `2.333333` for 21:9 or `0` for 16:9. |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |

@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include "hle.h"
+#include "../gfx/nvn/nvn_mtl.h"   // mtl_present_layer
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
@@ -580,6 +581,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
+        else if (!strcmp(key, "SCREEN_WIDE")) m->screen_wide = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "UE_MALLOC_OBJ")) m->ue_malloc_obj = v;
@@ -666,17 +668,42 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+static int g_screen_wide;
 static void install_fps_state(module_t *m) {
-    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : (m->screen_wide ? 0xac : 0x40);
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
+    g_screen_wide = m->screen_wide != 0;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
 }
 static int g_fps_cut_active;
 int dm_fps_cut_active(void) { return g_fps_cut_active; }
+// Only SCREEN_WIDE stubs consume these words. Keep 720 logical lines and
+// 1080 output lines. Eight-pixel steps give an integral 3:2 output width.
+static void apply_wide_aspect(void) {
+    const char *as = getenv("DM_WIDE_ASPECT");
+    uint32_t lw = 0;
+    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {
+        char *end;
+        double a = strtod(as, &end);
+        if (end != as && !*end && a > 16.0 / 9.0 && a <= 2.5)
+            lw = (uint32_t)(720 * a / 8 + 0.5) * 8;
+        else
+            LOG("[RED] DM_WIDE_ASPECT=%s: expected a ratio above 16:9 through 2.5, keeping 16:9", as);
+    }
+    if (lw <= 1280) lw = 0;
+    uint32_t ow = lw * 3 / 2;
+    uint32_t dims[] = {ow, lw, lw ? 720u : 0};   // output width, logical width and height, zero for native
+    memcpy(dm_fps_state + 0xa0, dims, sizeof dims);
+    // The guest opens an unsized layer. Give that layer the shape of the
+    // widened output before the first present. An explicit vi size still wins.
+    mtl_present_layer(ow, ow ? 1080 : 0);
+    if (ow) LOG("%s: wide output %ux1080, layout %ux720", g_fps_mod, ow, lw);
+}
+
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
@@ -729,6 +756,7 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
+    if (g_screen_wide) apply_wide_aspect();
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }

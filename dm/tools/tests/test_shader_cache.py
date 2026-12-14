@@ -191,6 +191,15 @@ class Entries(Base):
         with cf.ThreadPoolExecutor(2) as pool: a, b = pool.submit(reader), pool.submit(writer); b.result(); a.result()
         self.assertEqual(read[0][0], b'whole'); self.assertGreater(read[0][1], 0.2)   # not "absent": the read came after the batch, as on one connection
 
+    def test_a_batch_begun_outside_the_lock_collects_its_writes(self):
+        # it hashes and compresses without the lock: another thread's read does not wait for it, and sees none of its writes before its end, all of them after
+        got = []
+        with self.store.batch():
+            self.store.put('collected/a', b'x' * 5000); self.store.put('collected/b', b'y')
+            t = threading.Thread(target=lambda: got.append(self.store.get('collected/a'))); t.start(); t.join(5)
+            self.assertFalse(t.is_alive()); self.assertEqual(got, [None])
+        self.assertEqual((self.store.get('collected/a'), self.store.get('collected/b')), (b'x' * 5000, b'y'))
+
     def test_recovery_waits_for_readers_being_opened_or_queried(self):
         # A reader's connection belongs to this database until its query finishes. Recovery used to clear the registry between registration and lookup (KeyError), close a
         # connection during fetchall, or replace the database while a connection to the old file was still being opened. Pause real SQLite readers at both lifetime boundaries.

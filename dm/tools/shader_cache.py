@@ -190,12 +190,29 @@ class _Files:   # an entry from or to a file, by get and put
         return True
 
 
+class _StoreLock:
+    """A Store's lock (an RLock). Taken by a thread whose batch is collecting its writes (Store.batch), it first makes that batch one that holds the lock, with the writes collected so far
+    in its transaction: what the thread does next under the lock (a read above all) sees them, as in a batch that held the lock from its start"""
+    def __init__(self, store): self.store, self.raw = store, threading.RLock()
+    def acquire(self, blocking=True, timeout=-1):
+        got = self.raw.acquire(blocking, timeout)
+        if got:
+            try: self.store._hold_batch()
+            except BaseException: self.raw.release(); raise
+        return got
+    def release(self): self.raw.release()
+    def __enter__(self): self.acquire(); return self
+    def __exit__(self, *exc): self.release()
+    def _is_owned(self): return self.raw._is_owned()
+
+
 class Store(_Files):
     def __init__(self, path, say=print, *, readonly=None, older=()):
         """readonly: another cache (a file, or a cache folder's generations) whose shared entries are read, never copied (regress.py's fallback to the player's).
         older: the files of earlier generations of this one (for_chain), whose matching shaders and Metal compiles are copied here on read"""
         self.path, self.say = os.fspath(path), say
-        self.lock = threading.RLock()   # one connection, for dmsh_build.py's threads: a read or a write of an entry takes microseconds next to a compile
+        self.lock = _StoreLock(self)   # one connection, for dmsh_build.py's threads: a read or a write of an entry takes microseconds next to a compile
+        self._defer = threading.local()   # q: the writes this thread's collecting batch holds; held: that batch, once it holds the lock (batch, _hold_batch)
         self.readers, self.wal, self.opener, self.v2 = {}, False, threading.get_ident(), True   # each other thread's own connection for get, read-only (_reader), where the file's log lets a reader stand beside the writer
         self.full = False   # set by the first write that fails (a full drive): no later write is tried, and the batch it was part of is rolled back
         self.resets = 0   # incremented whenever _damage() wipes and recreates the database file
@@ -273,14 +290,14 @@ class Store(_Files):
         return bool(self._run('SELECT 1 FROM entry WHERE name=?', name)) or any(r is not None and r.has(name) for r in (self.older, self.readonly))
 
     @contextlib.contextmanager
-    def _reader(self):
+    def _reader(self, hold=True):
         """This thread's own read-only connection, or None when the read belongs on the one connection: in the thread that opened the store (a store used by one thread opens no
         other connection), inside a batch (the lock is then this thread's, and its writes are not yet the file's), or on a file without the write-ahead log. The lock is taken to
         ask, so a batch under way in another thread is over first, as the read waited for it before: what the connection then reads is everything written up to here. Entries read
         one after the other on the one connection come out at 190 MB/s (a library's bytes lie on a chain of pages, read one by one), eight threads with a connection each read
         780 MB/s: the library image's write (shader_lib.py write) reads its 300,000 files so"""
         me, reader = threading.get_ident(), None
-        with self.lock:
+        with self.lock if hold else self.lock.raw:   # hold=False: a collecting batch's own check (put) stays collecting
             if me != self.opener and self.wal and not self.outer and not self.db.in_transaction:
                 reader = self.readers.get(me)
                 if reader is None:
@@ -364,6 +381,8 @@ class Store(_Files):
     def put_blob(self, name, digest, codec, payload, when=None):
         """Insert a pre-hashed, pre-encoded blob and point name at it"""
         if self.full: return
+        q = getattr(self._defer, 'q', None)
+        if q is not None: q.append((self.put_blob, (name, digest, codec, payload, when))); return   # a collecting batch writes it at its end
         with self.lock:
             try:
                 with self.batch():
@@ -379,18 +398,22 @@ class Store(_Files):
             except sqlite3.DatabaseError as e:
                 if not self._damage(e): raise
 
-    def put(self, name, data, when=None):
-        """An entry's bytes, replacing what it held. A cache that cannot be written (a full drive) is one [RED] line: the build goes on without it, and the batch this write was part of is rolled back"""
+    def put(self, name, data, when=None, pre=None):
+        """An entry's bytes, replacing what it held. A cache that cannot be written (a full drive) is one [RED] line: the build goes on without it, and the batch this write was part of is rolled back.
+        pre: (digest, encoded) already made for these bytes (a collecting batch's write, at its end)"""
         if self.full: return   # inside a failed batch, a write would land outside it: SQLite may have rolled the transaction back already
-        digest = hashlib.blake2b(data, digest_size=16).digest()
-        encoded = None
-        if self.v2 and not self.outer:
-            # Outside a batch, check for an existing blob on this thread's reader and compress outside self.lock on a miss so worker threads compress in parallel.
-            with self._reader() as db:
-                if db is not None:
-                    try:
-                        if not db.execute('SELECT 1 FROM blob WHERE hash=?', (digest,)).fetchone(): encoded = _encode(data)
-                    except sqlite3.Error: pass
+        q = getattr(self._defer, 'q', None)
+        if pre is not None: digest, encoded = pre
+        else:
+            digest, encoded = hashlib.blake2b(data, digest_size=16).digest(), None
+            if self.v2 and (q is not None or not self.outer):
+                # Outside a batch or in a collecting one, check for an existing blob on this thread's reader and compress outside self.lock on a miss so worker threads compress in parallel.
+                with self._reader(hold=False) as db:
+                    if db is not None:
+                        try:
+                            if not db.execute('SELECT 1 FROM blob WHERE hash=?', (digest,)).fetchone(): encoded = _encode(data)
+                        except sqlite3.Error: pass
+        if q is not None: q.append((self.put, (name, data, when, (digest, encoded)))); return   # a collecting batch writes it at its end
         with self.lock:
             try:
                 with self.batch():
@@ -413,7 +436,38 @@ class Store(_Files):
     @contextlib.contextmanager
     def batch(self):
         """Several entries as one write: a stop leaves all of them or none (a shader's outputs and the index naming them), and thousands take one commit. Nests; the outermost commits.
-        A write that fails in it, or its commit, fails all of it: it is rolled back and full is set, which a caller holding files for it checks once the batch is over (dmsh_build.py's commit)"""
+        A write that fails in it, or its commit, fails all of it: it is rolled back and full is set, which a caller holding files for it checks once the batch is over (dmsh_build.py's commit).
+        A batch begun outside the lock collects its writes (put, put_file, put_blob), hashed and compressed in its thread without the lock, and takes the lock at its end to write them in one
+        transaction; other threads see all of them or none, as before. Holding the lock from the start made every other thread's read and write wait while one read and compressed files
+        (dmsh_build.py's J threads committing finished shaders: most of their time). Anything the thread does under the lock inside the batch (a read) first makes it one that holds the lock
+        from there on, with the writes collected so far (_StoreLock), so that it reads what it wrote"""
+        d = self._defer
+        if getattr(d, 'q', None) is not None: yield; return   # nested in a collecting batch: its writes join it
+        if getattr(d, 'held', None) is not None or self.lock._is_owned():
+            with self._locked_batch(): yield   # nested in a batch that holds the lock, or begun under the lock
+            return
+        d.q, d.held = [], None
+        try: yield
+        except BaseException as e:
+            held = d.held; d.q = d.held = None
+            if held is not None and held.__exit__(type(e), e, e.__traceback__): return
+            raise
+        q, held = d.q, d.held; d.q = d.held = None
+        if held is not None: held.__exit__(None, None, None)
+        elif q:
+            with self._locked_batch():
+                for put, args in q: put(*args)
+
+    def _hold_batch(self):   # this thread took the lock inside its collecting batch: the batch holds it from here on, its writes so far in its transaction
+        d = self._defer
+        q = getattr(d, 'q', None)
+        if q is None: return
+        d.q = None
+        held = self._locked_batch(); held.__enter__(); d.held = held
+        for put, args in q: put(*args)
+
+    @contextlib.contextmanager
+    def _locked_batch(self):   # a batch that holds the lock throughout
         with self.lock:
             if self.outer or self.db.in_transaction: yield; return
             was, was_resets = self.full, self.resets

@@ -34,6 +34,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md) — menus and Mario Kart Stadium tested with the Mac development build
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
+- [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md) — opening and Tanamaar tested with the Mac development build
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2

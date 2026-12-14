@@ -94,6 +94,22 @@ class Ndve(unittest.TestCase):
         self.assertEqual(len(loose_keys), 2)
         self.assertEqual(len(keys), 4)
 
+    def test_roul_pack_and_networks(self):
+        # Metroid Prime 4 Switch 2 Edition (RouleauForCinematics-Nvn2-*.dat): 'ROUL', u32 version, u32 NDSR length, NDSR pack at +0x0c, then roulibr networks
+        pack = ndsr()
+        net = ctl(0x100, own=0x770) + b'net1'.ljust(0x100, b'\0') + bytes(0x10) + ctl(0x80, own=0xf18) + b'net2'.ljust(0x80, b'\0')
+        d = b'ROUL' + struct.pack('<II', 0x0ff00001, len(pack)) + pack + net
+        out = ss.roul_shaders(d, '/x')
+        self.assertEqual([st for _, st, _, _ in out], ['cs'] * 4)
+        self.assertEqual([code[:4] for _, _, _, code in out], [b'code', b'cod2', b'net1', b'net2'])
+        found = []
+        ss.scan_blob(d, '/x', found)
+        self.assertEqual(len(found), 4)
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t, 'RouleauForCinematics-Nvn2-vid_seq_2.dat'); p.write_bytes(d)
+            _, keys, _, _ = ss.scan_file((str(p), 'RouleauForCinematics-Nvn2-vid_seq_2.dat'))
+        self.assertEqual(len(keys), 4)
+
     def test_ndsr_terminator(self):   # the walk ends at a zero entry pair
         d = bytearray(ndsr()); struct.pack_into('<4I', d, 0x14 + 8 * 2, 0, 0, 0, 0)
         out = ss.ndsr_shaders(bytes(d), '/x')

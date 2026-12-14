@@ -71,6 +71,61 @@ class SnvnRecords(unittest.TestCase):
     def test_zstd(self):
         self.check([[(CODE_A, 0), (CODE_B, 2)], [(CODE_A, 1), (CODE_B, 0)], [(CODE_B, 0)]], zstd_stream)
 
+    def test_nvn2_records_and_rfrm_structural_walk(self):
+        def nvn2_ctl(code_len, stage_byte=0, own=0xd8):
+            c = bytearray(own)
+            c[:4] = ss.CTL_MAGIC; c[4:8] = b'\xc9\0\0\0'
+            struct.pack_into('<I', c, 0x30, own); struct.pack_into('<I', c, 0x44, code_len)
+            c[0x56] = stage_byte
+            return bytes(c)
+
+        def nvn2_gfx_code(sph_stage, size=0x100):
+            # Ampere graphics SPH word 0 at offset 0: type 1 (VTG) or 2 (PS), shader type in bits 10..13
+            b = bytearray(size)
+            struct.pack_into('<I', b, 0, (sph_stage << 10) | (2 if sph_stage == 5 else 1))
+            return bytes(b)
+
+        def nvn1_gfx_code(sph_stage, size=0x100):
+            b = bytearray(size)
+            b[:4] = ss.GFX_MAGIC
+            struct.pack_into('<I', b, 0x30, (sph_stage << 10) | (2 if sph_stage == 5 else 1))
+            return bytes(b)
+
+        def rfrm_leaf(tag, payload):
+            return tag + struct.pack('<QIII', len(payload), 0, 1, 1) + payload
+
+        def rfrm_form(form_type, body):
+            return b'RFRM' + struct.pack('<QQ', len(body), 0) + form_type + struct.pack('<II', 1, 1) + body
+
+        vs2, ps2 = nvn2_gfx_code(1), nvn2_gfx_code(5)
+        nvn2_ctl_blob = nvn2_ctl(len(vs2)) + nvn2_ctl(len(ps2))
+        nvn2_chunk = rfrm_leaf(b'NVN2', chunk([(vs2 + ps2, nvn2_ctl_blob)], zstd_stream))
+
+        vs1, ps1 = nvn1_gfx_code(1), nvn1_gfx_code(5)
+        snvn_code, snvn_ctl = program([(vs1, 0), (ps1, 1)])
+        snvn_chunk = rfrm_leaf(b'SNVN', chunk([(snvn_code, snvn_ctl)], zstd_stream))
+
+        # Decoy 'SNVN' followed by a >ssize_t length inside an unrelated chunk must not be matched.
+        decoy = rfrm_leaf(b'SDX ', b'SNVN' + struct.pack('<Q', (1 << 63) + 0x1234) + b'\0' * 16)
+        mtrl = rfrm_leaf(b'EXPT', b'\0' * 16) + rfrm_form(b'MTRL', decoy + nvn2_chunk + snvn_chunk)
+
+        out_nvn2 = ss.snvn_shaders(mtrl, '/x', nvn2=True)
+        self.assertEqual([st for _, st, _, _ in out_nvn2], ['vs', 'ps'])
+        self.assertTrue(all('#NVN2@' in w for w, _, _, _ in out_nvn2))
+        self.assertEqual([code for _, _, _, code in out_nvn2], [vs2, ps2])
+
+        out_nvn1 = ss.snvn_shaders(mtrl, '/x', nvn2=False)
+        self.assertEqual([st for _, st, _, _ in out_nvn1], ['vs', 'ps'])
+        self.assertTrue(all('#SNVN@' in w for w, _, _, _ in out_nvn1))
+        self.assertEqual([code for _, _, _, code in out_nvn1], [vs1, ps1])
+
+        # Sibling program filter keeps NVN2 shaders/pairs and drops NVN1 shaders/pairs.
+        u2 = ss.uniq_keys(out_nvn2); p2 = ss.var_pairs(out_nvn2)
+        u1 = ss.uniq_keys(out_nvn1); p1 = ss.var_pairs(out_nvn1)
+        _, kept, kept_pairs, _ = ss._filter_sibling_nvn2(('program/0/MaterialArchive.arc', {**u1, **u2}, p1 | p2, {}))
+        self.assertEqual(set(kept), set(u2))
+        self.assertEqual(kept_pairs, p2)
+
 
 if __name__ == '__main__':
     unittest.main()

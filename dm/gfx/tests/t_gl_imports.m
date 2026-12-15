@@ -578,6 +578,17 @@ static void test_sampler_objects(int gpu) {
     assert(lf == 1 && la0 == 2 && la1 == 3 && lt == 4 && h_glGetUniformLocation(pr, "u_flip[1]") == -1 && h_glGetUniformLocation(pr, "u_arr[2]") == -1 && h_glGetUniformLocation(pr, "none") == -1);
     assert(h_glGetUniformLocation(pr, "lights[1].weights") == 5 && h_glGetUniformLocation(pr, "lights[1].weights[1]") == 6);
     assert(h_glGetUniformLocation(pr, "lights[0].weights") == -1);
+    // A valid 63-byte prefix must not mask trailing junk.
+    char long_name[65] = "u_arr[";
+    memset(long_name + 6, '0', 55);
+    memcpy(long_name + 61, "1]x", 4);
+    assert(h_glGetUniformLocation(pr, long_name) == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[2]") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[-1]") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[1]junk") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[]") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[1x]") == -1);
+    assert(h_glGetUniformLocation(pr, "lights[1].weights[9223372036854775808]") == -1);
     h_glUniform1i(lt, 3); assert(u[2].unit == 3);
     h_glUniform1i(0, 5); h_glUniform1i(99, 5); assert(u[2].unit == 3);
     GLint back = -1; h_glGetUniformiv(pr, lt, &back); assert(back == 3);

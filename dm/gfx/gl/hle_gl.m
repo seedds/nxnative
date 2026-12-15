@@ -18,6 +18,7 @@
 //     resources through one argument buffer at buffer(0), independent of GL's binding numbers and Metal's 16 direct sampler slots. Mac capture uses the same compiler for missing stages.
 //     glGetAttribLocation returns the Metal attribute index of the input, so the game's attribute index is the Metal one; vertex buffers are at slot 30 − index.
 // Environment: DM_GL_LOG=1 logs object creation and the deletion of shaders and programs; DM_GL_CAPTURE=<dir> writes every shader source the game compiles (<key>.vert / <key>.frag, read by gl_shaders.py).
+#include <limits.h>
 #include "../../host/hle.h"
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/host_msl.h"
@@ -4686,12 +4687,17 @@ static int uni_of(const prog_t *p, GLint loc, int *el) {   // the uniform index 
     return -1;
 }
 GL(glGetUniformLocation, GLint, GLuint pr, const GLchar *name) {
-    prog_t *p = prog_of(pr); if (!p || !p->linked) return -1;
-    char nm[64]; strlcpy(nm, name, sizeof nm); int elem = 0;
-    // Only a trailing index selects a leaf array element. Keep lights[1].color intact.
-    char *br = strrchr(nm, '[');
-    if (br && nm[strlen(nm) - 1] == ']') { elem = atoi(br + 1); *br = 0; }
-    for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm)) return (elem < 0 || elem >= (p->u[i].count ? p->u[i].count : 1)) ? -1 : uni_loc(p, i, elem);
+    prog_t *p = prog_of(pr); if (!p || !p->linked || !name) return -1;
+    // The name of a reflected struct-array member includes its indices (lights[1].color).
+    for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, name)) return uni_loc(p, i, 0);
+    const char *br = strrchr(name, '[');
+    if (!br || br[1] < '0' || br[1] > '9') return -1;
+    char *end; long elem = strtol(br + 1, &end, 10);
+    if (*end != ']' || end[1] || elem > INT_MAX) return -1;
+    size_t len = (size_t)(br - name);
+    for (int i = 0; i < p->nu; i++)
+        if (strlen(p->u[i].name) == len && !strncmp(p->u[i].name, name, len))
+            return elem < (p->u[i].count ? p->u[i].count : 1) ? uni_loc(p, i, (int)elem) : -1;
     return -1;
 }
 // Named uniform blocks: an index is the block's place in the program's list (prog_t.blk), GL_INVALID_INDEX for a name it has not

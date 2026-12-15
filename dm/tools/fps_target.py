@@ -227,8 +227,60 @@ def find_hedgehog_engine(img, text_end, data_off, data_end):
     return ptr, field, f'Hedgehog Engine 2 frame clock at [{ptr:#x}]+{field:#x}'
 
 
+def find_mt_framework(img, text_end, data_off, data_end):
+    """MT Framework's sMain::move waits for base rate / cap elapsed ticks.
+    Only the cap is a target. Changing the base rate also changes game time."""
+    import nso_syms
+    instance = '_ZN5sMain10mpInstanceE'
+    move = '_ZN5sMain4moveEv'
+    if instance.encode() + b'\0' not in img or move.encode() + b'\0' not in img:
+        return None, None, ''
+    symbols = nso_syms.defined(img)
+    ptr, width = symbols.get(instance, (0, 0))
+    start, size = symbols.get(move, (0, 0))
+    if (width != 8 or ptr % 8 or not data_off <= ptr <= data_end - 8
+            or start % 4 or size % 4 or not size or start + size > text_end):
+        return None, None, ''
+
+    # Verify the elapsed-time path in the named method. The wait polls until
+    # s8 (elapsed) reaches s10 (base / cap), saving the step back to sMain.
+    code = struct.unpack_from(f'<{size // 4}I', img, start)
+    candidates = []
+    for i in range(2, len(code) - 8):
+        if code[i] != 0x1e21180a: continue                         # fdiv s10,s0,s1
+        load = code[i - 2]
+        if load & 0xffc003ff != 0xbd400261: continue               # ldr s1,[x19,#cap]
+        cap = (load >> 10 & 0xfff) * 4
+        base_load = 0xbd400260 | ((cap - 4) << 8)                 # ldr s0,[x19,#cap-4]
+        if cap < 12 or base_load not in code[:i - 2]: continue     # both fields follow the vtable pointer
+        if code[i + 4] != 0x1e283942: continue                     # fsub s2,s10,s8 (remaining wait)
+        step = code[i + 7]
+        if step & 0xffc003ff != 0xbd000268: continue               # str s8,[x19,#step]
+        if (step >> 10 & 0xfff) * 4 <= cap: continue
+        # The polling loop reloads the base into s1 and compares the same
+        # two values in reverse order before storing the updated step.
+        try:
+            check = code.index(0x1e2a2100, i + 8)                 # fcmp s8,s10
+            reload = code.index(base_load + 1, check + 1)
+            retry = code.index(0x1e282140, reload + 1)            # fcmp s10,s8
+        except ValueError:
+            continue
+        if retry + 3 >= len(code) or code[retry + 2] != step: continue
+        branch = code[retry + 3]
+        if branch & 0xff80001f != 0x5480000c: continue             # b.gt backwards
+        loop = retry + 3 + (branch >> 5 & 0x7ffff) - 0x80000
+        if not check < loop <= reload: continue
+        candidates.append(cap)
+    if not candidates: return None, None, ''
+    if len(candidates) != 1: return None, None, '[RED] multiple MT Framework frame caps'
+    field = candidates[0]
+    return ptr, field, f'MT Framework sMain frame cap at [{ptr:#x}]+{field:#x}'
+
+
 def find_float(img, text_end, data_off, data_end):
     ptr, field, why = find_re_engine(img, text_end, data_off)
+    if why: return ptr, field, why
+    ptr, field, why = find_mt_framework(img, text_end, data_off, data_end)
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
 
 

@@ -443,6 +443,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** the recognizer found both supplied Apollo Justice builds at different singleton addresses and declined the tested PRAGMATA and Resident Evil 4 builds. Synthetic checks cover mismatched accessor slots, mismatched step fields and repeated runtime writes that preserve the adjacent base rate.
 - **Found on:** [Apollo Justice: Ace Attorney Trilogy](../../dm/games/010020D01B890000/README.md#frame-rate).
 
+### MT Framework's elapsed-time frame cap
+
+- **Symptom:** an MT Framework game holds 30 fps with NVN present interval 1 and spare GPU time.
+- **Cause:** in elapsed-time mode, `sMain::move` measures time in ticks of the base rate. It waits until the elapsed ticks reach the base rate divided by a separate frame cap. Changing the base would change the clock used by game logic.
+- **Fix:** `fps_target.py` resolves `sMain::mpInstance` and `sMain::move` by their exported symbols. It checks the adjacent base and cap loads, division, remaining wait and polling loop, including the repeated base load and elapsed-step store. A unique match gives the existing float FPS control the denominator field. The host changes only that field when a target is selected.
+- **Binding:** engine. A module needs the symbols and the reviewed timing code. The profile chooses the rate after game speed is checked. An absent or ambiguous match gives the host no MT Framework field to write.
+- **Found on:** [Resident Evil 1.0.0](../../dm/games/010050F00BC1A000/README.md#frame-rate).
+
 ### Hedgehog Engine 2's frame clock and resolution budget
 
 - **Symptom:** Sonic Frontiers and Shadow Generations hold 30 fps while asking NVN for one refresh per present on a 60 Hz display.

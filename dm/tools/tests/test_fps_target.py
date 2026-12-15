@@ -263,6 +263,35 @@ class REEngineTest(unittest.TestCase):
                 self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
 
 
+class MTFrameworkTest(unittest.TestCase):
+    def clock(self, *, slot=GLOBAL, base=0x48, cap=0x4c, poll_base=None, step=0x78, branch=0x54ffff8c, copies=1):
+        store_step = 0xbd000268 | (step << 8)
+        code = [ldr_s(0, 19, base), ldr_s(1, 19, cap), ADRP(8, 0x1008, RO),
+                fdiv(10, 0, 1), ldr_s(1, 8, 0), fdiv(0, 1, 0), 0x1e201001,
+                0x1e283942, 0x1e220800, 0x1e212000, store_step, 0x1e2a2100,
+                ldr_s(1, 19, base if poll_base is None else poll_base),
+                0x1e282140, 0xf9002e69, store_step, branch, RET]
+        img = image(lambda _: code * copies)
+        syms = {'_ZN5sMain10mpInstanceE': (slot, 8), '_ZN5sMain4moveEv': (0x1000, 4 * len(code) * copies)}
+        names = b''.join(k.encode() + b'\0' for k in syms)
+        img[RO:RO + len(names)] = names
+        with patch('nso_syms.defined', return_value=syms):
+            return fps_target.find_float(bytes(img), TEXT, DATA, END)
+
+    def test_targets_only_the_denominator(self):
+        self.assertEqual(self.clock()[:2], (GLOBAL, 0x4c))
+        self.assertEqual(self.clock(slot=GLOBAL2, base=0x50, cap=0x54, step=0x80)[:2], (GLOBAL2, 0x54))
+
+    def test_rejects_invalid_slot_or_unverified_wait(self):
+        for kw in ({'slot': END}, {'slot': RO}, {'slot': GLOBAL + 4},
+                   {'base': 0x4c}, {'poll_base': 0x4c}, {'step': 0x4c},
+                   {'branch': 0x54ffffac}, {'branch': RET}):  # skips the base reload or never loops
+            self.assertIsNone(self.clock(**kw)[0], kw)
+        ptr, _, why = self.clock(copies=2)
+        self.assertIsNone(ptr)
+        self.assertIn('[RED]', why)
+
+
 class HedgehogEngineTest(unittest.TestCase):
     @staticmethod
     def reset(at, ptr=GLOBAL, field=FIELD):

@@ -32,6 +32,7 @@ sys_resource	0x0
 # ---- Graphics (as The Great Ace Attorney Chronicles, the other MT Framework title) ----
 tex_dirty_upload	on
 depth_mode	zero
+fps_target	60
 
 # ---- Shader split ----
 # 19,104 shaders in three SPKs (sc\NX_64\root, Title, Game; the only member of sa/NX_64/<name>.arc), 19,060 unique: shader_split.py mtspk_headed_shaders

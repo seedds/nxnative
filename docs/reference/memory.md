@@ -486,7 +486,7 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
 - **Symptom:** write to `0x268` right after the title screen (`main+0x5d6708`, a constructor whose `this` is `0x200`).
 - **Cause:** `operator new` (`main+0x5a55d4`) takes the thread's ring heap, a bump allocator whose cursor starts at its base. One ring heap kept base 0, as in 13 Sentinels: the engine cuts ring heaps out of a memory pool at 64 KB GPU alignment, and the host's pool storage from malloc is only 4 KB aligned. The first allocation returned 0, which `operator new`'s null check skipped, and the next returned `0x200`.
-- **Fix:** the profile key `alloc_big_align` aligns allocations of 64 KB or more to 64 KB ([dm/games/README.md](../../dm/games/README.md)); the game then plays from the title screen into its opening story scene.
+- **Fix:** `h_mem_SAAllocate` (`hle_os.c`) aligns `StandardAllocator::Allocate` requests of 64 KB or more to 64 KB (`Allocate(size, 0x10000)`) for every game, retiring the former `alloc_big_align` profile key; the game then plays from the title screen into its opening story scene.
 - **Found on:** [Unicorn Overlord](../../dm/games/010069401ADB8000/README.md) (SDK 16.2.4, Vanillaware's engine as in [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md); one boot).
 
 ## Mapping SVCs

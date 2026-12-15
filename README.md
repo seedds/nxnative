@@ -79,6 +79,7 @@ Community projects build on nxnative with tools to turn your games into apps for
 - [nxLaunch](https://github.com/LowRezBandit/nxlaunch) — Fullscreen TV-mode Mac launcher with controller navigation, themes, audio and haptics.
 - [Console](https://github.com/vTanco/nxnative-console) — Controller-driven Mac TV launcher with per-game settings, mods, cheats and player profiles.
 - [Native Tactics](https://github.com/nativetactics/native-tactics) — Mac builder and game library with one-click nxnative setup, Switch 1/2 filtering, save import/sync and achievements.
+- [Cartridge](https://github.com/Eriksrevenge1/cartridge) — Mac library and builder with a controller-driven full-screen mode, per-game settings, and iPhone and iPad installation.
 
 ## Requirements
 

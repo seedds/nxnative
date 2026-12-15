@@ -659,6 +659,33 @@ void main() {
         self.assertIn('float dm_bias_1(float x)', fixed)
         self.assertIn('dm_bias_1(dm_bias)', fixed)
 
+    def test_es100_matrix_and_selection_helpers(self):
+        src = b"""#version 100
+attribute vec2 pos;
+uniform mat4 m;
+highp mat4 transpose(highp mat4 x) { return x * 2.0; }
+vec2 select(vec2 a, vec2 b, bvec2 mask) { return mask.x ? a : b; }
+void main() { gl_Position = transpose(m) * vec4(select(pos, -pos, lessThan(pos, vec2(0.0))), 0.0, 1.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'vert', '0237' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_transpose', msl)
+            self.assertIn('dm_select', msl)
+
+    def test_es100_extension_lod(self):
+        src = b"""#version 100
+#extension GL_EXT_shader_texture_lod : enable
+precision highp float;
+uniform sampler2D tex;
+uniform samplerCube sky;
+void main() { gl_FragColor = texture2DLodEXT(tex, vec2(0.5), 1.0) + textureCubeLodEXT(sky, vec3(1.0), 2.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0238' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)

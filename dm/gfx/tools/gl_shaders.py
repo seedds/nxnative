@@ -170,7 +170,7 @@ def sources(roots):
 #   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
 #     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
 #     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
-OLD_TEX = [(r'\btexture2DLod\s*\(', 'textureLod('), (r'\btextureCubeLod\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
+OLD_TEX = [(r'\btexture(?:2D|Cube)Lod(?:EXT)?\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
            (r'\btexture2DProj\s*\(', 'textureProj('), (r'\btexture3DProj\s*\(', 'textureProj('),
            (r'\btexture2D\s*\(', 'texture('), (r'\btexture3D\s*\(', 'texture('), (r'\btextureCube\s*\(', 'texture(')]
 OLD_SHADOW = {'shadow2D': 'texture', 'shadow2DProj': 'textureProj', 'shadow2DLod': 'textureLod', 'shadow2DProjLod': 'textureProjLod'}
@@ -270,8 +270,8 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
-METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# SPIRV-Cross keeps a shader's own function name, making calls ambiguous with Metal functions and sampling option types.
+METAL_CLASH = ('select', 'bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
 # Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
 NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
 
@@ -540,6 +540,8 @@ def promote_legacy(t, stage, renamed=None, desktop=False):
     t = rename_identifier(t, 'sample', 'gm_sample', renamed)   # `sample` became a reserved word after ES 1.00 (GameMaker's sprite shaders use it as a variable)
     # `texture` became a built-in function after ES 1.00, and a name declared `texture` redefines it (Fate/hollow ataraxia REMASTERED: `uniform sampler2D texture;`); a call stays
     t = rename_identifier(t, 'texture', 'dm_texture', renamed, keep_calls=True)
+    # ES 1.00 can supply its own transpose overloads. ES 3.10 reserves the name for the built-in.
+    if not desktop: t = rename_user_functions(t, ('transpose',))
     return ('#version 450 core\n' if desktop else '#version 310 es\n') + t
 
 def lower_legacy_frag_color(t):

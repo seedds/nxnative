@@ -432,7 +432,7 @@ static inline int nvn_fgpu_between(const nvn_fgpu *g, const nvn_fstep *s) {
 #define FSTEP_RATIO_OFF 0x300     // u64: low word is elapsed seconds × 30 as f32, high word is elapsed whole vsyncs
 #define FSTEP_PHASE_OFF 0x308     // guest-owned accounting for its latched step
 #define FSTEP_LATCHED_OFF 0x30c   // guest copies the ratio once per simulation update for its other clocks
-#define FSTEP_VARIABLE_SIZE 0x33c // includes seven guest-owned phase words at +0x320 for independently updated ramps
+#define FSTEP_VARIABLE_SIZE 0x740 // includes BotW's seven ramp phases (+0x320..+0x33b) and eight 128-byte Havok deactivation slots (+0x340..+0x73f)
 static inline float nvn_fstep_target(const uint8_t *page) { uint32_t b = __atomic_load_n((const uint32_t *)page, __ATOMIC_RELAXED); float t; memcpy(&t, &b, sizeof t); return t; }
 static inline void nvn_fstep_target_put(uint8_t *page, float t) { uint32_t b; memcpy(&b, &t, sizeof b); __atomic_store_n((uint32_t *)page, b, __ATOMIC_RELAXED); }
 // A present and a simulation update can run on different threads. One aligned store/load

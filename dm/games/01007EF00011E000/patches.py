@@ -82,6 +82,10 @@ _clock_functions = {
     'platform': (0x354, '41a3fc2e00e7f7ec9da3108f614a6eb97ea4a2b21697c7f85bfe52b9696bfc5a'),
     'angle': (0x50, '1b057fb92a7806118294ce62cb1ff66964066c76e4be1c650f9fd97514edb152'),
     'menu': (0x1a0, '0e7c1bc32036d76e6deaac5abc292746e1129cb5bee79aab94a796a9a6c525d4'),
+    'world_st': (0x62c, '87a64860fd0baba7a1e3778152d563dc45b8ef8d9b88c030f58e4437d4db162d'),
+    'world_mt': (0x53c, '2a94092d3e2c7f60a1fb35841bc4ab9a85a4eaf0b47dd0b64cfdc718320eb9de'),
+    'body_free': (0xdf8, 'dacb8ec3c206f9fff24205c2f8df05c5a6c466f6ad25b684605178b6a056e5ab'),
+    'body_constr': (0x9bc, '0b253ef1d54bbd99631b6e69987465396496b75993634540e469811c6c16bf30'),
 }
 
 
@@ -177,7 +181,9 @@ def find_clock(fn):
     _clock_owner(module, 'target')
     if _clock_branch(module, reset + 0x54) != _clock_branch(module, update + 0x108):
         raise MatchError('BotW: ramp reset does not update the same VFR state')
-    peers = {label: _clock_owner(module, label) for label in ('fade', 'layout', 'sound', 'solver', 'arrow', 'platform', 'menu')}
+    peers = {label: _clock_owner(module, label) for label in (
+        'fade', 'layout', 'sound', 'solver', 'arrow', 'platform', 'menu',
+        'world_st', 'world_mt', 'body_free', 'body_constr')}
     integer = _clock_owner(module, 'integer', _clock_branch(module, ramp + 0x58))
     fade, layout, sound, menu = (peers[label] for label in ('fade', 'layout', 'sound', 'menu'))
     if not (_clock_branch(module, fade + 0x22c) == _clock_branch(module, layout + 0x88) == integer):
@@ -220,7 +226,15 @@ def find_clock(fn):
     angle = _clock_owner(module, 'angle', _clock_branch(module, peers['platform'] + 0x264))
     atan2 = plt_stubs(module.image, module.text_end, 'atan2f')
     if len(atan2) != 1: raise MatchError('BotW: expected one atan2f import for the moving-platform angle')
-    return ({'vfr': vfr - fn.start, 'atan2': atan2.pop() - fn.start},
+    powf = plt_stubs(module.image, module.text_end, 'powf')
+    if len(powf) != 1: raise MatchError('BotW: expected one powf import for Havok deactivation scaling')
+    powf_plt = powf.pop()
+    if _clock_branch(module, peers['solver'] + 0x9c) != powf_plt:
+        raise MatchError('BotW: Havok solver does not call the resolved powf import')
+    if (struct.unpack_from('<I', module.image, peers['body_free'] + 0xb8c + 0xc0)[0] != 0xf85883ad
+            or struct.unpack_from('<I', module.image, peers['body_constr'] + 0x74c + 0xc0)[0] != 0xf9401fed):
+        raise MatchError('BotW: Havok body integration solver-info load changed')
+    return ({'vfr': vfr - fn.start, 'atan2': atan2.pop() - fn.start, 'powf': powf_plt - fn.start},
             dict(peers, setter=contract['setter'], ramp=ramp, angle=angle, **controller))
 
 
@@ -393,14 +407,95 @@ def clock_step(ctx):
         emit(w)
     emit(B(here(), site + 4))   # back
     ctx.put(site, [B(site, start)], 'held-button counts step by the VFR ratio (menu repeat in game time at any frame step)')
+
+    # Havok island deactivation and slow-body velocity damping/zeroing run once per
+    # rendered frame calibrated for 30 fps. At 60 fps (whole-vsync or variable step),
+    # deactivation counters (hkpWorld +0x3ef, hkpMotion +0xd) halve the sleep window
+    # (0.8 s -> 0.4 s), while hkSolveConstraints applies per-step slow-body damping
+    # (hkpWorld +0x314 + i*0x20 + 8) twice as often and zeros velocities below the
+    # 30 fps cutoff (+0xc). Pace both counters to 30 Hz console steps via a per-world
+    # table in the state page (+0x340, 8 x 128-byte slots) and scale each class by
+    # powf(mult, r) and sleep * r from the live VFR ratio (<= 30 fps stays bit-exact).
+    # Shared helper: input x8 = hkpWorld *; output w9 = tick (0 or 1); preserves all
+    # other non-platform GPRs, q0..q31 and NZCV (x18 untouched per Darwin ABI).
+    # Assembled and verified with clang -target arm64-apple-macos.
+    havok_tick = here()
+    for w in (
+        0xd10b43ff, 0xa9007bfd, 0x910003fd, 0xa90107e0, 0xa9020fe2, 0xa90317e4, 0xa9041fe6, 0xa9052be8,
+        0xa90633eb, 0xa9073bed, 0xa90843ef, 0xa9094ff1, 0xa90a57f4, 0xa90b5ff6, 0xd53b420a, 0xa90c2bf8,
+        0xad0687e0, 0xad078fe2, 0xad0897e4, 0xad099fe6, 0xad0aa7e8, 0xad0bafea, 0xad0cb7ec, 0xad0dbfee,
+        0xad0ec7f0, 0xad0fcff2, 0xad10d7f4, 0xad11dff6, 0xad12e7f8, 0xad13effa, 0xad14f7fc, 0xad15fffe,
+        0xaa0803f4, 0xb4000ab4,
+        'adrp_state',
+        0x910d0273, 0x52800115, 0xc8dffe6a, 0xeb14015f, 0x540001c0, 0xb500012a, 0xc85ffe6a, 0xb500008a,
+        0xc80bfe74, 0x35ffffab, 0x14000008, 0xd5033f5f, 0xeb14015f, 0x540000a0, 0x91020273, 0x710006b5,
+        0x54fffe41, 0x14000042, 0x1e2e1008, 0x1e2e1009,
+        'adrp_vfr', 'ldr_vfr',
+        0xb40000ea, 0xbd403d40, 0x1e202008, 0x5400008d, 0x1e292000, 0x5400004c, 0x1e204008, 0xbd401660,
+        0x1e282800, 0x5297ceea, 0x72a7efea, 0x1e270141, 0x1e212000, 0x1a9fb7f6, 0x34000096, 0x1e293800,
+        0x2f00e402, 0x1e224800, 0xbd001660, 0x9100426a, 0x889ffd56, 0x910ac28b, 0xf940066c, 0xeb0b019f,
+        0x54000060, 0x9100226a, 0xc89ffd4b, 0xbd401a6a, 0x52800015, 0x910c7297, 0x91008278, 0xf94002ea,
+        0x1e202148, 0x54000080, 0xf9401b0b, 0xeb0b015f, 0x54000060, 0xf900030a, 0x14000003, 0x1e2a2100,
+        0x540001a0, 0x2d402f00, 0x1e292100, 0x54000100, 0x1e28096b, 0x1e292000, 0x540000a0, 0x1e202008,
+        0x5400006d, 0x1e204101,
+        'bl_powf',
+        0x2d002ee0, 0x2d062f00, 0x910082f7, 0x91002318, 0x110006b5, 0x71001abf, 0x54fffccb, 0xbd001a68,
+        0x2a1603e9, 0x14000002, 0x52800029, 0xad55fffe, 0xad54f7fc, 0xad53effa, 0xad52e7f8, 0xad51dff6,
+        0xad50d7f4, 0xad4fcff2, 0xad4ec7f0, 0xad4dbfee, 0xad4cb7ec, 0xad4bafea, 0xad4aa7e8, 0xad499fe6,
+        0xad4897e4, 0xad478fe2, 0xad4687e0, 0xa94c2bf8, 0xd51b420a, 0xa94b5ff6, 0xa94a57f4, 0xa9494ff1,
+        0xa94843ef, 0xa9473bed, 0xa94633eb, 0xa9452be8, 0xa9441fe6, 0xa94317e4, 0xa9420fe2, 0xa94107e0,
+        0xa9407bfd, 0x910b43ff, 0xd65f03c0,
+    ):
+        if w == 'adrp_state': emit(ADRP(19, here(), state))
+        elif w == 'adrp_vfr': emit(ADRP(10, here(), vfr))
+        elif w == 'ldr_vfr': emit(LDRX(10, 10, (vfr & 0xfff) // 8))
+        elif w == 'bl_powf': emit(BL(here(), ctx.base + ctx.found['powf']))
+        else: emit(w)
+    for owner, off, why in (
+        ('world_st', 0x238, 'Havok ST world step: pace deactivation counter at 30 Hz and scale slow-body classes'),
+        ('world_mt', 0x410, 'Havok MT world step: pace deactivation counter at 30 Hz and scale slow-body classes'),
+    ):
+        site = owners[owner] + off
+        words(site, 0x394fbd0a)
+        start = here()
+        emit(0xa9bf7bf0)                  # stp x16, x30, [sp, #-16]!
+        emit(BL(here(), havok_tick))      # w9 = tick (0 or 1)
+        emit(0xa8c17bf0)                  # ldp x16, x30, [sp], #16
+        emit(0x35000049)                  # cbnz w9, .+8
+        emit(B(here(), site + 0x54))      # tick == 0 -> skip world deactivation counter
+        emit(0x394fbd0a)                  # original ldrb w10, [x8, #0x3ef]
+        emit(B(here(), site + 4))
+        ctx.put(site, [B(site, start)], why)
+    for owner, off, orig_ldrb, load_x8, why in (
+        ('body_free', 0xb8c, 0x39403688, 0xf85883a8, 'Havok unconstrained body step: pace deactivation check to world 30 Hz tick'),
+        ('body_constr', 0x74c, 0x39403748, 0xf9401fe8, 'Havok constrained body step: pace deactivation check to world 30 Hz tick'),
+    ):
+        site = owners[owner] + off
+        words(site, orig_ldrb)
+        start = here()
+        for w in (
+            load_x8,                      # ldur/ldr x8, [x29/sp, #...] (hkpSolverInfo *) before sp changes
+            0xa9bf2fea,                   # stp x10, x11, [sp, #-16]!
+            0xb40001e8,                   # cbz x8, run_check (+15 insns)
+            'adrp_state',                 # adrp x9, state
+            0x910d0129, 0x5280010b,       # add x9, x9, #0x340; mov w11, #8
+            0xf940052a, 0xcb08014a, 0xb40000aa, 0x91020129, 0x5100056b, 0x35ffff6b, 0x14000005,
+            0xb940112a, 0x3500006a, 0xa8c12fea, 'b_skip',
+            0xa8c12fea, orig_ldrb, 'b_back',
+        ):
+            if w == 'adrp_state': emit(ADRP(9, here(), state))
+            elif w == 'b_skip': emit(B(here(), site + 0x204))
+            elif w == 'b_back': emit(B(here(), site + 4))
+            else: emit(w)
+        ctx.put(site, [B(site, start)], why)
     ctx.capabilities.add('FRAME_STEP_VARIABLE')
 
 
 MATCH_FRAME_STEP = {'main': [
     {'name': 'VFR frame step', 'size': _clock_functions['update'][0], 'fingerprints': [_clock_functions['update'][1]],
      'others': ('interval_floor', 'interval_gpu', 'setter', 'ramp', 'fade', 'layout', 'sound', 'solver', 'arrow',
-                'platform', 'angle', 'menu'),
-     'find': find_clock, 'stub': clock_step, 'reviewed': [{'vfr': 0x9764c0, 'atan2': 0x82b40}]},   # 1.9.0
+                'platform', 'angle', 'menu', 'world_st', 'world_mt', 'body_free', 'body_constr'),
+     'find': find_clock, 'stub': clock_step, 'reviewed': [{'vfr': 0x9764c0, 'atan2': 0x82b40, 'powf': 0x82b70}]},   # 1.9.0
 ]}
 
 
@@ -806,8 +901,8 @@ STUBS = {'cd57b23fa4bbad65803d9788c01821ee': render_step}
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
     {'what': 'native interval controller, whole-vsync and fractional frame step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': 'the native interval floor, ksys::VFR, and its UI, audio and physics consumers are game code. The host supplies elapsed time through the shared state page',
-     'checked': '1.9.0 matches all 18 timing edits, including with a different build ID. The 1.0.0 setter clamps at two vsyncs and its multiplier records have a different layout'},
+     'why': 'the native interval floor, ksys::VFR, its UI, audio and physics consumers, and Havok deactivation pacing belong to this game\'s 60 fps frame step (no other supported 30->60 fps title on the drive shares Havok 2014\'s hkpWorld). The host supplies elapsed time through the shared state page',
+     'checked': '1.9.0 matches all 22 timing edits, including with a different build ID. The 1.0.0 setter clamps at two vsyncs and its multiplier records have a different layout'},
     {'what': 'render scale, screen aspect, HUD and captures', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
      'why': "these stubs use the game's render passes, layout methods and vtables",
      'checked': '40 graphics sites in the 1.9.0 executable',

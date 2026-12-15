@@ -172,7 +172,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                                 succBlock.Predecessors.Add(currBlock);
                             }
 
-                            if (!IsUnconditionalAmpere(last) && !(jumpCall && last.Pred == RegisterConsts.PredicateTrueIndex && !last.PredInv))
+                            if (!IsUnconditionalBranch(ref lastOp) && !(jumpCall && last.Pred == RegisterConsts.PredicateTrueIndex && !last.PredInv))
                             {
                                 if (returnToDriver && (currBlock.EndAddress & 15) != 0)
                                 {

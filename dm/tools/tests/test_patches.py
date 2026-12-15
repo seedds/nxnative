@@ -2345,5 +2345,311 @@ class LunarControlBufferTest(unittest.TestCase):
                 locate_bad(mod_bad)
 
 
+def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), text_end=0x2000, img_size=0x6000):
+    """Build a minimal synthetic Module with MOD0, DT_JMPREL PLT imports, code, and rodata."""
+    import struct
+    img = bytearray(img_size)
+    # MOD0 at 0x10 pointing to DT_DYNAMIC at text_end + 0x100
+    dyn = text_end + 0x100
+    struct.pack_into('<I', img, 4, 0x10)
+    img[0x10:0x14] = b'MOD0'
+    struct.pack_into('<i', img, 0x14, dyn - 0x10)
+    strtab, symtab, jmprel, got_base = text_end + 0x200, text_end + 0x600, text_end + 0xa00, text_end + 0x1000
+    for off, words in code_writes:
+        struct.pack_into(f'<{len(words)}I', img, off, *words)
+    for off, data in ro_writes:
+        img[off:off + len(data)] = data
+    if imports:
+        dyn_entries = [(5, strtab), (6, symtab), (23, jmprel), (2, 24 * len(imports)), (20, 7), (0, 0)]
+        for i, (t, v) in enumerate(dyn_entries):
+            struct.pack_into('<qQ', img, dyn + i * 16, t, v)
+        s_pos = strtab + 1
+        for idx, (plt_pc, sym_name) in enumerate(imports, 1):
+            raw = sym_name.encode('ascii') + b'\0'
+            img[s_pos:s_pos + len(raw)] = raw
+            struct.pack_into('<I', img, symtab + idx * 24, s_pos - strtab)
+            s_pos += len(raw)
+            got = got_base + idx * 8
+            struct.pack_into('<QQq', img, jmprel + (idx - 1) * 24, got, (idx << 32) | 1026, 0)
+            imm = ((got & ~0xfff) - (plt_pc & ~0xfff)) >> 12
+            lo = (got & 0xfff) // 8
+            struct.pack_into('<4I', img, plt_pc,
+                             0x90000010 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5),
+                             0xf9400211 | (lo << 10),
+                             0x91000210 | ((lo * 8) << 10),
+                             0xd61f0220)
+    from nso_match import Image
+    mod = Image.__new__(Image)
+    mod.image, mod.text_end, mod.functions = bytes(img), text_end, dict(funcs)
+    mod.imports, mod.bodies, mod.fingerprints = None, {}, {}
+    return mod
+
+
+def _adrp_enc(reg, pc, tgt):
+    imm = ((tgt & ~0xfff) - (pc & ~0xfff)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | reg
+
+
+def _add_imm_enc(rd, rn, imm):
+    return 0x91000000 | ((imm & 0xfff) << 10) | (rn << 5) | rd
+
+
+def _branch_enc(op, pc, tgt):
+    return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+
+class Batch2StructuralLocatorTests(unittest.TestCase):
+    def test_peace_walker_render_thread_sync_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_peace_walker_render_thread_sync']
+        sig_plt, wait_plt, clr_plt = 0x100, 0x120, 0x140
+        sig_thk, wait_thk, clr_thk = 0x160, 0x164, 0x168
+        sig_w, clr_w, wait_w = 0x200, 0x210, 0x220
+        kick_fn, wait_fn, render_fn = 0x400, 0x600, 0x700
+        do_r, kick_o, done_o, slot_b = 0x460, 0x480, 0x490, 0x190
+
+        def build(bad_done=False):
+            d_o = done_o + 4 if bad_done else done_o
+            cw = [
+                (sig_thk, [_branch_enc(0x14000000, sig_thk, sig_plt)]),
+                (wait_thk, [_branch_enc(0x14000000, wait_thk, wait_plt)]),
+                (clr_thk, [_branch_enc(0x14000000, clr_thk, clr_plt)]),
+                (sig_w, [0xf9400000, _branch_enc(0x14000000, sig_w + 4, sig_thk)]),
+                (clr_w, [0xf9400000, _branch_enc(0x14000000, clr_w + 4, clr_thk)]),
+                (wait_w, [0xf9400000, _branch_enc(0x94000000, wait_w + 4, wait_thk), 0x52800020, 0xd65f03c0]),
+                (wait_fn, [0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0x52800909, 0x9ba90114]),
+                (wait_fn + 0x48, [_add_imm_enc(19, 19, d_o), 0x2a1f03e1, 0xaa1303e0,
+                                  _branch_enc(0x94000000, wait_fn + 0x54, wait_w),
+                                  0xaa1303e0, 0xa9414ff4, 0xa8c27bfd, _branch_enc(0x14000000, wait_fn + 0x64, clr_w)]),
+                (render_fn + 0x10, [_add_imm_enc(20, 0, kick_o),
+                                    _branch_enc(0x94000000, render_fn + 0x14, wait_w),
+                                    _branch_enc(0x94000000, render_fn + 0x18, clr_w),
+                                    _add_imm_enc(21, 19, d_o),
+                                    _branch_enc(0x94000000, render_fn + 0x20, sig_w),
+                                    0x39400268 | (do_r << 10), 0x7100011f]),
+                (kick_fn, [0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd, 0xaa0003f3,
+                           0x39000001 | (do_r << 10), _add_imm_enc(0, 0, kick_o),
+                           _branch_enc(0x94000000, kick_fn + 0x20, sig_w),
+                           0xb9400268 | ((do_r - 8) << 10), 0xaa1303e0, 0x92400114,
+                           _add_imm_enc(23, 19, slot_b)]),
+                (kick_fn + 0x180, [0xa9434ff4, 0xa94257f6, 0xa9415ff8, 0xa8c47bfd, 0x14000001]),
+            ]
+            funcs = {sig_thk: sig_thk + 4, wait_thk: wait_thk + 4, clr_thk: clr_thk + 4,
+                     sig_w: sig_w + 8, clr_w: clr_w + 8, wait_w: wait_w + 0x10,
+                     wait_fn: wait_fn + 0x68, render_fn: render_fn + 0xa0, kick_fn: kick_fn + 0x194}
+            imps = [(sig_plt, '_ZN2nn2os11SignalEventEPNS0_9EventTypeE'),
+                    (wait_plt, '_ZN2nn2os9WaitEventEPNS0_9EventTypeE'),
+                    (clr_plt, '_ZN2nn2os10ClearEventEPNS0_9EventTypeE')]
+            return _synth_module(funcs=funcs, code_writes=cw, imports=imps)
+
+        base, fnd, oth = locate(build())
+        self.assertEqual((base, fnd), (kick_fn, {'do_render_off': do_r, 'done_off': done_o, 'x23_kick_off': 0x2f0,
+                                                 'end_off': 0x180, 'wait_epilogue_off': 0x58}))
+        self.assertEqual(oth['wait_render'], wait_fn)
+        with self.assertRaises(MatchError):
+            locate(build(bad_done=True))
+
+    def test_saber_visibility_barrier_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_saber_visibility_barrier']
+        vis, direct, indirect, bar1, bar2 = 0x200, 0x900, 0x980, 0xa00, 0xc00
+
+        def build(extra_bar_got=False):
+            clear = vis + 0x200
+            cw = [
+                (clear - 12, [0x321f07e0, 0x2a1803e1, 0x320003e2, _branch_enc(0x94000000, clear, direct)]),
+                (clear + 0x40, [0x2a1f03e0, 0x2a1803e1, 0x2a1503e2]),
+                (clear + 0x98, [0xf9455a81, 0x321f03e0, _branch_enc(0x94000000, clear + 0xa0, indirect),
+                                0x320007e0, 0x2a1803e1, 0x320003e2, 0xd503201f, 0xf9400320 | ((0xa10 // 8) << 10)]),
+                (bar1 + 0x50, [0xf954f268, _adrp_enc(9, bar1 + 0x54, 0x3000), 0x321d03e1,
+                               0xf9400129 | ((0x40 // 8) << 10), 0x91028100, 0xd63f0120]),
+            ]
+            if extra_bar_got:
+                cw.append((bar2 + 0x10, [0xf954f268, _adrp_enc(9, bar2 + 0x14, 0x3000), 0x321d03e1,
+                                         0xf9400129 | ((0x80 // 8) << 10), 0x91028100, 0xd63f0120]))
+            funcs = {vis: vis + 0x320, direct: direct + 0x40, indirect: indirect + 0x40,
+                     bar1: bar1 + 0x80, bar2: bar2 + 0x40}
+            return _synth_module(funcs=funcs, code_writes=cw)
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (vis, {'clear_off': 0x200, 'pass0_off': 0x240, 'test_off': 0x2a0,
+                                              'renderer_off': 0xa10, 'barrier_off': 0x50}))
+        self.assertEqual(oth, {'direct': direct, 'indirect': indirect, 'barrier': bar1})
+        with self.assertRaises(MatchError):
+            locate(build(extra_bar_got=True))
+
+    def test_ssbu_nu_allocator_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/01006A800016E000/patches.py'))
+        locate = m['_locate_nu_allocator_region']
+        aar_plt, amp_plt = 0x100, 0x120
+        init, f2, f3, f4 = 0x300, 0x500, 0x600, 0x700
+
+        def build(reg_mismatch=False, missing_companion=False):
+            r_top_hi = 13 if reg_mismatch else 9
+            cw = [
+                (init + 0x10, [0xb26113e1, _branch_enc(0x94000000, init + 0x14, aar_plt),
+                               0xb27c7fe9, 0xd2afe40c, 0xf2afe400 | r_top_hi, 0xf2c001ec,
+                               0xb26113e9, _branch_enc(0x94000000, init + 0x2c, amp_plt),
+                               0x528fe401, 0x72a001e1]),
+                (f2 + 0x10, [0xb26113e9, _branch_enc(0x94000000, f2 + 0x14, amp_plt)]),
+                (f3 + 0x10, [0xb26113e8, _branch_enc(0x94000000, f3 + 0x14, amp_plt)]),
+            ]
+            funcs = {init: init + 0x60, f2: f2 + 0x40, f3: f3 + 0x40}
+            if not missing_companion:
+                cw.append((f4 + 0x10, [0xb26113ea, _branch_enc(0x94000000, f4 + 0x14, amp_plt)]))
+                funcs[f4] = f4 + 0x40
+            imps = [(aar_plt, '_ZN2nn2os21AllocateAddressRegionEPmm'),
+                    (amp_plt, '_ZN2nn2os19AllocateMemoryPagesEmm')]
+            return _synth_module(funcs=funcs, code_writes=cw, imports=imps)
+
+        entries = locate(build())
+        self.assertEqual([s for s, _ in entries], [init, f2, f3, f4])
+        self.assertEqual(sum(len(cs) for _, cs in entries), 11)
+        for kw in ({'reg_mismatch': True}, {'missing_companion': True}):
+            with self.assertRaises(MatchError):
+                locate(build(**kw))
+
+    def test_storm_connections_locator(self):
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100D2D0190A4000/patches.py'))
+        locate = m['_locate_storm_connections_60fps']
+        enter, su, startup, wrap, setter, logo = 0x200, 0x280, 0x400, 0x500, 0x540, 0x600
+
+        def build(dup_logo=False):
+            cw = [
+                (enter, [0xf81e0ffe, _adrp_enc(1, enter + 4, 0x2400), _add_imm_enc(1, 1, 0x400)]),
+                (su + 0x14, [_branch_enc(0x94000000, su + 0x14, 0x100), 0x910003e0,
+                             _branch_enc(0x94000000, su + 0x1c, 0x100),
+                             0xa9454ff4, 0xf94023fe, 0x910183ff, 0xd65f03c0]),
+                (startup + 0x14, [0x52800020, 0xaa0103f4, _adrp_enc(1, startup + 0x1c, 0x2480),
+                                  _add_imm_enc(1, 1, 0x480), _adrp_enc(23, startup + 0x24, 0x3000),
+                                  0xb9400e81, _branch_enc(0x94000000, startup + 0x2c, wrap)]),
+                (wrap, [0x12001c21, _branch_enc(0x14000000, wrap + 4, setter)]),
+                (setter, [0x7100f03f, 0x39280801, 0xd65f03c0]),
+                (logo + 0x10, [0x3d680941, 0x7e21d821, 0x1e211800, 0x1e38000a]),
+                (logo + 0x2c, [0x6b09015f]),
+                (logo + 0x60, [0x6b09011f]),
+            ]
+            if dup_logo:
+                cw.append((logo + 0x80, [0x3d680941, 0x7e21d821, 0x1e211800, 0x1e38000a]))
+            ro = [(0x2400, b'ccSceneBattleStageSelect.cpp\0'), (0x2480, b'ccFramework.cpp\0'),
+                  (0x2800, struct.pack('<4Q', enter, 0, 0, su))]
+            funcs = {enter: enter + 0x20, su: su + 0x40, startup: startup + 0x60,
+                     wrap: wrap + 8, setter: setter + 0x10, logo: logo + 0xc0}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro)
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (enter, {'startup_fps_off': 0x28, 'app_off': 0x24,
+                                                'logo_clock': 0x1c, 'transition_off': 0x18}))
+        self.assertEqual(oth, {'startup': startup, 'boot logo': logo, 'stage update': su, 'rate setter': setter})
+        with self.assertRaises(MatchError):
+            locate(build(dup_logo=True))
+
+    def test_romance_xiv_locator(self):
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100ED7012DB2000/patches.py'))
+        locate = m['_locate_romance_xiv_60fps']
+        boost_plt, startup, disp, clk, cur = 0x100, 0x200, 0x400, 0x600, 0x700
+
+        def build(bad_clk=False):
+            lit_1_30 = struct.pack('<f', 1.0 / 60.0 if bad_clk else 1.0 / 30.0)
+            lit_55k = struct.pack('<f', 55000.0)
+            cw = [
+                (startup + 8, [_branch_enc(0x94000000, startup + 8, boost_plt), 0xb900091f]),
+                (disp + 0x20, [0xd28000a9, 0xd280f008, 0xf2c00049, 0xf2c08708]),
+                (clk, [_adrp_enc(8, clk, 0x2400), 0xbd40a000, 0xbd400101 | ((0x400 // 4) << 10),
+                       0x1e212800, 0xbd00a000, 0xd65f03c0]),
+                (cur + 0x10, [0x1e20182a, 0xfd404a60, _adrp_enc(8, cur + 0x18, 0x2400),
+                              0xbd400101 | ((0x404 // 4) << 10)]),
+            ]
+            ro = [(0x2400, lit_1_30 + lit_55k)]
+            funcs = {startup: startup + 0x30, disp: disp + 0x40, clk: clk + 0x18, cur: cur + 0x30}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro,
+                                 imports=[(boost_plt, '_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE')])
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (startup, {'mode_off': 0xc, 'interval_off': 0x28, 'cursor_off': 0x18}))
+        self.assertEqual(oth, {'display setup': disp, 'fixed-step clock': clk, 'map cursor': cur})
+        with self.assertRaises(MatchError):
+            locate(build(bad_clk=True))
+
+    def test_strikers_60hz_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100801011C3E000/patches.py'))
+        locate = m['_locate_strikers_60hz']
+        ss_plt, ktgl = 0x100, 0xd00
+        g_half, g_rate, g_step, g_float = 0x2100, 0x2200, 0x2204, 0x2300
+
+        def writer_seq(pc, reg=9):
+            return [
+                _adrp_enc(8, pc, g_half), 0x320003e0 | reg, 0x39000100 | ((g_half & 0xfff) << 10) | reg,
+                _adrp_enc(8, pc + 12, g_rate), 0x321f0fe0 | reg, 0xb9000100 | (((g_rate & 0xfff) // 4) << 10) | reg,
+                0x321f03e0 | reg, 0xb9000100 | (((g_step & 0xfff) // 4) << 10) | reg,
+                _adrp_enc(8, pc + 32, g_float), 0x52a83e00 | reg, 0xb9000100 | (((g_float & 0xfff) // 4) << 10) | reg,
+            ]
+
+        def build(missing_ktgl=False):
+            cw = [(ss_plt - ss_plt + 0x200, [_branch_enc(0x94000000, 0x200, ss_plt)] + writer_seq(0x204, 10))]
+            funcs = {0x200: 0x260}
+            for i in range(5):
+                fn = 0x300 + i * 0x100
+                cw.append((fn, writer_seq(fn, 9 + (i % 3))))
+                funcs[fn] = fn + 0x50
+            if not missing_ktgl:
+                cw.append((ktgl, [0xd28000a8, 0xf2c00048, 0xb26003e8]))
+                funcs[ktgl] = ktgl + 0x20
+            return _synth_module(funcs=funcs, code_writes=cw,
+                                 imports=[(ss_plt, '_ZN2nn2oe16EnableScreenShotEv')])
+
+        entries = locate(build())
+        self.assertEqual(len(entries), 7)
+        self.assertEqual(sum(len(cs) for _, cs in entries), 25)
+        with self.assertRaises(MatchError):
+            locate(build(missing_ktgl=True))
+
+    def test_vc4_fenrir_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/01005C600AC68000/patches.py'))
+        locate = m['_locate_fenrir_frame_step']
+        main_fn, set_int, set_step, store_fn = 0x200, 0x400, 0x500, 0x600
+        g_mult, g_base, g_scaled = 0x2100, 0x2108, 0x2200
+
+        def ldr_got(pc_a, pc_l, rt, got):
+            return [_adrp_enc(rt, pc_a, got), 0xf9400000 | (((got & 0xfff) // 8) << 10) | (rt << 5) | rt]
+
+        def build(missing_main=False):
+            cw = [
+                (store_fn + 0x18, [_adrp_enc(8, store_fn + 0x18, 0x2400), 0xd503201f,
+                                   _add_imm_enc(8, 8, 0x400), 0xb9003513, 0xbd003900]),
+                (set_int + 0x10, [_branch_enc(0x94000000, set_int + 0x10, store_fn), 0x1e230260]),
+                (set_int + 0x18, [ldr_got(set_int + 0x18, set_int + 0x1c, 8, g_mult)[0],
+                                  ldr_got(set_int + 0x18, set_int + 0x1c, 8, g_mult)[1],
+                                  ldr_got(set_int + 0x20, set_int + 0x24, 9, g_base)[0],
+                                  ldr_got(set_int + 0x20, set_int + 0x24, 9, g_base)[1]]),
+                (set_int + 0x2c, ldr_got(set_int + 0x2c, set_int + 0x30, 8, g_scaled)),
+                (set_step, [_adrp_enc(8, set_step, g_base), _adrp_enc(9, set_step + 4, g_mult),
+                            0xf9400000 | (((g_base & 0xfff) // 8) << 10) | (8 << 5) | 8,
+                            0xf9400000 | (((g_mult & 0xfff) // 8) << 10) | (9 << 5) | 9]),
+                (set_step + 0x18, ldr_got(set_step + 0x18, set_step + 0x1c, 8, g_scaled) + [0x1e200820, 0xbd000100]),
+            ]
+            if not missing_main:
+                cw.append((main_fn + 0x20, [0x7100029f, 0x1a9f1682]))
+                cw.append((main_fn + 0x60, [0xd65f03c0]))
+            funcs = {main_fn: main_fn + 0x64, set_int: set_int + 0x50,
+                     set_step: set_step + 0x2c, store_fn: store_fn + 0x34}
+            return _synth_module(funcs=funcs, code_writes=cw)
+
+        base, fnd, oth = locate(build())
+        self.assertEqual((base, fnd), (main_fn, {'end_off': 0x60}))
+        self.assertEqual(oth, {'interval setter': set_int, 'step setter': set_step, 'interval storage': store_fn})
+        with self.assertRaises(MatchError):
+            locate(build(missing_main=True))
+
+
 if __name__ == '__main__':
     unittest.main()

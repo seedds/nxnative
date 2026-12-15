@@ -62,19 +62,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 81 `fingerprint` / `fingerprint + find` groups (32 already carrying multiple variants), and 42 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 50 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
 | `fingerprint + find` | 13 | 1 | VFR frame step | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) |
-| `fingerprint` | 5 | 2 | Storm Connections native 60 fps, logo clock and stage selection | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](../../dm/games/0100D2D0190A4000/README.md) |
-| `fingerprint` | 4 | 2 | Romance XIV 60 fps startup | [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](../../dm/games/0100ED7012DB2000/README.md) |
-| `fingerprint` | 7 | 1 | 60 Hz gameplay timing and presentation | [Persona 5 Strikers](../../dm/games/0100801011C3E000/README.md) |
 | `fingerprint` | 7 | 1 | Unity renderer cleanup after culling | [engine_patches.py](../../dm/tools/engine_patches.py) |
-| `fingerprint` | 6 | 1 | render-thread synchronization | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](../../dm/games/010099801C4FA001/README.md), [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](../../dm/games/0100C6F01C4F8001/README.md) |
-| `fingerprint` | 4 | 1 | engine region 62 GB → 4 GB (11 instructions in four functions) | [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) |
-| `fingerprint` | 4 | 1 | Fenrir frame step through the game timing setters | [Valkyria Chronicles 4](../../dm/games/01005C600AC68000/README.md) |
-| `fingerprint` | 4 | 1 | Saber visibility barrier | [engine_patches.py](../../dm/tools/engine_patches.py) |
 
 ## Summary
 
@@ -113,11 +106,11 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
-| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `fingerprint` (6 fns) |
-| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `fingerprint` (6 fns) |
+| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (2 variants) |
+| [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (2 variants) |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
-| [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `fingerprint` (5 fns, 2 variants) |
+| [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `structural` |
 | [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
@@ -126,7 +119,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `game` → `engine` | `structural` |
 | [Paper Mario: The Origami King](#paper-mario-the-origami-king) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
 | [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 0 | 0 | 1 | 1 | 0 | `game` | `structural` |
-| [Persona 5 Strikers](#persona-5-strikers) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (7 fns) |
+| [Persona 5 Strikers](#persona-5-strikers) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
@@ -137,7 +130,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
-| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](#romance-of-the-three-kingdoms-xiv-diplomacy-and-strategy-expansion-pack) | 0 | 0 | 4 | 0 | 0 | `game` | `fingerprint` (4 fns, 2 variants) |
+| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](#romance-of-the-three-kingdoms-xiv-diplomacy-and-strategy-expansion-pack) | 0 | 0 | 4 | 0 | 0 | `game` | `structural` |
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` | `structural` |
 | [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
 | [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
@@ -149,7 +142,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
 | [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
-| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (4 fns) |
+| [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
@@ -167,7 +160,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` |
 | [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
-| [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (4 fns) |
+| [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
 | [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
@@ -584,21 +577,21 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](../../dm/games/010099801C4FA001/README.md), `010099801C4FA001`, [patches.py](../../dm/games/010099801C4FA001/patches.py).
 
-- **`game`**, race, at goal, checked: 1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates
+- **`game`**, race, at goal, checked: 1.0.0 (main 328c9fe5…) and 1.3.0 (v131072, main bca1a793…): complete kick_render/wait_render/RenderThread structural verification, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs
 - **`game`**, frame rate, at goal, checked: base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs: Peace Walker native 60 Hz timing. Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.
 
 - **function-matched** (`main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
-- **function-matched stub** (`main` of builds without STUBS): render-thread synchronization: a function of 0x1a4 bytes, `+0x18`, `+0x190` in it
+- **anchored stub** (`main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
 
 ### METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)
 
 [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](../../dm/games/0100C6F01C4F8001/README.md), `0100C6F01C4F8001`, [patches.py](../../dm/games/0100C6F01C4F8001/patches.py).
 
-- **`game`**, race, at goal, checked: 1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates
+- **`game`**, race, at goal, checked: 1.0.0 (main 328c9fe5…) and 1.3.0 (v131072, main bca1a793…): complete kick_render/wait_render/RenderThread structural verification, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs
 - **`game`**, frame rate, at goal, checked: base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs: Peace Walker native 60 Hz timing. Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.
 
 - **function-matched** (`main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
-- **function-matched stub** (`main` of builds without STUBS): render-thread synchronization: a function of 0x1a4 bytes, `+0x18`, `+0x190` in it
+- **anchored stub** (`main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
 
 ### Minecraft Dungeons II
 
@@ -622,10 +615,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](../../dm/games/0100D2D0190A4000/README.md), `0100D2D0190A4000`, [patches.py](../../dm/games/0100D2D0190A4000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: startup setter, logo clock and stage selection lifecycle disassembled on 1.0.0 and 1.7.1: Storm Connections native 60 fps, logo clock and stage selection. The title selects its own rate and owns its logo clock and stage selector. The host already honors the one-refresh present interval.
+- **`game`**, frame rate, at goal, checked: 1.0.0 (main efff6bc1…) and 1.7.1 (main 1db3976b…) structural match and full rewrite parity verified offline: Storm Connections native 60 fps, logo clock and stage selection. The title selects its own rate and owns its logo clock and stage selector; structurally located across updates. The host already honors the one-refresh present interval.
 
-- **function-matched stub** (`main` of builds without STUBS): Storm Connections native 60 fps, logo clock and stage selection: a function of 0x84 bytes, `+0x0` in it
-- **function-matched stub** (`main` of builds without STUBS): Storm Connections native 60 fps, logo clock and stage selection: a function of 0x88 bytes, `+0x0` in it
+- **anchored stub** (`main` of builds without STUBS): Storm Connections native 60 fps, logo clock and stage selection: ccSceneBattleStageSelect.cpp enter, ccFramework.cpp rate setter, and boot logo half-tick clock, on the reviewed builds `+0x0` in it (startup: `+0x108`; boot logo: `+0x144`, `+0x154`, `+0x188`; stage update: `+0xd8`); `+0x0` in it (startup: `+0x108`; boot logo: `+0x164`, `+0x174`, `+0x1a8`; stage update: `+0x120`)
 
 ### NBA 2K26
 
@@ -723,9 +715,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Persona 5 Strikers](../../dm/games/0100801011C3E000/README.md), `0100801011C3E000`, [patches.py](../../dm/games/0100801011C3E000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: 1.0.0 main: all seven functions, original instructions, and the native 60 Hz mode on Mac: 60 Hz gameplay timing and presentation. Strikers sets its own integer and float update rates, counter step and half-rate mode at startup and on scene changes. Changing the host or KTGL interval alone leaves those writers at 30 Hz.
+- **`game`**, frame rate, at goal, checked: 1.0.0 main (c4df04f6…): all 7 functions and 24 cuts verified byte-identical to the prior fingerprint cuts: 60 Hz gameplay timing and presentation. Strikers sets its own integer and float update rates, counter step and half-rate mode at startup and on scene changes, structurally located from nn::oe::EnableScreenShotEv and the KTGL swap init. Changing the host or KTGL interval alone leaves those writers at 30 Hz.
 
-- **function-matched** (`main` of builds without CUTS): 60 Hz gameplay timing and presentation: 7 functions, 24 cuts
+- **anchored cut** (`main` of builds without CUTS): 60 Hz gameplay timing and presentation: its image-anchored locator
 
 ### Pikmin 4
 
@@ -816,10 +808,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](../../dm/games/0100ED7012DB2000/README.md), `0100ED7012DB2000`, [patches.py](../../dm/games/0100ED7012DB2000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: base and 1.0.10 startup, display setup, clock and map cursor traced by disassembly. Romance VIII Remake 1.1.3 has no matching startup: Romance XIV 60 fps startup. The title sets its own timing mode and KTGL present interval and advances the clock and map cursor by fixed steps
+- **`game`**, frame rate, at goal, checked: 1.0.0 (main 65f167fe…) and 1.0.10 (main 1a971cc4…) structural match and full rewrite parity verified offline. Romance VIII Remake 1.1.3 has no matching startup: Romance XIV 60 fps startup. The title sets its own timing mode and KTGL present interval and advances the clock and map cursor by fixed steps; structurally located across updates
 
-- **function-matched stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: a function of 0x2dbc bytes, `+0x2d98` in it
-- **function-matched stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: a function of 0x2fc4 bytes, `+0x2fa0` in it
+- **anchored stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: nn::oe::SetCpuBoostMode startup, KTGL display setup, 1/30 s clock leaf, and 55000.0f cursor divisor, on the reviewed builds `+0x2d98` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`); `+0x2fa0` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`)
 
 ### Romancing SaGa 3
 
@@ -918,21 +909,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md), `01006A800016E000`, [patches.py](../../dm/games/01006A800016E000/patches.py).
 
-- **`game`**, address space, at goal, checked: MATCH_CUTS enrolled on its builds: engine region 62 GB → 4 GB (11 cuts in four functions). Function-matched for builds of the same code (MATCH_CUTS); the region and its node pool are the nu:: engine's own
+- **`game`**, address space, at goal, checked: 1.0.0 (main fd471eb4…) and 13.0.5 (main 21450c64…) verified offline with full rewrite parity on 13.0.5: engine region 62 GB → 4 GB (11 instructions in four functions). Structurally located across updates from nn::os::AllocateAddressRegion / AllocateMemoryPages callers; the region and its node pool are the nu:: engine's own
 
-- **13.0.5 `main`** `21450c64…` ([patches.py:10](../../dm/games/01006A800016E000/patches.py#L10))
-  - cut `+0x37c9a5c`: AllocateAddressRegion size mov x1,#0xf80000000 → mov x1,#0x100000000 (62 GB → 4 GB)
-  - cut `+0x37c9a6c`: node pool top check, low part mov x9,#0xffffffff0 → mov x9,#0xfff0
-  - cut `+0x37c9a70`: node pool start mov x11,#0x7f200000 → mov x11,#0xff200000
-  - cut `+0x37c9a74`: node pool top check movk x9,#0x7f20,lsl #16 → movk x9,#0xff20,lsl #16 (0xff20fff0)
-  - cut `+0x37c9a78`: node pool start movk x11,#0xf,lsl #32 → movk x11,#0,lsl #32 (0xff200000 = 4 GB − 14 MB)
-  - cut `+0x37c9a9c`: node pool bound: region end mov x9,#0xf80000000 → mov x9,#0x100000000
-  - cut `+0x37c9b98`: first free range in 64 KB units mov w1,#0x7f20 → mov w1,#0xff20
-  - cut `+0x37c9b9c`: first free range movk w1,#0xf,lsl #16 → movk w1,#0,lsl #16 (0xff20 units = 4 GB − 14 MB)
-  - cut `+0x37c9c50`: node pool bound: region end mov x9,#0xf80000000 → mov x9,#0x100000000
-  - cut `+0x37ca3cc`: node pool bound: region end mov x8,#0xf80000000 → mov x8,#0x100000000
-  - cut `+0x37caf68`: node pool bound: region end mov x9,#0xf80000000 → mov x9,#0x100000000
-- **function-matched** (`main` of builds without CUTS): engine region 62 GB → 4 GB (11 instructions in four functions): 4 functions, 11 cuts
+- **anchored cut** (`main` of builds without CUTS): engine region 62 GB → 4 GB (11 instructions in four functions): its image-anchored locator
 
 ### Taiko Risshiden V DX
 
@@ -1135,9 +1114,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Valkyria Chronicles 4](../../dm/games/01005C600AC68000/README.md), `01005C600AC68000`, [patches.py](../../dm/games/01005C600AC68000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: all four functions match uniquely in Western 1.0.0, and a changed build ID produces the same rewrite: Fenrir frame step through the game timing setters. The game's frame routine and timing setters must agree on the simulation step. Function matches find those routines and the code gives the data addresses
+- **`game`**, frame rate, at goal, checked: Western 1.0.0 (main 3758602a…): structural match and full rewrite parity verified offline: Fenrir frame step through the game timing setters. The game's frame routine and timing setters must agree on the simulation step. Structural matching finds those routines and their code gives the data addresses
 
-- **function-matched frame step** (`main` of builds without FRAME_STEP): Fenrir frame step through the game timing setters: a function of 0x15c bytes, `+0x158` in it; interval setter, a function of 0x60 bytes,  in it; step setter, a function of 0x2c bytes,  in it; interval storage, a function of 0x34 bytes,  in it
+- **anchored frame step** (`main` of builds without FRAME_STEP): Fenrir frame step through the game timing setters: Fenrir interval storage, timing setters, and main present loop, its sites checked in each build's code; on the reviewed builds `+0x158` in it
 
 ### Wargroove
 
@@ -1234,7 +1213,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
 | Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |
-| Saber visibility barrier | `fingerprint` | yes | trampoline stub | 4 | 1 | `fde`, `trampoline` |
+| Saber visibility barrier | `structural` | no | trampoline stub | 4 | 1 | `no_fde`, `trampoline` |
 | id Tech adaptive gameplay present interval | `fingerprint + find` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |
 | id Tech immediate adaptive tick scale | `fingerprint + find` | yes | in-place stub | 1 | 1 | `fde`, `in_place` |
 | gsys ModelResource command pool request rounded to backing pool size | `fingerprint` | yes | trampoline stub | 3 | 1 | `fde`, `trampoline` |

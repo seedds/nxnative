@@ -325,6 +325,163 @@ lunar_control_buffer_cursor_binding = [{
 #   and skip the premature SignalEvent(+0x470) at +0x1c..+0x20.
 # - kick_render (+0x190, after set_resolve and the cbz bypass): signal +0x470 through callee-saved x23 (mgr + 0x180, so [x23, #0x2f0] == mgr + 0x470)
 #   so RenderThread only wakes after set_resolve has published [renderer + 0x1210..0x1224].
+def _locate_peace_walker_render_thread_sync(module):
+    """Locate Peace Walker's render-thread handshake structurally without whole-function hashes."""
+    img, text_end = module.image, module.text_end
+    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+
+    def resolve_thunk(sym):
+        hits = []
+        for off in range(0, text_end, 4):
+            w = words[off // 4]
+            if (w & 0xfc000000) == 0x14000000:
+                tgt = off + _signed26(w) * 4
+                if module._plt_import(tgt) == sym:
+                    hits.append(off)
+        return hits
+
+    def _signed26(w):
+        v = w & 0x3ffffff
+        return v - (1 << 26) if v & (1 << 25) else v
+
+    def branch_target(off):
+        w = words[off // 4]
+        if (w & 0x7c000000) == 0x14000000:
+            return off + _signed26(w) * 4
+        return None
+
+    sig_thunks = resolve_thunk('_ZN2nn2os11SignalEventEPNS0_9EventTypeE')
+    wait_thunks = resolve_thunk('_ZN2nn2os9WaitEventEPNS0_9EventTypeE')
+    clr_thunks = resolve_thunk('_ZN2nn2os10ClearEventEPNS0_9EventTypeE')
+    if len(clr_thunks) != 1 or not sig_thunks or not wait_thunks:
+        raise MatchError('missing unique nn::os event thunks for Peace Walker handshake')
+    clr_thunk = clr_thunks[0]
+
+    # Locate the unique `ldr x0, [x0]; b nn::os::ClearEvent` wrapper.
+    clr_wraps = [
+        s for s, e in module.functions.items()
+        if e - s == 8 and words[s // 4] == 0xf9400000
+        and (words[(s + 4) // 4] & 0xfc000000) == 0x14000000
+        and branch_target(s + 4) == clr_thunk
+    ]
+    if len(clr_wraps) != 1:
+        raise MatchError(f'expected 1 ClearEvent wrapper, found {len(clr_wraps)}')
+    clr_wrap = clr_wraps[0]
+
+    # 1. wait_render: caller of clr_wrap tail-calling it after wait_wrap(done_event) and 4 slot resets.
+    wait_cands = []
+    for s, e in module.functions.items():
+        if e - s < 0x40 or (words[(e - 4) // 4] & 0xfc000000) != 0x14000000 or branch_target(e - 4) != clr_wrap:
+            continue
+        epi = e - 16
+        if words[epi // 4:(epi + 12) // 4].tolist() != [0xaa1303e0, 0xa9414ff4, 0xa8c27bfd]:
+            continue
+        bl_wait = e - 20
+        add_done = e - 32
+        w_add = words[add_done // 4]
+        # add x19, x19, #done_off; mov w1, wzr; mov x0, x19; bl wait_wrap
+        if ((w_add & 0xffc003ff) != 0x91000273 or words[(add_done + 4) // 4] != 0x2a1f03e1
+                or words[(add_done + 8) // 4] != 0xaa1303e0 or (words[bl_wait // 4] & 0xfc000000) != 0x94000000):
+            continue
+        wait_wrap = branch_target(bl_wait)
+        if wait_wrap is None or wait_wrap not in module.functions:
+            continue
+        # Verify wait_wrap contains `ldr x0, [x0]; bl wait_thunk; mov w0, #1`.
+        we = module.functions[wait_wrap]
+        found_wait_thunk = None
+        for p in range(wait_wrap, we - 8, 4):
+            if words[p // 4] == 0xf9400000 and (words[(p + 4) // 4] & 0xfc000000) == 0x94000000 and words[(p + 8) // 4] == 0x52800020:
+                t = branch_target(p + 4)
+                if t in wait_thunks:
+                    found_wait_thunk = t
+        if found_wait_thunk is None:
+            continue
+        # Verify umaddl x20, w8, w9, x0 with w9=#0x48 and parity load in wait_render.
+        if 0x52800909 not in words[s // 4:add_done // 4] or 0x9ba90114 not in words[s // 4:add_done // 4]:
+            continue
+        done_off = (w_add >> 10) & 0xfff
+        wait_cands.append((s, epi - s, done_off, wait_wrap, found_wait_thunk))
+    if len(wait_cands) != 1:
+        raise MatchError(f'expected 1 Peace Walker wait_render, found {len(wait_cands)}')
+    wait_fn, wait_epi_off, done_off, wait_wrap, wait_thunk = wait_cands[0]
+
+    # 2. render_thread: calls wait_wrap, clr_wrap, sig_wrap; sets up kick_event = done_event - 0x10 and reads do_render.
+    render_cands = []
+    for s, e in module.functions.items():
+        if s == wait_fn or e - s < 0x80:
+            continue
+        calls_clr = any((words[p // 4] & 0xfc000000) == 0x94000000 and branch_target(p) == clr_wrap for p in range(s, e, 4))
+        calls_wait = any((words[p // 4] & 0xfc000000) == 0x94000000 and branch_target(p) == wait_wrap for p in range(s, e, 4))
+        if not (calls_clr and calls_wait):
+            continue
+        kick_off = done_off - 0x10
+        # add x20, x0, #kick_off (`0x91000014 | (kick_off << 10)`) and add x21, x19, #done_off (`0x91000275 | (done_off << 10)`)
+        if (0x91000014 | (kick_off << 10)) not in words[s // 4:e // 4] or (0x91000275 | (done_off << 10)) not in words[s // 4:e // 4]:
+            continue
+        sig_wrap = found_sig_thunk = do_render_off = None
+        for p in range(s, e - 4, 4):
+            w = words[p // 4]
+            if (w & 0xfc000000) == 0x94000000:
+                t = branch_target(p)
+                if t is not None and t in module.functions and module.functions[t] - t == 8 and words[t // 4] == 0xf9400000:
+                    st = branch_target(t + 4) if (words[(t + 4) // 4] & 0xfc000000) == 0x14000000 else None
+                    if st in sig_thunks:
+                        sig_wrap, found_sig_thunk = t, st
+            if (w & 0xffc003ff) == 0x39400268:  # ldrb w8, [x19, #do_render_off]
+                if p + 4 < e and words[(p + 4) // 4] == 0x7100011f:  # cmp w8, #0
+                    do_render_off = (w >> 10) & 0xfff
+        if sig_wrap is not None and do_render_off is not None:
+            render_cands.append((s, sig_wrap, found_sig_thunk, kick_off, do_render_off))
+    if len(render_cands) != 1:
+        raise MatchError(f'expected 1 Peace Walker render_thread, found {len(render_cands)}')
+    render_fn, sig_wrap, sig_thunk, kick_off, do_render_off = render_cands[0]
+
+    # 3. kick_render: caller of sig_wrap matching the exact prologue, strb w1,[x0,#do_render_off], add x0,x0,#kick_off, bl sig_wrap, and x23 slot base.
+    kick_cands = []
+    for s, e in module.functions.items():
+        if e - s < 0x140:
+            continue
+        # Prologue: stp x29, x30, [sp, #-0x40]!; stp x24, x23, [sp, #0x10]; stp x22, x21, [sp, #0x20]; stp x20, x19, [sp, #0x30]; mov x29, sp; mov x19, x0
+        if words[s // 4:(s + 0x18) // 4].tolist() != [0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd, 0xaa0003f3]:
+            continue
+        if (words[(s + 0x18) // 4] != (0x39000001 | (do_render_off << 10))
+                or words[(s + 0x1c) // 4] != (0x91000000 | (kick_off << 10))):  # add x0, x0, #kick_off
+            continue
+        if (words[(s + 0x20) // 4] & 0xfc000000) != 0x94000000 or branch_target(s + 0x20) != sig_wrap:
+            continue
+        # x20 must be overwritten at +0x2c (`and x20, x8, #1`), with +0x24..+0x28 touching only w8/x0/x19.
+        if (words[(s + 0x24) // 4] & 0xffc003ff) != 0xb9400268 or words[(s + 0x28) // 4] != 0xaa1303e0 or words[(s + 0x2c) // 4] != 0x92400114:
+            continue
+        add_x23 = [p for p in range(s + 0x30, min(s + 0x60, e), 4) if (words[p // 4] & 0xffc003ff) == 0x91000277]
+        if len(add_x23) != 1:
+            continue
+        slot_base = (words[add_x23[0] // 4] >> 10) & 0xfff
+        x23_kick_off = kick_off - slot_base
+        if x23_kick_off < 0 or x23_kick_off % 8:
+            continue
+        ends = [
+            p for p in range(s + 0x40, e - 16, 4)
+            if words[p // 4:(p + 16) // 4].tolist() == [0xa9434ff4, 0xa94257f6, 0xa9415ff8, 0xa8c47bfd]
+            and (words[(p + 16) // 4] & 0x7c000000) == 0x14000000
+        ]
+        if len(ends) != 1 or ends[0] + 20 != e:
+            continue
+        kick_cands.append((s, {'do_render_off': do_render_off, 'done_off': done_off,
+                               'x23_kick_off': x23_kick_off, 'end_off': ends[0] - s, 'wait_epilogue_off': wait_epi_off}))
+    if len(kick_cands) != 1:
+        raise MatchError(f'expected 1 Peace Walker kick_render, found {len(kick_cands)}')
+    kick_fn, found = kick_cands[0]
+    if done_off % 8:
+        raise MatchError(f'Peace Walker done_event offset {done_off:#x} is not 8-byte aligned')
+    return kick_fn, found, {
+        'wait_render': wait_fn,
+        'render_thread': render_fn,
+        'nn_signal_event': sig_thunk,
+        'nn_wait_event': wait_thunk,
+        'nn_clear_event': clr_thunk,
+    }
+
+
 def peace_walker_render_thread_sync_stub(ctx):
     wait_fn = ctx.others.get('wait_render')
     render_fn = ctx.others.get('render_thread')
@@ -333,50 +490,55 @@ def peace_walker_render_thread_sync_stub(ctx):
     clr_ev = ctx.others.get('nn_clear_event')
     if None in (wait_fn, render_fn, sig_ev, wait_ev, clr_ev):
         return
+    f = ctx.found
+    do_render = f['do_render_off']
+    done_off = f['done_off']
+    x23_kick = f['x23_kick_off']
+    end_off = f['end_off']
+    wait_epi = f['wait_epilogue_off']
     kick = ctx.base
-    ctx.site(kick + 0x18, '01501139')                       # strb w1, [x0, #0x454]
-    ctx.site(kick + 0x190, 'f44f43a9')                      # ldp x20, x19, [sp, #0x30]
-    ctx.site(wait_fn + 0x60, 'e00313aaf44f41a9fd7bc2a8')    # mov x0, x19; ldp x20, x19, [sp, #0x10]; ldp x29, x30, [sp], #0x20
+    strb_w1_orig = (0x39000001 | (do_render << 10)).to_bytes(4, 'little').hex()
+    ctx.site(kick + 0x18, strb_w1_orig)                                        # strb w1, [x0, #do_render]
+    ctx.site(kick + end_off, 'f44f43a9')                                      # ldp x20, x19, [sp, #0x30]
+    ctx.site(wait_fn + wait_epi, 'e00313aaf44f41a9fd7bc2a8')                  # mov x0, x19; ldp x20, x19, [sp, #0x10]; ldp x29, x30, [sp], #0x20
 
     begin = ctx.here()
-    ctx.emit(nso_asm.MOVX(20, 1))                                   # save do_render flag (x20 is callee-saved, dead until kick + 0x2c)
-    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480] (done EventType*)
-    ctx.emit(nso_asm.BL(ctx.here(), wait_ev))                       # wait until RenderThread is idle (+0x480 == 1)
-    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480]
-    ctx.emit(nso_asm.BL(ctx.here(), clr_ev))                        # mark RenderThread busy (+0x480 = 0)
-    ctx.emit(0x39115274)                                            # strb w20, [x19, #0x454] (original instruction while RenderThread is idle)
-    ctx.emit(nso_asm.B(ctx.here(), kick + 0x24))                    # skip original add x0, x0, #0x470; bl SignalEvent
+    ctx.emit(nso_asm.MOVX(20, 1))                                             # save do_render flag (x20 is callee-saved, dead until kick + 0x2c)
+    ctx.emit(nso_asm.LDRX(0, 19, done_off // 8))                              # ldr x0, [x19, #done_off] (done EventType*)
+    ctx.emit(nso_asm.BL(ctx.here(), wait_ev))                                 # wait until RenderThread is idle
+    ctx.emit(nso_asm.LDRX(0, 19, done_off // 8))                              # ldr x0, [x19, #done_off]
+    ctx.emit(nso_asm.BL(ctx.here(), clr_ev))                                  # mark RenderThread busy
+    ctx.emit(0x39000274 | (do_render << 10))                                  # strb w20, [x19, #do_render] (original instruction while RenderThread is idle)
+    ctx.emit(nso_asm.B(ctx.here(), kick + 0x24))                              # skip original add x0, x0, #kick_off; bl sig_wrap
 
     end = ctx.here()
-    ctx.emit(nso_asm.LDRX(0, 23, 0x2f0 // 8))                       # ldr x0, [x23, #0x2f0] (x23 == mgr + 0x180 -> kick EventType* at +0x470)
-    ctx.emit(nso_asm.BL(ctx.here(), sig_ev))                        # wake RenderThread after set_resolve has published resolve target
-    ctx.emit(nso_asm.LDP(20, 19, 31, 0x30))                         # ldp x20, x19, [sp, #0x30] (original instruction)
-    ctx.emit(nso_asm.B(ctx.here(), kick + 0x194))
+    ctx.emit(nso_asm.LDRX(0, 23, x23_kick // 8))                              # ldr x0, [x23, #x23_kick] (x23 == mgr + slot_base -> kick EventType*)
+    ctx.emit(nso_asm.BL(ctx.here(), sig_ev))                                  # wake RenderThread after set_resolve has published resolve target
+    ctx.emit(nso_asm.LDP(20, 19, 31, 0x30))                                   # ldp x20, x19, [sp, #0x30] (original instruction)
+    ctx.emit(nso_asm.B(ctx.here(), kick + end_off + 4))
 
-    ctx.put(kick + 0x18, [nso_asm.B(kick + 0x18, begin)], 'kick_render: wait+clear done event (+0x480) before writing frame state, defer kick (+0x470)')
-    ctx.put(kick + 0x190, [nso_asm.B(kick + 0x190, end)], 'kick_render: signal RenderThread (+0x470) after set_resolve')
-    ctx.put(wait_fn + 0x60, [nso_asm.LDP(20, 19, 31, 0x10), nso_asm.LDP_POST(29, 30, 31, 0x20), 0xD65F03C0],
-            'wait_render: keep done event (+0x480) signaled while RenderThread is idle')
+    ctx.put(kick + 0x18, [nso_asm.B(kick + 0x18, begin)], f'kick_render: wait+clear done event (+{done_off:#x}) before writing frame state, defer kick (+{done_off - 0x10:#x})')
+    ctx.put(kick + end_off, [nso_asm.B(kick + end_off, end)], f'kick_render: signal RenderThread (+{done_off - 0x10:#x}) after set_resolve')
+    ctx.put(wait_fn + wait_epi, [nso_asm.LDP(20, 19, 31, 0x10), nso_asm.LDP_POST(29, 30, 31, 0x20), 0xD65F03C0],
+            f'wait_render: keep done event (+{done_off:#x}) signaled while RenderThread is idle')
 
 
 peace_walker_render_thread_sync = {
     'name': 'render-thread synchronization',
-    'size': 0x1a4,
-    'fingerprints': ['2784f9a010822523817f5275051321a25e2c39726a8eb29234607c718a4ad0bf'],
+    'anchor': 'the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake',
+    'locate': _locate_peace_walker_render_thread_sync,
     'stub': peace_walker_render_thread_sync_stub,
-    'others': {
-        'wait_render': {'size': 0x70, 'fingerprints': ['056a63c16f229c5deb43f2d94e33129a54436e7c7caed748206575279030bc08']},
-        'render_thread': {'size': 0xa4, 'fingerprints': ['25ba2e18e9ae036f75d547cd9c5abdbff1b808f9fd1f1b18ab733112274587a2']},
-        'nn_signal_event': {'size': 0x4, 'fingerprints': ['bfe9eaa0c2306b5d6587fd01d26d9973b0ea716c9d567f46c5a561bebe4b4556']},
-        'nn_wait_event': {'size': 0x4, 'fingerprints': ['31dfee1fbfc85e7c39007e4fe42e9f5421efbf4f37a1bf5afcac7902077e04fd']},
-        'nn_clear_event': {'size': 0x4, 'fingerprints': ['955a92d0347d4ef7fc50ddcf472976c4985cc68888fee32c659c0a11f15f8cde']},
-    },
+    'others': ['wait_render', 'render_thread', 'nn_signal_event', 'nn_wait_event', 'nn_clear_event'],
+    'reviewed': [
+        {'do_render_off': 0x454, 'done_off': 0x480, 'x23_kick_off': 0x2f0, 'end_off': 0x190, 'wait_epilogue_off': 0x60},  # 1.3.0
+        {'do_render_off': 0x44c, 'done_off': 0x478, 'x23_kick_off': 0x2f0, 'end_off': 0x188, 'wait_epilogue_off': 0x60},  # 1.0.0
+    ],
 }
 
 peace_walker_render_thread_sync_binding = [{
     'what': 'render-thread synchronization (defer kick past set_resolve, track idle state in done event)', 'now': 'game', 'goal': 'game', 'purpose': 'race',
-    'checked': '1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
-    'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
+    'checked': '1.0.0 (main 328c9fe5…) and 1.3.0 (v131072, main bca1a793…): complete kick_render/wait_render/RenderThread structural verification, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
+    'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs",
 }]
 
 peace_walker_60_fps = {
@@ -1409,6 +1571,84 @@ def anvil_indirect_count_barrier(ctx):
     ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
 
 
+def _locate_saber_visibility_barrier(module):
+    """Locate Saber's visibility clear/compact pass and NVN barrier dispatcher structurally."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    pat6 = bytes.fromhex('e0071f32e103182ae2030032')  # mov w0, #6; mov w1, w24; mov w2, #1
+    hits, pos = [], 0
+    while True:
+        idx = img.find(pat6, pos, text_end)
+        if idx < 0:
+            break
+        hits.append(idx)
+        pos = idx + 4
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Saber visibility pass-6 dispatch, found {len(hits)}')
+    clear_setup = hits[0]
+    fn_idx = bisect.bisect_right(starts, clear_setup) - 1
+    if fn_idx < 0 or clear_setup >= module.functions[starts[fn_idx]]:
+        raise MatchError(f'Saber visibility pass at {clear_setup:#x} is outside unwind functions')
+    vis = starts[fn_idx]
+    vis_end = module.functions[vis]
+    clear = clear_setup + 12
+    direct = _bl_target(struct.unpack_from('<I', img, clear)[0], clear)
+    if direct not in module.functions:
+        raise MatchError('Saber visibility pass clear target missing')
+
+    pass0_at = clear + 0x40
+    if pass0_at + 12 > vis_end or img[pass0_at:pass0_at + 12] != bytes.fromhex('e0031f2ae103182ae203152a'):
+        raise MatchError('Saber visibility pass 0 dispatch mismatch')
+    # Scan for pass 2 indirect dispatch (`ldr x1, [x20, #0xab0]; mov w0, #2; bl indirect; mov w0, #3; mov w1, w24; mov w2, #1`).
+    test = indirect = renderer_off = None
+    for p in range(clear + 0x80, min(vis_end - 28, clear + 0x100), 4):
+        if img[p:p + 8] != bytes.fromhex('815a45f9e0031f32'):
+            continue
+        tgt = _bl_target(struct.unpack_from('<I', img, p + 8)[0], p + 8)
+        if tgt not in module.functions:
+            continue
+        if img[p + 12:p + 24] != bytes.fromhex('e0070032e103182ae2030032'):
+            continue
+        w_ren = struct.unpack_from('<I', img, p + 28)[0]
+        if (w_ren & 0xffc003ff) != 0xf9400320:  # ldr x0, [x25, #renderer_off]
+            continue
+        test, indirect = p + 8, tgt
+        renderer_off = ((w_ren >> 10) & 0xfff) * 8
+        break
+    if test is None or renderer_off is None or renderer_off % 8:
+        raise MatchError('Saber visibility pass 2/3 compaction pattern mismatch')
+
+    # Locate the unique NVN command-buffer barrier GOT slot used with `ldr x8, [x19, #0x29e0]; adrp x9; mov w1, #8; ldr x9; add x0, x8, #0xa0; blr x9`.
+    pat_call = bytes.fromhex('0081029120013fd6')
+    barrier_gots, barrier_cand = set(), None
+    pos = 0
+    while True:
+        idx = img.find(pat_call, pos, text_end)
+        if idx < 0:
+            break
+        if idx >= 16:
+            w_ctx, w_adrp, w_mov, w_ldr = struct.unpack_from('<4I', img, idx - 16)
+            if w_ctx == 0xf954f268 and w_mov == 0x321d03e1:
+                page = adrp(w_adrp, idx - 12)
+                ld = ldr64(w_ldr)
+                if page is not None and ld is not None and page[0] == 9 and ld[:2] == (9, 9):
+                    barrier_gots.add(page[1] + ld[2])
+                    bi = bisect.bisect_right(starts, idx - 16) - 1
+                    if bi >= 0 and idx + 8 <= module.functions[starts[bi]] and barrier_cand is None:
+                        barrier_cand = (starts[bi], idx - 16 - starts[bi])
+        pos = idx + 4
+    if len(barrier_gots) != 1 or barrier_cand is None:
+        raise MatchError(f'expected 1 Saber NVN barrier GOT slot, found {len(barrier_gots)}')
+    barrier_fn, barrier_off = barrier_cand
+    return vis, {
+        'clear_off': clear - vis,
+        'pass0_off': pass0_at - vis,
+        'test_off': test - vis,
+        'renderer_off': renderer_off,
+        'barrier_off': barrier_off,
+    }, {'direct': direct, 'indirect': indirect, 'barrier': barrier_fn}
+
+
 # Saber clears the visibility bitset (6), sets bits with atomic ORs (0 and 2),
 # then compacts it (3). Order both dependencies for static and dynamic objects.
 # Keep the barriers in this pass, outside the shared dispatchers.
@@ -1416,22 +1656,26 @@ def saber_visibility_barrier(ctx):
     direct, indirect, barrier_path = ctx.others['direct'], ctx.others['indirect'], ctx.others['barrier']
     if None in (direct, indirect, barrier_path):
         return
-    clear, test = ctx.base + 0x40c, ctx.base + 0x4b8
+    f = ctx.found
+    clear, test = ctx.base + f['clear_off'], ctx.base + f['test_off']
+    pass0 = ctx.base + f['pass0_off']
+    renderer_off, barrier_off = f['renderer_off'], f['barrier_off']
+    ldr_ren_hex = (0xf9400320 | ((renderer_off // 8) << 10)).to_bytes(4, 'little').hex()
     ctx.site(clear - 12, 'e0071f32e103182ae2030032')  # pass 6, group count, 1
-    ctx.site(clear + 0x40, 'e0031f2ae103182ae203152a')  # pass 0, group count, views
-    ctx.site(test - 8, '815a45f9e0031f32')  # indirect buffer and pass 2
-    ctx.site(test + 4, 'e0070032e103182ae2030032')  # pass 3, group count, 1
-    ctx.site(test + 0x14, '201f43f9')  # renderer from the global slot on x25's page
-    ctx.site(barrier_path + 0x70, '68f254f9')  # current context at renderer + 0x29e0
-    ctx.site(barrier_path + 0x80, '0081029120013fd6')  # command buffer at +0xa0, blr x9
-    barrier = ctx.address(barrier_path + 0x74, barrier_path + 0x7c)
+    ctx.site(pass0, 'e0031f2ae103182ae203152a')       # pass 0, group count, views
+    ctx.site(test - 8, '815a45f9e0031f32')            # indirect buffer and pass 2
+    ctx.site(test + 4, 'e0070032e103182ae2030032')    # pass 3, group count, 1
+    ctx.site(test + 0x14, ldr_ren_hex)                # renderer from the global slot on x25
+    ctx.site(barrier_path + barrier_off, '68f254f9')  # current context at renderer + 0x29e0
+    ctx.site(barrier_path + barrier_off + 0x10, '0081029120013fd6')  # command buffer at +0xa0, blr x9
+    barrier = ctx.address(barrier_path + barrier_off + 4, barrier_path + barrier_off + 12)
     for call, target, why in ((clear, direct, 'order visibility clear before atomic writes'),
                               (test, indirect, 'order visibility writes before compaction')):
         ctx.site(call, nso_asm.BL(call, target).to_bytes(4, 'little').hex())
         entry = ctx.here()
         ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
         ctx.emit(nso_asm.BL(ctx.here(), target))
-        ctx.emit(nso_asm.LDRX(8, 25, 0x638 // 8))
+        ctx.emit(nso_asm.LDRX(8, 25, renderer_off // 8))
         ctx.emit(nso_asm.LDRX(8, 8, 0x29e0 // 8))
         ctx.emit(nso_asm.ADDI(0, 8, 0xa0))
         ctx.emit(0x52800421)  # mov w1, #0x21 (ORDER_PRIMITIVES | INVALIDATE_SHADER)
@@ -1747,14 +1991,14 @@ def idtech_immediate_tick_scale(ctx):
 
 MATCH_STUBS = {'main': [
     {'name': 'Saber visibility barrier',
-     'size': 0x6d8,
-     'fingerprints': ['75044f870207ce347383abe61be110e529584e1d6a867db6de2b901c8e8bd83e'],
+     'anchor': 'Saber visibility pass-6/0/2/3 dispatches and NVN command-buffer barrier GOT',
+     'locate': _locate_saber_visibility_barrier,
      'stub': saber_visibility_barrier,
-     'others': {
-         'direct': {'size': 0x274, 'fingerprints': ['3ad4bc2fd8f50fcbd83cbd29d1b955ac65bdc8d6cae0f47dfda87b1af71401a1']},
-         'indirect': {'size': 0x270, 'fingerprints': ['730b52ac51d8b2374e35f00deef08a267e7bfa3327af04d38d68e60897819aa1']},
-         'barrier': {'size': 0x104, 'fingerprints': ['8b956e49c8041cf11db94ad3fbdaa6882ea9f39736651c6b7d35504656dcc1fa']},
-     }},
+     'others': ['direct', 'indirect', 'barrier'],
+     'reviewed': [
+         {'clear_off': 0x40c, 'pass0_off': 0x44c, 'test_off': 0x4b8, 'renderer_off': 0x638, 'barrier_off': 0x70},  # WWZ 1.0.8
+         {'clear_off': 0x40c, 'pass0_off': 0x44c, 'test_off': 0x4b8, 'renderer_off': 0xe68, 'barrier_off': 0x70},  # WWZ 1.0.0
+     ]},
     {'name': 'id Tech adaptive gameplay present interval',
      'size': 0x224,
      'fingerprints': ['ac7d0bf422079b7b8ce6631b4955f074c6ff285092042e388288ce626b3f8c08'],

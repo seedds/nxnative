@@ -972,10 +972,11 @@ static int user_save_dir(char *dd, size_t cap, const char *save, int user) {
     return dm_account_save_dir(dd, cap, save, user);
 }
 // Default fallback when neither an ExtendSaveData record nor control.nacp names a save size:
-// 256 MB data and 16 MB journal (not equal: games such as Little Busters! Converted Edition compute
-// usable save space as size - journal, which evaluated to 0 MB when both were 256 MB).
-#define SAVE_FALLBACK_SIZE    ((int64_t)(256 << 20))
-#define SAVE_FALLBACK_JOURNAL ((int64_t)(16 << 20))
+// 512 MB data and 256 MB journal (size > journal so games such as Little Busters! Converted Edition
+// that compute usable space as size - journal still get 256 MB, while large atomic save writes such as
+// Kirby Air Riders's 30 MB Delivery/data.bin fit within journal - 32 KB).
+#define SAVE_FALLBACK_SIZE    ((int64_t)512 << 20)
+#define SAVE_FALLBACK_JOURNAL ((int64_t)256 << 20)
 #define SAVE_EXT_UNIT         ((int64_t)(1 << 20))   // nn::fs::SaveDataExtensionUnitSize (1 MiB)
 static int nacp_size_pair(off_t off, int64_t *size, int64_t *journal) {
     int64_t c[2] = {0, 0}; char p[1100];
@@ -1001,7 +1002,7 @@ static int save_size_nacp_max(int device, int64_t *size, int64_t *journal) {
     return 0;
 }
 // Effective maximum save size shared by GetSaveDataSizeMax and ExtendSaveData/ExtendDeviceSaveData:
-// explicit NACP max (clamped >= base), else NACP base, else fallback 256 MB / 16 MB.
+// explicit NACP max (clamped >= base), else NACP base, else fallback 512 MB / 256 MB.
 static void save_size_max_limit(int device, int64_t *size, int64_t *journal, const char **from) {
     int m = save_size_nacp_max(device, size, journal);
     if (m < 0) {
@@ -1010,7 +1011,7 @@ static void save_size_max_limit(int device, int64_t *size, int64_t *journal, con
     }
     if (from) *from = m == 1 ? "the control data's max"
                     : m == 0 ? "the control data's base size"
-                             : "no control data: 256 MB / 16 MB";
+                             : "no control data: 512 MB / 256 MB";
 }
 static int save_size_path(char *out, size_t cap, int device, int user) {
     const char *d = getenv("DM_SAVE");
@@ -1047,7 +1048,7 @@ static int save_size_put_locked(const char *p, int device, int64_t size, int64_t
     }
     return 0;
 }
-// Current save size under g_lock: at least control.nacp's base (or fallback 256 MB / 16 MB),
+// Current save size under g_lock: at least control.nacp's base (or fallback 512 MB / 256 MB),
 // grown monotonically by any valid .size record beside DM_SAVE.
 static void save_size_current_locked(const char *p, int device, int64_t *size, int64_t *journal, const char **from) {
     int64_t bs = 0, bj = 0, rs = 0, rj = 0;
@@ -1060,7 +1061,7 @@ static void save_size_current_locked(const char *p, int device, int64_t *size, i
         if (from) *from = "its record";
     } else {
         *size = bs; *journal = bj;
-        if (from) *from = have_base ? "the control data" : "no record and no control data: 256 MB / 16 MB";
+        if (from) *from = have_base ? "the control data" : "no record and no control data: 512 MB / 256 MB";
     }
 }
 static Result save_size_get(int64_t *size, int64_t *journal, int device, int user) {
@@ -1075,7 +1076,7 @@ static Result save_size_get(int64_t *size, int64_t *journal, int device, int use
     return RES_OK;
 }
 // Follows Horizon's ExtendApplicationSaveData + ExtendSaveDataIfNeeded:
-// enforces the same limit GetSaveDataSizeMax reports (NACP max, else NACP base, else 256 MB / 16 MB)
+// enforces the same limit GetSaveDataSizeMax reports (NACP max, else NACP base, else 512 MB / 256 MB)
 // on any growing dimension (ResultExtensionSizeTooLarge) while grandfathering already-recorded oversized
 // capacity as monotonic no-ops, grows monotonically per dimension without shrinking (so e.g. journal=0
 // keeps the current journal), requires 1 MiB alignment on each growing dimension (ResultExtensionSizeInvalid),
@@ -1135,7 +1136,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     return RES_OK;
 }
 // Save data size (Monster Hunter Rise, SDK 11; Little Busters! Converted Edition, SDK 8): an extended size recorded by ExtendSaveData, else the application's control data
-// (UserAccountSaveDataSize / UserAccountSaveDataJournalSize, s64 at 0x3080 / 0x3088), else 256 MB data + 16 MB journal
+// (UserAccountSaveDataSize / UserAccountSaveDataJournalSize, s64 at 0x3080 / 0x3088), else 512 MB data + 256 MB journal
 HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save data size from ExtendSaveData record or control.nacp", Result, h_fs_SaveSize, int64_t *size, int64_t *journal, const void *uid) {
     int user = dm_account_user(uid);
     if (user < 0) return RES_TARGET_NOT_FOUND;
@@ -1143,7 +1144,7 @@ HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save d
 }
 // The largest account save data the game may extend to (Octopath Traveler 0, SDK 19: Unreal's save system asks before its first save, about 13 minutes in; the SDK's version read the
 // fsp-srv object the host never made, SIGSEGV at GetSaveDataSizeMax+0xbc): UserAccountSaveDataSizeMax / JournalSizeMax (s64 at 0x3148 / 0x3150, clamped >= base), else
-// UserAccountSaveDataSize / JournalSize (0x3080 / 0x3088) when the title declares no separate max, else 256 MB data + 16 MB journal
+// UserAccountSaveDataSize / JournalSize (0x3080 / 0x3088) when the title declares no separate max, else 512 MB data + 256 MB journal
 HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size from control.nacp", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
     int64_t s = 0, j = 0; const char *from = NULL;
     save_size_max_limit(0, &s, &j, &from);

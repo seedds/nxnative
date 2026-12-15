@@ -213,23 +213,23 @@ int main(void) {
         const uint64_t uid1[2] = {DM_UID0, DM_UID1}, uid2[2] = {DM_UID0 + 1, DM_UID1}, bad_uid[2] = {0x1234, 0x5678};
         int64_t size = -1, journal = -1;
         setenv("DM_SAVE", sdir, 1); setenv("DM_CONTROL_NACP", nacp_path, 1);
-        // No control.nacp and no record: fallback is 256 MB data + 16 MB journal (size > journal)
-        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "save size: fallback without control.nacp or record is 256 MB / 16 MB");
+        // No control.nacp and no record: fallback is 512 MB data + 256 MB journal (size > journal)
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "save size: fallback without control.nacp or record is 512 MB / 256 MB");
         size = journal = -1;
-        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "device save size: fallback without control.nacp or record is 256 MB / 16 MB");
+        CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "device save size: fallback without control.nacp or record is 512 MB / 256 MB");
         size = journal = -1;
-        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20), "save size max: fallback without control.nacp is 256 MB / 16 MB");
-        // Without control.nacp, ExtendSaveData and ExtendDeviceSaveData enforce the same 256 MB / 16 MB fallback max
+        CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "save size max: fallback without control.nacp is 512 MB / 256 MB");
+        // Without control.nacp, ExtendSaveData and ExtendDeviceSaveData enforce the same 512 MB / 256 MB fallback max
         snprintf(rec, sizeof rec, "%s.size", sdir);
-        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 16 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0,
-              "extend save: rejects 512 MiB above fallback max when control.nacp is absent");
-        CHECK(h_fs_ExtendSave(uid1, 256 << 20, 32 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0,
-              "extend save: rejects 32 MiB journal above fallback max when control.nacp is absent");
-        CHECK(h_fs_ExtendSave(uid1, 256 << 20, 16 << 20) == RES_OK && access(rec, F_OK) != 0,
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)1024 << 20, (int64_t)256 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0,
+              "extend save: rejects 1024 MiB above fallback max when control.nacp is absent");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, (int64_t)512 << 20) == RES_EXT_SIZE_TOO_LARGE && access(rec, F_OK) != 0,
+              "extend save: rejects 512 MiB journal above fallback max when control.nacp is absent");
+        CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, (int64_t)256 << 20) == RES_OK && access(rec, F_OK) != 0,
               "extend save: no-op at fallback limit succeeds without writing a record");
-        CHECK(h_fs_ExtendDeviceSave((int64_t)512 << 20, 16 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendDeviceSave(256 << 20, 32 << 20) == RES_EXT_SIZE_TOO_LARGE,
+        CHECK(h_fs_ExtendDeviceSave((int64_t)1024 << 20, (int64_t)256 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendDeviceSave((int64_t)512 << 20, (int64_t)512 << 20) == RES_EXT_SIZE_TOO_LARGE,
               "extend device save: rejects requests above fallback max when control.nacp is absent");
-        // Grandfathering pre-existing oversized records when control.nacp is absent: GetSaveDataSizeMax stays title-level (256/16),
+        // Grandfathering pre-existing oversized records when control.nacp is absent: GetSaveDataSizeMax stays title-level (512/256),
         // existing oversized capacity stays readable and usable as monotonic no-ops, non-oversized dimensions can still grow up to max,
         // and new growth above max (on this user or another user) is rejected.
         {
@@ -238,26 +238,26 @@ int main(void) {
             CHECK(dm_account_create_user(1) == 0 && dm_account_create_user(2) == 0, "save size: register users 2 and 3 for grandfathering");
             snprintf(u2rec, sizeof u2rec, "%s_user2.size", sdir);
             snprintf(drec, sizeof drec, "%s_device.size", sdir);
-            put(rec, "536870912 33554432\n");     // 512 MiB / 32 MiB
-            put(u2rec, "536870912 8388608\n");    // 512 MiB / 8 MiB (data oversized, journal below 16 MiB max)
-            put(drec, "536870912 33554432\n");    // 512 MiB / 32 MiB device
-            CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == (256 << 20) && journal == (16 << 20),
-                  "save size max: stays title-level 256 MB / 16 MB even with grandfathered oversized records");
-            CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20),
-                  "save size: pre-existing oversized account record stays readable (512 MiB / 32 MiB)");
-            CHECK(h_fs_ExtendSave(uid1, (int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)300 << 20, 16 << 20) == RES_OK,
+            put(rec, "1073741824 536870912\n");   // 1024 MiB / 512 MiB
+            put(u2rec, "1073741824 134217728\n"); // 1024 MiB / 128 MiB (data oversized, journal below 256 MiB max)
+            put(drec, "1073741824 536870912\n");  // 1024 MiB / 512 MiB device
+            CHECK(h_fs_SaveSizeMax(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20),
+                  "save size max: stays title-level 512 MB / 256 MB even with grandfathered oversized records");
+            CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)1024 << 20) && journal == ((int64_t)512 << 20),
+                  "save size: pre-existing oversized account record stays readable (1024 MiB / 512 MiB)");
+            CHECK(h_fs_ExtendSave(uid1, (int64_t)1024 << 20, (int64_t)512 << 20) == RES_OK && h_fs_ExtendSave(uid1, (int64_t)600 << 20, (int64_t)256 << 20) == RES_OK,
                   "extend save: requests within grandfathered capacity remain monotonic no-ops");
-            CHECK(h_fs_ExtendSave(uid1, (int64_t)600 << 20, 32 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendSave(uid1, (int64_t)512 << 20, 48 << 20) == RES_EXT_SIZE_TOO_LARGE,
+            CHECK(h_fs_ExtendSave(uid1, (int64_t)1200 << 20, (int64_t)512 << 20) == RES_EXT_SIZE_TOO_LARGE && h_fs_ExtendSave(uid1, (int64_t)1024 << 20, (int64_t)576 << 20) == RES_EXT_SIZE_TOO_LARGE,
                   "extend save: further growth past grandfathered record above max is rejected");
-            CHECK(h_fs_ExtendSave(uid2, (int64_t)512 << 20, 16 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid2) == RES_OK &&
-                  size == ((int64_t)512 << 20) && journal == (16 << 20),
+            CHECK(h_fs_ExtendSave(uid2, (int64_t)1024 << 20, (int64_t)256 << 20) == RES_OK && h_fs_SaveSize(&size, &journal, uid2) == RES_OK &&
+                  size == ((int64_t)1024 << 20) && journal == ((int64_t)256 << 20),
                   "extend save: under-limit journal can still grow to policy max while preserving grandfathered data size");
-            CHECK(h_fs_ExtendSave(uid2, (int64_t)512 << 20, 20 << 20) == RES_EXT_SIZE_TOO_LARGE,
+            CHECK(h_fs_ExtendSave(uid2, (int64_t)1024 << 20, (int64_t)288 << 20) == RES_EXT_SIZE_TOO_LARGE,
                   "extend save: growing journal above policy max on grandfathered record is rejected");
-            CHECK(h_fs_ExtendSave(uid3, (int64_t)512 << 20, 16 << 20) == RES_EXT_SIZE_TOO_LARGE,
-                  "extend save: another user without an oversized record is bounded by reported 256 MiB max");
-            CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)512 << 20) && journal == (32 << 20) &&
-                  h_fs_ExtendDeviceSave((int64_t)512 << 20, 32 << 20) == RES_OK && h_fs_ExtendDeviceSave((int64_t)600 << 20, 32 << 20) == RES_EXT_SIZE_TOO_LARGE,
+            CHECK(h_fs_ExtendSave(uid3, (int64_t)1024 << 20, (int64_t)256 << 20) == RES_EXT_SIZE_TOO_LARGE,
+                  "extend save: another user without an oversized record is bounded by reported 512 MiB max");
+            CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == ((int64_t)1024 << 20) && journal == ((int64_t)512 << 20) &&
+                  h_fs_ExtendDeviceSave((int64_t)1024 << 20, (int64_t)512 << 20) == RES_OK && h_fs_ExtendDeviceSave((int64_t)1200 << 20, (int64_t)512 << 20) == RES_EXT_SIZE_TOO_LARGE,
                   "extend device save: grandfathers existing oversized record and rejects further growth above fallback max");
             unlink(rec); unlink(u2rec); unlink(drec);
         }
@@ -268,7 +268,7 @@ int main(void) {
         CHECK(h_fs_ExtendSave(bad_uid, 64 << 20, 4 << 20) == RES_TARGET_NOT_FOUND && h_fs_ExtendSave(NULL, 64 << 20, 4 << 20) == RES_TARGET_NOT_FOUND, "extend save: unknown or NULL UID returns TargetNotFound");
         // Short/corrupt control.nacp falls back cleanly
         put(nacp_path, "short");
-        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (256 << 20) && journal == (16 << 20), "save size: short control.nacp falls back to 256 MB / 16 MB");
+        CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == ((int64_t)512 << 20) && journal == ((int64_t)256 << 20), "save size: short control.nacp falls back to 512 MB / 256 MB");
         // control.nacp with account (62 MB / 1 MB) and device (32 MB / 2 MB), no separate max
         static uint8_t snacp[0x4000]; memset(snacp, 0, sizeof snacp);
         const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20};

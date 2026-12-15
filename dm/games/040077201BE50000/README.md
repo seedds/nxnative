@@ -51,6 +51,7 @@ Moving objects get their ambient light from eight values per object in a storage
 - [One key for the two forms of the Opus decoder](../../../docs/reference/audio.md#one-key-for-the-two-forms-of-the-opus-decoder): a crash at the first decoder finalized.
 - [Whether a vibration device is mounted](../../../docs/reference/services.md#whether-a-vibration-device-is-mounted): a crash soon after boot in a run with a window, not in the headless runs.
 - [`nfp`'s extended application area](../../../docs/reference/services.md#nfps-extended-application-area).
+- [Save data size queries](../../../docs/reference/services.md#save-data-size-queries): NUP lacks `control.nacp`, and `Delivery/data.bin` commits `0x1e00040` bytes against `journal_size - 0x8000` (needs the `512 MB` / `256 MB` no-NACP fallback; [issue #3837](https://github.com/seedds/nxnative/issues/3837)).
 - [`nvnTextureBuilderGetViewOffset`, `nvnTextureViewCompare`, `nvnBlendStateSetAdvancedNormalizedDst`](../../../docs/reference/nvn-objects.md#nvntexturebuildergetviewoffset-nvntextureviewcompare-nvnblendstatesetadvancednormalizeddst).
 
 ## Open

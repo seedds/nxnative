@@ -707,9 +707,24 @@ def _locate_render_scale(module, du_start):
     if len(stores) != 1:
         raise MatchError(f'render-scale function {rs_start:#x} has {len(stores)} scale stores (need 1)')
     store_off, reg, field = stores[0]
+    status_off, store_idx = status_idx * 4, store_off // 4
+    for i, w in enumerate(ws):
+        if status_idx <= i < store_idx:
+            continue
+        br = _relative(w)
+        if br and status_off < i * 4 + br[1] <= store_off:
+            raise MatchError(f'render-scale function {rs_start:#x} enters status..store window at +{i * 4 + br[1]:#x}')
+    base_regs = {f'x{reg}', f'w{reg}'}
+    for op in fn._decoded()[status_idx + 1:store_idx]:
+        try:
+            _, wr = op.regs_access()
+        except Exception as e:
+            raise MatchError(f'cannot read registers at {op.address:#x}: {e}') from e
+        if {op.reg_name(r) for r in wr} & base_regs:
+            raise MatchError(f'render-scale function {rs_start:#x}+{op.address - rs_start:#x} overwrites x{reg}')
     if not _s0_dead_after(fn, store_off + 4):
         raise MatchError(f'render-scale function {rs_start:#x}+{store_off:#x} reads s0 after scale store')
-    return rs_start, (status_idx * 4, store_off, reg, field)
+    return rs_start, (status_off, store_off, reg, field)
 
 
 def _locate_screen_shape(module):

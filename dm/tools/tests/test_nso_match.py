@@ -1153,5 +1153,21 @@ class Patches(unittest.TestCase):
         mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
         self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
 
+    def test_dynamic_multiword_cuts_refuse_interior_branch(self):
+        # Structural locate and calls multi-word cuts reject an interior branch target even when fps_60 is False.
+        b_to_mid = ((0x208 - 0x200) // 4) & 0x3ffffff | 0x14000000   # b 0x208 (interior of 0x204..0x20c cut)
+        img = image({0x200: [b_to_mid, MOV, NOP, RET]})
+        loc_rule = {'name': 'located 2w', 'locate': lambda m: (0x200, [(4, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')])}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(img, 0x2000).match_patch(loc_rule)
+        # Fingerprint-matched multi-word rules without fps_60 hash internal branches and may still span adjacent blocks.
+        fp_rule = Image(img, 0x2000).patch_recipe([(0x204, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')], 'fp 2w')
+        self.assertEqual([c[0] for c in Image(img, 0x2000).match_patch(fp_rule)], [0x204])
+        # Direct calls + find multi-word cut refuses interior branches as well.
+        calls_img = image_with(imported('_ZN1a1fEv'), 0x200, [B(0x200, 0x1800) | 0x80000000, B(0x204, 0x20c), MOV, NOP, RET])
+        calls_rule = {'name': 'calls 2w', 'calls': '_ZN1a1fEv', 'find': lambda fn: [(8, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')]}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(calls_img, 0x2000).match_patch(calls_rule)
+
 
 if __name__ == '__main__': unittest.main()

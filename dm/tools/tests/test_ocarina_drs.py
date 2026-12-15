@@ -18,7 +18,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import BL, MOVX, NOP   # noqa: E402
+from nso_asm import B, BL, MOVX, NOP   # noqa: E402
 from nso_match import Image, MatchError, locate_stub, resolve   # noqa: E402
 spec = importlib.util.spec_from_file_location('ocarina_patches', Path(__file__).resolve().parents[2] / 'games/0400486024DEC000/patches.py')
 assert spec is not None and spec.loader is not None
@@ -299,7 +299,8 @@ def _synth_image(functions):
 
 
 def _ocarina_synth_funcs(*, fr_pad=0, rs_reg=20, rs_field=0xe5c, rs_pad=0, fr_clobber_x16=False,
-                         fr_read_s0=False, rs_read_s0=False, movie_reg=20, movie_split_helper=False):
+                         fr_read_s0=False, rs_read_s0=False, rs_clobber_reg=False, rs_branch_window=False,
+                         movie_reg=20, movie_split_helper=False, movie_branch_interior=False):
     ret = 0xd65f03c0
     fr_addr, dl_addr, du_addr, rs_addr = 0x100, 0x400, 0x800, 0xc00
     mv_h1, mv_h2, mv_d1, mv_d2 = 0x1400, 0x1440, 0x1500, 0x1600
@@ -336,12 +337,16 @@ def _ocarina_synth_funcs(*, fr_pad=0, rs_reg=20, rs_field=0xe5c, rs_pad=0, fr_cl
         ret,
     ]
     a_off, b_off = rs_field - 4, rs_field - 12
-    rs = [NOP] * rs_pad + [
+    rs_pad_words = [NOP] * rs_pad
+    if rs_branch_window and rs_pad >= 1:
+        rs_pad_words[0] = B(rs_addr, rs_addr + (rs_pad + 5) * 4)   # enter between status ubfx and store
+    rs = rs_pad_words + [
         BL(rs_addr + rs_pad * 4, du_addr),
         0xd3609c08,               # ubfx x8, x0, #32, #8
         0x1e2c1000,               # fmov s0, #0.5
         0x1e2d1001,               # fmov s1, #0.75
         0x1e270000,               # fmov s0, w0
+        0xaa0003e0 | (((rs_reg ^ 1) & 31) << 16) | rs_reg if rs_clobber_reg else NOP,
         0xbd400001 | ((a_off // 4) << 10) | (rs_reg << 5),   # ldr s1, [xR, #a]
         0x1e200820,               # fmul s0, s1, s0
         0xbd400001 | ((b_off // 4) << 10) | (rs_reg << 5),   # ldr s1, [xR, #b]
@@ -350,8 +355,11 @@ def _ocarina_synth_funcs(*, fr_pad=0, rs_reg=20, rs_field=0xe5c, rs_pad=0, fr_cl
         0x1e202800 if rs_read_s0 else 0x1e284000,
         ret,
     ]
-    def draw_fn(start, helper, pad):
-        return [NOP] * pad + [
+    def draw_fn(start, helper, pad, branch_interior=False):
+        prefix = [NOP] * pad
+        if branch_interior and pad >= 1:
+            prefix[0] = B(start, start + (pad + 6) * 4)   # branch onto add w8, w8, #1 (second cut word)
+        return prefix + [
             0xf9400800 | (movie_reg << 5),         # ldr x0, [xR, #0x10]
             BL(start + (pad + 1) * 4, helper),
             0x360000c0,                            # tbz w0, #0, +0x18
@@ -365,7 +373,7 @@ def _ocarina_synth_funcs(*, fr_pad=0, rs_reg=20, rs_field=0xe5c, rs_pad=0, fr_cl
     return {
         fr_addr: fr, dl_addr: dl, du_addr: du, rs_addr: rs,
         mv_h1: [ret], mv_h2: [ret],
-        mv_d1: draw_fn(mv_d1, mv_h1, 2),
+        mv_d1: draw_fn(mv_d1, mv_h1, 2, branch_interior=movie_branch_interior),
         mv_d2: draw_fn(mv_d2, mv_h2 if movie_split_helper else mv_h1, 5),
     }
 
@@ -389,7 +397,7 @@ class OcarinaStructuralLocators(unittest.TestCase):
                 self.assertEqual(start, 0x100)
                 self.assertEqual(found['frame_off'], (fr_pad + 8) * 4)
                 self.assertEqual(found['render_scale'], (
-                    (rs_pad + 1) * 4, (rs_pad + 9) * 4, rs_reg, rs_field,
+                    (rs_pad + 1) * 4, (rs_pad + 10) * 4, rs_reg, rs_field,
                 ))
                 self.assertIsNone(found['screen_shape'])   # decoupled: core patches still match without screen_shape
                 self.assertEqual(others, {'dynamic resolution': 0x400, 'dynamic resolution update': 0x800, 'render scale': 0xc00})
@@ -402,6 +410,8 @@ class OcarinaStructuralLocators(unittest.TestCase):
             ('x16', _ocarina_synth_funcs(fr_clobber_x16=True)),
             ('fr_s0', _ocarina_synth_funcs(fr_read_s0=True)),
             ('rs_s0', _ocarina_synth_funcs(rs_read_s0=True)),
+            ('rs_clobber_reg', _ocarina_synth_funcs(rs_clobber_reg=True)),
+            ('rs_branch_window', _ocarina_synth_funcs(rs_pad=1, rs_branch_window=True)),
         ):
             with self.subTest(case=label):
                 img = _synth_image(funcs)
@@ -410,6 +420,9 @@ class OcarinaStructuralLocators(unittest.TestCase):
         img = _synth_image(_ocarina_synth_funcs(movie_split_helper=True))
         with self.assertRaises(MatchError):
             patch._locate_movie_frame(Image(img, 0x4000))
+        interior_img = _synth_image(_ocarina_synth_funcs(movie_branch_interior=True))
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(interior_img, 0x4000).match_patch(patch.MATCH_CUTS['main'][2])
 
 
 if __name__ == '__main__':

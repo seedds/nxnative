@@ -253,14 +253,15 @@ class Image:
             raise MatchError(f'callee at {start:#x} does not match')
         return start
 
-    def _apply_cuts(self, start, raw_cuts, *, fps_60=False):
-        targets = Function(self, start, []).branch_targets() if fps_60 and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set()
+    def _apply_cuts(self, start, raw_cuts, *, fps_60=False, check_interior=False):
+        targets = (Function(self, start, []).branch_targets()
+                   if (fps_60 or check_interior) and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set())
         cuts = []
         for delta, old, new, reason in raw_cuts:
             off = start + delta
             ob = bytes.fromhex(old)
             if targets & set(range(off + 4, off + len(ob), 4)):
-                raise MatchError(f'branch targets interior of fps_60 cut at {off:#x}')
+                raise MatchError(f'branch targets interior of {"fps_60 " if fps_60 else ""}cut at {off:#x}')
             if self.image[off:off + len(ob)] != ob: raise MatchError(f'original bytes differ at {off:#x}')
             cuts.append((off, old, new, reason + ' [function match]'))
         return cuts
@@ -287,7 +288,7 @@ class Image:
                     _validate_cuts(raw_cuts, self.functions[start] - start, position_independent=fps_60)
                 except ValueError as e:
                     raise MatchError(str(e)) from e
-                cuts.extend(self._apply_cuts(start, raw_cuts, fps_60=fps_60))
+                cuts.extend(self._apply_cuts(start, raw_cuts, fps_60=fps_60, check_interior=True))
             return cuts
         elif 'calls' in rule:
             start, calls = _locate_callers(self, rule['calls'])
@@ -302,7 +303,7 @@ class Image:
             if 'check' in rule:
                 rule['check'](self, start)
             raw_cuts = rule['cuts']
-        return self._apply_cuts(start, raw_cuts, fps_60=fps_60)
+        return self._apply_cuts(start, raw_cuts, fps_60=fps_60, check_interior='calls' in rule)
 
     def match_patch(self, rule):
         """The cuts of a rule of one or several functions: every function must match exactly once, at distinct places, or there are none.

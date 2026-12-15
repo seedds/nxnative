@@ -59,7 +59,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 52 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 53 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -1199,17 +1199,19 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 Cuts of Nintendo SDK `sdk` builds ([sdk_patches.py](../../dm/tools/sdk_patches.py)), applied to every game that ships the build. They fit the SDK's address-space layout into an iPhone's guest block. The games listed are those whose profile registers the build.
 
 - **`sdk`**, address space, at goal, checked: 20 registered builds rewritten byte-identical with the rules alone, 2026-10-29 and 2026-10-30; structural locators verified byte-identical across all 23 unique sdk build IDs on drive (node area 23/23, 2 MB alignment 3/3 pre-SDK-20), 2026-12-14: node area 1 GB → 62 MB and regions of 4 MB and more aligned to 2 MB, as SDK 20: the SDK-wide rules. Structural locators cover modern Switch 1 and Switch 2 SDK implementations and fail closed on SDK 20+ alignment; every sdk build without CUTS gets them
+- **`sdk`**, address space, at goal, checked: New Pokémon Snap 2.0.1's sdk (SDK 10.8.2): its loop found once and its search read in the disassembly; 5 GiB play past the first course without the crash, 2026-12-15: AllocateAddressRegion: the lowest hole that fits, with no guard between regions. The SDK places address regions for a 64 GB alias region; a 5 GiB one fragments into holes too small for a large request unless regions are packed from the bottom without guards
 - **`sdk`**, address space, at goal, checked: both function pairs reproduced all three exact cuts on the two original SDK builds, with six more equivalent implementations found in 48 distinct SDK builds: Older VammManager: 64 MB node area and 32 MB large-region alignment. The two older SDK implementations need smaller reservations and alignment to fit the iPhone alias region after the Snowdrop metadata reservation
 
 
 ### SDK-wide function-matched rules
 
-Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`) or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):
+Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`, `place`) or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):
 
 - Older VammManager: 64 MB node area and 32 MB large-region alignment: SDK 3.5.1 (South Park 1.0 / 1.05). Reproduces all three original cut sites and replacement bytes.
 - Older VammManager: 64 MB node area and 32 MB large-region alignment: SDK 4.4.0 (Kingdom Battle 1.9.589692). Reproduces all three original cut sites and replacement bytes.
 - node area 1 GB → 62 MB: SDK 7–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
 - regions of 4 MB and more aligned to 2 MB, as SDK 20: SDK 7–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
+- the lowest hole that fits, with no guard between regions: SDK 10.8.2 (New Pokémon Snap) and any build with the same loop: AllocateAddressRegion's hole search takes the lowest hole that fits and leaves no 4 KB guard between regions; the loop matched byte for byte
 
 ## Engine-wide rules
 

@@ -4,13 +4,13 @@ The [profile](game.tsv) covers update v262144 (2.0.1), Bandai Namco's engine wit
 
 ## What it needs
 
-The game's virtual memory regions reached 4.46 GiB into the alias space during the boot check and 4.504 GiB in the first camera lesson. Both exceed the provisional 4.375 GiB layout. The profile reserves 5 GiB for aliases and keeps the original heap and stack sizes. That is enough for the first course but [not for what follows it](#after-the-first-course-with-5-gib). The game sets near depth to zero at boot.
+The game's virtual memory regions reached 4.46 GiB into the alias space during the boot check and 4.504 GiB in the first camera lesson. Both exceed the provisional 4.375 GiB layout. The profile reserves 5 GiB for aliases and keeps the original heap and stack sizes. That holds past the first course since the SDK takes the lowest hole that fits ([After the first course with 5 GiB](#after-the-first-course-with-5-gib)). The game sets near depth to zero at boot.
 
 ## Found on this game
 
 - [Shader databases in little-endian DRP packs](../../../docs/reference/shaders.md#shader-databases-in-little-endian-drp-packs) (resolved). The initial split found just eight stages in main. The 2,626 shader databases in `nx/Pack/Resident/master/Resident.drp` and `resource/nx/resource.drp` added 3,482 unique stages, covering all 66 missing keys from the early boot log. All 3,490 stages built for Mac.
 - [A pipeline lookup aborts after its archive file was removed](../../../docs/reference/rendering.md#a-pipeline-lookup-aborts-after-its-archive-file-was-removed) (resolved). The second start compacted the first one's 20 small archive files and aborted about 7 s later, at the first draw that wanted a base from one of them.
-- [Size-aligned regions exhaust the alias address space](../../../docs/reference/memory.md#size-aligned-regions-exhaust-the-alias-address-space) (open): [the 5 GiB region has no hole for a 192 MB request](#after-the-first-course-with-5-gib) after the first course.
+- [Highest-fit placement fragments a small alias region](../../../docs/reference/memory.md#highest-fit-placement-fragments-a-small-alias-region) (resolved): [the 5 GiB region had no hole for a 192 MB request](#after-the-first-course-with-5-gib) after the first course, with 3 GiB free. The SDK now takes the lowest hole that fits, with no guard between regions.
 
 ## Mac testing
 
@@ -28,11 +28,12 @@ This profile's build played from an empty save through the whole first course (F
 
 ### After the first course with 5 GiB
 
-With the 5 GiB region the game crashed in both sessions that went on past the first course: at **Return to Camp**, and, after a restart from that save, while it loaded the second expedition. Both are `CRASH sig=11 addr=0 pc=sdk+0x5372d0 lr=main+0x99c88c`, on the same backtrace.
+Resolved. Before the [placement rule](../../../docs/reference/memory.md#highest-fit-placement-fragments-a-small-alias-region), the game crashed with the 5 GiB region in both sessions that went on past the first course: at **Return to Camp**, and, after a restart from that save, while it loaded the second expedition. Both are `CRASH sig=11 addr=0 pc=sdk+0x5372d0 lr=main+0x99c88c`, on the same backtrace.
 
 - The game asks for one address region of 192 MB (the first crash) or 224 MB (the second), gets none, and clears the null block (`main+0x99c87c` calls `memset` with address 0).
 - The region is fragmented, not full. In the last `DM_REGIONS` table before each crash, about 760 regions held 2.4 GiB and 2.6 GiB was free, but the largest hole was 168 MB and 196 MB.
 - More than 600 of the regions are exactly 2 MB. With the SDK's guard after each region and its 2 MB alignment, each takes a 4 MB slot. The alignment cuts for this `sdk` are already applied.
+- With the placement rule (main's SDK rules, plus `place`, and the build's own host; M2 Max, macOS 26.6, 2026-12-15), the same save and scripted input played five course cycles: course, photo hand-in and scoring, camp, and the next expedition. The run had no crash and no red line. The last region table held 770 regions (642 of them 2 MB) in 2.4 GiB, all below 2.73 GiB, with one hole of 2.3 GB above them. Main's rules without `place` crashed at the first return to camp in two runs, with 3.0 GiB free and no hole over 92 MB.
 - With the Mac's default 64 GB region, the same save played through both places, finished a second course and started a third without a red line. The high-water mark reached 13.25 GB, which is [not the room the game needs](../../../docs/reference/memory.md#an-alias-high-water-mark-near-the-top-is-not-exhaustion).
 
 ### Scripted input
@@ -44,5 +45,5 @@ With the 5 GiB region the game crashed in both sessions that went on past the fi
 
 ## Open
 
-- The 5 GiB region is too small past the first course. The smallest size that lasts is not measured. This matters where the host uses the profile's size: an iPhone without the room for the 16 GB region, or `DM_ALIAS_SIZE`.
+- With the placement rule the 5 GiB region lasted five course cycles. Longer play and iOS are not tested with it.
 - Not tested: the other courses, motion controls, online features, the base version without the update, and iOS. All tests used the Mac development host.

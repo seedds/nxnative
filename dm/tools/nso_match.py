@@ -86,6 +86,16 @@ class Image:
                 raise MatchError(f'conflicting function boundaries at {start:#x}')
             self.functions[start] = end
         self.imports = None
+        self._text = None
+
+    @property
+    def text(self):
+        """Lazily cached read-only uint32 view of the module's executable text words."""
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(self.image[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _body(self, start):
         if start in self.bodies: return self.bodies[start]
@@ -164,7 +174,7 @@ class Image:
     def callers(self, name):
         """{function start: [offsets in it of each bl to the imported symbol name]}: the complete unwind functions that call it directly"""
         out, plt = {}, {}
-        words = memoryview(bytes(self.image[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
+        words = self.text
         for start, end in self.functions.items():
             for i in range(start // 4, end // 4):
                 w = words[i]
@@ -466,6 +476,10 @@ def _locate_stub_rule(module, rule):
     return start, {label: others[label] for label in want}, got
 
 
+def _as_image(image, text_end):
+    return image if isinstance(image, Image) else Image(image, text_end)
+
+
 def locate_stub(image, text_end, rules, report=print):
     """(rule, function start, others, found) of the one frame-step rule that matches, or None with a red line. Rules are one patch's reviewed implementations (one name): exactly one
     must match. others maps each of the rule's other functions to its start, or to None with a red line when not exactly one matches: the stub leaves that part out, the rest still
@@ -475,7 +489,7 @@ def locate_stub(image, text_end, rules, report=print):
     names = {rule['name'] for rule in rules}
     if len(names) != 1: raise ValueError(f'a module has one frame step: rules named {sorted(names)}')
     name, = names
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         report(f'[RED] frame step {name!r} skipped: {e}'); return None
     found, misses = [], []
@@ -511,7 +525,7 @@ def locate_stubs(image, text_end, rules, report=print, red=True):
     for rule in rules:
         validate_stub(rule)
         groups.setdefault(rule['name'], []).append(rule)
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         for name in groups: report(f'{"[RED] " if red else ""}stub {name!r} skipped: {e}')
         return []
@@ -549,7 +563,18 @@ class Function:
     def __init__(self, module, start, calls):
         self.module, self.start, self.end, self.calls = module, start, module.functions[start], calls
         self.words = list(struct.unpack_from('<' + 'I' * ((self.end - start) // 4), module.image, start))
-        self.text = memoryview(bytes(module.image[:module.text_end // 4 * 4])).cast('I')
+
+    @property
+    def text(self):
+        """Read-only uint32 view of the module's text words, shared via Image when available."""
+        view = getattr(self.module, 'text', None)
+        if view is not None:
+            return view
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(self.module.image[:min(self.module.text_end, len(self.module.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _decoded(self):
         code = struct.pack('<' + 'I' * len(self.words), *(BRK if w == TRAP_WORD else w for w in self.words))
@@ -667,7 +692,7 @@ def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias
     def missed(name, why):
         report(f'{"[RED] " if red else ""}function patch {name!r} skipped: {why}')
         if outcomes is not None: outcomes.append((name, None, why))
-    try: module = Image(image, text_end)
+    try: module = _as_image(image, text_end)
     except MatchError as e:
         for name in groups: missed(name, str(e))
         return []

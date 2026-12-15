@@ -594,7 +594,7 @@ def _s0_dead_after(fn, start_off):
 
 def _callers_of(module, target):
     """{fn_start: [bl_offset_in_fn, ...]} for every verified unwind function that directly calls target."""
-    words = memoryview(bytes(module.image[:module.text_end // 4 * 4])).cast('I')
+    words = module.text
     out = {}
     for start, end in module.functions.items():
         for i in range(start // 4, end // 4):
@@ -779,26 +779,26 @@ movie_frame = 'movie frame: the pictures the player has taken (its +0xc), not 1 
 def _locate_movie_frame(module):
     """Locate both movie draw functions' +0x2f8 frame increments (immune to callee-hash drift across updates)."""
     starts = sorted(module.functions)
+    ws = module.text
     hits = []
     for add_addr in _find_word(module.image, module.text_end, 0x11000508):   # add w8, w8, #1
-        start = _enclosing_fn(starts, module.functions, add_addr)
-        if start is None: continue
-        fn = Function(module, start, [])
-        idx = (add_addr - start) // 4
-        if idx < 6 or idx + 1 >= len(fn.words): continue
-        ws = fn.words
-        ldr_w, str_w = ws[idx - 1], ws[idx + 1]
+        k = add_addr // 4
+        if k < 6 or k + 1 >= len(ws): continue
+        ldr_w, str_w = ws[k - 1], ws[k + 1]
         if (ldr_w & 0xfffffc1f) != 0xb942f808: continue   # ldr w8, [xR, #0x2f8]
         reg = (ldr_w >> 5) & 31
         if not 19 <= reg <= 28 or str_w != (0xb902f808 | (reg << 5)): continue   # str w8, [xR, #0x2f8]
         # Directly preceded by: ldr x0, [xR, #0x10]; bl <helper>; tbz w0, #0, ...; mov w8, #1; strb w8, [xR, #0x29]
-        if (ws[idx - 6] != (0xf9400800 | (reg << 5))
-                or (ws[idx - 5] & 0xfc000000) != 0x94000000
-                or (ws[idx - 4] & 0xfff8001f) != 0x36000000
-                or ws[idx - 3] != 0x52800028
-                or ws[idx - 2] != (0x3900a408 | (reg << 5))):
+        if (ws[k - 6] != (0xf9400800 | (reg << 5))
+                or (ws[k - 5] & 0xfc000000) != 0x94000000
+                or (ws[k - 4] & 0xfff8001f) != 0x36000000
+                or ws[k - 3] != 0x52800028
+                or ws[k - 2] != (0x3900a408 | (reg << 5))):
             continue
-        helper = start + (idx - 5) * 4 + _signed(ws[idx - 5] & 0x3ffffff, 26) * 4
+        start = _enclosing_fn(starts, module.functions, add_addr)
+        if start is None or add_addr - start < 24 or add_addr + 8 > module.functions[start]: continue
+        idx = (add_addr - start) // 4
+        helper = add_addr - 20 + _signed(ws[k - 5] & 0x3ffffff, 26) * 4
         old_hex = struct.pack('<II', ldr_w, 0x11000508).hex()
         new_hex = struct.pack('<II', 0xf9400808 | (reg << 5), 0xb9400d08).hex()   # ldr x8, [xR, #0x10]; ldr w8, [x8, #0xc]
         why = f'{movie_frame} (ldr w8, [x{reg}, #0x2f8]; add w8, w8, #1 → ldr x8, [x{reg}, #0x10]; ldr w8, [x8, #0xc])'

@@ -327,8 +327,8 @@ lunar_control_buffer_cursor_binding = [{
 #   so RenderThread only wakes after set_resolve has published [renderer + 0x1210..0x1224].
 def _locate_peace_walker_render_thread_sync(module):
     """Locate Peace Walker's render-thread handshake structurally without whole-function hashes."""
-    img, text_end = module.image, module.text_end
-    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+    text_end = module.text_end
+    words = module.text
 
     def resolve_thunk(sym):
         hits = []
@@ -969,7 +969,7 @@ def locate_monolith_region_lock(module):
     top_va = _find_cstring(img, text_end, b'CloudTop')
     work_va = _find_cstring(img, text_end, b'CloudWork')
 
-    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+    words = module.text
     data_refs = _find_x2_string_refs(words, 0, len(words), data_va)
     if len(data_refs) != 1:
         raise MatchError(f'{len(data_refs)} x2 references to CloudData (need exactly one)')
@@ -1211,7 +1211,7 @@ def locate_monolith_region_lock_s2(module):
     img, text_end = module.image, module.text_end
     shd_va = _find_cstring(img, text_end, b'/monolib/shader/cloud/shd_cloud.wishp')
 
-    words = memoryview(bytes(img[:text_end // 4 * 4])).cast('I')
+    words = module.text
     shd_refs = _find_string_refs(words, 0, len(words), shd_va)
     if len(shd_refs) != 1:
         raise MatchError(f'{len(shd_refs)} references to shd_cloud.wishp (need exactly one)')

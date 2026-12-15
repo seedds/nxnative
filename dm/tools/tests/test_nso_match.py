@@ -1126,5 +1126,32 @@ class Patches(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(bad_rule)
 
+    def test_image_shares_lazy_text_view(self):
+        from nso_match import Function, locate_stub, locate_stubs
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        self.assertIsNone(mod._text)
+        fn1 = Function(mod, 0x200, [])
+        fn2 = Function(mod, 0x300, [])
+        # Constructing Function does not force a full .text copy until accessed.
+        self.assertIsNone(mod._text)
+        self.assertIs(fn1.text, mod.text)
+        self.assertIs(fn2.text, mod.text)
+        self.assertIs(fn1.text.obj, fn2.text.obj)
+        # Reusing an Image across resolve / locate_stub / locate_stubs shares mod._text.
+        got = resolve(mod, 0x2000, [{'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+        fs = locate_stub(mod, 0x2000, [{'name': 'step', 'locate': lambda m: (0x200, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        assert fs is not None
+        self.assertEqual(fs[1:], (0x200, {}, 'ok'))
+        st = locate_stubs(mod, 0x2000, [{'name': 'stub', 'locate': lambda m: (0x300, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        self.assertEqual(st[0][1:], (0x300, {}, 'ok'))
+        # Test helpers built via Image.__new__(Image) or duck-typed mocks lazily expose .text.
+        bare = Image.__new__(Image)
+        bare.image, bare.text_end, bare.functions = img, 0x2000, {0x200: 0x208}
+        self.assertEqual(Function(bare, 0x200, []).text[0x200 // 4], MOV)
+        mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
+        self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
+
 
 if __name__ == '__main__': unittest.main()

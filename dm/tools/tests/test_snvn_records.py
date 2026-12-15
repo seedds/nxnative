@@ -119,12 +119,18 @@ class SnvnRecords(unittest.TestCase):
         self.assertTrue(all('#SNVN@' in w for w, _, _, _ in out_nvn1))
         self.assertEqual([code for _, _, _, code in out_nvn1], [vs1, ps1])
 
-        # Sibling program filter keeps NVN2 shaders/pairs and drops NVN1 shaders/pairs.
+        # Target-architecture filter keeps matching generation shaders/pairs and drops the other generation.
         u2 = ss.uniq_keys(out_nvn2); p2 = ss.var_pairs(out_nvn2)
         u1 = ss.uniq_keys(out_nvn1); p1 = ss.var_pairs(out_nvn1)
         _, kept, kept_pairs, _ = ss._filter_sibling_nvn2(('program/0/MaterialArchive.arc', {**u1, **u2}, p1 | p2, {}))
         self.assertEqual(set(kept), set(u2))
         self.assertEqual(kept_pairs, p2)
+        _, kept_nx, kept_nx_pairs, _ = ss._filter_target_nvn2(('aoc/1/Archive/test.ounce.bea', {**u1, **u2}, p1 | p2, {}), False)
+        self.assertEqual(set(kept_nx), set(u1))
+        self.assertEqual(kept_nx_pairs, p1)
+        _, kept_all, kept_all_pairs, _ = ss._filter_target_nvn2(('Archive/test.bea', {**u1, **u2}, p1 | p2, {}), None)
+        self.assertEqual(set(kept_all), set(u1) | set(u2))
+        self.assertEqual(kept_all_pairs, p1 | p2)
 
 
 if __name__ == '__main__':

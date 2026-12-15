@@ -2857,7 +2857,7 @@ def snvn_shaders(d, label, *, nvn2=None):
     """Retro Studios' engine (Donkey Kong Country: Tropical Freeze, Metroid Prime Remastered, Metroid Prime 4: Beyond): NVN programs in SNVN chunks (Switch 1) or NVN2 chunks (Switch 2),
     beside the D3D bytecode (DXBC) of the same materials in an SDX chunk. MaterialArchive.arc is one RFRM 'MTRL' form holding them; the .pak archives hold more in their MTRL resources
     (rfrm_shaders). Each record is one program, so its stages pair with each other (var_pairs)"""
-    use_nvn2 = TARGET_NVN2 if nvn2 is None else nvn2
+    use_nvn2 = bool(TARGET_NVN2) if nvn2 is None else nvn2
     want = NVN2 if use_nvn2 else SNVN
     kind = 'NVN2' if use_nvn2 else 'SNVN'
     out = []
@@ -5382,9 +5382,9 @@ NV_STAGES = ['vs', 'ps', 'gs', 'hs', 'ds', 'cs']   # NVN stage order
 UNITY_NVN2_HEADER = '<37i'
 COMMON, TREES = None, {}   # Unity common strings and borrowed type trees (given when the pool starts)
 ZDICTS, _ZD = {}, {}       # zstd dictionaries by ID (given when the pool starts) and their digested form in this process
-TARGET_NVN2 = False        # whether the target program's SDK is built for Switch 2 (spec: Ounce)
+TARGET_NVN2: bool | None = None   # whether the target program's SDK is Switch 2 (True = Ounce/NVN2, False = NX/NVN1, None = unknown)
 
-def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2=False):
+def _pool_init(common, trees, zdicts, roots, yaz0_ok=True, target_nvn2: bool | None = None):
     global COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2
     COMMON, TREES, ZDICTS, _YAZ0_NATIVE, TARGET_NVN2 = common, trees, zdicts, yaz0_ok, target_nvn2
     descriptors = ExitStack()
@@ -6411,13 +6411,18 @@ class DeferredUnity:
         self.args = args
         self.trees = trees
 
-def _filter_sibling_nvn2(res):
+def _filter_target_nvn2(res, want_nvn2):
     rel, uniq, pr, extra = res
-    if not uniq or isinstance(extra, (DeferredUnity, tuple)): return res
-    kept = {k: v for k, v in uniq.items() if nvn2_ctl(v[2])}
+    if want_nvn2 is None or not uniq or isinstance(extra, (DeferredUnity, tuple)): return res
+    kept = {k: v for k, v in uniq.items() if bool(nvn2_ctl(v[2])) == want_nvn2}
     if len(kept) == len(uniq): return res
     pr = {p for p in pr if all(k == '-' or k in kept for k in (p[:3] if len(p) == 4 else p[:2]))}
     return rel, kept, pr, extra
+
+
+def _filter_sibling_nvn2(res):
+    return _filter_target_nvn2(res, True)
+
 
 def scan_file(args):
     """→ (relative path, {key: …}, pairs, extra); extra = Unity type trees, a DeferredUnity scan, or ('unreadable', first reason, files left out).
@@ -6425,7 +6430,8 @@ def scan_file(args):
     archive used to end the whole split with nothing written (PR #282: one of Mario Strikers: Battle League's 879 Next Level Games archives). main reports them"""
     try:
         res = scan_file_in(args)
-        return _filter_sibling_nvn2(res) if args[1].startswith('program/') else res
+        want = True if args[1].startswith('program/') else TARGET_NVN2
+        return _filter_target_nvn2(res, want)
     except (Exception, SystemExit) as e:   # red() is a SystemExit
         why = unreadable_why(e, args[1])
         print(f'[RED] {why} (its shaders are left out)', flush=True)
@@ -7736,15 +7742,23 @@ def source_files(romfs, tag=''):
                   for dp, _, fs in os.walk(romfs) for f in fs)
 
 
-def sdk_is_ounce(main_v):
-    """Whether any target build's SDK beside main was compiled for Switch 2 (spec: Ounce)."""
+def sdk_target_nvn2(main_v):
+    """Target shader architecture from the SDK beside main: True for Switch 2 (spec: Ounce), False for Switch 1 (non-Ounce sdk present), None if no sdk file is present."""
+    saw_sdk = False
     for mainnso in main_v:
         exefs = os.path.dirname(os.path.abspath(mainnso))
         for name in ('sdk', *(f'subsdk{i}' for i in range(8))):
             p = os.path.join(exefs, name)
-            if os.path.isfile(p) and b'spec: Ounce' in nso_image(p):
-                return True
-    return False
+            if os.path.isfile(p):
+                if name == 'sdk': saw_sdk = True
+                if b'spec: Ounce' in nso_image(p):
+                    return True
+    return False if saw_sdk else None
+
+
+def sdk_is_ounce(main_v):
+    """Whether any target build's SDK beside main was compiled for Switch 2 (spec: Ounce)."""
+    return sdk_target_nvn2(main_v) is True
 
 
 def main():
@@ -7774,7 +7788,7 @@ def main():
     # The RomFS and main lists pair one to one; the output is their union (keys are content hashes, shaders shared by versions appear once).
     # The first version's source column is unchanged; later versions are prefixed with their workspace directory name (e.g. v327680): /v327680/Shader/…, main@v327680. They sort after the first version, so existing rows keep their package indices.
     if len(romfs_v) != len(main_v): red(f'{len(romfs_v)} RomFS and {len(main_v)} main: they must pair one to one')
-    TARGET_NVN2 = sdk_is_ounce(main_v)
+    TARGET_NVN2 = sdk_target_nvn2(main_v)
     registered = read_registered_sources(os.environ.get('DM_SPLIT_REGISTERED_MAP', ''))
     files, results, common = [], [], None
     for i, (romfs, mainnso) in enumerate(zip(romfs_v, main_v)):
@@ -7826,6 +7840,8 @@ def main():
         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if os.path.isdir(ued) else []   # AppleDouble metadata, not decoded shader archives
         if not names and uepak.unreal_paks(romfs, inline=False, mains=[mainnso]): red(f'the RomFS has Unreal paks, but there are no decoded shader code archives in {ued} (the NSP script writes them)')
         for nm in names: found += ue_shaders(open(os.path.join(ued, nm), 'rb').read(), f'/ue_shaders/{nm}')
+        if TARGET_NVN2 is not None:
+            found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
         results.append(('main', uniq_keys(found, registered), var_pairs(found), {}))
     for romfs in dlc_v:
         name = os.path.basename(os.path.normpath(romfs))

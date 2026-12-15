@@ -242,6 +242,19 @@ def _locate_allocate_alignment(module):
         ]))
     if len(matches) != 1:
         raise MatchError(f'{alignment}: expected 1 match, got {len(matches)}')
+    # Older allocators use the same size-class selection. Their paired rule
+    # already changes the 1 GB class to 32 MB along with the node reservation.
+    start, cuts = matches[0]
+    sites = {start + off for off, *_ in cuts}
+    for rule in MATCH_CUTS['sdk']:
+        if rule['name'] != old_vamm:
+            continue
+        try:
+            paired = module.match_patch(rule)
+        except MatchError:
+            continue
+        if any(off in sites for off, *_ in paired):
+            raise MatchError('alignment covered by the older VammManager pair')
     return matches[0]
 
 

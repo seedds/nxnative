@@ -2071,6 +2071,23 @@ class Registry(unittest.TestCase):
             return ws
 
         node_rule, align_rule = rules[m.node_area], rules[m.alignment]
+        # The old allocator also matches the structural size-class test. Only
+        # a complete constructor + allocator pair owns its 1 GB instruction.
+        ctor = [0x320203e9, 0x320203ea, 0xd65f03c0]
+        img = make_sdk_image({0x100: ctor, 0x400: make_align_fn(orr=True)})
+        legacy = nso_match.Image(img, 0x2000).patch_recipe([
+            (0x100, 'e9030232', '0980a052', 'limit'),
+            (0x104, 'ea030232', '0a80a052', 'occupied'),
+            (0x438, 'ea030232', '0a40a052', 'alignment'),
+        ], m.old_vamm)
+        with mock.patch.dict(m.MATCH_CUTS, sdk=[legacy, node_rule, align_rule]):
+            def resolve_sdk(data):
+                return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
+            self.assertEqual([(c[0], c[2]) for c in resolve_sdk(img)],
+                             [(0x100, '0980a052'), (0x104, '0a80a052'), (0x438, '0a40a052')])
+            self.assertEqual([c[2] for c in resolve_sdk(make_sdk_image({0x400: make_align_fn(orr=True)}))],
+                             ['0b04a052', '0a04a052', '0804a052'])
+
         for label, fns, exp_offs, exp_news in [
             ('node_mov_reallocated_regs', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, rd0=12, rd1=14)},
              [0x400 + 16, 0x400 + 120], ['0c7ca052', '0e7ca052']),

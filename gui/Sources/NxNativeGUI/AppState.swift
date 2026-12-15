@@ -82,6 +82,7 @@ public final class AppState {
     private var libraryScanTask: Task<Void, Never>?
     private var libraryScanGeneration: UInt64 = 0
     public var runningGameIDs: Set<String> = []
+    public var stoppingGameIDs: Set<String> = []
     public var trashingGameIDs: Set<String> = []
     public var changingIconGameIDs: Set<String> = []
     public var iconRevisions: [String: Int] = [:]
@@ -525,17 +526,21 @@ public final class AppState {
             try gameLauncher.launch(game: game, options: options) { [weak self] result in
                 Task { @MainActor in
                     self?.runningGameIDs.remove(result.gameID)
+                    self?.stoppingGameIDs.remove(result.gameID)
                     self?.lastSessionResults[result.gameID] = result
                 }
             }
             runningGameIDs.insert(game.id)
+            stoppingGameIDs.remove(game.id)
         } catch {
             launchErrorMessage = error.localizedDescription
         }
     }
 
     public func stopGame(_ game: GameBundle) {
-        gameLauncher.stop(gameID: game.id)
+        if gameLauncher.stop(gameID: game.id) == .requestedGracefulQuit {
+            stoppingGameIDs.insert(game.id)
+        }
     }
 
     // MARK: - Building Games

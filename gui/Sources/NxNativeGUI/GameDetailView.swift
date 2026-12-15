@@ -55,6 +55,10 @@ struct GameDetailView: View {
         state.runningGameIDs.contains(game.id)
     }
 
+    private var isStopping: Bool {
+        state.stoppingGameIDs.contains(game.id)
+    }
+
     private var isChangingIcon: Bool {
         state.changingIconGameIDs.contains(game.id)
     }
@@ -241,7 +245,7 @@ struct GameDetailView: View {
                     Button(role: .destructive) {
                         state.stopGame(game)
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        Label(isStopping ? "Force Stop" : "Stop", systemImage: "stop.fill")
                     }
                     .buttonStyle(.borderedProminent)
                 } else {

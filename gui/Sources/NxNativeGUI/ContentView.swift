@@ -798,6 +798,7 @@ struct ContentView: View {
                             game: game,
                             iconRevision: state.iconRevisions[game.id] ?? 0,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            isStopping: state.stoppingGameIDs.contains(game.id),
                             isRebuilding: rebuilding,
                             isChangingIcon: changingIcon,
                             freshness: state.freshness[game.id],
@@ -1013,6 +1014,7 @@ private struct SimpleGameCard: View {
     let game: GameBundle
     let iconRevision: Int
     let isRunning: Bool
+    let isStopping: Bool
     let isRebuilding: Bool
     let isChangingIcon: Bool
     let freshness: AppFreshness?
@@ -1060,12 +1062,12 @@ private struct SimpleGameCard: View {
 
                 HStack(spacing: 4) {
                     if isRunning {
-                        Text("Running")
+                        Text(isStopping ? "Stopping…" : "Running")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(.green, in: Capsule())
+                            .background(isStopping ? .orange : .green, in: Capsule())
                     }
                     Text(game.isSwitch2 ? "SW2" : "SW1")
                         .font(.caption2.weight(.semibold))
@@ -1092,7 +1094,7 @@ private struct SimpleGameCard: View {
             HStack(spacing: 6) {
                 if isRunning {
                     Button(role: .destructive, action: onStop) {
-                        Label("Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
+                        Label(isStopping ? "Force Stop" : "Stop", systemImage: "stop.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1127,7 +1129,7 @@ private struct SimpleGameCard: View {
         .onTapGesture(count: 1) { onConfigure() }
         .contextMenu {
             Button("Play", action: onPlay).disabled(isRunning || isRebuilding || isChangingIcon)
-            if isRunning { Button("Stop", role: .destructive, action: onStop) }
+            if isRunning { Button(isStopping ? "Force Stop" : "Stop", role: .destructive, action: onStop) }
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button(isChangingIcon ? "Changing Icon…" : "Change Icon…", action: onChangeIcon)

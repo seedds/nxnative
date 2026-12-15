@@ -2513,12 +2513,14 @@ static int buf_usage_valid(GLenum usage) {
 static void buf_data(buf_t *b, GLsizeiptr size, const void *data, GLenum usage, const char *fn) {
     if (size < 0) { gl_error_at(GL_INVALID_VALUE, fn); return; }
     if (b->immutable) { gl_error_at(GL_INVALID_OPERATION, fn); return; }
-    b->usage = usage;
-    if (size == 0) { b->mb = nil; b->size = 0; b->use = 0; b->write_use = 0; return; }
+    if (size == 0) { b->mb = nil; b->size = 0; b->use = 0; b->write_use = 0; b->usage = usage; b->mapped = 0; b->map_ptr = NULL; return; }
     @autoreleasepool {
-        if (!b->mb || b->mb.length < (NSUInteger)size || b->use > atomic_load(&g_done) || b->mb.length > (NSUInteger)size * 2 + 4096)
-            b->mb = [g_dev newBufferWithLength:(size + 15) & ~(GLsizeiptr)15 options:MTLResourceStorageModeShared];
-        b->size = size; b->use = 0; b->write_use = 0;
+        if (!b->mb || b->mb.length < (NSUInteger)size || b->use > atomic_load(&g_done) || b->mb.length > (NSUInteger)size * 2 + 4096) {
+            id<MTLBuffer> nb = [g_dev newBufferWithLength:((NSUInteger)size + 15) & ~(NSUInteger)15 options:MTLResourceStorageModeShared];
+            if (!nb) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
+            b->mb = nb;
+        }
+        b->size = size; b->use = 0; b->write_use = 0; b->usage = usage; b->mapped = 0; b->map_ptr = NULL;
         if (data) memcpy(b->mb.contents, data, size); else memset(b->mb.contents, 0, size);
     }
 }
@@ -2537,13 +2539,18 @@ GLB(glNamedBufferData, void, GLuint name, GLsizeiptr size, const void *data, GLe
 static void buf_storage(buf_t *b, GLsizeiptr size, const void *data, GLbitfield flags, const char *fn) {
     if (size <= 0) { gl_error_at(GL_INVALID_VALUE, fn); return; }
     if (b->immutable) { gl_error_at(GL_INVALID_OPERATION, fn); return; }
-    @autoreleasepool { b->mb = [g_dev newBufferWithLength:(size + 15) & ~(GLsizeiptr)15 options:MTLResourceStorageModeShared]; }
-    b->size = size; b->use = 0; b->immutable = 1; b->dynamic_storage = (flags & GL_DYNAMIC_STORAGE_BIT) != 0;
+    @autoreleasepool {
+        id<MTLBuffer> nb = [g_dev newBufferWithLength:((NSUInteger)size + 15) & ~(NSUInteger)15 options:MTLResourceStorageModeShared];
+        if (!nb) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
+        b->mb = nb;
+    }
+    b->size = size; b->use = 0; b->write_use = 0; b->mapped = 0; b->map_ptr = NULL;
+    b->immutable = 1; b->dynamic_storage = (flags & GL_DYNAMIC_STORAGE_BIT) != 0;
     if (data) memcpy(b->mb.contents, data, size);
 }
 GLB(glBufferStorage, void, GLenum target, GLsizeiptr size, const void *data, GLbitfield flags) {
     buf_t *b = bound_buf(target);
-    if (!b || size <= 0) { RED1("glBufferStorage(%#x, %ld) with no buffer bound", target, (long)size); return; }
+    if (!b) { RED1("glBufferStorage(%#x, %ld) with no buffer bound", target, (long)size); return; }
     buf_storage(b, size, data, flags, __func__);
 }
 GLB(glNamedBufferStorage, void, GLuint name, GLsizeiptr size, const void *data, GLbitfield flags) {

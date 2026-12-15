@@ -1724,8 +1724,8 @@ static void translate_insn(emit_t *e, uint32_t w) {
             }
             ok = 1;
         }
-        // SMMUL[R] / SMMLA[R] / SMMLS[R]: mop1 == 0x15, (mop2 & 5) == 0 (0=SMMLA/SMMUL, 6=SMMLS)
-        else if (mop1 == 0x15u && ((mop2 & 5u) == 0 || (mop2 & 5u) == 4)) {
+        // SMMUL[R] / SMMLA[R] / SMMLS[R]: mop1 == 0x15, bits 7:6 == 0 (SMMUL/SMMLA) or 3 (SMMLS, Ra!=15), bit 5 == R
+        else if (mop1 == 0x15u && ((mop2 & 6u) == 0 || ((mop2 & 6u) == 6 && rd != 15))) {
             int ra = rd, dst = rn, a = rm, b = (int)((w >> 8) & 0xF);
             int R = (int)((w >> 5) & 1);
             int is_sub = (int)((w >> 6) & 3u) == 3;

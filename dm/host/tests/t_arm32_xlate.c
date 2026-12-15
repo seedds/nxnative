@@ -144,6 +144,15 @@ static void run_arm32_prog(const uint32_t *insns, size_t ninsns, arm32_ctx_t *ct
     free(tr_off);
 }
 
+static uint32_t ref_smmul_family(int32_t a, int32_t b, int32_t ra, int has_acc, int is_sub, int round) {
+    __int128 acc = (__int128)ra * ((__int128)1 << 32);
+    __int128 res = (__int128)a * (__int128)b;
+    if (is_sub) res = acc - res;
+    else if (has_acc) res = acc + res;
+    if (round) res += ((__int128)1 << 31);
+    return (uint32_t)((unsigned __int128)res >> 32);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0]) g_xlate_path = argv[1];
     // Map a 4 GiB guest window (only commit 16 MiB around test area)
@@ -423,6 +432,68 @@ int main(int argc, char **argv) {
         assert(mins[0] == -1.25f && mins[1] == 3.75f);
         assert(!memcmp(ctx.v + 20 * 8, mask, sizeof mask));
         assert(ctx.v[23 * 8] == 0xcd && ctx.v[23 * 8 + 1] == 0xab && ctx.v[23 * 8 + 2] == 0);
+    }
+    // Test 8: SMMUL[R] / SMMLA[R] / SMMLS[R] signed arithmetic, rounding boundaries, overflow, aliasing, and reserved encodings
+    {
+        static const struct { int32_t a, b, ra; } cases[] = {
+            { 0, 0, 0 },
+            { 1, 0x7FFFFFFF, 0 },                     // low32 = 0x7FFFFFFF (just below rounding threshold)
+            { 2, 0x40000000, 0 },                     // low32 = 0x80000000 (exact rounding threshold)
+            { -2, 0x40000000, 0 },                    // negative exact rounding boundary (-0x80000000)
+            { -1, 0x7FFFFFFF, 0 },                    // negative just above -0x80000000
+            { -3, 0x2AAAAAAB, 0 },                    // -0x80000001 (just below negative rounding threshold)
+            { -1, (int32_t)0x80000000u, 0 },          // -1 * INT32_MIN = +0x80000000
+            { (int32_t)0x80000000u, (int32_t)0x80000000u, 0x7FFFFFFF },          // INT32_MIN^2 + INT32_MAX<<32 overflow
+            { (int32_t)0x80000000u, (int32_t)0x80000000u, (int32_t)0xC0000000u }, // unsigned 64-bit wrap to 0
+            { (int32_t)0x80000000u, (int32_t)0x80000000u, (int32_t)0x80000000u }, // SMMLS underflow below INT64_MIN
+            { 2, 0x40000000, -1 },                    // rounding carry wraps -1 -> 0
+            { 2, 0x40000000, 0x7FFFFFFF },            // rounding carry crosses INT32_MAX -> INT32_MIN
+            { -123456789, 987654321, -555555555 },    // general negative/positive operands
+            { -123456789, -987654321, 555555555 },    // negative * negative
+        };
+        const uint32_t prog[] = {
+            0xE754F211u, // smmul  r4, r1, r2
+            0xE755F231u, // smmulr r5, r1, r2
+            0xE7563211u, // smmla  r6, r1, r2, r3
+            0xE7573231u, // smmlar r7, r1, r2, r3
+            0xE75832D1u, // smmls  r8, r1, r2, r3
+            0xE75932F1u, // smmlsr r9, r1, r2, r3
+            0xE7511231u, // smmlar r1, r1, r2, r1 (dst == a == ra aliasing)
+            0xE12FFF1Eu, // bx lr
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            arm32_ctx_t ctx = {0};
+            ctx.r[13] = 0x10080000u;
+            ctx.r[1] = (uint32_t)cases[i].a;
+            ctx.r[2] = (uint32_t)cases[i].b;
+            ctx.r[3] = (uint32_t)cases[i].ra;
+            ctx.nzcv = 0xA0000000u; // N=1, Z=0, C=1, V=0: verify flags stay untouched
+            g_last_fb_word = 0;
+            run_arm32_prog(prog, sizeof(prog) / 4, &ctx, 0x00400000u);
+            assert(g_last_fb_word == 0);
+            assert(ctx.r[4] == ref_smmul_family(cases[i].a, cases[i].b, 0, 0, 0, 0));
+            assert(ctx.r[5] == ref_smmul_family(cases[i].a, cases[i].b, 0, 0, 0, 1));
+            assert(ctx.r[6] == ref_smmul_family(cases[i].a, cases[i].b, cases[i].ra, 1, 0, 0));
+            assert(ctx.r[7] == ref_smmul_family(cases[i].a, cases[i].b, cases[i].ra, 1, 0, 1));
+            assert(ctx.r[8] == ref_smmul_family(cases[i].a, cases[i].b, cases[i].ra, 1, 1, 0));
+            assert(ctx.r[9] == ref_smmul_family(cases[i].a, cases[i].b, cases[i].ra, 1, 1, 1));
+            assert(ctx.r[1] == ref_smmul_family(cases[i].a, cases[i].b, cases[i].a, 1, 0, 1));
+            assert(ctx.nzcv == 0xA0000000u);
+        }
+        // Reserved mop2 encodings (2, 3, 4, 5) and SMMLS[R] with Ra==15 must stay on fallback.
+        static const uint32_t invalid[] = {
+            0xE750F251u, 0xE750F271u, 0xE750F291u, 0xE750F2B1u,
+            0xE750F2D1u, 0xE750F2F1u,
+        };
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            arm32_ctx_t ctx = {0};
+            ctx.r[13] = 0x10080000u;
+            const uint32_t fb_prog[] = { invalid[i], 0xE12FFF1Eu };
+            g_last_fb_word = 0;
+            run_arm32_prog(fb_prog, 2, &ctx, 0x00400000u);
+            assert(g_last_fb_word == invalid[i]);
+        }
+        printf("PASS test 8 (smmul[r]/smmla[r]/smmls[r] arithmetic, rounding, overflow, aliasing, reserved fallbacks)\n");
     }
     {
         mixed = 1;

@@ -67,7 +67,7 @@ def write_nup(path, packages, *, update_flags=0, raw_romfs=False, program_exefs=
         return t
     recs = []
     for kind, tid, ver, tree, meta in packages:
-        t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
+        t = {k: nest(v) if k == 'romfs' and not raw_romfs else v for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
         if program_exefs is not None and 'program' in sub:
@@ -585,6 +585,28 @@ class ImageReuse(Base):
 
 
 class Pack(Base):
+    def test_package_root_control_supplies_scan_ids_and_extracted_version(self):
+        control = bytearray(control_nacp('Test Game', '', '3.0.0'))
+        struct.pack_into('<I', control, 0x302C, 5)
+        struct.pack_into('<QQ', control, nacp.NACP_AOC_BASE, TID + 0x3000, TID)
+        tree = {**version(), 'control.nacp': bytes(control)}
+        write_nup(self.path, [(1, TID, VER, tree, shifted([(1, npdm(TID))])),
+                              (2, TID + 0x3001, 0, {'romfs': {'data': b'dlc'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, base, updates, dlc = pack_nup.scan(n)
+        self.assertEqual(list(dlc), [n.aoc_base + 1])
+        pack_nup.pack_version(n, updates[VER], base, app, self.out(), say=lambda s: None)
+        path = self.out() / 'control.nacp'
+        self.assertEqual(nacp.display_version(path), '3.0.0')
+        self.assertEqual(nacp.languages(path), ['en-US', 'ja'])
+
+    def test_package_root_control_is_only_a_fallback(self):
+        root = control_nacp('Other', '', '2.0.0')
+        write_nup(self.path, [(0, TID, 0, {**version(), 'control.nacp': root}, META),
+                              (1, TID, VER, {**version(), 'control.nacp': b'short'}, b'')])
+        _, base, updates, _ = pack_nup.scan(self.open())
+        self.assertEqual(nacp.version_data(base.meta()[pack_nup.T_NACP]), '1.2.3')
+        self.assertNotIn(pack_nup.T_NACP, updates[VER].meta())
+
     def test_display_label_is_numeric_and_belongs_to_the_package(self):
         labels = [(b'1.1.1', '1.1.1'), (b'v1.8.0', '1.8.0'), (b'2.1', '2.1'), (b'4', '4'),
                   (b'', ''), (b'1.8.0 beta', ''), (b'1.2.3.4', ''), ('١.٢.٣'.encode(), ''),

@@ -118,6 +118,13 @@
 - **Fix:** `Package.meta()` normalizes a shifted block at read time. NACP and icon payloads determine the numbering when they can, with type 0 or a non-32-byte type 7 as fallback markers ([nup PR #32](https://github.com/a55uka/nup/pull/32)). The same reader omits NACP records whose size differs from `0x4000` before scanning or extraction uses them. Extraction reports these decisions once per package.
 - **Found on:** a sample written with upstream `nup` at `a4840f06` reproduced the swapped files. A Resident Evil 4 archive confirmed shifted numbering. A Super Mario Bros. Wonder archive contained a valid NACP at type 2 alongside shifted records.
 
+### A NUP loses the version and languages in its control.nacp
+
+- **Symptom:** An update has a `control.nacp` file, but the extraction omits it. The derived profile reports `?` for the display version and the language picker offers every language.
+- **Cause:** The NUP stores the file beside `exefs/` and `romfs/` in the update package. The reader looked only in the package's metadata block.
+- **Fix:** When the block has no usable NACP, `Package.meta()` reads the same package's root `control.nacp` after checking its declared size. The file reader verifies the hash and `nacp_like` rejects icons and program descriptors. Scanning and extraction use the same control data.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) v720896.
+
 ### Flattened Switch 2 Edition upgrade pack NUPs
 
 - **Symptom:** a single-program Switch 2 Edition NUP that flattens Switch 1's RomFS into program 1's `RomFS.img` and leaves the upgrade add-on apart in `aoc/` crashes at boot. Breath of the Wild – Nintendo Switch 2 Edition crashes on a null pointer reading `Model/TexH.byml` (`main+0x141117c`), and never mounts `conorig:` or `aocup:`. Super Mario Bros. Wonder – Nintendo Switch 2 Edition crashes 0.23 s into `nnMain` on a null `this` in a constructor (`CRASH sig=11 addr=0x8 pc=main+0x866688`), before it mounts a save: its heap manager has no root heap.

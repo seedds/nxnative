@@ -42,6 +42,7 @@ The first boot shows the language list: `A`, `LUp`, `A` picks English. The chara
 
 ## Found on this game
 
+- [Control data at the root of a NUP package](../../../docs/reference/packing.md#a-nup-loses-the-version-and-languages-in-its-controlnacp) supplies the update's display version and nine languages (resolved).
 - [Separate DLC for a NUP](../../../docs/reference/packing.md#separate-dlc-for-a-nup): the build omitted the marker add-on (resolved).
 - [An iOS build stops when the profile has no prewarm seed list](../../../docs/reference/packing.md#an-ios-build-stops-when-the-profile-has-no-prewarm-seed-list): the framework packaging step required an optional recorded list (resolved).
 

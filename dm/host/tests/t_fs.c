@@ -895,6 +895,55 @@ int main(void) {
         g_nmnt = 0;
     }
 
+    printf("⑬ host file opened on descriptor 0 works end-to-end and stays distinct from handle 0\n");
+    {   char s4[1100], f4[1200], lp[1200];
+        snprintf(s4, sizeof s4, "%s/fd0save", root);
+        snprintf(f4, sizeof f4, "%s/data.bin", s4);
+        snprintf(lp, sizeof lp, "%s/fd0.log", root);
+        mkdir(s4, 0755);
+        put(f4, "hello");
+        fflush(NULL);
+        pid_t pid = fork();
+        if (!pid) {
+            int bad = 0;
+            if (g_fslog) fclose(g_fslog);
+            g_fslog = NULL; g_fslog_ready = 0;
+            setenv("DM_SAVE", s4, 1);
+            setenv("DM_FSLOG", lp, 1);
+            g_nmnt = 0;
+            if (h_fs_MountSave("save", NULL) != RES_OK) _exit(1);
+            close(STDIN_FILENO);
+            if (fcntl(0, F_GETFD) != -1 || errno != EBADF) _exit(2);
+            uint64_t h = 0; size_t got = 0; int64_t sz = -1; char buf[32] = {0};
+            if (h_fs_OpenFile(&h, "save:/data.bin", MODE_READ | MODE_WRITE) != RES_OK) bad |= 1;
+            if (!h || (h & 15) || fh_fd(FH_IN(h)) != 0) bad |= 2;
+            if (h_fs_GetFileOpenMode(h) != (MODE_READ | MODE_WRITE) || h_fs_GetFileOpenMode(0) != 0) bad |= 4;
+            if (h_fs_GetFileSize(&sz, h) != RES_OK || sz != 5) bad |= 8;
+            if (h_fs_ReadFile(&got, h & ~7ull, 0, buf, sizeof buf) != RES_OK || got != 5 || memcmp(buf, "hello", 5)) bad |= 16;
+            if (h_fs_SetFileSize(h, 8) != RES_OK || h_fs_WriteFile(h, 0, "fd0works", 8, NULL) != RES_OK) bad |= 32;
+            if (h_fs_GetFileSize(&sz, h) != RES_OK || sz != 8 ||
+                h_fs_ReadFile(&got, h, 0, buf, sizeof buf) != RES_OK || got != 8 || memcmp(buf, "fd0works", 8)) bad |= 64;
+            got = 99;
+            if (h_fs_ReadFile(&got, 0, 0, buf, 4) != RES_FAIL || got != 0 ||
+                h_fs_WriteFile(0, 0, "x", 1, NULL) != RES_FAIL ||
+                h_fs_GetFileSize(&sz, 0) != RES_FAIL ||
+                h_fs_SetFileSize(0, 1) != RES_FAIL) bad |= 128;
+            h_fs_CloseFile(0);
+            if (fcntl(0, F_GETFD) == -1) bad |= 256;   // CloseFile(0) must not close fd 0
+            h_fs_CloseFile(h);
+            if (fcntl(0, F_GETFD) != -1 || errno != EBADF || h_fs_GetFileOpenMode(h) != 0) bad |= 512;
+            if (h_fs_Commit("save") != RES_OK) bad |= 1024;
+            if (g_fslog) fclose(g_fslog);
+            _exit(bad ? 10 + __builtin_ctz((unsigned)bad) : 0);
+        }
+        int st = 0; waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fd 0 open/read/write/size/close/commit all succeed (exit=%d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        CHECK(same(f4, "fd0works"), "committed file written through fd 0 has expected bytes");
+        char logbuf[1024] = {0}; FILE *lf = fopen(lp, "r");
+        if (lf) { fread(logbuf, 1, sizeof logbuf - 1, lf); fclose(lf); }
+        CHECK(strstr(logbuf, "\tsave:/data.bin\t") != NULL, "DM_FSLOG records guest path for fd 0");
+    }
+
     char cmd[1200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", root); system(cmd);
     printf("== %d checks, %d failed ==\n", checks, fails);
     return fails != 0;

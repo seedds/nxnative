@@ -494,6 +494,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Rune Factory 4 Special](010051D00E3A4000/README.md) | `010051D00E3A4000` | 1.0.1 (Mac opening verified) | 6.5.0 | Hakama / Marvelous (32-bit ARM) | NVN | — |
 | [Romancing SaGa 2: Revenge of the Seven](010045301B86C000/README.md) | `010045301B86C000` | 1.1.0 | 16.2.6 | Unreal Engine 4.27, Bink 2 | NVN | [60 fps target](010045301B86C000/README.md#frame-rate) |
 | [Romancing SaGa 3](0100D0400D27A000/README.md) | `0100D0400D27A000` | 1.0.2 (provisional Mac profile) | 7.3.0 | Unity 2017.4.20f2 IL2CPP, FMOD | NVN | [60 fps target](0100D0400D27A000/README.md#frame-rate), <!-- frame-rate-note --> experimental, [30 fps option](0100D0400D27A000/README.md#frame-rate) |
+| [Roots of Pacha](010091801BF70000/README.md) | `010091801BF70000` | 1.3.2.0 (Mac opening verified) | 16.2.3 | Unity 2021.3.26f1 IL2CPP, FMOD | NVN | — |
 | [Rune Factory 3 Special](0100E000191B4000/README.md) | `0100E000191B4000` | 1.0.4 | 14.3.0 | Unity 2020.3.40f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Rune Factory: Guardians of Azuma](01003AF0200B0000/README.md) | `01003AF0200B0000` | 1.1.4 | 18.3.1 | Unreal Engine 5.4.4, CRIWARE, Bink 2 | NVN | [60 fps target](01003AF0200B0000/README.md#frame-rate) |
 | [Sam & Max: The Devil's Playhouse](0100D5501857E000/README.md) | `0100D5501857E000` | 1.8.0 (provisional Mac profile) | 17.5.6 | Telltale Tool, FMOD | NVN | — |

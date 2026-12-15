@@ -183,12 +183,17 @@ int main(void) { @autoreleasepool {
         NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSString *realDir = g_bundle_dir;
         NSMutableArray *list = [NSMutableArray array];
         setenv("DM_PSO_BUNDLE", parted.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
-        EXPECT("parts: every file opened", 3, list.count);
+        EXPECT("parts: only render-bearing parts enter archp", 2, list.count);
         EXPECT("parts: every file one of the bundle's", 3, g_arch_bundles.count);
         EXPECT("parts: the first file first", 1, g_arch_bundles.count && list.count && list[0] == g_arch_bundles[0]);
+        EXPECT("parts: render parts tagged render-only", 1, arch_has_kind(g_arch_bundles[0], ARCH_KIND_RENDER) && !arch_has_kind(g_arch_bundles[0], ARCH_KIND_COMPUTE));
+        EXPECT("parts: compute part tagged compute-only", 1, !arch_has_kind(g_arch_bundles[2], ARCH_KIND_RENDER) && arch_has_kind(g_arch_bundles[2], ARCH_KIND_COMPUTE));
         EXPECT("parts: the first group's base", 1, bundle_render(pre_desc(@"v1", @"f1", 0)) != nil);
         EXPECT("parts: the second group's base", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
         EXPECT("parts: the second group's base is not in the first file", 0, [g_arch_bundles[0] newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f2", 0) error:nil] != nil);
+        NvShader *c1p = shader_load(@"c1_b", 5, 0);
+        MTL4ComputePipelineDescriptor *cp = [MTL4ComputePipelineDescriptor new]; cp.computeFunctionDescriptor = fn4_of_b(c1p->fn, 0);
+        EXPECT("parts: compute pipeline found in compute-only part", 1, bundle_compute(cp) != nil);
         NSString *txt = [NSString stringWithContentsOfFile:[tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
         NSString *prest = [NSString stringWithContentsOfFile:[parted stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
         EXPECT("parts: the probe finds the bases of every file", 1, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
@@ -233,6 +238,33 @@ int main(void) { @autoreleasepool {
         EXPECT("parts: strict parser rejects 01-of-01", 0, arch_part_number([gpu stringByAppendingString:@"-part-01-of-01.mtl4a"], pre, &nn, &mm));
         [list removeAllObjects]; pso_bundle_open(list, arch_plan(nil));
         EXPECT("parts: every file back, whole again", 1, g_arch_bundle_whole && pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        // Compute-only bundle (cover-only shader_pairs.tsv + compute shaders, as on Unreal / single-stage titles):
+        // opened into g_arch_bundles for compute lookups, excluded from archp (g_arch4p), and skipped without archive queries on render lookups.
+        NSString *compPairs = [tables stringByAppendingPathComponent:@"cover_only_pairs.tsv"];
+        put(compPairs, @"# kind: evidence\n# cover: single-stage padding pairs\nv1\tf1\n");
+        NSString *compOnly = [root stringByAppendingPathComponent:@"compute_only"];
+        EXPECT("compute-only bundle: built", 0, sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@ --shader-map %@/shader_map.tsv --out %@ --work %@/comp-work > %@/pso_comp_only.log 2>&1",
+                                                   tool, gpu, msl, compPairs, tables, compOnly, root, root]));
+        [list removeAllObjects]; setenv("DM_PSO_BUNDLE", compOnly.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
+        EXPECT("compute-only bundle: opened into g_arch_bundles", 1, g_arch_bundles.count);
+        EXPECT("compute-only bundle: excluded from render archp", 0, list.count);
+        EXPECT("compute-only bundle: tagged compute-only", 1, g_arch_bundles.count == 1 && !arch_has_kind(g_arch_bundles[0], ARCH_KIND_RENDER) && arch_has_kind(g_arch_bundles[0], ARCH_KIND_COMPUTE));
+        EXPECT("compute-only bundle: compute lookup hits", 1, bundle_compute(cp) != nil);
+        EXPECT("compute-only bundle: render lookup returns nil", 1, bundle_render(pre_desc(@"v1", @"f1", 0)) == nil);
+        {
+            NSArray<id<MTL4Archive>> *saved4p = g_arch4p, *saved4 = g_arch4;
+            uint64_t asks0 = atomic_load(&g_arch_asks);
+            g_arch4p = g_arch_bundles; g_arch4 = @[];
+            EXPECT("compute-only bundle: arch_lookup skips compute-only archive for render", 1, arch_lookup(pre_desc(@"v1", @"f1", 0), 0, NULL) == nil);
+            EXPECT("compute-only bundle: zero archive queries on skipped render lookup", asks0, atomic_load(&g_arch_asks));
+            g_arch4p = saved4p; g_arch4 = saved4;
+        }
+        // Render-only bundle (built with --no-compute): tagged render-only and skipped on compute lookups.
+        [list removeAllObjects]; setenv("DM_PSO_BUNDLE", batched.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
+        EXPECT("render-only bundle: opened into archp and g_arch_bundles", 1, g_arch_bundles.count == 1 && list.count == 1);
+        EXPECT("render-only bundle: tagged render-only", 1, arch_has_kind(g_arch_bundles[0], ARCH_KIND_RENDER) && !arch_has_kind(g_arch_bundles[0], ARCH_KIND_COMPUTE));
+        EXPECT("render-only bundle: compute lookup returns nil", 1, bundle_compute(cp) == nil);
+        EXPECT("render-only bundle: render lookup hits", 1, bundle_render(pre_desc(@"v1", @"f1", 0)) != nil);
         g_arch_bundle_whole = 1; g_arch_bundles = realAll; g_bundle_dir = realDir; setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1);
     }
     // Whether a vertex shader writes the layer is its reflection's layer_out (dmsh_entry.py layer_out), as shader_load takes it, not the layer's name in its library: one with layer

@@ -17030,6 +17030,16 @@ static int arch_prep_desc(MTL4PipelineDescriptor *d, id<MTLFunction> __strong ke
     }
     return 1;
 }
+// Stage kinds present in an archive's Mach-O __TEXT sections (arch_macho_ok). Attached to archives opened via arch_open() so compute-only
+// bundles (single-stage / Unreal titles with zero prebuild render pairs, or compute-only parts of multi-part bundles) stay out of g_arch4p
+// and skip guaranteed-miss direct-archive lookups + dev_fn XPC specialization (#4093). Zero (untagged or unrecognized sections) fails safe to both.
+enum { ARCH_KIND_RENDER = 1, ARCH_KIND_COMPUTE = 2 };
+static char g_arch_kinds_tag;
+static int arch_has_kind(id<MTL4Archive> a, uint8_t want) {
+    NSNumber *n = a ? objc_getAssociatedObject(a, &g_arch_kinds_tag) : nil;
+    uint8_t k = n ? (uint8_t)n.unsignedCharValue : 0;
+    return !k || (k & want) != 0;
+}
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
@@ -17073,8 +17083,9 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (ps && from_run) *from_run = arch_compact_takes(named);
         return ps;
     }
-    if (!plain) for (id<MTL4Archive> a in g_arch4p) { id ps = ask(a); if (ps) return ps; }
-    for (id<MTL4Archive> a in g_arch4) { id ps = ask(a); if (ps) { if (from_run) *from_run = arch_compact_takes(a); return ps; } }
+    uint8_t want_kind = compute ? ARCH_KIND_COMPUTE : ARCH_KIND_RENDER;
+    if (!plain) for (id<MTL4Archive> a in g_arch4p) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) return ps; }
+    for (id<MTL4Archive> a in g_arch4) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_run) *from_run = arch_compact_takes(a); return ps; } }
     return nil;
 }
 static ArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
@@ -17123,8 +17134,8 @@ static NSArray<id<MTL4Archive>> *g_arch_bundles; static NSString *g_bundle_dir; 
 // output folder (each flush period is also written as a pipelines script); g_prewarm_files: the prewarm files opened
 static int g_pre_tool; static NSString *g_pre_out; static _Atomic int g_pre_warm_failed;
 static NSUInteger g_prewarm_files; static NSMutableArray<id<MTL4Archive>> *g_prewarm_open;   // g_prewarm_open: the prewarm files, which g_arch_ix names without owning them
-// The ranges of an archive file that Metal reads when it opens it (arch_open): rd collects them while the container is checked, rd == NULL only checks
-typedef struct { uint64_t off[64], len[64]; int n; } arch_reads;
+// The ranges of an archive file that Metal reads when it opens it (arch_open) and the pipeline stage kinds present in its __TEXT sections: rd collects them while the container is checked, rd == NULL only checks
+typedef struct { uint64_t off[64], len[64]; int n; uint8_t kinds; } arch_reads;
 static void arch_reads_add(arch_reads *rd, uint64_t off, uint64_t len) { if (rd && len && rd->n < 64) { rd->off[rd->n] = off; rd->len[rd->n++] = len; } }
 // Metal's loader crashes on malformed containers rather than returning an error. Check the GPU image's load commands and referenced file ranges, including every slice of a
 // universal archive, before giving it to Metal. This checks the container, not the compiler's private payload: Metal still decides whether this system can use its binaries.
@@ -17146,6 +17157,11 @@ static int arch_macho_ok(int fd, uint64_t off, uint64_t size, arch_reads *rd) {
                 struct section_64 sc;
                 if (pread(fd, &sc, sizeof sc, (off_t)(off + pos + sizeof s + j * sizeof sc)) != sizeof sc) return 0;
                 if (!strncmp(sc.sectname, "__metallib", sizeof sc.sectname) && sc.offset <= size && sc.size <= size - sc.offset) arch_reads_add(rd, off + sc.offset, sc.size);
+                else if (sc.size) {
+                    if (!strncmp(sc.sectname, "__compute", sizeof sc.sectname)) rd->kinds |= ARCH_KIND_COMPUTE;
+                    else if (!strncmp(sc.sectname, "__vertex", sizeof sc.sectname) || !strncmp(sc.sectname, "__fragment", sizeof sc.sectname) ||
+                             !strncmp(sc.sectname, "__mesh", sizeof sc.sectname) || !strncmp(sc.sectname, "__object", sizeof sc.sectname)) rd->kinds |= ARCH_KIND_RENDER;
+                }
             }
         } else if (lc.cmd == LC_NOTE) {
             struct note_command n;
@@ -17221,7 +17237,9 @@ static id<MTL4Archive> arch_open(NSString *path, NSError **err) {
         });
         close(fd);
     }
-    return [g_dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
+    id<MTL4Archive> a = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
+    if (a && rd.kinds) objc_setAssociatedObject(a, &g_arch_kinds_tag, @(rd.kinds), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return a;
 }
 // Snapshot every source before admission and use that same set for the opens, including the parallel device opens. Files another run publishes later wait until next start.
 // parts: the bundled archive's parts, <gpu>-part-01-of-<MM>.mtl4a ... -part-<MM>-of-<MM>.mtl4a (pso_offline.py PART_OBJECT_BYTES / PART_BYTES: metal-pack's 32-bit AIR_OBJECT /
@@ -17331,8 +17349,11 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
         if (!a && !ae) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
         if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
                        p.UTF8String, ae.localizedDescription.UTF8String); return; }
-        g_arch_bundles = @[a]; g_bundle_dir = dir; [archp addObject:a]; g_arch_bundle_whole = 1;
-        MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
+        g_arch_bundles = @[a]; g_bundle_dir = dir; g_arch_bundle_whole = 1;
+        int has_render = arch_has_kind(a, ARCH_KIND_RENDER);
+        if (has_render) [archp addObject:a];
+        MLOG("pipeline archive bundled with the app: %s, %.1f MB%s, opened in %.1f ms", p.UTF8String,
+             [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, has_render ? "" : " (compute only)", (bp_now() - t0) / 1e6);
         return;
     }
     // Every file of a multi-part archive carries its number and total: <gpu>-part-01-of-04.mtl4a ... -part-04-of-04.mtl4a. Any missing file (including part 1 or part 2 of 2),
@@ -17368,7 +17389,7 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
         }
     } });
     NSMutableArray<id<MTL4Archive>> *all = [NSMutableArray arrayWithCapacity:np];
-    NSString *firstPath = nil; unsigned long long bytes = 0; int allMetalErr = 1;
+    NSString *firstPath = nil; unsigned long long bytes = 0; int allMetalErr = 1; NSUInteger nrender = 0;
     for (NSUInteger i = 0; i < np; i++) {
         if (opened[i] == NSNull.null) {
             whole = 0;
@@ -17376,7 +17397,8 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
             continue;
         }
         if (!firstPath) firstPath = paths[i];
-        [all addObject:opened[i]]; [archp addObject:opened[i]];
+        [all addObject:opened[i]];
+        if (arch_has_kind(opened[i], ARCH_KIND_RENDER)) { [archp addObject:opened[i]]; nrender++; }
         bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:paths[i] error:nil] fileSize];
     }
     if (!all.count) {
@@ -17398,22 +17420,35 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
         MLOG("[RED] pipeline archive bundled with the app: part %s not usable (%s)", paths[i].UTF8String, pe ? pe.localizedDescription.UTF8String : "not a pipeline archive");
     }
     g_arch_bundles = all; g_bundle_dir = dir; g_arch_bundle_whole = whole;
-    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB, opened in %.1f ms", firstPath.UTF8String,
-         all.count > 1 ? [NSString stringWithFormat:@" and %lu more file%s", (unsigned long)(all.count - 1), all.count > 2 ? "s" : ""].UTF8String : "", bytes / 1048576.0, (bp_now() - t0) / 1e6);
+    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB%s, opened in %.1f ms", firstPath.UTF8String,
+         all.count > 1 ? [NSString stringWithFormat:@" and %lu more file%s", (unsigned long)(all.count - 1), all.count > 2 ? "s" : ""].UTF8String : "", bytes / 1048576.0,
+         !nrender ? " (compute only)" : nrender < all.count ? [NSString stringWithFormat:@" (%lu with render bases)", (unsigned long)nrender].UTF8String : "", (bp_now() - t0) / 1e6);
 }
 // A pipeline from a file of the bundled archive, or nil
 static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d) {
     if (!g_arch_bundles.count) return nil;
+    int prepped = -1;
     id<MTLFunction> keep[3] = {nil, nil, nil};
-    if (!arch_prep_desc(d, keep)) return nil;
-    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLRenderPipelineState> ps = [a newRenderPipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    for (id<MTL4Archive> a in g_arch_bundles) {
+        if (!arch_has_kind(a, ARCH_KIND_RENDER)) continue;
+        if (prepped < 0) prepped = arch_prep_desc(d, keep);
+        if (!prepped) return nil;
+        id<MTLRenderPipelineState> ps = [a newRenderPipelineStateWithDescriptor:d error:nil];
+        if (ps) return ps;
+    }
     return nil;
 }
 static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) {
     if (!g_arch_bundles.count) return nil;
+    int prepped = -1;
     id<MTLFunction> keep[3] = {nil, nil, nil};
-    if (!arch_prep_desc(d, keep)) return nil;
-    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    for (id<MTL4Archive> a in g_arch_bundles) {
+        if (!arch_has_kind(a, ARCH_KIND_COMPUTE)) continue;
+        if (prepped < 0) prepped = arch_prep_desc(d, keep);
+        if (!prepped) return nil;
+        id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil];
+        if (ps) return ps;
+    }
     return nil;
 }
 // The prewarm files of the bundle (see g_prewarm_files). A file with a complete index is known to g_arch_ix by its keys; one without goes first among the files of bases with a vertex

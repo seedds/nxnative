@@ -12095,6 +12095,7 @@ static void shmap_read(void) {
 @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     int early_read_only;   // the early depth entry can discard and requires a read-only test
+    uint16_t cb_guard[16], cb_pending;   // Selector slot and word index plus one, or zero if no guard was proven.
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
@@ -12726,6 +12727,13 @@ static NSString *side_entry(id side, NSString *key, NSString *own) {
     id n = [side isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)side)[key] : nil;
     return [n isKindOfClass:[NSString class]] && [n length] ? n : own;
 }
+static void shader_cb_extents(NvShader *o, NSString *ext) {
+    for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0, off; char extra;
+        if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
+        else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r;
+        else if (sscanf(f.UTF8String, "g%d=%d+%d%c", &r, &n, &off, &extra) == 3 && (unsigned)r < 16 && (unsigned)n < 16 && n != r && (unsigned)off < UBQ_MAX && !(off & 3))
+            o->cb_guard[r] = (uint16_t)(1 + (n * UBQ_MAX + off) / 4); }
+}
 // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
 static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
     NSError *e = nil;
@@ -12834,9 +12842,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     if (o->rf.has_c1) c1_store(o);
     NSDictionary<NSString *, NSString *> *cb_ext = sib ? sib->cb_ext : g_cb_ext;
     NSString *ext = cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
-    for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
-        if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
-        else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r; }
+    shader_cb_extents(o, ext);
     return o;
 }
 // The part of uniform slot reg's binding the shader can read: its first cb_ext bytes when cb_extent.tsv bounds them, else the whole binding
@@ -24602,6 +24608,39 @@ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, u
 static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> *use) {
     return cbuf_slot(sh, nvn_stage, b, use);
 }
+static void cb_report_miss(__unsafe_unretained NvShader *sh, int stage, int reg, const p_bind_buf *u) {
+    if (!cb_miss_first(sh->key, stage, reg, u && u->addr)) return;
+    char note[400] = "";
+    if (u && u->addr) dm_gfx_addr_note(u->addr, note, sizeof note);
+    MLOG("[RED] stage %d cb%d has no uniform buffer bound: shader %s, address %#llx size %#llx (frame %llu)%s", stage, reg, sh->key, u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull,
+         (unsigned long long)atomic_load(&g_cur_frame), note);
+}
+// Arguments can arrive in either order. Inspect the selector copy actually submitted to the GPU once all slots are filled.
+// Recheck a deferred miss on a partial update of the selector alone.
+static __attribute__((noinline)) void cb_check_pending(__unsafe_unretained NvShader *sh, int stage, const uint64_t *slots) {
+    for (unsigned mask = sh->cb_pending; mask; mask &= mask - 1) {
+        int reg = __builtin_ctz(mask), word = sh->cb_guard[reg] - 1;
+        int src = word * 4 / UBQ_MAX, off = word * 4 % UBQ_MAX;
+        uint64_t target = 0, selector = 0;
+        for (int i = 0; i < sh->rf.nb; i++) {
+            const nvn_rbind *b = &sh->rf.b[i];
+            if (b->kind != NVN_RB_CBUF) continue;
+            if (b->reg == reg) target = slots[b->aid];
+            if (b->reg == src) selector = slots[b->aid];
+        }
+        const p_bind_buf *u = &S.ubo[stage][reg], *s = &S.ubo[stage][src];
+        if (target == zero_bank_gpu() && u->addr && u->size) {
+            ubq_slot *q = s->addr && s->size >= off + 4 ? ubq_find_clean(s->addr, off + 4) : NULL;
+            if (q && q->gpu == selector && q->copy_len >= off + 4) {
+                uint32_t value;
+                memcpy(&value, q->cpu + off, sizeof value);
+                if (!value) continue;
+            }
+            cb_report_miss(sh, stage, reg, u);
+        }
+        sh->cb_pending &= ~(1u << reg);
+    }
+}
 static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, uint64_t pgen, __unsafe_unretained id<MTLBuffer> *use) {
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL; void *mb; uint64_t gpu;
     if (u && u->addr && u->size && __builtin_expect(ub_bound(u->size) >= 4u * b->fixw, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size, pgen, &mb, &gpu)
@@ -24622,12 +24661,12 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
         // A slot the game bound empty itself (size 0): every read is past the binding's size, which reads 0 on Maxwell as for a short binding (ub_padded), so the zero bank
         // is what it reads. Resident Evil 4 binds compute slot 1 so before every dispatch of 4e06df4bbdf9b7c9, whose cb1 reads it does not use. Noted once; a slot never bound and
         // an address in no pool stay red
+        // Defer a nonzero binding miss only when every read has a proven guard.
         if (u && !u->size && (S.ubo_set[nvn_stage] >> reg & 1)) {
             static int noted; if (!noted++) MLOG("stage %d cb%d is bound empty by the game (address %#llx, size 0): shader %s reads it as 0, as a read past a binding's size is (frame %llu)", nvn_stage, reg, (unsigned long long)u->addr, sh->key, (unsigned long long)atomic_load(&g_cur_frame));
             *use = zero_bank(); return zero_bank_gpu(); }
-        if (cb_miss_first(sh->key, nvn_stage, reg, u && u->addr)) { char note[400] = ""; if (u && u->addr) dm_gfx_addr_note(u->addr, note, sizeof note);   // which shader, and what the address is (unbound, or in no pool)
-            MLOG("[RED] stage %d cb%d has no uniform buffer bound: shader %s, address %#llx size %#llx (frame %llu)%s", nvn_stage, reg, sh->key, u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull,
-                 (unsigned long long)atomic_load(&g_cur_frame), note); }
+        if (u && u->addr && u->size && sh->cb_guard[reg]) sh->cb_pending |= 1u << reg;
+        else cb_report_miss(sh, nvn_stage, reg, u);
         *use = zero_bank(); return zero_bank_gpu(); }
     if (__builtin_expect(ub_bound(u->size) < 4u * b->fixw, 0)) {   // bound shorter than the shader reads it at fixed offsets: those reads give 0, as on Maxwell
         void *rb; uint64_t ro, rg, live = u->size && mtl_gpu_addr(u->addr, ub_bound(u->size), &rb, &ro, &rg) && rb == mb ? ub_bound(u->size) : u->size;   // the pool may end before the rounded size
@@ -24929,6 +24968,7 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
             else continue;
             za_check(p[b->aid], "argument block address slot", b->aid); }
     }
+    if (__builtin_expect(sh->cb_pending != 0, 0)) cb_check_pending(sh, nvn_stage, p);
     bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
     sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; g_args_wrote[nvn_stage] = g_args_seq;   // pass, base instance, pool and binding generations are the ones the copied block was encoded for
     g_stat_args_patch++;
@@ -25037,6 +25077,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
             else continue;
             if (g_args_mesh && nvn_stage == 2 && b->kind == NVN_RB_GEOMETRY && (b->reg < 3 || b->reg == 4)) continue;   // mesh-local scratch, as args_check_addresses skips it
             za_check(p[b->aid], "argument block address slot", b->aid); }
+        if (__builtin_expect(sh->cb_pending != 0, 0)) cb_check_pending(sh, nvn_stage, p);
         bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
         sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch;
         if (sblen) { sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch; }
@@ -25508,6 +25549,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     #undef USE
     os_unfair_lock_unlock(&g_rmu);
     if (render_binding && (id)g_enc != en) return 0;
+    if (__builtin_expect(sh->cb_pending != 0, 0)) cb_check_pending(sh, nvn_stage, slots);
     args_check_addresses(&sh->rf, slots, arg_len, nvn_stage);
     __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(arg_len, &ab); size_t off = at.off;
     memcpy(at.cpu, slots, arg_len);

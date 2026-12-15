@@ -2988,9 +2988,12 @@ def chain_tables(py, repo, sh, env, logs, g, chain):
     if not want: return False
     for name, tool, step in CHAIN_TABLES:
         p = g.table(name)
-        try: head = p.read_text(errors='replace').partition('\n')[0]
-        except OSError: head = ''
-        if head == want or head.startswith(want + ' '): continue
+        try:
+            with p.open(encoding='utf-8', errors='replace') as table:
+                head = table.readline().rstrip('\n')
+                current = name != 'cb_extent.tsv' or table.readline().startswith('# cb-guards-v1 ')
+        except OSError: head, current = '', False
+        if current and (head == want or head.startswith(want + ' ')): continue
         PROG.set(step=step)
         run([py, repo / 'dm/gfx/tools' / tool, lib, p], logs / f'{tool[:-3]}.log', env=dict(env, DMSH_TABLE_MEMO=str(sh / 'cache')))   # the shader build's memo (c1_guard.py)
         say(f'{name} ' + (f'named {" ".join(head.split()[2:5])}' if head.startswith('# chain ') else 'names no library' if head else 'missing') + f': made for {want[2:]} ({p})')

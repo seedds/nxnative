@@ -93,12 +93,17 @@ class Tables(Base):
         self.ran = []
         cm = mock.patch.object(nsp, 'run', lambda cmd, log, env=None: self.ran.append(Path(cmd[1]).name)); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def tables(self, c1, cb, suffix=''):   # each a header line's "b-<chain> inputs <digest>" part (or any text), None for a missing table
+    def tables(self, c1, cb, suffix='', guards=True):   # each a header line's "b-<chain> inputs <digest>" part (or any text), None for a missing table
         for n, head in (('c1_full.tsv', c1), ('cb_extent.tsv', cb)):
-            if head: (self.tmp / n).write_text(f'# chain {head}{suffix}\n')
+            marker = '# cb-guards-v1 test\n' if guards and n == 'cb_extent.tsv' else ''
+            if head: (self.tmp / n).write_text(f'# chain {head}{suffix}\n{marker}')
         return nsp.chain_tables(sys.executable, REPO, self.sh, {}, self.tmp / 'logs', self.g, self.CHAIN)
 
     def current(self): return f'b-{self.CHAIN} inputs {self.INPUTS}'
+
+    def test_refresh_pre_guard_extents(self):
+        self.assertTrue(self.tables(self.current(), self.current(), guards=False))
+        self.assertEqual(self.ran, ['cb_extent.py'])
 
     def test_current_kept(self):
         for suffix in ('', ' 2026-10-23T00:00:00+00:00'):

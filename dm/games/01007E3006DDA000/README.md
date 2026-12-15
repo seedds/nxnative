@@ -58,7 +58,13 @@ No code of the game is cut, and no run-time key is set. The game asks for presen
 - iOS: no IPA was built or tested; memory may be the first limit there, at 3.15 GB of guest memory before any of the port's own ([Memory](#memory)).
 - No `smoke.tsv` yet, so `scripts/regress.py` does not run this game.
 
+## Opening uniform diagnostics
+
+On the Korean 1.1.0 build (a derived profile), the transition to the story opening leaves a vertex slot pointing into a released pool. Three shaders read cb1 only when the word at cb0 byte 48 is nonzero. It was zero in all 27 snapshot checks on the Mac. This observation is specific to 1.1.0. The registered 4.0.0a update was not tested for this change.
+
 ## Found on this game
+
+- [Unbound uniform diagnostics for guarded reads](../../../docs/reference/rendering.md#an-unbound-uniform-slot-reads-the-zero-bank).
 
 - [`nv12-colorspace` picks the game's YUV matrix](../../../docs/reference/movies.md#nv12-colorspace-picks-the-games-yuv-matrix).
 - [H.264 packets are Annex B, not NAL lengths](../../../docs/reference/movies.md#h264-packets-are-annex-b-not-nal-lengths): its `ImageMovie.mp4` has 167 samples whose first NAL length begins `00 00 01`, and plays in full, so its packets come as Annex B.

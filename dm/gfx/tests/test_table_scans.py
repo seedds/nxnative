@@ -72,5 +72,26 @@ class Scans(unittest.TestCase):
         self.assertEqual(cb_extent.uses_of(source, 'vp_c1'), (6, 3))
 
 
+class ZeroGuards(unittest.TestCase):
+    bindings = [{'kind': 'cbuf', 'reg': i, 'msl_name': name} for i, name in ((5, 'vp_c8'), (2, 'vp_c5'))]
+    load = 'as_type<int>(dm_uword((*spvDescriptorSet0.vp_c5)._m0[3], 2))'
+    read = 'float v = (*spvDescriptorSet0.vp_c8)._m0[i].x;'
+
+    def block(self, condition):
+        return f'bool _22 = {condition};\nfloat _23;\nif (_22)\n{{\n    if (a) {{ {self.read} }}\n}}\n'
+
+    def test_same_selector_across_branches_and_entry_points(self):
+        source = self.block(self.load + ' == 1') + 'else\n{\n' + self.block('0 != ' + self.load) + '}\n'
+        self.assertEqual(cb_extent.zero_guards(source * 3, self.bindings), {5: (2, 56)})
+
+    def test_unknown_or_unconditional_reads_keep_the_diagnostic(self):
+        ok = self.block('0 != ' + self.load)
+        for source in (ok + self.read, ok + 'else { ' + self.read + ' }', ok + 'use(spvDescriptorSet0.vp_c8);',
+                       ok + ok.replace('[3]', '[4]'), ok.replace('float _23;', '_22 = true;'),
+                       self.block(self.load + ' == 0'), ok.replace('[3]', '[i]'), ok.replace('[3]', '[256]'),
+                       ok.replace('if (_22)', 'if (!_22)'), ok.replace('if (_22)', 'if (_22 || a)')):
+            with self.subTest(source=source): self.assertEqual(cb_extent.zero_guards(source, self.bindings), {})
+
+
 if __name__ == '__main__':
     unittest.main()

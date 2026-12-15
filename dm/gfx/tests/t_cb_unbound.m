@@ -94,6 +94,51 @@ int main(void) { @autoreleasepool {
     CHECK(g_cb_miss_n == 6, "the same slot at an unmapped address is reported as a separate case");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "fourth submission completed"); mtl_drain();
     CHECK(out[3] == 1, "a slot bound empty or unmapped reads 0 from the zero bank");
+    // Use the selector submitted to the GPU. The CPU value after submission deliberately disagrees.
+    NvShader *d = shader(lib, @"fa", "7200000000000004_b");
+    shader_cb_extents(d, @"0:64 g3=0+4 g4=4+0 g5=0+3 g6=0+4096 g7=0+4x");
+    CHECK(d->cb_guard[3] == 2 && !d->cb_guard[4] && !d->cb_guard[5] && !d->cb_guard[6] && !d->cb_guard[7], "only a valid selector in a different slot is accepted");
+    cb[1] = 0; cb[65] = 1; out[1] = 99;
+    mtl_ubq *q = mtl_ubq_begin();
+    mtl_ubq_take(q, (uint64_t)cb, 64); mtl_ubq_take(q, (uint64_t)(cb + 64), 64);
+    mtl_ubq_seal(q); mtl_ubq_set(q);
+    cb[1] = 1; cb[65] = 0;
+    mtl_sub_begin(); en = enc_c_begin(); args_dirty_all();
+    CHECK(encode_args((id<MTLCommandEncoder>)en, d, 5, 0), "encode a slot with a false guard");
+    CHECK(g_cb_miss_n == 6 && d->cb_pending == 8, "an inactive slot does not consume a warning");
+    enc_c_pso(en, pa); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); enc_c_end(en);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "inactive dispatch completed"); mtl_drain();
+    CHECK(out[1] == 99, "the GPU skipped the guarded read");
+    // Update just the selector while keeping the same missing slot.
+    S.ubo[5][0].addr = (uint64_t)(cb + 64);
+    ubq_slot *next = ubq_find_clean(S.ubo[5][0].addr, 8);
+    CHECK(next != NULL, "second selector snapshot");
+    uint64_t patched[] = { next ? next->gpu : 0, zero_bank_gpu() };
+    cb_check_pending(d, 5, patched);
+    CHECK(g_cb_miss_n == 7 && !d->cb_pending, "a selector change exposes the missing slot");
+    mtl_sub_begin(); en = enc_c_begin(); args_dirty_all();
+    CHECK(encode_args((id<MTLCommandEncoder>)en, d, 5, 0), "encode a slot with a true guard");
+    enc_c_pso(en, pa); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); enc_c_end(en);
+    uint64_t fence = mtl_sub_commit();
+    CHECK(mtl_wait(fence, 5000000000ull), "active dispatch completed"); mtl_drain();
+    CHECK(out[1] == 1 && g_cb_miss_n == 7, "the missing read returns zero without a duplicate diagnostic");
+    NvShader *e = shader(lib, @"fa", "7200000000000005_b");
+    e->cb_guard[3] = 2; e->cb_pending = 8;
+    S.ubo[5][0].addr = (uint64_t)cb;
+    cb_check_pending(e, 5, patched);
+    CHECK(g_cb_miss_n == 8, "an unmatched GPU address cannot prove the guard false");
+    NvShader *f = shader(lib, @"fa", "7200000000000006_b");
+    shader_cb_extents(f, @"g3=0+4"); f->cb_pending = 8;
+    S.ubo[5][0].size = 4;
+    cb_check_pending(f, 5, patched);
+    CHECK(g_cb_miss_n == 9 && !f->cb_pending, "a short binding cannot prove a selector value");
+    mtl_ubq_set(NULL);
+    NvShader *h = shader(lib, @"fa", "7200000000000007_b");
+    shader_cb_extents(h, @"g3=0+4"); h->cb_pending = 8;
+    S.ubo[5][0].size = 64;
+    cb_check_pending(h, 5, patched);
+    CHECK(g_cb_miss_n == 10 && !h->cb_pending, "a missing snapshot cannot prove a selector value");
+    mtl_ubq_release(q, fence);
     // the key: shader, stage, slot and reason each make a new case; the list is bounded, with one closing line
     CHECK(!cb_miss_first("7200000000000001_b", 5, 3, 0), "known case");
     CHECK(cb_miss_first("7200000000000001_b", 5, 3, 1), "the same slot unmapped is another case");
@@ -101,7 +146,7 @@ int main(void) { @autoreleasepool {
     CHECK(cb_miss_first("7200000000000001_b", 5, 4, 0), "another slot is another case");
     int added = 0; char name[24];
     for (int i = 0; i < 2 * CB_MISS_MAX; i++) { snprintf(name, sizeof name, "%016x_b", 0x73000000 + i); added += cb_miss_first(name, 0, 0, 0); }
-    CHECK(g_cb_miss_n == CB_MISS_MAX && added == CB_MISS_MAX - 9, "the list stops at its limit");
+    CHECK(g_cb_miss_n == CB_MISS_MAX && added == CB_MISS_MAX - 13, "the list stops at its limit");
     CHECK(g_cb_miss_over == (uint64_t)(2 * CB_MISS_MAX - added), "cases past the limit are counted, with one closing line");
     CHECK(!cb_miss_first("7200000000000002_b", 5, 0, 0), "a listed case stays known past the limit");
     printf("t_cb_unbound: %d checks, %d failed\n", checks, failed); return failed != 0;

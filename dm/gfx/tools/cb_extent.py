@@ -58,6 +58,46 @@ def extents(source, bindings):
     return out
 
 
+# Match only the translator's integer comparison followed immediately by its if block.
+# Allow uninitialized temporaries between them, but no assignments or compound conditions.
+GUARD = re.compile(
+    r"^ *bool (_\d+) = (0 != )?as_type<int>\(dm_uword\(\(\*spvDescriptorSet0\.(\w+)\)\._m0\[(\d+)\], ([0-3])\)\)( == [1-9]\d*)?;\n"
+    r"(?: *\w+ _\d+;\n)* *if \(\1\)\n *\{\n", re.M)
+BRACE = re.compile(r'[{}]')
+
+
+def zero_guards(source, bindings):
+    """Map slots skipped when one selector word is zero to its slot and byte offset."""
+    if 'dm_uword((*spvDescriptorSet0.' not in source or 'bool _' not in source: return {}
+    buffers = [b for b in bindings if b.get('kind') == abi.KIND_CBUF and 'reg' in b]
+    regs = {b['msl_name']: b['reg'] for b in buffers}
+    if len(regs) < 2 or len(regs) != len(buffers) or len(set(regs.values())) != len(regs): return {}
+    spans = {}
+    for m in GUARD.finditer(source):
+        _, ne, name, row, col, eq = m.groups()
+        if bool(ne) == bool(eq) or name not in regs: continue
+        off = int(row) * 16 + int(col) * 4
+        if off >= 4096: continue   # maximum bytes in a uniform snapshot
+        depth = 1
+        for brace in BRACE.finditer(source, m.end()):
+            depth += 1 if brace[0] == '{' else -1
+            if not depth:
+                if '#' in source[m.end():brace.start()]: return {}
+                spans.setdefault((regs[name], off), []).append((m.end(), brace.start()))
+                break
+    if not spans or 'goto ' in source or '/*' in source or re.search(r'//.*[{}]|^ *#.*[{}]', source, re.M): return {}
+    out = {}
+    for name, reg in regs.items():
+        uses, declared = uses_of(source, name)
+        reads = [m.start() for m in re.finditer(r'\(\*spvDescriptorSet0\.' + re.escape(name) + r'\)\._m0\[', source)]
+        if not reads or uses != declared + len(reads): continue
+        for selector, ranges in spans.items():
+            if reg != selector[0] and all(any(lo <= pos < hi for lo, hi in ranges) for pos in reads):
+                out[reg] = selector
+                break
+    return out
+
+
 WRITE = re.compile(r"\s*(?:=(?!=)|[-+*/%&|^]=|<<=|>>=|\+\+|--)")
 
 
@@ -86,7 +126,7 @@ def unwritten(source, bindings):
 
 
 def tokens(reflection, metal):
-    """The slots of a table line ("reg:bytes ... s<reg> ...") from a shader's reflection json and its MSL (bytes; None: missing), or "" for no line"""
+    """Record read extents, read-only storage slots and guarded uniform reads."""
     if reflection is None: return ""
     try:
         bindings = json.loads(text_of(reflection)).get("bindings") or []
@@ -95,7 +135,8 @@ def tokens(reflection, metal):
         source = text_of(metal)
     except ValueError:
         return ""
-    return " ".join([f"{r}:{n}" for r, n in sorted(extents(source, bindings).items())] + [f"s{r}" for r in unwritten(source, bindings)])
+    guards = [f"g{r}={s}+{off}" for r, (s, off) in sorted(zero_guards(source, bindings).items())]
+    return " ".join([f"{r}:{n}" for r, n in sorted(extents(source, bindings).items())] + [f"s{r}" for r in unwritten(source, bindings)] + guards)
 
 
 def memo_row(path):   # (memo digest, answer, the table line or None) for one shader's reflection json: c1_guard.py memo_map's worker
@@ -117,7 +158,7 @@ def main():
     paths = [os.path.join(version_dir, n) for n in outputs(version_dir, "json") if n.endswith("_b.json")]
     rows = [r for r in memo_map("cb_extent", memo_row, paths) if r]
     slots, ro = sum(r.count(":") for r in rows), sum(len(re.findall(r"\bs\d+", r.split("\t", 1)[1])) for r in rows)
-    write_table(lib, output, ["# shader key, then reg:bytes for each uniform slot whose reads stay inside its first bytes, and s<reg> for each storage slot it never writes (cb_extent.py)", *rows])
+    write_table(lib, output, ["# cb-guards-v1  reg:bytes read extent, s<reg> read-only storage, g<reg>=<slot>+<offset> skipped for a zero selector (cb_extent.py)", *rows])
     print(f"bounded uniform reads: {slots} slots; storage slots never written: {ro}; {len(rows)} shaders")
 
 

@@ -1,0 +1,24 @@
+# The Rebel Collection, program 1 (Rogue).
+title_id	010044700DEB0001
+program_id	010044700DEB0001
+name	Assassin’s Creed Rogue
+ipa	AssassinsCreedRogue.ipa
+app_category	public.app-category.games
+program_of	010044700DEB0000
+
+build	v0	1.0	main=3def0e36aa8c659218c86f040cba74e0	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v0
+shader_versions	v0
+
+modules	main sdk
+romfs_marker	videos/acr_logo.bik
+zip_store	.bik:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/videos/=videos
+shader_note	Assassin’s Creed Rogue shaders

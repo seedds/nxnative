@@ -12444,18 +12444,24 @@ void mtl_set_depth_zero(int on) {
 // The Metal 4 function descriptor of each function pipelines are built from (pso_build): MTL4Compiler takes a library, an entry name and the constant values a function was
 // specialized with, not an MTLFunction, so every function made from a library is noted here as it is made. A function with no note (the diagnostic fragment overrides
 // DM_NVN_HILITE and DM_NVN_MAGSCAN) keeps the MTLDevice path
-// Function constant entries mirrored on MTLFunctionConstantValues and MTL4SpecializedFunctionDescriptor so descriptor export (DM_PSO_PREBUILD=export)
-// emits exact metal4-pipelines-script constant_values without relying on private APIs or parsing NSObject.description
+// Function constant entries recorded by value in g_fc_map (MTLFunctionConstantValues implements value equality/hashing, so lookups survive
+// Metal copying descriptors and constantValues onto MTL4PipelineDescriptor) for canonical DMPSOIX3 archive keys (arch_key3) and descriptor
+// export (DM_PSO_PREBUILD=export) without private APIs or NSObject.description.
 static int g_pre_tool;
 static char g_fc_key;
 static os_unfair_lock g_fc_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<MTLFunctionConstantValues *, NSDictionary *> *g_fc_map;
+static MTLFunctionConstantValues *fc_empty_cv(void) {
+    static MTLFunctionConstantValues *empty; static dispatch_once_t once;
+    dispatch_once(&once, ^{ empty = [MTLFunctionConstantValues new]; });
+    return empty;
+}
 static void fc_record(MTLFunctionConstantValues *cv, NSDictionary *m) {
-    if (!g_pre_tool || !cv) return;
-    NSDictionary *snap = m.count ? [m copy] : @{};
+    if (!cv) return;
+    if (!m && ![cv isEqual:fc_empty_cv()]) return;
     os_unfair_lock_lock(&g_fc_lock);
     if (!g_fc_map) g_fc_map = [NSMutableDictionary dictionary];
-    g_fc_map[cv] = snap;
+    if (!g_fc_map[cv]) g_fc_map[cv] = m.count ? [m copy] : @{};
     os_unfair_lock_unlock(&g_fc_lock);
 }
 static NSDictionary<NSNumber *, NSArray *> *fc_lookup(MTLFunctionConstantValues *cv) {
@@ -12467,21 +12473,18 @@ static NSDictionary<NSNumber *, NSArray *> *fc_lookup(MTLFunctionConstantValues 
 }
 static void fc_set_bool(MTLFunctionConstantValues *cv, NSUInteger idx, BOOL v) {
     [cv setConstantValue:&v type:MTLDataTypeBool atIndex:idx];
-    if (!g_pre_tool) return;
     NSMutableDictionary<NSNumber *, NSArray *> *m = objc_getAssociatedObject(cv, &g_fc_key);
     if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &g_fc_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     m[@(idx)] = @[@"ConstantBool", v ? @YES : @NO];
 }
 static void fc_set_int(MTLFunctionConstantValues *cv, NSUInteger idx, int v) {
     [cv setConstantValue:&v type:MTLDataTypeInt atIndex:idx];
-    if (!g_pre_tool) return;
     NSMutableDictionary<NSNumber *, NSArray *> *m = objc_getAssociatedObject(cv, &g_fc_key);
     if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &g_fc_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     m[@(idx)] = @[@"ConstantInt", @(v)];
 }
 static void fc_set_uint(MTLFunctionConstantValues *cv, NSUInteger idx, uint32_t v) {
     [cv setConstantValue:&v type:MTLDataTypeUInt atIndex:idx];
-    if (!g_pre_tool) return;
     NSMutableDictionary<NSNumber *, NSArray *> *m = objc_getAssociatedObject(cv, &g_fc_key);
     if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &g_fc_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     m[@(idx)] = @[@"ConstantUInt", @(v)];
@@ -12489,7 +12492,8 @@ static void fc_set_uint(MTLFunctionConstantValues *cv, NSUInteger idx, uint32_t 
 static MTL4SpecializedFunctionDescriptor *fn4_spec_desc(MTL4LibraryFunctionDescriptor *ld, MTLFunctionConstantValues *cv) {
     MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new];
     sd.functionDescriptor = ld; sd.constantValues = cv;
-    fc_record(cv, objc_getAssociatedObject(cv, &g_fc_key));
+    NSDictionary *m = cv ? objc_getAssociatedObject(cv, &g_fc_key) : nil;
+    fc_record(cv, m);
     return sd;
 }
 static os_unfair_lock g_fn4_lock = OS_UNFAIR_LOCK_INIT;
@@ -12623,7 +12627,7 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
             MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fd;
             cv = [sd.constantValues copy];
-            if (g_pre_tool && cv) {
+            if (cv) {
                 NSDictionary *orig = fc_lookup(sd.constantValues);
                 if (orig.count) objc_setAssociatedObject(cv, &g_fc_key, [orig mutableCopy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -16754,15 +16758,34 @@ static NSString *cv_desc_cached(MTLFunctionConstantValues *cv) {
     os_unfair_lock_unlock(&g_cv_desc_lock);
     return s;
 }
-static void akb_fn(arch_kb *k, MTL4FunctionDescriptor *f) {
+static void akb_fn_v(arch_kb *k, MTL4FunctionDescriptor *f, int canonical) {
     if (!f) { akb_u(k, 0); return; }
     if ([f isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
-        // its constant values by their values: Metal has no getter for them, and the descriptor copies the set it is given, but the set's class compares, hashes and describes them
-        // by value (macOS 27.2: the same in every process and in whatever order they were set); the description lists every index and named constant with its type and value after
-        // the line naming the object's address
-        MTL4SpecializedFunctionDescriptor *s = (MTL4SpecializedFunctionDescriptor *)f; MTLFunctionConstantValues *cv = s.constantValues;
-        akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv_desc_cached(cv));
-        akb_s(k, s.specializedName); akb_fn(k, s.functionDescriptor); return;
+        MTL4SpecializedFunctionDescriptor *s = (MTL4SpecializedFunctionDescriptor *)f;
+        if (canonical) {
+            NSDictionary<NSNumber *, NSArray *> *m = fc_lookup(s.constantValues);
+            if (!m) { k->ok = 0; return; }
+            akb_u(k, 3);
+            NSArray<NSNumber *> *idxs = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            akb_u(k, idxs.count);
+            for (NSNumber *idx in idxs) {
+                NSArray *ent = m[idx];
+                if (ent.count != 2) { k->ok = 0; return; }
+                NSString *ty = ent[0]; NSNumber *val = ent[1];
+                akb_u(k, idx.unsignedLongLongValue);
+                if ([ty isEqualToString:@"ConstantBool"]) { akb_u(k, 1); akb_u(k, val.boolValue ? 1 : 0); }
+                else if ([ty isEqualToString:@"ConstantInt"]) { akb_u(k, 2); akb_u(k, (uint64_t)(int64_t)val.intValue); }
+                else if ([ty isEqualToString:@"ConstantUInt"]) { akb_u(k, 3); akb_u(k, (uint64_t)val.unsignedIntValue); }
+                else { k->ok = 0; return; }
+            }
+        } else {
+            // its constant values by their values: Metal has no getter for them, and the descriptor copies the set it is given, but the set's class compares, hashes and describes them
+            // by value (macOS 27.2: the same in every process and in whatever order they were set); the description lists every index and named constant with its type and value after
+            // the line naming the object's address
+            MTLFunctionConstantValues *cv = s.constantValues;
+            akb_u(k, 2); akb_u(k, cv ? cv.hash : 0); akb_s(k, cv_desc_cached(cv));
+        }
+        akb_s(k, s.specializedName); akb_fn_v(k, s.functionDescriptor, canonical); return;
     }
     if ([f isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
         MTL4LibraryFunctionDescriptor *l = (MTL4LibraryFunctionDescriptor *)f;
@@ -16780,11 +16803,11 @@ static void akb_colors(arch_kb *k, MTL4RenderPipelineColorAttachmentDescriptorAr
         akb_u(k, a.rgbBlendOperation); akb_u(k, a.sourceAlphaBlendFactor); akb_u(k, a.destinationAlphaBlendFactor); akb_u(k, a.alphaBlendOperation);
     }
 }
-static uint64_t arch_key(MTL4PipelineDescriptor *d) {
+static uint64_t arch_key_v(MTL4PipelineDescriptor *d, int canonical) {
     arch_kb k = {.ok = 1}; CC_SHA256_Init(&k.c);
     if ([d isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         MTL4RenderPipelineDescriptor *r = (MTL4RenderPipelineDescriptor *)d;
-        akb_u(&k, 'R'); akb_fn(&k, r.vertexFunctionDescriptor); akb_fn(&k, r.fragmentFunctionDescriptor);
+        akb_u(&k, 'R'); akb_fn_v(&k, r.vertexFunctionDescriptor, canonical); akb_fn_v(&k, r.fragmentFunctionDescriptor, canonical);
         MTLVertexDescriptor *vd = r.vertexDescriptor; akb_u(&k, vd != nil);
         for (NSUInteger i = 0; vd && i < 31; i++) {
             MTLVertexAttributeDescriptor *a = vd.attributes[i]; MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
@@ -16796,7 +16819,7 @@ static uint64_t arch_key(MTL4PipelineDescriptor *d) {
         akb_linked(&k, r.vertexStaticLinkingDescriptor); akb_linked(&k, r.fragmentStaticLinkingDescriptor);
     } else if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         MTL4MeshRenderPipelineDescriptor *m = (MTL4MeshRenderPipelineDescriptor *)d;
-        akb_u(&k, 'M'); akb_fn(&k, m.objectFunctionDescriptor); akb_fn(&k, m.meshFunctionDescriptor); akb_fn(&k, m.fragmentFunctionDescriptor);
+        akb_u(&k, 'M'); akb_fn_v(&k, m.objectFunctionDescriptor, canonical); akb_fn_v(&k, m.meshFunctionDescriptor, canonical); akb_fn_v(&k, m.fragmentFunctionDescriptor, canonical);
         akb_u(&k, m.maxTotalThreadsPerObjectThreadgroup); akb_u(&k, m.maxTotalThreadsPerMeshThreadgroup); akb_size(&k, m.requiredThreadsPerObjectThreadgroup); akb_size(&k, m.requiredThreadsPerMeshThreadgroup);
         akb_u(&k, m.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth); akb_u(&k, m.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth); akb_u(&k, m.payloadMemoryLength);
         akb_u(&k, m.maxTotalThreadgroupsPerMeshGrid); akb_u(&k, m.rasterSampleCount); akb_u(&k, (uint64_t)m.alphaToCoverageState); akb_u(&k, (uint64_t)m.alphaToOneState);
@@ -16805,7 +16828,7 @@ static uint64_t arch_key(MTL4PipelineDescriptor *d) {
         akb_linked(&k, m.objectStaticLinkingDescriptor); akb_linked(&k, m.meshStaticLinkingDescriptor); akb_linked(&k, m.fragmentStaticLinkingDescriptor);
     } else if ([d isKindOfClass:MTL4ComputePipelineDescriptor.class]) {
         MTL4ComputePipelineDescriptor *c = (MTL4ComputePipelineDescriptor *)d;
-        akb_u(&k, 'C'); akb_fn(&k, c.computeFunctionDescriptor); akb_u(&k, c.threadGroupSizeIsMultipleOfThreadExecutionWidth); akb_u(&k, c.maxTotalThreadsPerThreadgroup);
+        akb_u(&k, 'C'); akb_fn_v(&k, c.computeFunctionDescriptor, canonical); akb_u(&k, c.threadGroupSizeIsMultipleOfThreadExecutionWidth); akb_u(&k, c.maxTotalThreadsPerThreadgroup);
         akb_size(&k, c.requiredThreadsPerThreadgroup); akb_u(&k, c.supportBinaryLinking); akb_u(&k, (uint64_t)c.supportIndirectCommandBuffers); akb_linked(&k, c.staticLinkingDescriptor);
     } else return 0;
     MTL4PipelineOptions *o = d.options; akb_u(&k, o ? (uint64_t)o.shaderValidation : 0); akb_u(&k, o ? (uint64_t)o.shaderReflection : 0);
@@ -16814,7 +16837,10 @@ static uint64_t arch_key(MTL4PipelineDescriptor *d) {
     uint64_t v; memcpy(&v, h, sizeof v);
     return v ? v : 1;   // 0 means no key
 }
-// <file>.keys: "DMPSOIX2", then complete (1: every pipeline in the file has its key here) and the count (two uint32), then the keys (uint64 each). "DMPSOIX1": keys that named a
+static uint64_t arch_key(MTL4PipelineDescriptor *d) { return arch_key_v(d, 0); }
+static uint64_t arch_key3(MTL4PipelineDescriptor *d) { return arch_key_v(d, 1); }
+// <file>.keys: "DMPSOIX2" (host cv.hash/description) or "DMPSOIX3" (canonical sorted constant values, emitted offline by pso_offline.py for bundled pair/compute archives),
+// then complete (1: every pipeline in the file has its key here) and the count (two uint32), then the keys (uint64 each). "DMPSOIX1": keys that named a
 // library by its file (before lib_tag took its bytes), which no lookup computes now: such a file is reached through the index alone, so pso4_init removes it (arch_keys_old)
 static NSString *arch_keys_path(NSString *archive) { return [archive.stringByDeletingPathExtension stringByAppendingString:@".keys"]; }
 static int arch_keys_write(NSString *path, NSData *keys, int complete) {
@@ -16822,24 +16848,31 @@ static int arch_keys_write(NSString *path, NSData *keys, int complete) {
     NSMutableData *d = [NSMutableData dataWithBytes:"DMPSOIX2" length:8]; [d appendBytes:head length:sizeof head]; if (keys) [d appendData:keys];
     return [d writeToFile:path atomically:YES];   // a temporary file renamed into place
 }
-static NSData *arch_keys_read(NSString *path, int *complete) {   // nil: no index, or not one this code wrote
+static NSData *arch_keys_read_ver(NSString *path, int *complete, int *ver) {   // nil: no index, or not one this code wrote
     NSData *d = [NSData dataWithContentsOfFile:path]; uint32_t head[2];
-    if (d.length < 16 || memcmp(d.bytes, "DMPSOIX2", 8)) return nil;
+    if (d.length < 16) return nil;
+    int v = !memcmp(d.bytes, "DMPSOIX2", 8) ? 2 : !memcmp(d.bytes, "DMPSOIX3", 8) ? 3 : 0;
+    if (!v) return nil;
     memcpy(head, (const uint8_t *)d.bytes + 8, sizeof head);
     if (head[0] > 1 || d.length != 16 + (uint64_t)head[1] * sizeof(uint64_t)) return nil;
-    *complete = head[0] == 1;
+    if (complete) *complete = head[0] == 1;
+    if (ver) *ver = v;
     return [d subdataWithRange:NSMakeRange(16, d.length - 16)];
 }
+static NSData *arch_keys_read(NSString *path, int *complete) { return arch_keys_read_ver(path, complete, NULL); }
 static int arch_keys_old(NSString *path) {   // an index of keys by library file (DMPSOIX1)
     char m[8]; int fd = open(path.fileSystemRepresentation, O_RDONLY); if (fd < 0) return 0;
     ssize_t n = read(fd, m, sizeof m); close(fd);
     return n == (ssize_t)sizeof m && !memcmp(m, "DMPSOIX1", 8);
 }
-// g_arch_ix: key → the newest file whose index names it, filled before the first frame (pso4_init and, after a prepare-step prebuild, arch_adopt_prebuilt) and read only after
-// (so with no lock). g_arch_ixf: the files with a complete index, which only the index leads to (it holds them; g_arch4 and g_arch4p hold the files without one, and those whose
-// index is not complete). g_arch_run: every plain run file, in g_compact_files' order (arch_compact_takes). g_arch_opened: device files already opened in this run (arch_adopt_prebuilt
-// opens only files written after pso4_init). g_arch_asks: archive files asked for a pipeline (the tests)
+// g_arch_ix: DMPSOIX2 key → the newest file whose index names it (device files and bundled prewarm files); g_arch_ix3: canonical DMPSOIX3 key → bundled pair/compute archive file.
+// Both are filled before the first frame (pso4_init and, after a prepare-step prebuild, arch_adopt_prebuilt) and read only after (lock-free). g_arch_ixf: device files with a complete
+// index; g_arch4 and g_arch4p hold files without a complete index. g_arch_bundle_tag / g_arch_indexed_tag identify bundled pair/compute archives and whether they carry a complete index.
 static nvn_hmap g_arch_ix = {.klen = sizeof(uint64_t)};
+static nvn_hmap g_arch_ix3 = {.klen = sizeof(uint64_t)};
+static char g_arch_bundle_tag, g_arch_indexed_tag;
+static int arch_is_bundle(id<MTL4Archive> a) { return a && objc_getAssociatedObject(a, &g_arch_bundle_tag) != nil; }
+static int arch_is_indexed(id<MTL4Archive> a) { return a && objc_getAssociatedObject(a, &g_arch_indexed_tag) != nil; }
 static NSArray<id<MTL4Archive>> *g_arch_ixf, *g_arch_run;
 static NSMutableSet<NSString *> *g_arch_opened;
 static _Atomic uint64_t g_arch_asks;
@@ -17040,11 +17073,36 @@ static int arch_has_kind(id<MTL4Archive> a, uint8_t want) {
     uint8_t k = n ? (uint8_t)n.unsignedCharValue : 0;
     return !k || (k & want) != 0;
 }
-// A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
-// with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
+static id<MTL4Archive> arch_index_find(MTL4PipelineDescriptor *d, uint64_t *key_out) {
+    uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
+    if (key_out) *key_out = k;
+    if (k) {
+        id<MTL4Archive> a = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k);
+        if (a) {
+            ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+            if (!c || atomic_load_explicit(&c->state, memory_order_acquire) >= 0) return a;
+        }
+    }
+    if (g_arch_ix3.n) {
+        uint64_t k3 = arch_key3(d);
+        if (k3) {
+            if (key_out && !*key_out) *key_out = k3;
+            id<MTL4Archive> a = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix3, &k3);
+            if (a) {
+                ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+                if (!c || atomic_load_explicit(&c->state, memory_order_acquire) >= 0) return a;
+            }
+        }
+    }
+    return nil;
+}
+// A pipeline from the archive: the file the index names for its key alone (g_arch_ix, then g_arch_ix3 for indexed bundled pair/compute archives), else each file without a complete
+// index (the unindexed bundle first among the p files, which plain skips: a base with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file
+// this compaction takes, so the compacting prewarm captures it again. *from_bundle: it came from a bundled pair/compute archive.
 static int arch_compact_takes(id<MTL4Archive> a);
-static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
+static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, int *from_bundle) {
     if (from_run) *from_run = 0;
+    if (from_bundle) *from_bundle = 0;
     int compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
     __block int prepped = -1;
     id<MTLFunction> keep[3] = {nil, nil, nil};
@@ -17066,8 +17124,7 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
         return ps;
     };
-    uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
-    id<MTL4Archive> named = k ? (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k) : nil;
+    id<MTL4Archive> named = arch_index_find(d, NULL);
     if (named) {
         ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
         int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
@@ -17080,14 +17137,18 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
             if (ps) { if (st == 0) arch_compat_mark_ok(c); }
             else if (st == 0 && prepped > 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
         }
-        if (ps && from_run) *from_run = arch_compact_takes(named);
+        if (ps) {
+            if (from_run) *from_run = arch_compact_takes(named);
+            if (from_bundle) *from_bundle = arch_is_bundle(named);
+        }
         return ps;
     }
     uint8_t want_kind = compute ? ARCH_KIND_COMPUTE : ARCH_KIND_RENDER;
-    if (!plain) for (id<MTL4Archive> a in g_arch4p) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) return ps; }
+    if (!plain) for (id<MTL4Archive> a in g_arch4p) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_bundle) *from_bundle = arch_is_bundle(a); return ps; } }
     for (id<MTL4Archive> a in g_arch4) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_run) *from_run = arch_compact_takes(a); return ps; } }
     return nil;
 }
+static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) { return arch_lookup_ex(d, plain, from_run, NULL); }
 static ArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
 static _Atomic uint64_t g_ep_t0;   // when the current period began (bp_now): a prewarm's timer flush hands it over once it is old enough (arch_warm_flush_due)
 static _Atomic int g_arch_cap;   // Published once the archive is ready for saves from another thread
@@ -17331,9 +17392,20 @@ static int arch_part_number(NSString *name, NSString *pre, long *nn_out, long *m
     if (!e0 || *e0 || !e1 || *e1 || nn < 1 || mm < 2 || nn > mm) return 0;
     *nn_out = nn; *mm_out = mm; return 1;
 }
+static NSUInteger arch_bundle_index(id<MTL4Archive> a, NSString *name, uint64_t fsz, NSData *keys, int ver) {
+    objc_setAssociatedObject(a, &g_arch_bundle_tag, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!keys) return 0;
+    objc_setAssociatedObject(a, &g_arch_indexed_tag, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    arch_compat_attach(a, [@"bundle:" stringByAppendingString:name], fsz, 0);
+    nvn_hmap *dst = ver == 3 ? &g_arch_ix3 : &g_arch_ix;
+    const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t), added = 0;
+    for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_get(dst, &kv[j])) { nvn_hm_put(dst, &kv[j], (__bridge void *)a); added++; }
+    return added;
+}
 static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *plan) {
     NSString *dir = plan->dir, *gpu = plan->gpu, *p = plan->bundle;
     g_arch_bundles = nil; g_bundle_dir = nil; g_arch_bundle_whole = 1;
+    nvn_hm_clear(&g_arch_ix3, NULL);
     if (!dir) return;
     int hasSingle = p && [NSFileManager.defaultManager fileExistsAtPath:p], hasParts = plan->parts.count > 0;
     if (!hasSingle && !hasParts) {
@@ -17349,11 +17421,16 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
         if (!a && !ae) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
         if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
                        p.UTF8String, ae.localizedDescription.UTF8String); return; }
+        int complete = 0, ver = 0;
+        NSData *keys = arch_keys_read_ver(arch_keys_path(p), &complete, &ver);
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
         g_arch_bundles = @[a]; g_bundle_dir = dir; g_arch_bundle_whole = 1;
+        NSUInteger nkeys = arch_bundle_index(a, p.lastPathComponent, fsz, complete ? keys : nil, ver);
         int has_render = arch_has_kind(a, ARCH_KIND_RENDER);
-        if (has_render) [archp addObject:a];
-        MLOG("pipeline archive bundled with the app: %s, %.1f MB%s, opened in %.1f ms", p.UTF8String,
-             [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, has_render ? "" : " (compute only)", (bp_now() - t0) / 1e6);
+        if (has_render && !arch_is_indexed(a)) [archp addObject:a];
+        MLOG("pipeline archive bundled with the app: %s, %.1f MB%s%s, opened in %.1f ms", p.UTF8String,
+             fsz / 1048576.0, has_render ? "" : " (compute only)",
+             arch_is_indexed(a) ? [NSString stringWithFormat:@", indexed %lu pipelines", (unsigned long)nkeys].UTF8String : "", (bp_now() - t0) / 1e6);
         return;
     }
     // Every file of a multi-part archive carries its number and total: <gpu>-part-01-of-04.mtl4a ... -part-04-of-04.mtl4a. Any missing file (including part 1 or part 2 of 2),
@@ -17378,18 +17455,20 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
     NSUInteger np = paths.count;
     if (!np) { MLOG("pipeline archive bundled with the app: no usable part files for %s: the bases are built on the device", gpu.UTF8String); return; }
     // Open parts in parallel (as pso4_init_once does for device files): newArchiveWithURL hashes __AIR_DATA and __metallib single-threaded on the calling thread
-    NSMutableArray *opened = [NSMutableArray arrayWithCapacity:np], *errs = [NSMutableArray arrayWithCapacity:np];
-    for (NSUInteger i = 0; i < np; i++) { [opened addObject:NSNull.null]; [errs addObject:NSNull.null]; }
+    NSMutableArray *opened = [NSMutableArray arrayWithCapacity:np], *ixs = [NSMutableArray arrayWithCapacity:np], *errs = [NSMutableArray arrayWithCapacity:np];
+    for (NSUInteger i = 0; i < np; i++) { [opened addObject:NSNull.null]; [ixs addObject:NSNull.null]; [errs addObject:NSNull.null]; }
     dispatch_apply(np, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
-        NSError *pe = nil;
+        NSError *pe = nil; int complete = 0, ver = 0;
         id<MTL4Archive> pa = arch_open(paths[i], &pe);
+        NSData *pk = pa ? arch_keys_read_ver(arch_keys_path(paths[i]), &complete, &ver) : nil;
         @synchronized (opened) {
             if (pa) opened[i] = pa;
+            if (pk && complete) ixs[i] = @[pk, @(ver)];
             if (pe) errs[i] = pe;
         }
     } });
     NSMutableArray<id<MTL4Archive>> *all = [NSMutableArray arrayWithCapacity:np];
-    NSString *firstPath = nil; unsigned long long bytes = 0; int allMetalErr = 1; NSUInteger nrender = 0;
+    NSString *firstPath = nil; unsigned long long bytes = 0; int allMetalErr = 1; NSUInteger nrender = 0, nidx = 0, nkeys = 0;
     for (NSUInteger i = 0; i < np; i++) {
         if (opened[i] == NSNull.null) {
             whole = 0;
@@ -17397,9 +17476,14 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
             continue;
         }
         if (!firstPath) firstPath = paths[i];
-        [all addObject:opened[i]];
-        if (arch_has_kind(opened[i], ARCH_KIND_RENDER)) { [archp addObject:opened[i]]; nrender++; }
-        bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:paths[i] error:nil] fileSize];
+        id<MTL4Archive> a = opened[i];
+        [all addObject:a];
+        uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:paths[i] error:nil] fileSize];
+        NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
+        if (ix) { nidx++; nkeys += arch_bundle_index(a, paths[i].lastPathComponent, fsz, ix[0], [ix[1] intValue]); }
+        else arch_bundle_index(a, paths[i].lastPathComponent, fsz, nil, 0);
+        if (arch_has_kind(a, ARCH_KIND_RENDER)) { nrender++; if (!arch_is_indexed(a)) [archp addObject:a]; }
+        bytes += fsz;
     }
     if (!all.count) {
         if (allMetalErr) {
@@ -17420,9 +17504,10 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
         MLOG("[RED] pipeline archive bundled with the app: part %s not usable (%s)", paths[i].UTF8String, pe ? pe.localizedDescription.UTF8String : "not a pipeline archive");
     }
     g_arch_bundles = all; g_bundle_dir = dir; g_arch_bundle_whole = whole;
-    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB%s, opened in %.1f ms", firstPath.UTF8String,
+    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB%s%s, opened in %.1f ms", firstPath.UTF8String,
          all.count > 1 ? [NSString stringWithFormat:@" and %lu more file%s", (unsigned long)(all.count - 1), all.count > 2 ? "s" : ""].UTF8String : "", bytes / 1048576.0,
-         !nrender ? " (compute only)" : nrender < all.count ? [NSString stringWithFormat:@" (%lu with render bases)", (unsigned long)nrender].UTF8String : "", (bp_now() - t0) / 1e6);
+         !nrender ? " (compute only)" : nrender < all.count ? [NSString stringWithFormat:@" (%lu with render bases)", (unsigned long)nrender].UTF8String : "",
+         nidx ? [NSString stringWithFormat:@", %lu indexed (%lu pipelines)", (unsigned long)nidx, (unsigned long)nkeys].UTF8String : "", (bp_now() - t0) / 1e6);
 }
 // A pipeline from a file of the bundled archive, or nil
 static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d) {
@@ -17438,12 +17523,12 @@ static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d)
     }
     return nil;
 }
-static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) {
+static id<MTLComputePipelineState> bundle_compute_impl(MTL4ComputePipelineDescriptor *d, int unindexed_only) {
     if (!g_arch_bundles.count) return nil;
     int prepped = -1;
     id<MTLFunction> keep[3] = {nil, nil, nil};
     for (id<MTL4Archive> a in g_arch_bundles) {
-        if (!arch_has_kind(a, ARCH_KIND_COMPUTE)) continue;
+        if ((unindexed_only && arch_is_indexed(a)) || !arch_has_kind(a, ARCH_KIND_COMPUTE)) continue;
         if (prepped < 0) prepped = arch_prep_desc(d, keep);
         if (!prepped) return nil;
         id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil];
@@ -17451,6 +17536,8 @@ static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor 
     }
     return nil;
 }
+static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) { return bundle_compute_impl(d, 0); }
+static id<MTLComputePipelineState> bundle_compute_unindexed(MTL4ComputePipelineDescriptor *d) { return bundle_compute_impl(d, 1); }
 // The prewarm files of the bundle (see g_prewarm_files). A file with a complete index is known to g_arch_ix by its keys; one without goes first among the files of bases with a vertex
 // layout. A file that is not an archive, or that this system cannot open, is left out with a line in the log: its bases are built on the device as before. Call after
 // arch_map_install, before the device's files (the first file to name a key keeps it)
@@ -18099,11 +18186,13 @@ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError
     MTL4FunctionDescriptor *fd = fn4_of_b(f, off); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
     if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd)) {   // a specialized one: fn_spec's or fn_off's, of a function with only host-specialized constants (pso_offline.py HOST_CONSTANTS)
         d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-        if (g_arch_bundles.count && (ps = bundle_compute(d))) atomic_fetch_add(&g_cps_arch, 1);
-        else { int from_run = 0; if ((ps = arch_lookup(d, 1, &from_run))) {   // arch_capture_cs writes them to plain files only
-            atomic_fetch_add(&g_cps_run, 1);
+        int from_run = 0, from_bundle = 0;
+        if ((ps = arch_lookup_ex(d, 1, &from_run, &from_bundle))) {
+            atomic_fetch_add(from_bundle ? &g_cps_arch : &g_cps_run, 1);
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
-        } }
+        } else if (g_arch_bundles.count && (ps = bundle_compute_unindexed(d))) {
+            atomic_fetch_add(&g_cps_arch, 1);
+        }
         atomic_fetch_add(&g_cps_look_ns, bp_now() - t0);
         if (ps) return ps;
     }
@@ -19598,10 +19687,29 @@ static int warm_claim_key(uint64_t k) {
 // Falls back to probing unindexed archives (bundled pair/compute archive or files without a complete .keys index) only when present.
 static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compact, uint64_t *key_out) {
     if (need_compact) *need_compact = 0;
-    uint64_t k = arch_key(d);
-    if (key_out) *key_out = k;
-    if (k && g_arch_ix.n) {
-        id<MTL4Archive> named = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k);
+    uint64_t k = 0;
+    id<MTL4Archive> named = arch_index_find(d, &k);
+    if (key_out) *key_out = k ? k : arch_key(d);
+    if (named) {
+        // An unverified bundled archive (state == 0, e.g. first launch after an OS update) probes once via direct MTL4Archive so incompatible
+        // bundled binaries are detected and compiled to the device archive instead of being skipped; compatible files promote to state == 1 and
+        // every remaining row in that file hits in O(1) without instantiating a pipeline state.
+        ArchCompat *c = arch_is_bundle(named) ? objc_getAssociatedObject(named, &g_arch_compat_tag) : nil;
+        if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 0) {
+            @autoreleasepool {
+                int compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
+                id<MTLFunction> keep[3] = {nil, nil, nil};
+                if (arch_prep_desc(d, keep)) {
+                    atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed);
+                    id ps = compute ? (id)[named newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d error:nil]
+                                    : (id)[named newRenderPipelineStateWithDescriptor:d error:nil];
+                    if (ps) { arch_compat_mark_ok(c); }
+                    else { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); named = nil; }
+                } else {
+                    named = nil;
+                }
+            }
+        }
         if (named) {
             arch_used(named);
             if (need_compact && g_compact_enabled && arch_compact_takes(named)) *need_compact = 1;
@@ -19612,7 +19720,7 @@ static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compac
     if (compute) {
         if (!g_arch_bundles.count && !g_arch4.count) return 0;
         @autoreleasepool {
-            if (g_arch_bundles.count && bundle_compute((MTL4ComputePipelineDescriptor *)d)) return 1;
+            if (g_arch_bundles.count && bundle_compute_unindexed((MTL4ComputePipelineDescriptor *)d)) return 1;
             int from_run = 0;
             if (g_arch4.count && arch_lookup(d, 1, &from_run)) {
                 if (need_compact && from_run && g_compact_enabled) *need_compact = 1;
@@ -20021,6 +20129,7 @@ static void warm_finish(void) {
         arch_flush_wait();
         if (g_arch_q) dispatch_sync(g_arch_q, ^{});
         if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
+        arch_compat_save();
     } else arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
 }

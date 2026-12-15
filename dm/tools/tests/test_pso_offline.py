@@ -1082,6 +1082,16 @@ class Build(BuildCase):
             self.assertEqual([x for x in observed if x[0] == 'merge'], [('merge', 1)] * 3)
             files = sorted(f.name for f in self.out.glob('*.mtl4a'))
             self.assertEqual(files, ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+            kfiles = sorted(f.name for f in self.out.glob('*.keys'))
+            self.assertEqual(kfiles, ['applegpu_g18p-part-01-of-03.keys', 'applegpu_g18p-part-02-of-03.keys', 'applegpu_g18p-part-03-of-03.keys'])
+            counts = []
+            for kf in kfiles:
+                kd = (self.out / kf).read_bytes()
+                self.assertEqual(kd[:8], b'DMPSOIX3')
+                comp, cnt = struct.unpack_from('<II', kd, 8)
+                self.assertEqual(comp, 1); self.assertEqual(len(kd), 16 + cnt * 8)
+                counts.append(cnt)
+            self.assertEqual(counts, [2, 2, 1])
             self.assertEqual((self.work / 'parts.applegpu_g18p').read_text().split()[0], '3')
             self.assertIn('files\tapplegpu_g18p 3\n', (self.out / 'archive.tsv').read_text())
             self.assertFalse(list(self.work.glob('*.partial')))
@@ -1104,6 +1114,13 @@ class Build(BuildCase):
             self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
             self.assertEqual(observed[n:], [('merge', 3)])
             self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.keys')), ['applegpu_g18p.keys'])
+            self.assertEqual(struct.unpack_from('<II', (self.out / 'applegpu_g18p.keys').read_bytes(), 8), (1, 5))
+            # Removing .keys on a reusable single-file archive regenerates .keys without recompiling or re-merging
+            (self.out / 'applegpu_g18p.keys').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [])
+            self.assertEqual(struct.unpack_from('<II', (self.out / 'applegpu_g18p.keys').read_bytes(), 8), (1, 5))
             self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
             self.assertNotIn('files\t', (self.out / 'archive.tsv').read_text())
             # One file within all limits and no parts.<arch> record (a build from before parts): kept, and parts.<arch> written

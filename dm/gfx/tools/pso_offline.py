@@ -330,6 +330,84 @@ def write_script(path, configuration):
     finally: part.unlink(missing_ok=True)
 
 
+_ARCH_VD_EMPTY = struct.pack('<Q', 1) + struct.pack('<6Q', 0, 0, 0, 0, 1, 1) * 31
+_ARCH_R_FIXED = struct.pack('<10Q', 1, 0, 0, 1, 1, 0, 0, 0, 0, 0) + struct.pack('<9Q', 263, 16, 2, 19, 19, 5, 19, 19, 5) * 8 + struct.pack('<2Q', 0, 0)
+_ARCH_C_FIXED = struct.pack('<9Q', 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+
+def _akb_u(h, v): h.update(struct.pack('<Q', v & 0xFFFFFFFFFFFFFFFF))
+
+
+def _akb_s(h, s):
+    b = (s or '').encode('utf-8')
+    h.update(struct.pack('<Q', len(b)))
+    if b: h.update(b)
+
+
+def _akb_fn3(h, lib_tag, entry, consts):
+    if consts:
+        _akb_u(h, 3); _akb_u(h, len(consts))
+        for idx, val in consts:
+            _akb_u(h, idx)
+            if isinstance(val, bool): _akb_u(h, 1); _akb_u(h, 1 if val else 0)
+            else: _akb_u(h, 3); _akb_u(h, val & 0xFFFFFFFF)
+        _akb_s(h, '')
+    _akb_u(h, 1); _akb_s(h, lib_tag); _akb_s(h, entry)
+
+
+def _lib_tag_cache(lib_dir, names):
+    """Map library stem -> host lib_tag_bytes digest (first 16 bytes of SHA-256 in lowercase hex) of the original <lib>.metallib bytes."""
+    def one(name):
+        h = hashlib.sha256()
+        with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
+            while chunk := f.read(1 << 20): h.update(chunk)
+        return h.hexdigest()[:32]
+    uniq = sorted(set(names))
+    if not uniq: return {}
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return dict(zip(uniq, pool.map(one, uniq)))
+
+
+def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, declared=None):
+    """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy)."""
+    cmap = HOST_CONSTANTS if constants_map is None else constants_map
+    if tags is None:
+        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes])
+    if declared is None: declared = {}
+    def fn_consts(lib, entry):
+        if lib not in declared:
+            try: declared[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
+            except (OSError, ValueError): declared[lib] = {}
+        return sorted(cmap[c] for c in declared[lib].get(entry, ()) if c in cmap)
+    out = []
+    for vl, ve, fl, fe in bases:
+        h = hashlib.sha256()
+        _akb_u(h, ord('R'))
+        _akb_fn3(h, tags[vl], ve, fn_consts(vl, ve))
+        _akb_fn3(h, tags[fl], fe, fn_consts(fl, fe))
+        h.update(_ARCH_VD_EMPTY); h.update(_ARCH_R_FIXED)
+        v = struct.unpack('<Q', h.digest()[:8])[0]
+        out.append(v or 1)
+    for cl, ce in computes:
+        h = hashlib.sha256()
+        _akb_u(h, ord('C'))
+        _akb_fn3(h, tags[cl], ce, fn_consts(cl, ce))
+        h.update(_ARCH_C_FIXED)
+        v = struct.unpack('<Q', h.digest()[:8])[0]
+        out.append(v or 1)
+    return out
+
+
+def write_keys3(path, keys):
+    """Write a complete DMPSOIX3 .keys index beside a bundled archive file, keeping its mtime when unchanged."""
+    data = b'DMPSOIX3' + struct.pack(f'<II{len(keys)}Q', 1, len(keys), *keys)
+    try:
+        if path.read_bytes() == data: return
+    except OSError: pass
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_bytes(data); os.replace(tmp, path)
+
+
 def write_changed(path, text):
     """text into path, unless the file holds it already: an unchanged file keeps its times, which the Mac app's packer keys this folder's files by (dm/mac/pack_app.py), so a run that
     found every archive reused does not make the app's pipeline archive bundle anew (5.2 GB signed again for Ocarina of Time)"""
@@ -373,6 +451,7 @@ def run_reused(work, key, out, archs, most=0):
         if not key or not isinstance(last, dict) or last.get('key') != key or last.get('outputs') != outputs(out, work, archs): return None
         files = {arch: published_parts(out, work, arch, most) for arch in archs}
         if any(k is None for k in last['outputs']['keys'].values()) or not all(files.values()): return None
+        if not all(f.with_suffix('.keys').is_file() for flist in files.values() for f in flist): return None
         return [f'pso_offline: {arch}: reused ({files_note(files[arch])}), the library and the lists as at the last run' for arch in archs]
     except (OSError, KeyError, TypeError, AttributeError): return None
 
@@ -926,7 +1005,16 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool:   # a failed group stops the build once the others under way have finished (their pieces stay cached)
         futures = [pool.submit(one, i, *g) for i, g in compute_groups]
         pieces += [f.result() for f in futures]
-    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in base_groups + compute_groups], part_pipelines)
+    all_groups = base_groups + compute_groups
+    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in all_groups], part_pipelines)
+    failed_b, failed_c = set(failed[0]), set(failed[1])
+    chunk_items, pos = [], 0
+    for chunk in chunks:
+        c_bases, c_computes = [], []
+        for _, (_, gb, gc) in all_groups[pos:pos + len(chunk)]:
+            c_bases.extend(b for b in gb if b not in failed_b)
+            c_computes.extend(c for c in gc if c not in failed_c)
+        chunk_items.append((c_bases, c_computes)); pos += len(chunk)
     outs = [part] if len(chunks) == 1 else [part.with_name(part_name(arch, n, len(chunks)) + '.partial') for n in range(1, len(chunks) + 1)]
     for p in outs: p.unlink(missing_ok=True)
     need, free = max(2 << 30, sum(p.stat().st_size for p in pieces)), vol_space.free_bytes(work)
@@ -964,7 +1052,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     except BaseException:
         for p in outs: p.unlink(missing_ok=True)
         raise
-    return (*failed, outs)
+    return (*failed, outs, chunk_items)
 
 
 # The prewarm lists' pipelines (--prewarm-host): the R rows' bases, which have a vertex layout, and the M rows' native task / mesh pipelines (metal-tt takes a mesh pipeline descriptor
@@ -1472,7 +1560,8 @@ def build(a, lib_dir, out, work, scratch):
     computes, cleft = plan_compute(lib_dir, chain, shaders)
     work.mkdir(parents=True, exist_ok=True); out.mkdir(parents=True, exist_ok=True)
     js = work / 'bases.mtl4-json'   # metal-tt takes the format from the extension: .mtl4-json is Metal 4's (.mtlp-json is the Metal 3 format)
-    configuration = script(lib_dir, bases, computes, host_constants(a.platform, osmin))
+    cmap = host_constants(a.platform, osmin)
+    configuration = script(lib_dir, bases, computes, cmap)
     write_script(js, configuration)
     st = stamp(chain, zero, text)
     print(f'pso_offline: {len(pairs)} pairs: {len(bases)} bases, {len(rest)} left to the device (function constants), left out as the host leaves them: '
@@ -1490,25 +1579,33 @@ def build(a, lib_dir, out, work, scratch):
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
+    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes]) if archs else {}
+    declared_cache = {}
     published = {}   # each architecture's archive files
     for arch, key in keys.items():
         dst, kf = out / part_name(arch, 1), work / f'key.{arch}'
         files = published_parts(out, work, arch, a.part_pipelines, legacy_pipelines=len(bases) + len(computes))
         if files and kf.is_file() and kf.read_text().strip() == key:
-            if not parts_record(work, arch).is_file():
-                parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
-            published[arch] = files
-            print(f'pso_offline: {arch}: reused ({files_note(files)})')
-            fb, fc = read_failed(work, arch); failed_bases += fb; failed_computes += fc; continue
+            fb, fc = read_failed(work, arch)
+            if len(files) == 1 and not files[0].with_suffix('.keys').is_file():
+                fb_set, fc_set = set(fb), set(fc)
+                write_keys3(files[0].with_suffix('.keys'), bundle_keys3(lib_dir, [b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set], cmap, lib_tags, declared_cache))
+            if all(f.with_suffix('.keys').is_file() for f in files):
+                if not parts_record(work, arch).is_file():
+                    parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
+                published[arch] = files
+                print(f'pso_offline: {arch}: reused ({files_note(files)})')
+                failed_bases += fb; failed_computes += fc; continue
         kf.unlink(missing_ok=True); parts_record(work, arch).unlink(missing_ok=True)
-        for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]: f.unlink(missing_ok=True)
+        for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]:
+            f.unlink(missing_ok=True); f.with_suffix('.keys').unlink(missing_ok=True)
         part = work / f'{arch}.mtl4a.partial'
         for f in [part, *work.glob(f'{arch}-part-*.mtl4a.partial')]: f.unlink(missing_ok=True)
         t1 = time.time(); print(f'pso_offline: {arch}: metal-tt, {len(bases)} bases, {len(computes)} compute pipelines (minutes) ...', flush=True)
         run_work = None
         try:
             if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-                fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch)
+                fb, fc, partials, chunk_items = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines, scratch=scratch)
             else:
                 run_work = scratch.sub(f'single-{arch}', space_needed(len(bases) + len(computes)))
                 cdir = run_work or work
@@ -1516,10 +1613,14 @@ def build(a, lib_dir, out, work, scratch):
                 cpart = cdir / f'{arch}.mtl4a.partial'
                 fb, fc = compile_isolating(lib_dir, bases, computes, cjs, cpart, cdir, arch, a.platform, osmin)
                 partials = [cpart]
+                fb_set, fc_set = set(fb), set(fc)
+                chunk_items = [([b for b in bases if b not in fb_set], [c for c in computes if c not in fc_set])]
             write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
             total = len(partials)
             published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
-            for src, target in zip(partials, published[arch]): publish(src, target)
+            for src, target, (cb, cc) in zip(partials, published[arch], chunk_items):
+                publish(src, target)
+                write_keys3(target.with_suffix('.keys'), bundle_keys3(lib_dir, cb, cc, cmap, lib_tags, declared_cache))
             parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
         finally:
             if run_work is not None: shutil.rmtree(run_work, ignore_errors=True)
@@ -1527,7 +1628,11 @@ def build(a, lib_dir, out, work, scratch):
     keep = {f.name for files in published.values() for f in files}
     for f in out.glob('*.mtl4a'):   # a prewarm-only build has no pair archives, but still has the requested target GPUs; keep their files for publication to reuse
         if f.name.startswith('._'): continue
-        if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep): f.unlink()
+        if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep):
+            f.unlink(); f.with_suffix('.keys').unlink(missing_ok=True)
+    for f in out.glob('*.keys'):
+        if f.name.startswith('._') or '-prewarm-' in f.name: continue
+        if f.with_suffix('.mtl4a').name not in keep: f.unlink()
     write_changed(out / 'prebuilt.tsv', st)
     prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero, scratch=scratch)
     rest = list(dict.fromkeys([*rest, *map(pair_of, failed_bases)]))   # the pairs the device still builds: those with function constants, then those metal-tt failed on

@@ -14869,24 +14869,33 @@ static inline unsigned vstream_cd_mask(void) {   // streams where vstream_last c
     last_sgen = g_vstream_gen; last_m = m;
     return m;
 }
-// Move two bytes from the base into the attributes of a stream of byte or
-// naturally aligned 16-bit components. Resolve the prefix and the stream together.
-static int vbuf_can_bias(const nvn_refl *rf, unsigned stream) {
+// Two bias bits per vertex stream (0..3 bytes moved from the base into its attributes).
+static inline unsigned vbuf_bias_of(uint32_t bias, unsigned stream) {
+    return stream < 16 ? (bias >> (2u * stream)) & 3u : 0u;
+}
+// Move the low address bits (1..3 bytes) from the base into the attributes of a
+// stream of byte components (or naturally aligned 16-bit components at +2).
+// Resolve the aligned prefix and the stream together.
+static unsigned vbuf_can_bias(const nvn_refl *rf, unsigned stream) {
+    if (stream >= 16) return 0;
     uint64_t addr = S.vbuf[stream].address, size = S.vbuf[stream].size;
-    if ((addr & 3) != 2 || !size || size > UINT64_MAX - addr) return 0;
+    unsigned rem = (unsigned)(addr & 3u);
+    if (!rem || !size || size > UINT64_MAX - addr) return 0;
     for (int v = 0; v < rf->nv; v++) {
         unsigned a = rf->v[v].nvn;
         if (a >= 32 || a >= S.nattr || S.attr[a].stream != stream || !S.attr[a].fmt) continue;
         va_st attr = S.attr[a];
+        if (attr.offset >= (1u << 19) - rem) return 0;
+        if (attr.fmt == 0x9A) continue;   // BGRA8_UNORM: 8-bit components, 1-byte aligned
         unsigned component = (attr.fmt - 1u) % 12u;
-        if (attr.fmt > 0x30 || component >= 9 || attr.offset >= (1u << 19) - 2) return 0;
-        if (component >= 4 && ((attr.offset | S.stream[stream].stride) & 1)) return 0;
+        if (attr.fmt > 0x30 || component >= 9) return 0;
+        if (component >= 4 && (rem != 2 || ((attr.offset | S.stream[stream].stride) & 1))) return 0;
     }
     void *buffer;
     uint64_t offset, gpu;
-    return mtl_gpu_addr(addr - 2, size + 2, &buffer, &offset, &gpu) && !(gpu & 3);
+    return mtl_gpu_addr(addr - rem, size + rem, &buffer, &offset, &gpu) && !(gpu & 3) ? rem : 0;
 }
-static __attribute__((noinline)) unsigned vbuf_prepare_slow(const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, int pull, int allow_bias) {
+static __attribute__((noinline)) uint32_t vbuf_prepare_slow(const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, int pull, int allow_bias) {
     static uint64_t sub, gen, sparse;
     int memo = pc_tp() == g_pc_rep_tp;
     if (memo && (g_vbuf_unaligned_mask & 0x10000u)) {
@@ -14909,15 +14918,16 @@ static __attribute__((noinline)) unsigned vbuf_prepare_slow(const nvn_refl *rf, 
     // Pulling moves the low address bits into the attribute offsets. It
     // needs the ordered zero-padded copies, but no native-fetch alignment copies.
     unsigned align = pull ? 0 : (rf ? used : 0xffffu);
-    unsigned bias = 0;
+    uint32_t bias = 0;
     for (unsigned m = align | g_vbuf_need_mask; m; m &= m - 1) { int s = __builtin_ctz(m); if (!(((S.vbuf[s].address & 3) && S.vbuf[s].size) || g_vbuf_need[s])) continue;   // an empty stream no draw reads past has no bytes to align
-        if (allow_bias && rf && !g_vbuf_need[s] && vbuf_can_bias(rf, s)) { bias |= 1u << s; continue; }
+        unsigned b = allow_bias && rf && !g_vbuf_need[s] ? vbuf_can_bias(rf, (unsigned)s) : 0;
+        if (b) { bias |= b << (2u * (unsigned)s); continue; }
         if (g_vbuf_need[s]) { static int once; if (!once++) MLOG("a draw reads %llu bytes of vertex stream %d, bound with %llu: bound as a copy with zeros past the bound range, as Maxwell's fetch reads them", (unsigned long long)g_vbuf_need[s], s, (unsigned long long)S.vbuf[s].size); }
         vbuf_unaligned(S.vbuf[s].address, S.vbuf[s].size, g_vbuf_need[s], 1);
     }
     return bias;
 }
-static inline __attribute__((always_inline)) unsigned vbuf_prepare_draw(const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, int allow_bias) {
+static inline __attribute__((always_inline)) uint32_t vbuf_prepare_draw(const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, int allow_bias) {
     if (__builtin_expect(pc_tp() == g_pc_rep_tp && !g_vbuf_unaligned.n && !g_vbuf_need_mask && !(g_vbuf_unaligned_mask & 0x10000u) && di && !dw, 1)) {
         unsigned used = vs_streams(rf);
         unsigned look = rf ? used : 0xffffu;
@@ -15054,7 +15064,7 @@ static inline __attribute__((always_inline)) int ib_gpu_addr_why(uint64_t addr, 
 static inline __attribute__((always_inline)) int ib_gpu_addr(uint64_t addr, uint64_t len, uint64_t *gpu, uint64_t *rem) {
     return ib_gpu_addr_why(addr, len, gpu, rem, NULL);
 }
-static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, unsigned bias) {
+static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, const nvn_refl *rf, const p_draw *dw, const p_draw_idx *di, uint32_t bias) {
     static uint64_t zero_gpu;
     uint64_t gen = pool_gen_cur();
     unsigned used = vs_streams(rf); int bad = -1;
@@ -15073,7 +15083,8 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
         uint64_t addr = S.vbuf[s].address, gpu;
         if (!addr) { if (rng) g_vbuf_dirty &= ~(1u << s); continue; }
         uint64_t size = S.vbuf[s].size ? S.vbuf[s].size : 1;
-        if (bias >> s & 1) { addr -= 2; size += 2; }
+        unsigned b = vbuf_bias_of(bias, (unsigned)s);
+        if (b) { addr -= b; size += b; }
         else if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { g_vbm[s].addr = 0; enc_r_vbuf_vb_s(en, VB_SLOT(s), c, S.stream[s].stride); continue; } }   // not cached: the copy is per submission
         __typeof__(g_vbm[0]) *m = &g_vbm[s];
         if (g_vbuf_cache && m->addr == addr && m->size == size && m->gen == gen) { gpu = m->gpu; g_vbuf_reuse++; }
@@ -18600,11 +18611,11 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr) { if (a < 16) k->attr[a] = S.attr[a]; else k->attr_hi[a - 16] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
     pso_key_norm(k, lmap);
 }
-static void pso_key_vbuf_bias(pso_key *key, unsigned bias) {
+static void pso_key_vbuf_bias(pso_key *key, uint32_t bias) {
     if (!bias) return;
     for (int a = 0; a < 32; a++) {
         va_st *attr = a < 16 ? &key->attr[a] : &key->attr_hi[a - 16];
-        if (attr->fmt && (bias >> attr->stream & 1)) attr->offset += 2;
+        if (attr->fmt) attr->offset += vbuf_bias_of(bias, attr->stream);
     }
 }
 // ---- Parallel precompile: pipelines met for the first time used to be compiled synchronously one by one on the submit thread; 9 misses in a row in one frame = 284 ms (heavy scene on a real device).
@@ -19213,7 +19224,7 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
     int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
     pso_prebuild(pc > 4 ? pc / 2 : 2, 0, QOS_CLASS_UTILITY);
 }
-static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, unsigned vbuf_bias);
+static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias);
 static int ms_on(void);
 static id<MTLFunction> ms_fs_override(NvShader *fs);   // DM_NVN_MAGSCAN (defined before draw)
 static int pf_int_kind(MTLPixelFormat f);
@@ -19232,7 +19243,7 @@ static const char *pso_fout_hint(NvShader *fs, const uint32_t cfmt[8], char *b, 
 }
 // As prog_get: a plain pointer, with no retained-and-autoreleased hand-over at the draw (the pipeline tables hold every pipeline pso_get_ returns)
 // pm_override: -1 = as pool_mark_off() says; 0 = force marks on; 1 = force marks off (a probe frame's split draw keeps the steady pipeline)
-static void *pso_get_ref_pm(NvProg *pr, int pm_override, unsigned vbuf_bias) { AP_B; void *r = pso_get_(pr, pm_override, vbuf_bias); AP_E(2); return r; }
+static void *pso_get_ref_pm(NvProg *pr, int pm_override, uint32_t vbuf_bias) { AP_B; void *r = pso_get_(pr, pm_override, vbuf_bias); AP_E(2); return r; }
 static void *pso_get_ref(NvProg *pr, MTLRenderPassDescriptor *unused) { (void)unused; return pso_get_ref_pm(pr, -1, 0); }
 #define pso_get(pr, unused) ((__bridge id<MTLRenderPipelineState>)pso_get_ref(pr, unused))
 #define pso_get_pm(pr, pm, bias) ((__bridge id<MTLRenderPipelineState>)pso_get_ref_pm(pr, pm, bias))
@@ -19255,7 +19266,7 @@ static id<MTLRenderPipelineState> sm_amp_get(const pso_key *k, NvShader *vs, NvS
         os_unfair_lock_lock(&g_sm_amp_lock); g_sm_amp[i].ps = ps; g_sm_amp[i].done = 1; os_unfair_lock_unlock(&g_sm_amp_lock); } });
     return nil;
 }
-static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, unsigned vbuf_bias) {
+static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias) {
     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs) { RED_ONCE(13, "program has no vertex shader (or it is not mapped)"); return NULL; }
@@ -28711,7 +28722,7 @@ static id<MTLDepthStencilState> pm_nop_dss(void) {
     if (!s || dev != g_dev) { dev = g_dev; s = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]]; }
     return s;
 }
-static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, unsigned vbuf_bias) {
+static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t vbuf_bias) {
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs || !fs) return nil;
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
@@ -28739,7 +28750,7 @@ static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, unsigned
     hm_put_id(&g_pso, &k, ps);
     return hm_get_id(&g_pso, &k);
 }
-static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, unsigned vbuf_bias, MTLPrimitiveType mp, int prim, const p_draw *dw,
+static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, uint32_t vbuf_bias, MTLPrimitiveType mp, int prim, const p_draw *dw,
                          const p_draw_idx *di, const trst_ent *tr, uint64_t mdx, __unsafe_unretained id<MTLRenderPipelineState> ps) {
     __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull, vbuf_bias);
     if (!mps) {
@@ -28924,7 +28935,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (g_fsp_plan.on) fsm_plan(pr, dw, di);   // later face-split draws of the same level size that can join this pass (DM_NVN_FACE_MERGE)
     const nvn_refl *vertex = pr->sh[0] ? &pr->sh[0]->rf : NULL;
     int allow_bias = !g_geo_program && !g_mtk.on && !g_wl.on && !g_sm_pass && !g_sm_plan.on && !g_fsp_plan.on && !S.rast_discard && !S.tf_on;
-    unsigned vbuf_bias = g_geo_mesh.on ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : vbuf_prepare_draw(vertex, dw, di, allow_bias);
+    uint32_t vbuf_bias = g_geo_mesh.on ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : vbuf_prepare_draw(vertex, dw, di, allow_bias);
     __unsafe_unretained id en = g_enc ? (id)g_enc : (id)rp_begin_ex(0);   // unretained: g_enc holds the strong reference for the pass
     g_rp_layered = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
     if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
@@ -28948,7 +28959,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     int sparse = sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1);
     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3));
     static uint8_t cur_pso_flags;
-    static unsigned cur_vbuf_bias;
+    static uint32_t cur_vbuf_bias;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
     if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; PSO_DIRTY(); }   // same-pass feedback read from the tile (fb_tile_plan)
     if (g_mtk.on) { cur_ps = mtk_pso(pr); cur_pull = 0; cur_pr = nil; if (!cur_ps) { g_mtk.miss = 1; return; } }   // a task / mesh draw (mesh_tasks_draw)

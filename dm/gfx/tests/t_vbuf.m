@@ -55,8 +55,8 @@ static void native_half3(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
     mtl_sub_begin();
     mtl_sub_copy((uint64_t)src, (uint64_t)dst, sizeof data);
     uint64_t copies = g_vbuf_copies;
-    unsigned bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
-    EXPECT("the half3 stream can fetch from an aligned base", 1, bias);
+    uint32_t bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
+    EXPECT("the half3 stream can fetch from an aligned base", 2, vbuf_bias_of(bias, 0));
     EXPECT("the native fetch needs no second copy", copies, g_vbuf_copies);
     pso_key key = {.attr = {{.fmt = 0x1d}}};
     pso_key_vbuf_bias(&key, bias);
@@ -90,6 +90,95 @@ static void native_half3(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
     draw.count = 3;
     EXPECT("a fetch past the bound size still uses a copy", 0, vbuf_prepare_draw(&rf, &draw, NULL, 1));
     EXPECT("the copy still pads the last vertex", 18, g_vbuf_need[0]);
+    finish();
+}
+static void native_byte_streams(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
+    // Paired 3-byte streams (UChar3Normalized at +1 and +3) plus a 1-byte UChar stream
+    // at +1/+2/+3 and a BGRA8 stream at +3, copied on the GPU in the same submission.
+    for (unsigned i = 0; i < 64; i++) src[i] = (uint8_t)(10 + i);
+    nvn_refl rf = {.nv = 4};
+    rf.v[0].nvn = 0; rf.v[1].nvn = 1; rf.v[2].nvn = 2; rf.v[3].nvn = 3;
+    S.nattr = 4;
+    S.attr[0] = (va_st){.fmt = 0x19, .offset = 0, .stream = 2};   // UChar3Normalized, stride 3
+    S.attr[1] = (va_st){.fmt = 0x19, .offset = 0, .stream = 3};   // UChar3Normalized, stride 3
+    S.attr[2] = (va_st){.fmt = 0x03, .offset = 0, .stream = 4};   // UChar, stride 1
+    S.attr[3] = (va_st){.fmt = 0x9A, .offset = 0, .stream = 5};   // UChar4Normalized_BGRA, stride 4
+    S.stream[2].stride = 3; S.stream[3].stride = 3; S.stream[4].stride = 1; S.stream[5].stride = 4;
+    state_vbuf_range(2, (NVNbufferRange){(uint64_t)(dst + 1), 6});
+    state_vbuf_range(3, (NVNbufferRange){(uint64_t)(dst + 19), 6});   // +3 mod 4
+    state_vbuf_range(4, (NVNbufferRange){(uint64_t)(dst + 33), 2});   // +1 mod 4
+    state_vbuf_range(5, (NVNbufferRange){(uint64_t)(dst + 43), 8});   // +3 mod 4
+    p_draw draw = {.first = 0, .count = 2, .instances = 1};
+    mtl_sub_begin();
+    mtl_sub_copy((uint64_t)src, (uint64_t)dst, 64);
+    uint64_t copies = g_vbuf_copies;
+    uint32_t bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
+    EXPECT("stream 2 biases by 1 byte", 1, vbuf_bias_of(bias, 2));
+    EXPECT("stream 3 biases by 3 bytes", 3, vbuf_bias_of(bias, 3));
+    EXPECT("stream 4 biases by 1 byte", 1, vbuf_bias_of(bias, 4));
+    EXPECT("stream 5 (BGRA8) biases by 3 bytes", 3, vbuf_bias_of(bias, 5));
+    EXPECT("byte-aligned streams need no GPU copy", copies, g_vbuf_copies);
+    pso_key key = {0};
+    for (int i = 0; i < 4; i++) key.attr[i] = S.attr[i];
+    pso_key_vbuf_bias(&key, bias);
+    EXPECT("stream 2 offset shifted by 1", 1, key.attr[0].offset);
+    EXPECT("stream 3 offset shifted by 3", 3, key.attr[1].offset);
+    EXPECT("stream 4 offset shifted by 1", 1, key.attr[2].offset);
+    EXPECT("stream 5 offset shifted by 3", 3, key.attr[3].offset);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct In { float3 a [[attribute(0)]]; float3 b [[attribute(1)]]; uint c [[attribute(2)]]; float4 d [[attribute(3)]]; };\n"
+        "vertex void fetch(In in [[stage_in]], uint id [[vertex_id]], device uint4 *out [[buffer(8)]]) {\n"
+        "    out[id * 2] = uint4(uint3(rint(in.a * 255.0f)), in.c);\n"
+        "    out[id * 2 + 1] = uint4(uint3(rint(in.b * 255.0f)), uint(rint(in.d.r * 255.0f)));\n"
+        "}" options:nil error:&error];
+    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"fetch"];
+    desc.rasterizationEnabled = NO;
+    MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+    const MTLVertexFormat fmts[4] = {MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar, MTLVertexFormatUChar4Normalized_BGRA};
+    const unsigned sts[4] = {2, 3, 4, 5};
+    for (int i = 0; i < 4; i++) {
+        layout.attributes[i].format = fmts[i];
+        layout.attributes[i].bufferIndex = VB_SLOT(sts[i]);
+        layout.attributes[i].offset = key.attr[i].offset;
+        layout.layouts[VB_SLOT(sts[i])].stride = MTLBufferLayoutStrideDynamic;
+    }
+    desc.vertexDescriptor = layout;
+    id<MTLRenderPipelineState> ps = pso_build(desc, 0, &error);
+    if (!ps) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    id<MTL4RenderCommandEncoder> en = encoder_prepared(ps);
+    EXPECT("byte-biased streams bind", (uint64_t)-1, (uint64_t)bind_vbufs_(en, &rf, &draw, NULL, bias));
+    enc_r_vbuf(en, TF_SLOT, out.gpuAddress);
+    enc_r_draw(en, MTLPrimitiveTypePoint, 0, 2);
+    enc_r_end(en);
+    finish();
+    const uint32_t *values = out.contents;
+    for (unsigned v = 0; v < 2; v++) {
+        EXPECT("stream 2 (+1) byte 0", src[1 + v * 3 + 0], values[v * 8 + 0]);
+        EXPECT("stream 2 (+1) byte 1", src[1 + v * 3 + 1], values[v * 8 + 1]);
+        EXPECT("stream 2 (+1) byte 2", src[1 + v * 3 + 2], values[v * 8 + 2]);
+        EXPECT("stream 4 (+1) uchar", src[33 + v], values[v * 8 + 3]);
+        EXPECT("stream 3 (+3) byte 0", src[19 + v * 3 + 0], values[v * 8 + 4]);
+        EXPECT("stream 3 (+3) byte 1", src[19 + v * 3 + 1], values[v * 8 + 5]);
+        EXPECT("stream 3 (+3) byte 2", src[19 + v * 3 + 2], values[v * 8 + 6]);
+        EXPECT("stream 5 (+3) bgra red channel", src[43 + v * 4 + 2], values[v * 8 + 7]);
+    }
+    // 16-bit components reject odd (+1/+3) offsets; 32-bit components reject +2 as well.
+    mtl_sub_begin();
+    nvn_refl one = {.nv = 1};
+    S.nattr = 1;
+    S.attr[0] = (va_st){.fmt = 0x1d, .offset = 0, .stream = 0};   // Half3
+    S.stream[0].stride = 6;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 1), 12});
+    EXPECT("16-bit stream rejects +1 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 3), 12});
+    EXPECT("16-bit stream rejects +3 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
+    S.attr[0] = (va_st){.fmt = 0x22, .offset = 0, .stream = 0};   // Float3
+    S.stream[0].stride = 12;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 2), 24});
+    EXPECT("32-bit stream rejects +2 bias", 0, vbuf_prepare_draw(&one, &draw, NULL, 1));
     finish();
 }
 int main(void) { @autoreleasepool {
@@ -342,6 +431,7 @@ int main(void) { @autoreleasepool {
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; vbuf_prepare(NULL, NULL, NULL);
     }
     native_half3(out, (uint8_t *)mem + 512, (uint8_t *)mem + 576);
+    native_byte_streams(out, (uint8_t *)mem + 640, (uint8_t *)mem + 768);
     // CPU-only binding microbenchmark, after GPU validation; reports overhead, not game frame time.
     for (int mode = 0; mode < 2; mode++) {
         g_vbuf_cache = mode; bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;

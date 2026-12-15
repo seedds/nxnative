@@ -12056,7 +12056,7 @@ static void shmap_read(void) {
     uint8_t mesh_kind, mesh_notask; uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader, a mesh shader with no task, its workgroup's threads, its payload's bytes (dmsh_meshstage.py)
     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
-    id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed;   // cps_failed: the dispatch pipeline was refused or cannot run the shader's local size
+    id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed, cps_died_retries;   // cps_failed: the dispatch pipeline was refused, repeatedly lost the compiler service, or cannot run the shader's local size
     uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
     int16_t *geo_slot; uint32_t geo_words;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read), record words
     NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
@@ -16968,13 +16968,69 @@ static void arch_compat_save(void) {
     }
     pthread_mutex_unlock(&g_arch_compat_io_lock);
 }
+// Direct -[MTL4Archive new*PipelineStateWithDescriptor:error:] routes function descriptors through
+// AGX::Metal4To3ConversionUtility::createFunction -> -[_MTLLibrary newFunctionWithDescriptor:destinationArchive:error:],
+// which hits MTLCompilerService over XPC on cold MultiLevelFunctionCache misses. When MTLCompilerService dies
+// concurrently (or a function fails to resolve), createFunction returns nil and Metal aborts the process
+// ("computeFunction must not be nil." / "vertexFunction must not be nil." / "meshFunction must not be nil.").
+// Pre-resolving each descriptor through our null-checked, serialization-gated dev_fn() warms MultiLevelFunctionCache
+// so the archive lookup hits in-process without XPC, reports arch_died() on service death, and returns 0 instead
+// of letting Metal abort (#4093).
+static int err_compiler_died(NSError *e);
+static int arch_prep_fn(MTL4FunctionDescriptor *fd, int required, id<MTLFunction> __strong *keep) {
+    if (!fd) return !required;
+    if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
+        MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fd;
+        MTL4FunctionDescriptor *inner = sd.functionDescriptor;
+        if (![inner isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return 0;
+        MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)inner;
+        if (!ld.library || !ld.name) return 0;
+        MTLFunctionConstantValues *cv = sd.constantValues ?: [MTLFunctionConstantValues new];
+        NSError *e = nil;
+        id<MTLFunction> f = dev_fn(ld.library, ld.name, cv, &e);
+        if (!f && err_compiler_died(e)) { e = nil; f = dev_fn(ld.library, ld.name, cv, &e); }
+        if (!f) return 0;
+        if (keep) *keep = f;
+        return 1;
+    }
+    if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
+        MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
+        if (!ld.library || !ld.name) return 0;
+        id<MTLFunction> f = [ld.library newFunctionWithName:ld.name];
+        if (!f) return 0;
+        if (keep) *keep = f;
+        return 1;
+    }
+    return 1;
+}
+static int arch_prep_desc(MTL4PipelineDescriptor *d, id<MTLFunction> __strong keep[3]) {
+    if ([d isKindOfClass:MTL4ComputePipelineDescriptor.class])
+        return arch_prep_fn(((MTL4ComputePipelineDescriptor *)d).computeFunctionDescriptor, 1, &keep[0]);
+    if ([d isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
+        MTL4RenderPipelineDescriptor *r = (MTL4RenderPipelineDescriptor *)d;
+        return arch_prep_fn(r.vertexFunctionDescriptor, 1, &keep[0]) &&
+               arch_prep_fn(r.fragmentFunctionDescriptor, 0, &keep[1]);
+    }
+    if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
+        MTL4MeshRenderPipelineDescriptor *m = (MTL4MeshRenderPipelineDescriptor *)d;
+        return arch_prep_fn(m.objectFunctionDescriptor, 0, &keep[0]) &&
+               arch_prep_fn(m.meshFunctionDescriptor, 1, &keep[1]) &&
+               arch_prep_fn(m.fragmentFunctionDescriptor, 0, &keep[2]);
+    }
+    return 1;
+}
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
 static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
     if (from_run) *from_run = 0;
     int compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
+    __block int prepped = -1;
+    id<MTLFunction> keep[3] = {nil, nil, nil};
+    id<MTLFunction> __strong *kp = keep;
     id (^ask)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
+        if (prepped < 0) prepped = arch_prep_desc(d, kp);
+        if (!prepped) return nil;
         atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed);
         id ps = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d error:nil] : (id)[a newRenderPipelineStateWithDescriptor:d error:nil];
         if (ps) arch_used(a);
@@ -17001,7 +17057,7 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
         if (!ps) ps = ask(named);
         if (c) {
             if (ps) { if (st == 0) arch_compat_mark_ok(c); }
-            else if (st == 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
+            else if (st == 0 && prepped > 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
         }
         if (ps && from_run) *from_run = arch_compact_takes(named);
         return ps;
@@ -17336,10 +17392,16 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
 }
 // A pipeline from a file of the bundled archive, or nil
 static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d) {
+    if (!g_arch_bundles.count) return nil;
+    id<MTLFunction> keep[3] = {nil, nil, nil};
+    if (!arch_prep_desc(d, keep)) return nil;
     for (id<MTL4Archive> a in g_arch_bundles) { id<MTLRenderPipelineState> ps = [a newRenderPipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
     return nil;
 }
 static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) {
+    if (!g_arch_bundles.count) return nil;
+    id<MTLFunction> keep[3] = {nil, nil, nil};
+    if (!arch_prep_desc(d, keep)) return nil;
     for (id<MTL4Archive> a in g_arch_bundles) { id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
     return nil;
 }
@@ -29350,6 +29412,7 @@ static uint64_t loop_state(NvShader *cs) {
     }
     return cs->loop_gpu;
 }
+enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
     int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
@@ -29360,11 +29423,14 @@ static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
         g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
         if (!ps) {
             int interrupted = err_compiler_died(e);
-            if (!interrupted) cs->cps_failed = 1;
+            int retry = interrupted && ++cs->cps_died_retries < CPS_DIED_RETRY_MAX;
+            if (!retry) cs->cps_failed = 1;
             MLOG("[RED] failed to create compute pipeline for %s: %s (%s)", cs->key, e.localizedDescription.UTF8String,
-                 interrupted ? "this dispatch is skipped, a later dispatch can retry" : "its dispatches are skipped");
+                 retry ? "this dispatch is skipped, a later dispatch can retry"
+                       : interrupted ? "compiler service died repeatedly, its dispatches are skipped" : "its dispatches are skipped");
             return nil;
         }
+        cs->cps_died_retries = 0;
         // A pipeline's thread limit falls with the kernel's registers on the M1 and M2 (dmsh_rewrite.py max_threads); a dispatch of the shader's local size past it runs no invocation
         NSUInteger want = (NSUInteger)MAX(cs->rf.tg[0], 1) * MAX(cs->rf.tg[1], 1) * MAX(cs->rf.tg[2], 1);
         if (!cs->builtin && cs->rf.tg[0] && want > ps.maxTotalThreadsPerThreadgroup) {

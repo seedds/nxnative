@@ -416,9 +416,15 @@ class CompareFtz(Alu):
 
 
 class FmnmxConstZero(Alu):
-    """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero."""
-    FMNMX_IMM1 = (0x000fe20003800000, 0x3f80000013067809)   # FMNMX R6, R19, 1.0f, PT
-    FMNMX_RZ = (0x000fe20003800000, 0x000000ff13067209)     # FMNMX R6, R19, RZ, PT
+    """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero.
+    Identical operands (min/max(x, x) = x) and opposite-sign operands (max(x, -x) = abs(x), min(x, -x) = -abs(x)) fold directly."""
+    FMNMX_IMM1 = (0x000fe20003800000, 0x3f80000013067809)      # FMNMX R6, R19, 1.0f, PT
+    FMNMX_RZ = (0x000fe20003800000, 0x000000ff13067209)        # FMNMX R6, R19, RZ, PT
+    FMNMX_SAME = (0x000fe20003800000, 0x0000001313067209)      # FMNMX R6, R19, R19, PT
+    FMNMX_MAX_NEGB = (0x000fe20007800000, 0x8000001313067209)  # FMNMX R6, R19, -R19, !PT (max -> abs)
+    FMNMX_MAX_NEGA = (0x000fe20007800100, 0x0000001313067209)  # FMNMX R6, -R19, R19, !PT (max -> abs)
+    FMNMX_MIN_NEGB = (0x000fe20003800000, 0x8000001313067209)  # FMNMX R6, R19, -R19, PT  (min -> -abs)
+    FMNMX_P0_NEGB = (0x000fe20000000000, 0x8000001313067209)   # FMNMX R6, R19, -R19, P0  (dynamic -> P0 ? -abs : abs)
 
     def test_nonzero_const_skips_signed_zero_check(self):
         msl = self.kept(self.FMNMX_IMM1, srcs=(19,))
@@ -429,6 +435,32 @@ class FmnmxConstZero(Alu):
     def test_zero_operand_keeps_signed_zero_check(self):
         msl = self.kept(self.FMNMX_RZ, srcs=(19,))
         self.assertIn('<< 1', msl)
+        self.assertNotIn('max(', msl)
+
+    def test_opposite_sign_max_folds_to_abs(self):
+        for op in (self.FMNMX_MAX_NEGB, self.FMNMX_MAX_NEGA):
+            msl = self.kept(op, srcs=(19,))
+            self.assertIn('abs(', msl)
+            self.assertNotIn('<< 1', msl)
+            self.assertNotIn('max(', msl)
+
+    def test_opposite_sign_min_folds_to_neg_abs(self):
+        msl = self.kept(self.FMNMX_MIN_NEGB, srcs=(19,))
+        self.assertIn('abs(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
+
+    def test_opposite_sign_dynamic_pred_folds_to_abs_select(self):
+        msl = self.kept(CompareFtz.FSETP, self.FMNMX_P0_NEGB, srcs=(19, 20))
+        self.assertIn('abs(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
+        self.assertNotIn('max(', msl)
+
+    def test_same_operand_folds_to_operand(self):
+        msl = self.kept(self.FMNMX_SAME, srcs=(19,))
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('min(', msl)
         self.assertNotIn('max(', msl)
 
 

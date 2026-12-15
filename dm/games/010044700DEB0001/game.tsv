@@ -20,5 +20,9 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# Gameplay follows elapsed time. The original interval of two caps it at 30.
+fps_target	60
+present_interval	display
+
 shader_groups	/videos/=videos
 shader_note	Assassin’s Creed Rogue shaders

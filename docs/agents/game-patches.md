@@ -62,14 +62,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 85 `fingerprint` / `fingerprint + find` groups (36 already carrying multiple variants), and 38 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 81 `fingerprint` / `fingerprint + find` groups (32 already carrying multiple variants), and 42 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
-| `fingerprint` | 4 | 5 | Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | [engine_patches.py](../../dm/tools/engine_patches.py) |
 | `fingerprint + find` | 13 | 1 | VFR frame step | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) |
-| `fingerprint` | 3 | 4 | player camera angular step follows the native interval | [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md), [Xenoblade Chronicles 2: Torna - The Golden Country](../../dm/games/0100C9F009F7A000/README.md) |
-| `fingerprint` | 5 | 2 | CFlat gameplay ticks under the Unity 60 fps target | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](../../dm/games/0100CE4010AAC000/README.md) |
 | `fingerprint` | 5 | 2 | Storm Connections native 60 fps, logo clock and stage selection | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](../../dm/games/0100D2D0190A4000/README.md) |
 | `fingerprint` | 4 | 2 | Romance XIV 60 fps startup | [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](../../dm/games/0100ED7012DB2000/README.md) |
 | `fingerprint` | 7 | 1 | 60 Hz gameplay timing and presentation | [Persona 5 Strikers](../../dm/games/0100801011C3E000/README.md) |
@@ -99,7 +96,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
 | [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 fns, 2 variants) |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
-| [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` (5 fns, 2 variants) |
+| [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `structural` |
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
 | [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
@@ -172,8 +169,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (4 fns) |
 | [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
-| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 4 variants) |
-| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 4 variants) |
+| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
+| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 0 | 0 | 2 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (3 fns, 2 variants) |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 | `structural` |
 | [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
@@ -446,9 +443,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](../../dm/games/0100CE4010AAC000/README.md), `0100CE4010AAC000`, [patches.py](../../dm/games/0100CE4010AAC000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Switch 1.0.0 and 1.0.3 CFlat callbacks, Unity timing code and pad status layout: CFlat gameplay ticks under the Unity 60 fps target. Crystal Chronicles sets a 30 Hz capture clock and advances its CFlat gameplay and fades in two per-draw callbacks. Give Unity elapsed time, keep the paired callbacks on 30 Hz ticks and expire input edges between them.
+- **`game`**, frame rate, at goal, checked: structural locator verified against Switch 1.0.0 and 1.0.3 (CFlat callbacks, Unity timing code and pad status layout): CFlat gameplay ticks under the Unity 60 fps target. Crystal Chronicles sets a 30 Hz capture clock and advances its CFlat gameplay and fades in two per-draw callbacks. Give Unity elapsed time, keep the paired callbacks on 30 Hz ticks and expire input edges between them.
 
-- **function-matched stub** (`main` of builds without STUBS): CFlat gameplay ticks under the Unity 60 fps target: a function of 0x258 bytes, `+0x0` in it; native frame targets require the complete correction
+- **anchored stub** (`main` of builds without STUBS): CFlat gameplay ticks under the Unity 60 fps target: CFlatEngine.Update/LateUpdate + PadController.UpdatePad + Unity TimeManager, on the reviewed builds `+0x0` in it (CFlatEngine.LateUpdate: `+0x0`; Unity TimeManager frame update: `+0x50`)
 
 ### FINAL FANTASY TACTICS - The Ivalice Chronicles
 
@@ -1155,17 +1152,17 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md), `0100E95004038000`, [patches.py](../../dm/games/0100E95004038000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
+- **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
 
-- **function-matched stub** (`main` of builds without STUBS): player camera angular step follows the native interval: a function of 0xa34 bytes, `+0x8b4` in it; native frame targets require the complete correction
+- **anchored stub** (`main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
 
 ### Xenoblade Chronicles 2: Torna - The Golden Country
 
 [Xenoblade Chronicles 2: Torna - The Golden Country](../../dm/games/0100C9F009F7A000/README.md), `0100C9F009F7A000`, [patches.py](../../dm/games/0100C9F009F7A000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
+- **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
 
-- **function-matched stub** (`main` of builds without STUBS): player camera angular step follows the native interval: a function of 0xa34 bytes, `+0x8b4` in it; native frame targets require the complete correction
+- **anchored stub** (`main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
 
 ### Xenoblade Chronicles 3
 
@@ -1184,7 +1181,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, address space, at goal, checked: structural locator verified against 1.0.0 main and 1.0.1 CUTS: malloc region 60 GB → 4 GB and its first arena. Monolith's allocator calls nn::os directly; its sizes span two functions matched atomically. The 512 MB first arena is sized for this game; an engine rule needs shared-layout proof and dynamic sizing
 - **`game`**, frame rate, at goal, checked: structural locator verified against 1.0.0 main (orbit gain, interval setter GOT, elapsed seconds getter, clamped task step): camera angular integration uses elapsed time. The game's orbit camera integrates configured angular speed once per update; multiply the loaded gain by its own 30 Hz elapsed-time ratio. Engine input is amplitude state and must not be scaled
 
-- **1.0.1 `main`** `3f242586…` ([patches.py:133](../../dm/games/0100453019AA8000/patches.py#L133))
+- **1.0.1 `main`** `3f242586…` ([patches.py:117](../../dm/games/0100453019AA8000/patches.py#L117))
   - cut `+0x13f3cf0`: malloc address region: 60 GB to 4 GB
   - cut `+0xbabe70`: first arena bump size, low part: mov x9,#0xffff
   - cut `+0xbabe80`: first arena bump size: 512 MB + 128 KB + 64 KB - 1
@@ -1233,7 +1230,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 
 | Patch | Locator | FDE | Mechanism | Functions | Variants | Effects |
 |---|---|---|---|---:|---:|---|
-| Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | `fingerprint` | yes | inline cut | 4 | 5 | `fde` |
+| Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | `structural` | yes | inline cut | 1 | 1 | `fde` |
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
 | Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |

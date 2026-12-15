@@ -3,7 +3,8 @@
 import bisect
 import struct
 
-from loader_census import adrp, got_values
+from loader_census import adrp
+from monolith_fps import locate_interval_setter
 from monolith_region import locate_compact_region_and_arena
 from nso_asm import ADRP, B, LDRX
 from nso_match import MatchError
@@ -84,24 +85,7 @@ def _locate_camera_step(module):
         raise MatchError('unexpected interval getter body')
 
     # 2. interval setter: unique 32-byte function writing w0 to GOT[0] (== interval_addr) and previous to GOT[1].
-    relocs = got_values(img)
-    setters = []
-    for s, e in module.functions.items():
-        if e - s != 32:
-            continue
-        if struct.unpack_from('<4I', img, s + 16) != (0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0):
-            continue
-        p0, p1 = adrp(struct.unpack_from('<I', img, s)[0], s), adrp(struct.unpack_from('<I', img, s + 4)[0], s + 4)
-        l0, l1 = struct.unpack_from('<2I', img, s + 8)
-        if (p0 and p1 and p0[0] == 8 and p1[0] == 9
-                and (l0 & 0xffc003ff) == 0xf9400108 and (l1 & 0xffc003ff) == 0xf9400129):
-            got0 = p0[1] + ((l0 >> 10) & 0xfff) * 8
-            got1 = p1[1] + ((l1 >> 10) & 0xfff) * 8
-            if relocs.get(got0) == interval_addr and relocs.get(got1) == interval_addr + 4:
-                setters.append(s)
-    if len(setters) != 1:
-        raise MatchError(f'expected 1 interval setter, found {len(setters)}')
-    setter_s = setters[0]
+    setter_s = locate_interval_setter(module, expected_current=interval_addr)
 
     # 3. orbit controller: unique ldr s8, [x21, #0xb4]; mov w8, #0x37bd; movk w8, #0x3586, lsl #16 (1e-6f).
     orb_hits = scan_words((0xbd40b6a8, 0x5286f7a8, 0x72a6b0c8))

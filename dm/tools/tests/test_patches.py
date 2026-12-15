@@ -904,12 +904,12 @@ class Registry(unittest.TestCase):
                 self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
-    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800, unity_qs=None):
+    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800, unity_qs=None, unity_target=None):
         import types
         emitted, sites, puts = [], [], []
         ctx = types.SimpleNamespace(
             base=base, others=others, found=found, state=slot,
-            render_scale=0, step_max=0, capabilities=set(), unity_qs=unity_qs,
+            render_scale=0, step_max=0, capabilities=set(), unity_qs=unity_qs, unity_target=unity_target,
             here=lambda: patch_base + 4 * len(emitted),
             emit=lambda w: emitted.append(w & 0xffffffff),
             site=lambda off, orig: sites.append((off, orig)),
@@ -1649,6 +1649,142 @@ class Registry(unittest.TestCase):
         for bad_kw in ({'dup_spm': True}, {'drop_atanf': True}, {'bad_tanf': True}, {'no_drawself': True}):
             bad_logs = []
             self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [rule], bad_logs.append))
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_unity_2018_threaded_stream_buffer_locator(self):
+        import engine_patches
+        from nso_asm import NOP
+        from nso_match import resolve
+
+        rule, = [r for r in engine_patches.MATCH_CUTS['main'] if 'ThreadedStreamBuffer' in r['name']]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_spin=False, drop_tail=False, dup_sleep=False, drop_ws=False):
+            fn1 = [NOP, 0x710f9eff if not drop_spin else NOP, NOP, 0x91046268, 0x889ffd19, 0x91020268, 0xb9400108, 0xd65f03c0]
+            fn2 = [
+                NOP,
+                0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                0x91010269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400fe8, NOP if drop_tail else 0xb9400108, 0x34000048,
+                0xd65f03c0,
+            ]
+            fn3 = [
+                NOP,
+                0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                0x91020269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400be8, 0xb9400108, 0x34000048,
+                0xd65f03c0,
+            ]
+            fn4 = [NOP, 0x710f9edf, NOP, 0x91036289, 0x889ffd39, 0x91010289, 0xb9400129, 0xd65f03c0]
+            fns = {0x200: fn1, 0x300: fn2, 0x500: fn3}
+            if not drop_ws:
+                fns[0x700] = fn4
+            if dup_sleep:
+                fns[0x800] = list(fn1)
+            return self._make_fde_image(fns)
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None, red=False)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x218, '080140b9', '08fddf88'),
+            (0x310, '080140b9', '08fddf88'),
+            (0x324, '080140b9', '08fddf88'),
+            (0x340, '080140b9', '08fddf88'),
+            (0x510, '080140b9', '08fddf88'),
+            (0x524, '080140b9', '08fddf88'),
+            (0x540, '080140b9', '08fddf88'),
+            (0x718, '290140b9', '29fddf88'),
+        ])
+        for bad_kw in ({'drop_spin': True}, {'drop_tail': True}, {'dup_sleep': True}, {'drop_ws': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None, red=False), [])
+
+    def test_bf2_camera_step_locator(self):
+        import struct
+        import engine_patches
+        from nso_asm import ADRP, BL, NOP
+        from nso_match import locate_stubs
+
+        rule = engine_patches.bf2_camera_step
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False):
+            orb, c1, c2, setter = 0x200, 0x300, 0x400, 0x500
+            interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
+            orb_ws = [
+                NOP, 0x528a5c09, 0xbc696900, NOP, NOP, NOP,
+                0x1e200929 if not drop_orbit else NOP, 0xbd40ba60, 0x1e202900, 0xbd00be60, 0x1e212000, 0xd65f03c0,
+            ]
+            set_ws = [
+                ADRP(8, setter, got0), 0xf9400108 | ((got0 & 0xfff) // 8 << 10),
+                ADRP(9, setter + 8, got1), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+            fns = {orb: orb_ws, c1: [BL(c1, orb), 0xd65f03c0], setter: set_ws}
+            if two_callers:
+                fns[c2] = [BL(c2, orb), 0xd65f03c0]
+            out = self._make_fde_image(fns)
+            struct.pack_into('<i', out, 0x24, 0x3500 - 0x20)
+            struct.pack_into('<qQqQqQ', out, 0x3500, 7, 0x3600, 8, 48, 0, 0)
+            struct.pack_into('<QQq', out, 0x3600, got0, 1027, interval_addr + (0x10 if wrong_got else 0))
+            struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(sites, [(0x218, '2909201e')])
+        self.assertEqual(len(puts), 1)
+        for bad_kw in ({'two_callers': True}, {'wrong_got': True}, {'drop_orbit': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_ffcc_cflat_timing_locator(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100CE4010AAC000/patches.py']
+        rule, = [
+            {k: v for k, v in r.items() if k != 'fps_required'}
+            for r in m.MATCH_STUBS['main']
+        ]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_pad=False, drop_late=False, drop_tmg=False, bad_upd_pro=False):
+            upd, pad, late, tmu, tmg = 0x200, 0x400, 0x500, 0x600, 0x700
+            pad_wrap = 0x3f0
+            upd_ws = [NOP if bad_upd_pro else 0xa9be4ff4, NOP, 0xf9402a60, 0xaa1f03e1, BL(upd + 16, pad_wrap), 0xd65f03c0]
+            pad_ws = [NOP] * 8
+            if not drop_pad:
+                pad_ws[1:7] = [0xb900017f, 0x2a080148, 0xb9000128, 0x3940b268, 0x34fffe28, 0xf9001274]
+            pad_ws[7] = 0xd65f03c0
+            late_ws = [0xa9bd57f6, NOP, 0x7100013f, 0x1a88b548, 0x121f7908, 0x4b080128, 0xb900f268, 0x39422268, 0xd65f03c0]
+            if drop_late:
+                late_ws[2] = NOP
+            tmu_ws = [NOP, 0x2958a408, 0x11000508, 0xb900c408, 0x11000528, 0xb900c808, 0xb940d268, 0x7100051f, 0xfd003a61, 0xbd007e62, 0xd65f03c0]
+            tmg_ws = [0xa9bf7bfd, 0x910003fd, NOP if drop_tmg else 0x32000be0, BL(tmg + 12, 0x100), 0xa8c17bfd, 0xd65f03c0]
+            out = self._make_fde_image({0x100: [0xd65f03c0], upd: upd_ws, pad: pad_ws, late: late_ws, tmu: tmu_ws, tmg: tmg_ws})
+            import struct
+            struct.pack_into('<I', out, pad_wrap, B(pad_wrap, pad))
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual(
+            (base, others),
+            (0x200, {'PadController.UpdatePad': 0x400, 'CFlatEngine.LateUpdate': 0x500,
+                     'Unity TimeManager frame update': 0x600, 'Unity GetTimeManager': 0x700}),
+        )
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img, unity_target=0x2a00)
+        self.assertEqual(len(sites), 4)
+        self.assertEqual(len(puts), 3)
+        for bad_kw in ({'drop_pad': True}, {'drop_late': True}, {'drop_tmg': True}, {'bad_upd_pro': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_rs3_script_and_transition_timing_locator(self):

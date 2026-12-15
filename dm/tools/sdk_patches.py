@@ -258,6 +258,60 @@ def _locate_allocate_alignment(module):
     return matches[0]
 
 
+# AllocateAddressRegion's search for a hole, as SDK 7–11 compiles it (read on New Pokémon Snap's SDK 10.8.2 at sdk+0x346f90, and verified on SDK 8.2.1 / SMT V / AC Rebel Collection,
+# offsets from the start of the loop at +0x88). The regions are a tree (node +0x0 left, +0x8 right, +0x10 parent, +0x20 start, +0x28 size) between two fixed ones: the node area at the
+# bottom and an empty region at the alias region's end. The search walks the regions from the highest down and takes the highest hole that fits, with a 4 KB guard before and after each
+# region, rounded up to its alignment: a region of exactly 2 MB takes a 4 MB slot, and what is freed below the newest regions stays as scattered holes. A Switch has 64 GB of alias region
+# for that; in a 5 GiB one New Pokémon Snap's 600 regions of 2 MB left no hole for a 192 MB request after its first course (memset of NULL at main+0x99c87c), with 2.6 GB free. Mirrored
+# (left and right children swapped, the hole taken after a region rather than before it), the search takes the lowest hole that fits: the live regions stay together and the end of the
+# alias region in one piece. Without the guard, regions touch; the manager's other functions find a region by its start and check start <= address, end <= start + size, so touching
+# regions stay apart (read on SDK 8.2.1 and 10.8.2: AllocateMemoryPages, FreeMemoryPages, FreeAddressRegion). What is lost on small-alias runs is a fault on the 4 KB after a region;
+# marked alias_only so 64 GB Mac hosts restore Nintendo's original bytes via loader.c undo_alias_cuts. The mirrored search ends at the empty top region, whose successor search climbs to
+# the root (parent 0) and fails as the original does at the node area.
+_place_loop = bytes.fromhex(
+    'eb0300aae80309aa690140f92b210091a9ffffb5492d40b2ea030acbebcf74b2'
+    '0d0140f94d0200b4ec030daaad0540f9cdffffb58d3942a9081140f9cd010d8b'
+    '080540d16e010dcb2d010d8bce01088bad010a8adf0114ebae01148bc22148fa'
+    'e8030caae8fdff54130000140c0940f98c0100b48d0540f9bf0108ebc0fdff54'
+    'ed0308aa8e0140f9bf010eeb41fdff548e0940f9ed030caaec030eaa4effffb5')
+# Branch target of `b +0x4c` at loop +0x68 (loop +0xb4): `mov x1, x21; stp x13, x20, [x21, #0x20]` followed by `bl rb_insert`, verifying no loop scratch register (x8–x12, x14) is live on exit.
+_place_exit = bytes.fromhex('e10315aaad5202a9')
+_place_cuts = [
+    (0x0c, '2b210091', 'eb0309aa', 'AllocateAddressRegion: start at the lowest region, add x11,x9,#8 → mov x11,x9'),
+    (0x14, '492d40b2', '490500d1', 'AllocateAddressRegion: no 4 KB guard before a region, orr x9,x10,#0xfff → sub x9,x10,#1'),
+    (0x1c, 'ebcf74b2', '0b0080d2', 'AllocateAddressRegion: no guard in the size of a hole, mov x11,#-0x1000 → mov x11,#0'),
+    (0x20, '0d0140f9', '0d0540f9', 'AllocateAddressRegion: the next region, not the one before, ldr x13,[x8] → ldr x13,[x8,#8]'),
+    (0x2c, 'ad0540f9', 'ad0140f9', 'AllocateAddressRegion: its leftmost child, ldr x13,[x13,#8] → ldr x13,[x13]'),
+    (0x34, '8d3942a9', '0d3942a9', 'AllocateAddressRegion: the hole starts after this region, ldp x13,x14,[x12,#0x20] → ldp x13,x14,[x8,#0x20]'),
+    (0x38, '081140f9', '881140f9', 'AllocateAddressRegion: and ends at the next one, ldr x8,[x8,#0x20] → ldr x8,[x12,#0x20]'),
+    (0x40, '080540d1', '1f2003d5', 'AllocateAddressRegion: no 4 KB guard after a region, sub x8,x8,#0x1000 → nop'),
+    (0x74, '8d0540f9', '8d0140f9', 'AllocateAddressRegion: climb from a left child, ldr x13,[x12,#8] → ldr x13,[x12]'),
+    (0x84, '8e0140f9', '8e0540f9', 'AllocateAddressRegion: climb past right children, ldr x14,[x12] → ldr x14,[x12,#8]')]
+placement = 'AllocateAddressRegion: the lowest hole that fits, with no guard between regions'
+
+
+def _locate_placement(module):
+    """Locate the reviewed SDK 7–11 AllocateAddressRegion hole-search loop byte for byte and verify its +0xb4 exit contract: exactly one match in the module."""
+    img, hits = module.image, []
+    for s, e in module.functions.items():
+        if not (200 <= e - s <= 600) or e > module.text_end:
+            continue
+        at = img.find(_place_loop, s, e)
+        if (at >= 0 and at + 0xc0 <= e
+                and img[at + 0xb4:at + 0xbc] == _place_exit
+                and (struct.unpack_from('<I', img, at + 0xbc)[0] & 0xfc000000) == 0x94000000):
+            hits.append((s, at - s))
+    if len(hits) != 1:
+        raise MatchError(f'{placement}: expected 1 match, got {len(hits)}')
+    s, base = hits[0]
+    return s, [(base + off, old, new, why) for off, old, new, why in _place_cuts]
+
+
+def place():
+    """AllocateAddressRegion takes the lowest hole that fits and leaves no guard on small alias regions (SDK 7–11 builds whose loop has these bytes; restored at 64 GB on Mac)."""
+    return {'name': placement, 'locate': _locate_placement, 'alias_only': True}
+
+
 def node():
     """Structural AddressRegionManager node-area rule."""
     return {'name': node_area, 'locate': _locate_node_area}
@@ -293,6 +347,8 @@ MATCH_CUTS = {'sdk': [
     node(),
     # SDK 7–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
     align(),
+    # SDK 7–11 (New Pokémon Snap SDK 10.8.2 and builds with the same loop): AllocateAddressRegion's hole search takes the lowest hole that fits with no 4 KB guard between regions; loop and +0xb4 exit verified byte for byte, marked alias_only so 64 GB Mac restores the original instructions
+    place(),
 ]}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
@@ -301,6 +357,9 @@ BINDING = [
     {'what': 'node area 1 GB → 62 MB and regions of 4 MB and more aligned to 2 MB, as SDK 20: the SDK-wide rules', 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
      'checked': '20 registered builds rewritten byte-identical with the rules alone, 2026-10-29 and 2026-10-30; structural locators verified byte-identical across all 23 unique sdk build IDs on drive (node area 23/23, 2 MB alignment 3/3 pre-SDK-20), 2026-12-14',
      'why': 'structural locators cover modern Switch 1 and Switch 2 SDK implementations and fail closed on SDK 20+ alignment; every sdk build without CUTS gets them'},
+    {'what': placement, 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
+     'why': 'the SDK places address regions for a 64 GB alias region; a 5 GiB one fragments into holes too small for a large request unless regions are packed from the bottom without guards (alias_only restores the original bytes at 64 GB on Mac)',
+     'checked': "New Pokémon Snap 2.0.1's sdk (SDK 10.8.2): loop and +0xb4 exit reviewed in disassembly, 5 GiB play past the first course without the crash; also verified matching 3/21 64-bit sdk builds on drive (5fd4f531, 3ae34e68, ad3fdfbd) and failing closed on SDK 4 and SDK 16–22, 2026-12-15"},
     {'what': old_vamm, 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
      'why': 'the two older SDK implementations need smaller reservations and alignment to fit the iPhone alias region after the Snowdrop metadata reservation',
      'checked': 'both function pairs reproduced all three exact cuts on the two original SDK builds, with six more equivalent implementations found in 48 distinct SDK builds'},

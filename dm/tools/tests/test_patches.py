@@ -2121,6 +2121,141 @@ class Registry(unittest.TestCase):
             with self.subTest(neg=label):
                 self.assertEqual(nso_match.resolve(make_sdk_image(fns), 0x2000, [rule], lambda _: None, red=False), [])
 
+    def test_region_placement_takes_the_lowest_hole(self):
+        # The placement rule's loop, run before and after its cuts by a small interpreter of the instructions it uses, over trees of regions laid out as the SDK's (node +0x0 left,
+        # +0x8 right, +0x10 parent, +0x20 start, +0x28 size; a fixed region at the bottom and an empty one at the end). Before: the highest hole that fits, 4 KB clear on both sides.
+        # After: the lowest hole that fits, regions may touch. Both fail with no hole, the cut search included at the empty top region (its successor climbs to the root, parent 0).
+        import random, struct
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+        from capstone.arm64 import ARM64_OP_REG, ARM64_OP_MEM
+        import nso_match
+        m = MODS[REPO / 'dm/tools/sdk_patches.py']
+        loop = m._place_loop
+        cut = bytearray(loop)
+        for off, old, new, _ in m._place_cuts:
+            self.assertEqual(loop[off:off + 4].hex(), old); cut[off:off + 4] = bytes.fromhex(new)
+        CODE, M64 = 0x10000, (1 << 64) - 1
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
+        def decode(code):   # address → (mnemonic, condition, operands: ('r', name) / ('i', value) / ('m', base name, displacement))
+            prog = {}
+            for i in md.disasm(bytes(code), CODE):
+                ops = []
+                for o in i.operands:
+                    if o.type == ARM64_OP_REG: ops.append(('r', str(i.reg_name(o.reg))))
+                    elif o.type == ARM64_OP_MEM: ops.append(('m', str(i.reg_name(o.mem.base)), o.mem.disp))
+                    else: ops.append(('i', (o.imm & M64) << o.shift.value & M64))
+                prog[i.address] = (i.mnemonic, i.cc, ops, i.op_str)
+            self.assertEqual(len(prog) * 4, len(code))
+            return prog
+        def run(code, mem, header, align, size):
+            prog = decode(code)
+            x = {'x0': header, 'x9': 0, 'x10': align, 'x20': size, 'xzr': 0}
+            nzcv = [0, 0, 0, 0]
+            def sub_flags(a, b):
+                r = (a - b) & M64
+                nzcv[:] = [r >> 63, int(r == 0), int(a >= b), ((a ^ b) & (a ^ r)) >> 63 & 1]
+            def cond(cc):   # capstone 5: EQ 1, NE 2, HS 3, LO 4, HI 9
+                n, z, c, v = nzcv
+                return {1: z, 2: not z, 3: c, 4: not c, 9: c and not z}[cc]
+            def val(o): return x[o[1]] if o[0] == 'r' else o[1]
+            def addr(o): return x[o[1]] + o[2]
+            pc = CODE
+            for _ in range(100000):
+                if pc == CODE + len(code): return None                     # the cbz at +0x70 or fallthrough at +0xa0: no parent left, no hole
+                if pc == CODE + len(code) + 0x14: return x['x13']        # the b at +0x68: the region starts at x13
+                mn, cc, ops, text = prog[pc]; nxt = pc + 4
+                rd = ops[0][1] if ops and ops[0][0] == 'r' else ''
+                if mn == 'nop': pass
+                elif mn == 'mov': x[rd] = val(ops[1])
+                elif mn in ('add', 'sub', 'and', 'orr'):
+                    a, b = val(ops[1]), val(ops[2])
+                    x[rd] = {'add': a + b, 'sub': a - b, 'and': a & b, 'orr': a | b}[mn] & M64
+                elif mn == 'neg': x[rd] = -val(ops[1]) & M64
+                elif mn == 'cmp': sub_flags(x[rd], val(ops[1]))
+                elif mn == 'ccmp':
+                    if cond(cc): sub_flags(x[rd], val(ops[1]))
+                    else: nzcv[:] = [ops[2][1] >> k & 1 for k in (3, 2, 1, 0)]
+                elif mn == 'ldr': x[rd] = mem.get(addr(ops[1]), 0)
+                elif mn == 'ldp': a = addr(ops[2]); x[rd], x[ops[1][1]] = mem.get(a, 0), mem.get(a + 8, 0)
+                elif mn in ('cbz', 'cbnz'):
+                    if (x[rd] == 0) == (mn == 'cbz'): nxt = ops[1][1]
+                elif mn == 'b': nxt = ops[0][1]
+                elif mn.startswith('b.'):
+                    if cond(cc): nxt = ops[0][1]
+                else: self.fail(f'{mn} {text}')
+                x['xzr'] = 0; pc = nxt
+            self.fail('the search did not end')
+        def tree(regions, shape='balanced'):   # a tree of (start, size), in order; returns (memory, header address)
+            mem, header = {}, 0x1000
+            def build(lo, hi, parent):
+                if lo >= hi: return 0
+                mid = lo if shape == 'right' else hi - 1 if shape == 'left' else (lo + hi) // 2
+                node = 0x100000 + mid * 0x40
+                mem[node + 0x10], mem[node + 0x20], mem[node + 0x28] = parent, *regions[mid]
+                mem[node], mem[node + 8] = build(lo, mid, node), build(mid + 1, hi, node)
+                return node
+            mem[header] = build(0, len(regions), 0)
+            return mem, header
+        def expect(regions, align, size, lowest):
+            holes = [(a + n, b) for (a, n), (b, _) in zip(regions, regions[1:])]
+            if lowest:
+                fits = [s for lo, hi in holes for s in [(lo + align - 1) // align * align] if s + size <= hi]
+                return fits[0] if fits else None
+            fits = [s for lo, hi in reversed(holes) for s in [(lo + 0x1000 + align - 1) // align * align] if s + size + 0x1000 <= hi]
+            return fits[0] if fits else None
+        MB, base, end = 1 << 20, 0x8000000, 0x8000000 + (5 << 30)
+        rng = random.Random(4079)
+        for trial in range(300):
+            regions, at = [(base, 62 * MB)], base + 62 * MB
+            while at < end - 64 * MB:
+                at += rng.choice((0, 0, 0x1000, 2 * MB, 64 * MB)) ; n = rng.choice((2 * MB, 2 * MB, 2 * MB - 0x1000, 4 * MB, 16 * MB, 200 * MB))
+                if at + n > end - MB: break
+                regions.append((at, n)); at += n
+            regions.append((end, 0))
+            mem, header = tree(regions)
+            size = rng.choice((2 * MB, 2 * MB - 0x1000, 3 * MB, 192 * MB, 224 * MB, 6 << 30))
+            align = 0x10000 if size < 2 * MB else 2 * MB
+            with self.subTest(trial=trial, size=size):
+                self.assertEqual(run(loop, mem, header, align, size), expect(regions, align, size, False))
+                self.assertEqual(run(cut, mem, header, align, size), expect(regions, align, size, True))
+        # edge topologies: 2-sentinel empty alias region, exact-fit touching the top sentinel, and left/right-skewed trees (exercises root-exit cbz and multi-step parent climbs)
+        for label, regions, align, size in [
+            ('two_sentinels_fit', [(base, 62 * MB), (end, 0)], 2 * MB, 2 * MB),
+            ('two_sentinels_exact', [(base, 62 * MB), (end, 0)], 2 * MB, (5 << 30) - 62 * MB),
+            ('two_sentinels_full', [(base, 62 * MB), (end, 0)], 2 * MB, 6 << 30),
+            ('touching_regions', [(base, 62 * MB), (base + 62 * MB, 2 * MB), (base + 66 * MB, 2 * MB), (end, 0)], 2 * MB, 2 * MB),
+            ('touching_top_sentinel', [(base, 62 * MB), (end - 4 * MB, 2 * MB), (end, 0)], 2 * MB, 2 * MB),
+        ]:
+            for shape in ('balanced', 'left', 'right'):
+                mem, header = tree(regions, shape=shape)
+                with self.subTest(edge=label, shape=shape):
+                    self.assertEqual(run(loop, mem, header, align, size), expect(regions, align, size, False))
+                    self.assertEqual(run(cut, mem, header, align, size), expect(regions, align, size, True))
+        # two regions of 2 MB that touch, and a hole that holds a region exactly: only the cut search uses them
+        regions = [(base, 62 * MB), (base + 62 * MB, 2 * MB), (base + 66 * MB, 2 * MB), (end, 0)]
+        mem, header = tree(regions)
+        self.assertEqual(run(cut, mem, header, 2 * MB, 2 * MB), base + 64 * MB)
+        self.assertEqual(run(loop, mem, header, 2 * MB, 2 * MB), base + 70 * MB)
+        # the locator finds the loop + +0xb4 exit once, propagates alias_only, and fails closed on duplicates, loop edits, or exit mismatches
+        exit_words = list(struct.unpack('<2I', m._place_exit)) + [0x94000001]
+        def place_fn(loop_bytes=loop, tail=None):
+            tail = exit_words if tail is None else tail
+            return [0xd503201f] * 10 + list(struct.unpack('<40I', loop_bytes)) + [0xd503201f] * 5 + tail + [0xd65f03c0]
+        img = self._make_fde_image({0x400: place_fn()})
+        rule = m.place()
+        self.assertTrue(rule.get('alias_only'))
+        alias_offs = set()
+        cuts = nso_match.resolve(img, 0x2000, [rule], lambda _: None, red=False, alias_only=alias_offs)
+        expected = [(0x400 + 40 + off, old, new) for off, old, new, _ in m._place_cuts]
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], expected)
+        self.assertEqual(alias_offs, {o for o, _, _ in expected})
+        twice = self._make_fde_image({0x400: place_fn(), 0x800: place_fn()})
+        self.assertEqual(nso_match.resolve(twice, 0x2000, [rule], lambda _: None, red=False), [])
+        changed = bytearray(loop); changed[0x30:0x34] = bytes.fromhex('1f2003d5')
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(changed)}), 0x2000, [rule], lambda _: None, red=False), [])
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=[0xd503201f, 0xd503201f, 0x94000001])}), 0x2000, [rule], lambda _: None, red=False), [])
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=exit_words[:2] + [0xd503201f])}), 0x2000, [rule], lambda _: None, red=False), [])
+
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue

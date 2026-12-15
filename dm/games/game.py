@@ -255,8 +255,7 @@ def header_one(g):
     tdu = g.get('tex_dirty_upload', 'off')   # a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, hle_nvn.c nvn_ft_written): on / off
     if tdu not in ('on', 'off'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off: {tdu}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
-    vcr = g.get('vconv_range', 'off')   # vertex attributes converted on the CPU only over the vertices each draw reads (nvn_mtl.m vc_draw_range): on / off
-    if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
+    if g.get('vconv_range', ''): print(f'{g.id}: vconv_range is ignored: CPU vertex conversion runs only over the vertices each draw reads for every game (DM_NVN_VCONV_RANGE=0 turns it off)', file=sys.stderr)
     mml = g.get('mem_map_limit', '')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off (unset: on for Switch 2, off for Switch 1)
     if mml not in ('', 'on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
     m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
@@ -271,8 +270,7 @@ def header_one(g):
     else:
         sp_mb = (2048, 512, 1280)
     ups = upscaler_keys(g)   # the game's own upscaler shaders, which DM_UPSCALER=metalfx (the launcher's Game's upscaler) replaces with MetalFX's spatial scaler (nvn_mtl.m up_mfx_encode)
-    dbr = g.get('draw_barriers', 'full')   # how draw passes are ordered (nvn_mtl.m barrier_game): full = each waits for all earlier GPU work, game = by the game's own barriers, so vertex work overlaps the previous pass's fragments
-    if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
+    if g.get('draw_barriers', ''): print(f"{g.id}: draw_barriers is ignored: draw passes are ordered by the game's own barriers for every game (DM_NVN_BARRIER=full turns it off)", file=sys.stderr)
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
     if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
@@ -331,9 +329,7 @@ def header_one(g):
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
          f'#define DM_GAME_TEX_DIRTY_UPLOAD {int(tdu == "on")}',
-         f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
-         f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']
     return '\n'.join(L)

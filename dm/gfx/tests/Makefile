@@ -1386,6 +1386,7 @@ t_alias_scope: $(OBJ_DIR)/t/t_alias_scope.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_alias_scope
 check_t_alias_scope: t_alias_scope
+	MTL_DEBUG_LAYER=1 ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full ./t_alias_scope
 

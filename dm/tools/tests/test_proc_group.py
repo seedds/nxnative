@@ -336,10 +336,10 @@ if mode == 'fail_with_sibling_worker':
         if pid == 0:
             if os.environ.get('WORKER_IGNORE') == '1': signal.signal(signal.SIGTERM, signal.SIG_IGN)
             (out / 'worker_pids').write_text(f'{os.getppid()} {os.getpid()}\\n')
-            time.sleep(1.0)
-            (out / 'late_from_worker').write_text('late')
-            os._exit(0)
+        # Keep both processes alive for cancellation. A timed write can precede even the
+        # sibling's failure on a busy runner. assert_gone checks both when cleanup returns.
         time.sleep(30)
+        os._exit(0)
     else:
         end = time.monotonic() + 5
         while not (out / 'worker_pids').is_file() and time.monotonic() < end: time.sleep(0.01)
@@ -397,9 +397,6 @@ class ParallelRewrite(Tree):
                 self.pgids.append(sib)
                 self.assert_gone(sib, worker)
                 self.assertTrue(opened and all(f.closed for f in opened))
-                self.assertFalse((tmp / 'late_from_worker').exists())
-                time.sleep(0.9)
-                self.assertFalse((tmp / 'late_from_worker').exists())
 
                 # A retry in the same process reuses the same .partial.<pid> path cleanly.
                 tree_ok, g_ok = self._regress_fixture(env={'FAKE_MODE': 'ok'})
@@ -441,9 +438,6 @@ class ParallelRewrite(Tree):
         self.pgids.append(sib)
         self.assert_gone(sib, worker)
         self.assertTrue(opened and all(f.closed for f in opened))
-        self.assertFalse((partial / 'late_from_worker').exists())
-        time.sleep(0.9)
-        self.assertFalse((partial / 'late_from_worker').exists())
 
     def test_run_parallel_clamps_jobs_and_tracks_progress(self):
         seen_done = []

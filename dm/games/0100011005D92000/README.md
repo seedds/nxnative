@@ -21,7 +21,15 @@ Two startup diagnostics were checked in a second run.
 
 ## Frame rate
 
-The game sets a two-tick interval at 60 Hz with a 1280 × 720 swap chain and drawable. The unmodified development host recorded 30.0 fps at the title (300 intervals in 10.00 s) and 29.9 fps in the Episode 1 opening (frames 4,150–4,390, 240 intervals in 8.03 s). In the opening, frame time was 33.33 ms median, 33.41 ms at p95 and 57.81 ms maximum. These are NVN present calls measured with `DM_NVN_TSV` (`@call_ms`). Metal returned no usable on-screen timestamps.
+The game requests two display ticks per frame at 60 Hz. The profile uses [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) with `fps_target 60` to present every tick by default. The launcher's **Frame rate** setting also offers 30 fps. The timing check applies to Batman. Neither the SDK version nor the Telltale archive format establishes how other games advance their simulation. No build-specific patch is needed.
+
+On the M6 above at 1280 × 720, the title screen went from 30.0 to 60.0 fps. The first 8.03 s of Classic Edition's Gotham opening went from 29.9 fps (240 intervals) to 59.8 fps (480 intervals). These measurements use NVN present calls (`DM_NVN_TSV`, `@call_ms`). Metal returned no usable on-screen timestamps.
+
+The opening kept its speed. Matching scene transitions by draw count, the intro (630 then 628 draws per frame) took 14.00 s at both rates, spanning 417 and 840 frame intervals respectively. The first Gotham camera move (from the 262-draw sequence to the 302-draw sequence) took 5.48 s at 30 fps and 5.44 s at 60 fps.
+
+Three 60 fps runs reached City Hall. The trial with environment overrides averaged 59.8 fps over 16.33 s. The first run with the rebuilt profile averaged 31.3 fps over 27.36 s, including an 8.81 s frame with 8.70 s in pipeline preparation. Two Metal residency commits exceeded 300 ms and audio callbacks stopped twice. The host reported 9,086 MB wired and 5,942 MB compressed on the 16 GB Mac near the stall. Its cause is unconfirmed.
+
+Repeating the same route with the same profile and a fresh save averaged 59.6 fps over 26.09 s (frames 5,345–6,899, median 16.67 ms, p95 16.85 ms, maximum 77.54 ms). The long stall and audio interruptions did not recur. Frames 6,900–6,903 were captured separately and all four pictures differed.
 
 ## Open
 

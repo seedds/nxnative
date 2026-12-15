@@ -185,8 +185,8 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
     n->wait_kind=s->fenced; n->wait_fence=s->fence; n->wait_present=0;
     if(s->fenced==3) { n->wait_fence=0; n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
     else if(s->fenced==4) {
-        uint64_t gf=0, tk=0, nx=0; nvn_acq_snapshot(s->fence,&gf,&tk,&nx);
-        n->wait_fence=gf;
+        uint64_t tk=0, nx=0; nvn_acq_snapshot(s->fence,&tk,&nx);
+        n->wait_fence=0;
         if(tk) { n->receipt=(nq_receipt *)(uintptr_t)tk; n->receipt->refs++; n->wait_present=1; }
         if(nx) { n->next_receipt=(nq_receipt *)(uintptr_t)nx; n->next_receipt->refs++; }
     }

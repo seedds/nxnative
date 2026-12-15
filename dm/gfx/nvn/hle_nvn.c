@@ -1176,7 +1176,7 @@ NVN_NOPROTO(nvnSyncInitializeFromFencedGLSync, NVNboolean, NVNsync *s, NVNdevice
     return 1;
 }
 typedef struct acq_wait acq_wait_t;
-static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64_t *gpu_fence_out);
+static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited);
 static void acq_wait_unref(acq_wait_t *aw);
 // A long wait that expires is what a game's GPU watchdog acts on (PRAGMATA aborts when its 15 s wait for the previous frame's sync does): said with the sync's state
 static NVNsyncWaitResult sync_expired(const sync_t *o, uint64_t timeout, uint64_t waited) {
@@ -1202,17 +1202,11 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (o->fenced == 4) {
         uint64_t ah = nvn_sync_ref_acq(o);
         if (!ah) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-        uint64_t t0 = now_ns(), gf = 0; int waited = 0;
-        int ok = acq_wait_run((acq_wait_t *)(uintptr_t)ah, timeout, &waited, &gf);
+        uint64_t t0 = now_ns(); int waited = 0;
+        int ok = acq_wait_run((acq_wait_t *)(uintptr_t)ah, timeout, &waited);
         acq_wait_unref((acq_wait_t *)(uintptr_t)ah);
         if (!ok) return sync_expired(o, timeout, now_ns() - t0);
-        if (!gf || mtl_wait_acq(gf, 0)) return waited ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-        if (!timeout) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
-        uint64_t el = now_ns() - t0, rem = timeout == UINT64_MAX ? UINT64_MAX : el >= timeout ? 0 : timeout - el;
-        uint64_t w0 = now_ns();
-        ok = mtl_wait_acq(gf, rem);
-        atomic_fetch_add(&g_sync_ns, now_ns() - w0);
-        return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
+        return waited ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     }
     if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
@@ -2295,7 +2289,7 @@ _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the p
 static void sleep_until_ns(uint64_t dl);
 static void nvn_acq_ref(uint64_t handle);
 static uint64_t nvn_acq_unref_take_ticket(uint64_t handle, uint64_t *next);
-static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket, uint64_t *next);
+static void nvn_acq_snapshot(uint64_t handle, uint64_t *ticket, uint64_t *next);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     ((queue_t *)q)->submits++;
@@ -2445,22 +2439,12 @@ struct acq_wait {
     uint64_t avail;       // snapshotted o->avail[*idx] at acquire time
     uint64_t ticket;      // snapshotted o->ticket[*idx] at acquire time (owned until completed, finalized, or freed)
     uint64_t next;        // snapshotted o->next_ticket[*idx] at acquire time: the first present after this image's last one (Horizon returns the image once that present has run)
-    uint64_t gpu_fence;   // 0 when DM_NVN_ACQ_NEXT is on (ticket/next carry the exact fences); mtl_last_fence() only when DM_NVN_ACQ_NEXT=0
     unsigned refs;        // held by win->pending_acq, sync_t (fenced == 4), and active waiters
     int paced;            // 1 once pacing (link / sleep / screen / detclock / snap) has completed
     int done;             // 0 = pending, 1 = wait in progress, 2 = completed or abandoned
 };
 static pthread_mutex_t acq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t acq_cv = PTHREAD_COND_INITIALIZER;
-static int acq_next_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("DM_NVN_ACQ_NEXT");
-        on = !e || atoi(e) != 0;
-        if (!on) LOG("DM_NVN_ACQ_NEXT=0: an acquired image is handed back once its own present has run (legacy acquire fence)");
-    }
-    return on;
-}
 static int g_det_pace = -1;
 static uint64_t g_det_step, g_det_last;
 static void det_pace_init(void) {
@@ -2486,11 +2470,10 @@ static uint64_t nvn_acq_unref_take_ticket(uint64_t handle, uint64_t *next) {
     pthread_mutex_unlock(&acq_mu);
     return tk;
 }
-static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket, uint64_t *next) {
-    if (!handle) { *gpu_fence = 0; *ticket = 0; *next = 0; return; }
+static void nvn_acq_snapshot(uint64_t handle, uint64_t *ticket, uint64_t *next) {
+    if (!handle) { *ticket = 0; *next = 0; return; }
     acq_wait_t *aw = (acq_wait_t *)(uintptr_t)handle;
     pthread_mutex_lock(&acq_mu);
-    *gpu_fence = aw->gpu_fence;
     *ticket = aw->ticket;
     *next = aw->next;
     pthread_mutex_unlock(&acq_mu);
@@ -2607,13 +2590,12 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
     pthread_mutex_unlock(&acq_mu);
     return 1;
 }
-static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64_t *gpu_fence_out) {
+static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
     uint64_t start = now_ns();
     uint64_t deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     pthread_mutex_lock(&acq_mu);
     for (;;) {
         if (aw->done == 2) {
-            if (gpu_fence_out) *gpu_fence_out = aw->gpu_fence;
             pthread_mutex_unlock(&acq_mu);
             return 1;
         }
@@ -2631,10 +2613,9 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
     }
     aw->done = 1;
     win_t *o = aw->win;
-    uint64_t at = aw->avail, tk = aw->ticket, nx = aw->next, gf = aw->gpu_fence;
+    uint64_t at = aw->avail, tk = aw->ticket, nx = aw->next;
     int paced = aw->paced;
     pthread_mutex_unlock(&acq_mu);
-    if (gpu_fence_out) *gpu_fence_out = gf;
 
     if (!o) {
         pthread_mutex_lock(&acq_mu);
@@ -2645,11 +2626,9 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
         if (dnx) nvn_queue_present_release(dnx);
         return 1;
     }
-    int acq_next = acq_next_on();
     if (!timeout_ns && ((!paced && !acq_pace_ready(o, at))
-                        || (tk && !(acq_next ? nvn_queue_present_gpu_ready(tk, 1) : nvn_queue_present_ready(tk)))
-                        || (nx && !nvn_queue_present_gpu_ready(nx, 0))
-                        || (gf && !mtl_wait_acq(gf, 0)))) {
+                        || (tk && !nvn_queue_present_gpu_ready(tk, 1))
+                        || (nx && !nvn_queue_present_gpu_ready(nx, 0)))) {
         pthread_mutex_lock(&acq_mu);
         aw->done = 0;
         pthread_cond_broadcast(&acq_cv);
@@ -2668,10 +2647,10 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
         }
     }
     if (ok && tk) {
-        if (!(acq_next ? nvn_queue_present_gpu_ready(tk, 1) : nvn_queue_present_ready(tk))) *waited = 1;
+        if (!nvn_queue_present_gpu_ready(tk, 1)) *waited = 1;
         uint64_t rem = acq_rem_ns(timeout_ns, deadline);
         uint64_t w0 = now_ns();
-        ok = acq_next ? nvn_queue_present_gpu_wait_timeout(tk, rem, 1) : nvn_queue_present_wait_timeout(tk, rem);
+        ok = nvn_queue_present_gpu_wait_timeout(tk, rem, 1);
         if (ok) atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
     }
     if (ok && nx) {
@@ -2705,7 +2684,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     acq_wait_t *prev = (acq_wait_t *)o->pending_acq;
     o->pending_acq = NULL;
     pthread_mutex_unlock(&acq_mu);
-    if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy, NULL); acq_wait_unref(prev); }
+    if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy); acq_wait_unref(prev); }
 
     int n = window_active(o);
     *idx = n ? o->next++ % n : 0;
@@ -2717,7 +2696,6 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // before a concurrent present thread can enqueue a new present for *idx. Horizon hands an image back once the compositor has taken the next present
     // in its place, so the GPU has finished that later frame: games pace their CPU-written per-frame data by the acquire's sync alone (Xenoblade DE/3/2).
     uint64_t at = 0, tk = 0, nx = 0;
-    int acq_next = acq_next_on();
     pthread_mutex_lock(&acq_mu);
     if (*idx >= 0 && *idx < 4) {
         at = o->avail[*idx];
@@ -2725,15 +2703,13 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         nx = o->next_ticket[*idx]; o->next_ticket[*idx] = 0;
     }
     pthread_mutex_unlock(&acq_mu);
-    if (!acq_next && nx) { nvn_queue_present_release(nx); nx = 0; }
 
     if (!s) {
         int dummy = 0;
         acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
         if (tk) {
             uint64_t w0 = now_ns();
-            if (acq_next) nvn_queue_present_gpu_wait_timeout(tk, UINT64_MAX, 1);
-            else nvn_queue_present_wait(tk);
+            nvn_queue_present_gpu_wait_timeout(tk, UINT64_MAX, 1);
             nvn_queue_present_release(tk);
             atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
         }
@@ -2752,7 +2728,6 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     aw->avail = at;
     aw->ticket = tk;
     aw->next = nx;
-    aw->gpu_fence = acq_next ? 0 : mtl_last_fence();
     aw->refs = 2;   // 1 for win->pending_acq, 1 for sync_t
     pthread_mutex_lock(&acq_mu);
     o->pending_acq = aw;
@@ -3777,11 +3752,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         }
         uint64_t new_tk = nvn_queue_present(queue, t, present_period(o) / 1e9, crop, origin_ll);
         uint64_t drop[3] = {0}; int nd = 0;
-        int acq_next = acq_next_on(), used_ref = 0;
-        if (acq_next) nvn_queue_present_ref(new_tk);   // speculatively retain a reference for the previous image's next_ticket
+        int used_ref = 0;
+        nvn_queue_present_ref(new_tk);   // speculatively retain a reference for the previous image's next_ticket
         pthread_mutex_lock(&acq_mu);
         int prev = o->last_pres - 1;
-        if (acq_next && prev >= 0 && prev < 4 && prev != idx && o->ticket[prev]) {
+        if (prev >= 0 && prev < 4 && prev != idx && o->ticket[prev]) {
             if (o->next_ticket[prev]) drop[nd++] = o->next_ticket[prev];
             o->next_ticket[prev] = new_tk;
             used_ref = 1;
@@ -3791,7 +3766,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         o->ticket[idx] = new_tk;
         o->last_pres = idx + 1;
         pthread_mutex_unlock(&acq_mu);
-        if (acq_next && !used_ref) nvn_queue_present_release(new_tk);
+        if (!used_ref) nvn_queue_present_release(new_tk);
         for (int i = 0; i < nd; i++) nvn_queue_present_release(drop[i]);
     }
     gfx_leave();
@@ -4403,9 +4378,8 @@ static int vshadow_covers(const struct vpool *v, uint64_t lo, uint64_t hi) {
     return lo >= hi;
 }
 static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) {   // → 1 when the request is now a per-run shadow copy
-    static int off = -1; if (off < 0) { const char *e = getenv("DM_NVN_SPARSE_COPY"); off = e && !strcmp(e, "0"); }
     uint64_t pg = (uint64_t)getpagesize(); uint8_t *to = v->base + r->voff;
-    if (off || (uint64_t)r->voff + r->size > v->len || (((uintptr_t)to | r->size) & (pg - 1))) return 0;
+    if ((uint64_t)r->voff + r->size > v->len || (((uintptr_t)to | r->size) & (pg - 1))) return 0;
     // MapVirtual waits for outstanding users before overwriting these pages.
     // If shadows already cover the span, the host pages and their Metal buffer
     // still describe the same virtual range. Replace the bytes and source only.

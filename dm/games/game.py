@@ -256,7 +256,7 @@ def header_one(g):
     if tdu not in ('on', 'off'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off: {tdu}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     if g.get('vconv_range', ''): print(f'{g.id}: vconv_range is ignored: CPU vertex conversion runs only over the vertices each draw reads for every game (DM_NVN_VCONV_RANGE=0 turns it off)', file=sys.stderr)
-    if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game (DM_MEM_MAP_LIMIT=0 turns it off)', file=sys.stderr)
+    if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game', file=sys.stderr)
     m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
     if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
     sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)

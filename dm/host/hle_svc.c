@@ -651,15 +651,11 @@ static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (pa
 // SetHeapSize charged the rewritten modules' size instead (their patch areas and key pages included), which GetInfo never reported: a game whose modules were larger than mem_used was
 // refused the heap the host had just offered (ResultLimitReached; MIO: Memories in Orbit, 68 MB of modules against the default 64 MB, aborted in nninitStartup, GitHub issue #941).
 // mem_used only sets what the game sees (its heap size, as on hardware); the host's own module copies (patch areas, key pages) are not the Switch's to count
-// Whether MapPhysicalMemory and GetInfo(UsedMemorySize) enforce the application pool limit (Horizon's limit, default on for every game; DM_MEM_MAP_LIMIT=0 turns it off):
+// Whether MapPhysicalMemory and GetInfo(UsedMemorySize) enforce the application pool limit (Horizon's limit, always on; DM_SVC_NO_MAP_LIMIT disables it for unit tests):
 #ifdef DM_SVC_NO_MAP_LIMIT
 static int mem_map_limit_on(void) { return 0; }
 #else
-static int mem_map_limit_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("DM_MEM_MAP_LIMIT"); v = !(e && (!strcmp(e, "0") || !strcmp(e, "off"))); }
-    return v;
-}
+static int mem_map_limit_on(void) { return 1; }
 #endif
 static uint64_t used_beside_heap(void) { return (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + (mem_map_limit_on() ? (uint64_t)atomic_load(&g_alias_mapped) : 0); }
 
@@ -1700,7 +1696,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (num == 0x2D && (map_source_busy(a, size) || device_shared(a, size, "UnmapPhysicalMemory"))) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0; }
         uint64_t off = a - (uintptr_t)g_alias;
         int64_t need = alias_unmapped(off, size) * 4096;
-        // MapPhysicalMemory enforces the application pool by default (DM_MEM_MAP_LIMIT=0 turns it off): a map that would take the process past the pool fails with ResultLimitReached, as on Horizon.
+        // MapPhysicalMemory enforces the application pool: a map that would take the process past the pool fails with ResultLimitReached, as on Horizon.
         // Pokémon Legends: Z-A's nninitStartup allocates and frees everything allocatable (pool − 64 MB, mapped at the top of its StandardAllocator region: 12 GB, 4 GB after the cut in its patches.py); the SDK keeps the freed pages mapped
         // and maps new ones for later allocations, until a map fails: then it unmaps the cached block and retries (measured on the Mac: the refused 4 MB map at +0x43e2c000 was followed by
         // UnmapPhysicalMemory of the 3.15 GB block and the same map again). Without the limit the mapped total went past the pool in the first minute and the freed block stayed mapped.

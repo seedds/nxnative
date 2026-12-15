@@ -10,17 +10,16 @@
 // there, as OpenGL's; a line list keeps its pairs (OpenGL starts a new pair after it), and an indexed loop with restart on stays 1 pixel wide, its runs' closing segments unknown.
 // Drawn 1 pixel wide instead, as before, with a [RED] line naming the reason: a vertex shader without a wide-line entry (no pulling library: no vertex inputs, or a parameter
 // the entry cannot pass on), an indexed loop with restart. Programs with a geometry or tessellation stage, transform feedback and adjacency are left to their own paths
-// (1 pixel). DM_NVN_LINE_WIDTH=0 draws every line 1 pixel wide. Tested on the GPU by t_wline.m.
+// (1 pixel). Tested on the GPU by t_wline.m.
 typedef struct { uint64_t ib; float vp[2]; float width; uint32_t prim, count; int32_t base; uint32_t isz, restart, ri, zclip, rect, pad; } wl_block;   // dmsh_pull.py dm_wline
 _Static_assert(sizeof(wl_block) == 56, "wl_block: dmsh_pull.py dm_wline's layout");
 typedef struct { int on, miss, rect; uint64_t block; wl_block *cpu; uint32_t count, instances; } wl_state;   // count: the vertices of the quads; rect: set at encode (wl_encode)
 static wl_state g_wl;
 static nvn_hmap g_pso_wl = {.klen = sizeof(pso_key)}, g_pso_wl_fail = {.klen = sizeof(pso_key)};   // wide-line pipelines by key, and the keys that failed (submit thread)
 static uint64_t g_wl_draws, g_wl_segments;
-static int wl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_LINE_WIDTH"); v = !(e && !strcmp(e, "0")); } return v; }
 static int wl_wanted(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     int prim = dw ? dw->prim : di->prim;
-    return (prim == 1 || prim == 2 || prim == 3) && pr && pr->sh[0] && !pr->sh[2] && !pr->sh[3] && !pr->sh[4] && roundf(S.line_width) >= 2.0f && !S.rast_discard && !S.tf_on && wl_on();
+    return (prim == 1 || prim == 2 || prim == 3) && pr && pr->sh[0] && !pr->sh[2] && !pr->sh[3] && !pr->sh[4] && roundf(S.line_width) >= 2.0f && !S.rast_discard && !S.tf_on;
 }
 // The draw's pipeline with the vertex shader's wide-line entry and no vertex descriptor (as a pulling pipeline: pso_desc_pull), and the fragment function and attachment map a merged
 // pass gives it (g_pso_lmap, g_pso_fsfn, as pso_get); built on first need, then kept

@@ -3743,21 +3743,8 @@ static void post_buffer_copy(uint64_t dst, uint64_t n) {
 // upload batch normally precedes that command buffer, so an upload that
 // depends on a copy must submit the copy's prefix before joining the batch.
 static uint64_t g_b2b_cuts, g_b2b_runs, g_b2b_bytes;
-static int copy_cut_on(void) {
-    static _Atomic int v = -1;
-    int cur = atomic_load_explicit(&v, memory_order_relaxed);
-    if (cur < 0) {
-        const char *e = getenv("DM_NVN_COPY_CUT");
-        cur = !(e && !strcmp(e, "0"));
-        int expected = -1;
-        if (atomic_compare_exchange_strong(&v, &expected, cur) && !cur)
-            MLOG("DM_NVN_COPY_CUT=0: buffer copies are left to the submission's commit, their pages stamped at completion only");
-        else if (expected >= 0) cur = expected;
-    }
-    return cur;
-}
 static void b2b_note(uint64_t dst, uint64_t n) {
-    if (!n || !copy_cut_on()) return;
+    if (!n) return;
     uint64_t hi = dst + n;
     if (g_b2b_pending_gen != g_cbgen) {
         g_b2b_pending_gen = g_cbgen;
@@ -5521,9 +5508,8 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     for (size_t i = 0; i < n; i++) {
         if (ops[i].kind == 1) continue;   // A terminal release publishes after every earlier GPU write has landed.
         else if (ops[i].kind == POST_BUFFER_COPY) {
-            // When copy_cut_on() is enabled, b2b_flush() already stamped these pages before any dependent upload or commit;
+            // b2b_flush() already stamped these pages before any dependent upload or commit;
             // re-stamping at GPU completion would invalidate textures whose GPU uploads already consumed this copy in queue order.
-            if (!copy_cut_on()) nvn_dirty_gpu_written(ops[i].addr, ops[i].copy_end - ops[i].addr);
             nvn_shadow_writeback(ops[i].addr, ops[i].copy_end - ops[i].addr);
         }
         else if (ops[i].kind == POST_SHADOW_WB) nvn_shadow_writeback(ops[i].addr, ops[i].copy_end - ops[i].addr);
@@ -7976,8 +7962,8 @@ static void tex_zero_fill(id<MTLTexture> mt) {
 // (the zero fill does the same), COMPRESSIBLE textures (their memory is meaningless without the compression tags), multisample and depth / stencil. An ordinary texture in a
 // sparse virtual pool can also start with data in the mapped pages, as DOOM Eternal's font atlas does. Read it through the page table, including mappings with no CPU alias.
 // In a pool the CPU can write, the same holds for storage the game flushed (nvnMemoryPoolFlushMappedRange) before the texture's first use, when the GPU has not written it yet
-// (nvn_flushed in hle_nvn.c: Breath of the Wild's sky scattering tables, copied into their pools and flushed; without them the sky was brownish grey). DM_NVN_FLUSH_FILL=0 leaves
-// those out, as before. In a CPU_UNCACHED pool the CPU's writes reach memory with no flush, and the GPU reads that memory: what the storage holds at the texture's first use is its
+// (nvn_flushed in hle_nvn.c: Breath of the Wild's sky scattering tables, copied into their pools and flushed; without them the sky was brownish grey).
+// In a CPU_UNCACHED pool the CPU's writes reach memory with no flush, and the GPU reads that memory: what the storage holds at the texture's first use is its
 // content there too, flushed or not. Donkey Kong Country: Tropical Freeze's title logo and menu panels (ASTC 5x5, no packaged layout) sit in CPU_UNCACHED | GPU_CACHED pools
 // (flags 0x22) whose storage holds their texels at first use (the 912x512 logo: 242,374 of 376,832 bytes non-zero), never flushed; as GPU textures of zeros they were magenta
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
@@ -8059,8 +8045,7 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     // targets). In a pool the CPU writes the texels are plain: SD GUNDAM G GENERATION CROSS RAYS (SDK 9.4.1) sets it on every texture it creates in 0xa2 pools and writes ordinary texels into them,
     // and skipping the fill left all 74 of them with content 0, the screen black but for text
     if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
-    static int flush_fill = -1; if (flush_fill < 0) { const char *e = getenv("DM_NVN_FLUSH_FILL"); flush_fill = !e || atoi(e) != 0; }
-    if (!no_cpu && !uncached && (!flush_fill || !nvn_flushed(t->mem, t->L.size))) return 0;
+    if (!no_cpu && !uncached && !nvn_flushed(t->mem, t->L.size)) return 0;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return 0;   // the upload batch belongs to the submit thread
     if (b2b_texture_dep(t) && !gpu_read_wait(WS_UPALLOC)) MDIE("initial texture content: the GPU did not finish its storage copy within 10 s");
     uint8_t *mapped = NULL;
@@ -8477,7 +8462,7 @@ static int tex_from_storage(const tex_t *t) {
 // Chronicles 3's particle steering fields (10x10x10 RGBA8 and RGBA16F, flags 0) were GPU textures of zeros, so every send-off particle moved along (-1, -1, -1) and sank into the ground;
 // the 3D textures it renders into carry IMAGE | COMPRESSIBLE. That is what Xenoblade Chronicles 3, Breath of the Wild and Tears of the Kingdom do, not an NVN rule: a 3D render target
 // with neither flag and data in its storage at first use would still be drawn into (attach gives it render-target use), but a ReadTexels of it, or a second texture object over the
-// same storage, would read the storage rather than what the GPU drew. DM_NVN_STORAGE_FIRST_USE=0 turns this off (to measure it)
+// same storage, would read the storage rather than what the GPU drew.
 static int tex_unc(const tex_t *t) { return !fmt_compressed(t->d.format) && t->d.target != NVN_TEXTURE_TARGET_3D; }   // the uncompressed 2D kind, which the GPU can render into
 // Whether the texture's storage can be what the host takes its content from, whatever it holds now (tex_cpu_content at first use, mtl_tex_cpu_rewritten after it); unc: tex_unc
 static int tex_storage_ok(const tex_t *t, int unc) {
@@ -8509,10 +8494,9 @@ static void cpu_unc_take(const tex_t *t) {   // an uncompressed texture is taken
     gws_take(lo, hi);
 }
 static int tex_cpu_content(const tex_t *t) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_STORAGE_FIRST_USE"); on = !e || atoi(e) != 0; }
     int unc = tex_unc(t);
     const pool_t *pool = t->pool;
-    if (!on || !pool || !tex_storage_ok(t, unc)) return 0;
+    if (!pool || !tex_storage_ok(t, unc)) return 0;
     // not over storage the GPU writes (gws_owned: it takes a lock)
     if ((unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) || !mem_any(t->mem, t->L.size)) return 0;
     if (unc) {
@@ -9658,14 +9642,12 @@ static uint64_t g_texinfo_ser[8]; static int g_texinfo_n;
 // made second is placed at offset 0 of the live other's heap (a resolution family's, image_texture, or recycled memory, rh_place) with its compression, only when Metal gives
 // both one size and this GPU was seen to lay that kind of pair out so (pair_layout_ok, once per kind: GPUs no test ran on, the iPhone's among them, are checked as they run).
 // It holds that heap's owner, so the heap waits for its next texture (rh_wait) only once both are gone, and it is not filled: the storage holds the other's content. While it
-// lives, barriers flush aliased memory (resource_vis). A partner outside a heap (DM_NVN_RT_RECYCLE=0) keeps them apart with a red line. DM_NVN_STORAGE_ALIAS=0 keeps every
-// pair apart
+// lives, barriers flush aliased memory (resource_vis). A partner outside a heap (DM_NVN_RT_RECYCLE=0) keeps them apart with a red line.
 @interface NvStoragePair : NSObject @end   // held by the second texture of a pair
 @implementation NvStoragePair
 - (void)dealloc { atomic_fetch_sub(&g_pair_n, 1); }
 @end
 static char g_pair_key;
-static int pair_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_STORAGE_ALIAS"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("storage pairs (a 4-sample target over a single-sample image's bytes): kept apart (DM_NVN_STORAGE_ALIAS=0)"); } return v; }
 // One level of a 2D colour image, single-sample or 4-sample, in a GPU-only pool, laid out by NVN
 static int pair_shape(const tex_t *t) {
     if (!t->pool || !t->pool->mem || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || nvn_sparse_pool(t->pool) || t->has_layout) return 0;
@@ -9726,7 +9708,7 @@ static int pair_layout_ok(MTLTextureDescriptor *a, MTLTextureDescriptor *b, uint
     *bad = k.bad; return k.ok;
 }
 static id<MTLTexture> pair_texture(const tex_t *t, MTLTextureDescriptor *d0) {
-    if (!pair_shape(t) || !pair_on()) return nil;
+    if (!pair_shape(t)) return nil;
     __block id<MTLTexture> other = nil;
     pthread_mutex_lock(&g_smu);
     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {   // the shared textures that start at this offset
@@ -10788,7 +10770,6 @@ static int g_nbcrt; static void bcrt_flush(void);   // shadows of block-compress
 // that command buffer holds a store into the texture's storage, the texture keeps its host texture, and is uploaded at its next use if the CPU wrote it (gsb_held). The hold is on the
 // bytes, not on the texture object: serials over the same storage and description share one NvPkg, and other descriptions over the same bytes (an sRGB twin, a view of an array) have
 // packages of their own; an upload through any of them in the batch would read the storage before the store and keep that, as the page tracking does not see the store come in after.
-// DM_NVN_GPU_STORAGE=0 turns the stores off (to measure)
 static struct { tex_t t; void *tex; unsigned level, slice, n; int att; } g_rtm[8]; static int g_nrtm;   // n: the layers the pass draws from slice on; att: the colour slot
 static int tex_storage_dst(const tex_t *t);
 static int mtl_fmt_depth(MTLPixelFormat f); static size_t mtl_pf_block_bytes(MTLPixelFormat pf); static int mtl_fmt_block(MTLPixelFormat f);
@@ -10796,10 +10777,9 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void); static int rb_copy_shif
 static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_t drow, size_t dimg, size_t wb, size_t rows, size_t nz, int shift);
 static uint64_t g_gsb_stores, g_gsb_bytes;
 void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = g_gsb_stores; *bytes = g_gsb_bytes; }   // hle_nvn.c's power line
-static int gsb_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_GPU_STORAGE"); on = !e || atoi(e) != 0; if (!on) MLOG("DM_NVN_GPU_STORAGE=0: what the GPU writes into a texture is not written into its storage"); } return on; }
 // Whether what the GPU writes into the texture belongs in its storage
 static int gsb_target(const tex_t *t) {
-    if (!t || !gsb_on() || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
+    if (!t || !t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY) return 0;
     if (tex_storage_dst(t)) return 1;
     return tex_storage_ok(t, !fmt_compressed(t->d.format)) && !tex_cpu_written(t);
 }

@@ -956,8 +956,6 @@ int nro_refused(const uint8_t sha256[32]) {
 }
 static FILE *open_nros(const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/nro.tsv", dir);
-    const char *off = getenv("DM_NRO");
-    if (off && !atoi(off)) { LOG("NRO: loading off (DM_NRO=0): every LoadModule fails"); return NULL; }
     return fopen(path, "r");
 }
 // Final Fantasy X/X-2 registers 1,432 NROs, exceeding the old 128-slot array before nnMain. Size both tables from the actual manifest before any module pointer escapes;

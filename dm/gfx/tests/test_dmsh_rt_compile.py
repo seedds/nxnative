@@ -1,6 +1,7 @@
 """Universal RT build plumbing; synthetic inputs, no shader or native builds."""
 import ast
 from collections import Counter
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,8 +24,10 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 import dmsh_abi as abi
 import dmsh_ampere
+import dmsh_chain
 import dmsh_rt_compile as rt
 import romfs
+import shader_cache
 import shader_lib
 from dmsh_rt import InvalidModule
 from dmsh_rt_build import group_records, make_job
@@ -68,6 +72,92 @@ def lift(*names, **environment):
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     exec(compile(tree, 'dmsh_build.py', 'exec'), environment)
     return environment
+
+
+def run_rt_catalog_build(records_by_key, *, mac_dir, ios_dir, cas_path, chain, want=(),
+                         inputs='same-inputs', game_id='0400965017338001',
+                         ordinary_files=None, build_reflection=None):
+    """Run real dmsh_build.py RT planning, caching, indexing and image publication for Mac and iOS."""
+    want_set = set(want)
+    rt_keys = set(records_by_key)
+    build_rt = bool(rt_keys) and (not want_set or not rt_keys.isdisjoint(want_set))
+    built_keys = []
+
+    def fake_build_library(plan, *, work, outputs, targets, xlate, cross, chain, debug, reduced,
+                           compile_metal, with_compiler, key=rt.KEY):
+        built_keys.append(key)
+        if build_reflection is not None:
+            refl = build_reflection(plan, key, chain)
+        else:
+            res = dict(resources(), rt=dict(runtime(plan), local_bytes=plan.local_memory_bytes,
+                                            as_slots_by_module={str(m.address): [3] for m in plan.modules}))
+            refl = rt.reflection(plan, source(), res, chain, key=key)
+        for target, directory in outputs.items():
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            (Path(directory) / (key + '_b.metal')).write_text(f'// {target} {key}\n')
+            if target in targets:
+                (Path(directory) / (key + '_b.metallib')).write_bytes(f'metallib:{target}:{key}'.encode())
+            (Path(directory) / (key + '_b.json')).write_text(json.dumps(with_compiler(target, refl), indent=1))
+        return refl
+
+    helper = SimpleNamespace(KEY=rt.KEY, INDEX=rt.INDEX, library_key=rt.library_key, is_rt_key=rt.is_rt_key,
+                             index_document=rt.index_document, cache_digest=rt.cache_digest,
+                             package_record=lambda k, _: records_by_key[k], build_library=fake_build_library)
+    store = shader_cache.Store(str(cas_path))
+    work = tempfile.mkdtemp(prefix='dm-rt-work-')
+    try:
+        stage_dirs = {}
+        for label in ('mac', 'ios'):
+            sd = Path(work) / f'out-{label}'
+            sd.mkdir(parents=True, exist_ok=True)
+            stage_dirs[label] = str(sd)
+        stamp_before = {label: shader_lib.read_stamp(str(d)).get('inputs')
+                        for label, d in (('mac', mac_dir), ('ios', ios_dir))}
+        old_image = {}
+        for label, d in (('mac', mac_dir), ('ios', ios_dir)):
+            if not want_set:
+                shutil.rmtree(d, ignore_errors=True)
+                shader_lib.remove_image(str(d))
+            elif os.path.isfile(shader_lib.image_of(str(d))):
+                old_image[label] = romfs.Path(shader_lib.image_of(str(d)))
+            Path(d).parent.mkdir(parents=True, exist_ok=True)
+        env = lift('atomic_json', 'cache_meta_path', 'cache_path', 'label_dir', 'stage_dir', 'output',
+                   'output_of', 'commit', 'publish_library', 'cache_outputs', 'restore_cache',
+                   'cache_lookup', 'publish_cache', 'owned_output', 'plan_rt', 'rt_finish', 'finish_rt_step',
+                   out=str(mac_dir), IOSOUT=str(ios_dir), STAGE_DIR=stage_dirs,
+                   STAGE='stage/' + hashlib.sha256(os.path.realpath(mac_dir).encode()).hexdigest()[:16],
+                   STORE=store, STAGE_RESETS=getattr(store, 'resets', 0),
+                   TARGETS={'mac', 'ios'}, CHAIN=chain, INPUTS=inputs, STAMP_BEFORE=stamp_before,
+                   OLD_IMAGE=old_image,
+                   OUT_KEY=re.compile(r'([0-9a-f]{16}|rt_library(?:_[0-9a-f]{10})?)_b'),
+                   BUILD_RT=build_rt, RT_KEYS=rt_keys, want=want_set, PAIRS={},
+                   TOOL_FP=b'tools', CODE_FP='code', PROFILE_ROWS=b'profile',
+                   digests={}, rule_fps={}, res=[], PRE_STATS=Counter(),
+                   CAS_LOCKS={}, CAS_LOCKS_GUARD=threading.Lock(),
+                   XLATE='xlate', SPIRV_CROSS='cross', w=work, PROGRESS=None,
+                   MTL=SimpleNamespace(compile=Mock(), with_compiler=lambda t, r: dict(r, target=t)),
+                   rec_of=lambda k: ('rt.bin', k.encode()),
+                   progress=Mock(),
+                   dmsh_rt_compile=helper,
+                   dmsh_rt_build=SimpleNamespace(group_records=group_records, make_job=make_job),
+                   dmsh_chain=dmsh_chain, shader_lib=shader_lib, romfs=romfs,
+                   os=os, re=re, json=json, shutil=shutil, sys=sys, errno=errno,
+                   threading=threading, subprocess=subprocess)
+        env['RT_PLANS'], env['RT_SKIPS'] = env['plan_rt']()
+        if ordinary_files:
+            for label, items in ordinary_files.items():
+                for name, data in items.items():
+                    (Path(stage_dirs[label]) / name).write_bytes(data)
+                env['commit'](names=list(items))
+        env['finish_rt_step']()
+        for label in ('mac', 'ios'):
+            if not want_set:
+                dmsh_chain.write_stamp(stage_dirs[label], game_id, inputs)
+            env['publish_library'](label)
+        return env['RT_PLANS'], env['RT_SKIPS'], built_keys, dict(env['digests'])
+    finally:
+        store.close()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 class RtCompile(unittest.TestCase):
@@ -374,10 +464,10 @@ class RtCompile(unittest.TestCase):
         plans, skips = make_env(set())['plan_rt']()
         self.assertEqual(skips, [])
         self.assertEqual([k for k, _ in plans], [key_b, key_a])
-        # Partial build requesting only group A plans only group A.
+        # Partial build requesting only group A still plans the complete current RT catalog.
         partial_plans, partial_skips = make_env({f'{1:016x}'})['plan_rt']()
         self.assertEqual(partial_skips, [])
-        self.assertEqual([k for k, _ in partial_plans], [key_a])
+        self.assertEqual([k for k, _ in partial_plans], [key_b, key_a])
         with tempfile.TemporaryDirectory(prefix='dm-rt-index-test-') as tmp:
             mac, ios = Path(tmp) / 'mac', Path(tmp) / 'ios'
             mac.mkdir(); ios.mkdir()
@@ -422,29 +512,49 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(len(skips), 1)
         self.assertEqual(skips[0][0], key_b)
         self.assertIn('no ray-generation entry', skips[0][1])
-        # Partial build requesting only valid group A succeeds without failing on B.
-        self.assertEqual([k for k, _ in make_env({f'{1:016x}'})['plan_rt']()[0]], [key_a])
+        # Partial build requesting only valid group A succeeds and skips unsupported B.
+        partial_plans, partial_skips = make_env({f'{1:016x}'})['plan_rt']()
+        self.assertEqual([k for k, _ in partial_plans], [key_a])
+        self.assertEqual([k for k, _ in partial_skips], [key_b])
         # Partial build requesting broken group B stops.
         with self.assertRaises(SystemExit):
             make_env({f'{2:016x}'})['plan_rt']()
         # Full build where group B fails during compilation still publishes group A and its index.
         plan_a, plan_b = make_job([rec_a]), make_job([record(3, fingerprint=fp_b)[0]])
-        with tempfile.TemporaryDirectory(prefix='dm-rt-partial-ok-') as tmp:
-            mac = Path(tmp) / 'mac'; mac.mkdir()
-            res, commit = [], Mock()
-            def rt_finish(plan, key=None):
+        for want_keys in (set(), {f'{1:016x}'}):
+            with self.subTest(want=want_keys), tempfile.TemporaryDirectory(prefix='dm-rt-partial-ok-') as tmp:
+                mac = Path(tmp) / 'mac'; mac.mkdir()
+                res, commit = [], Mock()
+                def rt_finish(plan, key=None):
+                    if key == key_b: return key, 'RT failed', 'translator failed', None
+                    return key, 'ok', '', {'stage': 'rt'}
+                fenv = lift('finish_rt_step', RT_SKIPS=[], RT_PLANS=[(key_b, plan_b), (key_a, plan_a)],
+                            res=res, dmsh_rt_compile=rt, progress=Mock(), rt_finish=rt_finish, want=want_keys,
+                            CHAIN='test-chain', stage_dir=lambda label, mac=mac: str(mac) if label == 'mac' else None,
+                            atomic_json=lambda p, obj: Path(p).write_text(json.dumps(obj)),
+                            commit=commit, os=os)
+                fenv['finish_rt_step']()
+                self.assertEqual([(r[0], r[1]) for r in res], [(key_b, 'RT failed'), (key_a, 'ok')])
+                self.assertEqual(json.loads((mac / rt.INDEX).read_text()),
+                                 {'version': 1, 'chain': 'test-chain', 'libraries': {f'{1:016x}': key_a + '_b'}})
+                commit.assert_called_once_with(names=[rt.INDEX])
+        # Partial build stops when the explicitly requested group B fails during compilation.
+        with tempfile.TemporaryDirectory(prefix='dm-rt-partial-fail-') as tmp:
+            out, work = Path(tmp) / 'out', Path(tmp) / 'work'
+            out.mkdir(); work.mkdir()
+            res = []
+            def rt_finish_fail_b(plan, key=None):
                 if key == key_b: return key, 'RT failed', 'translator failed', None
                 return key, 'ok', '', {'stage': 'rt'}
             fenv = lift('finish_rt_step', RT_SKIPS=[], RT_PLANS=[(key_b, plan_b), (key_a, plan_a)],
-                        res=res, dmsh_rt_compile=rt, progress=Mock(), rt_finish=rt_finish, want=set(),
-                        CHAIN='test-chain', stage_dir=lambda label: str(mac) if label == 'mac' else None,
-                        atomic_json=lambda p, obj: Path(p).write_text(json.dumps(obj)),
-                        commit=commit, os=os)
-            fenv['finish_rt_step']()
-            self.assertEqual([(r[0], r[1]) for r in res], [(key_b, 'RT failed'), (key_a, 'ok')])
-            self.assertEqual(json.loads((mac / rt.INDEX).read_text()),
-                             {'version': 1, 'chain': 'test-chain', 'libraries': {f'{1:016x}': key_a + '_b'}})
-            commit.assert_called_once_with(names=[rt.INDEX])
+                        res=res, dmsh_rt_compile=rt, progress=Mock(), rt_finish=rt_finish_fail_b,
+                        want={f'{3:016x}'}, atomic_json=lambda p, obj: Path(p).write_text(json.dumps(obj)),
+                        out=str(out), w=str(work), PROGRESS=None, os=os, shutil=shutil, sys=sys)
+            with self.assertRaises(SystemExit):
+                fenv['finish_rt_step']()
+            self.assertFalse(work.exists())
+            self.assertEqual(json.loads((out / '_b_build.json').read_text()),
+                             [{'key': key_b, 'st': 'RT failed', 'err': 'translator failed'}])
 
     def test_cache_requires_ios_rt_source_without_changing_ordinary_outputs(self):
         fp_key = rt.library_key(bytes(range(16)))
@@ -491,6 +601,59 @@ class RtCompile(unittest.TestCase):
             env['publish_library']('mac')
             published = {p.name: p.read_bytes() for p in romfs.Path(image).iterdir()}
             self.assertEqual(published, {keep: b'old unselected library', 'inputs.tsv': b'stamp', 'rt_library_b.json': b'new catalog'})
+
+    def test_partial_rt_rebuild_preserves_unrelated_fingerprint_on_mac_and_ios(self):
+        fp_a, fp_b = bytes(range(16)), bytes(16)
+        key_a, key_b = rt.library_key(fp_a), rt.library_key(fp_b)
+        rec_a1, _ = record(1, fingerprint=fp_a)
+        rec_a2, _ = record(2, fingerprint=fp_a, entries=((('miss_a',), 8, 16),))
+        rec_b1, _ = record(3, fingerprint=fp_b)
+        rec_b2, _ = record(4, fingerprint=fp_b, entries=((('miss_b',), 8, 16),))
+        by_key = {f"{r['key']:016x}": r for r in (rec_a1, rec_a2, rec_b1, rec_b2)}
+        keep = 'b' * 16 + '_b.metallib'
+        with tempfile.TemporaryDirectory(prefix='dm-rt-full-partial-') as tmp:
+            root = Path(tmp)
+            mac_dir, ios_dir, cas = root / 'mac/b-test-chain', root / 'ios/b-test-chain', root / 'cas.db'
+            plans, skips, built, digests = run_rt_catalog_build(
+                by_key, mac_dir=mac_dir, ios_dir=ios_dir, cas_path=cas, chain='test-chain',
+                ordinary_files={'mac': {keep: b'mac ordinary'}, 'ios': {keep: b'ios ordinary'}})
+            self.assertEqual(skips, [])
+            self.assertEqual([k for k, _ in plans], [key_b, key_a])
+            self.assertEqual(built, [key_b, key_a])
+            # Drop only group A from CAS so partial rebuild of A must recompile A while reusing cached B.
+            store = shader_cache.Store(str(cas))
+            try:
+                store.delete_prefix(f'shader/{digests[key_a]}/')
+            finally:
+                store.close()
+            plans2, skips2, built2, _ = run_rt_catalog_build(
+                by_key, mac_dir=mac_dir, ios_dir=ios_dir, cas_path=cas, chain='test-chain',
+                want={f'{1:016x}'})
+            self.assertEqual(skips2, [])
+            self.assertEqual([k for k, _ in plans2], [key_b, key_a])
+            self.assertEqual(built2, [key_a])  # B was restored from CAS without rebuilding
+            expected_index = {
+                'version': 1,
+                'chain': 'test-chain',
+                'libraries': {
+                    f'{1:016x}': key_a + '_b',
+                    f'{2:016x}': key_a + '_b',
+                    f'{3:016x}': key_b + '_b',
+                    f'{4:016x}': key_b + '_b',
+                },
+            }
+            for label, d, expected_keep in (('mac', mac_dir, b'mac ordinary'), ('ios', ios_dir, b'ios ordinary')):
+                with self.subTest(target=label):
+                    published = {p.name: p.read_bytes() for p in romfs.Path(shader_lib.image_of(str(d))).iterdir()}
+                    self.assertEqual(published[keep], expected_keep)
+                    self.assertEqual(shader_lib.read_stamp(str(d)).get('inputs'), 'same-inputs')
+                    self.assertEqual(json.loads(published[rt.INDEX]), expected_index)
+                    for key in (key_a, key_b):
+                        for ext in ('.metal', '.metallib', '.json'):
+                            self.assertIn(key + '_b' + ext, published)
+                        meta = json.loads(published[key + '_b.json'])
+                        self.assertEqual(meta['target'], label)
+                        self.assertEqual(meta['chain'], 'test-chain')
 
 
 if __name__ == '__main__':

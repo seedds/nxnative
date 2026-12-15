@@ -1093,7 +1093,7 @@ def finish(key, w, j, c1):
 keys = build_keys(want, loc, PAIRS)
 if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pixel build cannot leave old MSL for padding
 BUILD_RT = bool(RT_KEYS) and (not want or not RT_KEYS.isdisjoint(want))
-keys = [key for key in keys if key not in RT_KEYS]   # when requested, one RT library includes every discovered module
+keys = [key for key in keys if key not in RT_KEYS]   # when requested, the RT step rebuilds the current RT catalog
 NJ = int(os.environ.get('J', '8'))
 PROCS = 0 if SOURCE_ONLY else int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
 BATCH = 4 * NJ   # shaders translated and finished together: the next batch is translated while this one is finished, and a shader's working files go when it is (fin).
@@ -1193,7 +1193,7 @@ def rec_of(key):
     o, e = recs[key]
     return name, os.pread(fd, e - o, o)
 def plan_rt():
-    """Plan one RT library per RTCore fingerprint; unsupported groups skip only themselves in a full build."""
+    """Plan the complete current RT catalog (one library per RTCore fingerprint); fail hard only on requested groups."""
     if not BUILD_RT: return [], []
     try: records = [dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)]
     except ValueError as e: sys.exit(f'[RED] RT library inputs: {e}')
@@ -1205,26 +1205,24 @@ def plan_rt():
     want_int = {int(k, 16) for k in want & RT_KEYS}
     plans, skips = [], []
     if unparsed:
-        if want_int:
-            for mod_key, err in unparsed:
-                if mod_key in want_int: sys.exit(f'[RED] RT library inputs: {err}')
-        elif not groups:
+        for mod_key, err in unparsed:
+            if mod_key in want_int: sys.exit(f'[RED] RT library inputs: {err}')
+        if not groups:
             print(f'[RED] RT library skipped: {unparsed[0][1]}', flush=True)
             return [], [(dmsh_rt_compile.KEY, unparsed[0][1])]
-        else:
-            for mod_key, err in unparsed:
-                print(f'[RED] RT module {mod_key:016x} skipped: {err}', flush=True)
-                skips.append((f'{dmsh_rt_compile.KEY}:{mod_key:016x}', err))
+        for mod_key, err in unparsed:
+            print(f'[RED] RT module {mod_key:016x} skipped: {err}', flush=True)
+            skips.append((f'{dmsh_rt_compile.KEY}:{mod_key:016x}', err))
     multi = len(groups) > 1 or bool(unparsed)
     seen_keys = set()
     for fp, group in groups.items():
-        if want_int and not any(r['key'] in want_int for r in group): continue
+        requested = bool(want_int) and any(r['key'] in want_int for r in group)
         key = dmsh_rt_compile.library_key(fp) if multi else dmsh_rt_compile.KEY
         if key in seen_keys: sys.exit(f'[RED] RT library inputs: duplicate library key {key}')
         seen_keys.add(key)
         try: plans.append((key, dmsh_rt_build.make_job(group)))
         except ValueError as e:
-            if want: sys.exit(f'[RED] RT library inputs: {e}')
+            if requested: sys.exit(f'[RED] RT library inputs: {e}')
             label = f' {key}' if multi else ''
             print(f'[RED] RT library{label} skipped: {e}', flush=True)
             skips.append((key, str(e)))
@@ -1397,7 +1395,8 @@ def finish_rt_step():
     for i, (key, plan) in enumerate(RT_PLANS, 1):
         result = rt_finish(plan, key=key); res.append(result)
         if result[1] != 'ok':
-            if want:
+            requested = bool(want) and (key == dmsh_rt_compile.KEY or any(f'{m.key:016x}' in want for m in plan.modules))
+            if requested:
                 # Ordinary completed shaders remain in CAS. Never publish a partial
                 # build whose explicitly requested RT product failed.
                 atomic_json(os.path.join(out, '_b_build.json'), [{'key': r[0], 'st': r[1], 'err': r[2]} for r in res])

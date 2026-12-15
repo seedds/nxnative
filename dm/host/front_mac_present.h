@@ -58,15 +58,22 @@ static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, i
     return mode == FRONT_MAC_MATCH_AUTO && vrr && want > 0 && want <= 60 && pick_hz < 120 && link;
 }
 
-// Floating top-window mode (DM_WINDOW_TOP=1, front_mac.m): keeps a background-launched Mac game window above other apps'
-// windows and on every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps its display link running at full rate.
-// AppKit forbids combining CanJoinAllSpaces with FullScreenPrimary, so DM_WINDOW_TOP suppresses startup DM_FULLSCREEN.
+// Floating top-window modes (DM_WINDOW_TOP, front_mac.m):
+// - Any nonzero number (1): keeps the Mac game window above other apps' windows (NSFloatingWindowLevel) on its own Space,
+//   keeping FullScreenPrimary so startup DM_FULLSCREEN, the green button, and ⌃⌘F still work (toggled live via Window › Keep on Top).
+// - "spaces" (scripts/regress.py): also joins every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps a
+//   background-launched or off-Space window's display link running at full rate. AppKit forbids combining CanJoinAllSpaces
+//   with FullScreenPrimary, so this mode suppresses startup DM_FULLSCREEN and cannot enter fullscreen.
+enum { FRONT_MAC_TOP_OFF = 0, FRONT_MAC_TOP_FLOAT = 1, FRONT_MAC_TOP_SPACES = 2 };
+
 static inline int front_mac_window_top(const char *env) {
-    return env && atoi(env) != 0;
+    if (!env || !*env) return FRONT_MAC_TOP_OFF;
+    if (!strcmp(env, "spaces")) return FRONT_MAC_TOP_SPACES;
+    return atoi(env) != 0 ? FRONT_MAC_TOP_FLOAT : FRONT_MAC_TOP_OFF;
 }
 
 static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
-    return !window_top && fs_env && strcmp(fs_env, "0") != 0;
+    return window_top != FRONT_MAC_TOP_SPACES && fs_env && strcmp(fs_env, "0") != 0;
 }
 
 // Dedicated Metal 4 present queue policy (nvn_mtl.m DM_PRESENT_QUEUE, GitHub issue #2362):

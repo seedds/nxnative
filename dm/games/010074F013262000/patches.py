@@ -1,50 +1,8 @@
 # Xenoblade Chronicles 3: rewriter changes to its own modules.
 # Nintendo SDK module changes belong to dm/tools/sdk_patches.py.
-import struct
 from monolith_fps import REVIEWED as _monolith_implementations
+from monolith_region import locate_compact_region_and_arena
 from nso_asm import ADRP as _adrp, B as _b, BEQ as _beq, LDRX as _ldrx
-from nso_match import MatchError
-
-
-def _locate_malloc_region_and_arena(module):
-    # Locate Monolith's 60 GB container setter and 4 GB / 512 MB first-arena bump setup
-    # (alias-only cuts for iOS's 4.375 GB alias region; restored on Mac at load).
-    img, text_end = module.image, module.text_end
-    reg_sig = struct.pack('<3I', 0xd2c001e0, 0x52800021, 0x2a1f03e2)  # mov x0, #0xf00000000; mov w1, #1; mov w2, wzr
-    regions = [
-        s for s, e in module.functions.items()
-        if e - s == 0x10 and s + 0x10 <= text_end and bytes(img[s:s + 12]) == reg_sig
-    ]
-    if len(regions) != 1:
-        raise MatchError(f'expected 1 Monolith 60 GB region setter, found {len(regions)}')
-    region_fn = regions[0]
-
-    sub_sig = bytes.fromhex('e97b5fb2c9ffbff2')  # mov x9, #-0x200000000; movk x9, #0xfffe, lsl #16
-    arenas = [s for s, e in module.functions.items() if img.find(sub_sig, s, e) >= 0]
-    if len(arenas) != 1:
-        raise MatchError(f'expected 1 Monolith first-arena bump allocator, found {len(arenas)}')
-    arena_fn = arenas[0]
-    arena_end = module.functions[arena_fn]
-
-    arena_patterns = (
-        ('e98340b2', 'e9ff9fd2', 'first arena bump size, low part: mov x9,#0xffff'),
-        ('4900a0f2', '4900a4f2', 'first arena bump size: 512 MB + 128 KB + 64 KB - 1'),
-        ('e97b5fb2', 'e98361b2', 'first arena subtraction, sign extension'),
-        ('c9ffbff2', 'c9ffbbf2', 'first arena subtraction: -(512 MB + 128 KB)'),
-        ('2800c0f2', '4800a4f2', 'first arena stored capacity: 512 MB + 128 KB'),
-    )
-    arena_cuts = []
-    for old_hex, new_hex, reason in arena_patterns:
-        old_w = int.from_bytes(bytes.fromhex(old_hex), 'little')
-        hits = [p for p in range(arena_fn, arena_end, 4) if struct.unpack_from('<I', img, p)[0] == old_w]
-        if len(hits) != 1:
-            raise MatchError(f'expected 1 {old_hex} inside arena {arena_fn:#x}, found {len(hits)}')
-        arena_cuts.append((hits[0] - arena_fn, old_hex, new_hex, reason))
-
-    return [
-        (region_fn, [(0, 'e001c0d2', '2000c0d2', 'malloc address region: 60 GB to 4 GB')]),
-        (arena_fn, arena_cuts),
-    ]
 
 
 def _event_completion_step(ctx):
@@ -78,7 +36,7 @@ _interval_setter = next(impl.setter for impl in _monolith_implementations if imp
 
 MATCH_CUTS = {'main': [
     {'name': 'malloc region 60 GB → 4 GB and its first arena',
-     'locate': _locate_malloc_region_and_arena, 'alias_only': True},
+     'locate': locate_compact_region_and_arena, 'alias_only': True},
 ]}
 
 MATCH_STUBS = {'main': [

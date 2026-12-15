@@ -1,7 +1,9 @@
 # Hyrule Warriors: Age of Calamity (01002B00111A2000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
+import bisect
 import struct
 from nso_asm import ADRP, B
+from nso_match import MatchError
 # Hyrule Warriors: Age of Calamity steps its game a fixed amount per update, from two 30 fps values. A KIDS task (main+0x166d980, on a KIDSTaskScheduler thread, once per update)
 # waits until 1 / fps has passed since the last update (fps at time +0x30: 30 from a frame-rate object, main+0x166daa4; csinc at main+0x166db80) and then steps the game clock
 # (system +0x3348, the step at +0x3350) by that object's step (x23 +0x34: 1/30 s times the game's timescale, a second time at +0x44, fps 30 at +0x48), not by the time that
@@ -15,13 +17,16 @@ from nso_asm import ADRP, B
 # together. With only the task's wait at 1/60 s the game clock ran at twice real time; with the clock fixed and the block left at 30, battles still ran at twice (Link covered
 # twice the ground in a 3 s stick hold; enemy waves came early). Off (target 0), the device frame rate follows the game's fps (29.97 at 30, as with interval 2) and the steps and
 # the block stay the game's. x16, x17, s16–s18 and the flags are dead at both sites; the function uses no x16 / x17
-def stub(ctx, kids, nn_main, scene, block, device, rate=None):
+def stub(ctx, kids, nn_main, scene, block, device, rate=None, found=None):
     """The frame step at the KIDS frame task (kids), nnMain's device config (nn_main), the scene update's event counters (scene), the game's frame-rate block (block: its four
     words) and the global holding the KTGL device (device); rate is 59.94's float in read-only data, or None to make it in a register (one instruction more)"""
     here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
     assert block % 4 == 0 and (block & 0xfff) + 0xc < 0x1000 and device % 8 == 0
     more = 0 if rate else 1   # the forward branches over the device part
-    s_task, s_steps, s_device = kids + 0x134, kids + 0x2e0, nn_main + 0x1e60
+    f = found or {}
+    s_task = kids + f.get('task', 0x134)
+    s_steps = kids + f.get('steps', 0x2e0)
+    s_device = nn_main + f.get('device_cfg', 0x1e60)
     fs_site(s_task, '68734339'); fs_site(s_steps, 'e83640b9'); fs_site(s_device, '4900c0f2')
     # nnMain builds KTGL's device config on its stack and inits the device once (main+0x8d94c4 → main+0x17c34f0): {1920, 1080, 3, 9, 5, interval 2, 9, …}. The device keeps the
     # interval (main+0x17c4ba8 → device +0x2aa4, passed to every present at main+0x17ced78, which sets it on the window when it changes) and its frame rate, 59.94 / interval
@@ -105,8 +110,10 @@ def stub(ctx, kids, nn_main, scene, block, device, rate=None):
     # their speed while voices and subtitles kept real time. Both counters now move on every other update at a 60 fps cap (the state page's vsyncs per update = 1,
     # on even counted vsyncs, +0x30, which the stub at main+0x166dc60 steps once per update); at a 30 fps cap or with the frame step off they move on every update,
     # as the game does. Moving only the frame froze the cutscene halfway: its frames left ran out first. x16, x17 and the flags are dead at both sites
-    fs_site(scene + 0x86c, '4a050011'); fs_site(scene + 0x890, '4a050051')
-    for site, step, what in ((scene + 0x86c, 0x1100054a, 'frame'), (scene + 0x890, 0x5100054a, 'frames left')):
+    sc_add = scene + f.get('scene_add', 0x86c)
+    sc_sub = scene + f.get('scene_sub', 0x890)
+    fs_site(sc_add, '4a050011'); fs_site(sc_sub, '4a050051')
+    for site, step, what in ((sc_add, 0x1100054a, 'frame'), (sc_sub, 0x5100054a, 'frames left')):
         start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
         for w in (0xb9402a11,   # ldr w17,[x16,#0x28]    vsyncs per update (1 at a 60 fps cap, 2 at 30, 0 off)
                   0x7100063f,   # cmp w17,#1
@@ -118,38 +125,126 @@ def stub(ctx, kids, nn_main, scene, block, device, rate=None):
         emit(B(here(), site + 4))                        # back
         fs_put(site, [B(site, start)], f"event cutscene's {what}: stepped on every other update at a 60 fps cap (state page vsyncs per update; 30 fps frames, as on the Switch)")
 
-def frame_step(ctx):   # 1.3.0 (v327680): the addresses found there; its main is not on the drives to fingerprint, so it keeps this build entry
-    stub(ctx, kids=0x166d980, nn_main=0x8d94b0 - 0x1e60, scene=0x857510, block=0x269e150, device=0x2bac798, rate=0x1ef5f3c)
+def _locate_aoc_frame_step(module):
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    def scan_words(pat_words):
+        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+        hits, pos = [], img.find(pat, 0, text_end)
+        while pos >= 0:
+            if pos % 4 == 0:
+                hits.append(pos)
+            pos = img.find(pat, pos + 1, text_end)
+        return hits
+
+    # 1. KIDS frame task: unique frame-rate wait check (`ldrb w8,[x27,#0xdc]; ldr w20,[x27,#0xc8]; str w8,[sp,#0xc]`)
+    # paired with step scaling (`ldr w8,[x23,#0x34]; str w8,[x19,#0x18]; ldr s0,[x23,#0x44]`) and KTGL device read.
+    task_hits = scan_words((0x39437368, 0xb940cb74, 0xb9000fe8))
+    if len(task_hits) != 1 or fn_of(task_hits[0]) is None:
+        raise MatchError(f'expected 1 KIDS frame task site, found {len(task_hits)}')
+    kids_s, kids_e = fn_of(task_hits[0])
+    task_at = task_hits[0]
+
+    step_hits = [
+        p for p in range(task_at, kids_e - 12, 4)
+        if struct.unpack_from('<3I', img, p) == (0xb94036e8, 0xb9001a68, 0xbd4046e0)
+    ]
+    if len(step_hits) != 1:
+        raise MatchError(f'expected 1 KIDS step scaling site, found {len(step_hits)}')
+    steps_at = step_hits[0]
+
+    dev_hits = [
+        p for p in range(steps_at, kids_e - 32, 4)
+        if (struct.unpack_from('<I', img, p)[0] & 0x9f00001f) == 0x90000013
+        and (struct.unpack_from('<I', img, p + 4)[0] & 0xffc003ff) == 0xf9400268
+        and (struct.unpack_from('<I', img, p + 8)[0] & 0xff00001f) == 0xb4000008
+        and struct.unpack_from('<4I', img, p + 16) == (0xb96a9109, 0xb96a9508, 0x910143e0, 0x290b23e9)
+    ]
+    if len(dev_hits) != 1:
+        raise MatchError(f'expected 1 KTGL device global read in KIDS task, found {len(dev_hits)}')
+    dev_at = dev_hits[0]
+
+    # 2. nnMain: unique KTGL device config initializer with interval 2 (`movk x9, #2, lsl #32`).
+    nn_hits = scan_words((0xd28000a9, 0xf2c00049, 0x9104e3e1, 0xa914abe9, 0xb26003e9, 0xa915a7e8))
+    if len(nn_hits) != 1 or fn_of(nn_hits[0]) is None:
+        raise MatchError(f'expected 1 nnMain KTGL device config site, found {len(nn_hits)}')
+    nn_s, _ = fn_of(nn_hits[0])
+    nn_at = nn_hits[0] + 4
+
+    # 3. scene update: unique event cutscene frame + frames-left pair (`add w10,w10,#1` / `sub w10,w10,#1`).
+    sc_hits = [
+        p for p in scan_words((0x39400d2b, 0x1100054a, 0x3730004b))
+        if p + 48 <= text_end and struct.unpack_from('<3I', img, p + 36) == (0x39400d2b, 0x5100054a, 0x3730004b)
+    ]
+    if len(sc_hits) != 1 or fn_of(sc_hits[0]) is None:
+        raise MatchError(f'expected 1 AoC scene update event counter pair, found {len(sc_hits)}')
+    sc_s, _ = fn_of(sc_hits[0])
+    sc_add_at, sc_sub_at = sc_hits[0] + 4, sc_hits[0] + 40
+
+    # 4. frame-rate block writer: unique `60 / divider -> ucvtf -> adrp+str` writer.
+    bw_hits = [
+        p for p in scan_words((0x53047d29, 0x321e0fea, 0x1ac9094a, 0x1e230140))
+        if p + 24 <= text_end
+        and (struct.unpack_from('<I', img, p + 16)[0] & 0x9f00001f) == 0x9000000b
+        and (struct.unpack_from('<I', img, p + 20)[0] & 0xffc003ff) == 0xb900016a
+    ]
+    if len(bw_hits) != 1 or fn_of(bw_hits[0]) is None:
+        raise MatchError(f'expected 1 AoC frame-rate block writer, found {len(bw_hits)}')
+    bw_s, _ = fn_of(bw_hits[0])
+    bw_at = bw_hits[0] + 16
+
+    return kids_s, {
+        'task': task_at - kids_s,
+        'steps': steps_at - kids_s,
+        'device_load': dev_at - kids_s,
+        'device_cfg': nn_at - nn_s,
+        'scene_add': sc_add_at - sc_s,
+        'scene_sub': sc_sub_at - sc_s,
+        'block_store': bw_at - bw_s,
+    }, {
+        'nnMain': nn_s,
+        'scene update': sc_s,
+        'frame-rate block writer': bw_s,
+    }
+
 
 def matched_frame_step(ctx):
     """Any build whose KIDS frame task, nnMain, scene update and frame-rate block writer match: all four or nothing, as a part alone runs the game at the wrong speed (the
-    locator prints a red line for the one not found). The KTGL device's global comes from the task's own load of it (+0xd70), the frame-rate block from its writer's store
-    of the fps (+0x3c); 59.94 is made in a register"""
+    locator prints a red line for the one not found). The KTGL device's global comes from the task's own load of it, the frame-rate block from its writer's store
+    of the fps; 59.94 is made in a register"""
     o = ctx.others
+    f = ctx.found
     if None in (o.get('nnMain'), o.get('scene update'), o.get('frame-rate block writer')): return
     stub(ctx, kids=ctx.base, nn_main=o['nnMain'], scene=o['scene update'],
-         block=ctx.address(o['frame-rate block writer'] + 0x3c), device=ctx.address(ctx.base + 0xd70))
+         block=ctx.address(o['frame-rate block writer'] + f['block_store']),
+         device=ctx.address(ctx.base + f['device_load']), found=f)
 
-FRAME_STEP = {'c3cf52bf2b05d7310884971b50bcccb8': frame_step}
-
-# Builds other than 1.3.0, placed by the functions they patch (checked on v458752, 2026-11-09: the task at main+0x166fff0, nnMain at main+0x8d7c80, the scene update at
-# main+0x857510, the block writer at main+0xfc3c50; the device global main+0x2bb0798 and the block main+0x26a2280 decoded from them)
+# Placed structurally (verified on v458752 / 1.4.1).
 MATCH_FRAME_STEP = {'main': [
-    {'name': '60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters', 'size': 4216,
-     'fingerprints': ['e87daa5f570f160ba7e99afcba49df5990cf4cfcc30695508b88cf376205ada7'], 'stub': matched_frame_step,   # v458752 main+0x166fff0
-     'others': {'nnMain': {'size': 14912, 'fingerprints': ['c88e49226856f8138690a6a65ebfd180026ee2bc8c9d739a79690e8be551067a']},   # main+0x8d7c80
-                'scene update': {'size': 2952, 'fingerprints': ['f1e25dd607f97a1e6636a9efc3b3d8dd1c658e3e5ac861eef6ca171692a881c8']},   # main+0x857510
-                'frame-rate block writer': {'size': 124, 'fingerprints': ['4109c2f920af61b6779eb03a7a6df9c118b1e123a90de9b3aa48d00c41979f4c']}}},   # main+0xfc3c50
+    {'name': '60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters',
+     'anchor': 'KIDS frame task + nnMain device config + scene cutscene counters + frame-rate block writer',
+     'locate': _locate_aoc_frame_step,
+     'others': ('nnMain', 'scene update', 'frame-rate block writer'),
+     'stub': matched_frame_step,
+     'reviewed': [{
+         'task': 0x134, 'steps': 0x2e0, 'device_load': 0xd70,
+         'device_cfg': 0x1e60, 'scene_add': 0x86c, 'scene_sub': 0x890, 'block_store': 0x3c,
+     }]},
 ]}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
-    {'what': '60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters (any build but 1.3.0)', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "the game's own frame code, found by its four functions' fingerprints, the KTGL device global and the frame-rate block read from their code. No KTGL sibling shares "
+    {'what': '60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's own frame code, placed structurally across four functions, with the KTGL device global and frame-rate block decoded from their code. No KTGL sibling shares "
             'it: the KIDS task has no exact match in Three Hopes, Taiko Risshiden V DX, Three Houses, Hyrule Warriors: Definitive Edition or Age of Imprisonment',
-     'checked': 'v458752 main: one function of each fingerprint, the five sites and the decoded addresses read by disassembly; nso_fnmap into those five mains (2026-11-09)'},
-    {'what': '60 fps frame step on 1.3.0 (the same stub at its known addresses)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
-     'why': 'the stub above, placed at 1.3.0\'s addresses: the matched rule would serve it once its functions are fingerprinted',
-     'blocked': "1.3.0's main is on neither drive to fingerprint (v458752 is the update on them)"},
+     'checked': 'v458752 main: structural locator, five stub sites and decoded globals verified; nso_fnmap into those five mains (2026-11-09)'},
 ]

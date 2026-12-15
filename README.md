@@ -26,6 +26,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [FINAL FANTASY VII REBIRTH](dm/games/04008BE0262BC000/README.md) — opening and Sector 0 tested with the Mac development build
 - [FINAL FANTASY VII REMAKE INTERGRADE](dm/games/040093D0233B0000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
+- [HITMAN World of Assassination – Signature Edition](dm/games/04006CC0223D2000/README.md)
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)

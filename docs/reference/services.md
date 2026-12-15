@@ -1883,6 +1883,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `hle_offline.c` answers success with status 0 (idle). The offline host discards reports, so the upload queue is always empty.
 - **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
 
+### Socket allocator result at startup
+
+- **Symptom:** The game traps with `udf #0x8002` immediately after `nn::socket::SetAllocator` in `nnMain`.
+- **Cause:** The host declared the setter `void`, leaving the low word of the allocator pointer in the return register. The SDK returns a `Result`, and the caller treats any nonzero value as a failure.
+- **Fix:** Return `RES_OK` on the host's sessionless socket path. No guest BSD session uses the supplied allocator.
+- **Found on:** [HITMAN World of Assassination](../../dm/games/04006CC0223D2000/README.md), SDK 20.5.1.
+
 ### SDK 21 socket initialization and overloads
 
 - **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (and bsd:s, bsd:a) at the game's first socket call, then the game's own abort: Star Fox's `vsocket.nintendo.cpp:148` logs `socket: 4` and stops. With only the connection cut, the game's HTTP thread aborted a few seconds in: its event loop's `poll` returned -1 with errno 14 (EFAULT), and the loop tolerates only EINTR (`main+0xbe2efc4`).

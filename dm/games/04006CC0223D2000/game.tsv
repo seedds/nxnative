@@ -1,0 +1,36 @@
+# HITMAN World of Assassination – Signature Edition (Switch 2), Glacier, SDK 20.5.1 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	04006CC0223D2000
+program_id	04006CC0223D2000
+
+# ---- App ----
+name	HITMAN World of Assassination
+ipa	HitmanWorldOfAssassination.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.12	main=d844af9a9a5d4f290285774986c37d11	sdk=fe9eb710b634853c5ba65640f77e14b7
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (C / libc), subsdk1 (C / libc)
+modules	main sdk
+romfs_marker	Runtime/chunk0.rpkg
+zip_store	.ndsr:.rpkg:.metallib
+
+# ---- Memory ----
+# Startup reserves 62 GiB at alias +64 MiB. Preserve the 640 MiB outside the alias region.
+mem_reserve	0x1028000000
+mem_alias	0x1000000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Runtime/=runtime
+shader_note	HITMAN World of Assassination shaders
+
+# ---- Graphics ----
+depth_mode	zero

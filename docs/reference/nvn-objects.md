@@ -54,6 +54,13 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 
 ## Builder and state defaults
 
+### Device debug labels
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnDeviceSetDebugLabel` at graphics initialization.
+- **Cause:** The host accepted labels for other NVN objects but lacked the device entry point.
+- **Fix:** Accept the device label like the queue and window labels. NVN debugging tools consume these names, and they have no effect on rendering.
+- **Found on:** [HITMAN World of Assassination](../../dm/games/04006CC0223D2000/README.md).
+
 ### Native NVN defaults
 
 - **Symptom:** a default sampler selects mipmaps unexpectedly; builder reset loses the assigned device or reports different initial state from native NVN.

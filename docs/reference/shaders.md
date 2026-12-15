@@ -4,6 +4,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Glacier material and embedded shaders
+
+- **Symptom:** The split misses the game's material programs even though it finds the loose NDSR pack.
+- **Cause:** Glacier's RPKG v2 archives index each resource in two tables. The second has variable-length reference lists and identifies the materials. Two additional vertex programs in `main` have consecutive control blocks with the code areas in reverse order before them.
+- **Fix:** `rpkg.py` reads the two indexes together and seeks only to MATE resources, decompressing raw LZ4 blocks as needed. The material's 80-byte descriptors locate programs relative to the material body. Each program has a 144-byte header, code and an NVN2 control block. For the embedded pair, `glacier_embedded` verifies the code pointer, control pointer and control length against the arguments to the loader.
+- **Found on:** [HITMAN World of Assassination](../../dm/games/04006CC0223D2000/README.md) 1.0.12.
+
 ### Gx shader packages in GDAT archives
 
 - **Symptom:** `shader … is not in the shader map` and `program has no vertex shader` at boot even though the split found GLSLC outputs in the same archive.

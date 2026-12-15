@@ -48,7 +48,7 @@ HLE_FORCE("_ZN2nn2ro18LookupModuleSymbolEPmmPKc", "look up a definition in the m
 }
 
 HLE_FORCE("_ZN2nn2ro12LookupSymbolEPmPKc", "look up a definition by name in the loaded modules or the host Vulkan driver", Result, h_ro_LookupSymbol, uintptr_t *out, const char *name) {
-    void *p = name ? guest_sym(name) : NULL;
+    void *p = name ? guest_lookup_symbol(name) : NULL;
     // RenderDragon obtains vkGetInstanceProcAddr here. The host replaces the GPU driver module, so expose its registered definitions without creating an import stub.
     if (!p && name && !strncmp(name, "vk", 2) && hle_implements(name)) p = (void *)resolve_import(NULL, name);
     static int n; if (n++ < 40) LOG("ro::LookupSymbol %s → %p", name ? name : "(null)", p);

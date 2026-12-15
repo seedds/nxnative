@@ -522,6 +522,16 @@ static void *force_lookup(const char *name) {
     }
     return NULL;
 }
+// nn::ro::LookupSymbol must give guest callers the same replacement as a named relocation.
+// Require a loaded definition first: games probe for optional SDK exports. Host code uses
+// guest_sym to call the original. force_lookup updates hit counts and can resolve a guest alias.
+void *guest_lookup_symbol(const char *name) {
+    pthread_rwlock_wrlock(&g_modules_mu);
+    void *p = loaded_sym(name);
+    void *forced = p ? force_lookup(name) : NULL;
+    pthread_rwlock_unlock(&g_modules_mu);
+    return forced ? forced : p;
+}
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {
     unsigned unused = 0, disabled = 0; int strict = getenv("DM_FORCE_STRICT") != NULL;

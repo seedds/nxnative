@@ -219,6 +219,7 @@ size_t dm_sdk_swkbd_workbuf_offset(void);   // ShowKeyboardArg.workBuf offset de
 #define DM_SDK_OLD(major) ((major) > 0 && (major) <= 10)   // SDK 10 and older: NVN API 53, the shared-font address points at the TTF itself
 int dm_game_imports(const char *prefix);   // main or an NRO imports a symbol whose name starts with prefix (loader.c)
 void *guest_sym(const char *name);
+void *guest_lookup_symbol(const char *name);   // nn::ro global lookup, including forced replacements
 void *guest_next_sym(const void *caller, const char *name);
 void *guest_module_sym(uintptr_t base, const char *name);
 module_t *module_of(const void *p);

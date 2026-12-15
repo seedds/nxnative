@@ -2285,6 +2285,13 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `loader.c` initializes each writable exported pointer to the shared slot after relocation. `hle_ro.c` recovers the guest caller from the HLE trampoline and queries the host's loaded-module order. A miss returns `0xa16` and leaves the destination untouched.
 - **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. The cartridge build carries the same `rtld`, `subsdk0` and `sdk` builds.
 
+### Forced replacements in global runtime symbol lookup
+
+- **Symptom:** `ro::LookupSymbol` returns the SDK's `err::ShowApplicationError`. Calling it crashes at `sdk+0xffea8` with `x0=0` in `CreateLibraryApplet`'s setup.
+- **Cause:** named relocations honor `HLE_FORCE`, but global runtime lookup returned the raw guest definition. The SDK tried to open the error applet through its own `am::GetSelfController`, which returns null when the host supplies the applet services.
+- **Fix:** for a name defined by a loaded module, `nn::ro::LookupSymbol` now checks the loader's forced replacements under the module lock. An absent optional export stays absent. Host callers of `guest_sym` still get the original definition, and module-specific and caller-relative lookups keep their own scope.
+- **Found on:** [Downwell 1.0.2](../../dm/games/010093D00C726000/README.md#found-on-this-game), Nintendo SDK 5.4.0.
+
 ### The SDK rejects a module that `svcQueryMemory` finds
 
 - **Symptom:** `Failed to get our const data section!` before `nnMain`. The SDK's `GetRequiredBufferSizeForGetAllModuleInfo` finds the game's code mapping but returns zero.

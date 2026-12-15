@@ -253,6 +253,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Oceanhorn: Monster of Uncharted Seas](../../dm/games/01007D7001D0E000/README.md) (`01007D7001D0E000` 1.0.1; originally reported in [PR #2906](https://github.com/seedds/nxnative/pull/2906)): `data.vfs` (172.6 MB, 1,041 indexed entries) yields 362 GLSLC records (172 unique shaders: 57 vertex, 115 pixel) in ~180 ms via `mmap`, matching a full-file zlib scan with zero `[RED]` lines.
 - **Check:** `dm/tools/tests/test_split_vfs2.py` covers mode 0 (raw), mode 1 (bitwise-inverted), and mode 2 (zlib) entries, nested directory paths, nameless (`names_off = 0`) containers via `scan_file` (`mmap`), and fail-loud `[RED]` rejection on truncated headers, oversized counts, out-of-range offsets, corrupt zlib, length mismatches, inflated-size bombs, unsupported modes, and parent cycles; fuzz seed `vfs2` in `dm/tools/fuzz/fuzz_shader_split.py`.
 
+### Remedy RFX effects and RMDP archives
+
+- **Symptom:** the split misses all programs in the `.shaderbin` files and spends minutes scanning a single `.rmdp` file.
+- **Cause:** Remedy's RFX version 9 stores unaligned NVN code immediately before its control section. The loose-file filter discarded these effects before the existing reader could check the records. The data half of a `.bin`/`.rmdp` pair went through repeated full-file searches in memory.
+- **Fix:** recognize the eight-byte `RFX \x09\x00\x00\x00` header alongside VPAK in both scanner stages. Reuse `phyre_shaders` to validate the adjacent code and control sections. Use the [chunked archive scan](#a-large-nxcx-texture-archive-stalls-the-shader-split) for RMDP data with a sibling index, retaining the full scan for other embedded formats.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md).
+
 ### NVN graphics records in VPAK archives
 
 - **Symptom:** the split finds no shaders while `common/shaders/vfp_Switch.*.pak` contain NVN control sections.

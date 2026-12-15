@@ -8,7 +8,7 @@ The chain, each link unique or nothing is gated:
 - the option's name, "SwitchVirtualAddressSpaceSize", "SageVirtualAddressSpaceSize", or "Switch2VirtualAddressSpaceSize" (ASCII), in ro: a main without any has no engine region of this kind;
 - nninitStartup, the defined symbol: a b to the engine's function, or that function itself, whose bounds the FDEs give;
 - in that function, the one bl to the PLT stub of nn::os::AllocateAddressRegion(uintptr_t *, size_t) whose straight-line code (back to the branch before it) sets x0 to the region's
-  base variable (adrp + add, or a mov of one) and stores the size in the word after it, the region's size variable: the last str xS, [xB, #lo + 8] before the call. x1 at the call
+  base variable (adrp + add, or a mov of one) and stores the size in the word after it or in a separate variable guarding the reservation (SHIN MEGAMI TENSEI V). x1 at the call
   is that size (S = 1, or x1 and xS set from one constant), and nothing after the store writes x1. The gate goes on the store, the register S passed in the gate number's upper bits.
 The forms found: a csel of the default and the option's size rounded up to 4 KB, then str x1 (Unreal Engine 4.27 and 5: DRAGON QUEST VII Reimagined, OCTOPATH TRAVELER 0,
 FINAL FANTASY RESONANCE, SHIN MEGAMI TENSEI V: Vengeance); the default stored only when the variable is 0, then rounded up into x1 and stored again (OCTOPATH TRAVELER II, 4.27);
@@ -23,6 +23,21 @@ ALLOCATE = '_ZN2nn2os21AllocateAddressRegionEPmm'
 
 def branch(ins):
     return ins.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') or ins.mnemonic.startswith('b.')
+
+def guarded_size(img, start, a, call, md, last):
+    """A separate size doubles as the reserved flag. The same word must guard the call and receive the default just before it."""
+    if a < start + 8: return False
+    guard = list(md.disasm(img[a - 8:a], a - 8))
+    if len(guard) != 2: return False
+    load, skip = guard
+    if load.mnemonic != 'ldr' or load.writeback or load.operands[1].type != ARM64_OP_MEM: return False
+    size, src = load.operands[0].reg, load.operands[1].mem
+    if not load.reg_name(size).startswith('x') or size == src.base or src.index: return False
+    if skip.mnemonic != 'cbnz' or skip.operands[0].reg != size or skip.operands[1].imm != call + 4: return False
+    store = next(md.disasm(img[call - 4:call], call - 4))
+    dst = store.operands[1].mem
+    return src.base == dst.base and src.disp == dst.disp and load.reg_name(src.base) not in last
+
 
 def size_store(img, call, start, md):
     """(offset of the size store, its register S, the offset of a later instruction that sets x1 to the same constant, or None) for the bl at call, or a reason it is not the engine region's reservation"""
@@ -49,9 +64,15 @@ def size_store(img, call, start, md):
         if v: vals[d] = v
     x0 = vals.get('x0')
     if not x0 or x0[0] != 'lo': return None, 'x0 is no base variable'
-    stores = [s for s in stores if s[2] == x0[1] + 8]
-    if not stores: return None, 'no store of the size beside the base variable'
-    off, s, _, val = stores[-1]
+    adjacent = [s for s in stores if s[2] == x0[1] + 8]
+    if adjacent:
+        off, s, _, val = adjacent[-1]
+    else:
+        no = 'no store of the size beside the base variable or to its reservation flag'
+        if len(stores) != 1: return None, no
+        off, s, _, val = stores[0]
+        if off != call - 4 or not val or val[0] != 'c' or val != vals.get('x1'): return None, no
+        if not guarded_size(img, start, a, call, md, last): return None, no
     if s is None: return None, 'the size stored is xzr'
     x1_at = last.get('x1')
     if x1_at is not None and x1_at > off:

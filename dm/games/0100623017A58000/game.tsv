@@ -31,3 +31,8 @@ sys_resource	0x0
 depth_mode	zero
 shader_groups	/shaders/=shaders
 shader_note	Alan Wake Remastered shaders
+
+# ---- Frame rate ----
+# The game requests interval 2 and advances by elapsed time. See the timing comparison in README.md.
+fps_target	60
+present_interval	display

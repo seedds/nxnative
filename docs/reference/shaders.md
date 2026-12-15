@@ -3838,6 +3838,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Fix:** `gl_shaders.py`'s `promote_legacy()` / `es100()` pass, run when the source has no `#version` line or says `#version 100` (that line is dropped): rename `attribute`→`in`, `varying`→`out` (vertex) / `in` (fragment), declare `out vec4 gm_FragColor;` and rename `gl_FragColor`, rename `sample`→`gm_sample`, and prepend `#version 310 es`. After `glslangValidator -E` strips comments and expands macros (such as GameMaker's `#define LOWPREC lowp`), `strip_legacy_precision()` removes all `precision <p> <t>;` statements (including those beside comments or other statements) and `lowp`/`mediump`/`highp` qualifiers, then sets `precision highp float; precision highp int;`. Texture functions also stay with `fixups()` after `glslangValidator -E` so a macro cannot hide one.
 - **Found on:** [Well Dweller](../../dm/games/0100217023F6C000/README.md) (93 run-time shaders; see its [`gl_capture.tsv`](../../dm/games/0100217023F6C000/gl_capture.tsv)).
 
+### GLSL ES helper names and explicit texture levels
+
+- **Symptom:** a blank screen with `redefinition of built-in function`, `call to 'select' is ambiguous` or `'texture2DLodEXT' : no matching overloaded function found` during GL capture.
+- **Cause:** promoting GLSL ES 1.00 to 3.10 introduces a built-in `transpose` that conflicts with a shader's own helper. Metal also defines `select`. Macro expansion leaves explicit-level texture calls in their ES extension spelling.
+- **Fix:** rename shader-defined helpers and their calls to unused identifiers. Map `texture2DLodEXT` and `textureCubeLodEXT` to `textureLod` after preprocessing so the explicit level survives.
+- **Found on:** [The Case of the Golden Idol](../../dm/games/0100D1C01B5B6000/README.md). Five of the first seven captured stages failed before the fix. Successful vertex compilation let Godot submit the remaining fragment stages.
+
 ### Struct uniforms become member rows
 
 - **Symptom:** `uniform LightEnv { … };` failed with `uniform u_LightEnv: type LightEnv (structs are not implemented)`, so every program that used one was missing from the library.

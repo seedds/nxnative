@@ -3473,6 +3473,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - A GLSL `bool` is a `uint` in the SPIR-V block; `gl_shaders.py` keeps the declared type, as LÖVE's `Shader:send` takes only a boolean for a bool.
 - **Found on:** [Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md) (no `glBindAttribLocation`); [Balatro](../../dm/games/0100CD801CE5E000/README.md): LÖVE binds VertexPosition, VertexTexCoord, VertexColor and ConstantColor to 0–3 with `glBindAttribLocation` before each link, keeps VertexColor and ConstantColor as disabled arrays and sets their values with `glVertexAttrib4f` (the draw colour); it lists uniforms with `glGetActiveUniform` (types as GL enums, arrays as `name[0]`) and reads their initial values back with `glGetUniformfv` / `iv`.
 
+### GL attribute names sharing locations
+
+- **Symptom:** `[RED] more than 16 attribute bindings in a program` during setup. A later active name can lose its requested location.
+- **Cause:** the host used the 16 vertex locations as a limit on names passed to `glBindAttribLocation`. A program can bind multiple names to the same location before linking determines which inputs are active.
+- **Fix:** keep a growable list of names per program across links. Continue to reject indices outside 0–15 and apply changes only on the next link.
+- **Check:** `t_gl_imports` binds 16 inactive names before an active input and checks its location before and after a rebind and relink.
+- **Found on:** [The Case of the Golden Idol](../../dm/games/0100D1C01B5B6000/README.md).
+
 ### GL active-attribute reflection
 
 - **Symptom:** a managed loader gets a null `glGetActiveAttrib` delegate, and calling it to enumerate the first linked program's vertex attributes throws `NullReferenceException`.

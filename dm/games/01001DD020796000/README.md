@@ -18,14 +18,17 @@ On a fresh save, press A at the title screen, B to dismiss the optional Telltale
 
 On 2026-12-15 the development build prepared all 9,930 shader stages with Xcode 27.2. The first run overlapped other games and logged slow Metal residency commits and an audio interruption. After those runs ended, the retest loaded a copy of the opening save and reached the corridor with no runtime `[RED]` lines, crashes or reported audio underruns. Resident memory fell from 4,337 MiB early in the conversation to 3,954 MiB at the corridor. Later exploration, other episodes, Archangel and iOS remain untested.
 
-The [prewarm list](pso_manifest.tsv.gz) combines both runs in first-use order. The host validated 425 render and 25 compute entries against the shader map. A separate Mac tool run read all 450 entries and reported zero pipeline failures. The gameplay measurements predate this list. First-use pipeline work contributed to a 1.70 s frame during Continue and a 0.53 s frame entering the corridor.
+The [prewarm list](pso_manifest.tsv.gz) combines both runs in first-use order. The host validated 425 render and 25 compute entries against the shader map. A separate Mac tool run read all 450 entries and reported zero pipeline failures. Before prewarming, first-use pipeline work contributed to a 1.70 s frame during Continue and a 0.53 s frame entering the corridor. Standing still there averaged 29.90 host FPS over 10 seconds at stock timing.
 
 ## Frame rate
 
-The profile retains the game's timing. `SwitchDeviceProfiles.ini` sets `rhi.SyncInterval=2`, and the game requested two refreshes per frame at 60 Hz. The retest used an Apple M6 with 16 GB of memory, macOS 27.2.1, a 1920 × 1080 game image and a 1280 × 720 window drawable with audio and the Metal HUD enabled. The display supplied no usable presentation timestamps. The rates below use the host's frame intervals (`@frame_ms`) and exclude loading.
+The profile targets 60 fps. `SwitchDeviceProfiles.ini` sets `rhi.SyncInterval=2`, so the game normally requests two refreshes per frame at 60 Hz. The [shared Unreal limiter](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name) finds `t.MaxFPS` and `rhi.SyncInterval` by name. With `fps_target 60` the host changed the game and render threads' copies of `rhi.SyncInterval` from 2 to 1. No build-specific addresses are needed. Set `DM_FPS_TARGET=0` for stock timing.
 
-| Scene | Sample | Host FPS | Frame time p95 |
-|---|---:|---:|---:|
-| Story menu | 15 s | 29.93 | 33.54 ms |
-| XO's Rounds, conversation and choices | 215 s | 29.87 | 34.99 ms |
-| Artemis corridor, standing still | 10 s | 29.90 | 34.19 ms |
+Both runs used copies of the same XO's Rounds save and prewarmed pipelines on an Apple M6 with 16 GB of memory, macOS 27.2.1, a 1920 × 1080 game image and a 1280 × 720 window drawable with audio and the Metal HUD enabled. The display supplied no usable presentation timestamps. Measurements use host frame intervals (`@frame_ms`) and exclude loading.
+
+| Scene | Sample per run | Stock FPS | Default FPS | Frame time p95, stock / default |
+|---|---:|---:|---:|---:|
+| Story menu | 10 s | 29.85 | 59.80 | 33.95 / 16.92 ms |
+| XO's Rounds, conversation with Cox | 84 s | 29.92 | 59.90 | 35.22 / 17.67 ms |
+
+With identical timed inputs, both runs reached the same dialogue choice. Two matching transitions in the draw counts (1,122 and 1,603 draws) were 71.819 s apart at stock timing and 71.834 s apart at the new default. Neither run logged runtime errors or audio underruns. The 60 fps test ended at the choice, before the corridor.

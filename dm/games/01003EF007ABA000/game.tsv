@@ -1,0 +1,25 @@
+# Minecraft: Story Mode - Season Two 1.0.0. Telltale Tool, Nintendo SDK 4.5.0, NVN.
+
+title_id	01003EF007ABA000
+program_id	01003EF007ABA000
+name	Minecraft: Story Mode - Season Two
+ipa	MinecraftStoryModeSeasonTwo.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=4c0a31a26fa2c2eec07ff64c4c68baae	sdk=d95547528dcd684e2813ec83d338a472
+package	v0
+shader_versions	v0
+
+modules	main sdk
+romfs_marker	MC2_nx_Minecraft201_txmesh.ttarch2
+zip_store	.ttarch2:.metallib
+
+# No NPDM system resource. The 3.14 GiB heap fits the standard region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	Minecraft: Story Mode - Season Two shaders

@@ -192,6 +192,12 @@ $(B)/t_exl: t_exl.c memory_profile/game_profile.h ../hle_exl.c ../hle_svc.c ../c
 .PHONY: exl
 exl: $(B)/t_exl
 	$(B)/t_exl
+run: mods
+$(B)/t_mods: t_mods.c memory_profile/game_profile.h ../hle_mods.c ../hle.h ../dm.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Imemory_profile -I.. -o $@ t_mods.c
+.PHONY: mods
+mods: $(B)/t_mods
+	TMPDIR="$(abspath $(B))" $(B)/t_mods
 run: exl
 # Regenerated on every make (FORCE), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
 $(GAME_H): FORCE

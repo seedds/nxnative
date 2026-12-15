@@ -1,4 +1,4 @@
-"""scripts/bug_report.py: only the allow-listed text files go in, the home folder is written as ~, key-like lines are dropped, the size cap holds, a missing log is a note, the exit codes."""
+"""scripts/bug_report.py: only the allow-listed text files go in, the home folder is written as ~, key-like lines are dropped, the size cap holds, a missing log is a note, the run's mods list, the exit codes."""
 import importlib.util
 import os
 import plistlib
@@ -195,6 +195,49 @@ class BugReport(unittest.TestCase):
         report = zipfile.ZipFile(out).read('report.md').decode()
         self.assertIn(f'## nxnative commit\n111122223333 (logged by logs/mac-app/{TID}.prev.log)', report)
         self.assertIn(f'## Shader chain version\n444455556666 (logged by logs/mac-app/{TID}.prev.log)', report)
+
+    def test_mods_of_the_last_host_start(self):
+        log = self.home / f'Library/Logs/nxnative/{TID}.log'
+        log.write_text(f'[dm] build: commit aaaa, shader chain 111111111111, profile {TID}\n[dm] mods: cheat on: Old run\n'
+                       f'[dm] mods: 0 ExeFS patches baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on\n'
+                       f'[dm] build: commit bbbb, shader chain 222222222222, profile {TID}\n'
+                       '[dm] mods: ExeFS patch 60fps.pchtxt baked into main (fnv64 0123456789abcdef)\n'
+                       f'[dm] [RED] mods: RomFS overlay {self.home}/mods/gone/romfs is not a folder: nothing is read from it\n'
+                       '[dm] cheats: unrelated line\n[dm] mods: cheat on: Infinite health\n'
+                       '[dm] mods: 1 ExeFS patch baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on\n[dm] later: no mods here\n')
+        code, out = self.run_main(TID)
+        self.assertEqual(code, 0)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        block = report.split(f'Mods in the run (its "mods:" lines, logged by logs/mac-app/{TID}.log):\n```\n', 1)[1].split('\n```', 1)[0].splitlines()
+        self.assertEqual(block, ['[dm] mods: ExeFS patch 60fps.pchtxt baked into main (fnv64 0123456789abcdef)',
+                                 '[dm] [RED] mods: RomFS overlay ~/mods/gone/romfs is not a folder: nothing is read from it',
+                                 '[dm] mods: cheat on: Infinite health',
+                                 '[dm] mods: 1 ExeFS patch baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on'])
+        self.assertLess(report.index('## Settings and environment overrides'), report.index('Mods in the run'))
+        self.assertLess(report.index('Mods in the run'), report.index('## Logs and files included'))
+        # A host from before the list
+        log.write_text(f'[dm] build: commit cccc, shader chain 333333333333, profile {TID}\n[dm] cheats: off\n')
+        code, out = self.run_main(TID)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn(f'Mods in the run: not recorded by logs/mac-app/{TID}.log (a host from before its "mods:" lines, or a run that ended before them)', report)
+        # No run log at all
+        log.unlink()
+        code, out = self.run_main(TID)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run: no run log collected', report)
+        # An iPhone log's own list, never the Mac log's
+        log.write_text(f'[dm] build: commit dddd, shader chain 444444444444, profile {TID}\n[dm] mods: cheat on: Mac only\n')
+        ios = self.root / 'log.txt'
+        ios.write_text(f'[dm] build: commit eeee, shader chain 555555555555, profile {TID}\n[dm] mods: none (no ExeFS patch baked in, no RomFS or add-on content overlay, no code plugin, no cheat on)\n')
+        code, out = self.run_main(str(self.nsp), '--ios-log', str(ios))
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run (its "mods:" lines, logged by logs/ios/log.txt):\n```\n[dm] mods: none (', report)
+        self.assertNotIn('Mac only', report.split('## Logs and files included')[0])
+        # Missing --ios-log: says no run log collected instead of naming an uncollected log
+        code, out = self.run_main(str(self.nsp), '--ios-log', str(self.root / 'missing.txt'))
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run: no run log collected', report)
+        self.assertNotIn('Mac only', report.split('## Logs and files included')[0])
 
     def test_ios_log_provenance_does_not_use_mac_sources(self):
         (self.home / f'Library/Logs/nxnative/{TID}.log').write_text(f'[dm] build: commit mac111111111, shader chain aaaaaaaaaaaa, profile {TID}\n')

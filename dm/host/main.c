@@ -213,6 +213,7 @@ int main(int argc, char **argv) {
         LOG("host loading already finished early in the background (dm_host_preload_start)");
     } else host_preload(argc, argv);
     { void dm_fps_state_apply(void); dm_fps_state_apply(); }   // frame rate and render scale into the frame step state page (loader.c): the iOS launcher sets them after the loading began
+    dm_mods_report();   // the mods this run starts with (hle_mods.c): after preload joins so iOS launcher setenv calls have finished and environ can be walked safely
     dm_session_events_start();
     front_run(guest_main);
     return 0;

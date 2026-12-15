@@ -102,6 +102,7 @@ WORKFLOW_TESTS: dict[str, tuple[str, ...]] = {
     'docs/env_switches.tsv': (
         'dm/tools/tests/test_env_switches.py',
         'dm/tools/tests/test_launcher_settings.py',
+        'dm/tools/tests/test_player_env.py',
     ),
     'docs/launcher.schema.json': ('dm/tools/tests/test_launcher_settings.py',),
     'pyproject.toml': (

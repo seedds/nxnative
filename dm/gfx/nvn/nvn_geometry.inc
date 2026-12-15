@@ -230,8 +230,6 @@ static int geo_split(NvProg *pr, const p_draw *dw, const p_draw_idx *di, int cou
 }
 
 static void geo_draw_(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
-static int g_geo_split_compute = -1, g_geo_full_colors = -1, g_geo_pack_legacy = -1;
-static int geo_pack_legacy(void) { if (g_geo_pack_legacy < 0) { const char *e = getenv("DM_NVN_GEOMETRY_PACK"); g_geo_pack_legacy = e && !strcmp(e, "legacy"); } return g_geo_pack_legacy; }
 static uint64_t g_geo_pack_small, g_geo_pack_large;
 static uint64_t g_geo_color_omits;
 // Keep CPU primitive maps and unique capture IDs, never vertex results or GPU
@@ -249,9 +247,7 @@ static nvn_hmap g_geo_ix = {.klen = sizeof(geo_ix_key)};
 static geo_ix_ent *g_geo_ix_first, *g_geo_ix_last;
 static size_t g_geo_ix_bytes;
 static uint64_t g_geo_ix_hits, g_geo_ix_misses;
-static int g_geo_ix_on = -1;
 enum { GEO_IX_BYTES = 32 << 20, GEO_IX_ENTRIES = 4096 };
-static int geo_ix_on(void) { if (g_geo_ix_on < 0) { const char *e=getenv("DM_NVN_GEOMETRY_INDEX_CACHE");g_geo_ix_on=!e||strcmp(e,"0"); }return g_geo_ix_on; }
 static void geo_ix_unlink(geo_ix_ent *e) {
     if(e->prev)e->prev->next=e->next;else g_geo_ix_first=e->next;
     if(e->next)e->next->prev=e->prev;else g_geo_ix_last=e->prev;
@@ -261,13 +257,11 @@ static void geo_ix_front(geo_ix_ent *e) {
 }
 static void geo_ix_drop(geo_ix_ent *e) {geo_ix_unlink(e);nvn_hm_del(&g_geo_ix,&e->key);g_geo_ix_bytes-=e->bytes;free(e);}
 static geo_ix_ent *geo_ix_get(const geo_ix_key *key,const void *raw,size_t raw_n) {
-    if(!geo_ix_on())return NULL;
     geo_ix_ent *e=nvn_hm_get(&g_geo_ix,key);
     if(e&&e->raw_n==raw_n&&!memcmp(e->data,raw,raw_n)){geo_ix_unlink(e);geo_ix_front(e);g_geo_ix_hits++;return e;}
     if(e)geo_ix_drop(e);g_geo_ix_misses++;return NULL;
 }
 static void geo_ix_put(const geo_ix_key *key,const void *raw,size_t raw_n,uint32_t lo,uint32_t hi,size_t nu,const void *map,size_t words,const void *unique,size_t n_unique) {
-    if(!geo_ix_on())return;
     size_t bytes=sizeof(geo_ix_ent)+raw_n+(words+n_unique)*4;
     if(bytes>GEO_IX_BYTES)return;
     geo_ix_ent *old=nvn_hm_get(&g_geo_ix,key);if(old)geo_ix_drop(old);
@@ -279,8 +273,7 @@ static void geo_ix_put(const geo_ix_key *key,const void *raw,size_t raw_n,uint32
 }
 static int geo_color_omit_(void);
 static int geo_color_omit(void) {
-    if (g_geo_full_colors < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COLOR"); g_geo_full_colors = e && !strcmp(e, "full"); }
-    if (g_geo_full_colors || !R.has_rt || !R.rt.depth || R.clear_d || R.clear_s) return 0;
+    if (!R.has_rt || !R.rt.depth || R.clear_d || R.clear_s) return 0;
     // The answer of the last call with the same targets (each tex_t with its serial, so another texture at the same address does not match), views, clears and color
     // mask: resolving every attachment's Metal texture a draw was about 15 % of a mesh draw's time in Donkey Kong Bananza
     // A byte key: the target record's bytes as they lie (padding included: unequal padding of an equal record only costs a recompute), then the serials, mask and clears
@@ -1020,13 +1013,6 @@ static void geo_run_note(geo_run_access *u, const geo_access *a) {
 }
 static int g_geo_nrun;
 static uint64_t g_geo_dependency_splits;
-static int g_geo_query_run = -1;
-static int g_geo_cut_on = -1;
-static int geo_cut_on(void) { if(g_geo_cut_on<0){const char *e=getenv("DM_NVN_GEOMETRY_CUT");g_geo_cut_on=!e||atoi(e);}return g_geo_cut_on; }
-static int geo_query_run(void) {
-    if (g_geo_query_run < 0) { const char *e = getenv("DM_NVN_GEOMETRY_QUERY_RUN"); g_geo_query_run = !e || strcmp(e, "0"); }
-    return g_geo_query_run;
-}
 // 1: j is ready; 0: this draw draws nothing; -1: cannot join an open run.
 static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_job *j, int may_wait, uint32_t primitive_base) {
     *j = (geo_job){.pr = pr, .vs = pr ? pr->sh[0] : nil, .gs = pr ? pr->sh[2] : nil,
@@ -1091,7 +1077,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     geo_ix_key ixkey={.address=j->di.ibuf,.count=count,.type=j->di.itype,.prim=prim,.restart=restart,.restart_index=restart?restart_index:0};
     geo_ix_ent *cached=di0?geo_ix_get(&ixkey,(const void *)(uintptr_t)j->di.ibuf,raw_n):NULL;
     uint32_t *order=NULL;const uint8_t *source=(const uint8_t *)(uintptr_t)j->di.ibuf;
-    int keep=di0&&geo_ix_on();
+    int keep=di0!=NULL;
     if(cached){lo=cached->lo;hi=cached->hi;nu=cached->nu;}
     else {
       order=malloc((size_t)count*4+(keep?raw_n:0));
@@ -1370,12 +1356,11 @@ static int geo_run_passes(uint32_t op, const void *a) {
     // Feedback offsets and saved counts change at their original replay point.
     if (op == OP_TF_STATE || op == OP_TF_BIND) return 0;
     if (op == OP_REPORT_COUNTER) {
-        uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
-        if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && !geo_query_run()) return 0;
+        uint64_t ad; memcpy(&ad, (const uint8_t *)a + 8, 8);
         sbw_note(ad, 16, SBW_REPORT); return 1;
     }
     if (op == OP_REPORT_VALUE) { const p_report_value *rv = a; sbw_note(rv->addr, 16, SBW_REPORT); return 1; }
-    if (op == OP_RESET_COUNTER) { uint64_t t; memcpy(&t, a, 8); return t != NVN_COUNTER_TYPE_SAMPLES_PASSED || geo_query_run(); }
+    if (op == OP_RESET_COUNTER) return 1;
     if (op == OP_SIGNAL_EVENT) return 1;
     return state_op(op, a);
 }
@@ -1678,7 +1663,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
     geo_big_reset();   // enc_r_begin ends transform feedback and opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
     // This is already an encoder boundary. Start earlier GPU work before the
     // CPU prepares the next run; retain sub_cut's deferral/fence safety gates.
-    if (geo_cut_on()) sub_cut();
+    sub_cut();
     if (!g_geo_split_depth && geo_draw_gpu(pr, dw0, di0, primitive_base)) return;
     geo_job *j0 = &g_geo_run[0];
     if (geo_prep(pr, dw0, di0, j0, 1, primitive_base) <= 0) return;
@@ -1688,7 +1673,6 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
     }
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    if (g_geo_split_compute < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COMPUTE"); g_geo_split_compute = e && !strcmp(e, "split"); }
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
     geo_capture_one(re, j0);
@@ -1707,12 +1691,11 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         }
         if (!ce) ce = enc_c_begin();
         geo_gs_one(ce, &g_geo_run[i]);
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
     if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
-    int legacy = geo_pack_legacy(), small = 0;
-    for (int i = 0; i < n; i++) if (!legacy && g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
+    int small = 0;
+    for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {
         if (!ce) ce = enc_c_begin();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1720,18 +1703,16 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) {
             enc_c_args(ce, g_geo_run[i].job, 0); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1)); g_geo_pack_small++;
         }
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
     }
     if (packs > small) for (int stage = 0; stage < 3; stage++) {
         if (!ce) ce = enc_c_begin();
         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        enc_c_pso(ce, pack[stage == 1 && legacy ? 4 : stage]);
-        for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && (legacy || g_geo_run[i].groups > 1024)) {
+        enc_c_pso(ce, pack[stage]);
+        for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups > 1024) {
             enc_c_args(ce, g_geo_run[i].job, 0);
-            enc_c_dispatch(ce, stage == 1 ? MTLSizeMake(1, 1, 1) : MTLSizeMake((g_geo_run[i].groups + 63) / 64, 1, 1), MTLSizeMake(stage == 1 ? (legacy ? 1 : 128) : 64, 1, 1));
+            enc_c_dispatch(ce, stage == 1 ? MTLSizeMake(1, 1, 1) : MTLSizeMake((g_geo_run[i].groups + 63) / 64, 1, 1), MTLSizeMake(stage == 1 ? 128 : 64, 1, 1));
             if (!stage) g_geo_pack_large++;
         }
-        if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
     }
     for (int i = 0; i < n; i++) if (g_geo_run[i].lean && !g_geo_run[i].direct_count) {
         if (!ce) ce = enc_c_begin();

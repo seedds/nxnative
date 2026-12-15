@@ -207,8 +207,8 @@ int main(void) { @autoreleasepool {
     bind_vbufs(en, NULL, NULL, NULL); capture(en, out, 0);
     uint64_t resolves = g_vbuf_resolve, sets = g_vbuf_set;
     for (int i = 0; i < 1000; i++) bind_vbufs(en, NULL, NULL, NULL);
-    EXPECT("unchanged streams avoid lookups", g_vbuf_cache ? 0 : 3000, g_vbuf_resolve - resolves);
-    EXPECT("unchanged table avoids writes", g_vbuf_cache ? 0 : 4000, g_vbuf_set - sets);
+    EXPECT("unchanged streams avoid lookups", 0, g_vbuf_resolve - resolves);
+    EXPECT("unchanged table avoids writes", 0, g_vbuf_set - sets);
     capture(en, out, 1);
     // A converted stream changes the real table, even though the guest stream address is unchanged.
     enc_r_vbuf(en, VB_SLOT(0), other); capture(en, out, 2);
@@ -433,10 +433,10 @@ int main(void) { @autoreleasepool {
     native_half3(out, (uint8_t *)mem + 512, (uint8_t *)mem + 576);
     native_byte_streams(out, (uint8_t *)mem + 640, (uint8_t *)mem + 768);
     // CPU-only binding microbenchmark, after GPU validation; reports overhead, not game frame time.
-    for (int mode = 0; mode < 2; mode++) {
-        g_vbuf_cache = mode; bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;
+    {
+        bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;
         for (int i = 0; i < 200000; i++) bind_vbufs(nil, NULL, NULL, NULL);
-        printf("bindings cache=%d: %.2f ns/draw, lookups=%llu writes=%llu\n", mode, (bp_now() - start) / 200000.0,
+        printf("bindings cached: %.2f ns/draw, lookups=%llu writes=%llu\n", (bp_now() - start) / 200000.0,
             (unsigned long long)(g_vbuf_resolve - r), (unsigned long long)(g_vbuf_set - w));
     }
     mtl_pool_del(mem); mtl_drain(); old = nil; free(mem);

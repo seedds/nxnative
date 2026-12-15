@@ -115,10 +115,8 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // into G still held and slept again on it (Breath of the Wild's main thread on the Mac: _pthread_mutex_firstfit_lock_slow under its cond_wait, 5-7% of its busy time).
 // wake() queues the thread on its waker's short list (t_wdef; past WDEF it signals at once), g_unlock signals the list after the unlock, and g_cond_wait, which can only let
 // G go inside the wait, first lets it go and returns as a spurious wakeup. thr_free waits out a signal still in flight to the thread it frees (sig_pend).
-// DM_WAKE_UNLOCKED=0 signals under G, as before
 enum { WDEF = 8 };
 static __thread struct thr *t_wdef[WDEF]; static __thread int t_nwdef;
-static int g_wake_unlocked = 1;
 static inline void wake_signal(struct thr *t) { pthread_cond_signal(&t->cv); atomic_fetch_sub_explicit(&t->sig_pend, 1, memory_order_release); }
 static inline void g_lock(void) {
     pthread_mutex_lock(&G);
@@ -342,7 +340,7 @@ static void note_runnable(thr_t *t) {
 }
 // Holding G: signal t's condition once this hold of G ends (g_unlock / g_cond_wait), or now when the list is full
 static void wake_queue(thr_t *t) {
-    if (g_wake_unlocked && t_nwdef < WDEF) { atomic_fetch_add_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[t_nwdef++] = t; }
+    if (t_nwdef < WDEF) { atomic_fetch_add_explicit(&t->sig_pend, 1, memory_order_relaxed); t_wdef[t_nwdef++] = t; }
     else pthread_cond_signal(&t->cv);
 }
 static void wake(thr_t *t, int64_t res) {
@@ -645,7 +643,6 @@ uint32_t svc_thread_main_init(void) {
     qos_map_init();
     yield_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
-    { const char *e = getenv("DM_WAKE_UNLOCKED"); if (e) g_wake_unlocked = atoi(e) != 0; }
     pause_install();
     hitch_init();
     thr_t *t = calloc(1, sizeof *t);

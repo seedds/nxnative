@@ -2,10 +2,8 @@
 // Approach: on a guest thread (e.g. before guest_main enters nnMain) call the SDK's nn::os::CreateThread / StartThread directly, with a host function as the entry --
 // the thread is created by the SDK, so ThreadType, thread handle and TLS slots are all in place, and the game's malloc / nn::os locks work as usual (the lock tag word holds this thread's guest handle).
 // Constraints: must be called on a guest thread (SDK thread creation goes through the SVC gate); not exposed to the game.
-// Self-test DM_GUEST_SPAWN_TEST=1: before guest_main enters nnMain, start one thread that does "SDK malloc/free + lock an nn::os mutex and check that the owner is itself", and report the result after WaitThread finishes.
 #include "hle.h"
 #include <stdatomic.h>
-#include <unistd.h>
 typedef int (*create_fn)(void *tt, void (*fn)(void *), void *arg, void *stack, size_t size, int prio);
 typedef void (*tt_fn)(void *tt);
 static void *need(const char *n) { void *p = guest_sym(n); if (!p) die("host guest thread: missing symbol %s", n); return p; }
@@ -54,28 +52,4 @@ void dm_guest_thread_join(void *tt) {
     ((tt_fn)need("_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"))(tt);
     ((void (*)(void *))need("free"))(t->stack_alloc);
     free(t);
-}
-
-static struct { int malloc_ok, lock_owned, handle; } g_st;
-static void selftest_body(void *arg) {
-    (void)arg;
-    void *(*gmalloc)(size_t) = need("malloc"); void (*gfree)(void *) = need("free");
-    void *p = gmalloc(4096); if (p) { memset(p, 0x5a, 4096); gfree(p); g_st.malloc_ok = 1; }
-    uint8_t mtx[0x40] __attribute__((aligned(16))) = {0};           // nn::os::MutexType (0x20 bytes, with headroom)
-    ((void (*)(void *, int, int))need("_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi"))(mtx, 0, 0);
-    ((void (*)(void *))need("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE"))(mtx);
-    g_st.lock_owned = ((int (*)(const void *))need("_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE"))(mtx) & 1;
-    ((void (*)(void *))need("_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE"))(mtx);
-    uint32_t thr_cur_handle(void); g_st.handle = (int)thr_cur_handle();
-}
-static void park_body(void *arg) { (void)arg; for (;;) sleep(3600); }   // resident (=2): simulates the pre-decode thread staying alive for the whole run, occupying the handle
-void dm_guest_spawn_selftest(void) {
-    const char *e = getenv("DM_GUEST_SPAWN_TEST"); if (!e) return;
-    if (atoi(e) == 2) { dm_guest_thread_spawn(park_body, NULL, 16, 16 << 10); LOG("host guest thread self-check: start a resident thread (later game thread handles shift up by one)"); }
-    void *tt = dm_guest_thread_spawn(selftest_body, NULL, 16, 64 << 10);
-    dm_guest_thread_join(tt);
-    uint32_t thr_cur_handle(void); int mine = (int)thr_cur_handle();
-    int ok = g_st.malloc_ok && g_st.lock_owned && g_st.handle && g_st.handle != mine;
-    LOG("%shost guest thread self-check: SDK malloc/free %s; mutex owner is this thread %s; thread handle %#x (main thread %#x)", ok ? "" : "[RED] ",
-        g_st.malloc_ok ? "ok" : "broken", g_st.lock_owned ? "yes" : "no", g_st.handle, mine);
 }

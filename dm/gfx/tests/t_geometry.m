@@ -106,7 +106,6 @@ static void cpu_read_proofs(void) {
     pend_reset();memset(g_gwx,0,sizeof g_gwx);state_reset();
 }
 static void index_cache_contract(void) {
-    if(!geo_ix_on())return;
     uint32_t raw[]={10,11,12},map[]={0,1,2},ids[]={10,11,12};
     geo_ix_key key={.address=(uint64_t)raw,.count=3,.type=2,.prim=4};
     geo_ix_put(&key,raw,sizeof raw,10,12,3,map,3,ids,3);
@@ -581,12 +580,10 @@ static void replay_local(int mode) {
     if(mode==8) { mtl_sub_begin();mtl_sub_copy((uint64_t)(commands+32768),(uint64_t)(commands+8192),8);mtl_sub_commit(); }
     uint64_t waits=g_mdi_waits,omits=g_geo_color_omits,passes=g_stat_pass;
     uint64_t small_before=g_geo_pack_small,large_before=g_geo_pack_large;
-    int full=g_geo_full_colors;if(mode>=11)g_geo_full_colors=mode==13;
     mtl_sub_begin();mtl_exec(commands);
-    if(mode==0||mode==6){int use_small=mode==0&&!geo_pack_legacy();EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
+    if(mode==0||mode==6){int use_small=mode==0;EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
     if(mode>=11)EXPECT("only bounded masked geometry omits color",mode>=16?2:mode==11||mode==12?1:0,g_geo_color_omits-omits);
-    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { int split=mode==17&&!geo_query_run();EXPECT("geometry run batches consecutive draws",split?1:2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",split?4:3,g_stat_pass-passes); } }
-    g_geo_full_colors=full;
+    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",3,g_stat_pass-passes); } }
     if((mode>=1&&mode<=3)||mode>=9) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); EXPECT("static index reads avoid GPU drain",policy&&!strcmp(policy,"always")?(mode>=16?2:1):0,g_mdi_waits-waits); }
     if(mode==7) EXPECT("GPU-copied indices retain drain",1,g_mdi_waits-waits);
     id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(b);
@@ -613,7 +610,7 @@ static void replay_local(int mode) {
         [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];finish();
         int count=0;uint8_t *p=b.contents;for(int i=0;i<1024;i++)count+=p[i*4]>200;
         EXPECT("warm/edit/GPU-copy geometry pixel oracle",step==1?144:216,count);
-        if(geo_ix_on()){EXPECT("only unchanged source reuses cached preparation",step==0?1:0,g_geo_ix_hits-hits);EXPECT("edits rebuild prepared indices",step==0?0:1,g_geo_ix_misses-misses);}
+        EXPECT("only unchanged source reuses cached preparation",step==0?1:0,g_geo_ix_hits-hits);EXPECT("edits rebuild prepared indices",step==0?0:1,g_geo_ix_misses-misses);
         const char *policy=getenv("DM_NVN_GEOMETRY_WAIT");EXPECT("GPU source write still drains before cache validation",step==2|| (policy&&!strcmp(policy,"always"))?1:0,g_mdi_waits-waits0);
     }
     res_remove(b);if(db)res_remove(db);
@@ -688,7 +685,7 @@ static void translated(const char *directory) {
 int main(int argc,char **argv) {@autoreleasepool {
 
     setvbuf(stdout,NULL,_IONBF,0);assembly();capture_indices();index_cache_contract();mtl_init();storage_buffers();cpu_read_proofs();pack_test();fast_pack_test();
-    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=0;mode<18;mode++)replay(mode);for(int mode=0;mode<18;mode++)replay_local(mode);
+    scan_edges();pack_dependency_test(3);pack_dependency_test(257);pack_dependency_test(129032);for(int mode=0;mode<18;mode++)replay(mode);for(int mode=0;mode<18;mode++)if(mode!=13)replay_local(mode);
     if(argc>2&&!strcmp(argv[1],"--passthrough-layouts")) {
         NSData *data=[NSData dataWithContentsOfFile:@(argv[2])];NSArray *layouts=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
         passthrough_bounds(layouts);

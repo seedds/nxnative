@@ -143,49 +143,6 @@ static double guest_file_dirty(char *vec, size_t pg) {
     pthread_mutex_unlock(&g_gf_bss_mu);
     return (double)all * pg;
 }
-// DM_GUEST_FILE_SCAN=1 (a diagnostic): every 30 s, the dirty pages by region and how many of them read all 0 (read with pread from the files, so a PROT_NONE page needs no access): a zero page
-// written by the game or the host takes a block for nothing
-static void guest_file_scan(const char *vec, size_t pg) {
-    const double M = 1048576.0; enum { R_HEAP, R_ALIAS, R_STACK, R_BSS, R_OTHER, NR }; static const char *nm[NR] = {"heap", "alias", "stack", "bss", "other"};
-    double dirty[NR] = {0}, zero[NR] = {0}; uint64_t *buf = malloc(pg); struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (!buf) return;
-    if (g_gf_n && vec) {
-        for (size_t i = 0, np = g_reserve / pg; i < np; i++) {
-            if (!(vec[i] & MINCORE_MODIFIED)) continue;
-            uint8_t *a = g_as + i * pg; size_t off = i * pg, k = off / g_gf_chunk;
-            int r = a >= g_heap && a < g_heap + g_heap_cap ? R_HEAP : a >= g_alias && a < g_alias + g_alias_cap ? R_ALIAS : a >= g_stack && a < g_stack + g_stack_cap ? R_STACK : R_OTHER;
-            dirty[r] += pg;
-            if (pread(g_gf_tab[k], buf, pg, (off_t)(off - k * g_gf_chunk)) != (ssize_t)pg) continue;
-            uint64_t any = 0; for (size_t j = 0; j < pg / 8 && !any; j++) any = buf[j];
-            if (!any) zero[r] += pg;
-        }
-    }
-    pthread_mutex_lock(&g_gf_bss_mu);
-    int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
-    for (int b = 0; b < nb; b++) {
-        char bvec[4096];
-        for (size_t off = 0; off < g_gf_bss[b].size; ) {
-            size_t pages = (g_gf_bss[b].size - off) / pg;
-            if (pages > sizeof bvec) pages = sizeof bvec;
-            if (mincore(g_gf_bss[b].base + off, pages * pg, bvec)) break;
-            for (size_t i = 0; i < pages; i++) {
-                if (!(bvec[i] & MINCORE_MODIFIED)) continue;
-                size_t poff = off + i * pg, k = poff / g_gf_bss[b].chunk;
-                dirty[R_BSS] += pg;
-                if (pread(g_gf_bss[b].fds[k], buf, pg, (off_t)(poff - k * g_gf_bss[b].chunk)) != (ssize_t)pg) continue;
-                uint64_t any = 0; for (size_t j = 0; j < pg / 8 && !any; j++) any = buf[j];
-                if (!any) zero[R_BSS] += pg;
-            }
-            off += pages * pg;
-        }
-    }
-    pthread_mutex_unlock(&g_gf_bss_mu);
-    free(buf); clock_gettime(CLOCK_MONOTONIC, &t1);
-    char line[256]; int at = 0;
-    for (int r = 0; r < NR; r++) at += snprintf(line + at, sizeof line - at, "%s%s %.0f (%.0f)", r ? ", " : "", nm[r], dirty[r] / M, zero[r] / M);
-    LOG("[mem] guest file scan: dirty MB (of them all 0): %s; %.0f ms", line, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
-}
-
 static void guest_file_sweep(void);
 // The free space on the files' disk with what the system can purge on demand (caches, offloadable data): NSURLVolumeAvailableCapacityForImportantUsageKey, through CFURL, the figure an app is
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
@@ -210,7 +167,7 @@ static double guest_file_free_important(void) {
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
-    const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
+    int purge_told = 0;
     double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
@@ -245,7 +202,6 @@ static void *guest_file_thread(void *arg) {
         }
         if (sec % 10) continue;
         if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-        if (scan && dirty >= 0 && sec % 30 == 0) guest_file_scan(vec, pg);
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         pthread_mutex_lock(&g_gf_bss_mu);
         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);

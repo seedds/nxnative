@@ -440,7 +440,7 @@ static void append_op(uint8_t *buf, size_t *used, unsigned op, const void *paylo
 
 static void test_nil_prediction_falls_back_then_predicts(void) {
     reset_queue(); reset_pso_cache(); state_reset();
-    unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
+    unsetenv("DM_NVN_HILITE"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
     GateDevice *dev = [[GateDevice alloc] initBlockingThrough:1 nilCall:1]; g_dev = (id<MTLDevice>)(id)dev;
     NvShader *vs1 = fixture_shader("pending-vs1", MTLFunctionTypeVertex), *fs1 = fixture_shader("pending-fs1", MTLFunctionTypeFragment);
     NvShader *vs2 = fixture_shader("pending-vs2", MTLFunctionTypeVertex), *fs2 = fixture_shader("pending-fs2", MTLFunctionTypeFragment);

@@ -160,7 +160,7 @@ static void dependency(int mode) {
         EXPECT("next capture sees earlier GS write",2,*(uint32_t*)(cmd+32768));
         EXPECT("first draw covers original position",1,px[(14*32+5)*4]>200);EXPECT("dependent draw covers updated position",1,px[(14*32+18)*4]>200);
         EXPECT("dependent geometry does not join earlier run",1,g_geo_nrun);
-        EXPECT("geometry boundary submits early only when enabled",cut_draws()==1&&geo_cut_on(),g_cuts>cuts);
+        EXPECT("geometry boundary submits early only when enabled",cut_draws()==1,g_cuts>cuts);
     }
     mtl_tex_release(&target);mtl_pool_del(cmd);mtl_drain();free(cmd);
 }

@@ -36,7 +36,7 @@ class JobSelection(unittest.TestCase):
 
         env_plan = check_ci.select_tool_tests(['docs/env_switches.tsv'])
         self.assertEqual(env_plan.mode, 'focused')
-        self.assertEqual(env_plan.files, ['dm/tools/tests/test_env_switches.py', 'dm/tools/tests/test_launcher_settings.py'])
+        self.assertEqual(env_plan.files, ['dm/tools/tests/test_env_switches.py', 'dm/tools/tests/test_launcher_settings.py', 'dm/tools/tests/test_player_env.py'])
 
         schema_plan = check_ci.select_tool_tests(['docs/launcher.schema.json'])
         self.assertEqual(schema_plan.files, ['dm/tools/tests/test_launcher_settings.py'])

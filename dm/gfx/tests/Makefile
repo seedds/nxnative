@@ -608,7 +608,6 @@ t_vbuf: $(OBJ_DIR)/t/t_vbuf.m.o $(MTL_T_OBJ)
 .PHONY: check_t_vbuf
 check_t_vbuf: t_vbuf
 	MTL_DEBUG_LAYER=1 ./t_vbuf
-	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
 t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -709,7 +708,6 @@ t_geometry_hazards: $(OBJ_DIR)/t/t_geometry_hazards.m.o $(MTL_T_OBJ)
 check_t_geometry_hazards: t_geometry_hazards
 	DM_NVN_CUT=1 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
 	DM_NVN_CUT=0 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
-	DM_NVN_CUT=1 DM_NVN_GEOMETRY_CUT=0 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
 $(OBJ_DIR)/t/t_geometry_feedback.m.o: t_geometry.m
 t_geometry_feedback: $(OBJ_DIR)/t/t_geometry_feedback.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1044,7 +1042,6 @@ check_t_upscaler_mfx: t_upscaler_mfx
 	DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
 # NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
 $(OBJ_DIR)/t/t_dlss_mfx.m.o: t_mfx_passes.h
@@ -1244,7 +1241,6 @@ t_vis_need: $(OBJ_DIR)/t/t_vis_need.m.o $(MTL_T_NOHLE_OBJ)
 .PHONY: check_t_vis_need
 check_t_vis_need: t_vis_need
 	MTL_DEBUG_LAYER=1 ./$<
-	MTL_DEBUG_LAYER=1 DM_NVN_VIS_NEED=0 ./$<
 
 t_render_counter_overlap: $(OBJ_DIR)/t/t_render_counter_overlap.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

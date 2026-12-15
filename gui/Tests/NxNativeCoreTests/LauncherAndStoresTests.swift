@@ -35,21 +35,23 @@ final class LauncherAndStoresTests: XCTestCase {
               "env": "DM_RUMBLE",
               "kind": "toggle",
               "section": "Controls",
-              "label": "Rumble",
+              "label": "Game rumble",
               "note": "",
-              "default": "on",
-              "on": "on",
-              "off": "off"
+              "default": "1",
+              "on": "1",
+              "off": "0"
             },
             {
-              "env": "DM_RUMBLE_STRENGTH",
-              "kind": "choice",
+              "env": "DM_RUMBLE_GAIN",
+              "kind": "range",
               "section": "Controls",
               "label": "Rumble strength",
               "note": "",
-              "default": "100",
-              "options": [["50", "50%"], ["100", "100%"]],
-              "needs": "DM_RUMBLE=on"
+              "default": "1.0",
+              "min": 0,
+              "max": 16,
+              "step": 0.5,
+              "needs": "DM_RUMBLE=1"
             }
           ]
         }
@@ -68,10 +70,10 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(scale.formattedRangeLabel(for: 0.75, handheld: false), "1200 × 675 (75%)")
         XCTAssertEqual(scale.formattedRangeLabel(for: 0.5, handheld: true), "640 × 360 (50%)")
 
-        let rumbleStrength = file.settings[3]
-        XCTAssertTrue(rumbleStrength.isVisible(given: ["DM_RUMBLE": "on"]))
-        XCTAssertFalse(rumbleStrength.isVisible(given: ["DM_RUMBLE": "off"]))
-        XCTAssertTrue(rumbleStrength.isVisible(given: [:]))
+        let rumbleGain = file.settings[3]
+        XCTAssertTrue(rumbleGain.isVisible(given: ["DM_RUMBLE": "1"]))
+        XCTAssertFalse(rumbleGain.isVisible(given: ["DM_RUMBLE": "0"]))
+        XCTAssertTrue(rumbleGain.isVisible(given: [:]))
     }
 
     func testPreferencesStoreRoundTripAndDefaultRemoval() {

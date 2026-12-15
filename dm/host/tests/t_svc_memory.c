@@ -770,7 +770,6 @@ static void file_bss(void) {
     memset(bss + bss_len - pg, 0xa5, pg);
     double d1 = guest_file_dirty(NULL, pg);
     assert(d1 >= d0 + 2.0 * pg);
-    guest_file_scan(NULL, pg);
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {

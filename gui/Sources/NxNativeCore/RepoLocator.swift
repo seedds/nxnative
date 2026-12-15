@@ -371,7 +371,7 @@ public enum RepoLocator {
             }
         }
 
-        for envKey in ["PROD_KEYS", "DM_KEYS"] {
+        for envKey in ["PROD_KEYS"] {
             if let envPath = ProcessInfo.processInfo.environment[envKey], validKeyFile(envPath) {
                 return URL(fileURLWithPath: envPath).standardizedFileURL.path
             }

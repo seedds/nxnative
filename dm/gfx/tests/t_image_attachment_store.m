@@ -20,13 +20,12 @@ static void seed(void) {
         enc_r_end(enc_r_begin(p));
     }
 }
-static void run(int mode, int store_all) {
+static void run(int mode) {
     int raster=mode==1 || mode==4 || mode==6;
     // Metal 4 encoders do not own pipeline lifetimes. Keep the boundary fixture's uncached pipeline alive through deferred replay and GPU completion.
     __attribute__((objc_precise_lifetime)) id<MTLRenderPipelineState> boundary_pipeline=nil;
     static unsigned frame;
     state_reset(); memset(&R,0,sizeof R); mtl_set_frame(++frame); mtl_sub_begin(); seed();
-    g_udc=!store_all;
     S.img[1][0]=701;
     struct { op_hdr rh; p_set_rt rt; op_hdr ph; p_bind_program pr; op_hdr dh; p_draw d; op_hdr end; } code={0};
     code.rh=(op_hdr){OP_SET_RT,sizeof(op_hdr)+sizeof(p_set_rt)}; code.rt.n=1; code.rt.color[0]=&color;
@@ -72,7 +71,7 @@ static void run(int mode, int store_all) {
         int good=1;
         for(unsigned y=0;y<8;y++) for(unsigned x=0;x<8;x++)
             good&=!memcmp((const uint8_t *)pixels.contents+1024*layer+128*y+4*x,want,4);
-        char label[160]; snprintf(label,sizeof label,"%s layer %u survives pass end (unwritten-store optimization %s)",mode==8?"separate clear and image":mode==7?"DontCare load and image":mode==4?"earlier raster and later image":mode==5?"zero-mask image":mode==6?"unknown reflection and image":mode==2?"load clear and image":mode==3?"explicit clear and image":raster?"raster and image":"image-only",layer,store_all?"off":"on");
+        char label[160]; snprintf(label,sizeof label,"%s layer %u survives pass end",mode==8?"separate clear and image":mode==7?"DontCare load and image":mode==4?"earlier raster and later image":mode==5?"zero-mask image":mode==6?"unknown reflection and image":mode==2?"load clear and image":mode==3?"explicit clear and image":raster?"raster and image":"image-only",layer);
         CHECK(good,label);
         printf("%s: first pixel %u,%u,%u,%u\n",label,((uint8_t *)pixels.contents)[1024*layer],((uint8_t *)pixels.contents)[1024*layer+1],((uint8_t *)pixels.contents)[1024*layer+2],((uint8_t *)pixels.contents)[1024*layer+3]);
     }
@@ -118,6 +117,6 @@ int main(void) { @autoreleasepool {
         serial_put(programs[mode].serial,pr);
     }
     mapping_checks(prog_get(&programs[0]));
-    for(int mode=0;mode<9;mode++) for(int off=0;off<2;off++) run(mode,off);
+    for(int mode=0;mode<9;mode++) run(mode);
     printf("IMAGE_ATTACHMENT_STORE %d checks, %d failed\n",checks,failed); return failed!=0;
 } }

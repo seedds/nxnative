@@ -3,6 +3,7 @@
 // and master codes unless safe mode holds them, at most 32 lines, none when the master switch is off), and the closing count or "none".
 #define DM_LOG_IMPL
 #include "../hle_mods.c"
+#include <ftw.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -15,6 +16,8 @@ void dm_log(const char *fmt, ...) {
     va_end(ap);
     strlcat(g_log, "\n", sizeof g_log);
 }
+
+static int rm_tree_entry(const char *p, const struct stat *st, int type, struct FTW *w) { (void)st; (void)type; (void)w; return remove(p); }
 
 static module_t test_mods[4];
 module_t *g_mod = test_mods;
@@ -137,8 +140,7 @@ int main(void) {
     CHECK(count("mods: cheat on: ") == 32 && has("cheat on: c31\n") && !has("cheat on: c32\n"), "many cheats: the first 32 listed");
     CHECK(has("[dm] mods: 8 more cheats on\n") && has(", 40 cheats on\n"), "many cheats: the rest counted");
 
-    snprintf(p, sizeof p, "rm -rf '%s'", g_dir);
-    if (system(p)) fprintf(stderr, "cleanup of %s failed\n", g_dir);
+    if (nftw(g_dir, rm_tree_entry, 16, FTW_DEPTH | FTW_PHYS)) fprintf(stderr, "cleanup of %s failed\n", g_dir);
     printf("t_mods: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

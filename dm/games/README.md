@@ -107,7 +107,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Batman: Arkham Asylum](0100E870163CA000/README.md) | `0100E870163CA000` | 1.0.1 (provisional Mac profile) | 14.3.0 | Unreal Engine 3 (Rocksteady), FMOD, Scaleform, Bink | NVN | <!-- frame-rate-note --> [60 fps mode](0100E870163CA000/README.md#frame-rate) |
 | [Batman: Arkham City](01003F00163CE000/README.md) | `01003F00163CE000` | 1.0.2 | 14.3.0 | Unreal Engine 3 (Rocksteady), Wwise, CRI Sofdec | NVN | [60 fps target](01003F00163CE000/README.md#frame-rate) |
 | [Batman: Arkham Knight](0100ACD0163D0000/README.md) | `0100ACD0163D0000` | 1.0.5 | 14.3.0 | Unreal Engine 3 (Rocksteady), Wwise | NVN | [60 fps target](0100ACD0163D0000/README.md#frame-rate) |
-| [Batman: The Enemy Within](0100E6300AA3A000/README.md) | `0100E6300AA3A000` | 1.0.3 (Mac opening verified) | 8.2.1 | Telltale Tool, FMOD | NVN | — |
+| [Batman: The Enemy Within](0100E6300AA3A000/README.md) | `0100E6300AA3A000` | 1.0.3 (Mac opening verified) | 8.2.1 | Telltale Tool, FMOD | NVN | [60 fps target](0100E6300AA3A000/README.md#frame-rate) |
 | [Batman: The Telltale Series](0100011005D92000/README.md) | `0100011005D92000` | 1.0.4 (Mac opening verified) | 8.2.1 | Telltale Tool, FMOD | NVN | [60 fps target](0100011005D92000/README.md#frame-rate) |
 | [Bayonetta](010076F0049A2000/README.md) | `010076F0049A2000` | 1.1 | 3.6.0 | PlatinumGames' engine (Wii U form) | NVN | — |
 | [Bayonetta 2](01007960049A0000/README.md) | `01007960049A0000` | 1.2 | 3.6.0 | PlatinumGames' engine (Wii U form) | NVN | — |

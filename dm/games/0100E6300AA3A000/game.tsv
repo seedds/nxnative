@@ -24,3 +24,8 @@ sys_resource	0x0
 
 shader_groups	/=romfs
 shader_note	Batman: The Enemy Within shaders
+
+# The game requests interval 2 but advances the story by elapsed time.
+# Use one tick at 60 fps and two when the player selects 30.
+present_interval	display
+fps_target	60

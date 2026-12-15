@@ -10,13 +10,25 @@ The [Telltale effect pack reader](../../../docs/reference/shaders.md#telltale-ef
 
 ## Frame rate
 
-The game requests two 60 Hz ticks per frame at 1280 × 720. The first run rendered 30.0 fps in the main menu and 30.0 fps at the casino table (300 frames in each 10-second sample). From the Bat-Tech selection through the casino, including loading, it averaged 29.6 fps over 210 seconds (6,214 frames, median 33.34 ms). These are host frame counts from `DM_NVN_TSV`. [Drawable timestamps](../../../docs/reference/frame-rate.md#a-virtual-display-reports-every-drawable-without-a-presentation-time) were unavailable throughout the run.
+**60 fps by default.** Choose 30 in **Frame rate** or set `DM_FPS_TARGET=30` in the development host. The game requests two 60 Hz ticks per frame at 1280 × 720. Its [present interval is the only limit](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode), so `present_interval display` and `fps_target 60` let the host use one tick at 60 and two at 30. This choice belongs to the game profile. Neither the SDK version nor the Telltale archive format establishes how a game advances time. No addresses or build-specific patches are required.
 
-The bundled prewarm list contains the 264 distinct render pipelines recorded through the casino. A second run with a fresh save and empty pipeline archive prepared all 264 from 236 shaders in 1.42 seconds. The first frame moved from 1.29 to 4.20 seconds. The main menu's first heavy frame fell from 987 to 55 ms and Episode 1's from 1,246 to 181 ms (the same 455 texture uploads). The second run covered the start of the episode and averaged 29.9 fps over 15 seconds after loading.
+On the M6, the interactive casino table rendered 600 frames in 10 seconds at 60 fps, up from 300 at 30 fps. Median frame time fell from 33.37 to 16.66 ms. The 60 fps run rendered 10,800 frames over three minutes after loading (16.96 ms at p95). From the Bat-Tech choice through the casino, including loading, the 210-second runs averaged 59.8 and 29.6 fps respectively. The original 30 fps run had no prewarm list.
+
+These are host frame counts from `DM_NVN_TSV`. The long 60 fps run used `DM_PRESENT_INTERVAL=display DM_FPS_TARGET=60` before adding the equivalent profile keys. macOS reported the window [covered](../../../docs/reference/frame-rate.md#a-covered-windows-presents-follow-the-hosts-clock) during the casino sample, so the host paced frames by its clock. [Drawable timestamps](../../../docs/reference/frame-rate.md#a-virtual-display-reports-every-drawable-without-a-presentation-time) were unavailable.
+
+The story progressed at the same speed. From the first 76-draw frame of the recap, the cut to the surveillance monitors came at 78.00 seconds at 60 fps and 78.21 seconds at 30. The transition to the interactive casino view (156 to 587 draws) came at 172.15 and 172.56 seconds respectively.
+
+For a repeatable comparison, start with a fresh save and the same prewarmed archive. Use `DM_KEYS=14:A,32:A,36:A,41:A,46:A,53:A` and compare seconds 70–100 in `DM_NVN_TSV`. This gave 1,800 frames with the 60 fps settings and 899 with the player's 30 fps cap. After aligning the audio at the start of the episode, four later samples of the volume envelope matched within 30 ms over 40 seconds.
+
+Two retests used the rebuilt profile without frame-rate overrides. At seconds 70–90, the first averaged 54.7 fps as the window became visible again and the display link stalled (1,011 ms waiting for a drawable, 1.9 ms on the GPU). With screenshots off and the window still covered, the same interval averaged 59.9 fps.
+
+## Pipeline prewarm
+
+The bundled prewarm list contains the 264 distinct render pipelines recorded through the casino. At the original 30 fps, a second run with a fresh save and empty pipeline archive prepared all 264 from 236 shaders in 1.42 seconds. The first frame moved from 1.29 to 4.20 seconds. The main menu's first heavy frame fell from 987 to 55 ms and Episode 1's from 1,246 to 181 ms (the same 455 texture uploads). The second run covered the start of the episode and averaged 29.9 fps over 15 seconds after loading.
 
 ## Diagnostics and limits
 
-- Both boots logged `[RED] color clear target 1 invalid`. The first three frames each issued four color clears with only one color target bound. The pass trace shows slot 0 cleared and the host ignores the unbound slot. No visible defect appeared.
-- Audio started before pipeline preparation. The first ten seconds logged 115 ms of silence from underruns without the list and 2,678 ms with it. Subsequent audio reports in both runs showed zero underruns.
-- The longer run logged two [slow Metal residency commits](../../../docs/reference/memory.md#upload-retirement-can-block-metal-4-feedback) of 183 and 115 ms during scene changes. Both completed and play continued.
+- Both rates logged `[RED] color clear target 1 invalid`. The first three frames each issued four color clears with only one color target bound. The pass trace shows slot 0 cleared and the host ignores the unbound slot. No visible defect appeared.
+- Audio started before pipeline preparation. In the original 30 fps tests, the first ten seconds logged 115 ms of silence from underruns without the list and 2,678 ms with it. At 60 fps, the audio capture run also logged 873 ms of underruns during episode loading. Neither 60 fps retest without audio capture reported underruns after startup.
+- The original 30 fps run logged two [slow Metal residency commits](../../../docs/reference/memory.md#upload-retirement-can-block-metal-4-feedback) of 183 and 115 ms during scene changes. Both completed and play continued.
 - Later gameplay, save reload, Shadows Edition, online features and the unpatched base game remain untested. Final Mac and iOS packaging and iPhone testing were skipped.

@@ -17452,8 +17452,8 @@ static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor 
     return nil;
 }
 // The prewarm files of the bundle (see g_prewarm_files). A file with a complete index is known to g_arch_ix by its keys; one without goes first among the files of bases with a vertex
-// layout. A file that is not an archive, or that this system cannot open, is left out with a line in the log: its bases are built on the device as before. Call between
-// arch_open_begin and arch_open_end, before the device's files (the first file to name a key keeps it)
+// layout. A file that is not an archive, or that this system cannot open, is left out with a line in the log: its bases are built on the device as before. Call after
+// arch_map_install, before the device's files (the first file to name a key keeps it)
 static NSString *prewarm_prefix(NSString *gpu) { return [gpu stringByAppendingString:@"-prewarm-"]; }
 // A flush period's captures as a Metal 4 pipelines script (the .mtl4-json metal-tt reads) beside its archive file, <name>.mtl4-json: the serializer that captures the binaries hands out
 // the descriptors as well, vertex layouts included, so metal-tt builds the same bases for a GPU this Mac does not have (the NSP script's --gpu). Asking the serializer to capture the
@@ -17468,14 +17468,30 @@ static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, ArchP
     NSString *dir = plan->dir; NSArray<NSString *> *names = plan->prewarm;
     if (!names.count) return;
     uint64_t t0 = bp_now(); unsigned long long bytes = 0; NSUInteger n = 0, nidx = 0, nkeys = 0, nplain = 0; g_prewarm_open = [NSMutableArray array];
-    for (NSString *name in names) {
-        NSString *p = [dir stringByAppendingPathComponent:name]; NSError *ae = nil;
+    NSUInteger nn = names.count;
+    NSMutableArray *opened = [NSMutableArray arrayWithCapacity:nn], *ixs = [NSMutableArray arrayWithCapacity:nn], *why = [NSMutableArray arrayWithCapacity:nn];
+    for (NSUInteger i = 0; i < nn; i++) { [opened addObject:NSNull.null]; [ixs addObject:NSNull.null]; [why addObject:NSNull.null]; }
+    dispatch_apply(nn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
+        NSString *p = [dir stringByAppendingPathComponent:names[i]]; NSError *ae = nil; int complete = 0;
         id<MTL4Archive> a = arch_open(p, &ae);
-        if (!a) { MLOG("[RED] prewarm archive bundled with the app: %s not usable (%s): its bases are built on the device", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive"); continue; }
-        int complete = 0; NSData *keys = arch_keys_read(arch_keys_path(p), &complete);
+        NSData *keys = a ? arch_keys_read(arch_keys_path(p), &complete) : nil;
+        @synchronized (opened) {
+            if (a) opened[i] = a;
+            if (keys && complete) ixs[i] = keys;
+            if (ae) why[i] = ae.localizedDescription ?: @"";
+        }
+    } });
+    for (NSUInteger i = 0; i < nn; i++) {
+        NSString *name = names[i], *p = [dir stringByAppendingPathComponent:name];
+        if (opened[i] == NSNull.null) {
+            MLOG("[RED] prewarm archive bundled with the app: %s not usable (%s): its bases are built on the device", p.UTF8String, why[i] != NSNull.null ? [why[i] UTF8String] : "not a pipeline archive");
+            continue;
+        }
+        id<MTL4Archive> a = opened[i];
+        NSData *keys = ixs[i] != NSNull.null ? ixs[i] : nil;
         uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
         n++; bytes += fsz;
-        if (keys && complete) {
+        if (keys) {
             arch_compat_attach(a, [@"bundle:" stringByAppendingString:name], fsz, 0);
             const uint64_t *kv = keys.bytes; nidx++;
             for (NSUInteger j = 0; j < keys.length / sizeof(uint64_t); j++) if (!nvn_hm_get(&g_arch_ix, &kv[j])) { nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a); nkeys++; }
@@ -17875,17 +17891,31 @@ static id<MTLComputePipelineState> arch_capture_cs_try(MTL4ComputePipelineDescri
     return ps;
 }
 static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) { return arch_capture_cs_try(d, e, captured, fn_wait_ms(), NULL); }
-// Metal opens a pipeline archive through NSData with "mapped if safe", and Foundation takes a file on an external drive as not safe: it reads it into memory, whole and for the whole run (docs/reference/memory.md). newArchiveWithURL has no option for this, so while the host
-// opens its archives (one window in pso4_init, around every open: the bundled archive and the device's folder) the read of a .mtl4a asks for a mapping, as the internal disk gets. The game already runs from that drive; a drive pulled out ends it either way. If a system has no such method, the files are read as before
+// Metal opens a pipeline archive through NSData with NSDataReadingMappedIfSafe — both at newArchiveWithURL and lazily on an archive's first use in MTL4CompilerTaskOptions.lookupArchives
+// (AGX Metal4To3ConversionUtility::convertBinaryArchives). Foundation counts a file on an external drive as unsafe to map and synchronously reads the whole file into heap memory for the
+// run (docs/reference/memory.md). Neither Metal API offers a mapping option, so once Metal 4 archives are initialized we install a permanent NSData guard that upgrades MappedIfSafe reads
+// of .mtl4a files to MappedAlways (matching internal storage and staying active for lazy lookupArchives opens during play). The game already runs from that drive; a drive pulled out ends
+// it either way. If a system has no such method, the files are read as before
 typedef id (*ns_read_fn)(id, SEL, NSString *, NSUInteger, NSUInteger, NSError **);
-static ns_read_fn g_ns_read;
+static _Atomic(ns_read_fn) g_ns_read;
 static id arch_read_mapped(id self, SEL cmd, NSString *path, NSUInteger options, NSUInteger max, NSError **err) {
-    if ([path hasSuffix:@".mtl4a"]) options = (options & ~(NSUInteger)NSDataReadingMappedIfSafe) | NSDataReadingMappedAlways;
-    return g_ns_read(self, cmd, path, options, max, err);
+    if ((options & NSDataReadingMappedIfSafe) && [path hasSuffix:@".mtl4a"])
+        options = (options & ~(NSUInteger)NSDataReadingMappedIfSafe) | NSDataReadingMappedAlways;
+    ns_read_fn orig = atomic_load_explicit(&g_ns_read, memory_order_acquire);
+    return orig(self, cmd, path, options, max, err);
 }
 static Method arch_read_method(void) { return class_getInstanceMethod([NSData class], sel_registerName("initWithContentsOfFile:options:maxLength:error:")); }
-static void arch_open_begin(void) { Method m = arch_read_method(); if (m) g_ns_read = (ns_read_fn)method_setImplementation(m, (IMP)arch_read_mapped); }
-static void arch_open_end(void) { Method m = arch_read_method(); if (m && g_ns_read) method_setImplementation(m, (IMP)g_ns_read); }
+static void arch_map_install(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = arch_read_method();
+        if (!m) return;
+        IMP orig = method_getImplementation(m);
+        if (!orig || orig == (IMP)arch_read_mapped) return;
+        atomic_store_explicit(&g_ns_read, (ns_read_fn)orig, memory_order_release);
+        (void)method_setImplementation(m, (IMP)arch_read_mapped);
+    });
+}
 static void pso4_init_once(void) {
         if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
         const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
@@ -17894,7 +17924,7 @@ static void pso4_init_once(void) {
         if (!arch_admit(plan, g_arch_dir)) { g_arch_dir = nil; return; }   // no compiler also selects the normal render / compute fallback and disables hybrids and prebuild
         NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
         arch_compat_load();
-        arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
+        arch_map_install();   // every .mtl4a archive open (startup, adopt, and lazy lookupArchives) asks for MappedAlways
         pso_bundle_open(archp, plan);   // first: it holds every pair's base
         pso_bundle_open_prewarm(arch, plan);   // then the prewarm lists' pipelines made at build time (the prebuild tool's bundle form, --prebake), before the device's files
         if (g_arch_dir) {
@@ -17979,7 +18009,6 @@ static void pso4_init_once(void) {
             MLOG("pipeline archive %s: %d files (%d of bases without a vertex layout, %d with an index of %lu pipelines), %.1f MB, opened in %.1f ms", g_arch_dir.UTF8String,
                  nopen, np, nidx, nkeys, bytes / 1048576.0, (bp_now() - t0) / 1e6);
         }
-        arch_open_end();
         g_arch4 = arch; g_arch4p = archp;
         NSError *ce = nil; g_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&ce];
         if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String);
@@ -20173,7 +20202,7 @@ static void arch_adopt_files(int prebuilt_only) {
     NSUInteger nn = names.count;
     NSMutableArray *opened = [NSMutableArray arrayWithCapacity:nn], *ixs = [NSMutableArray arrayWithCapacity:nn], *why = [NSMutableArray arrayWithCapacity:nn];
     for (NSUInteger i = 0; i < nn; i++) { [opened addObject:NSNull.null]; [ixs addObject:NSNull.null]; [why addObject:NSNull.null]; }
-    arch_open_begin();
+    arch_map_install();
     dispatch_apply(nn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
         NSString *p = [g_arch_dir stringByAppendingPathComponent:names[i]]; NSError *ae = nil; int complete = 0;
         id<MTL4Archive> a = arch_open(p, &ae);
@@ -20184,7 +20213,6 @@ static void arch_adopt_files(int prebuilt_only) {
             if (ae) why[i] = ae.localizedDescription ?: @"";
         }
     } });
-    arch_open_end();
     NSMutableArray<id<MTL4Archive>> *ixf = [NSMutableArray arrayWithArray:g_arch_ixf ?: @[]];
     NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray arrayWithArray:g_arch4 ?: @[]];
     NSMutableArray<id<MTL4Archive>> *archp = [NSMutableArray arrayWithArray:g_arch4p ?: @[]];

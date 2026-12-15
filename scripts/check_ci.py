@@ -917,7 +917,7 @@ def build_job_steps(
         ]
 
     if job == 'build':
-        steps = [Step('Metal compiler lock check', [sys.executable, 'dm/gfx/tools/own_compilers.py', '--check-metal'])]
+        steps = [Step('Metal compiler lock check', [sys.executable, 'dm/gfx/tools/own_compilers.py', '--check-metal', '--strict'])]
         for g in profiles:
             steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, *ccache_args, 'dmhost']))
         if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:

@@ -1,0 +1,28 @@
+# The Expanse: A Telltale Series - Deluxe Edition, Unreal Engine 4.27, Nintendo SDK 17.5.8.
+title_id	01001DD020796000
+program_id	01001DD020796000
+name	The Expanse: A Telltale Series - Deluxe Edition
+ipa	TheExpanseATelltaleSeriesDeluxeEdition.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=5e86684668ef555975a39c536bf1eb8a	subsdk0=29b829cc3bb8021bbd447c98f71a66f2	sdk=71b1a025aa30641a53aa4fc53ca742a6
+package	v0
+shader_versions	v0
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Artemis/Content/Paks/pakchunk0-Switch.ucas
+zip_store	.mp4:.pak:.ttf:.ucas:.metallib
+
+# The NPDM requests 80 MiB of system resources. The shared Unreal rules
+# size the engine reservation and run FMallocBinned3 on the host.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# Match nvnDeviceSetDepthMode at startup when prebuilding pipelines.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	The Expanse: A Telltale Series - Deluxe Edition shaders

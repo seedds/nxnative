@@ -1497,10 +1497,19 @@ static void test_active_attributes(void) {
     GLint value;
     h_glGetProgramiv(pr, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &value); assert(value == 0);
     shader_of(vs)->si = &vsi; shader_of(vs)->fn = (id)[NSObject new];
-    h_glAttachShader(pr, vs); h_glBindAttribLocation(pr, 7, "position"); h_glLinkProgram(pr);
+    h_glAttachShader(pr, vs);
+    for (GLuint i = 0; i < 16; i++) {
+        char unused[32]; snprintf(unused, sizeof unused, "unused%u", i);
+        h_glBindAttribLocation(pr, i, unused);
+    }
+    h_glBindAttribLocation(pr, 7, "position"); h_glLinkProgram(pr);
     h_glGetProgramiv(pr, GL_ACTIVE_ATTRIBUTES, &value); assert(value == 2);
     h_glGetProgramiv(pr, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &value); assert(value == sizeof "position");
     assert(h_glGetAttribLocation(pr, "position") == 7);
+    h_glBindAttribLocation(pr, 5, "position");
+    assert(h_glGetAttribLocation(pr, "position") == 7);
+    h_glLinkProgram(pr);
+    assert(h_glGetAttribLocation(pr, "position") == 5);
 
     GLsizei length; GLint count; GLenum type; char name[16];
     active(pr, 0, sizeof name, &length, &count, &type, name);

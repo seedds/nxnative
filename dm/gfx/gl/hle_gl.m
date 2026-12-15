@@ -577,7 +577,7 @@ typedef struct {
 typedef struct { pkey_t k; void *pso; } pent_t;   // pso: a retained id<MTLRenderPipelineState>, NULL = failed
 // amap: the game's attribute index of each Metal vertex input (glBindAttribLocation before the link, else the input's own number, which glGetAttribLocation returns);
 // LÖVE binds VertexPosition, VertexTexCoord, VertexColor and ConstantColor to 0–3 in every program
-typedef struct { char name[48]; int index; } abind_t;
+typedef struct { char *name; int index; } abind_t;
 // A linked uniform block: argument slot per stage (−1 if absent), size and the GL binding point (declared in GLSL or set by glUniformBlockBinding).
 typedef struct { char name[48]; int slot[2]; uint32_t size; int binding; } pblk_t;
 // A member of a named block, as GL lists it after the default uniforms (glGetActiveUniform, glGetActiveUniformsiv): its block index in blk, offset and reflected layout
@@ -589,7 +589,7 @@ typedef struct {
     int nu; puni_t *u; uint8_t *ub[2]; uint64_t ub_gen[2]; uint32_t serial;
     __strong id<MTLArgumentEncoder> ae[2]; __strong id<MTLBuffer> ub_buf[2]; size_t ub_off[2]; uint64_t ub_serial[2], ub_written_gen[2];
     pent_t *pc; int npc, cappc;
-    abind_t bind[16]; int nbind; int8_t amap[16];
+    abind_t *bind; int nbind, capbind; int8_t amap[16];
     pblk_t *blk; int nblk;
     pbm_t *bm; int nbm;
 } prog_t;
@@ -4476,8 +4476,18 @@ GL(glBindAttribLocation, void, GLuint pr, GLuint index, const GLchar *name) {   
     if (index >= 16) { gl_error(GL_INVALID_VALUE); return; }   // GL_MAX_VERTEX_ATTRIBS
     prog_t *p = prog_of(pr); if (!name) return;
     int j = 0; while (j < p->nbind && strcmp(p->bind[j].name, name)) j++;
-    if (j == 16) { RED1("more than 16 attribute bindings in a program"); return; }
-    if (j == p->nbind) { strlcpy(p->bind[j].name, name, sizeof p->bind[j].name); p->nbind++; }
+    // GL_MAX_VERTEX_ATTRIBS limits locations. Any number of names can share them before link selects the active inputs.
+    if (j == p->nbind) {
+        if (j == p->capbind) {
+            int cap = j ? 2 * j : 8;
+            abind_t *bindings = realloc(p->bind, cap * sizeof *bindings);
+            if (!bindings) { gl_error(GL_OUT_OF_MEMORY); return; }
+            p->bind = bindings; p->capbind = cap;
+        }
+        p->bind[j].name = strdup(name);
+        if (!p->bind[j].name) { gl_error(GL_OUT_OF_MEMORY); return; }
+        p->nbind++;
+    }
     p->bind[j].index = (int)index;
 }
 // Validation is a snapshot of the linked executable and its active samplers' current units. Different sampler types cannot share a unit, and each stage must fit its limits.
@@ -4530,7 +4540,10 @@ GL(glGetProgramiv, void, GLuint pr, GLenum p, GLint *v) {
     RED1("glGetProgramiv(%#x) not implemented", p); *v = 0;
 }
 static void prog_free(GLuint pr) {   // the program goes, and its attachments with it
-    prog_t *p = &g_sps[pr]->p; prog_clear(p); shader_release(&p->vs); shader_release(&p->fs); shader_release(&p->other); free(g_sps[pr]); g_sps[pr] = NULL;
+    prog_t *p = &g_sps[pr]->p;
+    for (int i = 0; i < p->nbind; i++) free(p->bind[i].name);
+    free(p->bind);
+    prog_clear(p); shader_release(&p->vs); shader_release(&p->fs); shader_release(&p->other); free(g_sps[pr]); g_sps[pr] = NULL;
 }
 static int program_current(GLuint name);
 // As in GL, the current program deleted stays in use, its draws going on, until another is made current

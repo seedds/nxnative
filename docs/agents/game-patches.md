@@ -59,7 +59,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 50 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 52 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -90,6 +90,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
 | [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
+| [Fire Emblem Fortune's Weave](#fire-emblem-fortunes-weave) | 0 | 0 | 6 | 1 | 0 | `game` ×2 | `structural` |
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 0 | 0 | 5 | 1 | 0 | `game` | `structural` |
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
@@ -461,6 +462,16 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **function-matched** (`main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
 - **function-matched** (`main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
+
+### Fire Emblem Fortune's Weave
+
+[Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md), `04007EF01F8AE000`, [patches.py](../../dm/games/04007EF01F8AE000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: v131072 main (db93b012): structural locator, full rewrite, and ARM64 stub disassembly verified: cloth and hair Verlet solver timing above 30 fps. The wld::ClothModule update lambda reads Clock3.speed_scale (+0x9c, constant 1.0) and its Verlet solver assumes a 30 Hz step; anchored structurally on its C++ RTTI vtable and Verlet equations
+- **`game`**, frame rate, at goal, checked: v131072 main (db93b012): both dispatchers matched structurally and rewritten cleanly: PhysX scene simulation timestep above 30 fps. Both game-owned PhysX dispatchers hardcode (1/30 s) * Clock3.speed_scale (+0x9c) instead of (1/60 s) * Clock3.step (+0xa0); located structurally via the app::time::Manager global
+
+- **anchored cut** (`main` of builds without CUTS): PhysX scene simulation timestep: its image-anchored locator
+- **anchored stub** (`main` of builds without STUBS): cloth and hair Verlet solver timing: wld::ClothModule RTTI vtable -> Clock3.speed_scale lambda and Verlet solver, on the reviewed builds `+0x24` in it (cloth solver: `+0x1b0`, `+0x1c0`, `+0x358`, `+0x364`, `+0x458`)
 
 ### Fire Emblem: Three Houses
 

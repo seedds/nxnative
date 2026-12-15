@@ -2362,8 +2362,8 @@ class LunarControlBufferTest(unittest.TestCase):
                 locate_bad(mod_bad)
 
 
-def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), text_end=0x2000, img_size=0x6000):
-    """Build a minimal synthetic Module with MOD0, DT_JMPREL PLT imports, code, and rodata."""
+def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), relas=(), text_end=0x2000, img_size=0x6000):
+    """Build a minimal synthetic Module with MOD0, DT_JMPREL PLT imports, DT_RELA, code, and rodata."""
     import struct
     img = bytearray(img_size)
     # MOD0 at 0x10 pointing to DT_DYNAMIC at text_end + 0x100
@@ -2371,15 +2371,16 @@ def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), text_end=0
     struct.pack_into('<I', img, 4, 0x10)
     img[0x10:0x14] = b'MOD0'
     struct.pack_into('<i', img, 0x14, dyn - 0x10)
-    strtab, symtab, jmprel, got_base = text_end + 0x200, text_end + 0x600, text_end + 0xa00, text_end + 0x1000
+    strtab, symtab, jmprel, rela_base, got_base = (
+        text_end + 0x200, text_end + 0x600, text_end + 0xa00, text_end + 0xd00, text_end + 0x1000
+    )
     for off, words in code_writes:
         struct.pack_into(f'<{len(words)}I', img, off, *words)
     for off, data in ro_writes:
         img[off:off + len(data)] = data
+    dyn_entries = []
     if imports:
-        dyn_entries = [(5, strtab), (6, symtab), (23, jmprel), (2, 24 * len(imports)), (20, 7), (0, 0)]
-        for i, (t, v) in enumerate(dyn_entries):
-            struct.pack_into('<qQ', img, dyn + i * 16, t, v)
+        dyn_entries.extend([(5, strtab), (6, symtab), (23, jmprel), (2, 24 * len(imports)), (20, 7)])
         s_pos = strtab + 1
         for idx, (plt_pc, sym_name) in enumerate(imports, 1):
             raw = sym_name.encode('ascii') + b'\0'
@@ -2395,6 +2396,14 @@ def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), text_end=0
                              0xf9400211 | (lo << 10),
                              0x91000210 | ((lo * 8) << 10),
                              0xd61f0220)
+    if relas:
+        dyn_entries.extend([(7, rela_base), (8, 24 * len(relas))])
+        for idx, (slot, target) in enumerate(relas):
+            struct.pack_into('<QQq', img, rela_base + idx * 24, slot, 1027, target)
+    if dyn_entries:
+        dyn_entries.append((0, 0))
+        for i, (t, v) in enumerate(dyn_entries):
+            struct.pack_into('<qQ', img, dyn + i * 16, t, v)
     from nso_match import Image
     mod = Image.__new__(Image)
     mod.image, mod.text_end, mod.functions = bytes(img), text_end, dict(funcs)
@@ -2666,6 +2675,97 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
         self.assertEqual(oth, {'interval setter': set_int, 'step setter': set_step, 'interval storage': store_fn})
         with self.assertRaises(MatchError):
             locate(build(missing_main=True))
+
+    def test_fefw_physics_timing_locators_and_stub(self):
+        import nso_asm
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/04007EF01F8AE000/patches.py'))
+        locate_cloth = m['_locate_cloth_solver']
+        patch_cloth = m['_patch_cloth_solver']
+        locate_physx = m['_locate_physx_dispatchers']
+
+        lam, upd, slv, px_a, px_b = 0x200, 0x300, 0x400, 0x800, 0x900
+        time_mgr, rtti_off, ti_off, vt_off = 0x5200, 0x3400, 0x4000, 0x4100
+        r_slot = 0x90
+
+        def ldr_x(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def build(missing_rtti=False, bad_damp=False, branch_to_damp=False, drop_px_b=False):
+            cw = [
+                (lam + 0x08, [_adrp_enc(9, lam + 0x08, time_mgr),
+                              ldr_x(9, 9, time_mgr & 0xfff),
+                              0xbd409d20,  # ldr s0, [x9, #0x9c]
+                              _branch_enc(0x14000000, lam + 0x14, upd)]),
+                (upd + 0x10, [0x1e200900, _branch_enc(0x94000000, upd + 0x14, slv)]),
+                (slv + 0x04, [0x1e2e100e, 0x1e2e2000, 0x1e20cdc3, 0x3d8003e3 | ((r_slot // 16) << 10)]),
+                (slv + 0x40, [0x52911128, 0x72b79108, 0xd503201f, 0xd503201f,
+                              0x1e2239c0 if bad_damp else 0x1e2239c2,
+                              0x4e23d403, 0x4e24d400, 0x1e270104, 0x1e240821, 0x6f00e404]),
+                (slv + 0x80, [0x4e20d442, 0x3dc01300, 0x3dc003e1 | ((r_slot // 16) << 10),
+                              0x4f819041, 0x4e21d400]),
+                (slv + 0xb0, [0x1e2539c2, 0x4f859081, 0x4f829000]),
+                # Async PhysX dispatcher (w9/x9)
+                (px_a + 0x08, [0x52911129, 0x72a7a109, 0x1e270121,
+                               _adrp_enc(9, px_a + 0x14, time_mgr), ldr_x(9, 9, time_mgr & 0xfff),
+                               0x1e210800, 0xbd409d21, 0x1e210808]),
+            ]
+            if branch_to_damp:
+                cw.append((slv + 0x20, [_branch_enc(0x14000000, slv + 0x20, slv + 0x50)]))
+            if not drop_px_b:
+                # Sync PhysX dispatcher (w8/x8)
+                cw.append((px_b + 0x08, [0x52911128, 0xbd403800, 0x72a7a108, 0x1e270101,
+                                         _adrp_enc(8, px_b + 0x18, time_mgr), ldr_x(8, 8, time_mgr & 0xfff),
+                                         0x1e210800, 0xbd409d01, 0x1e210800]))
+            ro = [] if missing_rtti else [(rtti_off, m['_cloth_lambda_rtti'])]
+            relas = [(ti_off + 8, rtti_off + 1), (vt_off + 8, ti_off), (vt_off + 0x40, lam)]
+            funcs = {lam: lam + 0x20, upd: upd + 0x24, slv: slv + 0xd0, px_a: px_a + 0x40, px_b: px_b + 0x40}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro, relas=relas)
+
+        start, fnd, oth = locate_cloth(build())
+        self.assertEqual(start, lam)
+        self.assertEqual(oth, {'cloth solver': slv})
+        self.assertEqual(fnd, {
+            'lambda_delta': 0x10, 'lambda_reg': 9, 'lambda_orig': '209d40bd', 'r_slot': r_slot,
+            'damp_delta': 0x50, 'grav_delta': 0x60, 'wind_delta': 0x80,
+            'inertia_delta': 0x8c, 'stiff_delta': 0xb0,
+        })
+
+        # Verify stub code generation (specifically fmsub 0x1f06b842, never fnmsub 0x1f26b842)
+        patch_base = 0x10000
+        emitted, sites, puts = [], [], []
+        ctx = types.SimpleNamespace(
+            base=start, others=oth, found=fnd,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+        )
+        patch_cloth(ctx)
+        self.assertEqual(len(puts), 6)
+        self.assertIn(0x1f06b842, emitted)       # fmsub s2, s2, s6, s14 (1.0 - d * r)
+        self.assertNotIn(0x1f26b842, emitted)    # fnmsub would negate Verlet velocity
+        self.assertIn(0xbd40a120, emitted)       # ldr s0, [x9, #0xa0] (Clock3.step)
+        self.assertEqual(puts[4][1], [0x4ea21c41])  # mov v1.16b, v2.16b
+        self.assertEqual(puts[0][1], [nso_asm.B(lam + 0x10, patch_base)])
+
+        # Verify PhysX structural cuts
+        px_cuts = locate_physx(build())
+        self.assertEqual([fn for fn, _ in px_cuts], [px_a, px_b])
+        self.assertEqual(px_cuts[0][1][0][:3], (0x0c, '09a1a772', '0991a772'))
+        self.assertEqual(px_cuts[0][1][1][:3], (0x20, '219d40bd', '21a140bd'))
+        self.assertEqual(px_cuts[1][1][0][:3], (0x10, '08a1a772', '0891a772'))
+        self.assertEqual(px_cuts[1][1][1][:3], (0x24, '019d40bd', '01a140bd'))
+
+        # Verify fail-closed rejections
+        with self.assertRaises(MatchError):
+            locate_cloth(build(missing_rtti=True))
+        with self.assertRaises(MatchError):
+            locate_cloth(build(bad_damp=True))
+        with self.assertRaises(MatchError):
+            locate_cloth(build(branch_to_damp=True))
+        with self.assertRaises(MatchError):
+            locate_physx(build(drop_px_b=True))
 
 
 if __name__ == '__main__':

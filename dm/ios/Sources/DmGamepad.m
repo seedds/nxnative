@@ -4,7 +4,7 @@
 //     dim (default) dims to 25% after three idle seconds and brightens when touched; fade hides to 0% after three idle seconds until any touch reveals it (without opening the menu); off hides it completely.
 //   Tap (touch): no control but the menu button, every other touch goes to the game's local touch viewport; offered only while the game is in handheld mode, the only one in which it reads the touch screen (Balatro, played by touch).
 //   Virtual gamepad: top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; L3 / R3 (small round keys in the top row, inward of ZL / ZR);
-//     the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone), the D-pad inward of and below the left stick (8-way; when the left stick is hidden in Touch controls, the D-pad moves into the bottom-left thumb spot and expands to match the left stick's size),
+//     the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone; DM_TOUCH_STICK, the menu's Touch stick response: nodead drops the dead zone, digital gives full tilt in the finger's direction once past it), the D-pad inward of and below the left stick (8-way; when the left stick is hidden in Touch controls, the D-pad moves into the bottom-left thumb spot and expands to match the left stick's size),
 //     the A (right) B (bottom) X (top) Y (left) diamond in the bottom-right corner (sliding a finger between keys switches keys), and a right stick that is not drawn (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius).
 //     Left stick, D-pad, Right stick and L3 / R3 are all on by default and individually toggleable in the in-game Touch controls menu.
 //   Touch-down ownership: the menu button where it is nearer than a locked key (a view of its own, DmMenuButton), locked keys next (shoulders, − / +, L3 / R3), then whichever of the diamond, the D-pad and the left stick has the smallest distance / grab radius (the left stick's grab circle borders the D-pad),
@@ -256,6 +256,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
     DmMenuButton *_menu;                           // opens the in-game menu (GameMenu.swift)
     DmMenuMode _menuMode;                          // DM_MENU_BUTTON: dim (25% idle), fade (0% until touch), off (hidden)
+    int _stickMode;                                // DM_TOUCH_STICK, the left stick's response: 0 analog, 1 no dead zone, 2 digital (full tilt past the dead zone)
     BOOL _menuIsOpen, _menuDragging;               // keep the gear visible while it or its menu is in use
     NSTimeInterval _menuRevealedAt;                // timestamp of the touch event that revealed an auto-hidden gear: that touch does not open it
     CGPoint _menuPosition;                         // saved fractions [0, 1] of the safe travel area, independent of drag preview
@@ -360,6 +361,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf showMenu]; }] forControlEvents:UIControlEventTouchDown];
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; kbd_reset(); }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
         [self addSubview:_menu];
+        _stickMode = dm_touch_stick_mode(getenv("DM_TOUCH_STICK"));
         const char *menuMode = getenv("DM_MENU_BUTTON");
         if (menuMode && !strcmp(menuMode, "off")) _menuMode = DmMenuModeOff;
         else if (menuMode && !strcmp(menuMode, "fade")) _menuMode = DmMenuModeFade;
@@ -544,6 +546,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 }
 - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
 - (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
+- (void)setStickMode:(int)mode { _stickMode = mode; [self recompute]; }
 - (void)setTouchFeedback:(BOOL)on {
     if (!on) { _touchFeedback = nil; return; }
     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
@@ -744,9 +747,10 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
         else if (c == C_DPAD) dpad |= [self dpadAt:[t locationInView:self]]; }
     int32_t ax[4] = {0};
     for (int i = 0; i < 2; i++) {
-        CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = R * K_DEAD;
+        int mode = i ? 0 : _stickMode;   // DM_TOUCH_STICK is the left stick's (the right one is not drawn and turns cameras)
+        CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = mode == 1 ? 0 : R * K_DEAD;
         if (d <= dz) continue;
-        CGFloat m = fmin((d - dz) / (R * K_FULL - dz), 1) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius
+        CGFloat m = (mode == 2 ? 1 : fmin((d - dz) / (R * K_FULL - dz), 1)) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius, or full at once (digital)
         ax[i * 2] = (int32_t)lrint(o.x * m * 32767); ax[i * 2 + 1] = (int32_t)lrint(-o.y * m * 32767);   // host: up is positive; rounded so full tilt is exactly 32767
     }
     BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits;
@@ -1423,6 +1427,8 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+int dm_touch_stick_mode(const char *value) { return !value ? 0 : !strcmp(value, "nodead") ? 1 : !strcmp(value, "digital") ? 2 : 0; }
+void dm_gamepad_stick_mode(int mode) { [g_view setStickMode:mode]; }
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
 bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
 void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }

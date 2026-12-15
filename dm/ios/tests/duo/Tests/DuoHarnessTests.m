@@ -576,6 +576,32 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(input.touch_count, 0);
 }
 
+- (void)testLeftTouchStickResponseModes {   // DM_TOUCH_STICK (GitHub issue #3430)
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    UIView *pad = [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
+    CGFloat u = MIN(bounds.size.height / 430.0, 1.3);
+    CGPoint centre = CGPointMake(81 * u, bounds.size.height - 82 * u);   // the ring: radius 77u, dead zone 0.1, full tilt at 0.8
+    DuoHarnessInput (^tilt)(int, CGFloat) = ^DuoHarnessInput(int mode, CGFloat dx) {
+        [pad setValue:@(mode) forKey:@"stickMode"];
+        DuoFakeTouch *t = [self touchAt:centre time:1];
+        [self beginTouches:@[t] onPad:pad];
+        [self moveTouch:t to:CGPointMake(centre.x + dx * u, centre.y) onPad:pad];
+        DuoHarnessInput in = duo_harness_input();
+        [self endTouches:@[t] onPad:pad cancelled:NO];
+        return in;
+    };
+    XCTAssertEqual(tilt(0, 5).lx, 0, @"Analog: inside the dead zone");
+    XCTAssertGreaterThan(tilt(1, 5).lx, 0, @"No dead zone: the same small tilt moves");
+    DuoHarnessInput analog = tilt(0, 30), nodead = tilt(1, 30), digital = tilt(2, 30);
+    XCTAssertGreaterThan(analog.lx, 0); XCTAssertLessThan(analog.lx, 32767);
+    XCTAssertGreaterThan(nodead.lx, analog.lx, @"Without the dead zone the ramp starts at the centre");
+    XCTAssertEqual(digital.lx, 32767, @"Full tilt as soon as it leaves the dead zone"); XCTAssertEqual(digital.ly, 0);
+    XCTAssertEqual(tilt(2, 5).lx, 0, @"Full tilt keeps the dead zone");
+    XCTAssertEqual(dm_touch_stick_mode("digital"), 2); XCTAssertEqual(dm_touch_stick_mode("nodead"), 1);
+    XCTAssertEqual(dm_touch_stick_mode(NULL), 0); XCTAssertEqual(dm_touch_stick_mode("bogus"), 0);
+    [pad setValue:@0 forKey:@"stickMode"];
+}
+
 - (void)testLandscapeControlAnchorsAndMultitouchKeepTheirExistingLayout {
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
@@ -1113,7 +1139,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [root.view layoutIfNeeded];
     XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
                   && dm_setting_live("DM_AUDIO_MUTE", NULL)
-                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
+                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL) && dm_setting_live("DM_TOUCH_STICK", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
                   && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
     XCTAssertFalse(dm_setting_live("DM_MENU_BUTTON", NULL), @"The gear opens the menu, so the menu cannot offer to hide it");

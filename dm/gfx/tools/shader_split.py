@@ -6334,6 +6334,8 @@ def godot_pck_shaders(path, label):
 
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
 UE_RT_TAG = {b'S3': 6, b'S2': 7, b'S1': 8}   # ray generation, miss, and hit group
+UE_SAGE_FREQ_UE5 = {0: 'vs', 1: 'ms', 2: 'ts', 3: 'ps', 4: 'gs', 5: 'cs'}
+UE_SAGE_FREQ_UE4_MESH = {0: 'vs', 1: 'ms', 2: 'ts', 3: 'hs', 4: 'ds', 5: 'ps', 6: 'gs', 7: 'cs'}   # UE4 with Mesh/Amplification before Hull/Domain (FINAL FANTASY VII REBIRTH, UE 4.26.1)
 def main_imports(img):   # the names main imports (its dynamic symbols)
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../tools')); import nso_syms
     return {s for s, defined, _ in nso_syms.dynsyms(img) if not defined}
@@ -6350,10 +6352,15 @@ def ue_shaders(d, label):
     on the Mac with the game's own Oodle, uepak.py): each shader is an LSLG record holding one stage's code area and control section (uepak.lslg); the stage is the record's tag (SV vertex,
     SP pixel, SC compute), checked against the archive entry's frequency. The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs).
     Unreal Engine 5.6 for the Switch 2 (Orbitals: SF_GLSL_SWITCH2 / SP_GLSL_SWITCH2) keeps NVN2 records with no LSLG in the archives, as 5.4's cooked packages do (uepak.sage_record): the stage is
-    then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain.
+    then the record's own (nvn2_stage), checked against a single consistent EShaderFrequency table for the archive — either UE5's (1/2 mesh/amplification, 3 pixel, 4 geometry, 5 compute) or UE4 with
+    mesh/amplification before hull/domain (FINAL FANTASY VII REBIRTH, UE 4.26.1: 1/2 mesh/amplification, 3/4 hull/domain, 5 pixel, 6 geometry, 7 compute).
     LSLG ray shaders for NVN2 can pack multiple modules into one archive entry. Each module is keyed and validated independently.
     Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering."""
     a, out = uepak.archive(d), []
+    sage_freq = UE_SAGE_FREQ_UE4_MESH if any(
+        fr in (6, 7) and not (d[a['code'] + off:a['code'] + off + 4] == b'LSLG' and d[a['code'] + off + 4:a['code'] + off + 6] in UE_RT_TAG)
+        for off, _, _, fr in a['shaders']
+    ) else UE_SAGE_FREQ_UE5
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
@@ -6375,7 +6382,7 @@ def ue_shaders(d, label):
             sage = uepak.sage_record(s)
             if sage:
                 _, ctl, code = sage; st = nvn2_stage(ctl, code)
-                if st not in {0: ('vs',), 1: ('ms',), 2: ('ts',), 3: ('ps',), 4: ('gs',), 5: ('cs',)}.get(fr, ()): red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
+                if sage_freq.get(fr) != st: red(f'{label}: shader {i} is a {st} shader but has frequency {fr}')
             else:
                 sections = uepak.raw_record(s)
                 if sections is None: red(f'{label}: shader {i} has no recognized Unreal shader record layout')

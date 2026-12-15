@@ -2014,6 +2014,13 @@ NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, 
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first, int count) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS, first, count, 1, 0, 0}); }
 // Indirect: the record {count, first} is written by the GPU's culling earlier in the frame (Ocarina of Time: zeros at record time): nvn_geometry.inc mesh_tasks_draw
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS, 0, 0, 1, 0, ind}); }
+// 3D mesh shading (FINAL FANTASY VII REBIRTH): direct {x, y, z} or indirect {x, y, z} (12 bytes) with first = 0; linearized on the GPU and {x, y, z} supplied at c0[0x8e0]
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3D, void, NVNcommandBuffer *c, int x, int y, int z) {
+    if (x <= 0 || y <= 0 || z <= 0) return;
+    if (y > 1 || z > 1) { static int once; if (!once++) LOG("[nvn] DrawMeshTasks3D %dx%dx%d: linearized to %lld 1D workgroups", x, y, z, (long long)x * y * z); }
+    rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, x, y, z, 0});
+}
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, 0, 1, 0, ind}); }
 // Variable rate shading: the image, its palettes and their mode ask the hardware to shade some tiles at a coarser rate. Metal's render passes have no per-tile rate (a rasterization rate
 // map resamples the whole target), and shading every pixel is the most a rate can ask, so these change no result but its sharpness: nothing is recorded
 NVN_NOPROTO(nvnCommandBufferBindShadingRateImage, void, NVNcommandBuffer *c, const void *view, const void *tex) { (void)c; (void)view; (void)tex; }
@@ -4856,6 +4863,8 @@ NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNc
 // Current GPU time (ns): the same clock as the counter timestamps -- the guest clock (guest_ns, nvn_mtl.m gpu_ticks)
 NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColori, NVNboolean, NVNdevice *d, const int *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
+NVN(nvnDeviceRegisterFastClearColorui, NVNboolean, NVNdevice *d, const uint32_t *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
 // Same as the color one: a fast clear value is only a hint to the Tegra hardware (Tears of the Kingdom registers its depth clear at startup)
 NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float v) { (void)d; (void)v; return 1; }
 // SDK 20.5.29's sdk+0x5d9db0 registers the low 8 bits in the device's six-entry fast-clear cache and returns whether a slot was available. As for color/depth,
@@ -5474,6 +5483,34 @@ const uint8_t *nvn_sparse_tile_phys(const void *pool, uint64_t a) {
         for (uint64_t k = 1; p && k < 16; k++) { const vpte *f = vpt_get(v, o + (k << 12)); if (vpte_mem(v, f, o + (k << 12)) != p + (k << 12)) p = NULL; }
     }
     pthread_mutex_unlock(&g_vp_mu); return p;
+}
+int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out) {
+    if (mapped_end_out) *mapped_end_out = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    struct vpool *v = vpool_at(pool, a);
+    if (!v || !n) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    uint64_t b = (uint64_t)(uintptr_t)v->base, off = a - b;
+    if (off >= v->size) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    uint64_t end = n > v->size - off ? v->size : off + n;
+    uint64_t mapped_end = 0;
+    int any = 0;
+    for (uint64_t p = off & ~0xFFFull; p < end;) {
+        const vpte *e = vpt_get(v, p);
+        if (!e) { p = ((p >> 21) + 1) << 21; continue; }
+        if (e->phys) {
+            any = 1;
+            uint64_t skip = p < off ? off - p : 0;
+            uint64_t len = (p + 0x1000 <= end ? 0x1000 : end - p) - skip;
+            uint64_t rel_end = (p + skip - off) + len;
+            if (rel_end > mapped_end) mapped_end = rel_end;
+            if (dst) memcpy(dst + (p + skip - off), vpte_mem(v, e, p) + skip, len);
+            else if (!mapped_end_out) break;
+        }
+        p += 0x1000;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    if (mapped_end_out) *mapped_end_out = mapped_end;
+    return any;
 }
 // A sparse pool's mapping requests, for a placement sparse texture (nvn_mtl.m sparse_look): walking a texture's pages at each look took half of the submit thread's time in Mario Kart World, held
 // g_vp_mu against the game's own mapping calls, and the dirty-page generation it was gated on moves with any guest write. The log starts at the first call. How many requests the pool has had

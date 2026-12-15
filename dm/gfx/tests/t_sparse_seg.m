@@ -536,6 +536,64 @@ int main(void) { @autoreleasepool {
         mtl_drain(); munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG);
     }
 
+    // 3. Sparse NVN_TEXTURE_TARGET_BUFFER across disjoint runs, growth from single run, and unmapped page 0
+    {
+        uint8_t *pm0 = pages(SEG), *pm1 = pages(SEG), *pm2 = pages(SEG);
+        pool_t p0, p1, p2, virt;
+        pool_init_sz(&p0, pm0, SEG, PHYS);
+        pool_init_sz(&p1, pm1, SEG, PHYS);
+        pool_init_sz(&p2, pm2, SEG, PHYS);
+        pool_init_sz(&virt, NULL, 16 * MB, VIRT_GPU);
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm0)[i] = 0x11223344u;
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm1)[i] = 0xaabbccddu;
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm2)[i] = 0x99887766u;
+
+        // 3a: start with a single 16 KB run at off=0 inside a 128 KB buffer texture -> zero-copy 1-run view clipped to 4096 elems
+        CHECK("map run0 at 0 (16 KB)", map_req1(&virt, &p0, 0, 0, 16 * 1024));
+        NVNtextureBuilder tb; NVNtexture tx_grow;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetWidth(&tb, 32768);   // 128 KB declared
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 0);
+        CHECK("init buffer texture on sparse pool", h_nvnTextureInitialize(&tx_grow, &tb));
+        const tex_t *tg = (const tex_t *)&tx_grow;
+        id<MTLTexture> mt1 = tex_mtl_(tg, NULL);
+        CHECK("initial single-run tbuf uses zero-copy clipped to 4096", mt1 != nil && mt1.width == 4096 && objc_getAssociatedObject(mt1, &g_tbuf_sparse_key) == nil);
+
+        // 3b: map run1 at 64 KB (leaving 48 KB unmapped hole [16KB..64KB)) and verify upgrade without thrashing
+        CHECK("map run1 at 64 KB (16 KB)", map_req1(&virt, &p1, 64 * 1024, 0, 16 * 1024));
+        own_note(tg->serial);
+        id<MTLTexture> mt2 = tex_mtl_(tg, NULL);
+        CHECK("disjoint tbuf upgrades to 80 KB (20480 elems)", mt2 != nil && mt2 != mt1 && mt2.width == 20480 && objc_getAssociatedObject(mt2, &g_tbuf_sparse_key) != nil);
+        if (mt2 && mt2.buffer && mt2.buffer.contents) {
+            const uint32_t *u = (const uint32_t *)((const uint8_t *)mt2.buffer.contents + mt2.bufferOffset);
+            CHECK("disjoint tbuf run0, hole, run1 data match", u[0] == 0x11223344u && u[4096] == 0u && u[16383] == 0u && u[16384] == 0xaabbccddu && u[20479] == 0xaabbccddu);
+        }
+        id<MTLTexture> mt2_again = tex_mtl_(tg, NULL);
+        CHECK("unchanged sparse tbuf reuses cached MTLTexture without rebuild", mt2_again == mt2);
+        h_nvnTextureFinalize(&tx_grow);
+
+        // 3c: unmapped page 0 ([0..64KB) unmapped, [64KB..80KB) mapped at pool offset 2*SEG)
+        CHECK("map run2 at 2*SEG+64 KB with unmapped head", map_req1(&virt, &p2, 2 * SEG + 64 * 1024, 0, 16 * 1024));
+        NVNtexture tx_head0;
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
+        CHECK("init tbuf with unmapped page 0", h_nvnTextureInitialize(&tx_head0, &tb));
+        id<MTLTexture> mt3 = tex_mtl_((const tex_t *)&tx_head0, NULL);
+        CHECK("tbuf with unmapped page 0 builds to mapped end (20480 elems)", mt3 != nil && mt3.width == 20480);
+        if (mt3 && mt3.buffer && mt3.buffer.contents) {
+            const uint32_t *u3 = (const uint32_t *)((const uint8_t *)mt3.buffer.contents + mt3.bufferOffset);
+            CHECK("tbuf unmapped head is 0 and tail run matches", u3[0] == 0u && u3[16383] == 0u && u3[16384] == 0x99887766u);
+        }
+        h_nvnTextureFinalize(&tx_head0);
+
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
+        mtl_drain(); munmap(pm0, SEG); munmap(pm1, SEG); munmap(pm2, SEG);
+    }
+
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

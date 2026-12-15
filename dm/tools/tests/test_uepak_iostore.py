@@ -333,6 +333,11 @@ class IoStore(unittest.TestCase):
             with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(rec, 5)]), 'A')   # a pixel shader filed as compute
         with patch.object(ss, 'nvn2_stage', return_value='ms'), patch.object(ss, 'check', return_value=None):
             self.assertEqual(ss.ue_shaders(self.decoded_archive([(rec, 1)]), 'A')[0][1], 'ms')   # UE 5's 1 is mesh, UE 4's hull
+        with patch.object(ss, 'nvn2_stage', side_effect=['vs', 'ms', 'ps', 'gs', 'cs']), patch.object(ss, 'check', return_value=None):
+            got = ss.ue_shaders(self.decoded_archive([(rec, 0), (rec, 1), (rec, 5), (rec, 6), (rec, 7)]), 'A')   # UE 4 + Mesh/Amplification (FINAL FANTASY VII REBIRTH)
+            self.assertEqual([st for _, st, _, _ in got], ['vs', 'ms', 'ps', 'gs', 'cs'])
+        with patch.object(ss, 'nvn2_stage', side_effect=['ps', 'cs']), patch.object(ss, 'check', return_value=None):
+            with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(rec, 3), (rec, 7)]), 'A')   # mixing UE 5 pixel (3) with UE 4+Mesh compute (7)
         with self.assertRaises(SystemExit): ss.ue_shaders(self.decoded_archive([(b'neither' * 20, 3)]), 'A')
 
     def test_lslg_ray_hit_group_keeps_both_modules(self):

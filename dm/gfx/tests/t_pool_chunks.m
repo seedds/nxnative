@@ -102,16 +102,17 @@ int main(void) { @autoreleasepool {
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
         CHECK("the entry holds the whole chunk", r[0] <= chunk << DMSH_GMEM_HINT_SHIFT && r[1] >= (chunk + 1) << DMSH_GMEM_HINT_SHIFT);
     }
-    // Single-entry < 2 MiB sparse pools get a 2 MiB hint, multi-entry chunks stay unhinted, and a 4 GiB-straddling pool splits so every entry has span > 0
+    // Single-entry < chunk sparse pools get a chunk hint, multi-entry chunks stay unhinted, and a 4 GiB-straddling pool splits so every entry has span > 0
     {
         size_t pg = (size_t)getpagesize();
-        // Allocate a 6 MiB region aligned to 2 MiB so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
-        uint8_t *reg = mmap(NULL, 8 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        const size_t chunk = (size_t)1 << DMSH_GMEM_HINT_SHIFT;
+        // Allocate a 3-chunk region aligned to chunk so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
+        uint8_t *reg = mmap(NULL, 3 * chunk, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (reg == MAP_FAILED) abort();
-        uintptr_t a2 = ((uintptr_t)reg + (2 * MB - 1)) & ~(uintptr_t)(2 * MB - 1);
-        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in chunk a2 (not 2 MiB-aligned!)
-        uint8_t *sh0 = (uint8_t *)(a2 + 2 * MB);                // two pools sharing chunk a2 + 2 MiB
-        uint8_t *sh1 = (uint8_t *)(a2 + 2 * MB + 256 * 1024);
+        uintptr_t a2 = ((uintptr_t)reg + (chunk - 1)) & ~(uintptr_t)(chunk - 1);
+        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in chunk a2 (not chunk-aligned!)
+        uint8_t *sh0 = (uint8_t *)(a2 + chunk);                  // two pools sharing chunk a2 + chunk
+        uint8_t *sh1 = (uint8_t *)(a2 + chunk + 256 * 1024);
         mtl_pool_add(lone, 64 * 1024); mtl_pool_add(sh0, 64 * 1024); mtl_pool_add(sh1, 64 * 1024);
         mtl_pool_addressed(lone, 64 * 1024); mtl_pool_addressed(sh0, 64 * 1024); mtl_pool_addressed(sh1, 64 * 1024);
         // Synthetic 4 GiB-straddling pool_ent reusing lone's Metal buffer to test gmem_map's 4 GiB boundary split
@@ -130,10 +131,10 @@ int main(void) { @autoreleasepool {
         uint32_t h_lone; memcpy(&h_lone, map + (c_lone % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_lone);
         unsigned e_lone = h_lone % DMSH_GMEM_MAP_ENTRIES;
         uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
-        CHECK("lone <2 MiB pool gets a 2 MiB chunk hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        CHECK("lone <chunk pool gets a chunk hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
         uint64_t c_sh = (uint64_t)(uintptr_t)sh0 >> DMSH_GMEM_HINT_SHIFT;
         uint32_t h_sh; memcpy(&h_sh, map + (c_sh % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_sh);
-        CHECK("multi-pool 2 MiB chunk stays unhinted", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
+        CHECK("multi-pool chunk stays unhinted", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
         int split_lo_ok = 0, split_hi_ok = 0;
         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
             uint64_t r[2]; uint32_t sp;
@@ -146,7 +147,7 @@ int main(void) { @autoreleasepool {
         finish();
         pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
         mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
-        munmap(reg, 8 * MB); (void)pg;
+        munmap(reg, 3 * chunk); (void)pg;
     }
     // A texture a shader read is made, and goes into a copy-on-write forked table (pool_snap_set) without rebuilding the whole table or applying the budget, leaving the previous
     // table buffer untouched. One nobody read is not made: its entry is its stand-in (pool_stand; the dummy with DM_NVN_POOL_STANDIN=0). A render target no pass has written stays the dummy

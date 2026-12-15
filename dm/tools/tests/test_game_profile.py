@@ -129,14 +129,17 @@ class MemMapLimit(unittest.TestCase):
                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
             return r.returncode, out.read_text() if out.exists() else (r.stderr + r.stdout).strip()
 
-    def test_tristate_macro_and_validation(self):
-        for rows, want in (('', '-1'), ('mem_map_limit\ton\n', '1'), ('mem_map_limit\toff\n', '0')):
-            rc, text = self.header_text(rows)
-            self.assertEqual(rc, 0, text)
-            self.assertIn(f'#define DM_GAME_MEM_MAP_LIMIT {want}', text)
-        rc, out = self.header_text('mem_map_limit\tmaybe\n')
-        self.assertNotEqual(rc, 0)
-        self.assertIn('mem_map_limit must be on or off: maybe', out)
+    def test_retired_mem_map_limit_ignored_with_warning(self):
+        for rows in ('mem_map_limit\ton\n', 'mem_map_limit\toff\n'):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, ID).mkdir()
+                (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                out = Path(d, 'game.h')
+                r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
+                                   env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('mem_map_limit is ignored', r.stderr)
+                self.assertNotIn('DM_GAME_MEM_MAP_LIMIT', out.read_text())
 
     def test_mem_39bit_macro_and_validation(self):
         for rows, want in (('', '0'), ('mem_39bit\ton\n', '1'), ('mem_39bit\toff\n', '0')):
@@ -147,19 +150,19 @@ class MemMapLimit(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('mem_39bit must be on or off: maybe', out)
 
-    def test_multi_program_header_keeps_tristate_type(self):
+    def test_multi_program_header_keeps_scalar_fields(self):
         other = '0400000000F0F001'
         with tempfile.TemporaryDirectory() as d:
             Path(d, ID).mkdir(); Path(d, other).mkdir()
             (Path(d, ID) / 'game.tsv').write_text(TSV + f'programs\t1={other}\n')
-            (Path(d, other) / 'game.tsv').write_text(TSV.replace(ID, other) + 'mem_map_limit\toff\n')
+            (Path(d, other) / 'game.tsv').write_text(TSV.replace(ID, other) + 'mem_39bit\ton\n')
             out = Path(d, 'game.h')
             r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             text = out.read_text()
-            self.assertIn('.mem_map_limit = -1', text)
-            self.assertIn('.mem_map_limit = 0', text)
+            self.assertIn('.mem_39bit = 0', text)
+            self.assertIn('.mem_39bit = 1', text)
 
 
 class ShaderCovers(unittest.TestCase):

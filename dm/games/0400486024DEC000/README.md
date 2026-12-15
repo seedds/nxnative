@@ -7,7 +7,7 @@ A Switch 2 game: updates 1.1.1 (v131072) and 1.1.3 ([Update 1.1.3](#update-113))
 | Setting | Where | Why |
 |---|---|---|
 | `mem_reserve 0x420000000`, `mem_alias 0x200000000`, `mem_stack 0x10000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | the game asks `SetHeapSize` for 0x18ce00000 and needs the larger alias region at the Chamber of Sages transition ([Memory](#memory)) |
-| `mem_map_limit on` | [`game.tsv`](game.tsv) | a map past the application pool fails with ResultLimitReached, as on Horizon. The SDK's allocator keeps freed pages mapped until a map fails, then gives them back ([PR 1444](https://github.com/seedds/nxnative/pull/1444) reports a black screen leaving the Deku Tree without it; not reached here) |
+| Horizon physical-pool limit (`mem_map_limit_on()`, default in host) | `hle_svc.c` (formerly `mem_map_limit on` in `game.tsv`) | a map past the application pool fails with ResultLimitReached, as on Horizon. The SDK's allocator keeps freed pages mapped until a map fails, then gives them back ([PR 1444](https://github.com/seedds/nxnative/pull/1444) reports a black screen leaving the Deku Tree without it; not reached here) |
 | `sys_resource 0x3000000` | `game.tsv` | 48 MB, as the NPDM declares |
 | Dynamic-resolution stub | [`patches.py`](patches.py) (frame step rule, `others`) | full resolution unless the launcher's Dynamic resolution is on ([Dynamic resolution](#dynamic-resolution)) |
 | Movie pictures a frame: up to 2 | [`patches.py`](patches.py) (`MATCH_CUTS`) | the game's movie player takes one picture a frame, so a frame of two vsyncs left the picture behind the movie's sound for good ([Frame rate](#frame-rate)) |

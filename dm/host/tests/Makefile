@@ -571,13 +571,11 @@ $(B)/t_svc_memory_aligned: $(MEM_DEPS) | $(B)
 $(B)/t_svc_memory_39bit: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_39BIT=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_unlimited: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -o $@ t_svc_memory.c
-$(B)/t_svc_memory_auto_nx: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=-1 -DTEST_SDK_OUNCE=0 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_SVC_NO_MAP_LIMIT -o $@ t_svc_memory.c
 $(B)/t_svc_memory_ounce: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=-1 -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_ounce_unlimited: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_SVC_NO_MAP_LIMIT -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_16k: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=address,undefined -DTEST_PAGE_16K -o $@ t_svc_memory.c
 $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
@@ -592,9 +590,8 @@ memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
-memory-unlimited: $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx
+memory-unlimited: $(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_unlimited
-	$(B)/t_svc_memory_auto_nx
 memory-ounce: $(B)/t_svc_memory_ounce
 	$(B)/t_svc_memory_ounce
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_ounce --alias-probe

@@ -30,7 +30,6 @@ zip_store	.zs:.bwav:.webm:.metallib
 # 256 MiB in front + 8 GiB heap + 256 MiB stacks + 8 GiB alias region. At 4 GiB the Chamber of Sages transition runs out of room for a 50.03 MiB address region (#3103).
 mem_reserve	0x420000000
 mem_alias	0x200000000
-mem_map_limit	on
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x3000000

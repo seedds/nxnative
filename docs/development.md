@@ -134,7 +134,7 @@ The host's NFC device (`dm/host/hle_sdk16.c`, the `nn::nfp` family) finds an ami
 `dm/host/hle_svc.c` serializes heap resizing, physical map/unmap, stack
 map/unmap and memory queries with one memory-state lock. The alias bitmap is
 the source of committed/free runs for `QueryMemory` and of committed-byte
-accounting. With `mem_map_limit`, heap growth and physical maps check the same
+accounting. By default (`DM_MEM_MAP_LIMIT=0` turns it off, formerly `mem_map_limit`), heap growth and physical maps check the same
 application-pool budget; overlapping maps charge only newly committed pages.
 Unexpected host protection failures abort before publishing state, including
 the `SetHeapSize` fail-fast check from PR #127.

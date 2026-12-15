@@ -1175,6 +1175,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `check_t_img_pool` covers refresh after the old submission retires a view, preservation of the old table, and GPU read and write behavior for ordinary, atomic, and buffer images.
 - **Found on:** Cyberpunk 2077, Switch 2 update `v262144`.
 
+### Fullscreen uses a 5K drawable on a 4K display
+
+- **Symptom:** the Metal HUD shows 5120×2880 on a 3840×2160 display. With MetalFX enabled the log shows `present upscaling: MetalFX spatial scaler 2560x1440 → 5120x2880`.
+- **Cause:** a Mac desktop set to look like 2560×1440 at 2× has a 5120×2880 backing store. `DmGameView` used that size for the fullscreen drawable, so the final pass produced a larger image than the panel could show. The game's own render targets were unchanged.
+- **Fix:** in `front_mac.m`, `fitDrawable` fits the fullscreen backing size within the display's native pixel dimensions, preserving aspect ratio. `screen_native_pixels` reads modes marked `kDisplayModeNativeFlag` and accounts for rotation. Windows, smaller backing sizes and screens without a known native mode keep their backing size. Fullscreen and screen changes refit the drawable even when the view size stays the same.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) on an HP M27P.
+
 ### The present upscales through MetalFX
 
 - **Symptom:** a game that renders below the screen's resolution looks soft on a phone, in a large Mac window or on a 4K screen.

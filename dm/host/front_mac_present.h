@@ -9,6 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Scaled HiDPI modes can back a fullscreen view with more pixels than the display has.
+// Fit the view uniformly, including when the menu bar or a notch takes part of the screen.
+static inline double front_mac_drawable_scale(int fullscreen, double w, double h, double native_w, double native_h) {
+    if (!fullscreen || w <= 0 || h <= 0 || native_w <= 0 || native_h <= 0) return 1;
+    double sx = native_w / w, sy = native_h / h;
+    double scale = sx < sy ? sx : sy;
+    return scale < 1 ? scale : 1;
+}
+
 enum {
     FRONT_MAC_COMP_AUTO = 0,
     FRONT_MAC_COMP_OFF = -1,

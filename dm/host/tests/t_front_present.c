@@ -7,6 +7,14 @@ static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 
 int main(void) {
+    CHECK(front_mac_drawable_scale(1, 5120, 2880, 3840, 2160) == 0.75, "scaled 4K desktop -> 4K fullscreen");
+    CHECK(front_mac_drawable_scale(0, 5120, 2880, 3840, 2160) == 1, "window keeps its backing size");
+    CHECK(front_mac_drawable_scale(1, 5120, 2880, 5120, 2880) == 1, "native 5K stays 5K");
+    CHECK(front_mac_drawable_scale(1, 2560, 1440, 3840, 2160) == 1, "smaller backing stays smaller");
+    CHECK(front_mac_drawable_scale(1, 5120, 2880, 0, 0) == 1, "unknown native size keeps backing");
+    CHECK(front_mac_drawable_scale(1, 5120, 2800, 3840, 2160) == 0.75, "shorter view fits by width");
+    CHECK(front_mac_drawable_scale(1, 2800, 5120, 2160, 3840) == 0.75, "portrait view fits by height");
+
     // Environment variable parsing
     CHECK(front_mac_composited_mode(NULL) == FRONT_MAC_COMP_AUTO, "NULL -> auto");
     CHECK(front_mac_composited_mode("") == FRONT_MAC_COMP_AUTO, "empty -> auto");

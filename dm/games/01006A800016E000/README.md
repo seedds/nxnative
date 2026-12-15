@@ -63,6 +63,8 @@ No `pad_layout` key (the iPhone pad starts in the 3D layout).
 
 ## Found on this game
 
+- [Launch-format Smash ARC file system tables](../../../docs/reference/shaders.md#launch-format-smash-arc-file-system-tables) on 1.0.0.
+
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
 
 General host changes first needed here; each applies to every game:

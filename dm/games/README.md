@@ -504,6 +504,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Shantae Advance: Risky Revolution](010031101D400000/README.md) | `010031101D400000` | 1.0.925387 (provisional Mac profile) | 19.3.13 | Unity 2022.3.61f1 IL2CPP, FMOD | NVN | — |
 | [Shantae: Half-Genie Hero](0100AE0003424000/README.md) | `0100AE0003424000` | 1.05 (provisional Mac profile) | 1.4.0 | WayForward's engine, FMOD | NVN | — |
 | [Shantae: Risky's Revenge - Director's Cut](0100ADA012370000/README.md) | `0100ADA012370000` | 1.01 (provisional Mac profile) | 9.3.1 | WayForward's engine, FMOD | NVN | — |
+| [SHIN MEGAMI TENSEI V](010063B012DC6000/README.md) | `010063B012DC6000` | 1.0.2 | 9.3.1 | Unreal Engine 4.23, CRIWARE | NVN | [60 fps target](010063B012DC6000/README.md#frame-rate) |
 | [SHIN MEGAMI TENSEI V: Vengeance](010069C01AB82000/README.md) | `010069C01AB82000` | 1.0.3 | 15.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](010069C01AB82000/README.md#frame-rate) |
 | [Shin chan: Shiro and the Coal Town](010049901D704000/README.md) | `010049901D704000` | 1.0.2 | 15.3.2 | Unity 2021.3.18f1 IL2CPP, FMOD | NVN | — |
 | [SHINOBI: Art of Vengeance](010046701B488000/README.md) | `010046701B488000` | 1.21 | 18.3.5 | Unity 2021.3.45f2 IL2CPP, Wwise | NVN | — |

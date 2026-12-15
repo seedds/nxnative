@@ -433,7 +433,7 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     dev = device()
 
     def block(lines): return '```\n' + '\n'.join(lines) + '\n```' if lines else 'none'
-    mods_text = (['Mods in the run (its "mods:" lines, logged by ' + log_arc + '):', block(mods)] if mods else
+    mods_text = ([f'Mods in the run (its "mods:" lines, logged by {log_arc}):', block(mods)] if mods else
                  [f'Mods in the run: not recorded by {log_arc} (a host from before its "mods:" lines, or a run that ended before them)' if log_arc else 'Mods in the run: no run log collected'])
     kind = 'Mac app (--platform mac-app)' if app else None
     r = ['# nxnative bug report data', '',

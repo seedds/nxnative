@@ -10,7 +10,7 @@ struct ContentView: View {
     @State private var showMoreBuildOptions = false
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
-    @State private var gameToClean: GameBundle?
+    @State private var cleanConfirmation: (game: GameBundle, target: CleanableBuildTarget)?
     @State private var gameToTrash: GameBundle?
     @State private var missingSourceGame: (game: GameBundle, path: String)?
     @State private var rebuildBatchReport: RebuildBatchReport?
@@ -156,16 +156,18 @@ struct ContentView: View {
         } message: {
             Text(state.cleanMessage ?? "")
         }
-        .confirmationDialog("Delete the build folder of \(gameToClean?.name ?? "")?", isPresented: Binding(
-            get: { gameToClean != nil },
-            set: { if !$0 { gameToClean = nil } }
+        .confirmationDialog("Delete the build folder of \(cleanConfirmation?.game.name ?? "")?", isPresented: Binding(
+            get: { cleanConfirmation != nil },
+            set: { if !$0 { cleanConfirmation = nil } }
         ), titleVisibility: .visible) {
             Button("Delete Build Folder", role: .destructive) {
-                if let game = gameToClean { state.cleanBuildFolder(titleID: game.titleID, name: game.name) }
-                gameToClean = nil
+                if let item = cleanConfirmation {
+                    state.cleanBuildFolder(titleID: item.game.titleID, name: item.game.name, expectedTarget: item.target)
+                }
+                cleanConfirmation = nil
             }
         } message: {
-            Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
+            Text("\(cleanConfirmation?.target.folder.path ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
         }
         .confirmationDialog("Move \(gameToTrash?.name ?? "") to Trash?", isPresented: Binding(
             get: { gameToTrash != nil },
@@ -817,7 +819,11 @@ struct ContentView: View {
                                 }
                             },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
-                            onClean: { gameToClean = game },
+                            onClean: {
+                                if let target = state.cleanableBuildTarget(for: game) {
+                                    cleanConfirmation = (game, target)
+                                }
+                            },
                             onRebuild: { handleRebuild(game) },
                             onRemoveFromLibrary: { state.removePinnedApp(game) },
                             onTrash: { gameToTrash = game }

@@ -318,8 +318,11 @@ public final class AppState {
     public var freshness: [String: AppFreshness] = [:]
     private var freshnessTask: Task<Void, Never>?
 
-    /// Cached cleanable `<title ID>_build` folder per uppercase title ID, refreshed off the main thread.
-    public var cleanableBuildFolders: [String: URL] = [:]
+    /// Cached cleanable `<title ID>_build` target per uppercase title ID, refreshed off the main thread.
+    public var cleanableBuildTargets: [String: CleanableBuildTarget] = [:]
+    public var cleanableBuildFolders: [String: URL] {
+        cleanableBuildTargets.mapValues(\.folder)
+    }
     private var cleanableFoldersTask: Task<Void, Never>?
 
     public func refreshFreshness() {
@@ -351,17 +354,17 @@ public final class AppState {
         let titleIDs = Array(Set(games.map { $0.titleID.uppercased() }))
         let history = buildHistory
         cleanableFoldersTask = Task.detached(priority: .utility) { [weak self] in
-            var found: [String: URL] = [:]
+            var found: [String: CleanableBuildTarget] = [:]
             for tid in titleIDs {
                 if Task.isCancelled { return }
-                if let url = history.cleanableBuildFolder(titleID: tid) {
-                    found[tid] = url
+                if let target = history.cleanableBuildTarget(titleID: tid) {
+                    found[tid] = target
                 }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard !Task.isCancelled else { return }
-                self?.cleanableBuildFolders = found
+                self?.cleanableBuildTargets = found
             }
         }
     }
@@ -807,39 +810,60 @@ public final class AppState {
         buildHistory.load(titleID: game.titleID)
     }
 
-    /// The game's build folder, when the GUI built it and it is there to delete.
+    /// The game's cached cleanable build target, when one is currently eligible to delete.
+    public func cleanableBuildTarget(for game: GameBundle) -> CleanableBuildTarget? {
+        cleanableBuildTargets[game.titleID.uppercased()]
+    }
+
+    /// The game's build folder, when the GUI or CLI built it and it is eligible to delete.
     public func cleanableBuildFolder(for game: GameBundle) -> URL? {
-        cleanableBuildFolders[game.titleID.uppercased()]
+        cleanableBuildTarget(for: game)?.folder
     }
 
     /// What the last Clean Build Folder did, for an alert.
     public var cleanMessage: String?
 
-    /// Deletes the game's build folder off the main thread while holding `isCleaningBuildFolder` so incoming builds
-    /// queue until deletion completes or fails, then starts the next queued build if any.
-    public func cleanBuildFolder(titleID: String, name: String, then: (@MainActor @Sendable () -> Void)? = nil) {
-        guard !isBuildBusy, let target = buildHistory.cleanableBuildTarget(titleID: titleID) else {
+    /// Revalidates `expectedTarget` against current build history immediately before deletion off the main thread,
+    /// holding `isCleaningBuildFolder` so incoming builds queue until deletion completes, cancels, or fails,
+    /// then starts the next queued build if any.
+    public func cleanBuildFolder(
+        titleID: String,
+        name: String,
+        expectedTarget: CleanableBuildTarget,
+        then: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        guard !isBuildBusy else {
             then?()
             return
         }
         let tid = titleID.uppercased()
-        let folder = target.folder
-        let savedConfig = target.config
+        let history = buildHistory
+        let expectedFolder = expectedTarget.folder
+        let expectedIdentity = expectedTarget.identity
         isCleaningBuildFolder = true
         Task.detached(priority: .utility) { [weak self] in
             let message: String
             let deleted: Bool
             do {
-                try BuildFolderCleaner.delete(folder, savedConfig: savedConfig)
-                message = "\(name): build folder cleared."
-                deleted = true
+                switch try history.cleanConfirmedBuildFolder(
+                    titleID: tid,
+                    expectedFolder: expectedFolder,
+                    expectedIdentity: expectedIdentity
+                ) {
+                case .deleted:
+                    message = "\(name): build folder cleared."
+                    deleted = true
+                case .cancelled(let reason):
+                    message = "\(name): cleanup cancelled — \(reason)"
+                    deleted = false
+                }
             } catch {
-                message = "Could not delete \(folder.path): \(error.localizedDescription)"
+                message = "Could not delete \(expectedFolder.path): \(error.localizedDescription)"
                 deleted = false
             }
             await MainActor.run {
                 guard let self else { then?(); return }
-                if deleted { self.cleanableBuildFolders.removeValue(forKey: tid) }
+                if deleted { self.cleanableBuildTargets.removeValue(forKey: tid) }
                 self.refreshCleanableBuildFolders()
                 self.cleanMessage = message
                 self.isCleaningBuildFolder = false
@@ -923,14 +947,21 @@ public final class AppState {
         }
         currentBuild = nil
 
-        var cleanAfter: (tid: String, name: String)?
+        var cleanAfter: (tid: String, name: String, target: CleanableBuildTarget)?
         if status.isSuccess {
             buildFraction = 1.0
             if let tid = detected?.titleID, let finished {
                 let remember = finished.remember ?? finished.config
                 buildHistory.recordCompletedBuild(remember, buildFolder: detected?.buildPath, titleID: tid)
-                if finished.config.cleanAfterBuild {
-                    cleanAfter = (tid, detected?.name ?? tid)
+                if finished.config.cleanAfterBuild,
+                   let buildPath = detected?.buildPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !buildPath.isEmpty {
+                    let url = URL(fileURLWithPath: buildPath)
+                    cleanAfter = (
+                        tid,
+                        detected?.name ?? tid,
+                        CleanableBuildTarget(folder: url, config: remember, identity: BuildFolderIdentity.capture(at: url))
+                    )
                 }
             }
             if let outPath = detected?.outPath {
@@ -943,8 +974,8 @@ public final class AppState {
         }
 
         if let clean = cleanAfter {
-            // If deletion starts, isCleaningBuildFolder holds the queue until completion; if ineligible, startNextBuild runs now.
-            cleanBuildFolder(titleID: clean.tid, name: clean.name)
+            // If deletion starts, isCleaningBuildFolder holds the queue until completion or cancellation; otherwise startNextBuild runs now.
+            cleanBuildFolder(titleID: clean.tid, name: clean.name, expectedTarget: clean.target)
         }
         startNextBuild()
     }

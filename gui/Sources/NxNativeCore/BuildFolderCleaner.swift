@@ -15,6 +15,9 @@ public enum BuildFolderCleaner {
         guard isBuildFolderName(folder.lastPathComponent) else {
             return "Not a build folder (<title ID>_build): \(folder.path)"
         }
+        if isSymbolicLink(at: folder) {
+            return "Build folder is a symbolic link: \(folder.path)"
+        }
         if entryPresent(at: folder.appendingPathComponent("run")) {
             return "Build folder holds CLI Mac play data (run/): \(folder.path)"
         }
@@ -55,6 +58,11 @@ public enum BuildFolderCleaner {
             ])
         }
         try FileManager.default.removeItem(at: folder)
+    }
+
+    private static func isSymbolicLink(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
     }
 
     private static func entryPresent(at url: URL) -> Bool {

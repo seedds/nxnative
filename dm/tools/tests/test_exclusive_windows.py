@@ -22,7 +22,7 @@ scope = dict(vars(nso_asm), re=re, struct=struct, combinations=combinations, md=
              patch=bytearray(), PATCH_BASE=0x10000, KEY_PAGE_OFF=0x8000,
              KEY_INDEX={'K18': 0}, fix=[])
 names = {'here', 'emit', 'emit_key_addr', 'emit_slot_addr', 'dis', 'regset', 'num',
-         'has18', 'regs_in', 'pick', 'subst', 'split_window', 'find_windows', 'window_adrp', 'check_window_branches', 'site_window', 'site_retry_window', 'BX', 'reach_via'}   # BX and reach_via (with REACH, _holes and _hops): the site's branches, through a hop where a b does not reach
+         'has18', 'regs_in', 'pick', 'subst', 'retry_block', 'backward_retries', 'split_window', 'find_windows', 'window_adrp', 'check_window_branches', 'site_window', 'site_retry_window', 'BX', 'reach_via'}   # BX and reach_via (with REACH, _holes and _hops): the site's branches, through a hop where a b does not reach
 tree = ast.parse((TOOLS / 'patch_nso.py').read_text())
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names or isinstance(n, ast.Assign) and {getattr(t, 'id', None) for t in ast.walk(n.targets[0])} & {'REACH', '_holes'}],
                         type_ignores=[]), str(TOOLS / 'patch_nso.py'), 'exec'), scope)
@@ -81,6 +81,40 @@ class ExclusiveWindows(unittest.TestCase):
         run, rows = self.rewrite({0x100: words})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(['0x100', 'W', '0x118'], rows)
+
+    def backward_loop(self):
+        # The initial path skips the store. Compare mismatch clears the reservation; a failed store retries the same load.
+        return [nso_asm.B(0x100, 0x120), 0xc802fc23, nso_asm.CBNZW(2, 0x108, 0x120),
+                nso_asm.B(0x10c, 0x134), CLREX, nso_asm.NOP, nso_asm.B(0x118, 0x120), nso_asm.NOP,
+                0xc85ffc24, nso_asm.CMPR(4, 18), 0x54000000 | (((0x104 - 0x128) >> 2) & 0x7ffff) << 5,
+                nso_asm.B(0x12c, 0x110), nso_asm.NOP, 0xd65f03c0]
+
+    def test_store_first_retry_keeps_comparison_and_store_in_one_copy(self):
+        rb = scope['backward_retries'](decode(self.backward_loop(), 0x100))
+        self.assertEqual(len(rb), 1)
+        self.assertEqual([[x.address for x in part] for part in rb[0]], [[0x120, 0x124, 0x128], [0x104, 0x108]])
+        scope['site_retry_window']([(rb[0][0], 0x12c), (rb[0][1], 0x10c)])
+        copied = list(md.disasm(bytes(scope['patch']), scope['PATCH_BASE']))
+        load = next(x for x in copied if x.mnemonic == 'ldaxr')
+        store = next(x for x in copied if x.mnemonic == 'stlxr')
+        self.assertEqual(next(x for x in copied if x.mnemonic == 'b.eq').operands[-1].imm, store.address)
+        self.assertEqual(next(x for x in copied if x.mnemonic == 'cbnz').operands[-1].imm, load.address)
+        self.assertFalse(any(scope['has18'](x) for x in copied))
+        run, rows = self.rewrite({0x100: self.backward_loop()})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("'retry_window': 1", run.stdout)
+        self.assertFalse(any(row[0] == '0x124' for row in rows), 'the x18 comparison must not get its own reservation-breaking stub')
+
+    def test_store_first_retry_rejects_other_address_or_no_clear(self):
+        words = self.backward_loop(); words[1] = 0xc802fc43  # store through x2, load through x1
+        self.assertEqual(scope['backward_retries'](decode(words, 0x100)), [])
+        words = self.backward_loop(); words[4] = nso_asm.NOP
+        self.assertEqual(scope['backward_retries'](decode(words, 0x100)), [])
+
+    def test_external_branch_cannot_enter_store_first_retry_tail(self):
+        run, _ = self.rewrite({0x100: self.backward_loop(), 0x200: [nso_asm.B(0x200, 0x104), 0xd65f03c0]})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('branch into backward retry copy 200', run.stderr)
 
     def test_external_function_cannot_enter_window_interior(self):
         words = [LDAXRB, cbz(18, 0x104, 0x110), CLREX,

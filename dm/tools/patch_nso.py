@@ -881,6 +881,36 @@ def retry_block(insl, k, wseg):
         if q.mnemonic in ('b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') or q.mnemonic.startswith('b.') or q.mnemonic in EXCL_ST: return None
     return None
 
+def backward_retries(insl):
+    """Compare-exchange laid out store-first: store; cbnz status,load; ...; load; cmp; b.eq store; b clrex.
+    The load's next store in address order can belong to another atomic update. Recognize the actual backward pair before finding linear windows."""
+    by_addr = {x.address: k for k, x in enumerate(insl)}
+    out = []
+    for k, x in enumerate(insl):
+        if x.mnemonic != 'b.eq': continue
+        p = by_addr.get(x.operands[-1].imm)
+        if p is None or p + 1 >= k: continue
+        st, status = insl[p:p + 2]
+        if st.mnemonic not in ('stxr', 'stlxr') or status.mnemonic != 'cbnz': continue
+        rb = retry_block(insl, k, [st, status])
+        if not rb: continue
+        if any(b.address != a.address + 4 for part in rb for a, b in zip(part, part[1:])): continue
+        load = rb[0][0]
+        if load.mnemonic not in ('ldxr', 'ldaxr') or status.operands[-1].imm != load.address: continue
+        if status.operands[0].reg != st.operands[0].reg: continue
+        if load.operands[-1].mem.base != st.operands[-1].mem.base: continue
+        if load.reg_name(load.operands[0].reg)[0] != st.reg_name(st.operands[1].reg)[0]: continue
+        # The unequal comparison must abandon the reservation, rather than carry it through the copy's exit stub into another store-exclusive.
+        if k + 1 >= len(insl): continue
+        end = insl[k + 1]
+        if end.mnemonic == 'b':
+            q = by_addr.get(end.operands[-1].imm)
+            if q is None: continue
+            end = insl[q]
+        if end.mnemonic != 'clrex': continue
+        out.append(rb)
+    return out
+
 def site_retry_window(parts):
     """A retry block (see retry_block) gets a patch copy of its own: it cannot jump into the window's copy, because the x18 stand-in would have to be loaded
     between its exclusive load and the store. parts = [(retry block, its fall-through), (window from the store on, the window's fall-through)] are copied one
@@ -1367,6 +1397,7 @@ def pieces(fa, fb):
     return [(fa + 4 * p, fa + 4 * q) for p, q in zip(b, b[1:])], far
 funcs = sorted({func_of(a) for a, (k, _) in kinds.items() if k == 'x18'})
 far_into, rmid_all, newly_accepted, split_mid = [], set(), set(), set()
+back_no_entry, back_sources = set(), set()
 if any(fb - fa > BIG_FN for fa, fb in funcs):
     sites18 = sorted(a for a, (k, _) in kinds.items() if k == 'x18'); split = []
     for fa, fb in funcs:
@@ -1446,6 +1477,21 @@ for fa, fb in funcs:
     insl = disasm_fn(fa, fb)
     by_address = None
     ws, sps = find_windows(insl)
+    back = backward_retries(insl)
+    back_heads = {rb[0][0].address for rb in back}
+    ws = [w for w in ws if w[0].address not in back_heads]
+    # A store in an ordinary forward window already gets its retry copy in the entry check below.
+    inwin = {x.address for w in ws for x in w}
+    back = [rb for rb in back if rb[1][0].address not in inwin and any(has18(x) for part in rb for x in part)]
+    back_hidden = {x.address for rb in back for x in rb[1]}
+    back_branches = {rb[0][-1].address for rb in back}
+    back_mid = {x.address for rb in back for part in rb for x in part[1:]}
+    back_no_entry.update(back_hidden | back_mid)
+    back_sources.update(back_branches)
+    for rb in back:
+        assert not any(x.address in inwin for part in rb for x in part), f'backward retry overlaps a window {rb[0][0].address:x}'
+        retries.append([(rb[0], rb[0][-1].address + 4), (rb[1], rb[1][-1].address + 4)])
+        done.update(x.address for part in rb for x in part)
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
@@ -1487,10 +1533,11 @@ for fa, fb in funcs:
             jumps[ins.address] = (base, width)
     # No jump may land in the middle of a window, except a retry block's branch onto the window's store-exclusive (retry_block), which gets a copy of its own
     inwin = {x.address for wseg in ws for x in wseg}; heads = {wseg[0].address for wseg in ws}
-    rmid = set()
+    rmid = set(back_mid)
     for k, x in enumerate(insl):
         if x.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or x.mnemonic.startswith('b.'):
             t = x.operands[-1].imm
+            assert t not in back_hidden or x.address in back_branches, f'branch into backward retry store {x.address:x}'
             if t in inwin and t not in heads:
                 wseg = next(w for w in ws if any(y.address == t for y in w))
                 if x.mnemonic != 'bl' and any(y.address == x.address for y in wseg):
@@ -1512,6 +1559,8 @@ for fa, fb in funcs:
     for a_, tgt in tabjumps.items():
         if fa <= a_ < fb: assert not any(t in inwin and t not in heads for t in tgt), f'jump table target into window {a_:x}'
     rmid_all |= rmid
+for at, tgt in tabjumps.items():
+    assert not any(t in back_no_entry for t in tgt), f'jump table target into backward retry copy {at:x}'
 if far_into:   # functions analysed in pieces (pieces above): their far b / bl, and every jump table's targets (a cut may follow a br x18), may not land inside a window or a retry block
     win_mid = {x.address for wseg in windows for x in wseg[1:]} | split_mid
     for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
@@ -1541,7 +1590,7 @@ for (fa, fb), ts in outside.items():
     found, _ = solve_fn(fa, fb, disasm_fn(fa, fb), ts)
     for at in before:
         if at in tabjumps: assert set(found.get(at) or ()) == set(tabjumps[at]), f'jump table {at:x}: an entry from another function is not proved'
-if new_mid:
+if new_mid or back_no_entry:
     for start, end in CODE_RANGES:
         for at in range(start, end - 3, 4):
             w = struct.unpack_from('<I', IMG, at)[0]; t = w >> 24
@@ -1550,6 +1599,7 @@ if new_mid:
             elif t & 0x7C == 0x14: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
             else: continue
             dest = at + 4 * d
+            assert dest not in back_no_entry or at in back_sources, f'branch into backward retry copy {at:x}'
             if dest in new_mid: assert func_of(at) == func_of(dest), f'branch into window from another function {at:x}'
 
 if GAP:

@@ -696,3 +696,10 @@ To enroll a cut for any game's own module:
 ## Checking a rewriter change
 
 Rewrite every extracted module of every title with the old and the new `patch_nso.py` and compare all outputs; only `build_src.sha256` (the rewriter's own hash) may differ for titles the change is not meant for.
+
+### Store-first compare-exchange loops
+
+- **Symptom:** `AssertionError: branch into window 36560c` while rewriting `main`.
+- **Cause:** the compiler placed `stlxr; cbnz status,load` before `ldaxr; cmp; b.eq store; b clrex`. The linear window search paired that load with the next unrelated store in address order. A branch between the two updates then appeared to enter a window's interior. Rewriting an `x18` comparison between the actual load and backward store separately would also disturb the exclusive reservation.
+- **Fix:** `backward_retries` recognizes the backward pair first: the same address and width, the store's status register branching back to the load, a straight-line load-to-compare branch, and a comparison-failure path to `clrex`. Its load is excluded from linear windows. When the pair uses `x18`, both parts share a `site_retry_window` copy and stand-in register. Direct branches and recognized jump-table targets cannot enter the copied parts' interiors or the otherwise unreachable original store block. Unrecognized indirect entries are not proven absent. Synthetic tests inspect both copied branch targets and reject external store entries and mismatched addresses.
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md), base game 1.0.0.

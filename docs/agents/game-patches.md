@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 73 `fingerprint` / `fingerprint + find` groups (30 already carrying multiple variants), and 53 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 71 `fingerprint` / `fingerprint + find` groups (29 already carrying multiple variants), and 55 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -101,7 +101,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` (2 fns, 2 variants) |
 | [LUNAR Remastered Collection (0100DCD01E9EE001)](#lunar-remastered-collection-0100dcd01e9ee001) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [LUNAR Remastered Collection (0100DCD01E9EE002)](#lunar-remastered-collection-0100dcd01e9ee002) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
-| [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
+| [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Mario Tennis Aces](#mario-tennis-aces) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (2 variants) |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (2 variants) |
@@ -144,7 +144,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 2 variants) |
-| [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` | `fingerprint + find` |
+| [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
@@ -567,10 +567,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Mario Kart World](../../dm/games/0400C3F00006E000/README.md), `0400C3F00006E000`, [patches.py](../../dm/games/0400C3F00006E000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: v0 and 1.8.0 mains: one function with each fingerprint, the sites and the free registers read by disassembly (2026-11-08, 1.8.0 2026-11-12): frame interval from the host's step. The game's own interval choice, found by its function's fingerprint on any build that keeps the function
+- **`game`**, frame rate, at goal, checked: v0 and 1.8.0 mains: structural match and byte-identical rewrite verified offline on 1.8.0 (d00e4f39); x16/x17 unused and sites checked (2026-12-16): frame interval from the host's step. The game's own interval choice, located structurally in the QueryDisplayHdrStatus caller on any build keeping those mode/interval fields and free x16/x17
 
-- **function-matched frame step** (`main` of builds without FRAME_STEP): frame interval from the host's step: a function of 0x290 bytes, `+0xa0` in it
-- **function-matched frame step** (`main` of builds without FRAME_STEP): frame interval from the host's step: a function of 0x28c bytes, `+0xa4` in it
+- **anchored frame step** (`main` of builds without FRAME_STEP): frame interval from the host's step: nn::vi::QueryDisplayHdrStatus caller selecting [x19, #0x210] frame mode and [x19, #0x214] present interval, its sites checked in each build's code; on the reviewed builds `+0xa0` in it; `+0xa4` in it
 
 ### Mario Tennis Aces
 
@@ -958,9 +957,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [The Elder Scrolls V: Skyrim Anniversary Edition](../../dm/games/04008C6024BB4000/README.md), `04008C6024BB4000`, [patches.py](../../dm/games/04008C6024BB4000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: the 1.7.86.0 preference initializer and both references to uVisualFidelity:Display: native Performance mode default. The game's own Performance mode couples the native frame interval to the appropriate resolution and quality settings.
+- **`game`**, frame rate, at goal, checked: the 1.7.86.0 preference initializer and both references to uVisualFidelity:Display verified structurally with w10 liveness and rewrite parity (2026-12-16): native Performance mode default. The game's own Performance mode couples the native frame interval to the appropriate resolution and quality settings.
 
-- **anchored stub** (`main` of builds without STUBS): native Performance mode default: the unique 0x21b4-byte function with the reviewed fingerprint, on the reviewed builds `+0x6cc`, `+0x760` in it
+- **anchored stub** (`main` of builds without STUBS): native Performance mode default: uVisualFidelity:Display string references and default str wzr, [x8, #8] stores, on the reviewed builds `+0x6cc`, `+0x760` in it
 
 ### The Great Ace Attorney Chronicles
 

@@ -2400,19 +2400,20 @@ void front_run(void (*guest)(void)) {
         // DM_WINDOW_TOP=1 (scripts/regress.py): a host another process starts is not activated (its focus state stays 2), so its window opened behind other apps' windows where
         // macOS throttles the display link (Breath of the Wild stepped up to 3 vsyncs at boot and stayed at 20 fps). A floating window still pinned to one Space is throttled
         // the same way when the user switches Spaces; joining every Space needs FullScreenAuxiliary instead of FullScreenPrimary (AppKit forbids combining CanJoinAllSpaces and
-        // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP is set.
+        // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP is set. DM_WINDOW_TOP=float, a launcher's "keep window on top" for players,
+        // sets only the floating level: the window stays on its own Space and can still go fullscreen.
         int want_top = front_mac_window_top(getenv("DM_WINDOW_TOP"));
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
         int asked_fs = front_mac_want_fullscreen(fs, 0);
         int want_fs = front_mac_want_fullscreen(fs, want_top);
-        if (want_top) {
+        if (want_top == FRONT_MAC_TOP_SPACES) {
             win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-            win.level = NSFloatingWindowLevel;
         } else {
             // Fullscreen: without FullScreenPrimary the green button only zooms the window. The present path already scales
             // the game picture to fit the drawable with black bars around it, so fullscreen keeps the game's aspect ratio.
             win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         }
+        if (want_top) win.level = NSFloatingWindowLevel;
         // Scripted controller input and DM_PAD_BACKGROUND=1 reach the game independently of the Mac key window. Keep the guest in focus by default so a desktop
         // focus change cannot pause or freeze its world while a script or background controller plays it. DM_FOCUS_KEEP=0 opts back into desktop focus changes.
         g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"),
@@ -2500,8 +2501,12 @@ void front_run(void (*guest)(void)) {
         // DM_WINDOW_TOP=1 orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
             [win orderFrontRegardless];
-            LOG("front end: window kept in front, on every Space (DM_WINDOW_TOP)");
-            if (asked_fs) LOG("front end: ignoring DM_FULLSCREEN while DM_WINDOW_TOP is set");
+            if (want_top == FRONT_MAC_TOP_SPACES) {
+                LOG("front end: window kept in front, on every Space (DM_WINDOW_TOP)");
+                if (asked_fs) LOG("front end: ignoring DM_FULLSCREEN while DM_WINDOW_TOP is set");
+            } else {
+                LOG("front end: window kept in front, fullscreen still allowed (DM_WINDOW_TOP=float)");
+            }
         }
         // Covered, the display link would pace the game at that rate (Star Fox: 333 ms frames while the player typed in another app), so the present thread paces presents by the
         // host's clock until the window is visible again (nvn_mtl.m link_sync). The state is read once more a second after opening: a window that opens behind another and stays

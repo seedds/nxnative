@@ -62,8 +62,9 @@ int main(void) {
     CHECK(front_mac_window_top("") == 0, "DM_WINDOW_TOP empty -> off");
     CHECK(front_mac_window_top("0") == 0, "DM_WINDOW_TOP=0 -> off");
     CHECK(front_mac_window_top("bogus") == 0, "DM_WINDOW_TOP non-numeric -> off");
-    CHECK(front_mac_window_top("1") == 1, "DM_WINDOW_TOP=1 -> on");
-    CHECK(front_mac_window_top("2") == 1, "DM_WINDOW_TOP nonzero -> on");
+    CHECK(front_mac_window_top("1") == FRONT_MAC_TOP_SPACES, "DM_WINDOW_TOP=1 -> on every Space");
+    CHECK(front_mac_window_top("2") == FRONT_MAC_TOP_SPACES, "DM_WINDOW_TOP nonzero -> on every Space");
+    CHECK(front_mac_window_top("float") == FRONT_MAC_TOP_FLOAT, "DM_WINDOW_TOP=float -> floating level only");
 
     CHECK(front_mac_want_fullscreen(NULL, 0) == 0, "DM_FULLSCREEN unset -> window");
     CHECK(front_mac_want_fullscreen("0", 0) == 0, "DM_FULLSCREEN=0 -> window");
@@ -71,6 +72,8 @@ int main(void) {
     CHECK(front_mac_want_fullscreen("yes", 0) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
     CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
     CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
+    CHECK(front_mac_want_fullscreen("1", FRONT_MAC_TOP_FLOAT) == 1, "DM_WINDOW_TOP=float keeps startup DM_FULLSCREEN=1");
+    CHECK(front_mac_want_fullscreen("0", FRONT_MAC_TOP_FLOAT) == 0, "DM_WINDOW_TOP=float with DM_FULLSCREEN=0 -> window");
 
     // DM_SCREEN selection: all-ASCII digits = CGDirectDisplayID (NSScreenNumber), #<n> = 0-based index, else case-insensitive substring
     const front_mac_screen_info screens[] = {

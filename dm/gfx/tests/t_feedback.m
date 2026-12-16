@@ -404,6 +404,11 @@ static void tile_case(const char *dir) {
     NSError *bfe = nil;
     id<MTLLibrary> bfl = lib_from_file([d stringByAppendingPathComponent:@"fedcba9876543210_bf.metallib"], &bfe);
     CHECK(bfl && [bfl.functionNames containsObject:@"main0_f"], "the folded tile-read library exposes main0_f");
+    CHECK(bfl && [bfl.label isEqualToString:@"fedcba9876543210_bf"], "a loaded library's Metal label is its filename stem");
+    CHECK(lib_mark_file(vl, @"/shaders/rt_library_b.metallib") == vl && [vl.label isEqualToString:@"rt_library_b"] &&
+          lib_mark_file(vl, @"/shaders/0123456789abcdef_1122334455667788_m3.metallib") == vl && [vl.label isEqualToString:@"0123456789abcdef_1122334455667788_m3"] &&
+          lib_mark_file(vl, @"/shaders/.metallib") == vl && [vl.label isEqualToString:@".metallib"],
+          "lib_mark_file strips .metallib for guest and RT libraries without producing an empty label");
     NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
     vs->stage = 0; strcpy(vs->key, "0123456789abcdef_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     for (NSNumber *k in facts[@"screen"]) vs->rf.scr_locn |= 1u << k.intValue;

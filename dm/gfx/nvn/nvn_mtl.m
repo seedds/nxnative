@@ -12326,8 +12326,15 @@ static id<MTLLibrary> lib_tag_bytes(id<MTLLibrary> lib, const void *p, size_t n)
     objc_setAssociatedObject(lib, &g_lib_sha256, @(up), OBJC_ASSOCIATION_COPY_NONATOMIC);
     return lib;
 }
+// Remember the file name for prewarm export (g_lib_file) and set MTLLibrary.label to its stem (e.g. bc32c2324a8a7660_b, <vs>_<gs>_m3, rt_library_b), so Metal GPU captures
+// (gpudebug, Xcode's Metal debugger) identify which guest shader each library is instead of "MTLLibrary N". Pipeline descriptor labels stay untouched (PSO_WHOLE / PSO_FACE are
+// markers). The GL and Vulkan layers already name each Metal function after its guest shader key (gl_<key>, vk_<key>) and do not need library labels
 static id<MTLLibrary> lib_mark_file(id<MTLLibrary> lib, NSString *path) {
-    if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSString *f = path.lastPathComponent;
+    if (!lib || !f.length) return lib;
+    objc_setAssociatedObject(lib, &g_lib_file, f, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if ([lib respondsToSelector:@selector(setLabel:)])
+        lib.label = [f hasSuffix:@".metallib"] && f.length > 9 ? [f substringToIndex:f.length - 9] : f;
     return lib;
 }
 // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
@@ -12420,7 +12427,7 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
                     plain_compile_begin();
                     NSError *error = nil;
                     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
-                    return lib_tag(compile_done(lib, error, err), lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding]));
+                    return lib_mark_file(lib_tag(compile_done(lib, error, err), lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])), path);
                 }
             }
         }

@@ -1297,6 +1297,9 @@ def prewarm_export(host, lib_dir, shader_map, rows, work, zero, mwa=True, rop_f1
     for ln in text.splitlines():
         if 'pipeline prebuild: exported ' in ln: print('pso_offline: prewarm: ' + ln.split('pipeline prebuild: ', 1)[1], flush=True)
     (staging / 'key').write_text(key + '\n')
+    # Keep the catalog for the cached archives until prewarm_compile reads it, even if another export follows a cancellation.
+    current, previous = made / 'prewarm_export.json', pw / 'previous.json'
+    if current.is_file() and not previous.is_file(): os.replace(current, previous)
     shutil.rmtree(made, ignore_errors=True)
     os.replace(staging, made)
     return made, False
@@ -1484,6 +1487,7 @@ def update_prewarm_keys(path, entries):
     if not keys:
         path.unlink(missing_ok=True)
         return
+    # For bundled prewarm, a complete index covers every published entry. The host skips unlisted pipelines left in a reused archive.
     data = b'DMPSOIX2' + struct.pack(f'<II{len(keys)}Q', len(keys) == len(entries), len(keys), *keys)
     if path.is_file() and path.read_bytes() == data: return
     part = path.with_name(path.name + '.partial')
@@ -1528,27 +1532,112 @@ def prewarm_batch_key(config, arch, platform, osmin, toolchain):
     return h.hexdigest()
 
 
-def prewarm_batches(entries, size, out, archs, pw):
-    """Keep intact full batches. The host groups rows by shader pair, so even an append can insert a pipeline near the start.
-    The work folder keeps the indexes even after a failed export or a build without prewarm clears the published files. Only prewarm_batch_key authorizes reuse."""
+def prewarm_maps(doc):
+    fds = doc.get('function_descriptors', {})
+    def labels(group): return {d['label']: d for d in group}
+    return labels(doc.get('libraries', [])), labels(fds.get('library_function_descriptors', [])), labels(fds.get('specialized_function_descriptors', []))
+
+
+def prewarm_member_digest(maps, entry, target):
+    libs, lfns, sfns = maps
+    return bytes.fromhex(prewarm_batch_key(prewarm_batch_script(libs, lfns, sfns, [entry]), *target))
+
+
+def prewarm_index(path, size):
+    try: data = path.read_bytes()
+    except OSError: return ()
+    if len(data) != 16 + 8 * size or not data.startswith(b'DMPSOIX2' + struct.pack('<II', 1, size)): return ()
+    keys = struct.unpack_from(f'<{size}Q', data, 16)
+    return keys if len(set(keys)) == size else ()
+
+
+def prewarm_complete_archive(folder, key):
+    # A sparse fallback compiled a different descriptor under a different lookup key.
+    base = folder / key[:24]
+    try:
+        return (base.with_suffix('.mtl4a').stat().st_size > 0 and base.with_suffix('.key').read_text().strip() == key
+                and base.with_suffix('.failed').stat().st_size == 0 and not base.with_suffix('.sparse').exists())
+    except (OSError, UnicodeError): return False
+
+
+def prewarm_minimum(size):
+    """Retain at least 90% of the original archive across successive updates."""
+    return (9 * size + 9) // 10
+
+
+def prewarm_candidates(doc, folder, out, size, arch):
+    """Full batches with a few lost keys are the only ones that need the previous export."""
+    current = {int(e['key'], 16) for e in doc.get('pipelines', []) if e.get('key')}
+    # Older caches only published the order. Import it for intact and partial
+    # batches together so that updating does not renumber the intact ones.
+    if folder.is_dir() and not any(folder.glob('batch-*.keys')):
+        for path in out.glob(f'{arch}-prewarm-*.keys'):
+            try: shutil.copyfile(path, folder / ('batch-' + path.name.rsplit('-', 1)[1]))
+            except OSError: continue
+    for path in folder.glob('batch-*.keys'):
+        keys = prewarm_index(path, size)
+        if keys and prewarm_minimum(size) <= sum(k in current for k in keys) < size:
+            yield path, keys
+
+
+def prewarm_members(previous, folder, candidates, target):
+    """Bind each key to the compiler inputs of a verified batch with no omissions."""
+    try:
+        doc = json.loads(previous.read_bytes())
+        maps = prewarm_maps(doc)
+        entries = doc['pipelines']
+        by_key = {int(e['key'], 16): e for e in entries if e.get('key')}
+        if len(by_key) != len(entries): return
+        for path, keys in candidates:
+            if not all(k in by_key for k in keys): continue
+            batch = [by_key[k] for k in keys]
+            key = prewarm_batch_key(prewarm_batch_script(*maps, batch), *target)
+            if not prewarm_complete_archive(folder, key): continue
+            body = bytearray.fromhex(key)
+            for k, e in zip(keys, batch):
+                body.extend(struct.pack('<Q32s', k, prewarm_member_digest(maps, e, target)))
+            path.with_suffix('.members').write_bytes(hashlib.sha256(body).digest() + body)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return   # an unreadable old export is only a missed optimization
+
+
+def prewarm_subset(path, pending, size, maps, target):
+    try: data = path.read_bytes()
+    except OSError: return None
+    if len(data) != 64 + 40 * size or hashlib.sha256(data[32:]).digest() != data[:32]: return None
+    key = data[32:64].hex()
+    if not prewarm_complete_archive(path.parent, key): return None
+    # Bound the number of unreferenced pipelines retained in each original archive.
+    members = [(k, h) for k, h in struct.iter_unpack('<Q32s', data[64:]) if k in pending]
+    if len(members) < prewarm_minimum(size): return None
+    keep = [k for k, h in members if prewarm_member_digest(maps, pending[k], target) == h]
+    if len(keep) >= prewarm_minimum(size): return keep, key, data
+
+
+def prewarm_batches(entries, size, out, archs, pw, maps, target):
+    """Prefer intact full batches. A partially retained archive must also prove each surviving member's compilation inputs."""
     pending = {int(e['key'], 16): e for e in entries if e.get('key')}
-    if len(pending) != len(entries) or size > len(entries):
-        return [entries[i:i + size] for i in range(0, len(entries), size)]
-    batches = []
-    header = b'DMPSOIX2' + struct.pack('<II', 1, size)
-    # Also take the published indexes of builds from before the work folder kept them in batch order.
+    if len(pending) != len(entries):
+        return [(entries[i:i + size], None) for i in range(0, len(entries), size)]
+    batches, candidates = [], []
     for arch in archs:
         for folder, pattern in ((pw / arch, 'batch-*.keys'), (out, f'{arch}-prewarm-*.keys')):
-            if len(pending) < size: break
             for path in sorted(folder.glob(pattern), key=lambda p: (len(p.name), p.name)):
-                try: data = path.read_bytes()
-                except OSError: continue
-                if len(data) != 16 + 8 * size or not data.startswith(header): continue
-                keys = struct.unpack_from(f'<{size}Q', data, 16)
-                if len(set(keys)) == size and all(k in pending for k in keys):
-                    batches.append([pending.pop(k) for k in keys])
+                keys = prewarm_index(path, size)
+                if keys and all(k in pending for k in keys):
+                    batches.append(([pending.pop(k) for k in keys], None))
+                elif target and folder != out:
+                    # Reserve the old position. Moving a later full batch ahead of a subset
+                    # on an unchanged build would make the app packer copy both again.
+                    candidates.append((len(batches), path.with_suffix('.members')))
+                    batches.append(None)
+    for i, path in candidates:
+        subset = prewarm_subset(path, pending, size, maps, target)
+        if subset:
+            keys, key, data = subset
+            batches[i] = ([pending.pop(k) for k in keys], (key, data))
     tail = list(pending.values())
-    return batches + [tail[i:i + size] for i in range(0, len(tail), size)]
+    return [b for b in batches if b] + [(tail[i:i + size], None) for i in range(0, len(tail), size)]
 
 
 def compile_prewarm_batch(config, entries, dst, work, arch, platform, osmin, lib_dir, sparse_out=None):
@@ -1604,27 +1693,35 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
     """Compile prewarm_export.json in sequential content-addressed cached metal-tt batches for each arch in archs and publish <arch>-prewarm-<NN>.mtl4a + .keys + prewarm.tsv into out.
     → ({arch: files}, [(arch, batch name, kind, why)] of pipelines left out). Raises PrewarmFailed when no arch succeeds (or on iOS when any arch fails)"""
     pw, out, export_dir = Path(work) / 'prewarm', Path(out), Path(export_dir)
-    doc = json.loads((export_dir / 'prewarm_export.json').read_text())
+    target = (archs[0], platform, osmin, toolchain) if len(archs) == 1 and batch_size and platform == 'macos' else None
+    previous, current = pw / 'previous.json', export_dir / 'prewarm_export.json'
+    doc = json.loads(current.read_bytes())
+    if previous.is_file():
+        if target:
+            folder = pw / archs[0]
+            candidates = list(prewarm_candidates(doc, folder, out, batch_size, archs[0]))
+            if candidates:
+                # A large game's two parsed exports can take several GB together.
+                del doc
+                prewarm_members(previous, folder, candidates, target)
+                doc = json.loads(current.read_bytes())
+        previous.unlink(missing_ok=True)
     entries = doc.get('pipelines') or []
     if not entries: raise PrewarmFailed('the prebuild exporter produced 0 pipelines')
-    libs_by_label = {lib['label']: lib for lib in doc.get('libraries', [])}
-    fds = doc.get('function_descriptors', {})
-    lfns_by_label = {fn['label']: fn for fn in fds.get('library_function_descriptors', [])}
-    sfns_by_label = {fn['label']: fn for fn in fds.get('specialized_function_descriptors', [])}
-    size = batch_size or len(entries)
-    batches = prewarm_batches(entries, size, out, archs, pw)
-    batch_cfgs = [prewarm_batch_script(libs_by_label, lfns_by_label, sfns_by_label, b) for b in batches]
+    maps = prewarm_maps(doc)
+    batches = prewarm_batches(entries, batch_size or len(entries), out, archs, pw, maps, target)
     total = len(batches)
     files, failed, publish = {}, [], {}
     for arch in archs:
         arch_dir = pw / arch; arch_dir.mkdir(parents=True, exist_ok=True)
         used_stems, arch_files, arch_failed, arch_publish, arch_ok = set(), [], [], {}, True
-        for bi, (batch, cfg) in enumerate(zip(batches, batch_cfgs), 1):
-            bkey = prewarm_batch_key(cfg, arch, platform, osmin, toolchain)
+        for bi, (batch, subset) in enumerate(batches, 1):
+            cfg = None if subset else prewarm_batch_script(*maps, batch)
+            bkey = subset[0] if subset else prewarm_batch_key(cfg, arch, platform, osmin, toolchain)
             stem = bkey[:24]; used_stems.add(stem)
             cache, cfailed, csparse, ckf = arch_dir / f'{stem}.mtl4a', arch_dir / f'{stem}.failed', arch_dir / f'{stem}.sparse', arch_dir / f'{stem}.key'
-            omitted, sparse_fb = None, set()
-            if cache.is_file() and cache.stat().st_size and ckf.is_file() and ckf.read_text().strip() == bkey:
+            omitted, sparse_fb = ([] if subset else None), set()
+            if not subset and cache.is_file() and cache.stat().st_size and ckf.is_file() and ckf.read_text().strip() == bkey:
                 omitted = prewarm_omissions(cfailed)
                 if omitted is not None: sparse_fb = prewarm_sparse_fallbacks(csparse)
             if omitted is not None:
@@ -1650,6 +1747,11 @@ def prewarm_compile(export_dir, out, archs, platform, osmin, toolchain, work, li
             # Two groups may share a Metal binary but have different host keys.
             ckeys = arch_dir / f'batch-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)
             update_prewarm_keys(ckeys, batch)
+            members = ckeys.with_suffix('.members')
+            if subset:
+                data = subset[1]
+                if not members.is_file() or members.read_bytes() != data: members.write_bytes(data)
+            else: members.unlink(missing_ok=True)
             if omitted or sparse_fb:   # retain the full group for the next build, publish only the actual compiled descriptors' keys
                 skipped = {(i, kind) for i, kind, _ in omitted}
                 ckeys = arch_dir / f'kept-{bi - 1:02d}.keys'; used_stems.add(ckeys.stem)

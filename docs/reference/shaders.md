@@ -4502,9 +4502,17 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 
 - **Symptom:** after an append to the prewarm list, even the first full batches run through metal-tt again.
 - **Cause:** the exporter groups rows by shader pair. New rows for an early pair move later descriptors across batch boundaries, changing each batch digest.
-- **Fix:** `prewarm_batches` uses complete indexes in the work folder or the published output to restore intact full batches from current descriptors, even after a failed export clears the output. The remaining descriptors form the tail. Only the full compiler input digest permits reuse. Each batch gets the current host keys on both hits and misses, excluding any failed descriptors by their position within each pipeline kind.
+- **Fix:** `prewarm_batches` uses complete indexes in the work folder or the published output to restore intact full batches from current descriptors, even after a failed export clears the output. On a Mac targeting one GPU, [a nearly intact batch](#removing-a-few-pipelines-recompiles-most-prewarm-batches) can also supply its compatible entries. The remaining descriptors form the tail. Each batch gets the current host keys on both hits and misses, excluding any failed descriptors by their position within each pipeline kind.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game).
 - **Check:** `test_pso_offline.py` covers insertions, removals, changed descriptors, recovery after a failed export and changes to host keys with and without compiler omissions.
+
+### Removing a few pipelines recompiles most prewarm batches
+
+- **Symptom:** an update removes a small number of pipeline keys spread over many batches. Even batches with nearly all keys still present go through metal-tt again.
+- **Cause:** restoring an intact batch requires every old key. The original archive can still serve a subset, but host keys alone do not prove that its compilation inputs match.
+- **Fix:** for Mac builds targeting one GPU, check the old export only if a full batch lost some keys but still has at least 90% of them. Reconstruct that batch from the old export, verify its full compiler input digest against the cached archive and exclude archives with compiler omissions or dm_sparse_off fallbacks. Store the original batch digest and a digest per key in a checksummed `batch-NN.members` file in the work folder. Give full groups priority. Keep an old archive if at least 90% of the original group still matches, counting only entries whose descriptor, referenced functions, libraries and compiler settings match. Publish only their current keys and batch the remaining entries normally. The binary can still contain unindexed pipelines, so the archive may be larger than a fresh build. A later update applies the same threshold to the original group.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game).
+- **Check:** `test_pso_offline.py` covers changes under a stable host key, partial reuse after a cancellation, repeated updates, compiler changes, incomplete archives and migration from published indexes.
 
 ### Prebuilt pipeline archives not opened during the first run
 

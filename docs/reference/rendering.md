@@ -3039,6 +3039,21 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `test_map_memory_lifetime` in `t_vk_swapchain_life` (`make -C dm/gfx/tests GAME=<id> t_vk_swapchain_life`) allocates, maps, unmaps, and frees `VkDeviceMemory` on a raw pthread with no enclosing `@autoreleasepool` and verifies that a `__weak id<MTLBuffer>` reference becomes `nil` immediately after `vkFreeMemory` while the thread is still alive.
 - **Found on:** [Crypt of the NecroDancer](../../dm/games/0100CEA007D08000/README.md#frame-rate-and-memory) (4.2.1-b5668, bgfx on Vulkan 1.1: `IOAccelerator (graphics)` dropped from 515 → 711 MB at +6.5 MB/s to a flat 93 MB with 0 leaked regions over 20 s).
 
+### Sampled images sharing one descriptor fold to one slot
+
+- **Symptom:** Metal rejects a Vulkan pipeline and the game's draws are skipped: `cannot reserve 'texture' resource location at index 0`, or several parameters landing on the same `[[texture(n)]]`.
+- **Cause:** the shader declares more than one sampled-image variable over one descriptor (Mewgenics' `crazyeyebackground.shader.frag`: three at `set 2 binding 0`). One `(set, binding)` is one Vulkan descriptor, so the translator keyed them to a single slot, but spirv-cross emitted one parameter per variable on `[[texture(0)]]`, and Metal allows one.
+- **Fix:** `merge_shared_bindings()` in `vk_shaders.py` rewrites the duplicates' `OpLoad`s onto the lowest id and drops their `OpVariable`s and decorations, so spirv-cross emits one argument. It folds only a group every member of which is a direct `OpLoad` pointer: a sampled image is loaded and nothing else, while a buffer reached through an access chain keeps its `OpVariable`, since rewriting loads would not cover the chain.
+- **Check:** `test_sampled_images_sharing_one_binding_fold_to_one_slot` in `test_vk_shaders.py`; the folded SPIR-V passes `spirv-val --target-env vulkan1.1`.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game).
+
+### A present mode the game requests must be in the surface's reported modes
+
+- **Symptom:** the game aborts with `nn::diag::abort` on "Failed to set swapchain" right after the swapchain is created; the log shows the swapchain created in FIFO (present mode 2) and the game then asking for MAILBOX.
+- **Cause:** the game calls `SDL_SetGPUSwapchainParameters(device, window, composition, MAILBOX)`. SDL's Vulkan backend queries the surface's present modes through `vkGetPhysicalDeviceSurfacePresentModesKHR` and rejects any mode the list does not contain ("Present mode not supported!"). The host reported only `VK_PRESENT_MODE_FIFO_KHR`.
+- **Fix:** `vkGetPhysicalDeviceSurfacePresentModesKHR` reports FIFO, MAILBOX and IMMEDIATE, FIFO first. The host's present path is mode-independent — it shows a frame when the submit ticket lands — so advertising the modes is safe for every Vulkan game, not only this one.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game) (SDL's MAILBOX present mode; the MAILBOX swapchain is created with 3 images after the fix).
+
 ## OpenGL layer
 
 Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.4.0) and Balatro (LÖVE 11.4, "love-nx", with SDL and LuaJIT) render with **NVIDIA's desktop OpenGL 4.5 core profile through EGL**, not NVN. The host implements GL itself on Metal (`dm/gfx/gl/hle_gl.m`), as it does Vulkan for Hades; NVIDIA's GL driver (`subsdk0`) is not loaded. Balatro's graphics module is LÖVE's own OpenGL backend, so its choices follow what the context reports.
@@ -3470,8 +3485,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 
 - **Symptom:** the NSP packer starts Vulkan shader capture and collects zero shaders while the boot log shows an EGL context and OpenGL frames.
 - **Cause:** calls to Vulkan through `vkGetInstanceProcAddr` and names of Vulkan draw commands can belong to an unused renderer. An EGL import can belong to an unused renderer too, so those signals alone leave the choice ambiguous.
-- **Fix:** when an EGL game has a profile with captured GLSL, the packer uses that observation to resolve a name-only Vulkan match. Static Vulkan commands, packaged SPIR-V and a Vulkan capture retain their precedence. NVN detection and mixed NVN/GL packing keep their existing rules.
+- **Fix:** when an EGL game has a profile with captured GLSL, the packer uses that observation to resolve a name-only Vulkan match. Static Vulkan commands, packaged SPIR-V and a Vulkan capture retain their precedence. NVN detection and mixed NVN/GL packing keep their existing rules, with one exception: [packaged SPIR-V and Vulkan creation names outweigh an NVN loader import](#packaged-spir-v-and-vulkan-creation-names-outweigh-an-nvn-loader-import).
 - **Found on:** [Unrailed!](../../dm/games/010042C011476000/README.md#found-on-this-game), which produced 55 GLSL stages and zero SPIR-V modules at boot.
+
+### Packaged SPIR-V and Vulkan creation names outweigh an NVN loader import
+
+- **Symptom:** the game draws with Vulkan at run time (SDL's SDLGPU backend creates the Vulkan instance) while the build infers NVN: the app carries NVN shader libraries and the game aborts on the missing Vulkan shader table (`[vk] [RED] cannot open …/msl/vk/vk_shaders.tsv`).
+- **Cause:** SDL statically links every backend it can, so `main` imports `nvnBootstrapLoader` even though the run time never touches NVN, and the "main imports nvnBootstrapLoader → NVN" rule rejects Vulkan. The game does draw with Vulkan: it ships SPIR-V in the RomFS and names Vulkan creation commands in main.
+- **Fix:** packaged SPIR-V in the RomFS plus Vulkan creation names in main (`vkCreateInstance`, `vkCreateDevice`) outweigh the NVN loader import; an NVN game ships neither SPIR-V nor Vulkan creation names, so this only fires on a real Vulkan game. An SDL game shipping no SPIR-V (Balatro) keeps its EGL path.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game).
 
 ### GL capture compiles missing shaders
 

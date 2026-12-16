@@ -1,0 +1,48 @@
+# Mewgenics (Team Meat's engine on SDL, SDK 21.4.4 / Ounce), base v0 = 1.1.21220.
+# Renders with Vulkan, not NVN: SDL's SDLGPU backend creates the Vulkan instance at run time. SDL statically links every backend it can, so main imports
+# nvnBootstrapLoader, the EGL functions and vkGetInstanceProcAddr, and names Vulkan creation commands, but the run time never touches NVN (zero NVN driver
+# activity). The host's Vulkan layer (dm/gfx/vk/hle_vk.m) answers what main imports, so only main and sdk are loaded. The shaders are SPIR-V in the RomFS
+# (shaders/spirv, 84 modules), translated by dm/gfx/tools/vk_shaders.py into the host's Vulkan layer; the NVN shader tables stay empty.
+
+# ---- Identity ----
+title_id	04009B802881A000
+program_id	04009B802881A000
+
+# ---- App ----
+name	Mewgenics
+ipa	Mewgenics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.1.21220	main=2b5b50dd34e74ff21c7488a7507523bd	sdk=41d4de4a3b78214ad20c896960df0e5e
+package	v0
+shader_versions	v0
+
+# ---- Graphics ----
+# main imports Vulkan, not NVN: the host's Vulkan layer (dm/gfx/vk/hle_vk.m); dm/gfx/tools/vk_shaders.py translates the SPIR-V shaders into <shader dir>/vk/
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (NintendoSDK_Vulkan), subsdk1 (NintendoSDK_OpenGL), subsdk2 (NintendoSDK_movie)
+modules	main sdk
+romfs_marker	pswfs/events.pswf
+zip_store	.csv:.ogg:.png:.prx:.pswf:.ucp:.metallib
+
+# ---- Memory ----
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 64 MB of system resource
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_groups	/audio/=audio /levels/=levels /shaders/=shaders /data/=data /pswfs/=pswfs /textures/=textures /sce_sys/=scesys /sce_module/=scemodule /swfs/=swfs
+shader_note	Mewgenics has no NVN shaders (its SPIR-V shaders go through the Vulkan layer)
+
+# ---- Heap check on the Mac ----
+# the game asked for a 6.94 GB heap
+mem_reserve	0x2f8000000
+
+# heap check: 2026-12-15, the heap request did not fit, then heap 6.94 GB; set mem_reserve
+
+# address regions: 2026-12-15, no address regions (rewrite a499e0b4c641)

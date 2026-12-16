@@ -356,6 +356,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Metroid Prime 4: Beyond](010019A01E2F2000/README.md) | `010019A01E2F2000` | 1.1.0 | 19.3.15 | Retro Studios' engine | NVN | — |
 | [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](040019A01E2F2001/README.md) | `040019A01E2F2001` | 1.1.0 (Switch 2, Mac Tanamaar tested) | 19.3.15 (Ounce) | Retro Studios' engine | NVN2 | — |
 | [Metroid Prime Remastered](010012101468C000/README.md) | `010012101468C000` | 1.0.0 (base) | 12.3.1 | Retro Studios' engine | NVN | — |
+| [Mewgenics](04009B802881A000/README.md) | `04009B802881A000` | 1.1.21220 (Switch 2, Mac battle and upgrade tested) | 21.4.4 (Ounce) | Team Meat's engine, SDL | Vulkan | — |
 | [Mina the Hollower](0100DCD01F306000/README.md) | `0100DCD01F306000` | 1.0.6 | 21.4.3 | Yacht Club Games' engine | NVN | — |
 | [Mina the Hollower – Nintendo Switch 2 Edition](0400DCD01F306000/README.md) | `0400DCD01F306000` | 1.0.5 (Switch 2, Mac ship deck tested) | 21.4.3 (Ounce) | Yacht Club Games' engine | NVN2 | — |
 | [Minecraft Dungeons](01006C100EC08000/README.md) | `01006C100EC08000` | 1.17.0.0 (Mac offline opening checked) | 7.7.0 | Unreal Engine 4.22 | NVN | [60 fps target](01006C100EC08000/README.md#frame-rate) |

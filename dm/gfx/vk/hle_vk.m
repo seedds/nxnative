@@ -905,10 +905,13 @@ VK(vkGetPhysicalDeviceSurfaceFormats2KHR, VkResult, VkPhysicalDevice pd, const V
     if (f) for (uint32_t i = 0; i < *n; i++) f[i].surfaceFormat = formats[i];
     return result;
 }
+// The present path ignores the mode (mtl_present_ext shows a frame when its submit ticket lands), so every mode is safe to advertise.
+// SDL_SetGPUSwapchainParameters rejects a mode absent from this list, so a game asking MAILBOX (Mewgenics) aborts without it.
+static const VkPresentModeKHR g_present_modes[] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR };
 VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkPresentModeKHR *m) {
-    (void)pd; (void)s; if (!m) { *n = 1; return VK_SUCCESS; }
-    if (!*n) return VK_INCOMPLETE;
-    *n = 1; m[0] = VK_PRESENT_MODE_FIFO_KHR; return VK_SUCCESS;
+    (void)pd; (void)s; const uint32_t k = sizeof g_present_modes / sizeof *g_present_modes;
+    if (!m) { *n = k; return VK_SUCCESS; }
+    uint32_t c = umin(*n, k); memcpy(m, g_present_modes, c * sizeof *m); *n = c; return c < k ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 // ---------- Device and queue ----------

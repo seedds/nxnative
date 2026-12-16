@@ -68,7 +68,7 @@ SWITCH_BINDING = [
     ('mem_alias_align', '', {'what': "guest alias base alignment", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
     ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
-     'why': "the game tags pointer bits 39 and above (`pointer & 0x7fffffffff`); macOS 27's VM layout cannot fit a 64 GB alias region below 2^39, so affected profiles opt into the largest alias region that fits there"}),
+     'why': "the game uses only the low 39 bits to identify addresses. A full 64 or 128 GB alias region cannot fit below 2^39 on macOS 27, so affected profiles request the largest region that fits there"}),
     ('tex_dirty_upload', '', {'what': 'CPU-written textures uploaded without a flush', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': 'unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',

@@ -525,7 +525,15 @@ static void mem_init_once(void) {
         const char *as = getenv("DM_ALIAS_SIZE");
         size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
         g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
-        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross 2^39, where the game cuts its pointers", floor / 1073741824.0);
+        // The Mac's extra stack space can push even the smallest alias layout past bit 39.
+        // Give up that extra space before giving up the address limit. Keep explicit sizes exact.
+        const char *ss = getenv("DM_STACK_SIZE");
+        for (size_t s = base_stack; g_as == MAP_FAILED && !(ss && *ss) && s > DM_GAME_MEM_STACK; ) {
+            s = s / 2 < DM_GAME_MEM_STACK ? DM_GAME_MEM_STACK : s / 2;
+            g_as = reserve_below_2_39(stack_offset + s, padding, floor, floor, &alias);
+            if (g_as != MAP_FAILED) stack = s;
+        }
+        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross the game's address limit", floor / 1073741824.0);
         else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
     }
 #endif
@@ -577,7 +585,7 @@ static void mem_init_once(void) {
     if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
-    if (stack != base_stack)
+    if (stack != base_stack && !below_39)
         LOG("[mem] iOS stack region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_STACK_SIZE overrides)",
             base_stack / 1073741824.0, stack / 1073741824.0, g_reserve / 1073741824.0);
     if ((uint64_t)(uintptr_t)g_alias > UINT64_C(1) << 39) LOG("[mem] the heap and stacks reach past 2^39, which a Switch's addresses never do: a crash on a cut-off pointer points here (DM_ALIAS_SIZE=<profile's mem_alias> keeps them lower)");

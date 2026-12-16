@@ -12,6 +12,8 @@ The [Frostbite simulation rate](../../../docs/reference/frame-rate.md#frostbites
 
 ## Memory and graphics
 
+The Mac uses [`mem_39bit on`](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb). Frostbite looks up the allocator for the frame array at `main+0xcff7888` using address bits 16–38 (`main+0xbc10dc` through `main+0xbc1118`). In the failing layout, the field at `0x120807888` shared its lookup with `0x8120807888` in the title arena. The array was already there at frame zero. Advancing to the menu unmapped it and `main+0x89132ac` faulted reading the array count at `0x812c693474`. Six short replays at the original guest base reproduced the fault across 30 and 60 FPS. A 32-minute replay at another base passed.
+
 The NPDM declares 20 MiB of system resource. The game requests a 1.79 GiB heap. With the SDK's [compact address-region layout](../../../docs/reference/memory.md#the-sdks-address-region-node-area), reservations reached alias +5.25 GiB at Accessibility Settings and +9.62 GiB during a match on the Mac's 128 GiB alias region (`DM_KEEP_ALIAS_CUTS=1`). The profile reserves 11 GiB for alias regions, 1.875 GiB for the heap and 256 MiB each for stacks and the prefix. The 13.375 GiB total exceeds the usual unentitled iOS reservation. The 11 GiB layout passed a separate boot check. Match play on that smaller layout remains unverified.
 
 The renderer sets near depth to zero. The split produced 15,449 unique shaders. All 93 keys observed during the initial diagnostic boot matched the map without the original Switch profile's key exclusion. The existing 1.8 prewarm seed list matched no shaders on this build. The first match encountered long frames compiling pipelines. The list now also includes 1,033 render and 327 compute records from startup through Kick Off. The Mac pipeline prebuild reported zero failures with the recorded list.
@@ -32,6 +34,6 @@ The registered profile built all 15,449 Mac shader libraries. At the original ra
 
 The player reached 0:57 in the original 30 FPS match without shader misses. The player reported possible darkening. The original captures show the pause overlay. Active play was captured at 60 FPS and the Mac present tests preserved all 64 sRGB sample pixels. Brightness remains open pending a comparison with the same stadium, lighting, camera and display mode on Switch 2. A full match and iOS remain unverified.
 
-Two crashes remain open. The original 30 FPS session faulted at `main+0x1ba4f88` during quit. After about 32 minutes at the 60 FPS title screen, advancing to the menu faulted at `main+0x89132ac` reading a word before an array. The fresh 60 FPS run reached the match and exited cleanly on SIGTERM. The effect of the frame rate on the long-idle failure is unknown.
+The original 30 FPS session faulted at `main+0x1ba4f88` during quit. This remains open.
 
 Build with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac` and run the printed command with `DM_METAL_HUD=1`. On the default keyboard map, J confirms, K goes back and the arrow keys navigate. Use offline Kick Off for a match test.

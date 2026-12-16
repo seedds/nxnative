@@ -13,46 +13,107 @@ from monolith_fps import locate_interval_setter
 from nso_match import Function, MatchError, _relative, _signed, adrp_add_target
 
 
-def check_redengine_va_reserve(module, start):
-    # Verify the bl at +0x14 targets the PLT stub for nn::os::AllocateAddressRegion(uintptr_t*, size_t).
-    call_pc = start + 0x14
-    w = struct.unpack_from('<I', module.image, call_pc)[0]
-    if (w & 0xfc000000) != 0x94000000:
-        raise MatchError('virtual-address initializer does not call at +0x14')
-    imm26 = w & 0x3ffffff
-    if imm26 & (1 << 25): imm26 -= 1 << 26
-    plt = call_pc + imm26 * 4
-    if not 0 <= plt <= module.text_end - 16:
-        raise MatchError('virtual-address initializer call target is outside text')
-    w0, w1, _, w3 = struct.unpack_from('<IIII', module.image, plt)
-    page = adrp(w0, plt)
-    load = ldr64(w1)
-    if page is None or load is None or page[0] != 16 or load[:2] != (17, 16) or w3 != 0xd61f0220:
-        raise MatchError('virtual-address initializer does not target a standard PLT stub')
-    got = page[1] + load[2]
-    img = module.image
-    mod0 = struct.unpack_from('<I', img, 4)[0]
-    if img[mod0:mod0 + 4] != b'MOD0':
-        raise MatchError('missing MOD0 header')
-    dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
-    tags = {}
-    for k in range(4096):
-        t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
-        if t == 0: break
-        tags.setdefault(t, v)
-    if not {2, 5, 6, 23} <= tags.keys():
-        raise MatchError('missing dynamic relocation tables')
-    symtab, strtab, jmprel, pltrelsz = tags[6], tags[5], tags[23], tags[2]
-    for off in range(jmprel, jmprel + pltrelsz, 24):
-        r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
-        if r_off == got:
-            name_off = struct.unpack_from('<I', img, symtab + (r_info >> 32) * 24)[0]
-            end = img.index(b'\0', strtab + name_off)
-            sym = bytes(img[strtab + name_off:end]).decode('latin1')
-            if sym != '_ZN2nn2os21AllocateAddressRegionEPmm':
-                raise MatchError(f'virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion')
-            return
-    raise MatchError('virtual-address initializer PLT slot has no JMPREL entry')
+def _locate_redengine_va_reserve(module):
+    """Locate REDengine 3's 48 GiB AllocateAddressRegion wrapper and its 8 GiB + 32 GiB sub-range initializer."""
+    ws = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    va1_hits = []
+    for fn, sites in module.callers('_ZN2nn2os21AllocateAddressRegionEPmm').items():
+        end = module.functions[fn]
+        if len(sites) != 1 or end - fn > 128:
+            continue
+        fws = ws[fn // 4:end // 4]
+        bl_k = sites[0] // 4
+        win_lo = max(0, bl_k - 6)
+        mov48 = [k for k in range(win_lo, bl_k) if fws[k] in (0xd2c00181, 0xb25e07e1)]  # mov x1, #0xc00000000 (movz or orr)
+        if len(mov48) != 1:
+            continue
+        k48 = mov48[0]
+        if any(_relative(fws[k]) or fws[k] in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for k in range(k48, bl_k)):
+            continue
+        if any((fws[k] & 31) == 1 and (fws[k] & 0xffc00000) not in (0xb9000000, 0xf9000000, 0x39000000)
+               for k in range(k48 + 1, bl_k)):
+            continue
+        # x0 receives &g_va_base via adrp xR + add x0, xR, #imm before bl.
+        has_x0_addr = False
+        for k in range(win_lo, bl_k):
+            if (fws[k] & 0xffc0001f) == 0x91000000:
+                r = (fws[k] >> 5) & 31
+                if any((fws[j] & 0x9f00001f) == (0x90000000 | r) for j in range(win_lo, k)):
+                    has_x0_addr = True
+                    break
+        if not has_x0_addr:
+            continue
+        # Post-call stores page size 0x1000.
+        if not any((fws[k] & ~0x1f) in (0x321403e0, 0x52820000) for k in range(bl_k + 1, len(fws))):
+            continue
+        va1_hits.append((
+            fn,
+            [(
+                k48 * 4,
+                struct.pack('<I', fws[k48]).hex(),
+                '0100b6d2',
+                'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)',
+            )],
+        ))
+    if len(va1_hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3 48 GiB VA reservation wrapper, found {len(va1_hits)}')
+
+    seen_fns = set()
+    va2_hits = []
+    for idx_abs, w in enumerate(ws):
+        if (w & ~0x1f) not in (0xd2c00040, 0xb25f03e0):  # mov xR, #0x200000000 (8 GiB: movz or orr)
+            continue
+        fn = fn_of(idx_abs * 4)
+        if fn is None or fn in seen_fns:
+            continue
+        seen_fns.add(fn)
+        end = module.functions[fn]
+        if end - fn > 256:
+            continue
+        fws = ws[fn // 4:end // 4]
+        i8 = [k for k, u in enumerate(fws) if (u & ~0x1f) in (0xd2c00040, 0xb25f03e0)]
+        i32 = [k for k, u in enumerate(fws) if (u & ~0x1f) in (0xd2c00100, 0xb25d03e0)]  # 32 GiB
+        if len(i8) != 1 or len(i32) != 1 or i8[0] >= i32[0]:
+            continue
+        k8, k32 = i8[0], i32[0]
+        r8, r32 = fws[k8] & 31, fws[k32] & 31
+        if r8 > 28 or r32 > 28:
+            continue
+        bls_mid = [k for k in range(k8 + 1, k32) if (fws[k] & 0xfc000000) == 0x94000000]
+        bls_end = [k for k in range(k32 + 1, len(fws)) if (fws[k] & 0xfc000000) == 0x94000000]
+        if not (bls_mid and bls_end):
+            continue
+        if not any((fws[k] & ~0x1f) in (0x320007e0, 0x52800060, 0xb24007e0, 0xd2800060)
+                   for k in range(bls_mid[-1] + 1, bls_end[-1])):
+            continue
+        va2_hits.append((
+            fn,
+            [
+                (
+                    k8 * 4,
+                    struct.pack('<I', fws[k8]).hex(),
+                    struct.pack('<I', 0xd2a30000 | r8).hex(),
+                    f'REDengine 3 small-block VA range: mov x{r8},#0x200000000 (8 GiB) → #0x18000000 (384 MiB)',
+                ),
+                (
+                    k32 * 4,
+                    struct.pack('<I', fws[k32]).hex(),
+                    struct.pack('<I', 0xd2b20000 | r32).hex(),
+                    f'REDengine 3 TLSF heap VA range: mov x{r32},#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)',
+                ),
+            ],
+        ))
+    if len(va2_hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3 sub-range VA initializer, found {len(va2_hits)}')
+    return [va1_hits[0], va2_hits[0]]
 
 
 def check_lets_go_period_table(module, start):
@@ -1666,24 +1727,9 @@ MATCH_CUTS = {'main': [
     # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
     # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
     # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 4.04b (0100E67012924000 v262144: main+0x89d8, main+0x4db0)
-        {'size': 40, 'fingerprints': ['cf21ec09194b61c5ab5089baa0e6828d81e59b53fc934b7ae717abf9e0e8c05a'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, '8101c0d2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 104, 'fingerprints': ['7234b1b192c7cd2c2e41d3de09ed19705e1e99c341cbc0b4dc9e0918ffb9cf35'], 'cuts': [
-            (0x0c, '4900c0d2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x30, '0901c0d2', '0900b2d2', 'REDengine 3 TLSF heap VA range: mov x9,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
-    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
-        # 3.7 (0100E67012924000 v0: main+0x350f80, main+0x34dff0)
-        {'size': 40, 'fingerprints': ['43e8e08ff50941a5a62ab644eb293732d0b1bc859d50efabef60dd7e1fd50342'],
-         'check': check_redengine_va_reserve, 'cuts': [
-            (0x10, 'e1075eb2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
-        {'size': 124, 'fingerprints': ['22b574f20fe0a891908c0e2659d6cc43232ee8d851e5d9afe01995480e2b2170'], 'cuts': [
-            (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
-            (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
-    ]},
+    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
+     'alias_only': True,
+     'locate': _locate_redengine_va_reserve},
 
     # Snowdrop's memory-system startup in Mario + Rabbids Sparks of Hope (main+0x94260 in 1.6.2225577, main+0x940b0 in 1.0.2011220) reserves a pool of
     # 4,194,304 272-byte slots (1.0625 GiB) before Snowdrop's three-pool page allocator runs. No code allocates from it (only startup and teardown reference
@@ -1731,14 +1777,98 @@ def redengine_histogram_clear_barrier_404(ctx):
             'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
 
 
+def _locate_redengine_histogram_clear_barrier_3x(module):
+    """Locate REDengine 3.x's inlined luminance histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    pat = bytes.fromhex('2104805200013fd6')  # mov w1, #0x21; blr x8
+    hits = []
+    pos = 0
+    while True:
+        idx = img.find(pat, pos, text_end)
+        if idx < 0:
+            break
+        pos = idx + 4
+        if idx < 48:
+            continue
+        i = bisect.bisect_right(starts, idx) - 1
+        if i < 0 or idx >= module.functions[starts[i]]:
+            continue
+        fn = starts[i]
+        fn_end = module.functions[fn]
+        if fn_end - fn < 0x4000 or idx - fn < 0x80:
+            continue
+        w_add = struct.unpack_from('<I', img, idx - 12)[0]
+        w_bar_adrp = struct.unpack_from('<I', img, idx - 8)[0]
+        w_bar_ldr = struct.unpack_from('<I', img, idx - 4)[0]
+        if w_add != 0x91010100 or (w_bar_adrp & 0x9f00001f) != 0x90000008 or (w_bar_ldr & 0xffc003ff) != 0xf9400108:
+            continue
+        lu = struct.unpack_from('<9I', img, idx - 48)
+        if not (
+            (lu[0] & 0xffe0001f) == 0x52800009      # mov w9, #idx_lo
+            and lu[1] == 0x72a00029                 # movk w9, #1, lsl #16
+            and lu[2] == 0x52845e0a                 # mov w10, #0x22f0
+            and lu[3] == 0xb8696909                 # ldr w9, [x8, x9]
+            and lu[4] == 0x51000529                 # sub w9, w9, #1
+            and lu[5] == 0x9baa2128                 # umaddl x8, w9, w10, x8
+            and (lu[6] & 0xffe0001f) == 0x52800009  # mov w9, #cmd_lo
+            and lu[7] == 0x72a00ec9                 # movk w9, #0x76, lsl #16
+            and lu[8] == 0xf8696908                 # ldr x8, [x8, x9]
+        ):
+            continue
+        lo = max(fn, idx - 0x160)
+        fill_hits = []
+        for off in range(idx - 48 - 28, lo - 1, -4):
+            if struct.unpack_from('<I', img, off)[0] != 0xd63f0100:  # blr x8
+                continue
+            p0, p1, p2, p3, p4, p5 = struct.unpack_from('<6I', img, off + 4)
+            if not (
+                (p0 & 0xffc003ff) == 0x910003e0       # add x0, sp, #imm
+                and p1 == 0x2a1f03e1                  # mov w1, wzr
+                and (p2 & 0xffc003ff) == 0xb90003ff   # str wzr, [sp, #imm]
+                and (p3 & 0xfc000000) == 0x94000000   # bl ...
+                and (p4 & 0x9f00001f) == 0x90000008   # adrp x8, device_state
+                and (p5 & 0xffc003ff) == 0xf9400108   # ldr x8, [x8, #off]
+            ):
+                continue
+            pre_lo = max(fn, off - 40)
+            pre = list(struct.unpack_from(f'<{(off - pre_lo) // 4}I', img, pre_lo))
+            vt = [k for k in range(len(pre) - 1) if pre[k] == 0xf9400008 and pre[k + 1] == 0xf9403508]
+            if not vt:
+                continue
+            tail = pre[vt[-1] + 2:]
+            if any(_relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for u in tail):
+                continue
+            if 0x320003e2 in tail and 0x320003e3 in tail and any((u & 0xffe0ffff) == 0x2a0003e1 for u in tail):
+                fill_hits.append(off)
+        if len(fill_hits) == 1:
+            hits.append((
+                fn,
+                {
+                    'fill_off': fill_hits[0] - fn,
+                    'dev_off': fill_hits[0] + 20 - fn,
+                    'lookup_off': idx - 48 - fn,
+                    'barrier_off': idx - 8 - fn,
+                    'lookup': lu,
+                },
+            ))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3.x histogram fill/barrier site, found {len(hits)}')
+    return hits[0]
+
+
 def redengine_histogram_clear_barrier_37(ctx):
     base = ctx.base
-    fill_call = base + 0x6f4
-    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
-    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
-    ctx.site(base + 0x7c8, '2104805200013fd6')
-    device_state = ctx.address(base + 0x708)
-    barrier = ctx.address(base + 0x7c0)
+    found = ctx.found
+    fill_call = base + found['fill_off']
+    lookup_off = base + found['lookup_off']
+    barrier_off = base + found['barrier_off']
+    lookup = found['lookup']
+    ctx.site(fill_call, '00013fd6')
+    ctx.site(lookup_off, b''.join(struct.pack('<I', w) for w in lookup).hex() + '00010191')
+    ctx.site(barrier_off + 8, '2104805200013fd6')
+    device_state = ctx.address(base + found['dev_off'])
+    barrier = ctx.address(barrier_off)
     start = ctx.here()
     emit = ctx.emit
 
@@ -1749,17 +1879,7 @@ def redengine_histogram_clear_barrier_37(ctx):
     # The same current-command-buffer lookup the game uses after the fill.
     emit(nso_asm.ADRP(8, ctx.here(), device_state))
     emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
-    for word in (
-        0x5286E309,  # mov w9, #0x3718
-        0x72A00029,  # movk w9, #1, lsl #16
-        0x52845E0A,  # mov w10, #0x22f0
-        0xB8696909,  # ldr w9, [x8, x9]
-        0x51000529,  # sub w9, w9, #1
-        0x9BAA2128,  # umaddl x8, w9, w10, x8
-        0x529E6C09,  # mov w9, #0xf360
-        0x72A00EC9,  # movk w9, #0x76, lsl #16
-        0xF8696908,  # ldr x8, [x8, x9]
-    ):
+    for word in lookup:
         emit(word)
     emit(nso_asm.ADDI(0, 8, 0x40))
     emit(nso_asm.ADRP(8, ctx.here(), barrier))
@@ -3594,7 +3714,11 @@ MATCH_STUBS = {'main': [
          'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
      }},
     {'name': 'REDengine 3 luminance histogram clear barrier',
-     'size': 0xd42c,
-     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
-     'stub': redengine_histogram_clear_barrier_37},
+     'anchor': 'REDengine 3.x inlined histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)',
+     'locate': _locate_redengine_histogram_clear_barrier_3x,
+     'stub': redengine_histogram_clear_barrier_37,
+     'reviewed': [
+         {'fill_off': 0x6f4, 'dev_off': 0x708, 'lookup_off': 0x798, 'barrier_off': 0x7c0,
+          'lookup': (0x5286e309, 0x72a00029, 0x52845e0a, 0xb8696909, 0x51000529, 0x9baa2128, 0x529e6c09, 0x72a00ec9, 0xf8696908)},
+     ]},
 ]}

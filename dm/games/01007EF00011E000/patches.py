@@ -2,7 +2,7 @@
 # Its one timing rule matches the native interval controller and every game-time consumer it corrects.
 import struct
 from loader_census import adrp, got_values
-from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, LDRX
+from nso_asm import ADRP, B, BL, CBNZW, LDRX
 from nso_match import MatchError, _signed
 
 
@@ -66,21 +66,6 @@ _clock_functions = {
     'setter': (0x30, 'ce295d1ba2a0a63c0e62197a464cb97fd87cd70c4f1d50b5324365c18c139b8a'),
     'scene': (0x240, '5d2f0cf2a7146d862f7c2c3c79e029c57da408cadc4f8b6beff6043d92e264fe'),
     'delegate': (0x178, '6e496f94aeacc2cdb9e6960554505fe2ba94a0facfd5ccab93a1d2f3f929a888'),
-    'initialize': (0xdc, '7f4e08fbbb946da81229af4cfb4737228120ef44ab3011796c553a0aafbb58a6'),
-    'ramp': (0x110, '2cec7e40f1ec1444cdb50926af386341afe6fa9e9c2e702245a078d4167bee3a'),
-    'allocate': (0x84, '4a0ee04c1fa34b2625ac1b276d78c2dfe44219baed807144b5b6836d8246b45e'),
-    'reset': (0x94, '3ee6839d03ad187f5b0f3015d1a6b6031287f67d77b546edf2885b51c5aaa5e1'),
-    'target': (0x88, '22591f1b2066873aa1eef2fbe2acb56ce66f808e98f7d90e2b58d847e10b4539'),
-    'integer': (0x64, '644e073820a5a53fbc2bc325206f32d2a4e00f00fad3641979e12533af86c9d9'),
-    'scaled': (0x5c, '4477e50d5d29ddbc0a6279075466211e52ee6e58e5a6089f52ea5e840ba95f96'),
-    'actor_delta': (0x5c, '09e2b9342b5169a4f1d27127e4cbdfcc1488ee96442ca6a0b47750dcc11ae45f'),
-    'fade': (0x135c, '6cedf2bbf4804469f15d6b00c8f893318994c6b6adca10a14235bef81769e7e9'),
-    'layout': (0xcc, '62a6c49974cdee5c04baa31e14e9dd125624337c53e5af463d11eb012c768afe'),
-    'sound': (0x7c, '4f87f420968fe6becd5f43bf2a09cecaed46bed550bf850c827a90d8349c4550'),
-    'solver': (0x110, '219f03483492db8577d437e2fda72d1f8d02249cf962b660b32e21b29352f0a9'),
-    'arrow': (0x160, '884d28f28c86a94ef9bc3bfeb2efa0f1a789aa25c9f0a7bdea304cf074290669'),
-    'platform': (0x354, '41a3fc2e00e7f7ec9da3108f614a6eb97ea4a2b21697c7f85bfe52b9696bfc5a'),
-    'angle': (0x50, '1b057fb92a7806118294ce62cb1ff66964066c76e4be1c650f9fd97514edb152'),
     'menu': (0x1a0, '0e7c1bc32036d76e6deaac5abc292746e1129cb5bee79aab94a796a9a6c525d4'),
     'world_st': (0x62c, '87a64860fd0baba7a1e3778152d563dc45b8ef8d9b88c030f58e4437d4db162d'),
     'world_mt': (0x53c, '2a94092d3e2c7f60a1fb35841bc4ab9a85a4eaf0b47dd0b64cfdc718320eb9de'),
@@ -117,11 +102,10 @@ def _clock_address(module, at, low, low_opcode, scale):
 
 
 def _vfr_interval_contract(module, update) -> dict:
-    """Tie the engine's virtual setter/getter to the two VFR updates and its base interval."""
+    """Tie the engine's virtual setter/getter to the two VFR updates."""
     setter = _clock_owner(module, 'setter')
     scene = _clock_owner(module, 'scene')
     delegate = _clock_owner(module, 'delegate')
-    initialize = _clock_owner(module, 'initialize')
     try: relocated = got_values(module.image)
     except (KeyError, IndexError, ValueError, struct.error) as e:
         raise MatchError(f'BotW: cannot read the VFR relocations: {e}') from e
@@ -140,12 +124,12 @@ def _vfr_interval_contract(module, update) -> dict:
     # A new entry into the VFR could advance its clock without the framework
     # setter. Count direct calls and tail branches; also reject address-taken
     # entry points where the callers cannot be determined from these branches.
-    incoming = {update: [], initialize: []}
+    incoming = []
     for i, word in enumerate(memoryview(module.image)[:module.text_end // 4 * 4].cast('I')):
         if word & 0x7c000000 == 0x14000000:
-            target = (i + _signed(word & 0x3ffffff, 26)) * 4
-            if target in incoming: incoming[target].append(i * 4)
-    if set(incoming[update]) != {scene + 0x50, delegate + 0xc4} or update in relocated.values():
+            if (i + _signed(word & 0x3ffffff, 26)) * 4 == update:
+                incoming.append(i * 4)
+    if set(incoming) != {scene + 0x50, delegate + 0xc4} or update in relocated.values():
         raise MatchError('BotW: unexpected callers of the VFR update')
     vfr = _clock_address(module, scene + 0x2c, scene + 0x30, 0x91000000, 1)
     slot_vfr = _clock_address(module, delegate + 0x40, delegate + 0x48, 0xf9400000, 8)
@@ -153,20 +137,7 @@ def _vfr_interval_contract(module, update) -> dict:
     bss_lo, bss_hi = struct.unpack_from('<ii', module.image, mod0 + 8)
     if (vfr & 7 or not mod0 + bss_lo <= vfr <= mod0 + bss_hi - 8 or relocated.get(slot_vfr) != vfr):
         raise MatchError('BotW: the two VFR updates do not load the same global instance')
-    # The independent multiplier phases need base interval 2 and seven entries.
-    # Check the one initializer call without binding the entire startup routine.
-    if len(incoming[initialize]) != 1 or initialize in relocated.values():
-        raise MatchError('BotW: expected one VFR initializer call')
-    init_call, = incoming[initialize]
-    start = init_call - 16
-    if start < 12: raise MatchError('BotW: VFR arguments precede the module')
-    base, ramps, instance, heap = struct.unpack_from('<4I', module.image, start)
-    if (base != 0x52800041 or ramps != 0x528000e2
-            or instance != 0xf9400100 or heap != 0xaa1703e3 or _clock_branch(module, init_call) != initialize):
-        raise MatchError('BotW: VFR initializer does not receive base interval 2 and seven multipliers')
-    init_slot = _clock_address(module, start - 12, start - 4, 0xf9400000, 8)
-    if relocated.get(init_slot) != vfr: raise MatchError('BotW: initializer belongs to a different VFR instance')
-    return dict(vfr=vfr, setter=setter, vtable=slot - 0x130, initialize=initialize, relocated=relocated, delegate=delegate)
+    return dict(vfr=vfr, setter=setter, vtable=slot - 0x130, relocated=relocated)
 
 
 def find_clock(fn):
@@ -175,71 +146,25 @@ def find_clock(fn):
     contract = _vfr_interval_contract(module, update)
     controller = match_interval_controller(module, contract)
     vfr, relocated = contract['vfr'], contract['relocated']
-    ramp = _clock_owner(module, 'ramp', _clock_branch(module, update + 0xe8))
-    _clock_owner(module, 'allocate', _clock_branch(module, contract['initialize'] + 0x48))
-    reset = _clock_owner(module, 'reset')
-    _clock_owner(module, 'target')
-    if _clock_branch(module, reset + 0x54) != _clock_branch(module, update + 0x108):
-        raise MatchError('BotW: ramp reset does not update the same VFR state')
     peers = {label: _clock_owner(module, label) for label in (
-        'fade', 'layout', 'sound', 'solver', 'arrow', 'platform', 'menu',
-        'world_st', 'world_mt', 'body_free', 'body_constr')}
-    integer = _clock_owner(module, 'integer', _clock_branch(module, ramp + 0x58))
-    fade, layout, sound, menu = (peers[label] for label in ('fade', 'layout', 'sound', 'menu'))
-    if not (_clock_branch(module, fade + 0x22c) == _clock_branch(module, layout + 0x88) == integer):
-        raise MatchError('BotW: fade and layout do not read the same interval as the ramps')
-    delegate = contract['delegate']
-    scaled = _clock_owner(module, 'scaled', _clock_branch(module, sound + 0x34))
-    if _clock_branch(module, delegate + 0xe4) != scaled or _clock_branch(module, delegate + 0x104) != peers['solver']:
-        raise MatchError('BotW: sound and the solver do not receive the same scaled VFR time')
-    physics_slot = _clock_address(module, delegate + 0xc8, delegate + 0xcc, 0xf9400000, 8)
-    platform = peers['platform']
-    if relocated.get(physics_slot) != _clock_address(module, platform + 0x4c, platform + 0x50, 0x91000000, 1):
-        raise MatchError('BotW: the platform time scale belongs to a different physics system')
-    # Arrow acceleration is a field of this actor. Both functions that advance
-    # its velocity read their per-core delta from this same VFR object.
-    advance = _clock_branch(module, peers['arrow'] + 0x38)
-    average = _clock_branch(module, peers['arrow'] + 0x58)
-    actor_delta = _clock_owner(module, 'actor_delta', _clock_branch(module, advance + 0x24))
-    if _clock_branch(module, average + 0x30) != actor_delta:
-        raise MatchError('BotW: arrow velocity uses different time sources')
-    thread_keys = {relocated.get(_clock_address(module, getter + 0xc, getter + 0x14, 0xf9400000, 8))
-                   for getter in (integer, scaled, actor_delta)}
-    if len(thread_keys) != 1 or None in thread_keys: raise MatchError('BotW: VFR getters select different thread clocks')
-    if not (vfr == _clock_address(module, ramp + 0x50, ramp + 0x54, 0xf9400000, 8)
-            == _clock_address(module, layout + 0x7c, layout + 0x80, 0x91000000, 1)
-            == _clock_address(module, sound + 0x10, sound + 0x14, 0x91000000, 1)
-            == relocated.get(_clock_address(module, fade + 0x220, fade + 0x224, 0xf9400000, 8))
-            == relocated.get(_clock_address(module, advance + 0x10, advance + 0x1c, 0xf9400000, 8))
-            == _clock_address(module, average + 0x14, average + 0x18, 0x91000000, 1)):
-        raise MatchError('BotW: a ramp, UI, sound or arrow reader uses a different VFR instance')
-    # The fingerprint masks relocated literals. Check what both ramp branches,
-    # the fade and the held-button counter actually read before publishing timing.
-    constants = (
-        (_clock_address(module, ramp + 0x6c, ramp + 0x74, 0xbd400000, 4), 0.01),
-        (_clock_address(module, ramp + 0xac, ramp + 0xb0, 0xbd400000, 4), 0.01),
-        (_clock_address(module, fade + 0x238, fade + 0x244, 0xbd400000, 4), 0.2),
-        (relocated.get(_clock_address(module, menu + 0x88, menu + 0x90, 0xf9400000, 8), 0), 1.0))
-    for at, value in constants:
-        if at < module.text_end or module.image[at:at + 4] != struct.pack('<f', value):
-            raise MatchError(f'BotW: relocated clock literal at {at:#x} is not {value}')
-    angle = _clock_owner(module, 'angle', _clock_branch(module, peers['platform'] + 0x264))
-    atan2 = plt_stubs(module.image, module.text_end, 'atan2f')
-    if len(atan2) != 1: raise MatchError('BotW: expected one atan2f import for the moving-platform angle')
+        'menu', 'world_st', 'world_mt', 'body_free', 'body_constr')}
+    menu = peers['menu']
+    # The fingerprint masks relocated literals. Check that the held-button counter reads 1.0f.
+    menu_one = relocated.get(_clock_address(module, menu + 0x88, menu + 0x90, 0xf9400000, 8), 0)
+    if menu_one < module.text_end or module.image[menu_one:menu_one + 4] != struct.pack('<f', 1.0):
+        raise MatchError(f'BotW: relocated clock literal at {menu_one:#x} is not 1.0')
     powf = plt_stubs(module.image, module.text_end, 'powf')
     if len(powf) != 1: raise MatchError('BotW: expected one powf import for Havok deactivation scaling')
     powf_plt = powf.pop()
-    if _clock_branch(module, peers['solver'] + 0x9c) != powf_plt:
-        raise MatchError('BotW: Havok solver does not call the resolved powf import')
     if (struct.unpack_from('<I', module.image, peers['body_free'] + 0xb8c + 0xc0)[0] != 0xf85883ad
             or struct.unpack_from('<I', module.image, peers['body_constr'] + 0x74c + 0xc0)[0] != 0xf9401fed):
         raise MatchError('BotW: Havok body integration solver-info load changed')
-    return ({'vfr': vfr - fn.start, 'atan2': atan2.pop() - fn.start, 'powf': powf_plt - fn.start},
-            dict(peers, setter=contract['setter'], ramp=ramp, angle=angle, **controller))
+    return ({'vfr': vfr - fn.start, 'powf': powf_plt - fn.start},
+            dict(peers, setter=contract['setter'], **controller))
 
 
-# The setter is called once per frame. The two VFR updates can land on opposite sides
-# of a host present, so neither may take a second sample from the host.
+# The setter is called once per frame; deliver the host's whole-vsync interval
+# unless the game's VFR override is active.
 def clock_step(ctx):
     # Opening the native interval floor also needs the clock and menu to keep
     # normal speed. The finder verifies all owners before the first write.
@@ -259,140 +184,31 @@ def clock_step(ctx):
     def entry(site):
         words(site, 0xa9be7bfd)
         original = here(); emit(0xa9be7bfd); emit(B(here(), site + 4))
-        clear = here(); emit(0xb9030e1f); emit(0xb9030a1f); emit(B(here(), original))   # clear the latch and pending sample
-        return original, clear
+        return original
 
     site = owners['setter']
-    original, clear = entry(site)
-    deliver = here(); if_zero(17, clear)
+    original = entry(site)
+    start = here(); emit(ADRP(16, here(), state)); emit(0xb9400211)   # target
+    if_zero(17, original)
+    emit(ADRP(17, here(), vfr)); emit(LDRX(17, 17, (vfr & 0xfff) // 8))
+    if_zero(17, original, wide=True)
+    emit(0x3940a631); emit(CBNZW(17, here(), original))   # the game fixes its interval
+    emit(0xb9402211); if_zero(17, original)               # host step at +0x20
     for w in (0x2a1103e1, 0xf9401a11, 0x8b214231, 0xf9001a11):   # w1 = step; count the whole units at +0x30
         emit(w)
-    emit(0xb9030e09); emit(0xb9030a09)   # latch the float bits at +0x30c and mark that sample unconsumed at +0x308
     emit(B(here(), original))
-    legacy = here(); emit(0x2a1f03e9); emit(0xb9402211); emit(B(here(), deliver))   # zero ratio; the step at +0x20
-    start = here(); emit(ADRP(16, here(), state)); emit(0xb9400211)   # target
-    if_zero(17, clear)
-    emit(ADRP(17, here(), vfr)); emit(LDRX(17, 17, (vfr & 0xfff) // 8))
-    if_zero(17, clear, wide=True)
-    emit(0x3940a631); emit(CBNZW(17, here(), clear))    # the game fixes its interval
-    emit(0xb9400611); emit(CBNZW(17, here(), legacy))   # movie already started
-    emit(0xf9418209); if_zero(9, legacy, wide=True)      # the aligned ratio/ticks pair is one host publication
-    emit(0xd360fd31); emit(B(here(), deliver))           # high word = conserved whole ticks; low word = measured ratio
-    ctx.put(site, [B(site, start)], 'setWaitVsyncInterval: latch one clock sample per frame and deliver the whole-vsync interval')
+    ctx.put(site, [B(site, start)], 'setWaitVsyncInterval: deliver the host whole-vsync interval')
 
     site = ctx.base
-    original, clear = entry(site)
-    fixed = here(); emit(0xb9402c11); emit(0xb9002611); emit(B(here(), clear))   # publish VFR +0x2c for the host
+    original = entry(site)
+    fixed = here(); emit(0xb9402c11); emit(0xb9002611); emit(B(here(), original))   # publish VFR +0x2c for the host
     start = here(); emit(ADRP(16, here(), state)); emit(0xb9400211)
-    if_zero(17, clear)
+    if_zero(17, original)
     emit(0x3940a411); emit(CBNZW(17, here(), fixed))   # override can start before the next setter call
     emit(0xb900261f)                                   # no game-fixed interval
-    emit(0xb9400611); emit(CBNZW(17, here(), clear))   # discard a stale sample on movie entry
-    emit(0xb9430211); if_zero(17, clear)               # host returned to whole-vsync timing
     emit(B(here(), original))
-    ctx.put(site, [B(site, start)], 'VFR::updateInterval: publish its own fixed step and retire the latched ratio on override or movie entry')
+    ctx.put(site, [B(site, start)], 'VFR::updateInterval: publish its own fixed step for the host')
 
-    # The VFR recomputes +0x30 only when its integer interval changes, compares it to
-    # the previous frame's +0x3c, and updates +0x3c. Inject the ratio before the
-    # comparison so the existing per-core getters and time multipliers all see it.
-    # The loop reloads x9 before its next read.
-    ratio_site = ctx.base + 0xb4
-    words(ratio_site, 0x1e202020, 0x3900a268, 0x54000040, 0xbd003e61)
-    compare = here(); emit(0x1e202020); emit(B(here(), ratio_site + 4))   # original fcmp s1,s0
-    start = here(); emit(ADRP(16, here(), state)); emit(0xb9430e09)    # ldr w9,[x16,#0x30c]
-    if_zero(9, compare)
-    emit(0x1e270121)   # fmov s1,w9
-    # Count this sample when it actually reaches the VFR. An override may discard
-    # it between setter and update, and either of two updates may consume it first.
-    emit(ADDI(17, 16, 0x308))
-    for w in (0x885f7e29, 0x880a7e3f, 0x35ffffca):   # ldxr w9,[x17]; stxr w10,wzr,[x17]; retry on contention
-        emit(w)
-    if_zero(9, compare)
-    for w in (0x1e22c030, 0x1e67d011, 0x1e711a10,    # fcvt d16,s1; fmov d17,#30; ratio / 30
-              0xfd400e11, 0x1e712a10, 0xfd000e10):   # add the consumed seconds to +0x18
-        emit(w)
-    emit(B(here(), compare))
-    ctx.put(ratio_site, [B(ratio_site, start)], 'VFR::calc: the latched frame duration in 1/30 s ticks')
-
-    # Each site has a caller-saved x16 available (the call sites and surrounding
-    # instructions are covered by their owner fingerprints). CBZ preserves NZCV.
-    def with_ratio(site, original_word, instructions, why):
-        words(site, original_word)
-        start = here(); emit(original_word); emit(ADRP(16, here(), state)); emit(0xb9430e10)   # w16 = latched float bits
-        if_zero(16, here() + (len(instructions) + 1) * 4)
-        for w in instructions: emit(w)
-        emit(B(here(), site + 4))
-        ctx.put(site, [B(site, start)], why)
-
-    # At interval 1 the game alternately updates and skips each active time
-    # multiplier according to its counter (+0xc). A variable host interval needs
-    # a per-multiplier fraction of a 30 Hz tick. VFR initializes seven 16-byte
-    # entries. Their counters start at zero and are reset on each target change.
-    # Keep seven separate Q24 remainders (+1 so zero means inactive) on our page
-    # and leave the full native counter and its common increment in the game.
-    # At one console frame or longer the native path already scales by elapsed s8.
-    ramp = owners['ramp'] + 0x5c   # cmp w0,#1, just after the integer VFR getter
-    words(ramp, 0x7100041f, 0x54000241, 0xb9400e68, 0x370001a8)
-    words(ramp + 0x40, 0x11000508, 0xb9000e68)
-    original = here(); emit(0x7100041f); emit(B(here(), ramp + 4))     # cmp w0,#1
-    clear = here(); emit(0xb900015f); emit(B(here(), original))         # str wzr,[x10]
-    slow = here(); emit(B(here(), ramp + 0x4c))
-    start = here(); emit(ADRP(9, here(), vfr)); emit(LDRX(9, 9, (vfr & 0xfff) // 8)); if_zero(9, original, wide=True)
-    emit(LDRX(9, 9, 0x80 // 8)); emit(0xcb090269)                       # byte offset of this entry = x19 - array
-    emit(0xf101c13f); emit(BEQ(here(), original) | 2)                    # cmp x9,#7*16; b.hs original
-    emit(0xf2400d3f); emit(BEQ(here(), original) | 1)                    # only whole entries
-    emit(ADRP(16, here(), state)); emit(ADDI(10, 16, 0x320)); emit(0x8b49094a)   # x10 = private phase at index*4
-    emit(0xb9430e10); if_zero(16, clear)
-    for w in (0x1e270210, 0x1e2e1011, 0x1e312200): emit(w)            # fcmp ratio,1.0
-    emit(BEQ(here(), slow) | 2)
-    for w in (0xb9400e68, 0x1e19a211, 0xb9400149,                      # native counter; ratio in Q24; private phase
-              0x34000088, 0x34000069, 0x51000529, 0x14000004,          # re-seed on native reset or no phase, else decode
-              0x7200011f, 0x52a01009, 0x1a9f0129,                     # even starts half a tick ahead, odd at zero
-              0x0b090231, 0x12005e29, 0x11000529, 0xb9000149,          # add duration, encode and store the remainder
-              0x37c00051): emit(w)                                    # bit 24 set: one native step is due
-    emit(B(here(), ramp + 0x40)); emit(B(here(), ramp + 0x10))    # skip / apply a native 30 Hz update
-    ctx.put(ramp, [B(ramp, start)], 'VFR time multipliers: advance each active ramp at its native 30 Hz')
-
-    # Both original readers compute max(interval,1) * 0.5. Use the same fractional
-    # time as the VFR, before the fade's 0.2 multiplier and the UI layout store.
-    for site, why in ((owners['fade'] + 0x240, 'screen fade'), (owners['layout'] + 0xa4, 'layout animation')):
-        with_ratio(site, 0x1e210800, (0x1e270200,), why + ': take the VFR frame duration')   # fmov s0,w16
-
-    # The sound timer floors a scaled delta at half a console frame during slow
-    # motion. Its minimum per update must scale with the frame too. s0 (delta)
-    # and the original compare/select are intact. s2 is dead through the next BL.
-    sound = owners['sound'] + 0x38
-    words(sound, 0x1e2c1001, 0x1e212000, 0x1e204c28)
-    with_ratio(sound, 0x1e2c1001, (0x1e270202, 0x1e220821),   # fmov s2,w16; fmul s1,s1,s2
-               'sound frame: floor the scaled delta at half of this frame in console ticks')
-
-    # Use the original elapsed-time argument for simulation. Only the subdivision
-    # count needs its tested 60 fps minimum (three), to keep ragdolls stable.
-    # The ratio is separately stored in the physics system at +0x6c: change only
-    # the intermediate round(6 * ratio) at the solver, not the engine's saved ratio.
-    with_ratio(owners['solver'] + 0x48, 0x1e220822, (0x1e211010, 0x1e304842),   # fmov s16,#3.0; fmax s2,s2,s16
-               'Havok solver: keep three substeps at high frame rates and preserve the true frame duration')
-
-    # Arrow fall adds a console-frame acceleration to the direction each update.
-    # s3 is dead after the preceding add. The body still receives metres/second.
-    with_ratio(owners['arrow'] + 0xcc, 0xbd410a81, (0x1e270203, 0x1e230821),   # fmov s3,w16; fmul s1,s1,s3
-               'falling arrows: scale the vertical acceleration by the console frames elapsed')
-
-    # Quaternion calculation adapted from Enzo Ferronha's b87be2a6. The MIT notice is listed in dm/third_party/README.md.
-    # A keyframed body turns by 2*acos(abs(w)). Below a milliradian a unit
-    # quaternion's w rounds to 1.0f, and the floor of Vah Medoh stops turning until
-    # the omitted movement accumulates. Use the vector part as well as w at this
-    # call site. The normal entry and the game's atan2f both obey its existing ABI.
-    site, angle = owners['platform'] + 0x264, owners['angle']
-    words(site, BL(site, angle))
-    fallback = here(); emit(B(here(), angle))
-    start = here(); emit(ADRP(16, here(), state)); emit(0xb9430e10); if_zero(16, fallback)
-    for w in (0x3dc00000, 0x6e20dc01, 0x7e30d822, 0x5e140423, 0x1e232842,   # |xyz|²
-              0x5e1c0401, 0x1e20c021, 0x1e21c040, 0xa9bf7bfd, 0x910003fd):             # |w|; |xyz|; save LR
-        emit(w)
-    emit(BL(here(), ctx.base + ctx.found['atan2']))   # atan2f(|xyz|,|w|)
-    for w in (0xa8c17bfd, 0x1e202800, 0xd65f03c0): emit(w)   # restore LR; return twice the angle
-    ctx.put(site, [BL(site, start)], 'keyframed-body rotation: use the vector part to retain small angles between frames')
     # The held-button repeat tests fmod(count - delay, pulse) against its running
     # increment. Use the live VFR ratio, retaining the game's 1.0f when unavailable.
     site = owners['menu'] + 0x98
@@ -409,9 +225,9 @@ def clock_step(ctx):
     ctx.put(site, [B(site, start)], 'held-button counts step by the VFR ratio (menu repeat in game time at any frame step)')
 
     # Havok island deactivation and slow-body velocity damping/zeroing run once per
-    # rendered frame calibrated for 30 fps. At 60 fps (whole-vsync or variable step),
-    # deactivation counters (hkpWorld +0x3ef, hkpMotion +0xd) halve the sleep window
-    # (0.8 s -> 0.4 s), while hkSolveConstraints applies per-step slow-body damping
+    # rendered frame calibrated for 30 fps. At 60 fps, deactivation counters
+    # (hkpWorld +0x3ef, hkpMotion +0xd) halve the sleep window (0.8 s -> 0.4 s),
+    # while hkSolveConstraints applies per-step slow-body damping
     # (hkpWorld +0x314 + i*0x20 + 8) twice as often and zeros velocities below the
     # 30 fps cutoff (+0xc). Pace both counters to 30 Hz console steps via a per-world
     # table in the state page (+0x340, 8 x 128-byte slots) and scale each class by
@@ -488,14 +304,12 @@ def clock_step(ctx):
             elif w == 'b_back': emit(B(here(), site + 4))
             else: emit(w)
         ctx.put(site, [B(site, start)], why)
-    ctx.capabilities.add('FRAME_STEP_VARIABLE')
 
 
 MATCH_FRAME_STEP = {'main': [
     {'name': 'VFR frame step', 'size': _clock_functions['update'][0], 'fingerprints': [_clock_functions['update'][1]],
-     'others': ('interval_floor', 'interval_gpu', 'setter', 'ramp', 'fade', 'layout', 'sound', 'solver', 'arrow',
-                'platform', 'angle', 'menu', 'world_st', 'world_mt', 'body_free', 'body_constr'),
-     'find': find_clock, 'stub': clock_step, 'reviewed': [{'vfr': 0x9764c0, 'atan2': 0x82b40, 'powf': 0x82b70}]},   # 1.9.0
+     'others': ('interval_floor', 'interval_gpu', 'setter', 'menu', 'world_st', 'world_mt', 'body_free', 'body_constr'),
+     'find': find_clock, 'stub': clock_step, 'reviewed': [{'vfr': 0x9764c0, 'powf': 0x82b70}]},   # 1.9.0
 ]}
 
 
@@ -538,9 +352,9 @@ STUBS = {'cd57b23fa4bbad65803d9788c01821ee': render_step}
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
-    {'what': 'native interval controller, whole-vsync and fractional frame step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': 'the native interval floor, ksys::VFR, its UI, audio and physics consumers, and Havok deactivation pacing belong to this game\'s 60 fps frame step (no other supported 30->60 fps title on the drive shares Havok 2014\'s hkpWorld). The host supplies elapsed time through the shared state page',
-     'checked': '1.9.0 matches all 22 timing edits, including with a different build ID. The 1.0.0 setter clamps at two vsyncs and its multiplier records have a different layout'},
+    {'what': 'native interval controller and whole-vsync frame step', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'the native interval floor, ksys::VFR, menu repeat, and Havok deactivation pacing belong to this game\'s 60 fps frame step (no other supported 30->60 fps title on the drive shares Havok 2014\'s hkpWorld). The host supplies whole-vsync steps through the shared state page',
+     'checked': '1.9.0 matches all 14 timing edits, including with a different build ID. The 1.0.0 setter clamps at two vsyncs'},
     {'what': 'render scale', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
      'why': "these stubs hook the game's dynamic-resolution apply block",
      'checked': '2 render-scale sites in the 1.9.0 executable',

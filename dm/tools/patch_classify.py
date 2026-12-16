@@ -513,7 +513,7 @@ def _inferred_rule_purposes(table, rule, eff):
     if rule.get('fps_60') or rule.get('fps_required'):
         out.add('frame rate')
     if eff is not None:
-        if eff['step_max'] or 'FRAME_STEP_120' in eff['capabilities'] or 'FRAME_STEP_VARIABLE' in eff['capabilities']:
+        if eff['step_max'] or 'FRAME_STEP_120' in eff['capabilities']:
             out.add('frame rate')
     if table == 'MATCH_FRAME_STEP' and not (
             eff and not eff['step_max']
@@ -665,7 +665,7 @@ def classify_fixed_tables(mod):
                 inferred.add('frame rate')
             for cap in eff['capabilities']:
                 effects.add(f'cap:{cap}')
-                if cap in ('FRAME_STEP_120', 'FRAME_STEP_VARIABLE'):
+                if cap == 'FRAME_STEP_120':
                     inferred.add('frame rate')
             mech = mech_name if tbl == 'FRAME_STEP' else ('in-place stub' if eff['emitted'] == 0 else 'trampoline stub')
             out.append({

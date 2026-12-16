@@ -302,7 +302,7 @@ class PatchClassification(unittest.TestCase):
         by_key = {(r['source'], r['name']): r for r in recs}
         # Hidden fingerprint helpers are surfaced accurately, while rodata hex signatures stay structural.
         totk = by_key[('dm/games/0100F2C0115B6000/patches.py', '60 fps frame step and render scale')]
-        self.assertEqual(totk['locator'], 'fingerprint + find')
+        self.assertEqual(totk['locator'], 'structural')
         self.assertEqual(totk['fns'], 6)
         dsr_step = by_key[('dm/games/01004AB00A260000/patches.py', 'frame update step 1/30 → 1/60')]
         self.assertEqual(dsr_step['locator'], 'fingerprint + find')
@@ -311,7 +311,7 @@ class PatchClassification(unittest.TestCase):
         self.assertEqual(dsr_lim['locator'], 'structural')
         botw = by_key[('dm/games/01007EF00011E000/patches.py', 'VFR frame step')]
         self.assertEqual(botw['locator'], 'fingerprint + find')
-        self.assertEqual(botw['fns'], 27)
+        self.assertEqual(botw['fns'], 12)
         tgaa = by_key[('dm/games/010036E00FB20000/patches.py', 'The Great Ace Attorney Chronicles 60 fps')]
         self.assertEqual(tgaa['locator'], 'fingerprint')
         self.assertEqual(tgaa['fns'], 3)

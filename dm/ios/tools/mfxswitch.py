@@ -13,6 +13,7 @@ def inside(root, path):
     return resolved
 
 
+FRAMEWORK = 'MFXSwitchRuntime.framework'
 PROVIDER_ID = re.compile(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+')
 INVALID_SDK = (OSError, ValueError, RuntimeError)
 
@@ -46,14 +47,13 @@ def inspect_sdk(entry):
         raise ValueError('incompatible minimum iOS version')
     # Sibling provider variants can share the same app's SDK.
     boundary = next((p for p in root.parents if p.suffix == '.app'), root)
-    sdk = inside(boundary, root / 'iOS')
-    archive = inside(boundary, sdk / 'lib/libMFXSwitchRuntime.a')
-    include = inside(boundary, sdk / 'include')
-    resources = inside(boundary, sdk / 'Resources')
-    for f in (archive, inside(boundary, include / 'MFXSwitchRuntime.h')):
+    framework = inside(boundary, root / 'iOS' / FRAMEWORK)
+    for name in ('MFXSwitchRuntime', 'Headers/MFXSwitchRuntime.h', 'Modules/module.modulemap',
+                 'Info.plist', 'MFXSwitch.bundle/Info.plist'):
+        f = inside(boundary, framework / name)
         if not f.is_file() or not f.stat().st_size:
             raise ValueError('missing SDK file')
-    return archive, list(tree(boundary, include)), list(tree(boundary, resources))
+    return list(tree(boundary, framework))
 
 
 def tree(boundary, folder, parents=()):
@@ -90,7 +90,7 @@ def prepare(registry, gen):
         return
     try:
         entry = registration(registry, os.environ.get('DM_MFXSWITCH_IOS_PROVIDER'))
-        archive, headers, assets = inspect_sdk(entry)
+        entries = inspect_sdk(entry)
     except INVALID_SDK as error:
         print(f'MFXSwitch: ignoring SDK ({error}), using system MetalFX', file=sys.stderr)
         for key in alternatives(registry):
@@ -98,20 +98,17 @@ def prepare(registry, gen):
         return
 
     provider = entry.name
-    folders = {gen / 'sdk/include': headers, gen / 'MFXSwitch': assets}
-    # Copy errors must fail the build so a partial snapshot cannot be shipped.
-    dest = gen / 'sdk'
-    for folder, entries in folders.items():
-        folder.mkdir(parents=True)
-        for name, source in entries:
-            if source is None:
-                (folder / name).mkdir()
-            else:
-                shutil.copyfile(source, folder / name)
-    shutil.copyfile(archive, dest / 'libMFXSwitchRuntime.a')
-    (dest / 'provider_id.h').write_text(f'#define DM_PROVIDER_ID "{provider}"\n')
-    print('DM_MFX_CFLAGS = -DDM_MFX_IOS=1 -I"$(SRCROOT)/Gen/sdk" -I"$(SRCROOT)/Gen/sdk/include"')
-    print('DM_MFX_LIBS = "$(SRCROOT)/Gen/sdk/libMFXSwitchRuntime.a" -framework Foundation -framework Metal -lc++ -lz')
+    dest = gen / 'sdk' / FRAMEWORK
+    dest.mkdir(parents=True)
+    for name, source in entries:
+        if source is None:
+            (dest / name).mkdir()
+        else:
+            shutil.copyfile(source, dest / name)
+    (dest.parent / 'provider_id.h').write_text(f'#define DM_PROVIDER_ID "{provider}"\n')
+    print('FRAMEWORK_SEARCH_PATHS = $(inherited) "$(SRCROOT)/Gen/sdk"')
+    print('DM_MFX_CFLAGS = -DDM_MFX_IOS=1 -I"$(SRCROOT)/Gen/sdk"')
+    print('DM_MFX_LIBS = -framework MFXSwitchRuntime -framework Foundation -lc++')
     print(f'MFXSwitch: linking {provider}', file=sys.stderr)
 
 

@@ -7,10 +7,13 @@ APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
 case "$APP" in /*.app) ;; *) die "Unexpected app resource destination: $APP";; esac
 # The IPA packer skips game data here but still packages the built app.
 # Replace a previous SDK snapshot even when rebuilding with support disabled.
-if [ -d "${SRCROOT:?}/Gen/MFXSwitch" ]; then
-    /usr/bin/rsync -a --checksum --delete -- "$SRCROOT/Gen/MFXSwitch/" "$APP/MFXSwitch/"
-elif [ -d "$APP/MFXSwitch" ]; then
-    rm -rf "$APP/MFXSwitch"
+bundle="${SRCROOT:?}/Gen/sdk/MFXSwitchRuntime.framework/MFXSwitch.bundle"
+# DerivedData may still contain the pre-framework resource directory.
+if [ -d "$APP/MFXSwitch" ]; then rm -rf "$APP/MFXSwitch"; fi
+if [ -d "$bundle" ]; then
+    /usr/bin/rsync -a --checksum --delete -- "$bundle/" "$APP/MFXSwitch.bundle/"
+elif [ -d "$APP/MFXSwitch.bundle" ]; then
+    rm -rf "$APP/MFXSwitch.bundle"
 fi
 [ "${DM_COPY_GAME_RESOURCES:-YES}" != NO ] || exit 0
 [ "${PLATFORM_NAME:-}" = iphoneos ] || die 'This game needs a physical iPhone or iPad; choose a device, not a simulator.'

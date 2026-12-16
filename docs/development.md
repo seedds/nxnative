@@ -666,25 +666,10 @@ Signing: `pack_app.py` signs the inner host first, then the bundle (`codesign --
 
 ## MFXSwitch temporal upscaling
 
-Without an opted-in provider, games use system MetalFX. An MFXSwitch provider can replace temporal upscaling for games that use [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx). The separate **Upscaling** setting scales the presented image.
+Set `DM_MFXSWITCH=1` at build time for games that use [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx). System MetalFX remains the fallback. Use trusted providers only. NxNative does not verify their signatures.
 
-Set `DM_MFXSWITCH=1` in the build environment for macOS or iOS. Leave it unset or set it to `0` to disable discovery. Only the exact value `1` enables it.
-
-Only enable providers you trust. They run code in the game process. NxNative does not verify the publisher's signature.
-
-**Mac.** Build with `--platform mac-app`, `--platform mac` or `make -C dm/host`. The enabled game links the [model-free MFXSwitch v2 runtime](../dm/third_party/mfxswitch/README.md). For a local SDK build, optionally point `DM_MFXSWITCH_SDK` at a directory containing `include/MFXSwitchRuntime.h` and `lib/libMFXSwitchRuntime.a`. The host cache tracks both the SDK path and contents. Changing these variables at launch or in `env.txt` has no effect.
-
-At launch the runtime follows the user's `~/Library/Application Support/MFXSwitch/default` registration. Choose the upscaler in the provider's manager. Missing or incompatible registrations leave system MetalFX active. The startup log reports the provider model count. Check the manager or provider log to confirm that frames were upscaled.
-
-**iOS.** Set the build flag when running `scripts/build_ipa_from_nsp.py`, including with `--prepare-xcode`. The builder resolves the build user's default registration once. To select another registration, set `DM_MFXSWITCH_IOS_PROVIDER=<id>` as well. The manifest must use schema 2 and offer temporal upscaling with `ios.runtimeABI` 4 and a compatible minimum iOS version. An unavailable SDK leaves system MetalFX active and the build log lists compatible alternatives.
-
-Both the IPA and Xcode builds link the selected installation's `iOS/lib/libMFXSwitchRuntime.a` and put the contents of `iOS/Resources/` under `MFXSwitch/` at the app bundle root. The runtime loads no external providers on iOS. Rebuild to change the SDK or models.
-
-Before Play, **Temporal upscaler** defaults to **System MetalFX**. The dropdown lists System MetalFX and each available model, even when there is only one model. The launcher stores the provider and model IDs. Reset and unavailable saved choices return to system MetalFX. No control appears for an empty catalog.
-
-On Apple silicon, use **My Mac (Designed for iPad)** with a development signing identity and provisioning. Disable **Debug executable** in the scheme's Run options so the debugger leaves dirty-page tracking to the host. Check a physical device separately for memory limits and GPU behavior.
-
-**Checks.** Run `python3 dm/ios/tests/test_mfxswitch.py` for registry, packaging and model selection checks. Run `DM_MFXSWITCH=0 make -C dm/gfx/tests GAME=<title ID> check_t_dlss_mfx` for the system reference. The pixel checks measure MetalFX behavior and can differ with a replacement active.
+- **macOS** links the [model-free runtime](../dm/third_party/mfxswitch/README.md) and follows `~/Library/Application Support/MFXSwitch/default` at launch. Choose the model in the provider’s manager.
+- **iOS** bundles the default provider’s runtime and models at build time. Override the provider with `DM_MFXSWITCH_IOS_PROVIDER=<id>`. The launcher’s **Temporal upscaler** defaults to **System MetalFX**.
 
 ## Build and run on a device with Xcode
 

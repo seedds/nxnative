@@ -1,7 +1,7 @@
 // The runtime intercepts ordinary MetalFX calls. Configure it before dm_main.
 #import <Foundation/Foundation.h>
 #ifdef DM_MFX_IOS
-#include <MFXSwitchRuntime.h>
+#include <MFXSwitchRuntime/MFXSwitchRuntime.h>
 #include "provider_id.h"
 
 static void initialize_runtime(void) {

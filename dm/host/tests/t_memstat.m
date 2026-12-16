@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../dm.h"
+#include "t_dyld_cache.h"
 
 int dm_memstat_walk_interval(const char *s);
 int dm_memstat_dump_at(const char *s);
@@ -138,7 +139,10 @@ int main(void) { @autoreleasepool {
         }
         expect_true("regions includes clean 4 MiB anon", saw_anon);
         expect_true("regions includes clean 4 MiB file", saw_file);
-        expect_true("regions classifies dyld shared cache as system", sys_mib >= 10240);
+        t_dyld_cache_t dc = t_dyld_cache();   // the cache as the kernel maps it here: its size depends on the OS (t_dyld_cache.h)
+        expect_true("dyld shared cache base in a submap", dc.base_in);
+        if (sys_mib < dc.mib_rows) fprintf(stderr, "regions: system %llu MiB, the shared cache's submaps %llu MiB\n", sys_mib, (unsigned long long)dc.mib_rows);
+        expect_true("regions classifies dyld shared cache as system", dc.mib_rows && sys_mib >= dc.mib_rows);
         unlink(rpath);
         if (file4 != MAP_FAILED) munmap(file4, clean_sz);
         if (bf) fclose(bf);

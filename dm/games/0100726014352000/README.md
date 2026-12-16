@@ -8,7 +8,7 @@ On the Mac (2026-11-12, from a fresh save): the Blizzard logo movie, the title, 
 
 | Setting | Where | Why |
 |---|---|---|
-| Offline play without a recent online login | [`patches.py`](patches.py) | the game allows offline play only within 30 days of a Battle.net login; see [Found on this game](#found-on-this-game). Bound to the game: `CUTS` for 1.0.34.0 and the same cut as a function-matched rule (`MATCH_CUTS`) for other builds |
+| Offline play without a recent online login | [`patches.py`](patches.py) | the game allows offline play only within 30 days of a Battle.net login; see [Found on this game](#found-on-this-game). Bound to the game: function-matched (`MATCH_CUTS`) across builds |
 | `present_interval display` | [`game.tsv`](game.tsv) | the game asks for interval 2 (30 fps, as on the Switch); its logic runs on its own clock, so at 60 fps the same 3 s walk from the Rogue Encampment's start ends at the same place as at 30 |
 | 4 GB layout: `mem_reserve 0x100000000`, `app_pool 0xCD500000`, `mem_used 0x4c00000` | `game.tsv` | the survey's guesses held: no system resource, `main` sets a heap of the pool less its modules (3.14 GB on the Mac); the rewritten modules are 72 MB, over the default 64 MB |
 | `shader_groups /data/=data` | `game.tsv` | the CASC storage; see [Shaders](#shaders) |

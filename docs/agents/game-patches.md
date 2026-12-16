@@ -81,7 +81,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Crysis Remastered](#crysis-remastered) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `game` → `engine` | `structural` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 0 | 0 | 4 | 2 | 0 | `game` ×2 | `structural`, `fingerprint` |
-| [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [Diablo II: Resurrected](#diablo-ii-resurrected) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
 | [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 fns, 2 variants) |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
@@ -138,7 +138,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` | `fixed` |
-| [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
+| [Super Mario Bros. 35](#super-mario-bros-35) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
@@ -162,7 +162,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 0 | 0 | 2 | 1 | 0 | `game` ×2 | `structural`, `fingerprint` (3 fns, 2 variants) |
-| [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 | `structural` |
+| [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 0 | 0 | 1 | 1 | 0 | `game` ×2 | `structural` |
 | [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 fns) |
 
@@ -394,9 +394,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: MATCH_CUTS enrolled on 1.0.34.0; the base game has no such check (2026-11-12): offline play without a Battle.net login in the last 30 days. The game's own offline policy (a saved last-online time), which an offline host cannot satisfy; function-matched (MATCH_CUTS) over the game's updates
 
-- **1.0.34.0 `main`** `db0507f3…` ([patches.py:9](../../dm/games/0100726014352000/patches.py#L9))
-  - cut `+0x1979bc`: offline allowed (last online within 30 days): cset w8,lt → mov w8,#1
-  - cut `+0x1979c4`: offline allowed (no "User Last Online" setting): mov w8,wzr → mov w8,#1
 - **function-matched** (`main` of builds without CUTS): offline allowed without a recent Battle.net login: 1 function, 2 cuts
 
 ### Digimon Story Cyber Sleuth: Complete Edition
@@ -906,9 +903,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: Switch 1.0.2 practice initializer and picker on Mac, with both function matches required on other builds: Offline Course Practice. The game's practice manager checks for a network connection, and its picker reads unlock flags that require battle progress
 
-- **1.0.2 `main`** `ef1e5ea4…` ([patches.py:12](../../dm/games/0100277011F1A000/patches.py#L12))
-  - cut `+0xf254`: Run Course Practice without its network check
-  - cut `+0x9c2f0`: Open the built-in courses in Course Practice
 - **function-matched** (`main` of builds without CUTS): Offline Course Practice: 2 functions, 2 cuts
 
 ### Super Smash Bros. Ultimate
@@ -1166,13 +1160,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, address space, at goal, checked: structural locator verified against 1.0.0 main and 1.0.1 CUTS: malloc region 60 GB → 4 GB and its first arena. Monolith's allocator calls nn::os directly; its sizes span two functions matched atomically. The 512 MB first arena is sized for this game; an engine rule needs shared-layout proof and dynamic sizing
 - **`game`**, frame rate, at goal, checked: structural locator verified against 1.0.0 main (orbit gain, interval setter GOT, elapsed seconds getter, clamped task step): camera angular integration uses elapsed time. The game's orbit camera integrates configured angular speed once per update; multiply the loaded gain by its own 30 Hz elapsed-time ratio. Engine input is amplitude state and must not be scaled
 
-- **1.0.1 `main`** `3f242586…` ([patches.py:117](../../dm/games/0100453019AA8000/patches.py#L117))
-  - cut `+0x13f3cf0`: malloc address region: 60 GB to 4 GB
-  - cut `+0xbabe70`: first arena bump size, low part: mov x9,#0xffff
-  - cut `+0xbabe80`: first arena bump size: 512 MB + 128 KB + 64 KB - 1
-  - cut `+0xbabf04`: first arena subtraction, sign extension
-  - cut `+0xbabf0c`: first arena subtraction: -(512 MB + 128 KB)
-  - cut `+0xbabf1c`: first arena stored capacity: 512 MB + 128 KB
 - **anchored cut** (`main` of builds without CUTS): Monolith malloc region and first arena: its image-anchored locator
 - **anchored stub** (`main` of builds without STUBS): camera angular integration uses elapsed time: clamped task step + elapsed getter + interval setter + orbit gain, on the reviewed builds `+0x1ec` in it
 

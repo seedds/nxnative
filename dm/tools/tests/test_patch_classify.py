@@ -153,6 +153,12 @@ class PatchClassification(unittest.TestCase):
                 STUBS={bid: _make_stub(None)},
                 BINDING=[{**base_b, 'now': 'engine', 'goal': 'engine'}],
             ), 'without a now=build'),
+            # Coexisting CUTS + MATCH_CUTS without build BINDING
+            ('cuts_coexist_missing_build', types.SimpleNamespace(
+                CUTS={bid: [(0x100, '1f2003d5', '1f2003d5', 'c')]},
+                MATCH_CUTS={'main': [{'name': 'c', 'size': 8, 'fingerprints': ['0' * 64], 'cuts': [(0, '1f2003d5', '1f2003d5', 'c')]}]},
+                BINDING=[base_b],
+            ), 'both CUTS and MATCH_CUTS'),
             # Coexisting FRAME_STEP + MATCH_FRAME_STEP without build BINDING
             ('fs_coexist_missing_build', types.SimpleNamespace(
                 FRAME_STEP={bid: _make_stub(0x14000000)},

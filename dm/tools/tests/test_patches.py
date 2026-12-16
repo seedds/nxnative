@@ -3869,6 +3869,219 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_unity_renderer_cleanup_locator(self):
+        import engine_patches
+        import nso_asm
+        from nso_match import MatchError
+        locate = engine_patches._locate_unity_renderer_cleanup
+        stub = engine_patches.unity_wait_before_renderer_release
+
+        str_va = 0x2800
+        base_fn, rc_fn, mgr_fn, rel_fn = 0x300, 0x400, 0x500, 0x540
+        caller_fn, cleanup_fn, fcr_fn, destroy_fn = 0x600, 0x700, 0x900, 0xa00
+        wait_fn, sync_fn, clear_fn, extra_caller = 0xb00, 0xc00, 0xc20, 0xc80
+
+        def mov_x(rd, rm):
+            return 0xaa0003e0 | (rm << 16) | rd
+
+        def ldr_x(rt, rn, off=0):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def movz_w(rd, imm16):
+            return 0x52800000 | (imm16 << 5) | rd
+
+        def movk_w16(rd, imm16):
+            return 0x72a00000 | (imm16 << 5) | rd
+
+        def add_x_reg(rd, rn, rm):
+            return 0x8b000000 | (rm << 16) | (rn << 5) | rd
+
+        def add_x_imm12(rd, rn, imm12, lsl12=False):
+            return 0x91000000 | ((1 << 22) if lsl12 else 0) | (imm12 << 10) | (rn << 5) | rd
+
+        def build(
+            *,
+            arr_off=0x10138,
+            pad_base=0,
+            use_add_imm=False,
+            ctx_reg=19,
+            arr_reg=20,
+            cnt_reg=22,
+            saved_x1=20,
+            drop_str=False,
+            multi_rc_callers=False,
+            clobber_x0=False,
+            drop_cnt_load=False,
+            drop_null_guard=False,
+            bad_wait_pairs=False,
+            drop_sync_w1_zero=False,
+        ):
+            cnt_off = arr_off + 0x10
+            # render_cameras: references 'Recursive rendering is not supported in SRP'
+            rc_words = [
+                _adrp_enc(9, rc_fn, str_va),
+                _add_imm_enc(9, 9, str_va & 0xfff),
+                0xd65f03c0,
+            ]
+            # base wrapper: save x1, bl render_cameras, bl get_manager, load [xSavedX1, #0x10], mov x2, xzr, bl release_renderers
+            b_words = [0xa9be7bfd] + [0xd503201f] * pad_base
+            b_words.append(mov_x(0, 2) if clobber_x0 else mov_x(saved_x1, 1))
+            render_call_off = len(b_words) * 4
+            b_words.append(_branch_enc(0x94000000, base_fn + render_call_off, rc_fn))
+            b_words.append(_branch_enc(0x94000000, base_fn + len(b_words) * 4, mgr_fn))
+            b_words.extend([
+                ldr_x(8, saved_x1, 0x10),
+                0xaa1f03e2,  # mov x2, xzr
+                _branch_enc(0x94000000, base_fn + (len(b_words) + 2) * 4, rel_fn),
+                0xd65f03c0,
+            ])
+            # Pad base_fn to >= 0x20 bytes.
+            b_words += [0xd503201f] * max(0, 8 - len(b_words))
+
+            # Caller of base that subsequently calls cleanup_frame
+            c_words = [
+                _branch_enc(0x94000000, caller_fn, base_fn),
+                _branch_enc(0x94000000, caller_fn + 4, cleanup_fn),
+                0xd65f03c0,
+            ]
+
+            # cleanup_frame: save x0 -> xCtx, bl get_manager, compute arr_reg = xCtx + arr_off & cnt_reg = xCtx + cnt_off,
+            # read [cnt_reg], bl release_renderers, ldr x8, [arr_reg]; ldr x0, [x8, x24]; bl free_cull_results, then clobber cnt_reg with adrp.
+            cl_words = [mov_x(ctx_reg, 0)]
+            cl_words.append(_branch_enc(0x94000000, cleanup_fn + len(cl_words) * 4, mgr_fn))
+            if use_add_imm:
+                cl_words.append(add_x_imm12(arr_reg, ctx_reg, arr_off >> 12, lsl12=True))
+                cl_words.append(add_x_imm12(arr_reg, arr_reg, arr_off & 0xfff))
+                cl_words.append(add_x_imm12(cnt_reg, ctx_reg, cnt_off >> 12, lsl12=True))
+                cl_words.append(add_x_imm12(cnt_reg, cnt_reg, cnt_off & 0xfff))
+            else:
+                cl_words.extend([
+                    movz_w(8, arr_off & 0xffff),
+                    movk_w16(8, arr_off >> 16),
+                    add_x_reg(arr_reg, ctx_reg, 8),
+                    movz_w(8, cnt_off & 0xffff),
+                    movk_w16(8, cnt_off >> 16),
+                    add_x_reg(cnt_reg, ctx_reg, 8),
+                ])
+            if not drop_cnt_load:
+                cl_words.append(ldr_x(8, cnt_reg, 0))
+            cl_words.append(_branch_enc(0x94000000, cleanup_fn + len(cl_words) * 4, rel_fn))
+            cl_words.append(ldr_x(8, arr_reg, 0))
+            cl_words.append(0xf8786900)  # ldr x0, [x8, x24]
+            cl_words.append(_branch_enc(0x94000000, cleanup_fn + len(cl_words) * 4, fcr_fn))
+            # Later reuse of cnt_reg via adrp+add must not corrupt earlier cnt_off tracking.
+            cl_words.extend([_adrp_enc(cnt_reg, cleanup_fn + len(cl_words) * 4, str_va), _add_imm_enc(cnt_reg, cnt_reg, 0x10), 0xd65f03c0])
+
+            # free_cull_results: cbz x0, ret; save x0 -> x19; mov x0, x19; bl destroy_cull_state; ret
+            f_words = [
+                0xd503201f if drop_null_guard else (0xb4000000 | (7 << 5)),
+                mov_x(19, 0),
+                mov_x(0, 19),
+                _branch_enc(0x94000000, fcr_fn + 12, destroy_fn),
+                0xd503201f, 0xd503201f, 0xd503201f, 0xd65f03c0,
+            ]
+
+            # destroy_cull_state: mov x19, x0; bl wait_for_culling; ret
+            d_words = [mov_x(19, 0), _branch_enc(0x94000000, destroy_fn + 4, wait_fn), 0xd65f03c0]
+
+            # wait_for_culling: 4 alternating pairs of (mov w1, wzr; bl sync_fn; bl clear_fn)
+            w_words = []
+            for p in range(4):
+                if not drop_sync_w1_zero:
+                    w_words.append(0x2a1f03e1)  # mov w1, wzr
+                w_words.append(_branch_enc(0x94000000, wait_fn + len(w_words) * 4, sync_fn))
+                second = sync_fn if (bad_wait_pairs and p == 2) else clear_fn
+                w_words.append(_branch_enc(0x94000000, wait_fn + len(w_words) * 4, second))
+            w_words.append(0xd65f03c0)
+
+            cw = [
+                (base_fn, b_words),
+                (rc_fn, rc_words),
+                (mgr_fn, [0xd65f03c0]),
+                (rel_fn, [0xd65f03c0]),
+                (caller_fn, c_words),
+                (cleanup_fn, cl_words),
+                (fcr_fn, f_words),
+                (destroy_fn, d_words),
+                (wait_fn, w_words),
+                (sync_fn, [0xd65f03c0]),
+                (clear_fn, [0xd65f03c0]),
+            ]
+            funcs = {
+                base_fn: base_fn + len(b_words) * 4,
+                rc_fn: rc_fn + len(rc_words) * 4,
+                mgr_fn: mgr_fn + 4,
+                rel_fn: rel_fn + 4,
+                caller_fn: caller_fn + len(c_words) * 4,
+                cleanup_fn: cleanup_fn + len(cl_words) * 4,
+                fcr_fn: fcr_fn + len(f_words) * 4,
+                destroy_fn: destroy_fn + len(d_words) * 4,
+                wait_fn: wait_fn + len(w_words) * 4,
+                sync_fn: sync_fn + 4,
+                clear_fn: clear_fn + 4,
+            }
+            if multi_rc_callers:
+                cw.append((extra_caller, [_branch_enc(0x94000000, extra_caller, rc_fn), 0xd65f03c0]))
+                funcs[extra_caller] = extra_caller + 8
+            ro = [] if drop_str else [(str_va, engine_patches._unity_srp_recursive_str + b'\0')]
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro), render_call_off
+
+        # Positive 1: Unity 2019.3 baseline offsets (0x10138 / 0x10148).
+        mod1, rco1 = build()
+        base1, found1, oth1 = locate(mod1)
+        self.assertEqual(base1, base_fn)
+        self.assertEqual(found1, {'render_call_off': rco1, 'arr_off': 0x10138, 'cnt_off': 0x10148})
+        self.assertEqual(oth1, {
+            'render cameras': rc_fn, 'release renderers': rel_fn, 'cleanup frame': cleanup_fn,
+            'free cull results': fcr_fn, 'destroy cull state': destroy_fn, 'wait for culling': wait_fn,
+        })
+        emitted1, puts1 = [], []
+        patch_base = 0x10000
+        ctx1 = types.SimpleNamespace(
+            base=base1, others=oth1, found=found1,
+            here=lambda: patch_base + 4 * len(emitted1),
+            emit=lambda w: emitted1.append(w & 0xffffffff),
+            site=lambda off, orig: None,
+            put=lambda off, words, why: puts1.append((off, list(words), why)),
+        )
+        stub(ctx1)
+        self.assertEqual(emitted1[2], nso_asm.ADDI(21, 0, 0x10, sh=1))
+        self.assertEqual(emitted1[4], nso_asm.LDRX(22, 21, 0x138 // 8))
+        self.assertEqual(emitted1[5], nso_asm.LDRX(23, 21, 0x148 // 8))
+        self.assertEqual(puts1[0][:2], (base_fn + rco1, [nso_asm.BL(base_fn + rco1, patch_base)]))
+
+        # Positive 2: shifted offsets (0x20240 / 0x20250 via add #imm12 lsl #12), shifted render_call_off, reallocated regs.
+        mod2, rco2 = build(arr_off=0x20240, pad_base=3, use_add_imm=True, ctx_reg=23, arr_reg=24, cnt_reg=25, saved_x1=21)
+        base2, found2, oth2 = locate(mod2)
+        self.assertEqual((base2, found2), (base_fn, {'render_call_off': rco2, 'arr_off': 0x20240, 'cnt_off': 0x20250}))
+        emitted2 = []
+        ctx2 = types.SimpleNamespace(
+            base=base2, others=oth2, found=found2,
+            here=lambda: patch_base + 4 * len(emitted2),
+            emit=lambda w: emitted2.append(w & 0xffffffff),
+            site=lambda off, orig: None,
+            put=lambda off, words, why: None,
+        )
+        stub(ctx2)
+        self.assertEqual(emitted2[2], nso_asm.ADDI(21, 0, 0x20, sh=1))
+        self.assertEqual(emitted2[4], nso_asm.LDRX(22, 21, 0x240 // 8))
+        self.assertEqual(emitted2[5], nso_asm.LDRX(23, 21, 0x250 // 8))
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('drop_str', build(drop_str=True)[0]),
+            ('multi_rc_callers', build(multi_rc_callers=True)[0]),
+            ('clobber_x0', build(clobber_x0=True)[0]),
+            ('drop_cnt_load', build(drop_cnt_load=True)[0]),
+            ('drop_null_guard', build(drop_null_guard=True)[0]),
+            ('bad_wait_pairs', build(bad_wait_pairs=True)[0]),
+            ('drop_sync_w1_zero', build(drop_sync_w1_zero=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

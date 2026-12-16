@@ -18,10 +18,11 @@ typedef struct nq_node {
     mtl_ubq *ubq;     // NQ_COMMANDS: submit-time uniform snapshots in pooled GPU buffers (mtl_ubq_take)
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
+    nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
 } nq_node;
 // Compute program and storage bindings tracked per queue at submit for mtl_sbq_take and pending GPU write ranges.
 typedef struct nq_cs { uint64_t prog; uint16_t ssbo_bound; p_bind_buf ssbo[16]; } nq_cs;
-typedef struct nq_range { uint64_t lo, hi; } nq_range;
+typedef struct nq_range { uint64_t lo, hi; nq_receipt *r; } nq_range;   // r: the receipt of the node that writes the range
 typedef struct nq_write { uint64_t lo, hi; nq_receipt *receipt; } nq_write;
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 // An empty open job stays at the head of its queue until more nodes arrive.
@@ -341,6 +342,7 @@ static void *nq_worker(void *unused) {
         for (nq_node *cur = b_head, *nx; cur; cur = nx) {
             nx = cur->next;
             if(cur->pending_wait) atomic_fetch_sub_explicit(&nq_pending_events,1,memory_order_release);
+            if(cur->wreceipt) { nq_publish(cur->wreceipt,q->physical); nq_put(cur->wreceipt); cur->wreceipt=NULL; }
             if(fence) for(unsigned i=0;i<cur->signal_count;i++) nq_event_issued(cur->signals[i].event,fence,cur->signals[i].mode,cur->signals[i].value);
             if(cur->receipt) nq_put(cur->receipt);
             if(cur->next_receipt) nq_put(cur->next_receipt);
@@ -447,8 +449,12 @@ static const uint64_t NQ_WRITE_MASK =
 static inline int nq_is_write_op(uint32_t op) {
     return op < 64 ? (int)((NQ_WRITE_MASK >> op) & 1u) : (op == OP_REPORT_VALUE);
 }
-static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
-    if (!addr) return;
+// A write belongs to the node (Metal command buffer) that performs it, not to the whole submission: a reader waits for that node's commit and
+// its fence, not for the job's last node. Donkey Kong Bananza reads back a buffer its GPU wrote every frame (readSelectedCells, #4049): with
+// the job's receipt each read waited 8-11 ms for the rest of the writer's submission to be translated and 4-5 ms for it to run, with the
+// node's 3-5 ms and about 1 ms. Only the producer touches the open node, so its receipt is made and referenced here without the lock.
+static void nq_write_add(nq_job *j, nq_node *n, uint64_t addr, uint64_t size) {
+    if (!addr || !n) return;
     uint64_t lo = addr, hi;
     if (size) {
         hi = size > UINT64_MAX - lo ? UINT64_MAX : lo + size;
@@ -457,7 +463,9 @@ static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
         hi = (mtl_pool_span(lo, &plo, &phi) && phi > lo) ? phi : UINT64_MAX;
     }
     if (hi <= lo) return;
+    if (!n->wreceipt) n->wreceipt = nq_new();
     for (unsigned i = 0; i < j->nwrites; i++) {
+        if (j->writes[i].r != n->wreceipt) continue;
         if (j->writes[i].lo <= lo && j->writes[i].hi >= hi) return;
         if (lo <= j->writes[i].lo && hi >= j->writes[i].hi) { j->writes[i].lo = lo; j->writes[i].hi = hi; return; }
     }
@@ -467,7 +475,8 @@ static void nq_write_add(nq_job *j, uint64_t addr, uint64_t size) {
         if (!nw) die("queue write-range allocation failed");
         j->writes = nw; j->cwrites = nc;
     }
-    j->writes[j->nwrites++] = (nq_range){lo, hi};
+    n->wreceipt->refs++;
+    j->writes[j->nwrites++] = (nq_range){lo, hi, n->wreceipt};
 }
 static void nq_writes_prune_locked(uint64_t done) {
     unsigned i = 0;
@@ -490,10 +499,8 @@ static void nq_writes_publish_locked(nq_job *j) {
         if (!nw) die("queue write-table allocation failed");
         nq_writes = nw; nq_writes_cap = nc;
     }
-    for (unsigned i = 0; i < j->nwrites; i++) {
-        j->receipt->refs++;
-        nq_writes[nq_writes_len++] = (nq_write){j->writes[i].lo, j->writes[i].hi, j->receipt};
-    }
+    for (unsigned i = 0; i < j->nwrites; i++)   // the range's reference to its node's receipt moves to the table
+        nq_writes[nq_writes_len++] = (nq_write){j->writes[i].lo, j->writes[i].hi, j->writes[i].r};
     atomic_store_explicit(&nq_writes_n, nq_writes_len, memory_order_release);
     free(j->writes); j->writes = NULL; j->nwrites = j->cwrites = 0;
 }
@@ -523,32 +530,32 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr 
         }
         for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
             const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
-            if (b->addr) nq_write_add(j, b->addr, b->size);
+            if (b->addr) nq_write_add(j, n, b->addr, b->size);
         }
     } else if (h.op == OP_COPY_B2B) {
         if (h.size < 32) return;
         uint64_t dst, sz; memcpy(&dst, p + 16, 8); memcpy(&sz, p + 24, 8);
-        if (sz) nq_write_add(j, dst, sz);
+        if (sz) nq_write_add(j, n, dst, sz);
     } else if (h.op == OP_CLEAR_BUF) {
         if (h.size < 8 + sizeof(p_clear_buf)) return;
         p_clear_buf cb; memcpy(&cb, p + 8, sizeof cb);
-        if (cb.size) nq_write_add(j, cb.addr, cb.size);
+        if (cb.size) nq_write_add(j, n, cb.addr, cb.size);
     } else if (h.op == OP_UPDATE_UB) {
         if (h.size < 24) return;
         uint64_t dst, sz; memcpy(&dst, p + 8, 8); memcpy(&sz, p + 16, 8);
-        if (sz) nq_write_add(j, dst, sz);
+        if (sz) nq_write_add(j, n, dst, sz);
     } else if (h.op == OP_REPORT_COUNTER) {
         if (h.size < 24) return;
         uint64_t dst; memcpy(&dst, p + 16, 8);
-        nq_write_add(j, dst, 16);
+        nq_write_add(j, n, dst, 16);
     } else if (h.op == OP_REPORT_VALUE) {
         if (h.size < 8 + sizeof(p_report_value)) return;
         p_report_value rv; memcpy(&rv, p + 8, sizeof rv);
-        nq_write_add(j, rv.addr, 16);
+        nq_write_add(j, n, rv.addr, 16);
     } else if (h.op == OP_TF_BIND) {
         if (h.size < 8 + sizeof(p_tf_bind)) return;
         p_tf_bind tf; memcpy(&tf, p + 8, sizeof tf);
-        if (tf.addr) nq_write_add(j, tf.addr, tf.size);
+        if (tf.addr) nq_write_add(j, n, tf.addr, tf.size);
     }
 }
 // One record of a recording, copied into the job (its object pointers snapshotted); waits and fences cut the job. A signal does not: its value is published when the commands
@@ -587,7 +594,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         }
         if(h.op==OP_COPY_T2B && h.size>=8+sizeof(p_copy_b2t)) {
             const p_copy_b2t *c=(const p_copy_b2t *)(n->bytes+offset+8);
-            if(c->src) nq_write_add(j, c->src, 0);
+            if(c->src) nq_write_add(j, n, c->src, 0);
         }
         if(h.op==OP_SIGNAL_EVENT) {
             nq_signal sig; memcpy(&sig.event,a,8); memcpy(&sig.mode,a+8,4); memcpy(&sig.value,a+12,4); nq_signal_add(n,sig);
@@ -693,11 +700,29 @@ uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int cro
     nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu); return ticket;
 }
 void nvn_queue_test_hold(int on) { pthread_mutex_lock(&nq_mu); nq_test_held=on; nq_parked_cpu=0; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }
+// What InvalidateMappedRange's wait costs the calling (game) thread, for the 300-frame summary:
+// calls, calls that waited for a writer to be translated, calls that waited for the GPU to run it,
+// nanoseconds in each wait, and the longest single call (reset at each read).
+static _Atomic uint64_t nq_wr_calls, nq_wr_pub_n, nq_wr_gpu_n, nq_wr_pub_ns, nq_wr_gpu_ns, nq_wr_max_ns;
+static void nq_wait_range_stats(uint64_t v[6]) {
+    v[0] = atomic_load_explicit(&nq_wr_calls, memory_order_relaxed);
+    v[1] = atomic_load_explicit(&nq_wr_pub_n, memory_order_relaxed);
+    v[2] = atomic_load_explicit(&nq_wr_gpu_n, memory_order_relaxed);
+    v[3] = atomic_load_explicit(&nq_wr_pub_ns, memory_order_relaxed);
+    v[4] = atomic_load_explicit(&nq_wr_gpu_ns, memory_order_relaxed);
+    v[5] = atomic_exchange_explicit(&nq_wr_max_ns, 0, memory_order_relaxed);
+}
+static void nq_wr_note_max(uint64_t ns) {
+    uint64_t m = atomic_load_explicit(&nq_wr_max_ns, memory_order_relaxed);
+    while (ns > m && !atomic_compare_exchange_weak_explicit(&nq_wr_max_ns, &m, ns, memory_order_relaxed, memory_order_relaxed)) {}
+}
 // Wait for any queued or in-flight GPU writes overlapping [lo, hi) so the CPU observes them
 // after InvalidateMappedRange. Waits only on the specific writer receipts (never unrelated later
 // work) and yields immediately if every non-empty queue is parked on an unsignaled CPU event.
 void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
+    atomic_fetch_add_explicit(&nq_wr_calls, 1, memory_order_relaxed);
     if (hi <= lo || !atomic_load_explicit(&nq_writes_n, memory_order_acquire)) return;
+    uint64_t t0 = now_ns();
     nq_receipt *need_buf[16];
     nq_receipt **need = need_buf;
     unsigned nneed = 0, cneed = 16;
@@ -736,13 +761,27 @@ void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
         if (r->published && r->fence > maxf) maxf = r->fence;
         nq_put(r);
         if (aborted) {
-            for (unsigned k = i + 1; k < nneed; k++) nq_put(need[k]);
+            for (unsigned k = i + 1; k < nneed; k++) {
+                if (need[k]->published && need[k]->fence > maxf) maxf = need[k]->fence;
+                nq_put(need[k]);
+            }
             break;
         }
     }
     pthread_mutex_unlock(&nq_mu);
     if (need != need_buf) free(need);
-    if (maxf && maxf > mtl_completed_fence()) mtl_wait(maxf, UINT64_MAX);
+    uint64_t t1 = now_ns(), t2 = t1;
+    if (nneed) {
+        atomic_fetch_add_explicit(&nq_wr_pub_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&nq_wr_pub_ns, t1 - t0, memory_order_relaxed);
+    }
+    if (maxf && maxf > mtl_completed_fence()) {
+        mtl_wait(maxf, UINT64_MAX);
+        t2 = now_ns();
+        atomic_fetch_add_explicit(&nq_wr_gpu_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&nq_wr_gpu_ns, t2 - t1, memory_order_relaxed);
+    }
+    nq_wr_note_max(t2 - t0);
 }
 void nvn_queue_present_ref(uint64_t ticket) {
     if(!ticket) return; pthread_mutex_lock(&nq_mu); ((nq_receipt *)(uintptr_t)ticket)->refs++; pthread_mutex_unlock(&nq_mu);

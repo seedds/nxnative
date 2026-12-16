@@ -2976,6 +2976,11 @@ static void tsummary(uint64_t frame) {
         if (frame % 300 == 0) { unsigned wn = 0; uint32_t wq = dm_guest_work_qos(&wn); char rl[1024]; rt_line(rl, sizeof rl);   // the declaring threads themselves, not the thread presenting (the game may present from another)
             LOG("[nvn] thread policy: %s; %u guest worker threads QoS %#x; present QoS %#x", rl, wn, wq, mtl_present_qos()); }
         py = cy; pk = ck; pw = cw; }
+      { static uint64_t pwr[6]; uint64_t wr[6]; nq_wait_range_stats(wr);   // InvalidateMappedRange's wait for queued GPU writes (nvn_queue.inc)
+        if (pf && frame > pf && wr[0] > pwr[0]) { double nf = (double)(frame - pf);
+            LOG("[nvn] readback waits up to frame %llu (InvalidateMappedRange), per frame: %.1f calls, %.2f waited for a writer's translation (%.3f ms), %.2f for the GPU to run it (%.3f ms); longest call %.3f ms", frame,
+                (double)(wr[0] - pwr[0]) / nf, (double)(wr[1] - pwr[1]) / nf, (double)(wr[3] - pwr[3]) / 1e6 / nf, (double)(wr[2] - pwr[2]) / nf, (double)(wr[4] - pwr[4]) / 1e6 / nf, (double)wr[5] / 1e6); }
+        memcpy(pwr, wr, sizeof pwr); }
       pi = ci; pc = cc; pd = dr_; pf = frame; }
     uint64_t up, re, es = mtl_pkg_edge_skips(), fa, pr, op, oc, ea, eb, ep, ef, efb, wtb, wtn; mtl_pkg_stats(&up, &re); mtl_pkg_edge_stats(&ea, &eb, &ep, &ef, &efb); mtl_wt_stats(&wtb, &wtn); nvn_dirty_stats(&fa, &pr); nvn_dirty_open_stats(&op, &oc);
     { uint64_t sh, st, sm; mtl_spare_stats(&sh, &st, &sm); LOG("[nvn] packaged textures' spares: held %llu, retired idle or at memory pressure %llu, %llu MB", (unsigned long long)sh, (unsigned long long)st, (unsigned long long)sm); }

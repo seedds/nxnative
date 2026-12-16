@@ -44,6 +44,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `engine` | `fingerprint` (2 fns, 2 variants) | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | `fingerprint` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
 | `game` → `engine` | `structural` | Mario Tennis Aces 60 fps render scheduler | frame rate | blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives | checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds | 1 | [Mario Tennis Aces](../../dm/games/0100BDE00862A000/README.md) | Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing |
+| `build` → `game` | `fixed` | open the startup dialog when a successful save load finished between frames | race | blocked: the scene and its dialog state have only been checked in the Japanese 1.0.0 main | checked: Mac probes of the worker and startup scene, and cold starts with existing and fresh saves | 1 | [Atelier Lydie & Suelle](../../dm/games/0100512005AD2000/README.md) | the startup scene and its dialog timer belong to the game |
 | `game` → `engine` | `structural` | Publish shader-cache references after initialization | race | blocked: only Switch 2 Cyberpunk 2077 builds (v0 and v262144) verified so far | checked: v0 (main+0x84ae20) and v262144 (main+0x84dbe0) structural match and rewrite parity verified offline; v262144 Mac builds previously verified engine record read before publication, original SDK shader-control access, and all loader return paths | 1 | [Cyberpunk 2077](../../dm/games/0400DDB020648000/README.md) | REDengine publishes a positive reference count while the shader record is still being filled. A second worker can acquire the half-initialized record. |
 | `game` → `engine` | `fingerprint` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
 | `game` → `engine` | `structural` | Unity's constant-buffer table locked on the shared device | race | blocked: no other Unity 2018.4 build on the drive shares this exact table layout (Ori and the Blind Forest 1.0.2 differs); could widen to engine once verified on another Unity 2018.4 title | checked: probes of both threads inserting the same key and of the table API's callers by thread; exact stub parity verified on 1.2.1 (11c33c7c2dbd3c54) | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; located structurally across the 10 table API functions |
@@ -58,7 +59,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 58 `fingerprint` / `fingerprint + find` groups (25 already carrying multiple variants), and 67 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 7 `fixed` (`build`-bound) patches, 58 `fingerprint` / `fingerprint + find` groups (25 already carrying multiple variants), and 67 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -70,6 +71,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 |---|---|---|---|---|---|---|---|
 | [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
+| [Atelier Lydie & Suelle](#atelier-lydie--suelle) | 0 | 0 | 1 | 0 | 0 | `build` → `game` | `fixed` |
 | [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
@@ -298,6 +300,15 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
   </details>
 
+
+### Atelier Lydie & Suelle
+
+[Atelier Lydie & Suelle](../../dm/games/0100512005AD2000/README.md), `0100512005AD2000`, [patches.py](../../dm/games/0100512005AD2000/patches.py).
+
+- **`build` → `game`**, race, blocked: the scene and its dialog state have only been checked in the Japanese 1.0.0 main, checked: Mac probes of the worker and startup scene, and cold starts with existing and fresh saves: open the startup dialog when a successful save load finished between frames. The startup scene and its dialog timer belong to the game
+
+- **1.0.0 `main`** `9d3f2f40…` ([patches.py:28](../../dm/games/0100512005AD2000/patches.py#L28))
+  - stub `+0x115f6c`: open the startup dialog when a successful save load finished between frames
 
 ### Atelier Yumia: The Alchemist of Memories & the Envisioned Land
 

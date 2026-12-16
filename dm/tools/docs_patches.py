@@ -156,6 +156,24 @@ def format_locator(loc, fns=1, variants=1):
     return f'`{loc}` ({", ".join(bits)})' if bits else f'`{loc}`'
 
 
+def binding_locator(m, e):
+    """Auto-derived locator string for one BINDING entry in patch module m."""
+    if e['now'] == 'build' or m is None:
+        return '`fixed`'
+    groups = match_groups(m)
+    exact = [g for g in groups if g[2] == e['what']]
+    picked = exact or (groups if len(groups) == 1 else [])
+    if picked:
+        by_loc = {}
+        for _, _, _, loc, fns, variants in picked:
+            prev = by_loc.get(loc)
+            rank = (fns * variants, fns, variants)
+            if prev is None or rank > (prev[0] * prev[1], prev[0], prev[1]):
+                by_loc[loc] = (fns, variants)
+        return ', '.join(format_locator(loc, *by_loc[loc]) for loc in sorted(by_loc, key=LOCATOR_RANK.__getitem__))
+    return game_locators(m, [e], 0)
+
+
 def game_locators(m, es, n_host):
     """Auto-derived update-resilience summary for one game's patches."""
     groups = match_groups(m) if m else []
@@ -260,9 +278,14 @@ def page():
     for bid, rows in host.items():
         for g, _, _ in builds.get(bid, []): host_games.setdefault(g.id, set()).add(bid)
     gaps = []   # (entry, where, the IDs of the games it reaches)
+    gap_locs = {}   # same(entry) -> unique formatted locators
     watch = {}   # (name, loc, fns, variants) -> [where labels]
     loc_totals = {k: 0 for k in LOCATORS}
     multi_variant_fp = 0
+    def add_gap_loc(e, loc):
+        locs = gap_locs.setdefault(same(e), [])
+        if loc not in locs:
+            locs.append(loc)
     def record_match_groups(m, where_label):
         nonlocal multi_variant_fp
         for _, _, rname, loc, fns, variants in match_groups(m):
@@ -301,6 +324,7 @@ def page():
             lines.append(f'- **{arrow(e)}**, {e["purpose"]}, {status(e)}, {checked(e)}: {e["what"]}. {reason(e)}')
             if e['now'] != e['goal']:
                 _, where, ids = gap(e); ids.add(g.id)
+                add_gap_loc(e, binding_locator(m, e))
                 if note(g) not in where: where.append(note(g))
         if es: lines.append('')
         for bid in bids:
@@ -321,25 +345,27 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
+                rloc = rule_locator(r)
                 if 'calls' in r or 'locate' in r:
-                    lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
+                    lines.append(f'- **anchored cut** (`{rloc}`, `{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
                     continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
-                lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
+                lines.append(f'- **function-matched** (`{rloc}`, `{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
+                rloc = rule_locator(r)
                 if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
                     n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
                     caps_a = sorted({cap for g in got for cap in g[3]})
                     cap_label = 'launcher capabilities on matching builds' if any(g[3] != caps_a for g in got) else 'launcher capabilities'
                     shown = list(dict.fromkeys(reviewed_sites(g) for g in got))
-                    lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: {anchor_description(r)}, its sites checked in each build\'s code; '
+                    lines.append(f'- **anchored frame step** (`{rloc}`, `{module}` of builds without FRAME_STEP): {r["name"]}: {anchor_description(r)}, its sites checked in each build\'s code; '
                                  + 'on the reviewed builds ' + '; '.join(shown)
                                  + (f'; {cap_label}: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
-                lines.append(f'- **function-matched frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: a function of {r["size"]:#x} bytes, '
+                lines.append(f'- **function-matched frame step** (`{rloc}`, `{module}` of builds without FRAME_STEP): {r["name"]}: a function of {r["size"]:#x} bytes, '
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ''.join(f'; {label}, a function of {r["others"][label]["size"]:#x} bytes, ' + ', '.join(f'`+{off:#x}`' for off, _ in got) + ' in it'
                                        for label, got in in_others.items())
@@ -347,17 +373,18 @@ def page():
         for module, rules in mst.items():
             seen_names = set()
             for r in rules:
+                rloc = rule_locator(r)
                 first_of_group = r['name'] not in seen_names
                 seen_names.add(r['name'])
                 if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
                     n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * first_of_group
-                    lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
+                    lines.append(f'- **anchored stub** (`{rloc}`, `{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
                                  + 'on the reviewed builds ' + '; '.join(dict.fromkeys(reviewed_sites(g) for g in got)))
                     continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
                 n_fs += (len(sites) + sum(map(len, in_others.values()))) * first_of_group
-                lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
+                lines.append(f'- **function-matched stub** (`{rloc}`, `{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ('; native frame targets require the complete correction' if r.get('fps_required') else ''))
         sections += lines + ['']
@@ -377,10 +404,13 @@ def page():
     for e in sdk_bind:   # the games that ship the builds an entry names (by their first 8 hex digits)
         if e['now'] == e['goal']: continue
         _, where, ids = gap(e); where.append(link(SDK))
+        add_gap_loc(e, binding_locator(sdk, e))
         for b in re.findall(r'\b[0-9a-f]{8}\b', e['what']): ids.update(g.id for bid, rows in builds.items() if bid.startswith(b) for g, _, mod in rows if mod == 'sdk')
     shaders = shader_rules()
     for p, n, c, e in shaders:
-        if e['now'] != e['goal']: gap(e)[1].append(link(p, n))
+        if e['now'] != e['goal']:
+            gap(e)[1].append(link(p, n))
+            add_gap_loc(e, '`fixed`')
     sw = []
     for k, v, gl in switches(gs):
         e = classify(SWITCH_BINDING, k, v)
@@ -388,6 +418,7 @@ def page():
         sw.append((k, v, gl, e))
         if e['now'] != e['goal']:
             _, where, ids = gap(e); ids.update(g.id for g in gl)
+            add_gap_loc(e, '`runtime`')
             where.append(f'`{k}`: ' + ', '.join(note(g) for g in gl))
     gaps.sort(key=payoff)
     n_unreviewed = sum(e['goal'] == UNREVIEWED for e, _, _ in gaps)
@@ -438,8 +469,8 @@ def page():
          '## Gaps', '',
          'Every patch bound tighter than it could be: the open gaps, then the blocked, kept and unreviewed ones; in each, those reaching the most games first (the games whose profiles '
          'register the builds it touches), then those farthest from their goal.' + (f' {n_unreviewed} patch{"es have" if n_unreviewed > 1 else " has"} no reviewed goal yet.' if n_unreviewed else ''), '',
-         '| Now → goal | Patch | Purpose | Status | Evidence | Games | Where | Why |', '|---|---|---|---|---|---|---|---|',
-         *[f'| {arrow(e)} | {e["what"]} | {e["purpose"]} | {status(e)} | {checked(e)} | {len(ids) or "—"} | {"; ".join(w)} | {e["why"]} |' for e, w, ids in gaps], '',
+         '| Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |', '|---|---|---|---|---|---|---|---|---|',
+         *[f'| {arrow(e)} | {", ".join(gap_locs.get(same(e), ["`fixed`"]))} | {e["what"]} | {e["purpose"]} | {status(e)} | {checked(e)} | {len(ids) or "—"} | {"; ".join(w)} | {e["why"]} |' for e, w, ids in gaps], '',
          '## Fingerprint watch list', '',
          f'High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, {link(SDK)} and {link(ENGINE)}, sorted by '
          f'functions × variants. Across all patch files: {n_fixed_gaps} `fixed` (`build`-bound) patches, {loc_totals["fingerprint"] + loc_totals["fingerprint + find"]} '

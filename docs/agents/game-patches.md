@@ -35,26 +35,26 @@ Scope (`Binding`) and update resilience (`Locator`) are tracked separately. A `g
 
 Every patch bound tighter than it could be: the open gaps, then the blocked, kept and unreviewed ones; in each, those reaching the most games first (the games whose profiles register the builds it touches), then those farthest from their goal.
 
-| Now → goal | Patch | Purpose | Status | Evidence | Games | Where | Why |
-|---|---|---|---|---|---|---|---|
-| `game` → `host` | CPU-written textures uploaded without a flush | rendering | gap | judgement | 17 | `tex_dirty_upload`: [Batman: Arkham Asylum](../../dm/games/0100E870163CA000/README.md), [Borderlands 3](../../dm/games/01009970122E4000/README.md), [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md), [Ghost Trick: Phantom Detective](../../dm/games/010029B018432000/README.md), [Kirby Air Riders](../../dm/games/040077201BE50000/README.md), [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md), [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md), [OCTOPATH TRAVELER](../../dm/games/010057D006492000/README.md), [Persona 3 Portable](../../dm/games/0100DCD01525A000/README.md), [Resident Evil](../../dm/games/010050F00BC1A000/README.md), [SD GUNDAM G GENERATION CROSS RAYS](../../dm/games/010055700CEA8000/README.md), [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md), [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), [Yoshi's Crafted World](../../dm/games/01006000040C2000/README.md) | unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games |
-| `game` → `host` | MTL4Compiler pipelines on iOS | rendering | gap | judgement | 1 | `pso_mtl4`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
-| `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
-| `game` → `engine` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
-| `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
-| `game` → `engine` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
-| `game` → `engine` | Mario Tennis Aces 60 fps render scheduler | frame rate | blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives | checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds | 1 | [Mario Tennis Aces](../../dm/games/0100BDE00862A000/README.md) | Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing |
-| `game` → `engine` | Publish shader-cache references after initialization | race | blocked: only Switch 2 Cyberpunk 2077 builds (v0 and v262144) verified so far | checked: v0 (main+0x84ae20) and v262144 (main+0x84dbe0) structural match and rewrite parity verified offline; v262144 Mac builds previously verified engine record read before publication, original SDK shader-control access, and all loader return paths | 1 | [Cyberpunk 2077](../../dm/games/0400DDB020648000/README.md) | REDengine publishes a positive reference count while the shader record is still being filled. A second worker can acquire the half-initialized record. |
-| `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
-| `game` → `engine` | Unity's constant-buffer table locked on the shared device | race | blocked: no other Unity 2018.4 build on the drive shares this exact table layout (Ori and the Blind Forest 1.0.2 differs); could widen to engine once verified on another Unity 2018.4 title | checked: probes of both threads inserting the same key and of the table API's callers by thread; exact stub parity verified on 1.2.1 (11c33c7c2dbd3c54) | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; located structurally across the 10 table API functions |
-| `build` → `game` | 60 fps intervals and dynamic-resolution constants | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
-| `build` → `game` | NieR's frame interval and dynamic-resolution floor at fixed addresses | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' addresses. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
-| `game` → `host` | one vertex shader's visibility counter (VertexCounterLowering) | shaders | kept: one shader in one game, already handled; a general lowering is a chain change (every game's shaders rebuilt) for no measured gain: revisit when a vertex shader with subgroup operations fails in another game | checked: the shader-build logs of the 51 game builds on the game drive: no shader failed to translate or compile, none mentions a subgroup operation (2026-11-09) | — | [Program.cs:317](../../dm/gfx/tools/dmsh_xlate/Program.cs#L317) | a general lowering of subgroup ballots in vertex shaders (subgroups of one invocation: ballots, votes, lane ids and counts, refusing shuffles that exchange data between lanes) would cover any shader that counts that way |
-| `game` → `host` | present snapshots | rendering | kept: 97 of 98 profiles run cleanly with DM_PRESENT_SNAP=0; enabling snapshots host-wide adds up to 1 frame of latency, 2 extra swapchain textures + GPU copies, and disables late latch, standing-frame drain, DM_PRESENT_SCREEN, and 60 Hz windowed links at 30 fps (2026-12-15) | checked: Breath of the Wild measured on iPhone 17 Pro Max (74 ms vs 46–60 ms without) and audited against nvn_mtl.m late latch, drain, and 30 fps windowed 60 Hz link paths (2026-12-15) | 1 | `present_snap`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | keeps a 2-image swapchain from idling between frames on iPhone 17 Pro Max (Breath of the Wild 30 → 60 fps), at the cost of extra memory and display latency |
-| `build` → `engine` | Halley audio output readiness | race | kept: the base game has a different implementation. This cut covers the verified update | checked: Wargroove 2.1.7: failing and successful starts traced through both sides of StartAudioOut | 1 | [Wargroove](../../dm/games/01000F0002BB6000/README.md) | the audio worker relies on its engine-owned started flag. A host audio API cannot publish that flag for the engine |
-| `build` → `game` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
-| `build` → `game` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
-| `build` → `game` | render scale, screen aspect, HUD and captures | rendering | kept: the render sites and vtables have only been verified at their 1.9.0 addresses | checked: 40 graphics sites in the 1.9.0 executable | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | these stubs use the game's render passes, layout methods and vtables |
+| Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |
+|---|---|---|---|---|---|---|---|---|
+| `game` → `host` | `runtime` | CPU-written textures uploaded without a flush | rendering | gap | judgement | 17 | `tex_dirty_upload`: [Batman: Arkham Asylum](../../dm/games/0100E870163CA000/README.md), [Borderlands 3](../../dm/games/01009970122E4000/README.md), [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md), [Ghost Trick: Phantom Detective](../../dm/games/010029B018432000/README.md), [Kirby Air Riders](../../dm/games/040077201BE50000/README.md), [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md), [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md), [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md), [OCTOPATH TRAVELER](../../dm/games/010057D006492000/README.md), [Persona 3 Portable](../../dm/games/0100DCD01525A000/README.md), [Resident Evil](../../dm/games/010050F00BC1A000/README.md), [SD GUNDAM G GENERATION CROSS RAYS](../../dm/games/010055700CEA8000/README.md), [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md), [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md), [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), [Yoshi's Crafted World](../../dm/games/01006000040C2000/README.md) | unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games |
+| `game` → `host` | `runtime` | MTL4Compiler pipelines on iOS | rendering | gap | judgement | 1 | `pso_mtl4`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
+| `game` → `engine` | `structural` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
+| `game` → `engine` | `structural` | DXVK D3D11 feature-level predicates | runtime | blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets |
+| `game` → `engine` | `fingerprint` (2 fns, 2 variants) | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
+| `game` → `engine` | `fingerprint` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
+| `game` → `engine` | `structural` | Mario Tennis Aces 60 fps render scheduler | frame rate | blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives | checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds | 1 | [Mario Tennis Aces](../../dm/games/0100BDE00862A000/README.md) | Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing |
+| `game` → `engine` | `structural` | Publish shader-cache references after initialization | race | blocked: only Switch 2 Cyberpunk 2077 builds (v0 and v262144) verified so far | checked: v0 (main+0x84ae20) and v262144 (main+0x84dbe0) structural match and rewrite parity verified offline; v262144 Mac builds previously verified engine record read before publication, original SDK shader-control access, and all loader return paths | 1 | [Cyberpunk 2077](../../dm/games/0400DDB020648000/README.md) | REDengine publishes a positive reference count while the shader record is still being filled. A second worker can acquire the half-initialized record. |
+| `game` → `engine` | `fingerprint` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
+| `game` → `engine` | `structural` | Unity's constant-buffer table locked on the shared device | race | blocked: no other Unity 2018.4 build on the drive shares this exact table layout (Ori and the Blind Forest 1.0.2 differs); could widen to engine once verified on another Unity 2018.4 title | checked: probes of both threads inserting the same key and of the table API's callers by thread; exact stub parity verified on 1.2.1 (11c33c7c2dbd3c54) | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; located structurally across the 10 table API functions |
+| `build` → `game` | `fixed` | 60 fps intervals and dynamic-resolution constants | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
+| `build` → `game` | `fixed` | NieR's frame interval and dynamic-resolution floor at fixed addresses | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' addresses. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
+| `game` → `host` | `fixed` | one vertex shader's visibility counter (VertexCounterLowering) | shaders | kept: one shader in one game, already handled; a general lowering is a chain change (every game's shaders rebuilt) for no measured gain: revisit when a vertex shader with subgroup operations fails in another game | checked: the shader-build logs of the 51 game builds on the game drive: no shader failed to translate or compile, none mentions a subgroup operation (2026-11-09) | — | [Program.cs:317](../../dm/gfx/tools/dmsh_xlate/Program.cs#L317) | a general lowering of subgroup ballots in vertex shaders (subgroups of one invocation: ballots, votes, lane ids and counts, refusing shuffles that exchange data between lanes) would cover any shader that counts that way |
+| `game` → `host` | `runtime` | present snapshots | rendering | kept: 97 of 98 profiles run cleanly with DM_PRESENT_SNAP=0; enabling snapshots host-wide adds up to 1 frame of latency, 2 extra swapchain textures + GPU copies, and disables late latch, standing-frame drain, DM_PRESENT_SCREEN, and 60 Hz windowed links at 30 fps (2026-12-15) | checked: Breath of the Wild measured on iPhone 17 Pro Max (74 ms vs 46–60 ms without) and audited against nvn_mtl.m late latch, drain, and 30 fps windowed 60 Hz link paths (2026-12-15) | 1 | `present_snap`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | keeps a 2-image swapchain from idling between frames on iPhone 17 Pro Max (Breath of the Wild 30 → 60 fps), at the cost of extra memory and display latency |
+| `build` → `engine` | `fixed` | Halley audio output readiness | race | kept: the base game has a different implementation. This cut covers the verified update | checked: Wargroove 2.1.7: failing and successful starts traced through both sides of StartAudioOut | 1 | [Wargroove](../../dm/games/01000F0002BB6000/README.md) | the audio worker relies on its engine-owned started flag. A host audio API cannot publish that flag for the engine |
+| `build` → `game` | `fixed` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
+| `build` → `game` | `fixed` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
+| `build` → `game` | `fixed` | render scale, screen aspect, HUD and captures | rendering | kept: the render sites and vtables have only been verified at their 1.9.0 addresses | checked: 40 graphics sites in the 1.9.0 executable | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | these stubs use the game's render passes, layout methods and vtables |
 
 ## Fingerprint watch list
 
@@ -174,7 +174,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 selector disassembly, stock and patched Troop Orders on Mac, rewrite with a synthetic build ID: Advance Wars battle map renders at 60 fps. Advance Wars chooses to render every second Unity update in its map mode. The host sees a one-refresh present interval, and Unity honors the requested render interval.
 
-- **function-matched** (`main` of builds without CUTS): Advance Wars battle map renders at 60 fps: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Advance Wars battle map renders at 60 fps: 1 function, 1 cut
 
 ### Animal Crossing: New Horizons
 
@@ -182,7 +182,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, rendering, at goal, checked: exact stub parity verified on 3.0.3 (ff1d1c05670db602); 1.0.0 (7fc1baff976aeca4) predates the Switch 2 / 3.0 display table layout: screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT). Located structurally across SetProjectionMtx, Pane::Calculate/DrawSelf, UI size tables, DrawInfo, and cameras
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT): nn::ui2d::DrawInfo::SetProjectionMtx, Pane::Calculate/DrawSelf, resolution table, cameras, and UI size sites, its sites checked in each build's code; on the reviewed builds `+0x40`, `+0x18470`, `+0x364a80`, `+0x364a94`, `+0x368bc8`, `+0x368c74`, `+0x368cd4`, `+0x54385c`, `+0x5438a8`, `+0x12c2e00`, `+0x12c2e2c`, `+0x2f69d60`, `+0x2f69d9c`, `+0x36056a0` in it; launcher capabilities: SCREEN_ASPECT
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT): nn::ui2d::DrawInfo::SetProjectionMtx, Pane::Calculate/DrawSelf, resolution table, cameras, and UI size sites, its sites checked in each build's code; on the reviewed builds `+0x40`, `+0x18470`, `+0x364a80`, `+0x364a94`, `+0x368bc8`, `+0x368c74`, `+0x368cd4`, `+0x54385c`, `+0x5438a8`, `+0x12c2e00`, `+0x12c2e2c`, `+0x2f69d60`, `+0x2f69d9c`, `+0x36056a0` in it; launcher capabilities: SCREEN_ASPECT
 
 ### ASTRAL CHAIN
 
@@ -315,7 +315,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: unique interval-reader matches with the adjacent refresh-rate reader in 1.0.0 and 1.2.1: Atelier Yumia native 60 Hz interval. The title uses this interval for NVN presentation and engine timing. Selecting one tick here also covers later settings writes and preserves the original mode.
 
-- **function-matched** (`main` of builds without CUTS): Atelier Yumia native 60 Hz interval: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Atelier Yumia native 60 Hz interval: 1 function, 1 cut
 
 ### Batman: Arkham Knight
 
@@ -324,8 +324,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, race, at goal, checked: 1.0.5 (main+0xc5adbc, main+0xc5ab30) structural match and rewrite parity offline: task ring push and pop barriers. A data race in the game's own task ring
 - **`game`**, address space, at goal, checked: 1.0.5 (main+0x192eb30) structural match and rewrite parity offline: UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c). UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply
 
-- **anchored cut** (`main` of builds without CUTS): UE3's GMalloc setup skipped: its image-anchored locator
-- **anchored cut** (`main` of builds without CUTS): task ring push and pop barriers: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): UE3's GMalloc setup skipped: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): task ring push and pop barriers: its image-anchored locator
 
 ### Bayonetta Origins: Cereza and the Lost Demon
 
@@ -333,7 +333,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Disassembly of the mode setter, clock, duration setters and NVN interval in 1.0.0. No matching frame loop in Bayonetta 3 1.2.0, ASTRAL CHAIN 1.0.1 or NieR:Automata 1.0.3: Bayonetta Origins 60 fps default timing. The game selects fixed simulation timing and a two-refresh present interval with the same flag. The host only receives the interval and cannot select the game's timing mode.
 
-- **function-matched** (`main` of builds without CUTS): Bayonetta Origins 60 fps default timing: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Bayonetta Origins 60 fps default timing: 1 function, 1 cut
 
 ### Catherine: Full Body
 
@@ -341,7 +341,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.1a startup, tick callback and timing getter verified by disassembly: Catherine 60 fps startup and simulation. GFD already accepts 60 at startup, but the title also selects its own fixed steps. Both sites must match together; no SDK or host setting selects the title’s timing mode.
 
-- **function-matched** (`main` of builds without CUTS): Catherine 60 fps startup and simulation: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Catherine 60 fps startup and simulation: 2 functions, 2 cuts
 
 ### Crysis 2 Remastered
 
@@ -349,8 +349,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: unique constructor matches on v0 and 1.3.0, timed gameplay on 1.3.0: CryEngine render period: 33 to 16.5 ms. The renderer sleeps independently of sys_MaxFPS and NVN already presents at interval one. Time-based gameplay was verified only for this title
 
-- **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): CryEngine render period: 33 to 16.5 ms: 1 function, 1 cut
 
 ### Crysis 3 Remastered
 
@@ -358,7 +358,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: one constructor fingerprint shared by v0 and 1.3.0, timed Basic Training on 1.3.0: CryEngine render period: 22 to 16.51 ms. The renderer limit works together with sys_maxfps in engine/config/nx.cfg. Other CryEngine titles use different settings files or frame periods
 
-- **function-matched** (`main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
 
 ### Crysis Remastered
 
@@ -366,8 +366,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: unique renderer constructors in 1.8.0 and v0, timed Contact skydive on 1.8.0: CryEngine render period: 22 to 16.51 ms. Requires the matching sys_maxfps change. A renderer match alone cannot establish correct simulation timing in other games
 
-- **function-matched** (`main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): CryEngine render period: 22 to 16.51 ms: 1 function, 1 cut
 
 ### Cyberpunk 2077
 
@@ -375,7 +375,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, race, blocked: only Switch 2 Cyberpunk 2077 builds (v0 and v262144) verified so far, checked: v0 (main+0x84ae20) and v262144 (main+0x84dbe0) structural match and rewrite parity verified offline; v262144 Mac builds previously verified engine record read before publication, original SDK shader-control access, and all loader return paths: Publish shader-cache references after initialization. REDengine publishes a positive reference count while the shader record is still being filled. A second worker can acquire the half-initialized record.
 
-- **anchored stub** (`main` of builds without STUBS): Publish shader-cache references after initialization: the unique shader-cache loader with atomic reserve/rollback and three load exits, on the reviewed builds `+0x150`, `+0x2f8`, `+0x404`, `+0x574` in it; `+0x150`, `+0x2f8`, `+0x388`, `+0x4f8` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): Publish shader-cache references after initialization: the unique shader-cache loader with atomic reserve/rollback and three load exits, on the reviewed builds `+0x150`, `+0x2f8`, `+0x404`, `+0x574` in it; `+0x150`, `+0x2f8`, `+0x388`, `+0x4f8` in it
 
 ### DARK SOULS: REMASTERED
 
@@ -384,9 +384,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: 1.0.0 (main+0x70bcb0, main+0x66c9cc) and 1.0.3 (main+0x706fa4, main+0x667904) structural match and rewrite parity offline: frame limiter 30 → 60 fps and the 1/60 update step. The game's own limiter constant and fixed step
 - **`game`**, frame rate, at goal, checked: 1.0.0 (v0) and 1.0.3 (v196608) mains plus all 3,134 FXR files in dvdbnd0.bdt: emitter state machine, capacity calculator, cluster updater and all 1,278 model-cluster emitters verified by disassembly, archive scan, full rewrite and instruction replay (2026-11-25): FXR 60 fps repeating-emitter interval floor (1/32 s / 32 ms). The game's own FXR repeating-emitter state machine assumes 30 fps (2,765 emitters author interval = 1/60 s as half a 30 fps frame, so our 60 fps patch doubles their emission rate); function-matched (MATCH_STUBS) across 1.0.0 and 1.0.3
 
-- **anchored cut** (`main` of builds without CUTS): frame limiter target 30 → 60 fps: its image-anchored locator
-- **anchored cut** (`main` of builds without CUTS): frame update step 1/30 → 1/60: its image-anchored locator
-- **function-matched stub** (`main` of builds without STUBS): FXR 60 fps emitter rate: a function of 0x4e0 bytes, `+0xfc`, `+0x284`, `+0x324`, `+0x480` in it
+- **anchored cut** (`structural`, `main` of builds without CUTS): frame limiter target 30 → 60 fps: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): frame update step 1/30 → 1/60: its image-anchored locator
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): FXR 60 fps emitter rate: a function of 0x4e0 bytes, `+0xfc`, `+0x284`, `+0x324`, `+0x480` in it
 
 ### Diablo II: Resurrected
 
@@ -394,7 +394,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: MATCH_CUTS enrolled on 1.0.34.0; the base game has no such check (2026-11-12): offline play without a Battle.net login in the last 30 days. The game's own offline policy (a saved last-online time), which an offline host cannot satisfy; function-matched (MATCH_CUTS) over the game's updates
 
-- **function-matched** (`main` of builds without CUTS): offline allowed without a recent Battle.net login: 1 function, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): offline allowed without a recent Battle.net login: 1 function, 2 cuts
 
 ### Digimon Story Cyber Sleuth: Complete Edition
 
@@ -402,7 +402,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the SetFPS wrapper and its engine timing path match on v0 and 1.0.3: Cyber Sleuth scripted 60 fps. The game scripts choose 30 fps through SetFPS. Its native movie players select their rates through separate calls
 
-- **function-matched stub** (`main` of builds without STUBS): Cyber Sleuth scripted 60 fps: a function of 0x28 bytes, `+0x1c` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): Cyber Sleuth scripted 60 fps: a function of 0x28 bytes, `+0x1c` in it
 
 ### Digimon Story Time Stranger
 
@@ -411,9 +411,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: both startup callers and the engine limiter verified by disassembly on v0 and 1.2.2. Cyber Sleuth 1.0.3 shares neither caller nor the limiter fingerprint: Time Stranger 60 fps startup. The game selects 30 fps through MVGL's engine setter. The host already respects its one-refresh present interval
 - **`game`**, race, at goal, checked: PoseManager::WorkerRun, Enqueue, WaitAll, QueueReset and destructor verified by disassembly on v0 and 1.2.2; no other extracted game on the drive contains PoseWorker: PoseManager lock scope. Game-level lock-scope races in MVGL PoseManager release mutex_A before signalling main_cv_mu and before checking queue2 / setting state = 1; Horizon mutex and condvar semantics are already satisfied
 
-- **function-matched** (`main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
-- **function-matched** (`main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
-- **function-matched** (`main` of builds without CUTS): PoseManager lock scope: 2 functions, 5 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): PoseManager lock scope: 2 functions, 5 cuts
 
 ### DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH
 
@@ -422,9 +422,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: half-rate setter and base-rate selection disassembled in 1.25.02 and 1.26.01: Use Xenoverse 2 full-rate timing. The game chooses the half-rate mode for its simulation and rendering together. The host and SDK see the present interval independently of that choice.
 - **`game`**, frame rate, at goal, checked: Conton City entry traced in 1.26.01 and its constructor and rate getters disassembled in 1.25.02 and 1.26.01: Keep the incoming base rate in Conton City. The game owns the city lifecycle and selects the 30 Hz rate in its city constructor.
 
-- **function-matched** (`main` of builds without CUTS): Use Xenoverse 2 full-rate timing: 1 function, 3 cuts
-- **function-matched** (`main` of builds without CUTS): Use Xenoverse 2 full-rate timing: 1 function, 3 cuts
-- **function-matched** (`main` of builds without CUTS): Keep the incoming base rate in Conton City: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Use Xenoverse 2 full-rate timing: 1 function, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Use Xenoverse 2 full-rate timing: 1 function, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Keep the incoming base rate in Conton City: 1 function, 1 cut
 
 ### FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition
 
@@ -432,7 +432,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Switch 1.0.0 and 1.0.3 (CFlat callbacks, Unity timing code and pad status layout): CFlat gameplay ticks under the Unity 60 fps target. Crystal Chronicles sets a 30 Hz capture clock and advances its CFlat gameplay and fades in two per-draw callbacks. Give Unity elapsed time, keep the paired callbacks on 30 Hz ticks and expire input edges between them.
 
-- **anchored stub** (`main` of builds without STUBS): CFlat gameplay ticks under the Unity 60 fps target: CFlatEngine.Update/LateUpdate + PadController.UpdatePad + Unity TimeManager, on the reviewed builds `+0x0` in it (CFlatEngine.LateUpdate: `+0x0`; Unity TimeManager frame update: `+0x50`)
+- **anchored stub** (`structural`, `main` of builds without STUBS): CFlat gameplay ticks under the Unity 60 fps target: CFlatEngine.Update/LateUpdate + PadController.UpdatePad + Unity TimeManager, on the reviewed builds `+0x0` in it (CFlatEngine.LateUpdate: `+0x0`; Unity TimeManager frame update: `+0x50`)
 
 ### FINAL FANTASY TACTICS - The Ivalice Chronicles
 
@@ -440,7 +440,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, race, at goal, checked: 1.0.0 (v0) and 1.4.0 (v393216) mains: complete signal wrapper, submit caller, queue push and wait wrapper verified by disassembly, rewrite and instruction replay (2026-11-23): job pool wake-up. A lost wake-up in the game's own job pool, not a host or SDK difference; function-matched (MATCH_STUBS) across updates via its submit caller and wait wrapper
 
-- **function-matched stub** (`main` of builds without STUBS): job pool wake-up: a function of 0x8 bytes, `+0x0` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): job pool wake-up: a function of 0x8 bytes, `+0x0` in it
 
 ### FINAL FANTASY VII
 
@@ -448,7 +448,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: 1.0.0 and 1.0.3_5 RomFS manifests and normalizer disassembly; 1.0.3_5 file-open traces for the font, icon and first battle: Preserve the three mixed-case RomFS paths in BaseEngine file opens. The game packages mixed-case resources while its path helper lowercases them before a case-sensitive RomFS lookup
 
-- **function-matched stub** (`main` of builds without STUBS): Preserve the three mixed-case RomFS paths in BaseEngine file opens: a function of 0xec bytes, `+0x84` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): Preserve the three mixed-case RomFS paths in BaseEngine file opens: a function of 0xec bytes, `+0x84` in it
 
 ### FINAL FANTASY XII THE ZODIAC AGE
 
@@ -456,8 +456,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the rewriter found one match in each supplied build, and the 1.1.0 clock and present readers use the selected interval: one tick per frame when the scene allows it. The game's update loop owns the interval for its clock and for NVN. Trails into Reverie has a different PhyreEngine scheduler
 
-- **function-matched** (`main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): one tick per frame when the scene allows it: 1 function, 1 cut
 
 ### Fire Emblem Fortune's Weave
 
@@ -466,8 +466,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: v131072 main (db93b012): structural locator, full rewrite, and ARM64 stub disassembly verified: cloth and hair Verlet solver timing above 30 fps. The wld::ClothModule update lambda reads Clock3.speed_scale (+0x9c, constant 1.0) and its Verlet solver assumes a 30 Hz step; anchored structurally on its C++ RTTI vtable and Verlet equations
 - **`game`**, frame rate, at goal, checked: v131072 main (db93b012): both dispatchers matched structurally and rewritten cleanly: PhysX scene simulation timestep above 30 fps. Both game-owned PhysX dispatchers hardcode (1/30 s) * Clock3.speed_scale (+0x9c) instead of (1/60 s) * Clock3.step (+0xa0); located structurally via the app::time::Manager global
 
-- **anchored cut** (`main` of builds without CUTS): PhysX scene simulation timestep: its image-anchored locator
-- **anchored stub** (`main` of builds without STUBS): cloth and hair Verlet solver timing: wld::ClothModule RTTI vtable -> Clock3.speed_scale lambda and Verlet solver, on the reviewed builds `+0x24` in it (cloth solver: `+0x1b0`, `+0x1c0`, `+0x358`, `+0x364`, `+0x458`)
+- **anchored cut** (`structural`, `main` of builds without CUTS): PhysX scene simulation timestep: its image-anchored locator
+- **anchored stub** (`structural`, `main` of builds without STUBS): cloth and hair Verlet solver timing: wld::ClothModule RTTI vtable -> Clock3.speed_scale lambda and Verlet solver, on the reviewed builds `+0x24` in it (cloth solver: `+0x1b0`, `+0x1c0`, `+0x358`, `+0x364`, `+0x458`)
 
 ### Fire Emblem: Three Houses
 
@@ -475,8 +475,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: verified all 4 table readers and both render-thread cuts on 1.2.0 (89048449ba238c8c) and 1.0.0 (cecf500cea4c214c): render intervals, the forced-interval flag and the render-wait timeout. Located structurally via the KTGL present-interval tables and the render-thread wait sequence
 
-- **anchored cut** (`main` of builds without CUTS): render intervals: KTGL table readers: its image-anchored locator
-- **anchored stub** (`main` of builds without STUBS): render wait timeout and forced-interval flag: render thread wait-timeout 1000.0f load and forced-interval csel, on the reviewed builds `+0x28`, `+0x2c`, `+0x30`, `+0x34`, `+0x2bc` in it
+- **anchored cut** (`structural`, `main` of builds without CUTS): render intervals: KTGL table readers: its image-anchored locator
+- **anchored stub** (`structural`, `main` of builds without STUBS): render wait timeout and forced-interval flag: render thread wait-timeout 1000.0f load and forced-interval csel, on the reviewed builds `+0x28`, `+0x2c`, `+0x30`, `+0x34`, `+0x2bc` in it
 
 ### GRIME II
 
@@ -484,7 +484,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: fresh-save Mac boot through the agreement and title, saved-acceptance boot with parallel scene loading, and 1.3.19000 v0 structural rewrite parity offline: First-run license loads before the inactive menu scene. GRIME II's startup coroutines can each wait for the other; future builds carry the patch via structural location of Bootstrap.<Preload>.MoveNext and GUI_EulaHandler.get_Accepted
 
-- **anchored stub** (`main` of builds without STUBS): First-run license loads before the inactive menu scene: Bootstrap.<Preload>.MoveNext priority=0x64 scene load + splash get_Accepted, on the reviewed builds `+0x4a8`, `+0x1158` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): First-run license loads before the inactive menu scene: Bootstrap.<Preload>.MoveNext priority=0x64 scene load + splash get_Accepted, on the reviewed builds `+0x4a8`, `+0x1158` in it
 
 ### Hades II
 
@@ -492,7 +492,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, rendering, at goal, checked: v0 and 1.0.141667 mains: the anchor finds the reviewed site (+0x190, x8) in each, the constant once in main, the stub's registers unused in the function (2026-11-10): render size: 1280x720 times the host's render scale. The game's own size constant, found in the one function that calls nn::vi::CreateLayer on any build whose code there passes the stub's checks (no fingerprint); the game asks no service for a size, and no other game in the repository runs Supergiant's NVN engine (Hades is Vulkan)
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): render size from the host's render scale: the one function that calls `_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE`, its sites checked in each build's code; on the reviewed builds `+0x190` in it
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): render size from the host's render scale: the one function that calls `_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE`, its sites checked in each build's code; on the reviewed builds `+0x190` in it
 
 ### Hyrule Warriors: Age of Calamity
 
@@ -500,7 +500,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: v458752 main: structural locator, five stub sites and decoded globals verified; nso_fnmap into those five mains (2026-11-09): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters. The game's own frame code, placed structurally across four functions, with the KTGL device global and frame-rate block decoded from their code. No KTGL sibling shares it: the KIDS task has no exact match in Three Hopes, Taiko Risshiden V DX, Three Houses, Hyrule Warriors: Definitive Edition or Age of Imprisonment
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters: KIDS frame task + nnMain device config + scene cutscene counters + frame-rate block writer, its sites checked in each build's code; on the reviewed builds `+0x134`, `+0x2e0` in it (nnMain: `+0x1e60`; scene update: `+0x86c`, `+0x890`)
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters: KIDS frame task + nnMain device config + scene cutscene counters + frame-rate block writer, its sites checked in each build's code; on the reviewed builds `+0x134`, `+0x2e0` in it (nnMain: `+0x1e60`; scene update: `+0x86c`, `+0x890`)
 
 ### JoJo's Bizarre Adventure: All-Star Battle R
 
@@ -508,8 +508,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Startup caller, getter and native rate setter checked in 1.0.0 and 2.3.3: JoJo All-Star Battle R native 60 fps. The game chooses its own startup rate. The host already presents every refresh, and the engine setter supports 60.
 
-- **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
 
 ### JUMP FORCE Deluxe Edition
 
@@ -517,7 +517,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: base and 1.08 Switch mains: combat substeps follow the Unreal frame cap. Only J5 selects the number of fixed steps per battle frame here. The locator checks both calls to its exported step function and the mode and count checks. Unreal supplies the cap by name.
 
-- **anchored stub** (`main` of builds without STUBS): J5 battle substep count follows t.MaxFPS: J5 battle-mode selector and its two SystemStep calls, on the reviewed builds `+0x0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): J5 battle substep count follows t.MaxFPS: J5 battle-mode selector and its two SystemStep calls, on the reviewed builds `+0x0` in it
 
 ### LEGO® MARVEL Super Heroes
 
@@ -525,7 +525,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, race, at goal, checked: the complete callback and its slot accessor in 1.0.0 and 1.0.1, with the failure traced on 1.0.1: first-run auto-load selects gameplay slots only. The game's first-run callback treats its settings slot as a gameplay save, and that late load failure clears the slot the player chose
 
-- **function-matched** (`main` of builds without CUTS): first-run auto-load selects gameplay slots only: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): first-run auto-load selects gameplay slots only: 1 function, 1 cut
 
 ### Library Of Ruina
 
@@ -533,7 +533,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: Switch 1.03 title controller and option layout: Use initialized game options when the title controller runs before the splash ends. The game's EntryScene reads its own options before its splash callback assigns them; the global game manager has already loaded the options that govern this transition
 
-- **function-matched stub** (`main` of builds without STUBS): Use initialized game options when the title controller runs before the splash ends: a function of 0x1b4 bytes, `+0xdc` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): Use initialized game options when the title controller runs before the splash ends: a function of 0x1b4 bytes, `+0xdc` in it
 
 ### Luigi's Mansion 3
 
@@ -541,8 +541,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: base 1.0.0 (v0) and update 1.4.0 (v327680) mains: RenderManager::RenderFrame, handle-free routine, handle-table initialization and component 0x3cd verified by disassembly, full rewrites and Unicorn replay of valid, freed/odd, reallocated/wrong-generation, zero-generation, null-slot, zero-count and missing-bone paths (2026-11-28): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672). The game's own RenderManager::RenderFrame billboard pass omits the handle generation check used by 113 other skeleton lookups and dereferences index -1 on a missing bone hash; function-matched (MATCH_STUBS) across 1.0.0 and 1.4.0 with handle-table layout assertion
 
-- **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x144a0 bytes, `+0xda34`, `+0xdacc`, `+0xdadc` in it
-- **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x1130c bytes, `+0xc758`, `+0xc7f0`, `+0xc800` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x144a0 bytes, `+0xda34`, `+0xdacc`, `+0xdadc` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x1130c bytes, `+0xc758`, `+0xc7f0`, `+0xc800` in it
 
 ### LUNAR Remastered Collection (0100DCD01E9EE001)
 
@@ -550,7 +550,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, rendering, at goal, checked: 1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002): separate NVN control memory from persistent blend states. Both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it
 
-- **anchored cut** (`main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
 
 ### LUNAR Remastered Collection (0100DCD01E9EE002)
 
@@ -558,7 +558,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, rendering, at goal, checked: 1.0.0 and 1.0.3 control-buffer allocator, initializer, and recording functions verified across both LUNAR 1 (0100DCD01E9EE001) and LUNAR 2 (0100DCD01E9EE002): separate NVN control memory from persistent blend states. Both command buffers shared one cursor; the structural locator verifies the second cursor’s dedicated 1 MiB allocation and exclusive use before switching the first cursor load to it
 
-- **anchored cut** (`main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): separate NVN control memory from persistent blend states: its image-anchored locator
 
 ### Mario Kart World
 
@@ -566,7 +566,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: v0 and 1.8.0 mains: structural match and byte-identical rewrite verified offline on 1.8.0 (d00e4f39); x16/x17 unused and sites checked (2026-12-16): frame interval from the host's step. The game's own interval choice, located structurally in the QueryDisplayHdrStatus caller on any build keeping those mode/interval fields and free x16/x17
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): frame interval from the host's step: nn::vi::QueryDisplayHdrStatus caller selecting [x19, #0x210] frame mode and [x19, #0x214] present interval, its sites checked in each build's code; on the reviewed builds `+0xa0` in it; `+0xa4` in it
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): frame interval from the host's step: nn::vi::QueryDisplayHdrStatus caller selecting [x19, #0x210] frame mode and [x19, #0x214] present interval, its sites checked in each build's code; on the reviewed builds `+0xa0` in it; `+0xa4` in it
 
 ### Mario Tennis Aces
 
@@ -574,7 +574,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, frame rate, blocked: other supported Camelot titles (Mario Golf: Super Rush, Mario Tennis Fever) already run at 60 fps and ship game code in an NRO not on the local drives, checked: verified import-anchored match and rewritten trampolines on Mario Tennis Aces 1.0.0 and 3.1.1; all other g_half_rate references audited in both builds: Mario Tennis Aces 60 fps render scheduler. Camelot's core render scheduler halves rendering and doubles the NVN present interval whenever the Adventure map static-camera flag is set; clearing that read at 60 fps keeps every focused 60 Hz tick rendered while DM_FPS_TARGET=30 restores original timing
 
-- **anchored cut** (`main` of builds without CUTS): Mario Tennis Aces 60 fps render scheduler: the one function that calls `_ZN2nn2oe20GetCurrentFocusStateEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`
+- **anchored cut** (`structural`, `main` of builds without CUTS): Mario Tennis Aces 60 fps render scheduler: the one function that calls `_ZN2nn2oe20GetCurrentFocusStateEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`
 
 ### METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)
 
@@ -583,8 +583,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, race, at goal, checked: 1.0.0 (main 328c9fe5…) and 1.3.0 (v131072, main bca1a793…): complete kick_render/wait_render/RenderThread structural verification, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs
 - **`game`**, frame rate, at goal, checked: base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs: Peace Walker native 60 Hz timing. Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.
 
-- **function-matched** (`main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
-- **anchored stub** (`main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
+- **anchored stub** (`structural`, `main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
 
 ### METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)
 
@@ -593,8 +593,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, race, at goal, checked: 1.0.0 (main 328c9fe5…) and 1.3.0 (v131072, main bca1a793…): complete kick_render/wait_render/RenderThread structural verification, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24): render-thread synchronization (defer kick past set_resolve, track idle state in done event). Two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs
 - **`game`**, frame rate, at goal, checked: base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs: Peace Walker native 60 Hz timing. Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.
 
-- **function-matched** (`main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
-- **anchored stub** (`main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Peace Walker native 60 Hz timing: 1 function, 1 cut
+- **anchored stub** (`structural`, `main` of builds without STUBS): render-thread synchronization: the unique ClearEvent/WaitEvent/SignalEvent render-thread handshake, on the reviewed builds `+0x18`, `+0x190` in it (wait_render: `+0x60`); `+0x18`, `+0x188` in it (wait_render: `+0x60`)
 
 ### Minecraft Dungeons II
 
@@ -603,8 +603,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, runtime, at goal, checked: 1.1.3.0 (v131072) main: UVerifyOfflineLoadoutsAreEntitledState::OnEnter, UEntitledCosmeticsFunctionLibrary::GetAvailableCosmeticOfType, UDynamicEntitlementsHandlerSubsystem::HasEntitlement and offline login graphs verified by disassembly and NSO rewrite (2026-12-03): offline skin verification skips empty entitlement set. A bug in the game's own offline login state (UVerifyOfflineLoadoutsAreEntitledState::OnEnter omits the empty-set fallback GetAvailableCosmeticOfType uses when no PlayFab JWT is cached); located across updates via Unreal class registration
 - **`game`**, runtime, at goal, checked: 1.1.3.0 (v131072) main: URecentlyLeftUserSubsystem::HandleControllerConnectionChange, helper main+0x52c9254, UGameInstance::GetPrimaryPlayerController, APlayerController::GetHUD and UDungeonsLocalPlayer::GetPreferredUniqueNetId verified by disassembly and NSO rewrite (2026-12-07): lobby disconnect null-player guard. A bug in the game's own disconnect handler (URecentlyLeftUserSubsystem chains GetPrimaryPlayerController(true)->GetHUD() without checking for null when offline has no valid UniqueNetId); located across updates via Unreal class registration
 
-- **anchored stub** (`main` of builds without STUBS): offline skin verification skips empty entitlement set: UVerifyOfflineLoadoutsAreEntitledState::OnEnter via Unreal class registration, on the reviewed builds `+0x1a0` in it
-- **anchored stub** (`main` of builds without STUBS): lobby disconnect null-player guard: URecentlyLeftUserSubsystem::HandleControllerConnectionChange via Unreal class registration, on the reviewed builds `+0x198` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): offline skin verification skips empty entitlement set: UVerifyOfflineLoadoutsAreEntitledState::OnEnter via Unreal class registration, on the reviewed builds `+0x1a0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): lobby disconnect null-player guard: URecentlyLeftUserSubsystem::HandleControllerConnectionChange via Unreal class registration, on the reviewed builds `+0x198` in it
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 
@@ -612,7 +612,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: The same function match locates the startup call on 1.0.0 and 1.0.1: Storm 3 Full Burst native 60 fps. The title chooses the frame rate in its own startup code. The host already supplies 60 Hz display events.
 
-- **function-matched** (`main` of builds without CUTS): Storm 3 Full Burst native 60 fps: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Storm 3 Full Burst native 60 fps: 1 function, 1 cut
 
 ### NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS
 
@@ -620,7 +620,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 (main efff6bc1…) and 1.7.1 (main 1db3976b…) structural match and full rewrite parity verified offline: Storm Connections native 60 fps, logo clock and stage selection. The title selects its own rate and owns its logo clock and stage selector; structurally located across updates. The host already honors the one-refresh present interval.
 
-- **anchored stub** (`main` of builds without STUBS): Storm Connections native 60 fps, logo clock and stage selection: ccSceneBattleStageSelect.cpp enter, ccFramework.cpp rate setter, and boot logo half-tick clock, on the reviewed builds `+0x0` in it (startup: `+0x108`; boot logo: `+0x144`, `+0x154`, `+0x188`; stage update: `+0xd8`); `+0x0` in it (startup: `+0x108`; boot logo: `+0x164`, `+0x174`, `+0x1a8`; stage update: `+0x120`)
+- **anchored stub** (`structural`, `main` of builds without STUBS): Storm Connections native 60 fps, logo clock and stage selection: ccSceneBattleStageSelect.cpp enter, ccFramework.cpp rate setter, and boot logo half-tick clock, on the reviewed builds `+0x0` in it (startup: `+0x108`; boot logo: `+0x144`, `+0x154`, `+0x188`; stage update: `+0xd8`); `+0x0` in it (startup: `+0x108`; boot logo: `+0x164`, `+0x174`, `+0x1a8`; stage update: `+0x120`)
 
 ### NBA 2K26
 
@@ -628,7 +628,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: FrameLock_InitModule and its callers on 1.00 and 1.10: Visual Concepts default frame lock 2 → 1 vsync. The per-title default feeds both the engine clock and presentation, and the same function matches across builds
 
-- **function-matched** (`main` of builds without CUTS): Visual Concepts default frame lock 2 → 1 vsync: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Visual Concepts default frame lock 2 → 1 vsync: 1 function, 1 cut
 
 ### Need For Speed™ Hot Pursuit Remastered
 
@@ -636,7 +636,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: verified exact cut parity on 1.0.3 (799d1061182c1302) and structural match on 1.0.0 (3515e683e1d5e5a1): frame limiter spin: its branch back cut. Located structurally via nn::os::GetSystemTick busy-wait loop; carried across builds cleanly
 
-- **anchored cut** (`main` of builds without CUTS): frame limiter spin: its branch back cut: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): frame limiter spin: its branch back cut: its image-anchored locator
 
 ### NieR:Automata The End of YoRHa Edition (010056B015FE8000)
 
@@ -684,10 +684,10 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: v0 (main+0x200d2b4, app_interval +0x173be20) and 1.5.0 (main+0x274d244, app_interval +0x1e6cc40) match the exact fingerprints; 0 matches in 66 other Switch mains (2026-11-30): frame interval from the host step. The game's own interval controller and App fixed-interval state feed its 128 dt = interval/60 sites, 17 Spocco Square timers, and 8 animation scalers; function-matched across updates
 - **`game`**, frame rate, at goal, checked: 1.5.0 (main+0xa8b1ec, float +0x360) and v0 (main+0x925498, int +0x320) plus GameFrameworkNx::procFrame (exact fingerprint in both) verified by disassembly (2026-11-30): Bowling step rate synced to the framework interval. Bowling's 4-player / Survival / Replay states cache a separate step rate on BowlingSequence instead of reading the framework interval directly; syncing it from g_frame_step keeps Bowling at 1x speed at both 60 and 30 fps
 
-- **function-matched** (`main` of builds without CUTS): font glyph cache height clamped to 16384: 1 function, 1 cut
-- **function-matched frame step** (`main` of builds without FRAME_STEP): frame interval from the host step: a function of 0x138 bytes, `+0xc` in it; app_interval, a function of 0xf4 bytes,  in it
-- **function-matched stub** (`main` of builds without STUBS): Bowling step rate synced to the framework interval: a function of 0xaac bytes, `+0x28` in it
-- **function-matched stub** (`main` of builds without STUBS): Bowling step rate synced to the framework interval: a function of 0x870 bytes, `+0x28` in it
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): font glyph cache height clamped to 16384: 1 function, 1 cut
+- **function-matched frame step** (`fingerprint`, `main` of builds without FRAME_STEP): frame interval from the host step: a function of 0x138 bytes, `+0xc` in it; app_interval, a function of 0xf4 bytes,  in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): Bowling step rate synced to the framework interval: a function of 0xaac bytes, `+0x28` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): Bowling step rate synced to the framework interval: a function of 0x870 bytes, `+0x28` in it
 
 ### Ori and the Will of the Wisps
 
@@ -695,7 +695,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, race, blocked: no other Unity 2018.4 build on the drive shares this exact table layout (Ori and the Blind Forest 1.0.2 differs); could widen to engine once verified on another Unity 2018.4 title, checked: probes of both threads inserting the same key and of the table API's callers by thread; exact stub parity verified on 1.2.1 (11c33c7c2dbd3c54): Unity's constant-buffer table locked on the shared device. Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; located structurally across the 10 table API functions
 
-- **anchored stub** (`main` of builds without STUBS): Unity's constant-buffer table locked on the shared device: nn::os::LockMutex/UnlockMutex wrappers and 10 constant-buffer table API functions, on the reviewed builds `-0x90f0`, `-0x8860`, `-0x8530`, `-0x4520`, `-0x4310`, `-0x440`, `+0x0`, `+0x7940`, `+0x7d80`, `+0x7ed0` from the anchor
+- **anchored stub** (`structural`, `main` of builds without STUBS): Unity's constant-buffer table locked on the shared device: nn::os::LockMutex/UnlockMutex wrappers and 10 constant-buffer table API functions, on the reviewed builds `-0x90f0`, `-0x8860`, `-0x8530`, `-0x4520`, `-0x4310`, `-0x440`, `+0x0`, `+0x7940`, `+0x7d80`, `+0x7ed0` from the anchor
 
 ### Paper Mario: The Origami King
 
@@ -703,7 +703,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the clock and its callee match uniquely in both 1.0.0 and 1.0.1: base clock advances by presented vsyncs. The floor and clock live in the game. The Thousand-Year Door uses a different clock implementation
 
-- **function-matched frame step** (`main` of builds without FRAME_STEP): Origami King base clock: a function of 0xfc bytes, `+0xd4` in it
+- **function-matched frame step** (`fingerprint`, `main` of builds without FRAME_STEP): Origami King base clock: a function of 0xfc bytes, `+0xd4` in it
 
 ### Paper Mario: The Thousand-Year Door
 
@@ -711,8 +711,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 (main+0x2e7540) and 1.0.1 (main+0x2e7750) structural match and rewrite parity offline; 1.0.1 frame-step trace and 44 fps fade check: frame step floor 2 → 1 vsync, and its frame step. The game's own clock floor and step; MATCH_CUTS and MATCH_FRAME_STEP locate both structurally from oe::GetProgramTotalActiveTime + os::ConvertToTick
 
-- **anchored cut** (`main` of builds without CUTS): frame step floor in 60 Hz vsyncs: the one function that calls `_ZN2nn2oe25GetProgramTotalActiveTimeEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`
-- **anchored frame step** (`main` of builds without FRAME_STEP): frame step clock: the one function that calls `_ZN2nn2oe25GetProgramTotalActiveTimeEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`, its sites checked in each build's code; on the reviewed builds `+0xa8` in it
+- **anchored cut** (`structural`, `main` of builds without CUTS): frame step floor in 60 Hz vsyncs: the one function that calls `_ZN2nn2oe25GetProgramTotalActiveTimeEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): frame step clock: the one function that calls `_ZN2nn2oe25GetProgramTotalActiveTimeEv` and `_ZN2nn2os13ConvertToTickENS_8TimeSpanE`, its sites checked in each build's code; on the reviewed builds `+0xa8` in it
 
 ### Persona 5 Strikers
 
@@ -720,7 +720,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 main (c4df04f6…): all 7 functions and 24 cuts verified byte-identical to the prior fingerprint cuts: 60 Hz gameplay timing and presentation. Strikers sets its own integer and float update rates, counter step and half-rate mode at startup and on scene changes, structurally located from nn::oe::EnableScreenShotEv and the KTGL swap init. Changing the host or KTGL interval alone leaves those writers at 30 Hz.
 
-- **anchored cut** (`main` of builds without CUTS): 60 Hz gameplay timing and presentation: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): 60 Hz gameplay timing and presentation: its image-anchored locator
 
 ### Pikmin 4
 
@@ -728,7 +728,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 (main+0x1c47d7c) and 1.1.1 (main+0x1ca4590) structural match and rewrite parity offline; 1.1.1 runtime trace of the fade trigger, sequence rate and opacity: cutscene fade scheduling uses the sequence frame rate. The title's fade scheduler compares sequence-frame positions after converting seconds with the engine frame rate
 
-- **anchored stub** (`main` of builds without STUBS): cutscene fade scheduling uses the sequence frame rate: unwound-less fade scheduler 7-instruction signature with [x19, #0x38] sequence player prologue, on the reviewed builds `+0x0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): cutscene fade scheduling uses the sequence frame rate: unwound-less fade scheduler 7-instruction signature with [x19, #0x38] sequence player prologue, on the reviewed builds `+0x0` in it
 
 ### Pokémon Legends: Arceus
 
@@ -736,7 +736,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: function-matched on both 1.1.1 and 1.0.0: exactly one match (5 cuts) on each, a 1.1.1 boot to the field setup, and the patched function run on 1.1.1's own bytes in a small interpreter for both null paths. Issue #712's reporters ran the earlier cuts for about 7 hours with no crash (one skip hit right before a new scene loaded): capture demo: the empty result when the weak reference at +0x88 is unset or dead. The game's own FieldTeardown destroys the field scene object without re-draining task_mgr after stopping [owner+0xb8], and main+0x16e33ec dereferences weak_ptr::lock without a null check; no host service is on the path, so no host or engine rule can hold it. Whether another Game Freak game shares the function is unchecked
 
-- **function-matched** (`main` of builds without CUTS): capture demo: the empty result when the weak reference at +0x88 is unset or dead: 1 function, 5 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): capture demo: the empty result when the weak reference at +0x88 is unset or dead: 1 function, 5 cuts
 
 ### Pokémon Legends: Z-A
 
@@ -744,7 +744,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: one complete frame-clock function match in Z-A 1.0.0 and 2.0.2. Scarlet 1.0.0 and 4.0.0 have no matching function body: Legends Z-A native 60 fps mode. The same game clock input controls presentation and simulation. The host and SDK see the resulting present interval
 
-- **function-matched** (`main` of builds without CUTS): Legends Z-A native 60 fps mode: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Legends Z-A native 60 fps mode: 1 function, 1 cut
 
 ### Pokémon Scarlet
 
@@ -753,8 +753,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`engine`**, frame rate, at goal, checked: the two configuration readers match Scarlet and Violet 1.0.0 and 4.0.0. Both Scarlet builds select one-refresh pacing on Mac: Trinity 60 fps refresh rate. Scarlet opts into Trinity's FPS60 default, which sets the present interval and the native engine clocks.
 - **`game`**, frame rate, at goal, checked: both loops match on Scarlet and Violet 1.0.0 and 4.0.0. Scarlet 4.0.0 no longer flickers in the Mac bedroom while the player moves and the camera follows: Scarlet and Violet indoor movement accumulators. Two game-owned Lua loops use a fixed 30 Hz step during indoor motion. The packer matches their typed constants and aligns them with the 60 Hz engine cadence.
 
-- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
 
 ### Pokémon Shield
 
@@ -762,7 +762,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
 
-- **function-matched** (`main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
 
 ### Pokémon Sword
 
@@ -770,7 +770,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
 
-- **function-matched** (`main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
 
 ### Pokémon Violet
 
@@ -779,8 +779,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`engine`**, frame rate, at goal, checked: the refreshRate parser matches Violet 1.0.0 and 4.0.0 and Scarlet 4.0.0. Violet 4.0.0 selects a one-refresh interval and a 16.67 ms engine step on Mac: Trinity 60 fps refresh rate. Violet opts into Trinity's FPS60 default. The host already honors the interval the engine requests
 - **`game`**, frame rate, at goal, checked: both loops match on Scarlet and Violet 1.0.0 and 4.0.0. Scarlet 4.0.0 no longer flickers in the Mac bedroom while the player moves and the camera follows: Scarlet and Violet indoor movement accumulators. Two game-owned Lua loops use a fixed 30 Hz step during indoor motion. The packer matches their typed constants and aligns them with the 60 Hz engine cadence.
 
-- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
 
 ### Pokémon: Let's Go, Eevee!
 
@@ -788,7 +788,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Pikachu and Eevee 1.0.0 and 1.0.2 match both functions and the period table offline: one-tick render and simulation periods. The profiles choose a faster default and the game's application override sets the simulation period. Both functions and the relocated period table must match
 
-- **function-matched** (`main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
 
 ### Pokémon: Let's Go, Pikachu!
 
@@ -796,7 +796,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Pikachu and Eevee 1.0.0 and 1.0.2 match both functions and the period table offline: one-tick render and simulation periods. The profiles choose a faster default and the game's application override sets the simulation period. Both functions and the relocated period table must match
 
-- **function-matched** (`main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
 
 ### ROMANCE OF THE THREE KINGDOMS 8 REMAKE
 
@@ -804,8 +804,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the base 1.0.0 and update 1.1.3 startup functions and their 30/60 timing table: native 60 fps timing. The title selects its own timing mode and NVN startup interval. Both functions must match before either changes.
 
-- **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
-- **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
 
 ### ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
 
@@ -813,7 +813,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 (main 65f167fe…) and 1.0.10 (main 1a971cc4…) structural match and full rewrite parity verified offline. Romance VIII Remake 1.1.3 has no matching startup: Romance XIV 60 fps startup. The title sets its own timing mode and KTGL present interval and advances the clock and map cursor by fixed steps; structurally located across updates
 
-- **anchored stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: nn::oe::SetCpuBoostMode startup, KTGL display setup, 1/30 s clock leaf, and 55000.0f cursor divisor, on the reviewed builds `+0x2d98` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`); `+0x2fa0` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`)
+- **anchored stub** (`structural`, `main` of builds without STUBS): Romance XIV 60 fps startup: nn::oe::SetCpuBoostMode startup, KTGL display setup, 1/30 s clock leaf, and 55000.0f cursor divisor, on the reviewed builds `+0x2d98` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`); `+0x2fa0` in it (display setup: `+0x1908`; fixed-step clock: `+0x0`; map cursor: `+0x2014`)
 
 ### Romancing SaGa 3
 
@@ -821,7 +821,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Switch 1.0.0 and 1.0.2: script and transition timing under the Unity 60 fps target. Scripts, sprites and field movement count 30 Hz game ticks. Fades use a 60 Hz counter. Preserve their cadence while drawing at 60 fps.
 
-- **anchored stub** (`main` of builds without STUBS): script and transition timing under the Unity 60 fps target: ScriptDrive.Update + Openning/EventUtil/GS/BattleFader/Field/SSObject call & clamp graph, on the reviewed builds `+0x15c`, `+0x178`, `+0x1b0`, `+0x1f0`, `+0x2a4` in it (GS.SwapBuffer: `+0x128`; Openning.Update: `+0x2ac`, `+0x418`; EventUtil.UpdateSSMovie: `+0x1c8`; EventUtil.UpdateFade: `+0x64`; GS.UpdateFade: `+0xe0`; GS.TransitionUpdate: `+0xa0`; GS.FlashUpdate: `+0x64`; BattleFader.Fader: `+0x5c`; SSObject.Update: `+0x0`; Field.CharaUpdate: `+0x0`; Field.UpdateEventScroll: `+0x48`)
+- **anchored stub** (`structural`, `main` of builds without STUBS): script and transition timing under the Unity 60 fps target: ScriptDrive.Update + Openning/EventUtil/GS/BattleFader/Field/SSObject call & clamp graph, on the reviewed builds `+0x15c`, `+0x178`, `+0x1b0`, `+0x1f0`, `+0x2a4` in it (GS.SwapBuffer: `+0x128`; Openning.Update: `+0x2ac`, `+0x418`; EventUtil.UpdateSSMovie: `+0x1c8`; EventUtil.UpdateFade: `+0x64`; GS.UpdateFade: `+0xe0`; GS.TransitionUpdate: `+0xa0`; GS.FlashUpdate: `+0x64`; BattleFader.Fader: `+0x5c`; SSObject.Update: `+0x0`; Field.CharaUpdate: `+0x0`; Field.UpdateEventScroll: `+0x48`)
 
 ### SONIC FORCES (0100111004460000)
 
@@ -829,7 +829,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000: SONIC FORCES 60 fps render cadence. The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.
 
-- **function-matched** (`main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
 
 ### SONIC FORCES (01001270012B6000)
 
@@ -837,7 +837,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000: SONIC FORCES 60 fps render cadence. The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.
 
-- **function-matched** (`main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
 
 ### Sonic Generations
 
@@ -845,7 +845,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, frame rate, blocked: no other supported Hedgehog Engine 1 game with this loop has been identified, checked: frame wait loop and NVN present interval on Sonic Generations 1.01: Hedgehog Engine frame wait for 60 Hz. The engine compares its measured time with an immediate wait threshold and updates using elapsed time
 
-- **function-matched** (`main` of builds without CUTS): Hedgehog Engine frame wait for 60 Hz: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Hedgehog Engine frame wait for 60 Hz: 1 function, 1 cut
 
 ### Sonic Racing: CrossWorlds
 
@@ -853,7 +853,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the selector and native timing table in base (1.00 main+0x344ac6c) and 1.41 (main+0x4bce820) and structural rewrite parity offline; the race startup reads the requested row to set Unreal, the race interval and the race scale: Select the native 60 fps timing mode for one-player races. Sonic chooses its simulation and Unreal rates together. The shared Unreal override alone leaves the 30 Hz race step and speeds up the countdown.
 
-- **anchored stub** (`main` of builds without STUBS): Select the native 60 fps timing mode for one-player races: timing-table-verified 1P/MP frame-rate mode selector (leaf or inlined), on the reviewed builds `+0x0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): Select the native 60 fps timing mode for one-player races: timing-table-verified 1P/MP frame-rate mode selector (leaf or inlined), on the reviewed builds `+0x0` in it
 
 ### SONIC X SHADOW GENERATIONS
 
@@ -861,7 +861,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, rendering, blocked: the tested Sonic Frontiers build lacks both instruction sequences, checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10: Hedgehog Engine 2 texture mip unmap offsets. The two engine functions supply page indices where NVN requires byte offsets
 
-- **function-matched** (`main` of builds without CUTS): Hedgehog Engine 2 texture mip unmap offsets: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Hedgehog Engine 2 texture mip unmap offsets: 2 functions, 2 cuts
 
 ### South Park: The Fractured But Whole
 
@@ -869,7 +869,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, address space, blocked: only this game has been checked with the older initializer and this allocation split, checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31: Snowdrop three-pool allocator: 12 GB of ranges → 4 GB. The older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit
 
-- **function-matched** (`main` of builds without CUTS): Snowdrop three-pool allocator: 12 GB of ranges → 4 GB: 1 function, 7 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Snowdrop three-pool allocator: 12 GB of ranges → 4 GB: 1 function, 7 cuts
 
 ### South Park: The Stick of Truth
 
@@ -877,7 +877,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 and 1.01 match the complete caller and setter: South Park 60 fps target. The title passes 30 to its own Onyx frame-rate setter while requesting NVN present interval 1. The matched caller selects 60 through the same setter.
 
-- **function-matched** (`main` of builds without CUTS): South Park 60 fps target: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): South Park 60 fps target: 1 function, 1 cut
 
 ### STAR OCEAN First Departure R
 
@@ -885,7 +885,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: paired rate writes and animation step readers in the 1.0.0 main: 60 Hz update and present modes. The game selects a simulation rate and a matching present interval in its own mode code
 
-- **function-matched** (`main` of builds without CUTS): 60 Hz update and present modes: 2 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): 60 Hz update and present modes: 2 functions, 3 cuts
 
 ### Super Mario 3D All-Stars: Super Mario Sunshine
 
@@ -903,7 +903,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: Switch 1.0.2 practice initializer and picker on Mac, with both function matches required on other builds: Offline Course Practice. The game's practice manager checks for a network connection, and its picker reads unlock flags that require battle progress
 
-- **function-matched** (`main` of builds without CUTS): Offline Course Practice: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Offline Course Practice: 2 functions, 2 cuts
 
 ### Super Smash Bros. Ultimate
 
@@ -911,7 +911,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, address space, at goal, checked: 1.0.0 (main fd471eb4…) and 13.0.5 (main 21450c64…) verified offline with full rewrite parity on 13.0.5: engine region 62 GB → 4 GB (11 instructions in four functions). Structurally located across updates from nn::os::AllocateAddressRegion / AllocateMemoryPages callers; the region and its node pool are the nu:: engine's own
 
-- **anchored cut** (`main` of builds without CUTS): engine region 62 GB → 4 GB (11 instructions in four functions): its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): engine region 62 GB → 4 GB (11 instructions in four functions): its image-anchored locator
 
 ### Taiko Risshiden V DX
 
@@ -919,8 +919,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: unique function matches on 1.0.0 and 1.1.1: KTGL frame limiter threshold: 0 at one vsync a frame. The frame end has two reviewed forms. The 42-main inventory found this limiter only in Taiko; the host already paces its interval-1 presents
 
-- **function-matched** (`main` of builds without CUTS): frame limiter threshold: 0 when N = 1: 1 function, 1 cut
-- **function-matched** (`main` of builds without CUTS): frame limiter threshold: 0 when N = 1: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): frame limiter threshold: 0 when N = 1: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): frame limiter threshold: 0 when N = 1: 1 function, 1 cut
 
 ### Teenage Mutant Ninja Turtles: Shredder's Revenge
 
@@ -928,7 +928,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: 1.0.9: both null dereferences traced to the two calls in the same function; caller and callees fingerprinted: character selection without EOS lobby updates. The game's own character-select path asks for an EOS lobby even after EOS initialization fails
 
-- **function-matched** (`main` of builds without CUTS): character selection without EOS lobby updates: 1 function, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): character selection without EOS lobby updates: 1 function, 2 cuts
 
 ### Tetris® Effect: Connected
 
@@ -936,7 +936,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, runtime, at goal, checked: 1.0.0 startup with and without the stub, disassembly of the subsystem lookup and epilogue, and structural rewrite parity offline: guard delegate registration when RedpointEOS is absent. The game dereferences the null RedpointEOS subsystem during offline startup
 
-- **anchored stub** (`main` of builds without STUBS): guard delegate registration when RedpointEOS is absent: unwound-less RedpointEOS GetOnlineSubsystem lookup + delegate epilogue, on the reviewed builds `+0x0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): guard delegate registration when RedpointEOS is absent: unwound-less RedpointEOS GetOnlineSubsystem lookup + delegate epilogue, on the reviewed builds `+0x0` in it
 
 ### The Elder Scrolls V: Skyrim
 
@@ -944,8 +944,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, race, at goal, checked: listener and singleton initialization on v0 and 1.1.404.0, a new build-ID copy of the update, and delayed-thread boot tests on the Mac: keep startup input and file I/O outside the Havok router table. Skyrim starts the two helper threads before installing its Havok listener and their entry notifications can arrive after it is installed. The guard follows Skyrim’s singleton initializers
 
-- **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x360 bytes, `+0x0` in it
-- **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x358 bytes, `+0x0` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x360 bytes, `+0x0` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x358 bytes, `+0x0` in it
 
 ### The Elder Scrolls V: Skyrim Anniversary Edition
 
@@ -953,7 +953,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: the 1.7.86.0 preference initializer and both references to uVisualFidelity:Display verified structurally with w10 liveness and rewrite parity (2026-12-16): native Performance mode default. The game's own Performance mode couples the native frame interval to the appropriate resolution and quality settings.
 
-- **anchored stub** (`main` of builds without STUBS): native Performance mode default: uVisualFidelity:Display string references and default str wzr, [x8, #8] stores, on the reviewed builds `+0x6cc`, `+0x760` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): native Performance mode default: uVisualFidelity:Display string references and default str wzr, [x8, #8] stores, on the reviewed builds `+0x6cc`, `+0x760` in it
 
 ### The Great Ace Attorney Chronicles
 
@@ -961,7 +961,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 startup, frame limiter and Examine cursor matches: The Great Ace Attorney Chronicles 60 fps. Title startup sets the cap behind a one-refresh NVN window. The game cursor needs elapsed time to keep its original speed.
 
-- **function-matched** (`main` of builds without CUTS): The Great Ace Attorney Chronicles 60 fps: 2 functions, 3 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): The Great Ace Attorney Chronicles 60 fps: 2 functions, 3 cuts
 
 ### The Legend of Heroes: Trails from Zero
 
@@ -969,7 +969,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, runtime, blocked: only Trails from Zero 1.5.8 verified so far (1.0.2 predates this DXVK checker); moving to engine_patches.py requires checking another DXVK title, checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8; 1.5.8 structural match and rewrite parity verified offline: DXVK D3D11 feature-level predicates. DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; structural matching skips unsupported predicates without hardcoding main offsets
 
-- **anchored cut** (`main` of builds without CUTS): DXVK D3D11 feature-level predicates: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): DXVK D3D11 feature-level predicates: its image-anchored locator
 
 ### The Legend of Heroes: Trails into Reverie
 
@@ -977,7 +977,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: complete timing callback verified in v0 and 1.0.4: render and camera scheduler at 60 Hz with elapsed animation deltas. The game's own accumulator and time-scale code; NVN already presents at interval 1, and neither Final Fantasy XII main matches
 
-- **function-matched** (`main` of builds without CUTS): Reverie frame scheduler and elapsed step: 1 function, 5 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Reverie frame scheduler and elapsed step: 1 function, 5 cuts
 
 ### The Legend of Zelda: Breath of the Wild
 
@@ -1034,7 +1034,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
   - launcher capabilities: SCREEN_ASPECT
-- **anchored frame step** (`main` of builds without FRAME_STEP): VFR frame step: the unique 0x148-byte function with the reviewed fingerprint, its sites checked in each build's code; on the reviewed builds `+0x0`, `+0xb4` in it (interval_floor: `+0x50`, `+0x100`, `+0x104`, `+0x13c`, `+0x188`; interval_gpu: `+0x144`, `+0x19c`; setter: `+0x0`; ramp: `+0x5c`; fade: `+0x240`; layout: `+0xa4`; sound: `+0x38`; solver: `+0x48`; arrow: `+0xcc`; platform: `+0x264`; menu: `+0x98`; world_st: `+0x238`; world_mt: `+0x410`; body_free: `+0xb8c`; body_constr: `+0x74c`); launcher capabilities: FRAME_STEP_VARIABLE
+- **anchored frame step** (`fingerprint + find`, `main` of builds without FRAME_STEP): VFR frame step: the unique 0x148-byte function with the reviewed fingerprint, its sites checked in each build's code; on the reviewed builds `+0x0`, `+0xb4` in it (interval_floor: `+0x50`, `+0x100`, `+0x104`, `+0x13c`, `+0x188`; interval_gpu: `+0x144`, `+0x19c`; setter: `+0x0`; ramp: `+0x5c`; fade: `+0x240`; layout: `+0xa4`; sound: `+0x38`; solver: `+0x48`; arrow: `+0xcc`; platform: `+0x264`; menu: `+0x98`; world_st: `+0x238`; world_mt: `+0x410`; body_free: `+0xb8c`; body_constr: `+0x74c`); launcher capabilities: FRAME_STEP_VARIABLE
 
 ### The Legend of Zelda: Link's Awakening
 
@@ -1042,7 +1042,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, race, at goal, checked: 1.0.0 (main+0x10ccfa0) and 1.1.0 (main+0x10cd070) structural match and rewrite parity offline; completion task race and release vtable in 1.1.0: PhysX completion task release. A lifetime race in the game's own completion task (its release slot serves this one vtable)
 
-- **anchored cut** (`main` of builds without CUTS): PhysX completion task release: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): PhysX completion task release: its image-anchored locator
 
 ### The Legend of Zelda: Ocarina of Time
 
@@ -1056,10 +1056,10 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, rendering, at goal, checked: 1.0.0 and v131072 mains: structural locator matches uniquely (1.0.0 main+0x317be20 +0xcd4/+0xd38 [x20,#0xe54], 1.1.1 main+0x31d3200 +0xce4/+0xd48 [x20,#0xe5c], byte-identical on 1.1.1); 1.1.3 main+0x31a72a0 +0xcdc/+0xd40 [x20,#0xe5c] verified in PR #4018, structural match on 1.1.3 pending retest; stubs executed on ARM64 in test_ocarina_drs.py: render scale: the 3D views at a fraction of the game's own size (DM_RENDER_SCALE). The game's own view-size update (unique caller of the dynamic-resolution update), located structurally with its status ubfx, final scale store register/offset and forward s0-liveness verified so site shifts and field-offset changes survive updates
 - **`game`**, rendering, at goal, checked: v131072 and 1.1.3 mains: all 18 functions verified per fingerprint set with free-register scans and UIL archive parity (1.1.1 2026-11-23, 1.1.3 PR #4018 2026-12-12); executed on ARM64 in test_ocarina_screen_shape.py; physical iPad/iPhone retest pending: screen shape: taller render targets, cameras, Layout2 panes and a 16:9 movie viewport (DM_SCREEN_ASPECT). The game's own display setup, camera, pane and movie code; installed together as an optional verified fingerprint set inside the anchored frame-step rule so an unmatched update still keeps frame step, dynamic resolution and render scale. Indexed pane edits verify the authored name, class and dimensions they use
 
-- **anchored cut** (`main` of builds without CUTS): movie pictures a frame: up to 2, the constructor's value for an argument of 2 or more, whatever its caller passes (1): its image-anchored locator
-- **anchored cut** (`main` of builds without CUTS): movie update cap: 3 pictures a frame, the frame step's largest hold, in place of the limit (2), which also sizes the decoder pipeline: its image-anchored locator
-- **anchored cut** (`main` of builds without CUTS): movie frame: the pictures the player has taken (its +0xc), not 1 more for each frame drawn: its image-anchored locator
-- **anchored frame step** (`main` of builds without FRAME_STEP): frame ratio from the host's step: frame-ratio division, DRS call chain and optional screen-shape tables, its sites checked in each build's code; on the reviewed builds `+0xe4` in it (dynamic resolution: `+0x0`; render scale: `+0xce4`, `+0xd48`); `+0x108` in it (dynamic resolution: `+0x0`; render scale: `+0xcdc`, `+0xd40`); `+0x108` in it (dynamic resolution: `+0x0`; render scale: `+0xcd4`, `+0xd38`); launcher capabilities on matching builds: DYNAMIC_RESOLUTION, FRAME_STEP_120, SCREEN_ASPECT
+- **anchored cut** (`structural`, `main` of builds without CUTS): movie pictures a frame: up to 2, the constructor's value for an argument of 2 or more, whatever its caller passes (1): its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): movie update cap: 3 pictures a frame, the frame step's largest hold, in place of the limit (2), which also sizes the decoder pipeline: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): movie frame: the pictures the player has taken (its +0xc), not 1 more for each frame drawn: its image-anchored locator
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): frame ratio from the host's step: frame-ratio division, DRS call chain and optional screen-shape tables, its sites checked in each build's code; on the reviewed builds `+0xe4` in it (dynamic resolution: `+0x0`; render scale: `+0xce4`, `+0xd48`); `+0x108` in it (dynamic resolution: `+0x0`; render scale: `+0xcdc`, `+0xd40`); `+0x108` in it (dynamic resolution: `+0x0`; render scale: `+0xcd4`, `+0xd38`); launcher capabilities on matching builds: DYNAMIC_RESOLUTION, FRAME_STEP_120, SCREEN_ASPECT
 
 ### The Legend of Zelda: Tears of the Kingdom
 
@@ -1068,7 +1068,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, frame rate, at goal, checked: 1.4.3 main, including the unmodified third animation caller. ARM64 execution covers both timing decisions, actor time factors and the carried 44/53 FPS fade increments: fractional game, cloth and integer fade clocks. The timing object, four actor animation sites and four byte fades belong to this game. Matching the actor functions and direct callees plus the relocated time constants and shared FrameRateMgr slot allows code movement across updates. A changed clock layout retains the ordinary frame step.
 - **`game`**, frame rate, at goal, checked: 1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): fails closed cleanly with no state page; 1.4.2's nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests: 60 fps frame step and render scale. The game's own 1.4.x timing object, anchored on the one caller of nn::oe::TryPopNotificationMessage (which calls the frame step directly) and locating all six functions and their registers structurally with full code checks, so updates that move code or reallocate registers (such as 1.4.2's D-pad fade using x25/s9 vs 1.4.3's x24/s10) match without per-build addresses or whole-function fingerprints; no engine sibling shares the code (BotW, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread, Origami King: no exact match, 2026-11-09)
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `-0x232f5c`, `-0x93b74`, `-0x915d4`, `-0x4ed88`, `+0x24`, `+0x34`, `+0x4c`, `+0x6aee4`, `+0x33abc4`, `+0x33ac40`, `+0x683304` from the anchor (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); launcher capabilities on matching builds: FRAME_STEP_VARIABLE
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `-0x232f5c`, `-0x93b74`, `-0x915d4`, `-0x4ed88`, `+0x24`, `+0x34`, `+0x4c`, `+0x6aee4`, `+0x33abc4`, `+0x33ac40`, `+0x683304` from the anchor (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); launcher capabilities on matching builds: FRAME_STEP_VARIABLE
 
 ### Tomodachi Life: Living the Dream
 
@@ -1076,7 +1076,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: unique structural match and rewritten stub on 1.0.0 and 1.0.4 (1.0.2 shares the 1.0.0 controller); 1.0.2 island timing and 1.0.4 Mac opening timing at 60 fps: frame interval from the host step. The game's own interval controller feeds its update clock. The shared NVN pacing needs to pass its step to that controller.
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): frame interval from the host step: interval controller entry guard, 60 Hz apply block, and nvnWindowSetPresentInterval tail, its sites checked in each build's code; on the reviewed builds `+0x2c` in it
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): frame interval from the host step: interval controller entry guard, 60 Hz apply block, and nvnWindowSetPresentInterval tail, its sites checked in each build's code; on the reviewed builds `+0x2c` in it
 
 ### Trails in the Sky 1st Chapter
 
@@ -1084,7 +1084,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, address space, blocked: sharing the cut requires checking the resulting address layout on other SORA titles, checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02): SORA allocator reservation multiplier for the iPhone alias region. The import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier
 
-- **anchored cut** (`main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: the one function that calls `_ZN2nn2os21AllocateAddressRegionEPmm`
+- **anchored cut** (`structural`, `main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: the one function that calls `_ZN2nn2os21AllocateAddressRegionEPmm`
 
 ### Trails in the Sky 1st Chapter (Asia)
 
@@ -1092,7 +1092,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game` → `engine`**, address space, blocked: sharing the cut requires checking the resulting address layout on other SORA titles, checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02): SORA allocator reservation multiplier for the iPhone alias region. The import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier
 
-- **anchored cut** (`main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: the one function that calls `_ZN2nn2os21AllocateAddressRegionEPmm`
+- **anchored cut** (`structural`, `main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: the one function that calls `_ZN2nn2os21AllocateAddressRegionEPmm`
 
 ### Uncharted Waters IV with Power-Up Kit HD Version
 
@@ -1100,7 +1100,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: one complete function and its direct callees match in base 1.0.0 and update 1.0.2: 60 fps frame wait and game clock. The frame update advances this title’s game clock. The NVN present already uses interval 1.
 
-- **function-matched stub** (`main` of builds without STUBS): 60 fps frame wait and game clock: a function of 0x168 bytes, `+0x74`, `+0x7c`, `+0x98` in it
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): 60 fps frame wait and game clock: a function of 0x168 bytes, `+0x74`, `+0x7c`, `+0x98` in it
 
 ### Undertale
 
@@ -1108,7 +1108,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: one matching GEN8 reader and the same clock setter in 1.09 and 1.11: Undertale GameMaker startup rate. Undertale opts in to a faster simulation, which also advances frame-counted game logic faster. The function fingerprint avoids a build ID, and the 30 fps selection runs the original reader.
 
-- **function-matched** (`main` of builds without CUTS): Undertale GameMaker startup rate: 1 function, 1 cut
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Undertale GameMaker startup rate: 1 function, 1 cut
 
 ### Valkyria Chronicles 4
 
@@ -1116,7 +1116,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: Western 1.0.0 (main 3758602a…): structural match and full rewrite parity verified offline: Fenrir frame step through the game timing setters. The game's frame routine and timing setters must agree on the simulation step. Structural matching finds those routines and their code gives the data addresses
 
-- **anchored frame step** (`main` of builds without FRAME_STEP): Fenrir frame step through the game timing setters: Fenrir interval storage, timing setters, and main present loop, its sites checked in each build's code; on the reviewed builds `+0x158` in it
+- **anchored frame step** (`structural`, `main` of builds without FRAME_STEP): Fenrir frame step through the game timing setters: Fenrir interval storage, timing setters, and main present loop, its sites checked in each build's code; on the reviewed builds `+0x158` in it
 
 ### Wargroove
 
@@ -1133,7 +1133,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
 
-- **anchored stub** (`main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
 
 ### Xenoblade Chronicles 2: Torna - The Golden Country
 
@@ -1141,7 +1141,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
 
-- **anchored stub** (`main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
 
 ### Xenoblade Chronicles 3
 
@@ -1150,8 +1150,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, address space, at goal, checked: 1.0.0 (main+0xfa188c, main+0xf55000) and 2.2.0/2.2.1 (main+0x128e58c, main+0x1241860) structural match and rewrite parity offline: malloc region 60 GB → 4 GB and its first arena. Monolith's own allocator; structural matching locates both functions and emits alias-only cuts for iOS's 4.375 GB alias region
 - **`game`**, frame rate, at goal, checked: both event checks and the Monolith interval setter in 1.0.0 and 2.2.1: event completion follows the native frame interval. XC3's event player adds a fixed 1/30 s margin in two completion checks. Both must use the shorter nominal margin at the engine's one-vsync interval.
 
-- **anchored cut** (`main` of builds without CUTS): malloc region 60 GB → 4 GB and its first arena: its image-anchored locator
-- **function-matched stub** (`main` of builds without STUBS): event completion follows the native frame interval: a function of 0x1a8 bytes, `+0x34` in it; native frame targets require the complete correction
+- **anchored cut** (`structural`, `main` of builds without CUTS): malloc region 60 GB → 4 GB and its first arena: its image-anchored locator
+- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): event completion follows the native frame interval: a function of 0x1a8 bytes, `+0x34` in it; native frame targets require the complete correction
 
 ### Xenoblade Chronicles X: Definitive Edition
 
@@ -1160,8 +1160,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, address space, at goal, checked: structural locator verified against 1.0.0 main and 1.0.1 CUTS: malloc region 60 GB → 4 GB and its first arena. Monolith's allocator calls nn::os directly; its sizes span two functions matched atomically. The 512 MB first arena is sized for this game; an engine rule needs shared-layout proof and dynamic sizing
 - **`game`**, frame rate, at goal, checked: structural locator verified against 1.0.0 main (orbit gain, interval setter GOT, elapsed seconds getter, clamped task step): camera angular integration uses elapsed time. The game's orbit camera integrates configured angular speed once per update; multiply the loaded gain by its own 30 Hz elapsed-time ratio. Engine input is amplitude state and must not be scaled
 
-- **anchored cut** (`main` of builds without CUTS): Monolith malloc region and first arena: its image-anchored locator
-- **anchored stub** (`main` of builds without STUBS): camera angular integration uses elapsed time: clamped task step + elapsed getter + interval setter + orbit gain, on the reviewed builds `+0x1ec` in it
+- **anchored cut** (`structural`, `main` of builds without CUTS): Monolith malloc region and first arena: its image-anchored locator
+- **anchored stub** (`structural`, `main` of builds without STUBS): camera angular integration uses elapsed time: clamped task step + elapsed getter + interval setter + orbit gain, on the reviewed builds `+0x1ec` in it
 
 ### Yakuza Kiwami
 
@@ -1169,7 +1169,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.00 and 1.01 initializer, interval stack and callback traced: Yakuza Kiwami 60 fps gameplay default. The title owns the default. Its normal pacing and explicit scene requests reach the SDK and host through the same NVN call.
 
-- **function-matched** (`main` of builds without CUTS): Yakuza Kiwami 60 fps gameplay default: 1 function, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Yakuza Kiwami 60 fps gameplay default: 1 function, 2 cuts
 
 ### ŌKAMI HD
 
@@ -1177,7 +1177,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **`game`**, frame rate, at goal, checked: 1.0.0 startup and scene setup, limiter, animation and frame-counted timing consumers verified by disassembly: Ōkami HD native 60 Hz timing. Ōkami sets a game-owned clock and animation step behind its one-refresh NVN window. Both mode selectors must match to carry the default across updates.
 
-- **function-matched** (`main` of builds without CUTS): Ōkami HD native 60 Hz timing: 2 functions, 2 cuts
+- **function-matched** (`fingerprint`, `main` of builds without CUTS): Ōkami HD native 60 Hz timing: 2 functions, 2 cuts
 
 ## SDK cuts
 

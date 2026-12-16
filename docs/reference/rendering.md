@@ -2198,7 +2198,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### NVN2's DLSS on MetalFX
 
-- **Optional [MFXSwitch provider](../development.md#mfxswitch-temporal-upscaling).** The Mac host initializes the model-free runtime in `mtl_init_once`. On iOS the launcher initializes the bundled runtime before querying its catalog. `front_ios_boot` selects the saved model or system MetalFX before starting the renderer. Both platforms use the ordinary MetalFX scaler and encode path, including reactive masks. When an evaluation is skipped or uses bilinear fallback, only that network's active scaler resets its history on the next temporal evaluation.
+- **Optional [MFXSwitch provider](../development.md#mfxswitch-temporal-upscaling).** The Mac host initializes the model-free runtime in `mtl_init_once`. On iOS the launcher initializes the bundled runtime before querying its catalog. `front_ios_boot` selects the saved model or system MetalFX before starting the renderer. Both platforms use the ordinary MetalFX scaler and encode path, including reactive masks.
 
 - **Symptom:** a Switch 2 game calls `nvnCommandBufferEvaluateDlss` and its builder functions, which the host did not have.
 - **Cause:** NVN2 has DLSS as a part of the API, a neural network that runs on NVIDIA's GPU, with no counterpart on the Mac.

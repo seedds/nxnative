@@ -31463,19 +31463,6 @@ static void dlss_output_size(const p_dlss *c, id<MTLTexture> out, NSUInteger *ow
     }
     *ow_out = ow; *oh_out = oh;
 }
-static dlss_scaler *dlss_current(uint64_t net) {
-    for (int i = 0; net && i < DLSS_KEEP; i++)
-        if (g_dlss[i].net == net && g_dlss[i].cur) return &g_dlss[i];
-    return NULL;
-}
-
-// Motion vectors refer to the skipped evaluation. Force a fresh history on
-// resumption, even when the same scaler and input size are reused.
-static void dlss_gap(uint64_t net) {
-    dlss_scaler *current = dlss_current(net);
-    if (current) current->fresh = 1;
-}
-
 static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, id<MTLTexture> bias, NSUInteger iw, NSUInteger ih) {
     dlss_retire_drain();
     NSUInteger ow, oh; dlss_output_size(c, out, &ow, &oh);
@@ -31493,12 +31480,15 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     if (bias) { bw = MIN(bw, bias.width); bh = MIN(bh, bias.height); }
     NSUInteger key[11] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, bias ? bias.pixelFormat : 0, bw, bh, ow, oh, c->flags, (NSUInteger)native_out_mv};
     float s_lo = MIN((float)ow / (float)iw, (float)oh / (float)ih), s_hi = MAX((float)ow / (float)iw, (float)oh / (float)ih);   // this evaluation's scale
-    dlss_scaler *prev = dlss_current(c->net);
+    dlss_scaler *prev = NULL;
+    for (int i = 0; i < DLSS_KEEP; i++)
+        if (g_dlss[i].net == c->net && g_dlss[i].net && g_dlss[i].cur) { prev = &g_dlss[i]; break; }
     static float min_scale, max_scale;
     if (min_scale <= 0) min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev];
     if (max_scale <= 0) max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
     if ((min_scale > 0 && s_lo < min_scale) || (max_scale > 0 && s_hi > max_scale)) {
         // A descriptor beyond MetalFX's limit fails even when the textures can hold a supported size next frame.
+        if (prev) prev->fresh = 1;
         static int once;
         if (!once++) MLOG("[RED] DLSS: input %lux%lu → %lux%lu needs %.2f-%.2fx, outside MetalFX's %.2f-%.2fx range; scaling that frame bilinearly",
                           (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh, s_lo, s_hi, min_scale, max_scale);
@@ -31751,7 +31741,7 @@ static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
                    out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
-    if (!col || !out) { dlss_gap(c->net); static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
+    if (!col || !out) { static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
     ua_before_read(c->tex[DLSS_COLOR], col);
     if (dep) ua_before_read(c->tex[DLSS_DEPTH], dep);
     if (mot) ua_before_read(c->tex[DLSS_MOTION], mot);
@@ -31818,7 +31808,6 @@ static void dlss_eval(const p_dlss *c) {
         }
     }
     if (!e) {
-        dlss_gap(c->net);
         NSUInteger ow, oh; dlss_output_size(c, out, &ow, &oh);
         int full = !c->base[DLSS_OUTPUT][0] && !c->base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
         if (!full) ua_before_read(c->tex[DLSS_OUTPUT], out);

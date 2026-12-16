@@ -449,6 +449,14 @@
 - **Check:** `dm/gfx/tests/t_missing_keys.m` (the real `shader_load` and `prog_get` on an empty library: both red lines, once per key across runs and four threads, the routes, a half line, unset); `dm/tools/tests/test_nsp_mac_app.py` `test_missing_shader_outlives_the_logs` (the packed launcher over three starts, with a stand-in host), `test_keys_from_the_hosts_lists`, `test_prebuild_keeps_no_missing_keys`.
 - **Found on:** reported in [GitHub issue #1519](https://github.com/seedds/nxnative/issues/1519), from two `--seen-shaders` sessions that asked for 2,614 keys their partial library lacked. Shown with the packed launcher, the host's loader and synthetic tests; not run on a game.
 
+### Recording missing shader keys stalled replay
+
+- **Symptom:** in a partial Mac run, a burst of missing shaders near a long frame with nearly all the time in submission, very little submit CPU time and no new pipelines or libraries.
+- **Cause:** shader prefetch and replay can both report a missing key. `want_note` held the key table mutex while appending a line. Even a duplicate on the NVN replay thread waited for a background write to finish.
+- **Fix:** insert the key under the table mutex, then release it before appending. Only new keys take the separate file mutex, which also protects the repair of a torn last line. The initial read still precedes all insertions. A thread recording a new key still writes it synchronously.
+- **Check:** `dm/gfx/tests/t_missing_keys.m` holds the file mutex and verifies that replay can report a known key. It also checks concurrent inserts and recovery of a partial line.
+- **Found on:** [Plants vs. Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md#mac-testing), at the first Sundrop Hills spawn.
+
 ### The free-space check stops a build on a Mac that has the space
 
 - **Symptom:** the NSP script stops with `[RED] less than N GB free on the volume of <build folder>` before extraction (or `less than 5 GB free` before the IPA), while Finder and the Storage settings show far more available. The Mac app step can stop with `the app needs … GB on the volume of …`, and `pso_offline.py` with `GB free on the volume of …, metal-tt needs about …` or `GB free before merging`.

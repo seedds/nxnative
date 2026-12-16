@@ -1182,7 +1182,8 @@ static void defer_idle_commit(void) {
 // its 16 hex digits, with or without the route suffix (NvShader keys are "<key>_b"), as dmsh_build.py reads the list. The keys are held in a table, not a list searched per note: a missing
 // shader is noted for every program that asks for it, and a large game's file can hold tens of thousands (Pokopia's map has 131,426). The file is only appended to, each key in one write
 // with O_APPEND, so two hosts of one title cannot interleave a line; a line a stopped host or a full disk left half written is not read as a key and gets its newline before the next one
-typedef struct { const char *env; pthread_mutex_t mu; uint64_t *tab; size_t n, cap; int has0, loaded, torn, warned; } want_list;
+typedef struct { const char *env; pthread_mutex_t mu, append_mu; uint64_t *tab; size_t n, cap; int has0, loaded, torn, warned; } want_list;
+#define WANT_LIST(name) {name, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER}
 static int want_hex(const char *s, uint64_t *out) {   // s starts with 16 hex digits
     uint64_t v = 0;
     for (int i = 0; i < 16; i++) { char c = s[i]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
@@ -1211,7 +1212,12 @@ static void want_note(want_list *w, const char *key) {
         if (f) { while (fgets(line, sizeof line, f)) { size_t l = strcspn(line, "\r\n"); w->torn = !line[l]; if (l == 16 && line[l] && want_hex(line, &v)) want_add(w, v); } fclose(f); }   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a one-time load under the list's lock, which a note needs before it can tell a key is new
         w->loaded = 1;
     }
-    if (want_add(w, k)) {
+    // Prefetch and the draw can miss the same shader. Publish its key before writing so replay never waits for an append
+    // to find a known key. Only new keys serialize on the file, including the repair of a torn line.
+    int fresh = want_add(w, k);
+    pthread_mutex_unlock(&w->mu);
+    if (fresh) {
+        pthread_mutex_lock(&w->append_mu);
         char line[18]; int n = 0;
         if (w->torn) line[n++] = '\n';
         memcpy(line + n, key, 16); n += 16; line[n++] = '\n';
@@ -1223,16 +1229,16 @@ static void want_note(want_list *w, const char *key) {
             if (put > 0) w->torn = 1;
             if (!w->warned) { w->warned = 1; MLOG("[RED] cannot add shader key %.16s to %s: %s", key, path, put < 0 ? strerror(err) : "short write"); }
         }
+        pthread_mutex_unlock(&w->append_mu);
     }
-    pthread_mutex_unlock(&w->mu);
 }
-static want_list g_bf_want = {"DM_NVN_BF_WANT", PTHREAD_MUTEX_INITIALIZER};
+static want_list g_bf_want = WANT_LIST("DM_NVN_BF_WANT");
 void bf_want_note(const char *key) { want_note(&g_bf_want, key); }
 // The shaders the library lacked, kept for the next --seen-shaders build (scripts/build_ipa_from_nsp.py seen_lists). The same two red lines say so, but only in a log: the Mac launcher renames
 // the log at every start and keeps one earlier log, and the run command's tee starts its file again, so a key was gone after two more starts, one of them perhaps only opening the settings
 // window (GitHub issue #1519). Written when the shader is missed, so no later start has to search a log. Only <key> or <key>_b, what those lines name: the geometry routes' libraries
 // (<key>_bg<n>, _bgv, _bl<n>) and rt_library_b are not keys of the shader map. DM_NVN_MISSING_KEYS: the launcher and the partial run command set it, so an iPhone never writes one
-static want_list g_missing_want = {"DM_NVN_MISSING_KEYS", PTHREAD_MUTEX_INITIALIZER};
+static want_list g_missing_want = WANT_LIST("DM_NVN_MISSING_KEYS");
 static void shader_missing_note(const char *key) {
     size_t l = strlen(key);
     if (l == 16 || (l == 18 && !strcmp(key + 16, "_b"))) want_note(&g_missing_want, key);

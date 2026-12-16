@@ -2196,6 +2196,64 @@ int main(int argc, char **argv) { @autoreleasepool {
                    nvn_hm_get(&g_arch_ix, &kp1[0]) == (__bridge void *)g_prewarm_open[0] &&
                    nvn_hm_get(&g_arch_ix, &kp1[1]) == (__bridge void *)g_prewarm_open[0] &&
                    nvn_hm_get(&g_arch_ix, &kp2[1]) == (__bridge void *)g_prewarm_open[1]);
+            // 7. Unverified (state == 0) bundled prewarm archives must be probed once by arch_index_has (promoting compatible files to state == 1
+            // and marking incompatible files state == -1) even without g_arch_bundle_tag (#4007).
+            if (g_prewarm_open.count >= 2) {
+                id<MTL4Archive> pwa = g_prewarm_open[0];
+                ArchCompat *pwc = objc_getAssociatedObject(pwa, &g_arch_compat_tag);
+                EXPECT("prewarm-compat: attached at state 0", 1, pwc != nil && atomic_load(&pwc->state) == 0);
+                if (pwc) {
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)pwa);
+                    uint64_t a_pre = atomic_load(&g_arch_asks);
+                    EXPECT("prewarm-compat: first arch_index_has probes once and promotes to state 1", 1,
+                           arch_index_has(b0, 0, NULL, NULL) == 1 && atomic_load(&pwc->state) == 1 && atomic_load(&g_arch_asks) == a_pre + 1);
+                    EXPECT("prewarm-compat: second arch_index_has hits in O(1) with 0 asks", 1,
+                           arch_index_has(b0, 0, NULL, NULL) == 1 && atomic_load(&g_arch_asks) == a_pre + 1);
+                    // Simulate incompatible prewarm file (index names pwa for b1 which is not inside pwa): probe marks state == -1.
+                    nvn_hm_put(&g_arch_ix, &k1, (__bridge void *)pwa);
+                    atomic_store(&pwc->state, 0);
+                    uint64_t a_bad = atomic_load(&g_arch_asks);
+                    EXPECT("prewarm-compat: incompatible probe misses and marks state -1", 1,
+                           arch_index_has(b1, 0, NULL, NULL) == 0 && atomic_load(&pwc->state) == -1 && atomic_load(&g_arch_asks) == a_bad + 1);
+                    EXPECT("prewarm-compat: state -1 skips without further probes", 1,
+                           arch_index_has(b1, 0, NULL, NULL) == 0 && atomic_load(&g_arch_asks) == a_bad + 1);
+                    nvn_hm_del(&g_arch_ix, &k1);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+                }
+            }
+            // 8. Submit-thread non-blocking convertBinaryArchives guard (#4007): on the submit thread, an unwarmed archive (state == 1, opened == 0)
+            // serves via direct MTL4Archive while warming on a background queue; once warmed (opened == 1), submit-thread lookups use lookupArchives.
+            {
+                id<MTL4Archive> swa = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:f1] error:&err];
+                EXPECT("sub-warm: opened fresh archive", 1, swa != nil);
+                if (swa) {
+                    arch_compat_attach(swa, @"g-prewarm-01.mtl4a", 1, 1);
+                    ArchCompat *swc = objc_getAssociatedObject(swa, &g_arch_compat_tag);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)swa);
+                    pthread_t saved_sub = g_sub_thread; int saved_sub_set = atomic_load(&g_sub_thread_set);
+                    g_sub_thread = pthread_self(); atomic_store(&g_sub_thread_set, 1);
+                    int lc_sub0 = atomic_load(&gate->lookup_calls);
+                    id ps_sub0 = arch_lookup(b0, 0, NULL);
+                    EXPECT("sub-warm: unwarmed archive on submit thread avoids lookupArchives and serves directly", 1,
+                           ps_sub0 != nil && atomic_load(&gate->lookup_calls) == lc_sub0);
+                    arch_warm_drain();
+                    EXPECT("sub-warm: background warmup marks archive opened", 1, atomic_load(&swc->opened) == 1);
+                    id ps_sub1 = arch_lookup(b0, 0, NULL);
+                    EXPECT("sub-warm: warmed archive on submit thread uses lookupArchives", 1,
+                           ps_sub1 != nil && atomic_load(&gate->lookup_calls) == lc_sub0 + 1);
+                    // A file marked gone before arch_warm_one runs must not crash or set opened == 1.
+                    id<MTL4Archive> gwa = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:f2] error:&err];
+                    if (gwa) {
+                        arch_compat_attach(gwa, @"g-prewarm-02.mtl4a", 1, 1);
+                        ArchCompat *gwc = objc_getAssociatedObject(gwa, &g_arch_compat_tag);
+                        arch_path_gone(gwa); unlink(f2.fileSystemRepresentation);
+                        arch_warm_one(gwa, gwc);
+                        EXPECT("sub-warm: gone archive skipped safely by arch_warm_one", 0, atomic_load(&gwc->opened));
+                    }
+                    g_sub_thread = saved_sub; atomic_store(&g_sub_thread_set, saved_sub_set);
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+                }
+            }
             nvn_hm_del(&g_arch_ix, &kp1[0]); nvn_hm_del(&g_arch_ix, &kp1[1]); nvn_hm_del(&g_arch_ix, &kp2[1]);
             g_prewarm_open = saved_pwo; g_prewarm_files = saved_pwf;
         }

@@ -510,6 +510,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         warm_claim();
         EXPECT("cold compile-only: hydrates only the non-archiveable depth-only R row", 1, g_pso.n == 1 && g_warm_claim_rps == 1 && g_warm_claim_cps == 0);
         EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 3);
+        EXPECT("cold compile-only: writes warm_keys.bin cache", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
         // Same-session draws must hit the adopted archive with 0 recompiles and 0 draws-that-waited.
         uint64_t pb_built0 = g_pb_built, cps_built0 = g_cps_built, mtk_built0 = g_mtk_built;
         uint64_t pw_before = 0; for (int i = 0; i < 5; i++) pw_before += g_pw_n[i];
@@ -565,9 +566,12 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         EXPECT("warm compile-only: active", 1, atomic_load(&g_warm_compile_only));
         EXPECT("warm compile-only: 0 bases compiled", 0, atomic_load(&g_warm_compiled));
         EXPECT("warm compile-only: all 4 archiveable rows hit g_arch_ix", 4, atomic_load(&g_warm_arch_hits));
+        EXPECT("warm compile-only: warm_keys.bin skips loading archiveable shaders (only 1 depth-only vs loaded)", 1, g_warm_shaders == 1);
         EXPECT("warm compile-only: 0 MTL4Archive state instantiations", 0, atomic_load(&g_arch_asks));
         EXPECT("warm compile-only: 0 specializations", 0, g_pb_spec);
         EXPECT("warm compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
+        warm_claim();
+        EXPECT("warm compile-only: cached non-archiveable depth-only row still hydrates upfront", 1, g_pso.n == 1 && g_warm_claim_rps == 1);
         EXPECT("warm compile-only: triggers arch_sweep", 1, atomic_load(&g_sweep_warm));
         EXPECT("warm compile-only: DM_PSO_PREBUILD=0 sets full sweep without pair walk", 3, atomic_load(&g_sweep_pairs));
         EXPECT("warm compile-only: arch_sweep retired unused obsolete plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:obs]);
@@ -602,6 +606,16 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             EXPECT("compact compile-only: compute shader serves from newly adopted compacted archive with 0 compiles",
                    1, cs && dispatch_pso(cs) != nil && g_cps_built == cps_built0);
         }
+    } else if (!strcmp(mode, "--compile-only-miss")) {
+        // Delete all .mtl4a/.keys files while leaving warm_keys.bin intact: warm_keys_verify_hit must detect the
+        // missing archive entries, fall back to full warm_prepare, and recompile all 3 unique bases/compute/mesh (#4007).
+        for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil])
+            if ([n hasSuffix:@".mtl4a"] || [n hasSuffix:@".keys"])
+                [NSFileManager.defaultManager removeItemAtPath:[arch stringByAppendingPathComponent:n] error:nil];
+        EXPECT("miss compile-only: warm_keys.bin still present", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
+        warm_start();
+        EXPECT("miss compile-only: fell back to full scan and recompiled all 3", 3, atomic_load(&g_warm_compiled));
+        EXPECT("miss compile-only: 0 cached hits on missing archives", 0, atomic_load(&g_warm_arch_hits));
     } else if (!strcmp(mode, "--compile-only-busy")) {
         // Under fn_claim contention longer than g_fn_wait_ms, compile-only warm_prepare must defer and capture rather than
         // falling back to an uncaptured plain_rps build; when a direct non-deferred capture falls back (cap == 0), g_warm_compiled must not count it (#4007).
@@ -653,7 +667,7 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
     char arch_tmpl[] = "/tmp/t_pso_warm_arch.XXXXXX";
     if (!mkdtemp(arch_tmpl)) { EXPECT("compile-only archive dir", 1, 0); return; }
     NSString *arch = @(arch_tmpl);
-    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-compact"]) {
+    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-compact", @"--compile-only-miss"]) {
         NSTask *t = [NSTask new];
         t.executableURL = [NSURL fileURLWithPath:@(self_path)];
         t.arguments = @[mode, dir, arch];

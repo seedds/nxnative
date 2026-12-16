@@ -2126,21 +2126,184 @@ def unity_wait_before_renderer_release(ctx):
 
 
 # HAL Laboratory's Basil engine (Kirby and the Forgotten Land, Kirby's Dream
-# Buffet): Scn.Step.Modules.Initialize queues InitializeBaseSystem,
-# InitializeInfo and InitializeDecor in one parallel batch. InitializeInfo
-# dereferences managers that InitializeBaseSystem creates (_sfxManager,
-# GamePauseManager, etc.) without a barrier. Wrap Parallel.Manager.Add so that
-# adding Scn.Step.Modules.InitializeBaseSystem immediately drains the queue via
-# ExecuteAndWait before the caller queues Info and Decor (which still run in
-# parallel). Complete-function fingerprints locate Add, ExecuteAndWait and the
-# task runner that proves the instance/type-name layout.
-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
+# Buffet, Kirby's Return to Dream Land Deluxe): Scn.Step.Modules.Initialize
+# queues InitializeBaseSystem, InitializeInfo and InitializeDecor in one
+# parallel batch. InitializeInfo dereferences managers that InitializeBaseSystem
+# creates (_sfxManager, GamePauseManager, etc.) without a barrier. Wrap
+# Parallel.Manager.Add so that adding Scn.Step.Modules.InitializeBaseSystem
+# immediately drains the queue via ExecuteAndWait before the caller queues Info
+# and Decor (which still run in parallel).
+#
+# Structural anchor: locate Parallel.Manager.Add (hash 0x8d9bcd82) and
+# ExecuteAndWait (hash 0x0b8ea035) in Basil's native-method registration
+# function, derive args_offset (0x80 / 0x88 / ...) and prologues directly from
+# Add and ExecuteAndWait, follow Add's task vtable (+0x18) to the task runner,
+# and verify the runner's [instance - 8] -> [type + 8] class-name layout.
+_hal_basil_add_hash = 0x8d9bcd82
+_hal_basil_exec_hash = 0x0b8ea035
+
+
+def _hal_basil_hash_refs(module, hash_val):
+    """Return [(reg_fn, ins_addr, target_fn)] for movz/movk(hash_val) followed by adrp+add -> unwind function."""
+    lo16, hi16 = hash_val & 0xffff, (hash_val >> 16) & 0xffff
+    w_lo = 0x52800000 | (lo16 << 5)
+    w_hi = 0x72a00000 | (hi16 << 5)
+    words = module.text
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+    hits = []
+    for i in range(len(words) - 5):
+        if (words[i] & 0xffffffe0) != w_lo or (words[i + 1] & 0xffffffe0) != w_hi or (words[i] & 31) != (words[i + 1] & 31):
+            continue
+        pos = bisect.bisect_right(starts, i * 4) - 1
+        if pos < 0 or not (starts[pos] <= i * 4 < ends[pos]):
+            continue
+        reg_fn = starts[pos]
+        for j in range(i + 2, min(ends[pos] // 4 - 1, i + 6)):
+            tgt = adrp_add_target(module.image, j * 4)
+            if tgt is not None and tgt in module.functions:
+                hits.append((reg_fn, i * 4, tgt))
+                break
+    return hits
+
+
+def _hal_basil_parse_add(module, add_fn, relocs):
+    """Verify Parallel.Manager.Add and return (add_prologue, args_offset, task_runner)."""
+    end = module.functions[add_fn]
+    if not (0x40 <= end - add_fn <= 0x200):
+        raise MatchError(f'HAL Basil Add {add_fn:#x} has unexpected size {end - add_fn:#x}')
+    words = module.text
+    lo, hi = add_fn // 4, min(end // 4, add_fn // 4 + 24)
+    add_prologue = words[lo]
+    if (add_prologue & 0xff8003ff) != 0xd10003ff:  # sub sp, sp, #imm
+        raise MatchError(f'HAL Basil Add {add_fn:#x} prologue is not sub sp, sp, #imm')
+    # Track xA = [x0] -> xB = [xA, #args_offset] -> ldp [xB] + ldr [xB, #0x10].
+    ctx_reg = args_reg = args_offset = None
+    has_ldp = has_ldr10 = False
+    vtable_runners = []
+    for idx in range(lo + 1, hi):
+        w = words[idx]
+        if ctx_reg is None and (w & 0xffffffe0) == 0xf9400000:
+            ctx_reg = w & 31
+        elif ctx_reg is not None and args_reg is None and (w & 0xffc003e0) == (0xf9400000 | (ctx_reg << 5)):
+            off = ((w >> 10) & 0xfff) * 8
+            if 0 < off <= 0x7ff8:
+                args_reg, args_offset = w & 31, off
+        elif args_reg is not None:
+            if (w & 0xffff83e0) == (0xa9400000 | (args_reg << 5)):  # ldp xOwner, xInst, [xArgs]
+                has_ldp = True
+            elif (w & 0xffffffe0) == (0xf9400800 | (args_reg << 5)):  # ldr xMethod, [xArgs, #0x10]
+                has_ldr10 = True
+        if idx + 1 < hi:
+            vt = adrp_add_target(module.image, idx * 4)
+            if vt is not None:
+                runner = relocs.get(vt + 0x18)
+                if runner is not None and runner in module.functions:
+                    vtable_runners.append(runner)
+    if args_offset is None or not (has_ldp and has_ldr10):
+        raise MatchError(f'HAL Basil Add {add_fn:#x} missing expected VM argument-slot layout')
+    if len(set(vtable_runners)) != 1:
+        raise MatchError(f'HAL Basil Add {add_fn:#x}: expected 1 task-vtable runner, found {len(set(vtable_runners))}')
+    return add_prologue, args_offset, vtable_runners[0]
+
+
+def _hal_basil_parse_execute(module, exec_fn, expected_args_offset):
+    """Verify Parallel.Manager.ExecuteAndWait uses the same args_offset and return its first instruction."""
+    end = module.functions[exec_fn]
+    if not (0x40 <= end - exec_fn <= 0x200):
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} has unexpected size {end - exec_fn:#x}')
+    words = module.text
+    lo, hi = exec_fn // 4, min(end // 4, exec_fn // 4 + 16)
+    exec_prologue = words[lo]
+    if (exec_prologue & 0xffc003e0) != 0xa98003e0 and (exec_prologue & 0xff8003ff) != 0xd10003ff:
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} has unexpected prologue {exec_prologue:#x}')
+    ctx_reg = args_reg = None
+    has_queue_load = False
+    for idx in range(lo + 1, hi):
+        w = words[idx]
+        if ctx_reg is None and (w & 0xffffffe0) == 0xf9400000:
+            ctx_reg = w & 31
+        elif ctx_reg is not None and args_reg is None and (w & 0xffc003e0) == (0xf9400000 | (ctx_reg << 5)):
+            if ((w >> 10) & 0xfff) * 8 != expected_args_offset:
+                raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} args_offset mismatch')
+            args_reg = w & 31
+        elif args_reg is not None and (w & 0xffffffe0) == (0xf9400000 | (args_reg << 5)):  # ldr xMgr, [xArgs]
+            has_queue_load = True
+            break
+    if not has_queue_load:
+        raise MatchError(f'HAL Basil ExecuteAndWait {exec_fn:#x} missing VM queue argument load')
+    return exec_prologue
+
+
+def _hal_basil_verify_runner(module, runner_fn):
+    """Verify task runner reads [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] (class name)."""
+    end = module.functions[runner_fn]
+    words = module.text
+    lo, hi = runner_fn // 4, end // 4
+    self_reg = None
+    for idx in range(lo, min(hi, lo + 16)):
+        w = words[idx]
+        if (w & 0xffe0ffe0) == 0xaa0003e0 and ((w >> 16) & 31) == 0 and 19 <= (w & 31) <= 28:
+            self_reg = w & 31
+            break
+    if self_reg is None:
+        raise MatchError(f'HAL Basil task runner {runner_fn:#x} does not save task pointer x0')
+    for idx in range(lo, hi - 2):
+        w0, w1, w2 = words[idx], words[idx + 1], words[idx + 2]
+        # ldp xInst, xMethod, [xSelf, #0x10] OR ldr xInst, [xSelf, #0x10]
+        inst_reg = None
+        if (w0 & 0xffff83e0) == (0xa9410000 | (self_reg << 5)):
+            inst_reg = w0 & 31
+        elif (w0 & 0xffffffe0) == (0xf9400800 | (self_reg << 5)):
+            inst_reg = w0 & 31
+        if inst_reg is None or inst_reg == 31:
+            continue
+        if (w1 & 0xffffffe0) == (0xf85f8000 | (inst_reg << 5)):  # ldur xType, [xInst, #-8]
+            type_reg = w1 & 31
+            if type_reg != 31 and (w2 & 0xffffffe0) == (0xf9400400 | (type_reg << 5)):  # ldr xCls, [xType, #8]
+                return
+    raise MatchError(f'HAL Basil task runner {runner_fn:#x} missing [instance - 8] -> [type + 8] class-name load')
+
+
+def _locate_hal_basil_init(module):
+    """Locate HAL Basil's Parallel.Manager.Add, ExecuteAndWait, and task runner structurally."""
+    add_hits = _hal_basil_hash_refs(module, _hal_basil_add_hash)
+    if not add_hits:
+        raise MatchError('HAL Basil Parallel.Manager.Add hash (0x8d9bcd82) not found')
+    exec_hits = _hal_basil_hash_refs(module, _hal_basil_exec_hash)
+    if not exec_hits:
+        raise MatchError('HAL Basil Parallel.Manager.ExecuteAndWait hash (0x0b8ea035) not found')
+    pairs = []
+    for reg_a, _, add_fn in add_hits:
+        for reg_e, _, exec_fn in exec_hits:
+            if reg_a == reg_e and add_fn != exec_fn:
+                pairs.append((add_fn, exec_fn))
+    pairs = sorted(set(pairs))
+    if len(pairs) != 1:
+        raise MatchError(f'expected 1 HAL Basil Add/ExecuteAndWait pair, found {len(pairs)}')
+    add_fn, exec_fn = pairs[0]
+    relocs = got_values(module.image)
+    add_prologue, args_offset, runner_fn = _hal_basil_parse_add(module, add_fn, relocs)
+    exec_prologue = _hal_basil_parse_execute(module, exec_fn, args_offset)
+    _hal_basil_verify_runner(module, runner_fn)
+    return (
+        add_fn,
+        {
+            'args_offset': args_offset,
+            'add_prologue': struct.pack('<I', add_prologue).hex(),
+            'execute_prologue': struct.pack('<I', exec_prologue).hex(),
+        },
+        {'execute and wait': exec_fn, 'task runner': runner_fn},
+    )
+
+
+def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue='ff0302d1'):
     """Complete BaseSystem before the caller queues dependent Info setup."""
     execute = ctx.others.get('execute and wait')
     if execute is None or ctx.others.get('task runner') is None:
         return  # The matcher already reported the missing companion; install nothing.
     add = ctx.base
-    ctx.site(add, 'ff0302d1')       # sub sp,sp,#0x80
+    ctx.site(add, add_prologue)
     ctx.site(execute, execute_prologue)
     start, words, labels = ctx.here(), [], {}
 
@@ -2177,7 +2340,7 @@ def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
     label('return')
     words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
     label('original')
-    words.append(0xd10203ff)  # original sub sp,sp,#0x80
+    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))  # original sub sp,sp,#imm
     words.append(lambda pc: nso_asm.B(pc, add + 4))
     for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
         label(name)
@@ -2186,6 +2349,11 @@ def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue):
     for word in words:
         ctx.emit(word(ctx.here()) if callable(word) else word)
     ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+
+
+def hal_basil_initialize_base_system(ctx):
+    f = getattr(ctx, 'found', None) or {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'}
+    _hal_basil_initialize_base_system(ctx, f['args_offset'], f['execute_prologue'], f.get('add_prologue', 'ff0302d1'))
 
 
 def hal_basil_initialize_base_system_80(ctx):
@@ -2566,21 +2734,14 @@ MATCH_STUBS = {'main': [
      'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
      'stub': ktgl_batch_inflate_tasks},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 224,
-     'fingerprints': ['aaf9960da3bd195612fbdff97c220b53274c9d02fbd997e51b686f27a5c5ce45'],
-     'stub': hal_basil_initialize_base_system_80,
-     'others': {
-         'execute and wait': {'size': 200, 'fingerprints': ['e8b8e3105dea93c52f04056b5225bff69087ab699767cb6b1e52a20572356408']},
-         'task runner': {'size': 312, 'fingerprints': ['73e310e7c4768c5fe396cd324cd76a1a3adf54804c9249b16e4a142b7958985a']},
-     }},
-    {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'size': 248,
-     'fingerprints': ['0904214804ff466cc9a0d9911656bb8888f89d08a9b5819b4709f696b8bdceca'],
-     'stub': hal_basil_initialize_base_system_88,
-     'others': {
-         'execute and wait': {'size': 208, 'fingerprints': ['436e2422d30d906519630af2c9f3da3e7019c30f23d692d5246b39d5f6217494']},
-         'task runner': {'size': 672, 'fingerprints': ['6d177ae833a2260661809aeee11c69454659857235deed9000bfc44a9ec33913']},
-     }},
+     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
+     'locate': _locate_hal_basil_init,
+     'stub': hal_basil_initialize_base_system,
+     'others': ['execute and wait', 'task runner'],
+     'reviewed': [
+         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'},  # Kirby and the Forgotten Land
+         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9'},  # Kirby's Dream Buffet / RTDLD
+     ]},
     {'name': 'Unity renderer cleanup after culling',
      'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',
      'locate': _locate_unity_renderer_cleanup,

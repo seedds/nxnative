@@ -191,5 +191,151 @@ class Emission(unittest.TestCase):
                 self._check_variant(stub, args_offset, execute_prologue)
 
 
+class Locator(unittest.TestCase):
+    def test_structural_locator_and_fail_closed_checks(self):
+        import nso_asm
+        from nso_match import MatchError
+
+        reg_fn, reg_fn2, add_fn, exec_fn, runner_fn = 0x200, 0x300, 0x400, 0x500, 0x600
+        vt_va, dyn_va, rela_va = 0x2200, 0x1100, 0x1200
+
+        def mov_const32(reg, val):
+            return [0x52800000 | ((val & 0xffff) << 5) | reg, 0x72a00000 | (((val >> 16) & 0xffff) << 5) | reg]
+
+        def ldr_x(rt, rn, off=0):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def adrp_add(reg, pc, va):
+            return [nso_asm.ADRP(reg, pc, va), nso_asm.ADDI(reg, reg, va & 0xfff)]
+
+        def build(
+            *,
+            args_offset=0x80,
+            exec_args_offset=None,
+            add_frame=0x80,
+            exec_prologue=0xa9bd57f6,
+            hash_reg=22,
+            fn_reg=23,
+            ctx_reg=8,
+            args_reg=8,
+            use_ldr_in_runner=False,
+            drop_add_hash=False,
+            drop_exec_hash=False,
+            split_reg_fns=False,
+            drop_ldr10=False,
+            drop_vt_reloc=False,
+            bad_runner_layout=False,
+        ):
+            if exec_args_offset is None:
+                exec_args_offset = args_offset
+            r1_words = []
+            if not drop_add_hash:
+                r1_words.extend(mov_const32(hash_reg, engine_patches._hal_basil_add_hash))
+                r1_words.extend(adrp_add(fn_reg, reg_fn + len(r1_words) * 4, add_fn))
+            if not drop_exec_hash and not split_reg_fns:
+                r1_words.extend(mov_const32(hash_reg, engine_patches._hal_basil_exec_hash))
+                r1_words.extend(adrp_add(fn_reg, reg_fn + len(r1_words) * 4, exec_fn))
+            r1_words.append(0xd65f03c0)
+
+            r2_words = [0xd65f03c0]
+            if split_reg_fns and not drop_exec_hash:
+                r2_words = mov_const32(hash_reg, engine_patches._hal_basil_exec_hash)
+                r2_words.extend(adrp_add(fn_reg, reg_fn2 + len(r2_words) * 4, exec_fn))
+                r2_words.append(0xd65f03c0)
+
+            # Add: sub sp, sp, #add_frame; ldr xCtx, [x0]; adrp+add x11, vt_va; ldr xArgs, [xCtx, #args_offset]; ldp x19, x9, [xArgs]; ldr x10, [xArgs, #0x10]
+            add_pro = 0xd10003ff | (add_frame << 10)
+            a_words = [add_pro, ldr_x(ctx_reg, 0, 0)]
+            a_words.extend(adrp_add(11, add_fn + len(a_words) * 4, vt_va))
+            a_words.extend([
+                ldr_x(args_reg, ctx_reg, args_offset),
+                0xa9402413 | (args_reg << 5),  # ldp x19, x9, [xArgs]
+                0xd503201f if drop_ldr10 else ldr_x(10, args_reg, 0x10),
+            ])
+            a_words += [0xd503201f] * (16 - len(a_words))
+            a_words[-1] = 0xd65f03c0
+
+            # ExecuteAndWait: exec_prologue; ldr xCtx, [x0]; ldr xArgs, [xCtx, #exec_args_offset]; ldr x19, [xArgs]
+            e_words = [exec_prologue, ldr_x(ctx_reg, 0, 0), ldr_x(args_reg, ctx_reg, exec_args_offset), ldr_x(19, args_reg, 0)]
+            e_words += [0xd503201f] * (16 - len(e_words))
+            e_words[-1] = 0xd65f03c0
+
+            # task runner: mov x19, x0; ldp/ldr x8, [x19, #0x10]; ldur x8, [x8, #-8]; ldr x1, [x8, #8]; ret
+            load_inst = ldr_x(8, 19, 0x10) if use_ldr_in_runner else (0xa9410a68)  # ldp x8, x2, [x19, #0x10]
+            ru_words = [
+                0xaa0003f3,  # mov x19, x0
+                load_inst,
+                0xd503201f if bad_runner_layout else 0xf85f8108,  # ldur x8, [x8, #-8]
+                0xf9400501,  # ldr x1, [x8, #8]
+                0xd65f03c0,
+            ]
+
+            funcs = {
+                reg_fn: reg_fn + len(r1_words) * 4,
+                reg_fn2: reg_fn2 + len(r2_words) * 4,
+                add_fn: add_fn + len(a_words) * 4,
+                exec_fn: exec_fn + len(e_words) * 4,
+                runner_fn: runner_fn + len(ru_words) * 4,
+            }
+            img = bytearray(0x4000)
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            struct.pack_into('<i', img, 0x24, dyn_va - 0x20)
+            for start, words in ((reg_fn, r1_words), (reg_fn2, r2_words), (add_fn, a_words), (exec_fn, e_words), (runner_fn, ru_words)):
+                struct.pack_into('<' + 'I' * len(words), img, start, *words)
+            relas = [] if drop_vt_reloc else [(vt_va + 0x18, runner_fn)]
+            if relas:
+                struct.pack_into('<qQqQqQ', img, dyn_va, 7, rela_va, 8, len(relas) * 24, 0, 0)
+                for idx, (slot, val) in enumerate(relas):
+                    struct.pack_into('<QQq', img, rela_va + idx * 24, slot, 1027, val)
+            else:
+                struct.pack_into('<qQ', img, dyn_va, 0, 0)
+            text_words = memoryview(bytes(img[:0x1000])).cast('I')
+            return SimpleNamespace(image=bytes(img), text_end=0x1000, functions=funcs, text=text_words)
+
+        # Positive 1: Forgotten Land layout (args_offset=0x80, ldp in runner).
+        add1, f1, oth1 = engine_patches._locate_hal_basil_init(build())
+        self.assertEqual(add1, add_fn)
+        self.assertEqual(f1, {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'})
+        self.assertEqual(oth1, {'execute and wait': exec_fn, 'task runner': runner_fn})
+
+        # Positive 2: Shifted args_offset=0x90, custom add_frame=0x90, reallocated regs, ldr in runner.
+        add2, f2, oth2 = engine_patches._locate_hal_basil_init(build(
+            args_offset=0x90, add_frame=0x90, exec_prologue=0xa9bd7bfd,
+            hash_reg=24, fn_reg=25, ctx_reg=9, args_reg=10, use_ldr_in_runner=True,
+        ))
+        self.assertEqual(add2, add_fn)
+        self.assertEqual(f2, {'args_offset': 0x90, 'add_prologue': 'ff4302d1', 'execute_prologue': 'fd7bbda9'})
+        self.assertEqual(oth2, {'execute and wait': exec_fn, 'task runner': runner_fn})
+        # Verify stub emits the dynamic args_offset (0x90) and add_prologue (0xd10243ff).
+        emitted, sites = [], []
+        ctx = SimpleNamespace(
+            base=add2, others=oth2, found=f2,
+            here=lambda: CODE + 4 * len(emitted),
+            emit=emitted.append,
+            site=lambda a, o: sites.append((a, o)),
+            put=lambda a, w, r: None,
+        )
+        engine_patches.hal_basil_initialize_base_system(ctx)
+        self.assertEqual(sites, [(add2, 'ff4302d1'), (exec_fn, 'fd7bbda9')])
+        self.assertIn(0xf9400108 | ((0x90 // 8) << 10), emitted)
+        self.assertIn(0xd10243ff, emitted)
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('drop_add_hash', build(drop_add_hash=True)),
+            ('drop_exec_hash', build(drop_exec_hash=True)),
+            ('split_reg_fns', build(split_reg_fns=True)),
+            ('args_offset_mismatch', build(exec_args_offset=0x88)),
+            ('drop_ldr10', build(drop_ldr10=True)),
+            ('drop_vt_reloc', build(drop_vt_reloc=True)),
+            ('bad_runner_layout', build(bad_runner_layout=True)),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    engine_patches._locate_hal_basil_init(bad_mod)
+
+
 if __name__ == '__main__':
     unittest.main()

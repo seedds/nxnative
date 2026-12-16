@@ -2201,6 +2201,29 @@ class Registry(unittest.TestCase):
             self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def test_atelier_boot_banner_wait(self):
+        import engine_patches
+        from nso_asm import NOP
+        from nso_match import resolve
+
+        rule, = [r for r in engine_patches.MATCH_CUTS['main'] if r.get('locate') is engine_patches._locate_boot_sysload_hold]
+
+        def cuts(fns):
+            return resolve(self._make_fde_image(fns), 0x2000, [rule], lambda _: None, red=False)
+
+        # Synthetic scene: x20 owns the timer, dialog and state. w9 holds the loaded flag.
+        scene = [0x710f9c1f, 0x54000181, 0xbd403680, 0x1e2e1001, 0x1e212000, 0x540000a5,
+                 0x90000009, 0xf9400129, 0x39400129, 0x35000089, 0xf9402280, 0x5280006a, 0xb900328a, 0xd65f03c0]
+        cut, = cuts({0x200: scene})
+        self.assertEqual(cut[:3], (0x224, '89000035', '1f2003d5'))
+        self.assertEqual(cuts({0x200: scene, 0x300: scene}), [])
+        self.assertEqual(cuts({0x200: scene[:12], 0x230: scene[12:]}), [])
+        for i, word in ((3, NOP), (9, 0x35000088), (10, 0xf9402260), (12, 0xb900328b)):
+            with self.subTest(index=i):
+                changed = scene.copy()
+                changed[i] = word
+                self.assertEqual(cuts({0x200: changed}), [])
+
     def test_unity_2018_threaded_stream_buffer_locator(self):
         import engine_patches
         from nso_asm import NOP

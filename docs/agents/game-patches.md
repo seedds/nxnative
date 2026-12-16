@@ -67,7 +67,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 |---|---|---|---|---|---|---|---|
 | [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
-| [Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX](#atelier-lydie--suelle-the-alchemists-and-the-mysterious-paintings-dx) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
@@ -295,14 +294,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
   </details>
 
-
-### Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX
-
-[Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX](../../dm/games/01001A5014220000/README.md), `01001A5014220000`, [patches.py](../../dm/games/01001A5014220000/patches.py).
-
-- **`game`**, race, at goal, checked: disassembled boot scene state 2 (main+0x1327b0..0x132ec0), status getter 0xd6560, dialog 0x2f880, and SaveLoadNX_ExecuteSystemLoad 0x40b00 on 1.0.3 (v196608); structural match verified on both 1.0.3 (main+0x1329b0) and base 1.0.0 (main+0x132620), with 5/5 clean boots on Mac: Atelier Lydie & Suelle DX boot system-load banner deadlock. Game-specific race in the boot scene: when SaveLoadNX_ExecuteSystemLoad finishes in under one frame on fast storage, the loading banner never opens, its 1.0 s hold timer stays 0.0, and state 2 deadlocks
-
-- **anchored cut** (`structural`, `main` of builds without CUTS): Atelier Lydie & Suelle DX boot system-load banner deadlock: its image-anchored locator
 
 ### Atelier Yumia: The Alchemist of Memories & the Envisioned Land
 
@@ -1146,6 +1137,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 
 | Patch | Locator | FDE | Mechanism | Functions | Variants | Effects |
 |---|---|---|---|---:|---:|---|
+| Atelier Lydie & Suelle boot system-load banner deadlock | `structural` | yes | inline cut | 1 | 1 | `fde` |
 | Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | `structural` | yes | inline cut | 1 | 1 | `fde` |
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `structural` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `structural` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |

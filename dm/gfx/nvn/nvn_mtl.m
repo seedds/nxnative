@@ -19598,7 +19598,38 @@ static void warm_task(WarmTask *t) {
         }
     }
 }
+// The prepare step's screen is up when warm_prepare returns (0: it never showed, or there is no prepare step). warm_finish takes it down, after the archive's write when a
+// compile-only prepare has one: the compiled pipelines are not kept in memory, so the first frame waits for their files (arch_save_shown)
+static int g_prepare_shown;
+// A compile-only prepare's pipelines go to the archive before the first frame (arch_flush_wait), and the files are opened from it. On a first start that write is long (Animal
+// Crossing: New Horizons on a Mac, 3,731 pipelines in two files of 368 MB, 24 s), so the prepare step's screen stays up for it as "Saving shaders", counting the pipelines written:
+// taken down when the compiles ended, it left the window black for those seconds. With no screen up yet it shows by the prepare step's own rule, once the write has run 0.5 s
+void front_progress(const char *title, long done, long total);   // the front ends' (front.h); the weak default is below
+static void arch_save_shown(int shown) {
+    uint64_t t0 = bp_now();
+    __block long total = atomic_load(&g_arch_new);   // captured and not written yet; a capture still being harvested raises it, the timer's queue alone reads and writes it from here on
+    __block int up = shown;
+    if (up && total > 0) front_progress("Saving shaders", 0, total);
+    dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-save-progress", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(tick, ^{
+        long left = atomic_load(&g_arch_new);
+        if (left > total) total = left;
+        if (!up && left > 0 && bp_now() - t0 >= 500000000ull) { up = 1; MLOG("pipeline archive: %ld of %ld pipelines still to write after %.1f s, the progress screen shows", left, total, (bp_now() - t0) / 1e9); }
+        if (up && total > 0) front_progress("Saving shaders", total - left, total);
+    });
+    dispatch_resume(tick);
+    arch_flush_wait();
+    if (g_arch_q) dispatch_sync(g_arch_q, ^{});
+    dispatch_source_cancel(tick);
+    dispatch_sync(q, ^{});   // the last tick has returned: total and up are final
+    if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
+    if (total > 0) MLOG("pipeline archive: %ld pipelines of the prepare step written and opened in %.2f s before the first frame, progress screen %s", total, (bp_now() - t0) / 1e9, up ? "shown" : "not shown");
+    if (up) front_progress(NULL, total, total);
+}
 static void warm_finish(void) {
+    int shown = g_prepare_shown; g_prepare_shown = 0;
     int partial = atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop);
     int compile_only = atomic_load(&g_warm_compile_only);
     if ((g_warm_rps + g_warm_cps + g_warm_mps) && !partial) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
@@ -19626,10 +19657,8 @@ static void warm_finish(void) {
     if (compile_only && !atomic_load(&g_warm_bg)) {
         // Flush any newly compiled or compacted periods synchronously and adopt the new archive files before frame 1
         // so draws in this same session find them in g_arch_ix without recompiling.
-        arch_flush_wait();
-        if (g_arch_q) dispatch_sync(g_arch_q, ^{});
-        if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
-    } else arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
+        arch_save_shown(shown);
+    } else { if (shown) front_progress(NULL, 0, 0); arch_flush(); }   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
 }
 // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
@@ -19698,7 +19727,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     atomic_store(&g_warm_defer_on, 0);
     warm_later_reset();
     arch_batch_end();
-    if (shown) front_progress(NULL, lines, lines);
+    g_prepare_shown = shown;   // warm_finish takes the screen down, after the archive's write when there is one
     char again[64] = "";   // only a compacting start captures bases again
     if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them captured again for the compaction)", (int)g_compact_bases);
     long done = atomic_load(&g_warm_done);
@@ -20436,7 +20465,7 @@ static void warm_start(void) {
             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         if (lines) warm_prepare(tasks, lines);
         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
-        if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
+        if (atomic_load(&g_warm_stop)) { if (g_prepare_shown) front_progress(NULL, 0, 0); g_prepare_shown = 0; return; }   // the process is ending: what is left is built at the next start
         warm_finish();
         @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
         return;

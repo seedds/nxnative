@@ -885,6 +885,17 @@ int main(void) {
     P(nvnQueueBuilderSetDevice)(&qb, &dev); P(nvnQueueBuilderSetDefaults)(&qb);
     size_t qsz = P(nvnQueueBuilderGetQueueMemorySize)(&qb);
     EXPECT("queue memory = 64K+256K+16K rounded to 4K", 65536 + 262144 + 16384, qsz);
+    NVNboolean (*get_flush)(const NVNqueueBuilder *, int *) = (void *)proc("nvnQueueBuilderGetCommandFlushThreshold");
+    int threshold = -1;
+    EXPECT("flush threshold initially unset", 0, get_flush(&qb, &threshold));
+    EXPECT("unset threshold writes zero", 0, threshold);
+    P(nvnQueueBuilderSetCommandFlushThreshold)(&qb, 32768);
+    EXPECT("explicit flush threshold", 1, get_flush(&qb, &threshold));
+    EXPECT("flush threshold value", 32768, threshold);
+    EXPECT("threshold does not allocate memory", qsz, P(nvnQueueBuilderGetQueueMemorySize)(&qb));
+    P(nvnQueueBuilderSetDefaults)(&qb);
+    EXPECT("defaults clear threshold flag", 0, get_flush(&qb, &threshold));
+    EXPECT("defaults clear threshold value", 0, threshold);
     uint32_t (*get_mem_size)(const NVNqueueBuilder *) = (void *)proc("nvnQueueBuilderGetMemorySize");
     EXPECT("no queue memory supplied", 0, get_mem_size(&qb));
     P(nvnQueueBuilderSetQueueMemory)(&qb, qmem, sizeof qmem);

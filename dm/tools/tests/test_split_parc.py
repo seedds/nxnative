@@ -42,6 +42,9 @@ class Parc(unittest.TestCase):
         image = b'prefix' + compressed_shader() + b'suffix'
         self.assertEqual(dict(embedded_shaders(image)), {6: DECODED})
         self.assertIsInstance(next(embedded_shaders(image))[1], bytes)
+        for magic in (b'GSVS5', b'GSPS5', b'GSCS5', b'GSFX5'):
+            self.assertEqual(dict(embedded_shaders(image.replace(b'GSVS4', magic))), {6: magic + DECODED[5:]})
+        self.assertEqual(list(embedded_shaders(image.replace(b'GSVS4', b'GSVS6'))), [])
 
     def test_rejects_invalid_sizes_and_distance(self):
         data = archive('>')
@@ -54,7 +57,6 @@ class Parc(unittest.TestCase):
 
     def test_effect_keeps_its_graphics_and_geometry_pairs(self):
         effect = bytearray(0x50)
-        effect[:5] = b'GSFX4'
         keys = {}
         for index, (stage, sph) in enumerate((('vs', 0x461), ('ps', 0x1462), ('gs', 0x1061))):
             binary = bytearray(output(0x880, 0x880))
@@ -67,5 +69,7 @@ class Parc(unittest.TestCase):
             struct.pack_into('<II', effect, 0x30 + 8 * index, len(effect), len(binary))
             effect.extend(binary)
         struct.pack_into('<I', effect, 0x0c, len(effect))
-        self.assertEqual(ss.var_pairs(ss.parc_shaders(effect, 'test')),
-                         {(keys['vs'], keys['ps']), (keys['vs'], keys['gs'], 'geo')})
+        for magic in (b'GSFX4', b'GSFX5'):
+            effect[:5] = magic
+            self.assertEqual(ss.var_pairs(ss.parc_shaders(effect, 'test')),
+                             {(keys['vs'], keys['ps']), (keys['vs'], keys['gs'], 'geo')})

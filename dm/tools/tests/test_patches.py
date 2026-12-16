@@ -2438,6 +2438,95 @@ class Registry(unittest.TestCase):
         self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=[0xd503201f, 0xd503201f, 0x94000001])}), 0x2000, [rule], lambda _: None, red=False), [])
         self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=exit_words[:2] + [0xd503201f])}), 0x2000, [rule], lambda _: None, red=False), [])
 
+    def test_legends_za_60fps_locator(self):
+        from nso_asm import ADRP, B, BL, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100F43008C44000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, fn_at=0x400, pad=0, mode_reg=20, base_reg=9, step_reg=22,
+                     thresh_reg=9, mode_off=0x20, setter_off=0x140,
+                     drop_threshold=False, wrong_flag_off=False, add_one_arg=False,
+                     bad_getter=False, bad_setter=False, drop_overflow=False,
+                     branch_mid=False, duplicate=False):
+            getter_at, setter_at = 0x100, 0x140
+            getter = [ADRP(0, getter_at, 0x2000), 0x91004000, 0xd65f03c0]
+            if bad_getter:
+                getter = [NOP, NOP, 0xd65f03c0]
+            setter = [0xb9000001 | ((setter_off // 4) << 10), 0xd65f03c0]
+            if bad_setter:
+                setter = [0xb9000000, 0xd65f03c0]  # stores w0 instead of w1
+
+            def build_fn(start):
+                ws = [NOP] * pad
+                for idx, (lo, hi) in enumerate(m._frame_thresholds):
+                    if drop_threshold and idx == 3:
+                        ws.extend([NOP, NOP])
+                    else:
+                        ws.extend([lo | thresh_reg, hi | thresh_reg])
+                site_i = len(ws)
+                if branch_mid:
+                    ws.insert(0, B(start, start + (site_i + 3) * 4))
+                    site_i += 1
+                flag_off = mode_off + (2 if wrong_flag_off else 1)
+                ws.append(0x39c00000 | (mode_off << 10) | (base_reg << 5) | mode_reg)   # ldrsb wM, [xB, #mode_off]
+                ws.append(0x39400000 | (flag_off << 10) | (base_reg << 5) | base_reg)   # ldrb wB, [xB, #flag_off]
+                ws.append(0x7100001f | (base_reg << 5))                                 # cmp wB, #0
+                ws.append(0x1a880000 | (mode_reg << 5) | step_reg)                      # csel wS, wM, w8, eq
+                ws.append(BL(start + len(ws) * 4, getter_at))                           # bl get_singleton
+                ws.append(0xf9400000)                                                   # ldr x0, [x0]
+                if add_one_arg:
+                    ws.append(0x11000401 | (mode_reg << 5))                             # add w1, wM, #1 (Scarlet style)
+                else:
+                    ws.append(0x2a0003e1 | (mode_reg << 16))                            # mov w1, wM
+                ws.append(BL(start + len(ws) * 4, setter_at))                           # bl set_present_interval
+                ws.append(0x6b00001f | (mode_reg << 16) | (step_reg << 5))              # cmp wS, wM
+                ws.append(0x1a80c000 | (mode_reg << 16) | (step_reg << 5) | mode_reg)   # csel wM, wS, wM, gt
+                if not drop_overflow:
+                    ws.extend([0xd2aa8008, 0xf2dbc868, 0xf2e83268, 0x52800080 | mode_reg])
+                ws.append(0xd65f03c0)
+                return ws, site_i * 4
+
+            fn_ws, site_off = build_fn(fn_at)
+            fns = {getter_at: getter, setter_at: setter, fn_at: fn_ws}
+            if duplicate:
+                fns[fn_at + 0x400], _ = build_fn(fn_at + 0x400)
+            return self._make_fde_image(fns), fn_at + site_off
+
+        # Positive 1: canonical Z-A registers and offsets
+        img, cut_at = make_img()
+        cuts = resolve(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(cut_at, '3481c039', 'f4031f2a')])
+
+        # Positive 2: shifted offsets, reallocated registers (w23, x10, w24, +0x28/+0x29, setter +0x160)
+        img2, cut_at2 = make_img(
+            fn_at=0x600, pad=5, mode_reg=23, base_reg=10, step_reg=24,
+            thresh_reg=11, mode_off=0x28, setter_off=0x160,
+        )
+        cuts2 = resolve(img2, 0x2000, [rule], lambda _: None)
+        want_old = (0x39c00000 | (0x28 << 10) | (10 << 5) | 23).to_bytes(4, 'little').hex()
+        want_new = (0x2a1f03e0 | 23).to_bytes(4, 'little').hex()
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts2], [(cut_at2, want_old, want_new)])
+
+        # Fail-closed negatives
+        for label, bad_img in (
+            ('drop_threshold', make_img(drop_threshold=True)[0]),
+            ('wrong_flag_off', make_img(wrong_flag_off=True)[0]),
+            ('add_one_arg', make_img(add_one_arg=True)[0]),
+            ('bad_getter', make_img(bad_getter=True)[0]),
+            ('bad_setter', make_img(bad_setter=True)[0]),
+            ('drop_overflow', make_img(drop_overflow=True)[0]),
+            ('caller_saved_mode', make_img(mode_reg=8)[0]),
+            ('branch_mid', make_img(branch_mid=True)[0]),
+            ('duplicate', make_img(duplicate=True)[0]),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue

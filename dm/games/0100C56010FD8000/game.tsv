@@ -20,6 +20,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000
 
+# The game asks for interval 2. Its ability cooldowns follow elapsed time at both rates.
+fps_target	60
+present_interval	display
+
 depth_mode	zero
 shader_groups	/Data/=data /Patch/=patch
 shader_note	Plants vs. Zombies: Battle for Neighborville shaders

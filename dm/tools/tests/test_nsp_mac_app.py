@@ -1014,6 +1014,40 @@ class App(unittest.TestCase):
             k, _, v = ln.partition('='); out[k] = v
         return out
 
+    def test_canvas_switch_resolves_inside_moved_app(self):
+        # A stand-in profile and host exercise the same main, overlay and launcher checks.
+        t = self.tmp
+        a = types.SimpleNamespace(**vars(self.args))
+        a.out = str(t / 'Canvas.app')
+        a.icon = None
+        a.bundle_id = f'org.nxnative.test.{uuid.uuid4().hex}'
+        a.canvas_4k = str(t / 'external')
+        a.settings = str(t / 'canvas.json')
+        a.patched = str(t / 'canvas-patched')
+        shutil.copytree(self.args.patched, a.patched)
+        build = 'f' * 32
+        profile = {'BUILD': build, 'FILES': {'Pack/boot': None}}
+        (Path(a.patched) / 'main.fixups.tsv').write_text(f'# BUILD_ID\t{build}\n# NATIVE_CANVAS\t1\n')
+        Path(a.settings).write_text(json.dumps({'schema': 1, 'game': TID, 'settings': [
+            {'env': 'DM_CANVAS_4K', 'kind': 'toggle', 'section': 'Game', 'label': 'Native fullscreen canvas', 'note': '', 'default': '1', 'on': '1', 'off': '0'}]}))
+        with mock.patch.object(pack_app.canvas_4k, 'profile_for', return_value=profile), mock.patch('sys.stdout'):
+            pack_app.canvas_4k.write(Path(a.canvas_4k), {'.canvas-4k': b'other', 'Pack/boot': b'one'})
+            with self.assertRaisesRegex(SystemExit, 'another build'):
+                pack_app.pack(a)
+            (Path(a.canvas_4k) / '.canvas-4k').write_text(f'{build}\t0.67\t1600\n')
+            pack_app.pack(a)
+            (Path(a.canvas_4k) / 'Pack/boot').write_bytes(b'two')
+            pack_app.pack(a)
+        app = Path(a.out).rename(t / 'Moved Canvas.app')
+        shutil.rmtree(a.canvas_4k)
+        overlay = app / 'Contents/Resources/dm/canvas-4k'
+        self.assertEqual((overlay / 'Pack/boot').read_bytes(), b'two')
+        for env, expected in [({}, str(overlay)), ({'DM_CANVAS_4K': '0'}, '0'), ({'DM_CANVAS_4K': '/custom'}, '/custom')]:
+            proc = self.launch(app=app, **env)
+            output = proc.communicate(timeout=30)[0]
+            self.assertEqual(proc.returncode, 7, output)
+            self.assertEqual(self.host_run()['DM_CANVAS_4K'], expected)
+
     def test_layout(self):
         c = self.app / 'Contents'
         self.assertFalse(self.app.with_name(self.app.name + '.partial').exists())
@@ -1627,6 +1661,33 @@ class Script(unittest.TestCase):
         a = nsp.parse_args(['--platform', 'mac-app', '--mac-sign', 'Developer ID Application: X (T)', '-o', '/tmp/x.app'])
         self.assertEqual((a.platform, a.mac_sign, a.out), ('mac-app', 'Developer ID Application: X (T)', '/tmp/x.app'))
 
+    def test_canvas_options_and_matching_resources(self):
+        self.assertFalse(nsp.parse_args(['--platform', 'mac-app']).canvas_4k)
+        self.assertTrue(nsp.parse_args(['--platform', 'mac-app', '--canvas-4k']).canvas_4k)
+        self.assertTrue(nsp.parse_args(['--platform', 'mac-app', '--native-fullscreen-canvas']).canvas_4k)
+        self.assertFalse(nsp.parse_args(['--platform', 'mac-app', '--no-native-fullscreen-canvas']).canvas_4k)
+        with self.assertRaisesRegex(nsp.BuildError, '--platform mac-app'):
+            nsp.main(nsp.parse_args(['--platform', 'ios', '--canvas-4k']))
+        opts, _ = self.pack_cmd('nvn')
+        self.assertNotIn('--canvas-4k', opts)
+        self.assertEqual(self.settings_env['SETTINGS_CANVAS_4K'], '')
+        with self.assertRaisesRegex(nsp.BuildError, 'no matching canvas'):
+            self.pack_cmd('nvn', canvas=True)
+        files = {'.canvas-4k': b'marker', 'Pack/boot': b'resource'}
+        with mock.patch.object(nsp.canvas_4k, 'for_app', return_value=files):
+            for selected in (False, True):
+                opts, tmp = self.pack_cmd('nvn', canvas=selected)
+                self.assertEqual(self.settings_env['SETTINGS_CANVAS_4K'], str(int(selected)))
+                overlay = Path(opts['--canvas-4k'])
+                self.assertEqual((overlay / 'Pack/boot').read_bytes(), b'resource')
+                stamp = (overlay / '.canvas-4k').stat().st_mtime_ns
+                self.pack_cmd('nvn', work=tmp, canvas=selected)
+                self.assertEqual((overlay / '.canvas-4k').stat().st_mtime_ns, stamp)
+        with mock.patch.object(nsp.canvas_4k, 'for_app', side_effect=ValueError('wrong digest')):
+            self.assertNotIn('--canvas-4k', self.pack_cmd('nvn')[0])
+            with self.assertRaisesRegex(nsp.BuildError, 'wrong digest'):
+                self.pack_cmd('nvn', canvas=True)
+
     def test_app_name(self):
         self.assertEqual(nsp.mac_app_name('The Legend of Zelda: Echoes of Wisdom'), 'The Legend of Zelda - Echoes of Wisdom')
         self.assertEqual(nsp.mac_app_name('AC/DC'), 'AC - DC'); self.assertEqual(nsp.mac_app_name(':'), 'nxnative')
@@ -1663,7 +1724,8 @@ class Script(unittest.TestCase):
         with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', self.prog), mock.patch.object(subprocess, 'run', sw_vers), mock.patch.object(nsp, 'chain_of', lambda repo: '0123456789ab'), \
              mock.patch.object(nsp, 'mac_gpu_arch', lambda *a: kw.get('arch', 'applegpu_g14s')), mock.patch.object(nsp, 'say', self.said.append):
             nsp.mac_app(sys.executable, REPO, out, 0x01008CF01BAAC000, tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader/cache' if gfx == 'nvn' else tmp / 'shader',
-                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''), prebake=kw.get('prebake', False))
+                        kw.get('aoc'), gfx, 'en-US', g, 'Game', '1.0.0', 'org.nxnative.01008cf01baac000', None, kw.get('sign', ''), {}, tmp, gpus=kw.get('gpus', ''), prebake=kw.get('prebake', False),
+                        canvas_default=kw.get('canvas', False))
         self.pso_cmd = next((c for c in ran if len(c) > 1 and c[1].endswith('pso_offline.py')), None)   # before the packer
         self.settings_cmd = next(c for c in ran if len(c) > 1 and c[1].endswith('dm/games/settings.py'))
         self.pack_cli = ran[-1]

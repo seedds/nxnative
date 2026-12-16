@@ -1,5 +1,6 @@
 // Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen.
 #include "../front_mac_present.h"
+#include "../native_canvas.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -15,6 +16,23 @@ int main(void) {
     CHECK(front_mac_drawable_scale(1, 1, 5120, 2880, 0, 0) == 1, "unknown native size keeps backing");
     CHECK(front_mac_drawable_scale(1, 1, 5120, 2800, 3840, 2160) == 0.75, "shorter view fits by width");
     CHECK(front_mac_drawable_scale(1, 1, 2800, 5120, 2160, 3840) == 0.75, "portrait view fits by height");
+
+    dm_canvas_policy c = {2560, 1920, 3, 5120, 1.0f};
+    CHECK(dm_canvas_target(c, 0, 5120, 2880) == 2560, "window uses the original canvas");
+    CHECK(dm_canvas_target(c, 1, 1920, 1080) == 1920, "native Full HD");
+    CHECK(dm_canvas_target(c, 1, 3840, 2160) == 3840, "native UHD");
+    CHECK(dm_canvas_target(c, 1, 5120, 2880) == 5120, "native 5K");
+    CHECK(dm_canvas_target(c, 1, 3440, 1440) == 2560, "ultrawide fits 16:9");
+    CHECK(dm_canvas_target(c, 1, 2560, 1600) == 2560, "16:10 fits 16:9");
+    CHECK(dm_canvas_target(c, 1, 0, 0) == 2560, "unknown panel");
+    CHECK(dm_canvas_extent(5120) == (5120ull | 2880ull << 32), "packed 5K extent");
+    c.scale = 0.75f;
+    CHECK(dm_canvas_target(c, 1, 5120, 2880) == 2560, "keep 75% scene within the 3x limit");
+    CHECK(dm_canvas_target(c, 1, 3840, 2160) == 3840, "75% fits 4K");
+    c.scale = 0.65f;
+    CHECK(dm_canvas_target(c, 1, 3840, 2160) == 2560, "65% keeps original canvas");
+    c.scale = 1.0f; c.capacity = 3840;
+    CHECK(dm_canvas_target(c, 1, 5120, 2880) == 2560, "later monitor exceeds reservation");
 
     // Environment variable parsing
     CHECK(front_mac_composited_mode(NULL) == FRONT_MAC_COMP_AUTO, "NULL -> auto");

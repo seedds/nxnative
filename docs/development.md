@@ -632,6 +632,8 @@ What step 1 does not cover yet (GitHub issue #402): a replay that equals the liv
 
 `--platform mac-app` (`PLATFORM = 'mac-app'` in Spyder) builds everything `--platform mac` builds, then packs a Mac app of the game with `dm/mac/pack_app.py`. The app is `<NSP folder>/<game name>.app` (a `:` or `/` in the name becomes ` - `); `-o` names another path ending in `.app`. Open it from Finder, from any folder: it does not need the build folder or the drive it is on. Like the Mac host, it needs a Mac with Apple silicon. Its name, version and bundle ID are the IPA's: the game name and display version from the control data, and `org.nxnative.<title ID>`. Its icon is the game's icon as `AppIcon.icns` (`sips`, `iconutil`).
 
+A matching Mac game with a canvas profile can offer [Native fullscreen canvas](settings.md#native-fullscreen-canvas). A normal pack leaves the switch off by default. `--native-fullscreen-canvas` (alias `--canvas-4k`, Spyder `CANVAS_4K = True`) enables it by default and requires both the window hooks and verified resources. The saved choice still wins. See [Ocarina of Time](../dm/games/0400486024DEC000/README.md#native-fullscreen-canvas-on-mac) for the supported build and the standalone host command.
+
 The bundle holds what the IPA holds, with the Mac's shader libraries:
 
 ```

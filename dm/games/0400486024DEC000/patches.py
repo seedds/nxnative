@@ -2,7 +2,7 @@
 # MATCH_FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import bisect
 import struct
-from nso_asm import ADRP, B
+from nso_asm import ADRP, B, LDRX, STRX
 from nso_match import Function, MatchError, _relative, _signed
 
 # The game's frame ratio. Once a frame the function at main+0x6e6be0 (v131072) divides its base rate (60.0, or 30.0 while bit 0 of [x21+0x24f] is set) by the int frame rate at
@@ -43,6 +43,12 @@ def frame_step_at(ctx, at, rs=None):   # rs: optional render-scale override (fra
     ctx.capabilities.add('FRAME_STEP_120')   # takes its step in ticks of 1/120 s: the loader writes 120 at +0x38, and 40 fps (3 ticks) is offered
     dynamic_resolution(ctx)
     (rs or render_scale)(ctx)
+    sites = (getattr(ctx, 'found', None) or {}).get('canvas')
+    if sites:
+        canvas_layout(ctx, ctx.base + sites[0])
+        for offset in sites[1:]:
+            canvas_capacity(ctx, ctx.base + offset)
+        ctx.capabilities.add('NATIVE_CANVAS')
 
 
 def frame_step(ctx):
@@ -173,6 +179,53 @@ def render_scale_store_body(state_adrp, reg=20, field=0xe5c):   # 16 words; stat
         0xacc17ffe)                       # ldp q30,q31,[sp],#32
 
 
+# Display update on 1.1.1. The host publishes a packed width and height at
+# +0x2c8. Latch it once per display update (+0x2d0). The game's own dirty bit
+# 17 takes the layout path, which calls the size setter and notifies consumers.
+# x16/x17 are scratch in both blocks. No flags or operation mode change.
+def canvas_layout(ctx, fn):
+    site = fn + 0x6c
+    ctx.site(site, '090800b9')  # str w9,[x0,#8]
+    start = ctx.here()
+    ctx.emit(ADRP(16, start, ctx.state))
+    for w in (LDRX(17, 16, 0x2c8 // 8), LDRX(16, 16, 0x2d0 // 8),
+              0xca110210,       # eor x16,x16,x17
+              0xb4000090):      # cbz x16, unchanged
+        ctx.emit(w)
+    ctx.emit(ADRP(16, ctx.here(), ctx.state))
+    ctx.emit(STRX(17, 16, 0x2d0 // 8))
+    ctx.emit(0x320f0129)        # orr w9,w9,#0x20000
+    ctx.emit(0xb9000809)        # unchanged: original store
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], 'display update: relayout on a new canvas request')
+
+    site = fn + 0x31c
+    ctx.site(site, 'e8270229')  # stp w8,w9,[sp,#16]
+    start = ctx.here()
+    ctx.emit(ADRP(16, start, ctx.state))
+    ctx.emit(LDRX(17, 16, 0x2d0 // 8))
+    ctx.emit(0xb4000071)        # cbz x17, original
+    ctx.emit(0x2a1103e8)        # mov w8,w17
+    ctx.emit(0xd360fe29)        # lsr x9,x17,#32
+    ctx.emit(0x290227e8)        # original
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], 'display update: active canvas within the window textures')
+
+
+def canvas_capacity(ctx, site):
+    # Both boot sites finish a packed 2560x1440 size with MOVK. The preceding
+    # MOV supplies the low word. Keep the original pair when the page is zero.
+    ctx.site(site, '08b4c0f2')
+    start = ctx.here()
+    ctx.emit(0xf2c0b408)  # movk x8,#1440,lsl #32
+    ctx.emit(ADRP(17, ctx.here(), ctx.state))
+    ctx.emit(LDRX(17, 17, 0x2c0 // 8))
+    ctx.emit(0xb4000051)  # cbz x17, return
+    ctx.emit(0xaa1103e8)  # mov x8,x17
+    ctx.emit(B(ctx.here(), site + 4))
+    ctx.put(site, [B(site, start)], 'reserve native fullscreen window texture capacity at boot')
+
+
 def render_scale(ctx):
     here, emit = ctx.here, ctx.emit
     fn = ctx.others.get('render scale')
@@ -183,12 +236,38 @@ def render_scale(ctx):
     store_word = 0xbd000000 | ((field // 4) << 10) | (reg << 5)
     ctx.site(status, '089c60d3')   # ubfx x8,x0,#32,#8: the update's status byte
     s = here()
-    for w in render_scale_status_body(ADRP(16, s + 4 * 4, ctx.state), reg, field): emit(w)
+    words = render_scale_status_body(ADRP(16, s + 4 * 4, ctx.state), reg, field)
+    for w in words[:5]: emit(w)
+    if found.get('canvas'):
+        # Recompute even at Render Scale 100% if the display has changed
+        # since the last scale store. Preserve the game's special status 1.
+        emit(LDRX(17, 16, 0x2d0 // 8))
+        emit(LDRX(16, 16, 0x2d8 // 8))
+        emit(0xca110210)        # eor x16,x16,x17
+        emit(0xb5000190)        # cbnz x16, compare status (12 instructions forward)
+        emit(ADRP(16, here(), ctx.state))
+        # A newly loaded scene may have reset the field even at 100%.
+        # A nonzero active canvas still needs the applied-scale check.
+        emit(0xb50000d1)        # cbnz x17, compare stored scale (6 instructions forward)
+    for w in words[5:]: emit(w)
     emit(B(here(), status + 4))
     ctx.put(status, [B(status, s)], 'dynamic-resolution status: a host render scale not yet stored asks for new 3D sizes (state +0x10)')
     ctx.site(store, struct.pack('<I', store_word).hex())   # str s0,[x<reg>,#<field>]
     s = here()
-    for w in render_scale_store_body(ADRP(16, s + 4 * 2, ctx.state), reg, field): emit(w)
+    words = render_scale_store_body(ADRP(16, s + 4 * 2, ctx.state), reg, field)
+    for w in words[:3]: emit(w)
+    if found.get('canvas'):
+        # Rebase the game's scale on the current canvas before the existing
+        # player scale multiplier. The stock docked scene is 1920 pixels wide.
+        emit(LDRX(17, 16, 0x2d0 // 8))
+        emit(STRX(17, 16, 0x2d8 // 8))
+        emit(0x340000d1)        # cbz w17, original
+        emit(0x1e23023e)        # ucvtf s30,w17
+        emit(0x5280f011)        # mov w17,#1920
+        emit(0x1e230220)        # ucvtf s0,w17
+        emit(0x1e3e1800)        # fdiv s0,s0,s30
+        emit(0xbd029200)        # str s0,[x16,#0x290], overwritten again below at reduced player scale
+    for w in words[3:]: emit(w)
     emit(B(here(), store + 4))
     ctx.put(store, [B(store, s)], 'final 3D view scale x the host render scale below 1.0 (1.0 = the game\'s own)')
     ctx.render_scale = 1
@@ -386,12 +465,30 @@ def _locate_render_scale(module, du_start):
     return rs_start, (status_off, store_off, reg, field)
 
 
+def _locate_canvas(module, anchor):
+    # Verify all three functions as a unit. The two MOV/MOVK pairs reserve
+    # the swapchain and scene capacity. x17 is scratch at both sites.
+    try:
+        display = module.locate(0x554, ['c0cab0dbf6f0644635315a356f8fd23a4701515c4ab4775d52191835b1a12e3c'])
+        boot = module.locate(0x570, ['f2c5558922a471ab585d374cc9293013d48da1562d43169367efdc8ea90a3fe8'])
+        scene = module.locate(0x273c, ['2227b93a9fa9dd0fd9aeb64359649df6e2ade519a8e47fa560f840efcdb5d7e7'])
+    except MatchError:
+        return None
+    for off in (boot + 0x200, scene + 0x164):
+        if module.image[off:off + 8] != bytes.fromhex('084081d208b4c0f2'):
+            return None
+    return display - anchor, boot + 0x204 - anchor, scene + 0x168 - anchor
+
+
 def locate_ocarina(module):
     starts = sorted(module.functions)
     fr_start, fr_off = _locate_frame_ratio(module, starts)
     dl_start, du_start = _locate_drs(module)
     rs_start, rs_info = _locate_render_scale(module, du_start)
     found = {'frame_off': fr_off, 'render_scale': rs_info}
+    canvas = _locate_canvas(module, fr_start)
+    if canvas:
+        found['canvas'] = canvas
     others = {'dynamic resolution': dl_start, 'dynamic resolution update': du_start, 'render scale': rs_start}
     return fr_start, found, others
 
@@ -403,7 +500,8 @@ MATCH_FRAME_STEP = {'main': [
      'others': ('dynamic resolution', 'dynamic resolution update', 'render scale'),
      'stub': frame_step,
      'reviewed': [
-         {'frame_off': 0xe4,  'render_scale': (0xce4, 0xd48, 20, 0xe5c)},   # 1.1.1 (v131072)
+         {'frame_off': 0xe4,  'render_scale': (0xce4, 0xd48, 20, 0xe5c),
+          'canvas': (0x6502e0 - 0x6e6be0, 0x1202ee4 - 0x6e6be0, 0x31f39f8 - 0x6e6be0)},   # 1.1.1 (v131072)
          {'frame_off': 0x108, 'render_scale': (0xcdc, 0xd40, 20, 0xe5c)},   # 1.1.3 (v0)
          {'frame_off': 0x108, 'render_scale': (0xcd4, 0xd38, 20, 0xe54)},   # 1.0.0 base
      ]},
@@ -679,4 +777,7 @@ BINDING = [
     {'what': 'render scale: the 3D views at a fraction of the game\'s own size (DM_RENDER_SCALE)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': "the game's own view-size update (unique caller of the dynamic-resolution update), located structurally with its status ubfx, final scale store register/offset and forward s0-liveness verified so site shifts and field-offset changes survive updates",
      'checked': '1.0.0 and v131072 mains: structural locator matches uniquely (1.0.0 main+0x317be20 +0xcd4/+0xd38 [x20,#0xe54], 1.1.1 main+0x31d3200 +0xce4/+0xd48 [x20,#0xe5c], byte-identical on 1.1.1); 1.1.3 main+0x31a72a0 +0xcdc/+0xd40 [x20,#0xe5c] verified in PR #4018, structural match on 1.1.3 pending retest; stubs executed on ARM64 in test_ocarina_drs.py'},
+    {'what': 'native fullscreen canvas and live window restore (DM_CANVAS_4K)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
+     'why': 'reserve window textures at boot, then trigger the matched display update on a new size and rebase the view scale before applying the player multiplier',
+     'checked': 'v131072 (1.1.1) main, boot pair and display-update function checked by disassembly and ARM64 tests. Mac gameplay went from 1440p to 4K and back in the same session'},
 ]

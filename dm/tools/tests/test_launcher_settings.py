@@ -32,6 +32,23 @@ def rows_with_languages(listed):   # the settings rows, by variable, of a game w
 
 
 class LauncherSettingsTests(unittest.TestCase):
+    def test_4k_canvas_keeps_render_scale_and_needs_matching_mac_resources(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': 'mac'}):
+            def options(default):
+                os.environ['SETTINGS_CANVAS_4K'] = default
+                return {s['env']: s for s in settings.build('0400486024DEC000', tmp, Path(tmp) / 'control.nacp')['settings']}
+            self.assertNotIn('DM_CANVAS_4K', options('1'))
+            (Path(tmp) / 'main.fixups.tsv').write_text('# NATIVE_CANVAS\t1\n# RENDER_SCALE\t1\n')
+            stock = options('')
+            self.assertNotIn('DM_CANVAS_4K', stock)
+            for default in ('0', '1'):
+                listed = options(default)
+                self.assertEqual(listed['DM_RENDER_SCALE'], stock['DM_RENDER_SCALE'])
+                self.assertEqual(listed['DM_CANVAS_4K']['default'], default)
+                self.assertEqual(listed['DM_CANVAS_4K']['needs'], 'DM_OPMODE=1')
+            os.environ['SETTINGS_PLATFORM'] = 'ios'
+            self.assertNotIn('DM_CANVAS_4K', options('1'))
+
     def test_game_language_row_offers_the_games_own_or_every_language_when_unknown(self):
         self.assertNotIn('DM_LANG', rows_with_languages(['ja']))   # one language: nothing to pick
         s = rows_with_languages(['en-US', 'ja'])['DM_LANG']

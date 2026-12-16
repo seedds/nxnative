@@ -399,6 +399,35 @@ int main(void) {
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
+    // Fixed-refresh extended intervals retain a single 120 Hz tick independently of VRR.
+    { win_t w={.interval=4};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      unsetenv("DM_VRR");unsetenv("DM_PRESENT_LINK");g_test_screen_hz=120;g_test_screen_vrr=0;
+      nvn_ext_swap_ticks_set(1);
+      EXPECT("fixed 120: period",8333333,present_period(&w));
+      EXPECT("fixed 120: display link",120,nvn_game_fps());
+      EXPECT("fixed 120: acquire",120,link_target_hz());
+      EXPECT("fixed 120: VI vsync",120,nvn_vsync_hz());
+      EXPECT("fixed 120: NVN readback unchanged",4,window_interval(&w));
+      g_ext_ms_ring[3]=g_ext_ms_ring[4]=1000.0/120;
+      EXPECT("fixed 120: expected interval in us",8333,(int)(pres_expect_ms(4)*1000));
+      g_ext_ms_ring[3]=g_ext_ms_ring[4]=0;
+      g_test_screen_hz=60;
+      EXPECT("moved to 60 Hz screen",16666666,present_period(&w));
+      EXPECT("60 Hz screen: VI vsync",60,nvn_vsync_hz());
+      g_test_screen_hz=120;setenv("DM_PRESENT_LINK","1",1);
+      EXPECT("pinned 60 Hz link",60,nvn_game_fps());
+      unsetenv("DM_PRESENT_LINK");
+      EXPECT("120 Hz available again",120,nvn_game_fps());
+      g_present_cap=30;
+      EXPECT("host cap wins",33333333,present_period(&w));
+      g_present_cap=-1;nvn_ext_swap_ticks_set(2);
+      EXPECT("two ticks stay at 60",16666666,present_period(&w));
+      nvn_ext_swap_ticks_set(4);
+      EXPECT("four ticks stay at 30",33333333,present_period(&w));
+      nvn_ext_swap_ticks_set(0);
+      EXPECT("clear restores NVN interval",66666666,present_period(&w));
+      unsetenv("DM_FPS_TARGET");g_test_screen_hz=0;g_present_cap=-1;nvn_present_config(0,0);
+    }
     // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
     // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
     // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.
@@ -438,9 +467,9 @@ int main(void) {
       w.interval=2;
       nvn_vrr_set(40);
       EXPECT("VRR 40: period ns",25000000,present_period(&w));
-      g_hold_ring[3]=1;g_hold_ring[4]=1;g_vrr_ms_ring[3]=25.0;g_vrr_ms_ring[4]=25.0;
+      g_hold_ring[3]=1;g_hold_ring[4]=1;g_ext_ms_ring[3]=25.0;g_ext_ms_ring[4]=25.0;
       EXPECT("VRR 40: pres_expect_ms is 25 ms",25,(int)(pres_expect_ms(4)+0.5));
-      g_vrr_ms_ring[3]=0;g_vrr_ms_ring[4]=0;
+      g_ext_ms_ring[3]=0;g_ext_ms_ring[4]=0;
       nvn_vrr_set(60);
       EXPECT("VRR 60: period ns",16666666,present_period(&w));
       nvn_vrr_set(500);

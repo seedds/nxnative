@@ -35921,7 +35921,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     int tgt = mtl_fps_target();
     int vrr120 = link_vrr_120();
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
-    if (!g_present_link_env && want && tgt == 40) want = 2;   // 40 fps needs the 120 Hz link (3 ticks = 25 ms) when the link rate is automatic
+    if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);
     int vrr_no_link = want == 1 && vrr120 && !vrr_keep_link;

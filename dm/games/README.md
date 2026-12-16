@@ -402,6 +402,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Nintendo Switch Sports](0100D2F00D5C0000/README.md) | `0100D2F00D5C0000` | 1.5.0 | 13.3.4 | sead / agl / gsys, Havok | NVN | [60 fps target](0100D2F00D5C0000/README.md#frame-rate) |
 | [Nintendo Switch Sports Resort](04008E001F098000/README.md) | `04008E001F098000` | v65536 (Switch 2) | 22.2.10 (Ounce) | sead / agl / gsys, Havok | NVN2 | — |
 | [Nintendo World Championships: NES Edition](0100AD10185F8000/README.md) | `0100AD10185F8000` | 1.1.1 | 15.3.4 | NintendoWare Bezel Engine 1.59.0 | NVN | — |
+| [No More Heroes 3](01007C600EB42000/README.md) | `01007C600EB42000` | 1.1.1 (Mac opening verified) | 10.4.1 | Unreal Engine 4.26, Wwise | NVN | — |
 | [Oceanhorn: Monster of Uncharted Seas](01007D7001D0E000/README.md) | `01007D7001D0E000` | 1.0.1 | 3.7.0 | Cornfox & Bros.' engine | NVN | — |
 | [Oceanhorn 2: Knights of the Lost Realm](01006CB010840000/README.md) | `01006CB010840000` | 1.1 | 10.4.1 | Unreal Engine 4.24 | NVN | [60 fps target](01006CB010840000/README.md#frame-rate) |
 | [OCTOPATH TRAVELER](010057D006492000/README.md) | `010057D006492000` | 1.0.5 | 3.5.1 | Unreal Engine 4.18 | NVN | [60 fps target](010057D006492000/README.md#frame-rate) |

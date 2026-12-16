@@ -484,12 +484,40 @@ def viewport_variant(src, key, location):
     i, j = out.start(1) + member.start(1), out.start(1) + member.end(1)
     return (src[:i] + '[[viewport_array_index]]' + src[j:]).replace(f'vk_{key}', f'vk_{key}_vp{location}')
 
+def merge_shared_bindings(words):
+    """A game's shader compiler can declare several sampled-image variables over one descriptor (Mewgenics' crazyeyebackground: three at set 2 binding 0).
+    One (set, binding) is one Vulkan descriptor, so they are one texture; fold each group onto its lowest id, rewriting the duplicates' loads, so spirv-cross
+    emits one Metal argument instead of several parameters on the same [[texture(n)]] slot, which Metal rejects."""
+    dec = decorations(words)
+    groups = {}
+    for vid, d in dec.items():
+        if 'binding' in d and 'set' in d: groups.setdefault((d['set'], d['binding']), []).append(vid)
+    # only fold a group every member of which is a direct OpLoad pointer: a sampled-image is loaded and nothing else, but a buffer reached
+    # through an access chain keeps its OpVariable, since rewriting loads would not cover the chain
+    loaded = {ins[2] for op, ins in spv_ops(words) if op == 61 and len(ins) >= 3}
+    drop, keep_for = set(), {}
+    for members in groups.values():
+        if len(members) < 2 or not all(m in loaded for m in members): continue
+        keep = min(members)
+        for vid in members:
+            if vid != keep: drop.add(vid); keep_for[vid] = keep
+    if not drop: return words
+    out = []
+    for op, ins in spv_ops(words):
+        ins = list(ins)
+        if op == 61 and len(ins) >= 3 and ins[2] in keep_for: ins[2] = keep_for[ins[2]]   # OpLoad: pointer operand -> the kept variable
+        elif op == 59 and len(ins) >= 2 and ins[1] in drop: continue                        # OpVariable of a folded duplicate
+        elif op == 71 and len(ins) >= 1 and ins[0] in drop: continue                         # OpDecorate of a folded duplicate
+        else: pass
+        out.append(((len(ins) + 1) << 16) | op); out.extend(ins)
+    return words[:5] + out   # spv_ops yields the body from word 5; the header is kept as is
+
 def shader_words(source):
     _, path, data = source
     if len(data) % 4: red(f'{path}: SPIR-V length {len(data)} is not a multiple of 4')
     words = fix_strides(list(struct.unpack(f'<{len(data) // 4}I', data)))
     if '.material.bin@' in path: words = unsigned_bone_indices(words)
-    return words
+    return merge_shared_bindings(words)
 
 def shader_entries(words):
     return [(a[0], a[1], b''.join(w.to_bytes(4, 'little') for w in a[2:]).split(b'\0', 1)[0])

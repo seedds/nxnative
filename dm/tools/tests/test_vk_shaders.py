@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -458,6 +459,44 @@ OpFunctionEnd
         self.assertEqual(res, ['c:0.0=0'])
         self.assertIn('texture2d<float>', srcs[0])
         self.assertIn('float2(0.25, 0.5)', srcs[0])
+
+    def test_sampled_images_sharing_one_binding_fold_to_one_slot(self):   # Mewgenics' crazyeyebackground declares three sampled images over set 2 binding 0: one Vulkan descriptor, so they fold onto the lowest id instead of colliding on [[texture(0)]]
+        _, _, res, srcs = self.translate('''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %texA DescriptorSet 0
+OpDecorate %texA Binding 0
+OpDecorate %texB DescriptorSet 0
+OpDecorate %texB Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v2 = OpTypeVector %float 2
+%rgba = OpTypeVector %float 4
+%x = OpConstant %float 0.25
+%coord = OpConstantComposite %v2 %x %x
+%out = OpTypePointer Output %rgba
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%uniform = OpTypePointer UniformConstant %sampled
+%color = OpVariable %out Output
+%texA = OpVariable %uniform UniformConstant
+%texB = OpVariable %uniform UniformConstant
+%main = OpFunction %void None %fn
+%body = OpLabel
+%sA = OpLoad %sampled %texA
+%sB = OpLoad %sampled %texB
+%vA = OpImageSampleImplicitLod %rgba %sA %coord
+%vB = OpImageSampleImplicitLod %rgba %sB %coord
+%sum = OpFAdd %rgba %vA %vB
+OpStore %color %sum
+OpReturn
+OpFunctionEnd
+''')
+        self.assertEqual(res, ['c:0.0=0'])
+        self.assertEqual(len(re.findall(r'\[\[texture\(0\)\]\]', srcs[0])), 1)
 
     def test_argument_ids_for_adjacent_vulkan_bindings(self):
         _, _, resources, sources = self.translate('''OpCapability Shader

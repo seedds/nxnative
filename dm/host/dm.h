@@ -313,6 +313,12 @@ int dm_guest_heap_write(uint64_t addr, const void *src, size_t len);   // hle_sv
 int dm_amiibo_scan(const char *path);            // 1 when loaded onto the reader, 0 when the file is not a raw amiibo dump, -1 when another amiibo is currently active
 void dm_amiibo_remove(void);                     // Take the amiibo off the reader (signals deactivate if found/mounted)
 int dm_amiibo_name(char *out, size_t cap);       // Copy the scanned amiibo's display name into out; 1 when one is on the reader, 0 when none
+// Commands from the front end to the running game (hle_control.c; docs/frontends.md "Commands to a running game") and the value search they reach (hle_memscan.c)
+int dm_control(const char *request, char *reply, size_t cap);   // answer one request line into reply; its length, or -1 when cap is too small. Any thread
+void dm_control_init(void);           // Called once in host_preload after loading the modules (main.c): the value search gets its game, DM_CONTROL's socket opens (Mac)
+void dm_memscan_init(void);           // hle_memscan.c: finds main's data; called by dm_control_init
+int dm_memscan_command(int argc, char **argv, char *reply, size_t cap);   // one command's words: 1 answered, 0 not a command of the value search, -1 reply too small
+void dm_memscan_present(void);        // Per presented frame (hle_os.c dm_guest_frame_tick): held values are written back
 // Cheats (hle_cheats.c): Atmosphère-format cheat code files applied to the running game (docs/development.md "Cheats")
 void dm_cheats_init(void);            // Called once in host_preload after loading the modules (main.c): reads DM_CHEATS and friends, loads the build's file
 void dm_cheats_present(void);         // Per presented frame (called from hle_os.c dm_guest_frame_tick): applies the enabled cheats once

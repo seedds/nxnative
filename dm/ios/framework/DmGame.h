@@ -49,7 +49,8 @@ void dm_game_stop(void);
 
 // The settings a running game takes at once, the touch controls among them (DM_TOUCH_*), and a clean screenshot, for the app's menu, are dm_setting_live
 // and front_screenshot_take of DmGameMenu.h, exported by the framework as well, and so are the virtual amiibo reader's dm_amiibo_scan, dm_amiibo_remove and
-// dm_amiibo_name (dm/host/dm.h).
+// dm_amiibo_name (dm/host/dm.h). dm_control (dm/host/dm.h) takes the app's commands to the running game, the value search among them:
+// docs/frontends.md, "Commands to a running game".
 
 #ifdef __cplusplus
 }

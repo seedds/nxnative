@@ -136,6 +136,34 @@ Cheats are files, not settings: the host (`dm/host/hle_cheats.c`) reads Atmosph√
 - **The iPhone.** The engine is compiled into the iOS host too (without safe mode), with the same folder rule, but the iOS app sets neither `DM_CHEATS` nor `DM_ROOT`, so cheats are off there unless `Documents/env.txt` names a folder with `DM_CHEATS`; even then they write data only, never code (the app's code pages are signed). Giving the iOS app a default, `Documents/cheats`, is the natural next step once a front end wants to manage cheats on a device; it is not in this change.
 - **Carrying a file to another build.** `scripts/cheat_anchor.py` imports a cheat file into a version-independent source and compiles it for any build of the game ([the rewriter reference](reference/rewriter.md#cheats-carried-across-game-updates)). A front end need not know about it: the compiled `<build ID>.txt` is an ordinary cheat file, and its `.meta.tsv` makes the panel richer.
 
+## Commands to a running game
+
+A front end talks to the game it started in lines of text (`dm/host/hle_control.c`). An app that holds the engine in its own process calls `dm_control(request, reply, cap)` (`dm/host/dm.h`; a game framework exports it), from any thread. A front end in another process, as on the Mac, names a path in `DM_CONTROL`: the host listens there on a Unix stream socket, open to this user only, from when the game's modules are loaded. The path must fit a socket address (103 bytes). One connection is served at a time, and the host removes the file only on an `exit()`, so the front end that named it removes it after the game.
+
+A request is one line of words separated by spaces. The answer is one or more lines, the first `ok ‚Ä¶` or `err <why>`; over the socket an empty line ends it. `dm_control` returns the answer's length, or `-1` when `cap` is too small.
+
+| Request | Answer |
+|---|---|
+| `hello` | `ok 1 <build ID>`: the interface's number and the main module's build ID (16 hex digits, as cheat files are named) |
+| `cheats reload` | `ok`; the [cheat file](#cheats) is read again with its toggles, so a cheat the front end added or changed counts without a restart |
+| `scan first <type> <cmp> <value> [<tolerance>]` | a new search of all the game's data for places whose value is `eq`, `ne`, `gt` or `lt` the value: `ok <found> <kept> <bytes read> <bytes skipped>` |
+| `scan next <cmp> [<value> [<tolerance>]]` | narrows the search to the places that still match: the four above against a value, or `increased`, `decreased`, `unchanged`, `changed` against each place's value when it last matched. Same answer |
+| `scan list <first> <count>` | `ok <n>`, then `n` lines `<region> <offset> <value at its last match> <value now>` (`?` for a place that can't be read now) |
+| `scan state` | `ok <type or none> <found> <kept>` |
+| `scan reset` | `ok`; the search is forgotten |
+| `read <type> <region> <offset>` | `ok <value>` |
+| `write <type> <region> <offset> <value>` | `ok`; written once |
+| `hold <type> <region> <offset> <value>` | `ok`; written now and again at every presented frame until released or the game ends. At most 64 |
+| `release <region> <offset>`, `release all` | `ok` |
+| `holds` | `ok <n>`, then `n` lines `<type> <region> <offset> <value>` |
+
+- **Types:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64`. Integers are written in decimal or `0x` hex, floats as C reads them; a float's `eq` takes a tolerance, so `12.5 0.05` finds what the game shows as 12.5.
+- **Places** are a region and a hex offset in it, the same pair a cheat line names: `main` is the main module (cheat region 0), `heap` the heap (region 1). Only the game's own data is reached: main's data and bss, and the heap as far as the game has opened it. Code, read-only data, other modules, stacks and the host's memory are never read or written, and a request outside the two extents answers `err place`.
+- **A search** looks at offsets that are multiples of the value's size and skips pages the game never touched (reading one would charge the game for it). It keeps at most 4,194,304 places (1,048,576 on iOS). A search that finds more keeps none (`kept` is 0): narrow it with a value, which searches everything again and so cannot lose the right place; a comparison with the previous value answers `err too-many` until then.
+- **Other errors:** `no-game` (before the modules are loaded, after the game's end), `no-search`, `usage`, `value` (not a number of the type), `full` (64 holds), `memory`, `unknown`.
+
+A place in the heap is good for this run only. What should last is a cheat: a place and value as a line of the [cheat file](reference/cheats.md) (opcode 0), then `cheats reload`.
+
 ## An app that hosts the engine
 
 An app that links the host and the front end's game view into its own process (a launcher holding several games, say) has these hooks in `dm/host/front.h`. nxnative's own apps do not use them, so its tests and regression runs do not cover them. Each one is unset by default, and a hook must be set before the game starts.

@@ -186,6 +186,14 @@ $(B)/t_cheats: t_cheats.c $(B)/t_cheats_os.o ../hle_cheats.c ../code_write.h ../
 .PHONY: cheats
 cheats: $(B)/t_cheats
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats
+# the value search and the front end's command line (hle_memscan.c, hle_control.c)
+run: $(B)/t_memscan
+$(B)/t_memscan: t_memscan.c ../hle_memscan.c ../hle_control.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_memscan.c
+	$(B)/t_memscan $(QUIET)
+.PHONY: memscan
+memscan: $(B)/t_memscan
+	$(B)/t_memscan
 # archive members of mod folders (hle_fs.c vf_open, arh1.h): synthetic ARH1 archives, overlays, cache bounds and lifetimes
 run: $(B)/t_fs_archive
 $(B)/t_fs_archive: t_fs_archive.c t_fs_stub.c ../hle_fs.c ../arh1.h ../hle_account_users.c ../account_users.h ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)

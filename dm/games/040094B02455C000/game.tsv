@@ -1,0 +1,45 @@
+# Game profile of MOUSE: P.I. For Hire (Switch 2, 1.0 = v458752). Plays on the Mac (boot to the first stage boss area, 60 fps, zero [RED])
+# Format: see dm/games/README.md
+# Fumi Games' Unity IL2CPP engine (Wwise; an FMOD marker with no bank files) on SDK 21.4.7 (Ounce), NVN; subsdk0 is the SDK's movie library.
+# Its shaders are Unity Shader objects in UnityFS bundles and data.unity3d, read by shader_split.py through unityfs.py; main carries 11 GLSLC compiler outputs of Unity's own.
+# Every value below is the provisional profile's (profile_guess.py); the bring-up changed none and needed no host change (README.md)
+
+# ---- Identity ----
+title_id	040094B02455C000
+program_id	040094B02455C000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	MOUSE: P.I. For Hire
+ipa	MousePIForHire.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.0	main=bf453c0d862d3629012d027e04c0957c	subsdk0=7d98817943ff2266943b42d169ddf576	sdk=a7c2bf20edbf09bfbb4deee8913d7935
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets4.assets.resS
+zip_store	.assets:.bin:.bnk:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	040094B02455C000 shaders
+
+# ---- Address region check ----
+# the game calls nvnDeviceSetDepthMode with near = 0 in the check boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+# address regions: 2026-12-14, in its first 15 s in nnMain the game's regions reach alias +2.89 GB, within the profile's 4.38 GB alias region (what it takes later in play is not measured here) (rewrite d1073d4805a4)

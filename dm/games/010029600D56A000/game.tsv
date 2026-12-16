@@ -1,0 +1,25 @@
+# Katana ZERO (Switch 1.0.5), SDK 5.4.0. GameMaker, OpenGL ES through EGL.
+title_id	010029600D56A000
+program_id	010029600D56A000
+name	Katana ZERO
+ipa	KatanaZero.ipa
+app_category	public.app-category.games
+
+build	v262144	1.0.5	main=158a7f586431982e24fc102b2354578f	subsdk1=41097c438a36afd2e879fa6f5e0f0850	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v262144
+shader_versions	v262144
+
+# The host supplies EGL. Keep NintendoSDK_movie and skip NintendoSDK_OpenGL.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.dat:.ogg:.win:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# gl_capture.tsv lists offline shader hashes for this build.
+shader_groups	/=romfs
+shader_note	Katana ZERO shaders

@@ -2704,6 +2704,87 @@ class Registry(unittest.TestCase):
                 self.assertEqual(resolve(bad_img, 0x2000, [pose_rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def test_atelier_yumia_native_interval_locator(self):
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100544020572000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(rule.get('fps_60'))
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_pair(*, ref_off=0x280, iv_off=0x284, flag_off=0x288,
+                      ref_reg=8, flag_reg=8, iv_reg=9, out_reg=8,
+                      swap_cmp_ldr=False, csel_ne=False, bad_ref_store=False, bad_csel=False):
+            ref_fn = [
+                0xb9400000 | ((ref_off // 4) << 10) | ref_reg,
+                (0xb9000040 if bad_ref_store else 0xb9000020) | ref_reg,
+                0xd65f03c0,
+            ]
+            w_ldrb = 0x39400000 | (flag_off << 10) | flag_reg
+            w_cmp = 0x7100001f | (flag_reg << 5)
+            w_ldr = 0xb9400000 | ((iv_off // 4) << 10) | iv_reg
+            w_mid = [w_ldr, w_cmp] if swap_cmp_ldr else [w_cmp, w_ldr]
+            if bad_csel:
+                w_csel = 0x1a8023e0 | (iv_reg << 16) | out_reg          # cond=cs
+            elif csel_ne:
+                w_csel = 0x1a9f1000 | (iv_reg << 5) | out_reg           # csel wO, wI, wzr, ne
+            else:
+                w_csel = 0x1a8003e0 | (iv_reg << 16) | out_reg          # csel wO, wzr, wI, eq
+            iv_fn = [w_ldrb, *w_mid, w_csel, 0xb9000020 | out_reg, 0xd65f03c0]
+            return ref_fn, iv_fn
+
+        def make_img(*, gap=0, duplicate=False, **kw):
+            ref_fn, iv_fn = make_pair(**kw)
+            fns = {0x400: ref_fn, 0x40c + gap: iv_fn}
+            if duplicate:
+                fns[0x600] = list(ref_fn)
+                fns[0x60c] = list(iv_fn)
+            return self._make_fde_image(fns)
+
+        # Positive 1: canonical 1.0.0 (+0x288) and 1.2.1 (+0x28c)
+        for flag_off in (0x288, 0x28c):
+            fps_set = set()
+            cuts = resolve(make_img(flag_off=flag_off), 0x2000, [rule], lambda _: None, fps_60=fps_set)
+            self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+                (0x410, '1f010071098442b9', '098442b93f09007129159f1a1f010071'),
+            ])
+            self.assertEqual(fps_set, {0x410})
+
+        # Positive 2: shifted offsets, reallocated regs, swapped ldr/cmp order, csel ne form
+        fps_set2 = set()
+        cuts2 = resolve(
+            make_img(
+                ref_off=0x300, iv_off=0x304, flag_off=0x314,
+                ref_reg=13, flag_reg=10, iv_reg=11, out_reg=12,
+                swap_cmp_ldr=True, csel_ne=True,
+            ),
+            0x2000, [rule], lambda _: None, fps_60=fps_set2,
+        )
+        want_ldr = 0xb9400000 | ((0x304 // 4) << 10) | 11
+        want_cmp = 0x7100001f | (10 << 5)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts2], [(
+            0x410,
+            m._pack_words(want_ldr, want_cmp),
+            m._pack_words(want_ldr, 0x7100081f | (11 << 5), 0x1a9f1400 | (11 << 5) | 11, want_cmp),
+        )])
+        self.assertEqual(fps_set2, {0x410})
+
+        # Fail-closed negatives
+        for label, bad_img in (
+            ('non_adjacent', make_img(gap=4)),
+            ('bad_ref_store', make_img(bad_ref_store=True)),
+            ('iv_off_gap', make_img(iv_off=0x288, flag_off=0x28c)),
+            ('flag_before_iv', make_img(flag_off=0x280)),
+            ('flag_too_far', make_img(flag_off=0x300)),
+            ('same_flag_iv_reg', make_img(flag_reg=9, iv_reg=9)),
+            ('bad_csel', make_img(bad_csel=True)),
+            ('duplicate', make_img(duplicate=True)),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue

@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 64 `fingerprint` / `fingerprint + find` groups (28 already carrying multiple variants), and 62 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 63 `fingerprint` / `fingerprint + find` groups (27 already carrying multiple variants), and 63 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -72,7 +72,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `game` | `structural` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` | `fixed` |
-| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
+| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](#atelier-yumia-the-alchemist-of-memories--the-envisioned-land) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
@@ -313,9 +313,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](../../dm/games/0100544020572000/README.md), `0100544020572000`, [patches.py](../../dm/games/0100544020572000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: unique interval-reader matches with the adjacent refresh-rate reader in 1.0.0 and 1.2.1: Atelier Yumia native 60 Hz interval. The title uses this interval for NVN presentation and engine timing. Selecting one tick here also covers later settings writes and preserves the original mode.
+- **`game`**, frame rate, at goal, checked: structural locator verified with byte-identical rewrite parity on 1.0.0 (main+0x23f4098, flag +0x288) and 1.2.1 (main+0x2476a48, flag +0x28c): Atelier Yumia native 60 Hz interval. The title uses this interval for NVN presentation and engine timing. Selecting one tick here also covers later settings writes and preserves the original mode.
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Atelier Yumia native 60 Hz interval: 1 function, 1 cut
+- **anchored cut** (`structural`, `main` of builds without CUTS): Atelier Yumia native 60 Hz interval: its image-anchored locator
 
 ### Batman: Arkham Knight
 

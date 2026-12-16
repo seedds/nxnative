@@ -2140,19 +2140,13 @@ class Registry(unittest.TestCase):
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_sdk_wide_rules_change_what_their_names_say(self):
-        # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
-        # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.
+        # Every SDK-wide rule locates its target structurally (or by reviewed loop bytes for placement), preserving destination registers.
+        # Verify positive matches, non-overlap between old_vamm and align, and fail-closed rejection on broken invariants.
         import nso_asm, nso_match
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
         rules = {r['name']: r for r in m.MATCH_CUTS['sdk']}
         for rule in m.MATCH_CUTS['sdk']:
             with self.subTest(rule=rule['name']):
-                if rule['name'] == m.old_vamm:
-                    self.assertEqual(
-                        [[(old, new) for _, old, new, _ in fn['cuts']] for fn in rule['functions']],
-                        [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
-                    )
-                    continue
                 self.assertTrue(callable(rule.get('locate')))
 
         NOP = 0xd503201f
@@ -2175,8 +2169,56 @@ class Registry(unittest.TestCase):
             ws[49] = 0xd65f03c0
             return ws
 
-        def make_align_fn(*, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True):
+        def make_old_vamm_node_fn(
+            start,
+            *,
+            rd0=9,
+            rd1=10,
+            orr=True,
+            direct_limit_store=False,
+            pad=0,
+            with_stp_base_size=True,
+            with_limit_store=True,
+            with_unit_heap=True,
+            with_occ_store=True,
+            with_sentinel=True,
+            alloc_helper=0x100,
+        ):
+            ws = [NOP] * (56 + pad)
+            p = pad
+            c0 = (0x320203e0 if orr else 0x52a80000) | rd0
+            c1 = (0x320203e0 if orr else 0x52a80000) | rd1
+            ws[p + 1] = 0xaa0003f4                                # mov x20, x0
+            ws[p + 2] = 0xaa0103e8                                # mov x8, x1
+            ws[p + 3] = 0x321403e1 if orr else 0x52820001         # mov w1, #0x1000
+            ws[p + 4] = 0xaa1403f5                                # mov x21, x20
+            ws[p + 5] = c0
+            if with_stp_base_size:
+                ws[p + 6] = 0xa9000a88                            # stp x8, x2, [x20]
+            ws[p + 7] = 0x8b000100 | (rd0 << 16) | rd0            # add x<rd0>, x8, x<rd0>
+            if with_limit_store:
+                if direct_limit_store:
+                    ws[p + 9] = 0xf9001680 | rd0                  # str x<rd0>, [x20, #0x28]
+                else:
+                    ws[p + 8] = 0xf8018ea8                        # str x8, [x21, #0x18]!
+                    ws[p + 9] = 0xf9000aa0 | rd0                  # str x<rd0>, [x21, #0x10]
+            ws[p + 11] = nso_asm.BL(start + (p + 11) * 4, 0x140)  # bl AllocateMemoryPages
+            if with_unit_heap:
+                ws[p + 16] = 0x321403e1 if orr else 0x52820001    # mov w1, #0x1000
+                ws[p + 17] = 0x321c07e2 if orr else 0x52800602    # mov w2, #0x30
+            ws[p + 20] = nso_asm.BL(start + (p + 20) * 4, 0x180)  # bl UnitHeap::Initialize
+            ws[p + 24] = nso_asm.BL(start + (p + 24) * 4, alloc_helper)  # bl alloc_node
+            ws[p + 28] = c1
+            if with_occ_store:
+                ws[p + 30] = 0xa9020109 | (rd1 << 10)             # stp x9, x<rd1>, [x8, #0x20]
+            if with_sentinel:
+                ws[p + 36] = 0xa9027d09                           # stp x9, xzr, [x8, #0x20]
+            ws[p + 55] = 0xd65f03c0
+            return ws, (p + 5) * 4, (p + 28) * 4
+
+        def make_align_fn(start=0x400, *, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True, alloc_helper=0x100):
             ws = [NOP] * 60
+            ws[4] = nso_asm.BL(start + 16, alloc_helper)
             ws[10] = 0xd35efc00 | (sz_hi << 5) | 10   # lsr x10, x<sz_hi>, #0x1e
             ws[11] = 0xd359fc00 | (sz_mid << 5) | 9   # lsr x9, x<sz_mid>, #0x19
             ws[12] = (0x320703e0 if orr else 0x52a04000) | r32m
@@ -2191,23 +2233,35 @@ class Registry(unittest.TestCase):
             ws[59] = 0xd65f03c0
             return ws
 
-        node_rule, align_rule = rules[m.node_area], rules[m.alignment]
+        vamm_rule, node_rule, align_rule = rules[m.old_vamm], rules[m.node_area], rules[m.alignment]
         # The old allocator also matches the structural size-class test. Only
-        # a complete constructor + allocator pair owns its 1 GB instruction.
-        ctor = [0x320203e9, 0x320203ea, 0xd65f03c0]
-        img = make_sdk_image({0x100: ctor, 0x400: make_align_fn(orr=True)})
-        legacy = nso_match.Image(img, 0x2000).patch_recipe([
-            (0x100, 'e9030232', '0980a052', 'limit'),
-            (0x104, 'ea030232', '0a80a052', 'occupied'),
-            (0x438, 'ea030232', '0a40a052', 'alignment'),
-        ], m.old_vamm)
-        with mock.patch.dict(m.MATCH_CUTS, sdk=[legacy, node_rule, align_rule]):
-            def resolve_sdk(data):
-                return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
-            self.assertEqual([(c[0], c[2]) for c in resolve_sdk(img)],
-                             [(0x100, '0980a052'), (0x104, '0a80a052'), (0x438, '0a40a052')])
-            self.assertEqual([c[2] for c in resolve_sdk(make_sdk_image({0x400: make_align_fn(orr=True)}))],
-                             ['0b04a052', '0a04a052', '0804a052'])
+        # a complete old constructor + allocator pair owns its 1 GB instruction.
+        old_ctor, c0_off, c1_off = make_old_vamm_node_fn(0x200)
+        img_old = make_sdk_image({
+            0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+            0x200: old_ctor, 0x400: make_align_fn(0x400, orr=True),
+        })
+        def resolve_sdk(data):
+            return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(img_old)],
+            [(0x200 + c0_off, '0980a052'), (0x200 + c1_off, '0a80a052'), (0x438, '0a40a052')],
+        )
+        # Without the 0x40000000 constructor, align() owns all three size classes (SDK 7–18 behavior).
+        self.assertEqual(
+            [c[2] for c in resolve_sdk(make_sdk_image({0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, orr=True)}))],
+            ['0b04a052', '0a04a052', '0804a052'],
+        )
+        # Reallocated registers, shifted prologue, movz encoding, and direct [x20, #0x28] limit store.
+        old_ctor2, c0_off2, c1_off2 = make_old_vamm_node_fn(0x200, rd0=12, rd1=13, orr=False, direct_limit_store=True, pad=4)
+        img_old2 = make_sdk_image({
+            0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+            0x200: old_ctor2, 0x400: make_align_fn(0x400, r32m=15, r1g=14, r4m=13, mid=12, out=11, orr=False),
+        })
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(img_old2)],
+            [(0x200 + c0_off2, '0c80a052'), (0x200 + c1_off2, '0d80a052'), (0x438, '0e40a052')],
+        )
 
         for label, fns, exp_offs, exp_news in [
             ('node_mov_reallocated_regs', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, rd0=12, rd1=14)},
@@ -2221,23 +2275,32 @@ class Registry(unittest.TestCase):
                 self.assertEqual([c[2] for c in cuts], exp_news)
 
         for label, fns, exp_news in [
-            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(r32m=15, r1g=14, r4m=13, mid=12, out=11)},
+            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, r32m=15, r1g=14, r4m=13, mid=12, out=11)},
              ['0f04a052', '0e04a052', '0d04a052']),
-            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True)},
+            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, orr=True)},
              ['0b04a052', '0a04a052', '0804a052']),
         ]:
             with self.subTest(pos=label):
                 cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [align_rule], lambda _: None, red=False)
                 self.assertEqual([c[2] for c in cuts], exp_news)
 
+        helpers = {0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0], 0x1c0: [0xd65f03c0]}
         for label, rule, fns in [
+            ('old_vamm_missing_stp_base_size', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_stp_base_size=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_limit_store', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_limit_store=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_unit_heap', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_unit_heap=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_occ_store', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_occ_store=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_sentinel', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_sentinel=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_no_shared_callee', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, alloc_helper=0x100)[0], 0x400: make_align_fn(0x400, orr=True, alloc_helper=0x1c0)}),
+            ('old_vamm_no_align', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0]}),
+            ('old_vamm_ambiguous', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0], 0x600: make_old_vamm_node_fn(0x600)[0], 0x400: make_align_fn(0x400, orr=True)}),
             ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
             ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),
             ('node_ambiguous', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400), 0x600: make_node_fn(0x600)}),
-            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(sz_hi=20, sz_mid=19)}),
-            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_csel=False)}),
-            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_guard=False)}),
-            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(), 0x600: make_align_fn()}),
+            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, sz_hi=20, sz_mid=19)}),
+            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, with_csel=False)}),
+            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, with_guard=False)}),
+            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400), 0x600: make_align_fn(0x600)}),
         ]:
             with self.subTest(neg=label):
                 self.assertEqual(nso_match.resolve(make_sdk_image(fns), 0x2000, [rule], lambda _: None, red=False), [])

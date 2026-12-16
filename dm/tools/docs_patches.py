@@ -487,7 +487,7 @@ def page():
          *[f'- **{arrow(e)}**, {e["purpose"]}, {status(e)}, {checked(e)}: {e["what"]}. {reason(e)}' for e in sdk_bind], '',
          *sdk_lines, '',
          '### SDK-wide function-matched rules', '',
-         'Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`), by reviewed loop bytes (`place`, `alias_only`), or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
+         'Applied to the `sdk` of any build without CUTS, located structurally (`vamm`, `node`, `align`) or by reviewed loop bytes (`place`, `alias_only`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
          *rule_lines, '',
          *(['## Engine-wide rules', '',
             f'Applied automatically across every game\'s `main` module ({link(ENGINE)}, classified by `dm/tools/patch_classify.py` as `engine`-bound):', '',

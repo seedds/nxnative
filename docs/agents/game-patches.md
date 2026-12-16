@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 63 `fingerprint` / `fingerprint + find` groups (27 already carrying multiple variants), and 63 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 62 `fingerprint` / `fingerprint + find` groups (27 already carrying multiple variants), and 64 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -108,7 +108,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `structural` |
-| [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
+| [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
 | [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 | `fixed` |
@@ -625,9 +625,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), `0100CBF022E18000`, [patches.py](../../dm/games/0100CBF022E18000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: FrameLock_InitModule and its callers on 1.00 and 1.10: Visual Concepts default frame lock 2 → 1 vsync. The per-title default feeds both the engine clock and presentation, and the same function matches across builds
+- **`game`**, frame rate, at goal, checked: structural locator (exported _Z20FrameLock_InitModulev + channel-table/max-reduction verification and stripped fallback) verified with byte-identical rewrite parity on 1.00 (main+0xffa140) and 1.10 (main+0x1009350): Visual Concepts default frame lock 2 → 1 vsync. The per-title default feeds both the engine clock and presentation, and the same function matches across builds
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Visual Concepts default frame lock 2 → 1 vsync: 1 function, 1 cut
+- **anchored cut** (`structural`, `main` of builds without CUTS): Visual Concepts default frame lock 2 → 1 vsync: its image-anchored locator
 
 ### Need For Speed™ Hot Pursuit Remastered
 

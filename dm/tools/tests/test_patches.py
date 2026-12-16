@@ -2785,6 +2785,84 @@ class Registry(unittest.TestCase):
                 self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def test_nba_2k26_default_frame_lock_locator(self):
+        import struct
+        from nso_asm import B, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100CBF022E18000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_fn(start, *, pad=0, reg_a=8, reg_b=9, base_reg=19, max_reg=9,
+                    drop_ones=False, drop_pair=False, n_gt=7, drop_clamp=False,
+                    ret_instead_of_tail=False):
+            ws = [NOP] * pad
+            ws.append(NOP if drop_ones else (0xb20003e0 | reg_a))               # mov xA, #0x100000001
+            twos_off = len(ws) * 4
+            ws.append(0xd2c00040 | reg_b)                                       # mov xB, #0x200000000
+            ws.append(0xf9002000 | (base_reg << 5) | reg_a)                     # str xA, [xBase, #0x40]
+            ws.append(0xa9007c00 | (base_reg << 5) | 31)                        # stp xzr, xzr, [xBase]
+            ws.append(0xb9005000 | (base_reg << 5) | 31)                        # str wzr, [xBase, #0x50]
+            ws.append(0xa9030000 | (reg_a << 10) | (base_reg << 5) | reg_a)     # stp xA, xA, [xBase, #0x30]
+            ws.append(0xa9017c00 | (base_reg << 5) | 31)                        # stp xzr, xzr, [xBase, #0x10]
+            if not drop_pair:
+                ws.append(0xa9020000 | (reg_a << 10) | (base_reg << 5) | reg_b) # stp xB, xA, [xBase, #0x20]
+            ws.append(0xf9002c00 | (base_reg << 5) | 31)                        # str xzr, [xBase, #0x58]
+            for _ in range(n_gt):
+                ws.append(0x1a8ac000 | (max_reg << 5) | max_reg)                # csel wM, wM, w10, gt
+            if not drop_clamp:
+                ws.append(0x7100041f | (max_reg << 5))                          # cmp wM, #1
+                ws.append(0x1a9fc400 | (max_reg << 5) | max_reg)                # csinc wM, wM, wzr, gt
+                ws.append(0x1a9f0000 | (max_reg << 5))                          # csel w0, wM, wzr, eq
+            ws.append(0xd65f03c0 if ret_instead_of_tail else B(start + len(ws) * 4, 0x100))
+            return ws, twos_off
+
+        def make_img(*, fn_at=0x400, export_sym=True, bad_export_body=False, duplicate=False, **kw):
+            fn_ws, twos_off = make_fn(fn_at, **kw)
+            fns = {0x100: [0xd65f03c0], fn_at: [NOP, 0xd65f03c0] if bad_export_body else fn_ws}
+            if duplicate:
+                fns[0x800], _ = make_fn(0x800, **kw)
+            out = self._make_fde_image(fns)
+            if export_sym:
+                out.extend(bytes(0x2000))
+                struct.pack_into('<i', out, 0x24, 0x4000 - 0x20)                # MOD0->DT_DYNAMIC at 0x4000
+                symtab, strtab = 0x4200, 0x4400
+                raw = m._init_symbol.encode('ascii') + b'\0'
+                out[strtab + 1:strtab + 1 + len(raw)] = raw
+                struct.pack_into('<IBBHQQ', out, symtab + 24, 1, 0x12, 0, 2, fn_at, len(fns[fn_at]) * 4)
+                dyn = [(5, strtab), (6, symtab), (11, 24), (0, 0)]
+                for i, (t, v) in enumerate(dyn):
+                    struct.pack_into('<qQ', out, 0x4000 + i * 16, t, v)
+            return out, fn_at + twos_off
+
+        # Positive 1: exported symbol, canonical registers
+        img, cut_at = make_img(export_sym=True)
+        cuts = resolve(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(cut_at, '4900c0d2', '2900c0d2')])
+
+        # Positive 2: stripped binary fallback, shifted offset, reallocated registers
+        img2, cut_at2 = make_img(
+            fn_at=0x600, pad=3, reg_a=10, reg_b=11, base_reg=20, max_reg=12, export_sym=False,
+        )
+        cuts2 = resolve(img2, 0x2000, [rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts2], [(cut_at2, '4b00c0d2', '2b00c0d2')])
+
+        # Fail-closed negatives
+        for label, bad_img in (
+            ('drop_ones', make_img(export_sym=False, drop_ones=True)[0]),
+            ('drop_pair', make_img(export_sym=False, drop_pair=True)[0]),
+            ('too_few_gt', make_img(export_sym=False, n_gt=3)[0]),
+            ('drop_clamp', make_img(export_sym=False, drop_clamp=True)[0]),
+            ('no_tail_branch', make_img(export_sym=False, ret_instead_of_tail=True)[0]),
+            ('bad_export_body', make_img(export_sym=True, bad_export_body=True, duplicate=True)[0]),
+            ('duplicate_stripped', make_img(export_sym=False, duplicate=True)[0]),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue

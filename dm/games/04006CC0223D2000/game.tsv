@@ -34,3 +34,6 @@ shader_note	HITMAN World of Assassination shaders
 
 # ---- Graphics ----
 depth_mode	zero
+# HITMAN requests two ticks per frame but advances with elapsed time.
+present_interval	display
+fps_target	60

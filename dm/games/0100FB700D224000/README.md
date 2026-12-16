@@ -15,3 +15,4 @@ Apple M4 Pro at 1920 × 1080 with audio enabled. Timing uses elapsed wall time b
 ## Found on this game
 
 - [OpenGL struct arrays and scalar boolean mix](../../../docs/reference/rendering.md#opengl-struct-arrays-and-scalar-boolean-mix) (resolved). Seven fragment shaders failed to compile during capture before a null access at `main+0x2e0b48`. A clean capture now compiles all 22 stages and reaches the frame loop.
+- [Monotonic clock context conversion during SDK initialization](../../../docs/reference/services.md#monotonic-clock-context-conversion-during-sdk-initialization) was observed on the separate Korean release (1.0.0, SDK 5.4, `0100BEA00B9A4000`).

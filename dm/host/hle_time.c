@@ -124,7 +124,7 @@ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE
 }
 // The adjustable user clock (Animal Crossing: New Horizons 3.0.3, whose days follow it): the SDK keeps it in a MonotonicSystemClock that Adjust sets from the user clock's context, and its
 // GetCurrentTime reads the time service's shared memory, which the host never maps (an abort in MonotonicSystemClock::GetCurrentTime, sdk+0x4421cc on that build). On the host the user clock
-// is the host's own clock, so it is this one too; Adjust runs natively (it reads the user clock context, a host take-over) and only sets the SDK's copy. Its other readers and the
+// is the host's own clock, so it is this one too. Adjust reads the user clock context and sets the SDK's copy through SetSystemClockContext below. Its other readers and the
 // adjustable network clock's follow the user clock context below
 HLE_FORCE("_ZN2nn4time25AdjustableUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", "adjustable user clock → host time(), as the user clock", Result, h_time_AdjGetCurrentTime, int64_t *out) { return h_time_GetCurrentTime(out); }
 // The network clock: a Switch keeps it from its last time sync, so one that has ever been online reads it offline too. The host's clock is set from the network, so on the host the
@@ -195,6 +195,22 @@ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18Sy
           Result, h_time_GetContext, uint8_t *out) {
     read_clock_context(out, fixed_time());
     return RES_OK;
+}
+// SDK 5's MonotonicSystemClock::SetSystemClockContext asks the time service to translate a changed context into an offset from system ticks; Initialize opens no service here.
+// Its object holds an adjusted flag at +0, the tick offset at +8, and the context at +0x10 (sdk+0x211a20 on Layton's Mystery Journey). Translate the host's steady-clock
+// context into the same guest tick domain the SDK's GetCurrentTime uses. A foreign steady source cannot be translated; SDK 5 handles 0xcc74 as an unavailable clock.
+HLE_FORCE("_ZN2nn4time6detail20MonotonicSystemClock21SetSystemClockContextENS0_18SystemClockContextE", "translate the host clock context into the guest tick domain", Result, h_time_SetMonotonicContext,
+          uint8_t *clock, const uint8_t *ctx) {
+    if (!memcmp(clock + 0x10, ctx, 0x20)) return RES_OK;
+    uint8_t steady[0x18]; h_time_SteadyNow(steady);
+    Result r = 0xcc74;
+    if (!memcmp(ctx + 0x10, steady + 8, 16)) {
+        int64_t offset, seconds; memcpy(&offset, ctx, 8); memcpy(&seconds, steady, 8);
+        offset += seconds - (int64_t)(guest_ns() / 1000000000ull);
+        memcpy(clock + 8, &offset, 8); clock[0] = 1; r = RES_OK;
+    } else clock[0] = 0;
+    memcpy(clock + 0x10, ctx, 0x20);
+    return r;
 }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock3nowEv", "user clock → host time()", int64_t, h_time_now, void) {
     int64_t ft = fixed_time(); return ft >= 0 ? ft : time(NULL); }

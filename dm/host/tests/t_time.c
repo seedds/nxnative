@@ -209,6 +209,14 @@ int main(void) {
     // Before the first snapshot: h_time_GetCurrentTime reads DM_FIXED_TIME once and caches it
     setenv("DM_FIXED_TIME", "1700000000", 1);
     setenv("TZ", "UTC", 1); tzset();
+    Result (*set_context)(uint8_t *, const uint8_t *) = hook("_ZN2nn4time6detail20MonotonicSystemClock21SetSystemClockContextENS0_18SystemClockContextE");
+    uint8_t clock_obj[0x40] = {0}, clock_ctx[0x20], foreign[0x20];
+    h_time_GetContext(clock_ctx);
+    CHECK(set_context && set_context(clock_obj, clock_ctx) == RES_OK, "adjustable clock accepts the host context");
+    int64_t clock_now = get64(clock_obj, 8) + (int64_t)(guest_ns() / 1000000000ull);
+    CHECK(clock_obj[0] == 1 && llabs(clock_now - 1700000000) <= 1 && !memcmp(clock_obj + 0x10, clock_ctx, 0x20), "adjustable clock stores tick offset and context");
+    memcpy(foreign, clock_ctx, sizeof foreign); foreign[0x10] ^= 1;
+    CHECK(set_context(clock_obj, foreign) == 0xcc74 && clock_obj[0] == 0, "foreign steady source leaves the clock unadjusted");
     CHECK(snap(a) == RES_OK, "snapshot a");
     CHECK(a[0xcd] == 1, "standard snapshot type is 1");
     // Both entries must stay inside the SDK's 0xd0-byte buffer, including the type near its end.

@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 71 `fingerprint` / `fingerprint + find` groups (29 already carrying multiple variants), and 55 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 70 `fingerprint` / `fingerprint + find` groups (29 already carrying multiple variants), and 56 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -152,7 +152,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 4 | 3 | 0 | `game` ×7 | `structural`, `fingerprint` |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 | `structural` |
-| [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
+| [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` | `structural` |
 | [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` | `fingerprint` |
@@ -1074,9 +1074,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md), `010051F0207B2000`, [patches.py](../../dm/games/010051F0207B2000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: unique function match and rewritten stub on 1.0.0 and 1.0.2; island timing on 1.0.2 at 60 fps and with injected late presents: frame interval from the host step. The game's own interval controller feeds its update clock. The shared NVN pacing needs to pass its step to that controller.
+- **`game`**, frame rate, at goal, checked: unique structural match and rewritten stub on 1.0.0 and 1.0.4 (1.0.2 shares the 1.0.0 controller); 1.0.2 island timing and 1.0.4 Mac opening timing at 60 fps: frame interval from the host step. The game's own interval controller feeds its update clock. The shared NVN pacing needs to pass its step to that controller.
 
-- **function-matched frame step** (`main` of builds without FRAME_STEP): frame interval from the host step: a function of 0x28c bytes, `+0x2c` in it
+- **anchored frame step** (`main` of builds without FRAME_STEP): frame interval from the host step: interval controller entry guard, 60 Hz apply block, and nvnWindowSetPresentInterval tail, its sites checked in each build's code; on the reviewed builds `+0x2c` in it
 
 ### Trails in the Sky 1st Chapter
 

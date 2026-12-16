@@ -276,6 +276,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hades](0100535012974000/README.md) | `0100535012974000` | 1.0.38233 | 9.3.0 | Supergiant Games' engine (The Forge) | Vulkan | — |
 | [Hades II](0100A00019DE0000/README.md) | `0100A00019DE0000` | 1.0.141667 (and base game) | 20.5.15 (base game: 19.3.9) | Supergiant Games' engine | NVN | — |
 | [Hand of Fate 2](01003620068EA000/README.md) | `01003620068EA000` | 1.0.5 (Mac opening verified) | 4.5.0 | Unity 2017.4.0f1 IL2CPP, FMOD | NVN | — |
+| [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](0400839022642001/README.md) | `0400839022642001` | 1.1.0 (Switch 2) | 20.5.24 (Ounce) | Unity 6000.3.7f1 IL2CPP, FMOD | NVN2 | — |
 | [Hitman: Absolution](010037C022390000/README.md) | `010037C022390000` | 1.4_107768 (Mac prologue verified) | 22.2.0 | IO Interactive's Glacier 2 (Feral Interactive), FMOD | NVN | <!-- frame-rate-note --> [60 fps default](010037C022390000/README.md#frame-rate) |
 | [HITMAN World of Assassination – Signature Edition](04006CC0223D2000/README.md) | `04006CC0223D2000` | 1.0.12 (Switch 2, Mac offline prologue verified) | 20.5.1 (Ounce) | IO Interactive's Glacier, Wwise | NVN2 | [60 fps target](04006CC0223D2000/README.md#frame-rate) |
 | [Hogwarts Legacy](0100F7E00C70E000/README.md) | `0100F7E00C70E000` | 1.0.5 | 17.5.4 | Unreal Engine 4.27, Wwise, Bink | NVN | [60 fps target](0100F7E00C70E000/README.md#frame-rate) |

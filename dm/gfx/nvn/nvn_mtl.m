@@ -17162,6 +17162,62 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
     return nil;
 }
 static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) { return arch_lookup_ex(d, plain, from_run, NULL); }
+// Optional dm_sparse_off (DMSH_SPARSE_OFF_FC = 219) fallback for Apple LLVM AGX RegisterCoalescer crashes (GitHub issue #4112):
+// dm_sparse_off = true is a pure dead-code-elimination optimization; dm_sparse_off = false is semantically identical on non-sparse draws.
+static int fd_sparse_off_true(MTL4FunctionDescriptor *fd) {
+    if (![fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) return 0;
+    NSDictionary<NSNumber *, NSArray *> *m = fc_lookup(((MTL4SpecializedFunctionDescriptor *)fd).constantValues);
+    NSArray *ent = m[@(DMSH_SPARSE_OFF_FC)];
+    return ent.count == 2 && [ent[0] isEqualToString:@"ConstantBool"] && [ent[1] boolValue];
+}
+static MTL4FunctionDescriptor *fd_sparse_off_false(MTL4FunctionDescriptor *fd) {
+    if (!fd_sparse_off_true(fd)) return fd;
+    MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fd;
+    MTLFunctionConstantValues *cv = [sd.constantValues copy];
+    if (!cv) return fd;
+    NSDictionary *orig = fc_lookup(sd.constantValues);
+    if (orig.count) objc_setAssociatedObject(cv, &g_fc_key, [orig mutableCopy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
+    return fn4_spec_desc((MTL4LibraryFunctionDescriptor *)sd.functionDescriptor, cv);
+}
+static MTL4PipelineDescriptor *mtl4_desc_sparse_off_false(MTL4PipelineDescriptor *d) {
+    if ([d isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
+        MTL4RenderPipelineDescriptor *r = (MTL4RenderPipelineDescriptor *)d;
+        if (!fd_sparse_off_true(r.vertexFunctionDescriptor) && !fd_sparse_off_true(r.fragmentFunctionDescriptor)) return nil;
+        MTL4RenderPipelineDescriptor *c = [r copy];
+        c.vertexFunctionDescriptor = fd_sparse_off_false(r.vertexFunctionDescriptor);
+        c.fragmentFunctionDescriptor = fd_sparse_off_false(r.fragmentFunctionDescriptor);
+        return c;
+    }
+    if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
+        MTL4MeshRenderPipelineDescriptor *m = (MTL4MeshRenderPipelineDescriptor *)d;
+        if (!fd_sparse_off_true(m.objectFunctionDescriptor) && !fd_sparse_off_true(m.meshFunctionDescriptor) && !fd_sparse_off_true(m.fragmentFunctionDescriptor)) return nil;
+        MTL4MeshRenderPipelineDescriptor *c = [m copy];
+        c.objectFunctionDescriptor = fd_sparse_off_false(m.objectFunctionDescriptor);
+        c.meshFunctionDescriptor = fd_sparse_off_false(m.meshFunctionDescriptor);
+        c.fragmentFunctionDescriptor = fd_sparse_off_false(m.fragmentFunctionDescriptor);
+        return c;
+    }
+    if ([d isKindOfClass:MTL4ComputePipelineDescriptor.class]) {
+        MTL4ComputePipelineDescriptor *cp = (MTL4ComputePipelineDescriptor *)d;
+        if (!fd_sparse_off_true(cp.computeFunctionDescriptor)) return nil;
+        MTL4ComputePipelineDescriptor *c = [cp copy];
+        c.computeFunctionDescriptor = fd_sparse_off_false(cp.computeFunctionDescriptor);
+        return c;
+    }
+    return nil;
+}
+// Archive lookup that falls back to dm_sparse_off = false on miss (zero cost on dm_sparse_off = true hits or shaders without dm_sparse_off).
+static id arch_lookup_sparse_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, int *from_bundle, MTL4PipelineDescriptor **fb_used) {
+    if (fb_used) *fb_used = nil;
+    id ps = arch_lookup_ex(d, plain, from_run, from_bundle);
+    if (ps) return ps;
+    MTL4PipelineDescriptor *fb = mtl4_desc_sparse_off_false(d);
+    if (!fb) return nil;
+    ps = arch_lookup_ex(fb, plain, from_run, from_bundle);
+    if (ps && fb_used) *fb_used = fb;
+    return ps;
+}
 static ArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
 static _Atomic uint64_t g_ep_t0;   // when the current period began (bp_now): a prewarm's timer flush hands it over once it is old enough (arch_warm_flush_due)
 static _Atomic int g_arch_cap;   // Published once the archive is ready for saves from another thread
@@ -17991,6 +18047,126 @@ static id<MTLComputePipelineState> arch_capture_cs_try(MTL4ComputePipelineDescri
     return ps;
 }
 static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) { return arch_capture_cs_try(d, e, captured, fn_wait_ms(), NULL); }
+// In-process memory of stages / stage combinations that crashed MTLCompilerService under dm_sparse_off = true and compiled cleanly under false (issue #4112).
+// Avoids repeating compiler deaths across variants or pairs sharing the same crashing shader in a run without an offline archive.
+static os_unfair_lock g_sparse_bad_lock = OS_UNFAIR_LOCK_INIT;
+static nvn_hmap g_sparse_bad = {.klen = sizeof(uint64_t)};
+static int sparse_stage_ids(MTL4FunctionDescriptor *f0, MTL4FunctionDescriptor *f1, MTL4FunctionDescriptor *f2, uint64_t out[4]) {
+    MTL4FunctionDescriptor *fs[3] = {f0, f1, f2}; uint64_t single[3]; int n = 0;
+    for (int i = 0; i < 3; i++) if (fd_sparse_off_true(fs[i])) { uint64_t id = fn_id(fs[i]); if (id) single[n++] = id; }
+    if (!n) return 0;
+    uint64_t comb = 0x517cc1b727220a95ull;
+    for (int i = 0; i < n; i++) comb = (comb ^ single[i]) * 0x9e3779b97f4a7c15ull;
+    int m = 0;
+    out[m++] = comb ? comb : 1;
+    for (int i = 0; i < n; i++) out[m++] = single[i];
+    return m;
+}
+static int sparse_stage_known_bad(MTL4FunctionDescriptor *f0, MTL4FunctionDescriptor *f1, MTL4FunctionDescriptor *f2) {
+    uint64_t ids[4]; int m = sparse_stage_ids(f0, f1, f2, ids);
+    if (!m) return 0;
+    os_unfair_lock_lock(&g_sparse_bad_lock);
+    int hit = 0;
+    for (int i = 0; i < m && !hit; i++) hit = nvn_hm_get(&g_sparse_bad, &ids[i]) != NULL;
+    os_unfair_lock_unlock(&g_sparse_bad_lock);
+    return hit;
+}
+static void sparse_stage_mark_bad(MTL4FunctionDescriptor *f0, MTL4FunctionDescriptor *f1, MTL4FunctionDescriptor *f2) {
+    uint64_t ids[4]; int m = sparse_stage_ids(f0, f1, f2, ids);
+    if (!m) return;
+    os_unfair_lock_lock(&g_sparse_bad_lock);
+    // Always record the combined stage set; only record a single stage ID when a single stage declares dm_sparse_off (so an innocent partner stage is never tainted).
+    nvn_hm_put(&g_sparse_bad, &ids[0], (void *)1);
+    if (m == 2) nvn_hm_put(&g_sparse_bad, &ids[1], (void *)1);
+    os_unfair_lock_unlock(&g_sparse_bad_lock);
+}
+static void sparse_desc_stages(MTL4PipelineDescriptor *d, MTL4FunctionDescriptor *__strong out[3]) {
+    out[0] = out[1] = out[2] = nil;
+    if ([d isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
+        MTL4RenderPipelineDescriptor *r = (MTL4RenderPipelineDescriptor *)d;
+        out[0] = r.vertexFunctionDescriptor; out[1] = r.fragmentFunctionDescriptor;
+    } else if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
+        MTL4MeshRenderPipelineDescriptor *m = (MTL4MeshRenderPipelineDescriptor *)d;
+        out[0] = m.objectFunctionDescriptor; out[1] = m.meshFunctionDescriptor; out[2] = m.fragmentFunctionDescriptor;
+    } else if ([d isKindOfClass:MTL4ComputePipelineDescriptor.class]) {
+        out[0] = ((MTL4ComputePipelineDescriptor *)d).computeFunctionDescriptor;
+    }
+}
+static int sparse_desc_known_bad(MTL4PipelineDescriptor *d) {
+    MTL4FunctionDescriptor *s[3]; sparse_desc_stages(d, s);
+    return sparse_stage_known_bad(s[0], s[1], s[2]);
+}
+static void sparse_desc_mark_bad(MTL4PipelineDescriptor *d) {
+    MTL4FunctionDescriptor *s[3]; sparse_desc_stages(d, s);
+    sparse_stage_mark_bad(s[0], s[1], s[2]);
+}
+static void arch_pkg_drop_superseded(MTL4PipelineDescriptor *d) {
+    if (!arch_pkg_on()) return;
+    uint64_t k = arch_key(d);
+    if (!k) return;
+    os_unfair_lock_lock(&g_pkg_lock);
+    ArchPkgItem *it = g_pkg_items[@(k)];
+    if (it && it->state != ARCH_PKG_WRITTEN) { it->state = ARCH_PKG_REJECTED; it->desc = nil; }
+    os_unfair_lock_unlock(&g_pkg_lock);
+}
+static id<MTLRenderPipelineState> arch_capture_sparse_try(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured, int wait_ms, int *busy, MTL4PipelineDescriptor **fb_used) {
+    if (fb_used) *fb_used = nil;
+    MTL4PipelineDescriptor *fb = mtl4_desc_sparse_off_false(d);
+    if (fb && sparse_desc_known_bad(d)) {
+        id<MTLRenderPipelineState> ps = arch_capture_try(fb, e, vd, captured, wait_ms, busy);
+        if (ps && fb_used) *fb_used = fb;
+        return ps;
+    }
+    NSError *e1 = nil;
+    id<MTLRenderPipelineState> ps = arch_capture_try(d, &e1, vd, captured, wait_ms, busy);
+    if (!ps && (!busy || !*busy) && fb && err_compiler_died(e1)) {
+        arch_pkg_drop_superseded(d);
+        NSError *e2 = nil;
+        ps = arch_capture_try(fb, &e2, vd, captured, wait_ms, busy);
+        if (ps) {
+            sparse_desc_mark_bad(d);
+            MLOG("pipeline compiled with dm_sparse_off=false after compiler crash");
+            if (fb_used) *fb_used = fb;
+            return ps;
+        }
+        if (e) *e = e2 ?: e1;
+        return nil;
+    }
+    if (e && e1) *e = e1;
+    return ps;
+}
+static id<MTLRenderPipelineState> arch_capture_sparse(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) {
+    return arch_capture_sparse_try(d, e, vd, captured, fn_wait_ms(), NULL, NULL);
+}
+static id<MTLComputePipelineState> arch_capture_cs_sparse_try(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured, int wait_ms, int *busy, MTL4ComputePipelineDescriptor **fb_used) {
+    if (fb_used) *fb_used = nil;
+    MTL4ComputePipelineDescriptor *fb = (MTL4ComputePipelineDescriptor *)mtl4_desc_sparse_off_false(d);
+    if (fb && sparse_desc_known_bad(d)) {
+        id<MTLComputePipelineState> ps = arch_capture_cs_try(fb, e, captured, wait_ms, busy);
+        if (ps && fb_used) *fb_used = fb;
+        return ps;
+    }
+    NSError *e1 = nil;
+    id<MTLComputePipelineState> ps = arch_capture_cs_try(d, &e1, captured, wait_ms, busy);
+    if (!ps && (!busy || !*busy) && fb && err_compiler_died(e1)) {
+        arch_pkg_drop_superseded(d);
+        NSError *e2 = nil;
+        ps = arch_capture_cs_try(fb, &e2, captured, wait_ms, busy);
+        if (ps) {
+            sparse_desc_mark_bad(d);
+            MLOG("compute pipeline compiled with dm_sparse_off=false after compiler crash");
+            if (fb_used) *fb_used = fb;
+            return ps;
+        }
+        if (e) *e = e2 ?: e1;
+        return nil;
+    }
+    if (e && e1) *e = e1;
+    return ps;
+}
+static id<MTLComputePipelineState> arch_capture_cs_sparse(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) {
+    return arch_capture_cs_sparse_try(d, e, captured, fn_wait_ms(), NULL, NULL);
+}
 // Metal opens a pipeline archive through NSData with NSDataReadingMappedIfSafe — both at newArchiveWithURL and lazily on an archive's first use in MTL4CompilerTaskOptions.lookupArchives
 // (AGX Metal4To3ConversionUtility::convertBinaryArchives). Foundation counts a file on an external drive as unsafe to map and synchronously reads the whole file into heap memory for the
 // run (docs/reference/memory.md). Neither Metal API offers a mapping option, so once Metal 4 archives are initialized we install a permanent NSData guard that upgrades MappedIfSafe reads
@@ -18158,7 +18334,7 @@ static void arch_harvest(MTL4PipelineDescriptor *d, int compact) {
     if (compact) atomic_fetch_add(&g_compact_harvests, 1);
     dispatch_async(arch_harvest_q(), ^{ @autoreleasepool {
         NSError *ce = nil; int cap = 0, compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
-        id ps = compute ? (id)arch_capture_cs((MTL4ComputePipelineDescriptor *)d, &ce, &cap) : (id)arch_capture(d, &ce, 0, &cap);
+        id ps = compute ? (id)arch_capture_cs_sparse((MTL4ComputePipelineDescriptor *)d, &ce, &cap) : (id)arch_capture_sparse(d, &ce, 0, &cap);
         if (cap) { if (compact) g_compacted++; arch_note_new(); }
         else if (compact) g_compact_bad = 1;
         if (!ps) {
@@ -18197,14 +18373,20 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
 static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError **e) {   // off: without the border corrections (fn_off), the common dispatch's
     pso4_init();
     MTL4FunctionDescriptor *fd = fn4_of_b(f, off); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
+    MTL4PipelineDescriptor *fb_used = nil;
     if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd)) {   // a specialized one: fn_spec's or fn_off's, of a function with only host-specialized constants (pso_offline.py HOST_CONSTANTS)
         d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
         int from_run = 0, from_bundle = 0;
-        if ((ps = arch_lookup_ex(d, 1, &from_run, &from_bundle))) {
+        if ((ps = arch_lookup_sparse_ex(d, 1, &from_run, &from_bundle, &fb_used))) {
             atomic_fetch_add(from_bundle ? &g_cps_arch : &g_cps_run, 1);
-            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
-        } else if (g_arch_bundles.count && (ps = bundle_compute_unindexed(d))) {
-            atomic_fetch_add(&g_cps_arch, 1);
+            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(fb_used ?: d, 1);
+        } else if (g_arch_bundles.count) {
+            ps = bundle_compute_unindexed(d);
+            if (!ps) {
+                MTL4ComputePipelineDescriptor *fb = (MTL4ComputePipelineDescriptor *)mtl4_desc_sparse_off_false(d);
+                if (fb) ps = bundle_compute_unindexed(fb);
+            }
+            if (ps) atomic_fetch_add(&g_cps_arch, 1);
         }
         atomic_fetch_add(&g_cps_look_ns, bp_now() - t0);
         if (ps) return ps;
@@ -18213,11 +18395,32 @@ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError
     if (g_pre_tool && g_comp4 && d) {
         // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
         // of compiling via MTLDevice (dev_cps, a plain compile) and then compiling a second time serially on arch_harvest_q.
-        ps = arch_capture_cs(d, e, NULL);
+        ps = arch_capture_cs_sparse(d, e, NULL);
         if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); }
         return ps;
     }
-    ps = dev_cps(fn_dev_b(f, off), e);
+    int has_sp = (off & FN_OFF_SPARSE) && fd_sparse_off_true(fd);
+    MTL4ComputePipelineDescriptor *d_fb = d ? (MTL4ComputePipelineDescriptor *)mtl4_desc_sparse_off_false(d) : nil;
+    if (has_sp && sparse_stage_known_bad(fd, nil, nil)) {
+        ps = dev_cps(fn_dev_b(f, off & ~FN_OFF_SPARSE), e);
+        if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d_fb ?: d, 0); }
+        return ps;
+    }
+    NSError *e1 = nil;
+    ps = dev_cps(fn_dev_b(f, off), &e1);
+    if (!ps && has_sp && err_compiler_died(e1)) {
+        NSError *e2 = nil;
+        ps = dev_cps(fn_dev_b(f, off & ~FN_OFF_SPARSE), &e2);
+        if (ps) {
+            sparse_stage_mark_bad(fd, nil, nil);
+            MLOG("compute pipeline compiled with dm_sparse_off=false after compiler crash");
+            atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d_fb ?: d, 0);
+            return ps;
+        }
+        if (e) *e = e2 ?: e1;
+        return nil;
+    }
+    if (e && e1) *e = e1;
     if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d, 0); }
     return ps;
 }
@@ -18566,11 +18769,33 @@ static void pbase_key_of(MTLRenderPipelineDescriptor *d, uint64_t off, pbase_key
     }
 }
 // A pipeline with no Metal 4 descriptor, through the MTLDevice: from specialized functions (fn_dev_b)
-static id<MTLRenderPipelineState> pso_build_dev(MTLRenderPipelineDescriptor *d, uint64_t off, NSError **e) {
+static id<MTLRenderPipelineState> pso_build_dev_once(MTLRenderPipelineDescriptor *d, uint64_t off, NSError **e) {
     id<MTLFunction> vf = fn_dev_b(d.vertexFunction, off & FN_OFF_MASK), ff = fn_dev_b(d.fragmentFunction, off);
     if (vf == d.vertexFunction && ff == d.fragmentFunction) return dev_rps(d, e);
     MTLRenderPipelineDescriptor *dd = [d copy]; dd.vertexFunction = vf; dd.fragmentFunction = ff;
     return dev_rps(dd, e);
+}
+static id<MTLRenderPipelineState> pso_build_dev(MTLRenderPipelineDescriptor *d, uint64_t off, NSError **e) {
+    MTL4FunctionDescriptor *vfd = (off & FN_OFF_SPARSE) ? fn4_of_b(d.vertexFunction, off & FN_OFF_MASK) : nil;
+    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) && d.fragmentFunction ? fn4_of_b(d.fragmentFunction, off) : nil;
+    int has_sp = fd_sparse_off_true(vfd) || fd_sparse_off_true(ffd);
+    if (has_sp && sparse_stage_known_bad(vfd, ffd, nil))
+        return pso_build_dev_once(d, off & ~(uint64_t)FN_OFF_SPARSE, e);
+    NSError *e1 = nil;
+    id<MTLRenderPipelineState> ps = pso_build_dev_once(d, off, &e1);
+    if (!ps && has_sp && err_compiler_died(e1)) {
+        NSError *e2 = nil;
+        ps = pso_build_dev_once(d, off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+        if (ps) {
+            sparse_stage_mark_bad(vfd, ffd, nil);
+            MLOG("pipeline compiled with dm_sparse_off=false after compiler crash");
+            return ps;
+        }
+        if (e) *e = e2 ?: e1;
+        return nil;
+    }
+    if (e && e1) *e = e1;
+    return ps;
 }
 // newRenderPipelineDescriptorForSpecialization's descriptor, owned by the caller whatever the driver returns. Its new prefix promises a +1 object, and macOS 27.0 returns one. iOS 26.0
 // returns it autoreleased (23A341; on an iPad Pro M4 the method is -[AGXG16GFamilyRenderPipeline newRenderPipelineDescriptorForSpecialization] in AGXMetalG16G_B0, and an iPhone 16 Pro Max
@@ -18630,14 +18855,39 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, u
         if (!whole) { if (compile && e) *e = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:2 userInfo:@{NSLocalizedDescriptionKey: @"a colour-mapped pipeline needs the Metal 4 compiler and function descriptors"}]; return nil; }
         if (!compile) return nil;
         whole.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
-        return [g_comp4 newRenderPipelineStateWithDescriptor:whole compilerTaskOptions:nil error:e];
+        MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(whole);
+        if (fb && sparse_desc_known_bad(whole)) return plain_rps(fb, e);
+        NSError *e1 = nil;
+        id<MTLRenderPipelineState> ps = plain_rps(whole, &e1);
+        if (!ps && fb && err_compiler_died(e1)) {
+            NSError *e2 = nil; ps = plain_rps(fb, &e2);
+            if (ps) { sparse_desc_mark_bad(whole); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
+            if (e) *e = e2 ?: e1;
+            return nil;
+        }
+        if (e && e1) *e = e1;
+        return ps;
     }
     // A pipeline specialized from a base with open colour state gives its fragment function 0 for [[primitive_id]], where one built whole gives the real IDs (macOS 27.2, Apple M6: 4 triangles of a draw
     // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID gets a whole pipeline, with no base to share. Fire Emblem Fortune's Weave's
     // ambient occlusion draws 4 triangles and writes the array layer of each one's primitive ID: every one wrote layer 0, so 3 pixels in 4 had no sun light. A platform limit: the ID has no other source
     if (rast && g_comp4 && [d.label isEqualToString:PSO_WHOLE]) {
         MTL4RenderPipelineDescriptor *whole = pso_desc4(d, 0, off);
-        if (whole) { if (!compile) return nil; return plain_rps(whole, e); }
+        if (whole) {
+            if (!compile) return nil;
+            MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(whole);
+            if (fb && sparse_desc_known_bad(whole)) return plain_rps(fb, e);
+            NSError *e1 = nil;
+            id<MTLRenderPipelineState> ps = plain_rps(whole, &e1);
+            if (!ps && fb && err_compiler_died(e1)) {
+                NSError *e2 = nil; ps = plain_rps(fb, &e2);
+                if (ps) { sparse_desc_mark_bad(whole); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
+                if (e) *e = e2 ?: e1;
+                return nil;
+            }
+            if (e && e1) *e = e1;
+            return ps;
+        }
     }
     MTL4RenderPipelineDescriptor *b = g_comp4 ? pso_desc4(d, rast, off) : nil;   // with rasterization off there is no colour state to leave open: the base is the pipeline
     if (!b) { if (!compile) return nil; g_pb_legacy++; return pso_build_dev(d, off, e); }
@@ -18671,7 +18921,8 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, u
     else {
         uint64_t t0 = bp_now();
         int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // a vertex layout (MTLVertexFormatInvalid is 0)
-        int from_run = 0; base = known ? nil : arch_lookup(b, vd, &from_run);
+        int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
+        base = known ? nil : arch_lookup_sparse_ex(b, vd, &from_run, NULL, &fb_used);
         uint64_t t1 = bp_now();
         int from_arch = base != nil;
         if (base) { g_pb_archived++; g_pt_hit_n++; g_pt_hit_ns += t1 - t0; }
@@ -18679,7 +18930,7 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, u
         if (base && from_run && g_compact_enabled && atomic_load(&g_warm_running)) {
             // Metal can crash in materializeAirNTFromOnlineForSlice when serializing archive imports mixed with fresh bases (#342).
             // Work around that framework bug by capturing the original shader functions, without lookupArchives. The normal compiler cache still applies.
-            int cap = 0; id<MTLRenderPipelineState> cb = arch_capturing() ? arch_capture(b, nil, vd, &cap) : nil;
+            int cap = 0; id<MTLRenderPipelineState> cb = arch_capturing() ? arch_capture_sparse(fb_used ?: b, nil, vd, &cap) : nil;
             g_compact_ns += bp_now() - t1;
             if (cb) base = cb;
             if (cap) { g_compacted++; g_compact_bases++; } else g_compact_bad = 1;   // not in the new files: the old ones stay
@@ -18687,7 +18938,7 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, u
         if (!base) {
             if (!known && g_arch4.count + g_arch4p.count) { g_pt_miss_n++; g_pt_miss_ns += t1 - t0; }
             if (compile) {
-                NSError *be = nil; base = arch_capture(b, &be, vd, NULL); job->error = be; job->compiled = 1;
+                NSError *be = nil; base = arch_capture_sparse(b, &be, vd, NULL); job->error = be; job->compiled = 1;
                 g_pt_comp_ns += bp_now() - t1;
                 if (base) { g_pb_built++; if (g_arch_cap) arch_note_new(); }
             }
@@ -19139,14 +19390,15 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
     return m;
 }
 static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compact, uint64_t *key_out);
+static int arch_index_has_sparse(MTL4PipelineDescriptor *d, int plain, int *need_compact, uint64_t *key_out, MTL4PipelineDescriptor **fb_used);
 // → 1 when another capture has one of its shader functions (fn_claim; never waited for here): the pair is not built, l->k and l->n name its functions (the prebuild puts it back)
 static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
     @autoreleasepool {
         if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return 0; }
         MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
         if (!m) { g_pre_skipped++; return 0; }
-        if (arch_index_has(m, 0, NULL, NULL)) { g_pre_archived++; return 0; }
-        NSError *e = nil; int busy = 0; id ps = arch_capture_try(m, &e, 0, NULL, 0, &busy);
+        if (arch_index_has_sparse(m, 0, NULL, NULL, NULL)) { g_pre_archived++; return 0; }
+        NSError *e = nil; int busy = 0; id ps = arch_capture_sparse_try(m, &e, 0, NULL, 0, &busy, NULL);
         if (busy) { l->n = fn_ids(m, l->k); return 1; }
         if (ps) g_pre_built++;
         else {
@@ -19235,7 +19487,13 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
         NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
         MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
         if (!m) continue;
-        probed++; found += bundle_render(m) != nil;
+        probed++;
+        int hit = bundle_render(m) != nil;
+        if (!hit) {
+            MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m);
+            if (fb) hit = bundle_render(fb) != nil;
+        }
+        found += hit;
     }
     int ok = probed > 0 && found == probed;   // skipped samples give no evidence that this system can take a base from the archive
     MLOG("pipeline archive bundled with the app: %s (%d of %d probed bases found, %.1f ms)%s", ok ? "holds the bases of every shader pair" : "this system does not take its bases",
@@ -19749,6 +20007,25 @@ static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compac
     }
     return 0;
 }
+static int arch_index_has_sparse(MTL4PipelineDescriptor *d, int plain, int *need_compact, uint64_t *key_out, MTL4PipelineDescriptor **fb_used) {
+    if (fb_used) *fb_used = nil;
+    uint64_t k0 = 0;
+    if (arch_index_has(d, plain, need_compact, &k0)) {
+        if (key_out) *key_out = k0;
+        return 1;
+    }
+    MTL4PipelineDescriptor *fb = mtl4_desc_sparse_off_false(d);
+    if (fb) {
+        uint64_t k1 = 0;
+        if (arch_index_has(fb, plain, need_compact, &k1)) {
+            if (key_out) *key_out = k1;
+            if (fb_used) *fb_used = fb;
+            return 1;
+        }
+    }
+    if (key_out) *key_out = k0;
+    return 0;
+}
 static void warm_load_begin(void) {
     g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
     atomic_store(&g_warm_done, 0);
@@ -19962,8 +20239,8 @@ static WarmLater *warm_later_take(int wait) {
 static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
     uint64_t ct0 = bp_now(); int cap = 0, busy = 0; NSError *e = nil;
     int wait_ms = allow_defer ? 0 : fn_wait_ms();
-    id ps = kind == 2 ? (id)arch_capture_cs_try((MTL4ComputePipelineDescriptor *)d, &e, &cap, wait_ms, allow_defer ? &busy : NULL)
-                      : (id)arch_capture_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL);
+    id ps = kind == 2 ? (id)arch_capture_cs_sparse_try((MTL4ComputePipelineDescriptor *)d, &e, &cap, wait_ms, allow_defer ? &busy : NULL, NULL)
+                      : (id)arch_capture_sparse_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL, NULL);
     if (busy) {
         WarmLater *wl = [WarmLater new];
         wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->desc = d; wl->err_ctx = err_ctx;
@@ -20008,11 +20285,11 @@ static void warm_task(WarmTask *t) {
                 MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
                 if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
                     MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-                    int need_compact = 0; uint64_t ak = 0;
-                    if (arch_index_has(d, 1, &need_compact, &ak) && !need_compact) {
+                    int need_compact = 0; uint64_t ak = 0; MTL4PipelineDescriptor *fb_used = nil;
+                    if (arch_index_has_sparse(d, 1, &need_compact, &ak, &fb_used) && !need_compact) {
                         atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; g_warm_done++; return;
                     }
-                    if (warm_claim_key(ak)) { warm_compile_capture(2, d, 0, need_compact, nil, allow_defer); return; }
+                    if (warm_claim_key(ak)) { warm_compile_capture(2, fb_used ?: d, 0, need_compact, nil, allow_defer); return; }
                     g_warm_cps++;
                 }
                 g_warm_done++; return;
@@ -20038,13 +20315,13 @@ static void warm_task(WarmTask *t) {
                         id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
                         MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, ff, pso_off(&sk.k, fs, 0));
                         if (m4) {
-                            int need_compact = 0; uint64_t ak = 0;
-                            if (arch_index_has(m4, 0, &need_compact, &ak) && !need_compact) {
+                            int need_compact = 0; uint64_t ak = 0; MTL4PipelineDescriptor *fb_used = nil;
+                            if (arch_index_has_sparse(m4, 0, &need_compact, &ak, &fb_used) && !need_compact) {
                                 atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_mps++; g_warm_done++; return;
                             }
                             if (warm_claim_key(ak)) {
                                 NSString *ctx = [NSString stringWithFormat:@"task %s mesh %s fragment %s", ts ? ts->key : "-", vs->key, fs ? fs->key : "-"];
-                                warm_compile_capture(3, m4, 0, need_compact, ctx, allow_defer);
+                                warm_compile_capture(3, fb_used ?: m4, 0, need_compact, ctx, allow_defer);
                                 return;
                             }
                             g_warm_mps++;
@@ -20087,12 +20364,12 @@ static void warm_task(WarmTask *t) {
                     if (b) {
                         int vd = 0; MTLVertexDescriptor *mvd = b.vertexDescriptor;
                         for (NSUInteger i = 0; mvd && i < 31 && !vd; i++) vd = mvd.attributes[i].format != MTLVertexFormatInvalid;
-                        int need_compact = 0; uint64_t ak = 0;
-                        if (arch_index_has(b, vd, &need_compact, &ak) && !need_compact) {
+                        int need_compact = 0; uint64_t ak = 0; MTL4PipelineDescriptor *fb_used = nil;
+                        if (arch_index_has_sparse(b, vd, &need_compact, &ak, &fb_used) && !need_compact) {
                             atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_rps++; g_warm_done++; continue;
                         }
                         if (!warm_claim_key(ak)) { g_warm_rps++; g_warm_done++; continue; }
-                        warm_compile_capture(1, b, vd, need_compact, nil, allow_defer);
+                        warm_compile_capture(1, fb_used ?: b, vd, need_compact, nil, allow_defer);
                         continue;
                     }
                     // Non-archiveable pipelines (depth-only without fragment function, PSO_WHOLE, PSO_FACE): skip in offline tool; hydrate on live launch so draws do not compile on the submit thread.
@@ -20812,7 +21089,13 @@ static int mtl4_export_add(Mtl4Export *ex, MTL4PipelineDescriptor *d) {
     }
     if ([ex->seen containsObject:dedup]) return 1;
     [ex->seen addObject:dedup];
-    [ex->pipelines addObject:@{@"kind": kind, @"key": key_hex, @"desc": pd}];
+    NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{@"kind": kind, @"key": key_hex, @"desc": pd}];
+    MTL4PipelineDescriptor *fb = mtl4_desc_sparse_off_false(d);
+    if (fb) {
+        uint64_t fb_key = arch_key(fb);
+        if (fb_key) entry[@"sparse_fallback_key"] = [NSString stringWithFormat:@"%016llx", (unsigned long long)fb_key];
+    }
+    [ex->pipelines addObject:entry];
     if ([kind isEqualToString:@"render_pipeline_descriptors"]) ex->n_render++;
     else if ([kind isEqualToString:@"mesh_render_pipeline_descriptors"]) ex->n_mesh++;
     else ex->n_compute++;

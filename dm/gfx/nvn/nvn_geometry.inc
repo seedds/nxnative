@@ -709,28 +709,55 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     uint64_t off = pso_off(k, fs, 0);
     MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4(d, ts, ms, ff, off) : nil;
     if (m4) {
-        id<MTLRenderPipelineState> ps = nil; int from_run = 0;
-        ps = arch_lookup(m4, 0, &from_run);   // a period of mesh pipelines alone is a p file (no vertex layout)
+        id<MTLRenderPipelineState> ps = nil; int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
+        ps = arch_lookup_sparse_ex(m4, 0, &from_run, NULL, &fb_used);   // a period of mesh pipelines alone is a p file (no vertex layout)
         if (ps) {
             g_mtk_arch++; if (archived) *archived = 1;
-            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(m4, 1);
+            if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(fb_used ?: m4, 1);
             return ps;
         }
         if (g_pre_tool) {
             // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
             // of compiling via MTLDevice (dev_mps, a plain compile) and then compiling a second time serially on arch_harvest_q.
-            ps = arch_capture(m4, error, 0, NULL);
+            ps = arch_capture_sparse(m4, error, 0, NULL);
             if (ps) g_mtk_built++;
             return ps;
         }
     }
-    MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
-    m.meshFunction = fn_dev_b(ms->fn, off & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, off); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
-    m.objectFunction = ts ? fn_dev_b(ts->fn, off & FN_OFF_MASK) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
-    m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
-    for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
-    m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
-    id<MTLRenderPipelineState> ps = dev_mps(m, error);
+    MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : nil;
+    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(ms->fn, off & FN_OFF_MASK) : nil;
+    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b(ff, off) : nil;
+    int has_sp = fd_sparse_off_true(tfd) || fd_sparse_off_true(mfd) || fd_sparse_off_true(ffd);
+    MTL4MeshRenderPipelineDescriptor *m4_fb = m4 ? (MTL4MeshRenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m4) : nil;
+    id<MTLRenderPipelineState> (^build_dev_mesh)(uint64_t, NSError **) = ^id<MTLRenderPipelineState>(uint64_t o, NSError **err) {
+        MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
+        m.meshFunction = fn_dev_b(ms->fn, o & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, o); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
+        m.objectFunction = ts ? fn_dev_b(ts->fn, o & FN_OFF_MASK) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
+        m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
+        for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
+        m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
+        return dev_mps(m, err);
+    };
+    if (has_sp && sparse_stage_known_bad(tfd, mfd, ffd)) {
+        id<MTLRenderPipelineState> ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, error);
+        if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++; }
+        return ps;
+    }
+    NSError *e1 = nil;
+    id<MTLRenderPipelineState> ps = build_dev_mesh(off, &e1);
+    if (!ps && has_sp && err_compiler_died(e1)) {
+        NSError *e2 = nil;
+        ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+        if (ps) {
+            sparse_stage_mark_bad(tfd, mfd, ffd);
+            MLOG("task / mesh pipeline compiled with dm_sparse_off=false after compiler crash");
+            if (m4) { g_mtk_built++; arch_harvest(m4_fb ?: m4, 0); } else g_mtk_dev++;
+            return ps;
+        }
+        if (error) *error = e2 ?: e1;
+        return nil;
+    }
+    if (error && e1) *error = e1;
     if (ps) { if (m4) { g_mtk_built++; arch_harvest(m4, 0); } else g_mtk_dev++; }
     return ps;
 }

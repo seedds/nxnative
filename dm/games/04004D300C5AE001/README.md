@@ -36,3 +36,4 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 ## Found on this game
 
 - [Built-in fonts and the audio device notification of SDK 21](../../../docs/reference/services.md#built-in-fonts-and-the-audio-device-notification-of-sdk-21). This program calls the Switch 2 `GetBuiltInFontDataSet` overload at boot.
+- [Fallback to `dm_sparse_off = false` when Apple's GPU compiler crashes under `dm_sparse_off = true`](../../../docs/reference/shaders.md#fallback-to-dm_sparse_off--false-when-apples-gpu-compiler-crashes-under-dm_sparse_off--true). Four pixel shaders (`9e61b5313eb7500b`, `66e7e6c68c4e4b6d`, `bf73d6a68477b198`, `010d6ae88890afc2`) crash Apple's `libLLVM.dylib` `RegisterCoalescer` when `dm_sparse_off = true` and compile cleanly when `dm_sparse_off = false` ([GitHub issue #4112](https://github.com/seedds/nxnative/issues/4112); reporter retest open).

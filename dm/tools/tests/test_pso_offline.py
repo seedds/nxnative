@@ -1701,6 +1701,181 @@ class Prewarm(BuildCase):
                                       '--prewarm-host', str(self.t / 'nothing')]), 0)
         self.assertIn('[RED] pso_offline: prewarm: no host at', out.getvalue())
 
+    def test_prewarm_sparse_off_fallback_updates_keys_and_caches(self):
+        # A prewarm pipeline whose fragment shader declares dm_sparse_off = true crashes metal-tt and compiles with false:
+        # recovered into the archive with sparse_fallback_key in the published .keys while batch-00.keys keeps the original export keys.
+        sp_lib = self.lib / 'fsp_b.metallib'
+        sp_bytes = metallib([('main0', ('dm_sparse_off',))])
+        sp_lib.write_bytes(sp_bytes)
+        sp_h = hashlib.sha256(sp_bytes).hexdigest().upper()
+        base_doc = self._export_doc(self.vbp)
+        base_doc['libraries'].append({'label': sp_h, 'path': str(sp_lib)})
+        base_doc['function_descriptors']['library_function_descriptors'].append({'label': 'lf_sp', 'library': f'lib:{sp_h}', 'name': 'main0'})
+        base_doc['function_descriptors']['specialized_function_descriptors'] = [{
+            'label': 'sf_sp', 'function_descriptor': 'fnd:lf_sp',
+            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.SPARSE_OFF_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}}],
+        }]
+        base_doc['pipelines'].append({
+            'kind': 'render_pipeline_descriptors', 'key': '0000000000000099', 'sparse_fallback_key': '00000000000000aa',
+            'desc': {'label': 'p_sp', 'vertex_function_descriptor': 'fnd:v0', 'fragment_function_descriptor': 'fnd:sf_sp'},
+        })
+        seen_sp = []
+        orig_fake = self.fake_run
+        def sparse_crash_run(cmd, **kw):
+            cmd_s = [str(c) for c in cmd]
+            if 'metal-tt' in cmd_s and '-version' not in cmd_s:
+                cfg = json.loads(Path(cmd_s[cmd_s.index('-o') - 1]).read_text())
+                sfns = {s['label']: s for s in cfg.get('function_descriptors', {}).get('specialized_function_descriptors', ())}
+                for d in cfg.get('pipeline_descriptors', {}).get('render_pipeline_descriptors', ()):
+                    ref = d.get('fragment_function_descriptor', '')
+                    if ref.startswith('fnd:') and ref[4:] in sfns:
+                        for cv in sfns[ref[4:]].get('constant_values', ()):
+                            if (cv.get('id') or {}).get('data') == po.abi.SPARSE_OFF_FC:
+                                val = (cv.get('value') or {}).get('data')
+                                seen_sp.append(val)
+                                if val is True:
+                                    if kw.get('stdout') is not None: kw['stdout'].write('air-tt: air-tt command failed\n')
+                                    return subprocess.CompletedProcess(cmd_s, 1)
+            return orig_fake(cmd, **kw)
+        out = io.StringIO()
+        with mock.patch.object(self, '_export_doc', return_value=base_doc), mock.patch.object(po.subprocess, 'run', sparse_crash_run), \
+             mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work),
+                         '--batch-size', '8', '--os-min', '27.0', '--prewarm-host', str(self.host)])
+        self.assertEqual(r, 0)
+        self.assertIn(True, seen_sp); self.assertIn(False, seen_sp)
+        self.assertIn('0 pipelines left out', (self.out / 'archive.tsv').read_text())
+        self.assertIn('with dm_sparse_off=false after compiler failure', out.getvalue())
+        self.assertNotIn('[RED]', out.getvalue())
+        kdata = (self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes()
+        complete, count = struct.unpack('<II', kdata[8:16])
+        self.assertEqual((complete, count), (1, 5))
+        keys = struct.unpack('<5Q', kdata[16:])
+        self.assertIn(0xaa, keys)
+        self.assertNotIn(0x99, keys)
+        # Cached reuse preserves the sparse_fallback_key in the published .keys without invoking metal-tt again.
+        seen_sp.clear()
+        with mock.patch.object(self, '_export_doc', return_value=base_doc), mock.patch.object(po.subprocess, 'run', sparse_crash_run), \
+             mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()):
+            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work),
+                         '--batch-size', '8', '--os-min', '27.0', '--prewarm-host', str(self.host)])
+        self.assertEqual(r, 0)
+        self.assertEqual(seen_sp, [])
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(), kdata)
+
+
+class SparseOffFallback(unittest.TestCase):
+    """dm_sparse_off = true -> false fallback in compile_isolating / compile_batches / bundle_keys3 (issue #4112)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.t = Path(self.td.name)
+        self.lib = self.t / f'b-{CHAIN}'; self.lib.mkdir()
+        self.out = self.t / 'out'; self.work = self.t / 'work'
+        for v in ('v1', 'v2', 'v3'):
+            (self.lib / f'{v}_bp.metallib').write_bytes(metallib([('main0', False)]))
+            (self.lib / f'{v}_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0', 'pull': {'slot': 16}}))
+        for f, consts in (('fok', ('dm_sparse_off',)), ('fcrash', ('dm_sparse_off',)), ('fplain', False)):
+            (self.lib / f'{f}_b.metallib').write_bytes(metallib([('main0', consts)]))
+            (self.lib / f'{f}_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+        (self.lib / 'ccrash_b.metallib').write_bytes(metallib([('main0', ('dm_sparse_off',))]))
+        (self.lib / 'ccrash_b.json').write_text(json.dumps({'chain': CHAIN, 'stage': 'cs', 'entry': 'main0'}))
+        self.pairs = self.t / 'shader_pairs.tsv'
+        self.pairs.write_text('v1\tfok\nv1\tfcrash\nv2\tfplain\nv2\tfcrash\n')
+        self.shmap = self.t / 'shader_map.tsv'
+        self.shmap.write_text('p\t0\tcompute\tccrash\ts\n')
+
+    def tearDown(self): self.td.cleanup()
+
+    def _run_build(self, extra_args=()):
+        calls = []
+        def fake_run(cmd, **kw):
+            cmd_s = [str(c) for c in cmd]
+            if 'metal-tt' in cmd_s and '-version' in cmd_s:
+                return subprocess.CompletedProcess(cmd_s, 0, stdout='AIR-TT 32023.922\n')
+            if 'metal-pack' in cmd_s:
+                dst = Path(cmd_s[cmd_s.index('-o') + 1])
+                dst.write_bytes(b'PACK' + b''.join(Path(p).read_bytes() for p in cmd_s if p.endswith('.mtl4a')))
+                return subprocess.CompletedProcess(cmd_s, 0)
+            if 'metal-tt' in cmd_s:
+                oi = cmd_s.index('-o')
+                cfg = json.loads(Path(cmd_s[oi - 1]).read_text())
+                sfns = {s['label']: s for s in cfg.get('function_descriptors', {}).get('specialized_function_descriptors', ())}
+                def sp_val(ref):
+                    sd = sfns.get(ref.removeprefix('fnd:'))
+                    if not sd: return None
+                    for cv in sd.get('constant_values', ()):
+                        if (cv.get('id') or {}).get('data') == po.abi.SPARSE_OFF_FC:
+                            return (cv.get('value') or {}).get('data')
+                    return None
+                rpipes = [(p['vertex_function_descriptor'], p['fragment_function_descriptor'], sp_val(p['fragment_function_descriptor']))
+                          for p in cfg.get('pipeline_descriptors', {}).get('render_pipeline_descriptors', ())]
+                cpipes = [(p['compute_function_descriptor'], sp_val(p['compute_function_descriptor']))
+                          for p in cfg.get('pipeline_descriptors', {}).get('compute_pipeline_descriptors', ())]
+                calls.append((rpipes, cpipes))
+                if any('fcrash_b' in f and sv is True for _, f, sv in rpipes) or any('ccrash_b' in c and sv is True for c, sv in cpipes):
+                    if kw.get('stdout') is not None: kw['stdout'].write('air-tt: air-tt command failed\n')
+                    return subprocess.CompletedProcess(cmd_s, 1)
+                Path(cmd_s[oi + 1]).write_bytes(b'ARC' + json.dumps([rpipes, cpipes]).encode())
+                return subprocess.CompletedProcess(cmd_s, 0)
+            raise AssertionError(f'unexpected subprocess: {cmd_s}')
+        out = io.StringIO()
+        argv = ['--msl', str(self.lib), '--pairs', str(self.pairs), '--shader-map', str(self.shmap),
+                '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g17g', '--os-min', '27.0', *extra_args]
+        with mock.patch.object(po.subprocess, 'run', fake_run), contextlib.redirect_stdout(out):
+            rc = po.main(argv)
+        return rc, calls, out.getvalue()
+
+    def test_recovers_base_and_compute_cross_batch_and_writes_matching_keys3(self):
+        # Batch 1 has (v1,fok) + (v1,fcrash); batch 2 has (v2,fplain) + (v2,fcrash); compute batch has ccrash (1 pipeline).
+        rc, calls, log = self._run_build(('--batch-size', '2', '--jobs', '1'))
+        self.assertEqual(rc, 0)
+        self.assertNotIn('[RED]', log)
+        self.assertFalse((self.out / 'rest_pairs.tsv').exists())
+        self.assertIn('failed\t0 bases, 0 compute pipelines', (self.out / 'archive.tsv').read_text())
+        # Batch 2 must skip crashing on (v2,fcrash) via cross-batch sparse_bad_fns: v2+fcrash is only ever compiled with dm_sparse_off=False.
+        v2_fcrash_vals = [sv for rpipes, _ in calls for v, f, sv in rpipes if 'v2_bp' in v and 'fcrash_b' in f]
+        self.assertEqual(v2_fcrash_vals, [False])
+        # Compute batch of size 1 recovered via dm_sparse_off=False instead of raising IsolateFailed.
+        ccrash_vals = [sv for _, cpipes in calls for c, sv in cpipes if 'ccrash_b' in c]
+        self.assertEqual(ccrash_vals, [True, False])
+        # DMPSOIX3 keys must match dm_sparse_off=True for (v1,fok) and dm_sparse_off=False for (v1,fcrash), (v2,fcrash), and ccrash.
+        bases = [('v1_bp', 'main0', 'fok_b', 'main0'), ('v1_bp', 'main0', 'fcrash_b', 'main0'),
+                 ('v2_bp', 'main0', 'fplain_b', 'main0'), ('v2_bp', 'main0', 'fcrash_b', 'main0')]
+        computes = [('ccrash_b', 'main0')]
+        fb_set = {('b', ('v1_bp', 'main0', 'fcrash_b', 'main0')), ('b', ('v2_bp', 'main0', 'fcrash_b', 'main0')), ('c', ('ccrash_b', 'main0'))}
+        cmap = po.host_constants('macos', '27.0')
+        want_keys = po.bundle_keys3(self.lib, bases, computes, cmap, sparse_off_false=fb_set)
+        wrong_keys = po.bundle_keys3(self.lib, bases, computes, cmap)
+        self.assertNotEqual(want_keys, wrong_keys)
+        kdata = (self.out / 'applegpu_g17g.keys').read_bytes()
+        self.assertEqual(kdata[:8], b'DMPSOIX3')
+        self.assertEqual(list(struct.unpack(f'<{len(want_keys)}Q', kdata[16:])), want_keys)
+
+    def test_legacy_failed_batch_retries_while_clean_batch_reuses(self):
+        # Populate a clean build first, then simulate a pre-fallback cached failure in batch 1 only.
+        self.pairs.write_text('v1\tfok\nv2\tfplain\n')
+        rc, _, _ = self._run_build(('--batch-size', '1', '--no-compute'))
+        self.assertEqual(rc, 0)
+        # Replace batch 1's shader pair with fcrash and plant a legacy failed.applegpu_g17g.tsv without SPARSE_FALLBACK_TAG.
+        self.pairs.write_text('v1\tfcrash\nv2\tfplain\n')
+        b1 = self.work / 'batches.applegpu_g17g/00001'
+        b1.mkdir(parents=True, exist_ok=True)
+        cfg1 = po.script(self.lib, [('v1_bp', 'main0', 'fcrash_b', 'main0')], (), po.host_constants('macos', '27.0'))
+        key1 = po.archive_key(cfg1, po.library_digest(self.lib, [('v1_bp', 'main0', 'fcrash_b', 'main0')], ()), 'applegpu_g17g', 'macos', '27.0', 'AIR-TT 32023.922')
+        (b1 / 'applegpu_g17g.mtl4a').write_bytes(b'OLD')
+        (b1 / 'key.applegpu_g17g').write_text(key1 + '\n')
+        (b1 / 'failed.applegpu_g17g.tsv').write_text('base\tv1_bp\tmain0\tfcrash_b\tmain0\n')   # legacy format, no header
+        (self.work / 'key.applegpu_g17g').unlink(missing_ok=True)
+        (self.work / 'run.key').unlink(missing_ok=True)
+        rc, calls, _ = self._run_build(('--batch-size', '1', '--no-compute'))
+        self.assertEqual(rc, 0)
+        # Only batch 1 (legacy failed) ran metal-tt; batch 2 (v2+fplain, clean) reused from cache!
+        compiled_pairs = [(v, f) for rpipes, _ in calls for v, f, _ in rpipes]
+        self.assertTrue(all('fcrash_b' in f for _, f in compiled_pairs), compiled_pairs)
+        self.assertFalse((b1 / 'failed.applegpu_g17g.tsv').exists())
+        self.assertEqual(po.read_sparse_fallback(b1, 'applegpu_g17g'), {('b', ('v1_bp', 'main0', 'fcrash_b', 'main0'))})
+
 
 class IpaFallback(unittest.TestCase):
     """build_ipa.sh's own archive step with a pso_offline.py that fails: a [RED] line, no archive folder, and the build goes on (an optimization: the device builds the bases)"""

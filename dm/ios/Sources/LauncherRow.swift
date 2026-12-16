@@ -167,6 +167,7 @@ enum Symbols {
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
         "DM_PAD_PRESS_TO_JOIN": "person.badge.plus",
+        "DM_BUTTON_PROMPTS": "gamecontroller.fill",
         "DM_PAD_LETTERS": "a.circle",
         "DM_KBD_PLAYER": "keyboard",
         "DM_PAD_BACKGROUND": "macwindow.on.rectangle",

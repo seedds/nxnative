@@ -1,4 +1,4 @@
-// The mods a run starts with, listed once (main.c, right after host_preload finishes/joins so iOS launcher setenv calls are done), one "mods:" line each: an ExeFS code patch
+// The mods a run starts with, listed once (main.c, after launcher settings and button prompt selection), one "mods:" line each: an ExeFS code patch
 // baked into a module (<module>.exefs.tsv, which patch_nso.py writes beside the rewritten module when --exefs-patches baked any in; named by file name and FNV-1a 64 hash, not
 // by the packing machine's path), a RomFS overlay folder (DM_ROMFS_OVERLAY, in the order the RomFS mount searches them; the iPhone app's mods/<NNN> folders arrive there too),
 // an add-on content overlay folder (DM_AOC_OVERLAY_<index>, sorted numerically by index), a code module loaded from outside the module folder (a mod's prepared exefs/nxnative

@@ -66,6 +66,9 @@ def build(out_dir, src=SOURCE, letters=LETTERS):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import make_ext_font
     make_ext_font.build(os.path.join(out_dir, EXT), letters)
+    for face in ('ps', 'xbox'):
+        for by_letter, order in enumerate(('0123', '1032')):
+            make_ext_font.build(os.path.join(out_dir, f'buttons_{face}_{order}.ttf'), letters, face, bool(by_letter))
 
 if __name__ == '__main__':
     if len(sys.argv) < 2: sys.exit(__doc__ or 'usage: make_shared_fonts.py out_dir [source.ttf]')

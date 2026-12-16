@@ -19,6 +19,7 @@
 #import <IOKit/graphics/IOGraphicsTypes.h>
 #import <GameController/GameController.h>
 #include "dm.h"
+#include "button_prompts.h"
 #include "front_role.h"
 #include "front_mac_present.h"
 #include "front_mac_input.h"
@@ -2427,6 +2428,7 @@ void front_run(void (*guest)(void)) {
         if (role_status > 0) LOG("front end: applied the default application task role for windowless play");
         else if (role_status < 0) LOG("front end: could not apply the default application task role (Mach error %d)", kr);
         else LOG("front end: kept the existing task role (DM_WINDOWLESS_ROLE=0)");
+        button_prompts_start(dm_main_build(), getenv("DM_BUTTON_PROMPTS"), getenv("DM_PROMPT_DIR"));
         guest();
         return;
     }
@@ -2663,6 +2665,7 @@ void front_run(void (*guest)(void)) {
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();
         pads_start();
+        button_prompts_start(dm_main_build(), getenv("DM_BUTTON_PROMPTS"), getenv("DM_PROMPT_DIR"));
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
             if (e.type == NSEventTypeFlagsChanged) {   // Shift, Control and Option come only as flagsChanged: as keys of DM_KEYMAP (input_map.h), not pressed with ⌘ held (⌘⇧K)

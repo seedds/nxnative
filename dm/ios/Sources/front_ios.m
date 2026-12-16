@@ -18,6 +18,7 @@
 #import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
+#include "button_prompts.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
 #include "account_users.h"
@@ -599,7 +600,10 @@ void front_program_handoff(int index, const char *name) {   // front.h; on the g
     else if (err) LOG("[RED] front end: the notification for program %d could not be scheduled: %s", index, err.localizedDescription.UTF8String);
     else LOG("front end: \"Starting %s\" shown, notification for program %d scheduled", nm.UTF8String, index);
 }
-void front_run(void (*guest)(void)) { guest(); }   // Already on main.m's big-stack thread
+void front_run(void (*guest)(void)) {   // Already on main.m's big-stack thread
+    button_prompts_start(dm_main_build(), getenv("DM_BUTTON_PROMPTS"), getenv("DM_PROMPT_DIR"));
+    guest();
+}
 
 // The account applet offers only choices allowed by the host. Native actions keep
 // the choice with the player, including creation, skip and cancellation.

@@ -284,6 +284,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hollow Knight: Silksong](010013C00E930000/README.md) | `010013C00E930000` | 1.0.30000 | 20.5.8 | Unity 6000.0.50f1 IL2CPP | NVN | 60 fps target, [120 fps option](010013C00E930000/README.md#frame-rate) |
 | [Hollow Knight: Silksong – Nintendo Switch 2 Edition](040013C00E930000/README.md) | `040013C00E930000` | 1.0.30000 (Mac opening tested) | 20.5.14 (Ounce) | Unity 6000.0.50f1 IL2CPP, FMOD | NVN2 | — |
 | [Horizon Chase 2](0100001019F6E000/README.md) | `0100001019F6E000` | 1.6.9 (Mac opening race verified) | 14.3.1 | Unreal Engine 4.27, FMOD | NVN | [60 fps target](0100001019F6E000/README.md#frame-rate) |
+| [HOT WHEELS UNLEASHED 2 - Turbocharged](01001BE01908C000/README.md) | `01001BE01908C000` | 1.0.9 | 15.3.0 | Unreal Engine 4, Wwise | NVN | — |
 | [Hyper Light Drifter - Special Edition](01003B200B372000/README.md) | `01003B200B372000` | 1.3.1 (Mac opening verified) | 4.5.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Hyrule Warriors: Age of Calamity](01002B00111A2000/README.md) | `01002B00111A2000` | 1.3.0 | 9.6.0 | Koei Tecmo's KTGL | NVN | [60 fps target](01002B00111A2000/README.md#frame-rate) |
 | [Hyrule Warriors: Age of Imprisonment](04003F40232DE000/README.md) | `04003F40232DE000` | v196608 (Switch 2) | 20.5.15 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |

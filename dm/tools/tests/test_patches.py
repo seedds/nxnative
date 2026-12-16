@@ -719,26 +719,124 @@ class Registry(unittest.TestCase):
 
     def test_ocarina_movie_player_takes_two_pictures_a_frame(self):
         # its movie player advances at most the pictures a frame its constructor sets (1 for the game's one caller), so a frame of two vsyncs left the picture behind the sound for
-        # good. One cut of one word in the constructor: cinc w8, w28, ge (1, or 2 for an argument of 2 or more) → mov w8, #2, into the register both stores take (the limit, and
+        # good. One cut of one word in the constructor: cinc wD, wOne, ge (1, or 2 for an argument of 2 or more) → mov wD, #2, into the register both stores take (the limit, and
         # twice it for the queue). Not 3: no value of the constructor's, and the game stopped at the movie's start with it
+        import struct
+        from nso_asm import ADDI, ADRP
+        from nso_match import resolve
         m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
         rules = m.MATCH_CUTS['main']
         self.assertEqual(len(rules), 3)
-        (delta, old, new, why), = rules[0]['cuts']
-        self.assertEqual((old, new), ('88b79c1a', '48008052'), why)
-        self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)   # the same destination register
-        self.assertLess(delta, rules[0]['size'])
+        rule = rules[0]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, r_d=8, r_one=28, r_arg=27, r_self=19, r_16=26, include_mt=True, clobber_flags=False, wrong_const=False):
+            img = bytearray(0x4000)
+            te = 0x2000
+            struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
+            mm_va, mt_va = 0x2200, 0x2220
+            img[mm_va:mm_va + 15] = b'MultimediaHeap\0'
+            if include_mt:
+                img[mt_va:mt_va + 19] = b'MovieOperateThread\0'
+            fn = 0x200
+            ws = [
+                0x52800020 | r_one,                                              # mov wOne, #1
+                ADRP(8, fn + 4, mm_va), ADDI(8, 8, mm_va & 0xfff),
+                0x7100081f | (r_arg << 5),                                       # cmp wArg, #2
+                0x52800200 | r_16 if not wrong_const else 0x52800100 | r_16,     # mov w16, #0x10 (or #8)
+                *([0x7100011f] if clobber_flags else []),                        # optional cmp w8, #0
+            ]
+            cinc_pc = fn + 4 * len(ws)
+            cinc_w = 0x1a80b400 | (r_one << 16) | (r_one << 5) | r_d
+            ws.extend([
+                cinc_w,                                                          # cinc wD, wOne, ge
+                0xb9002000 | (r_self << 5) | r_d,                                # str wD, [xSelf, #0x20]
+                0x531f7800 | (r_d << 5) | r_d,                                   # lsl wD, wD, #1
+                0x290a0000 | (r_16 << 10) | (r_self << 5) | r_d,                 # stp wD, w16, [xSelf, #0x50]
+                ADRP(9, fn + 4 * (len(ws) + 4), mt_va), ADDI(9, 9, mt_va & 0xfff),
+                0xd65f03c0,
+            ])
+            struct.pack_into('<' + 'I' * len(ws), img, fn, *ws)
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x3014 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, 1)
+            struct.pack_into('<II', img, 0x3200, 16, 0); img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            struct.pack_into('<ii', img, 0x300c, fn - 0x3000, 0x3240 - 0x3000)
+            struct.pack_into('<IIiI', img, 0x3240, 16, 0x3244 - 0x3200, fn - 0x3248, 4 * len(ws))
+            return img, te, cinc_pc, struct.pack('<I', cinc_w).hex(), struct.pack('<I', 0x52800040 | r_d).hex()
+
+        # Matches v131072 registers and reallocated registers alike.
+        for r_d, r_one, r_arg, r_self, r_16 in ((8, 28, 27, 19, 26), (10, 22, 25, 20, 24)):
+            img, te, cinc_pc, old_hex, new_hex = make_img(r_d=r_d, r_one=r_one, r_arg=r_arg, r_self=r_self, r_16=r_16)
+            got = resolve(img, te, [rule], lambda _: None)
+            self.assertEqual([(c[0], c[1], c[2]) for c in got], [(cinc_pc, old_hex, new_hex)])
+        # Fails closed when MovieOperateThread is absent, flags are clobbered before cinc, or queue const != 0x10.
+        for label, bad in (
+            ('missing MovieOperateThread', make_img(include_mt=False)),
+            ('clobbered flags', make_img(clobber_flags=True)),
+            ('wrong queue const', make_img(wrong_const=True)),
+        ):
+            self.assertEqual(resolve(bad[0], bad[1], [rule], lambda _: None), [], label)
         self.assertTrue(any(e['what'].startswith('movie pictures a frame') for e in m.BINDING))
 
     def test_ocarina_movie_update_caps_at_three(self):
-        # the update's cap is its one read of the limit (ldr w9, [x0, #0x20]); 3 goes there into the same register, so a frame of three vsyncs can take three pictures while the
+        # the update's cap is its one read of the limit (ldr wCap, [xPlayer, #0x20]); 3 goes there into the same register, so a frame of three vsyncs can take three pictures while the
         # constructor's limit (2) keeps sizing the pool and the inputs
+        import struct
+        from nso_asm import BL
+        from nso_match import resolve
         m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
         rule, = [r for r in m.MATCH_CUTS['main'] if r['name'] == m.movie_cap]
-        (delta, old, new, why), = rule['cuts']
-        self.assertEqual((old, new), ('092040b9', '69008052'), why)
-        self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)   # w9 both
-        self.assertLess(delta, rule['size'])
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, r_cap=9, r_pl=0, r_pics=8, r_adv=20, r_self=19, live_cap=False, omit_fps=False):
+            img = bytearray(0x4000)
+            te = 0x2000
+            struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
+            fn, helper = 0x200, 0x100
+            ws = [
+                0xbd432401 | (r_pl << 5) if not omit_fps else 0xd503201f,        # ldr s1, [xPlayer, #0x324]
+                0x52a84e08,                                                      # mov w8, #0x42700000 (60.0f)
+                0xbd000800 | (r_self << 5),                                      # str s0, [xSelf, #8]
+                0xb9400c00 | (r_self << 5) | r_cap,                              # ldr wCap, [xSelf, #0xc]
+                0x2a000000 | (r_cap << 16) | (r_pics << 5) | r_cap,              # orr wCap, wPics, wCap
+                0x7100001f | (r_cap << 5),                                       # cmp wCap, #0
+            ]
+            ldr_pc = fn + 4 * len(ws)
+            ldr_w = 0xb9402000 | (r_pl << 5) | r_cap
+            ws.extend([
+                ldr_w,                                                           # ldr wCap, [xPlayer, #0x20]
+                0x1a9f1400 | (r_pics << 5) | r_pics,                             # csinc wPics, wPics, wzr, ne
+                0x6b00001f | (r_cap << 16) | (r_pics << 5),                      # cmp wPics, wCap
+                0x1a80b000 | (r_cap << 16) | (r_pics << 5) | r_adv,              # csel wAdv, wPics, wCap, lt
+                *([0x2a0003e1 | (r_cap << 16)] if live_cap else []),             # optional read of wCap after csel
+                BL(fn + 4 * (len(ws) + 4 + int(live_cap)), helper),
+                0xb9400c00 | (r_self << 5) | r_pics,                             # ldr wPics, [xSelf, #0xc]
+                0x0b000000 | (r_adv << 16) | (r_pics << 5) | r_pics,             # add wPics, wPics, wAdv
+                0xb9000c00 | (r_self << 5) | r_pics,                             # str wPics, [xSelf, #0xc]
+                0xd65f0fff,                                                      # retab
+            ])
+            fns = {helper: [0xd65f03c0], fn: ws}
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(fns))
+            struct.pack_into('<II', img, 0x3200, 16, 0); img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, code) in enumerate(sorted(fns.items())):
+                struct.pack_into('<' + 'I' * len(code), img, s, *code)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(code))
+            return img, te, ldr_pc, struct.pack('<I', ldr_w).hex(), struct.pack('<I', 0x52800060 | r_cap).hex()
+
+        for r_cap, r_pl, r_pics, r_adv, r_self in ((9, 0, 8, 20, 19), (11, 2, 10, 21, 20)):
+            img, te, ldr_pc, old_hex, new_hex = make_img(r_cap=r_cap, r_pl=r_pl, r_pics=r_pics, r_adv=r_adv, r_self=r_self)
+            got = resolve(img, te, [rule], lambda _: None)
+            self.assertEqual([(c[0], c[1], c[2]) for c in got], [(ldr_pc, old_hex, new_hex)])
+        for label, bad in (
+            ('live wCap after csel', make_img(live_cap=True)),
+            ('missing +0x324 fps load', make_img(omit_fps=True)),
+        ):
+            self.assertEqual(resolve(bad[0], bad[1], [rule], lambda _: None), [], label)
         self.assertTrue(any(e['what'].startswith('movie update cap') for e in m.BINDING))
 
     def test_ocarina_movie_frame_counts_pictures(self):

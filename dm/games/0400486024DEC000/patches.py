@@ -561,8 +561,8 @@ def _enclosing_fn(starts, functions, addr):
     return s if addr < functions[s] else None
 
 
-def _s0_dead_after(fn, start_off):
-    """True when no intra-function path from start_off reads s0/d0/q0/v0 before overwriting it, calling bl, or returning."""
+def _reg_dead_after(fn, start_off, regs, *, kill_on_bl=True):
+    """True when no intra-function path from start_off reads any register in regs before overwriting it, calling bl (if caller-saved), or returning."""
     ops = fn._decoded()
     n = len(ops)
     seen, stack = set(), [start_off // 4]
@@ -573,10 +573,10 @@ def _s0_dead_after(fn, start_off):
         op = ops[i]
         try: rd, wr = op.regs_access()
         except Exception as e: raise MatchError(f'cannot read registers at {op.address:#x}: {e}') from e
-        if {op.reg_name(r) for r in rd} & _s0_regs: return False
-        if {op.reg_name(r) for r in wr} & _s0_regs: continue
+        if {op.reg_name(r) for r in rd} & regs: return False
+        if {op.reg_name(r) for r in wr} & regs: continue
         mn = op.mnemonic
-        if mn in ('ret', 'bl'): continue
+        if mn in ('ret', 'retaa', 'retab') or (kill_on_bl and mn == 'bl'): continue
         if mn in ('br', 'blr'): return False
         br = _relative(fn.words[i])
         if br:
@@ -590,6 +590,11 @@ def _s0_dead_after(fn, start_off):
         else:
             stack.append(i + 1)
     return True
+
+
+def _s0_dead_after(fn, start_off):
+    """True when no intra-function path from start_off reads s0/d0/q0/v0 before overwriting it, calling bl, or returning."""
+    return _reg_dead_after(fn, start_off, _s0_regs)
 
 
 def _callers_of(module, target):
@@ -791,6 +796,190 @@ movie_cap = 'movie update cap: 3 pictures a frame, the frame step\'s largest hol
 movie_frame = 'movie frame: the pictures the player has taken (its +0xc), not 1 more for each frame drawn'
 
 
+_flag_writers = frozenset((
+    'cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn', 'msr',
+    'adds', 'subs', 'ands', 'bics', 'adcs', 'sbcs', 'bl', 'blr',
+))
+
+
+def _find_unique_cstr(img, te, text):
+    needle = text + b'\0'
+    hits, pos = [], te
+    while True:
+        i = img.find(needle, pos)
+        if i < 0: break
+        if i == te or img[i - 1] == 0: hits.append(i)
+        pos = i + 1
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 {text.decode("ascii")!r} string, found {len(hits)}')
+    return hits[0]
+
+
+def _str_ref_fns(module, starts, target_va):
+    ws = module.text
+    page, lo = target_va & ~0xfff, target_va & 0xfff
+    fns = set()
+    for i, w in enumerate(ws):
+        pc = i * 4
+        if (w & 0x9f000000) == 0x10000000:   # adr xD, target_va
+            imm = _signed(((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3), 21)
+            if pc + imm == target_va and (fn := _enclosing_fn(starts, module.functions, pc)) is not None:
+                fns.add(fn)
+        elif (w & 0x9f000000) == 0x90000000:   # adrp xD, page; ... add x*, xD, #lo
+            imm = _signed(((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3), 21)
+            if (pc & ~0xfff) + (imm << 12) == page:
+                rd = w & 31
+                for j in range(i + 1, min(i + 9, len(ws))):
+                    u = ws[j]
+                    if (u & 0xfffffc00) == (0x91000000 | (lo << 10)) and ((u >> 5) & 31) == rd:
+                        if (fn := _enclosing_fn(starts, module.functions, pc)) is not None:
+                            fns.add(fn)
+                        break
+                    if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                        break
+    return fns
+
+
+def _locate_movie_pictures(module):
+    """Locate the movie player constructor's 1-vs-2 picture-limit cinc structurally."""
+    starts = sorted(module.functions)
+    mm = _find_unique_cstr(module.image, module.text_end, b'MultimediaHeap')
+    mt = _find_unique_cstr(module.image, module.text_end, b'MovieOperateThread')
+    cands = sorted(_str_ref_fns(module, starts, mm) & _str_ref_fns(module, starts, mt))
+    if len(cands) != 1:
+        raise MatchError(f'expected 1 movie player constructor referencing MultimediaHeap/MovieOperateThread, found {len(cands)}')
+    s = cands[0]
+    fn = Function(module, s, [])
+    ws, ops, targets = fn.words, fn._decoded(), fn.branch_targets()
+    hits = []
+    for i, w in enumerate(ws):
+        if (w & 0xffe0fc00) != 0x1a80b400: continue   # cinc wD, wOne, ge
+        r_d, r_n, r_m = w & 31, (w >> 5) & 31, (w >> 16) & 31
+        if r_n != r_m or r_d == 31 or r_n == 31: continue
+        # Preceding straight-line cmp wArg, #2 with no intervening branch, target, flag write, or wOne clobber.
+        cmp_i = None
+        for j in range(i - 1, max(-1, i - 14), -1):
+            if s + (j + 1) * 4 in targets: break
+            u = ws[j]
+            if (u & 0xfffffc1f) == 0x7100081f:   # cmp wArg, #2
+                cmp_i = j; break
+            op = ops[j]
+            if _relative(u) or op.mnemonic in _flag_writers or op.mnemonic in ('br', 'ret', 'retaa', 'retab'):
+                break
+            _, wr = op.regs_access()
+            if {f'w{r_n}', f'x{r_n}', 'nzcv'} & {op.reg_name(r) for r in wr}:
+                break
+        if cmp_i is None: continue
+        if not any(ws[k] in (0x52800020 | r_n, 0x320003e0 | r_n) for k in range(cmp_i)):
+            continue
+        # Follow straight-line: str wD, [xSelf, #0x20]; lsl wD2, wD, #1; stp wD2, w16, [xSelf, #0x50] (with w16 == #0x10).
+        str_i = lsl_i = stp_i = None
+        r_self = r_d2 = r_16 = None
+        bad = False
+        for j in range(i + 1, min(len(ws), i + 12)):
+            if s + j * 4 in targets: break
+            u = ws[j]
+            if str_i is None and (u & 0xfffffc1f) == (0xb9002000 | r_d):
+                rs = (u >> 5) & 31
+                if 19 <= rs <= 28 and rs != r_d:
+                    str_i, r_self = j, rs
+                    continue
+            elif str_i is not None and lsl_i is None and (u & 0xffffffe0) == (0x531f7800 | (r_d << 5)):
+                cand_d2 = u & 31
+                if cand_d2 != r_self:
+                    lsl_i, r_d2 = j, cand_d2
+                    continue
+            elif lsl_i is not None and (u & 0xffff83ff) == (0x290a0000 | (r_self << 5) | r_d2):
+                cand_16 = (u >> 10) & 31
+                if cand_16 != r_self:
+                    stp_i, r_16 = j, cand_16
+                    break
+            op = ops[j]
+            if _relative(u) or op.mnemonic in ('bl', 'br', 'blr', 'ret', 'retaa', 'retab'):
+                bad = True; break
+            _, wr = op.regs_access()
+            wset = {op.reg_name(r) for r in wr}
+            if str_i is None and ({f'w{r_d}', f'x{r_d}'} & wset):
+                bad = True; break
+            if str_i is not None and ({f'w{r_self}', f'x{r_self}'} & wset):
+                bad = True; break
+            if str_i is not None and lsl_i is None and ({f'w{r_d}', f'x{r_d}'} & wset):
+                bad = True; break
+            if lsl_i is not None and ({f'w{r_d2}', f'x{r_d2}'} & wset):
+                bad = True; break
+        if bad or stp_i is None: continue
+        mov16 = [k for k in range(max(0, cmp_i - 8), stp_i) if ws[k] in (0x52800200 | r_16, 0x321c03e0 | r_16)]
+        if not mov16: continue
+        if any({f'w{r_16}', f'x{r_16}'} & {ops[k].reg_name(r) for r in ops[k].regs_access()[1]} for k in range(mov16[-1] + 1, stp_i)):
+            continue
+        hits.append((i * 4, w, r_d))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 movie player limit cinc in {s:#x}, found {len(hits)}')
+    off, old_w, r_d = hits[0]
+    old_hex = struct.pack('<I', old_w).hex()
+    new_hex = struct.pack('<I', 0x52800040 | r_d).hex()   # mov w<r_d>, #2
+    why = f'{movie_pictures} (cinc w{r_d}, w{(old_w >> 5) & 31}, ge → mov w{r_d}, #2)'
+    return s, [(off, old_hex, new_hex, why)]
+
+
+def _locate_movie_cap(module):
+    """Locate the movie player update's +0x20 cap load before its min(pictures, cap) clamp structurally."""
+    starts = sorted(module.functions)
+    ws = module.text
+    hits = []
+    for k, w in enumerate(ws):
+        if (w & 0xfffffc00) != 0xb9402000: continue   # ldr wCap, [xPlayer, #0x20]
+        r_cap, r_pl = w & 31, (w >> 5) & 31
+        if r_cap == 31 or r_pl == 31 or r_cap == r_pl: continue
+        if k < 4 or k + 12 >= len(ws): continue
+        w_csinc, w_cmp, w_csel = ws[k + 1], ws[k + 2], ws[k + 3]
+        if (w_csinc & 0xfffffc00) != 0x1a9f1400: continue   # csinc wPics, wPics, wzr, ne
+        r_pics = w_csinc & 31
+        if ((w_csinc >> 5) & 31) != r_pics or r_pics == r_cap: continue
+        if w_cmp != (0x6b00001f | (r_cap << 16) | (r_pics << 5)): continue   # cmp wPics, wCap
+        if (w_csel & 0xffffffe0) != (0x1a80b000 | (r_cap << 16) | (r_pics << 5)): continue   # csel wAdv, wPics, wCap, lt
+        r_adv = w_csel & 31
+        w_m3, w_m2, w_m1 = ws[k - 3], ws[k - 2], ws[k - 1]
+        if (w_m3 & 0xfffffc00) != 0xb9400c00: continue   # ldr wTmp, [xSelf, #0xc]
+        r_tmp, r_self = w_m3 & 31, (w_m3 >> 5) & 31
+        if not (19 <= r_self <= 28): continue
+        if (w_m2 & 0xffe0fc00) != 0x2a000000: continue   # orr wOrr, wPics, wTmp
+        r_orr = w_m2 & 31
+        if {(w_m2 >> 5) & 31, (w_m2 >> 16) & 31} != {r_pics, r_tmp}: continue
+        if w_m1 != (0x7100001f | (r_orr << 5)): continue   # cmp wOrr, #0
+        s = _enclosing_fn(starts, module.functions, k * 4)
+        if s is None or (k + 4) * 4 > module.functions[s]: continue
+        fn = Function(module, s, [])
+        fws, targets = fn.words, fn.branch_targets()
+        rel_k = k - s // 4
+        if any(s + (rel_k + d) * 4 in targets for d in (0, 1, 2, 3)):
+            continue
+        # Verify movie fps load ([xPlayer, #0x324]), 60.0f constant, accumulator store ([xSelf, #8]),
+        # post-clamp bl + taken counter increment ([xSelf, #0xc] += wAdv), and wCap dead after csel.
+        has_fps = any((u & 0xffffffe0) == (0xbd432400 | (r_pl << 5)) for u in fws)
+        has_60 = any((u & 0xffffffe0) == 0x52a84e00 for u in fws)
+        has_acc = any((u & 0xffffffe0) == (0xbd000800 | (r_self << 5)) for u in fws)
+        has_inc = any(
+            (fws[j] & 0xffffffe0) == (0xb9400c00 | (r_self << 5))
+            and j + 2 < len(fws)
+            and fws[j + 1] == (0x0b000000 | (r_adv << 16) | ((fws[j] & 31) << 5) | (fws[j] & 31))
+            and fws[j + 2] == (0xb9000c00 | (r_self << 5) | (fws[j] & 31))
+            and any((fws[b] & 0xfc000000) == 0x94000000 for b in range(rel_k + 4, j))
+            for j in range(rel_k + 5, min(len(fws) - 2, rel_k + 20))
+        )
+        if not (has_fps and has_60 and has_acc and has_inc): continue
+        if not _reg_dead_after(fn, (rel_k + 4) * 4, {f'w{r_cap}', f'x{r_cap}'}, kill_on_bl=r_cap < 19):
+            continue
+        hits.append((s, rel_k * 4, w, r_cap, r_pl))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 movie player update cap site, found {len(hits)}')
+    s, off, old_w, r_cap, r_pl = hits[0]
+    old_hex = struct.pack('<I', old_w).hex()
+    new_hex = struct.pack('<I', 0x52800060 | r_cap).hex()   # mov w<r_cap>, #3
+    why = f'{movie_cap} (ldr w{r_cap}, [x{r_pl}, #0x20] → mov w{r_cap}, #3)'
+    return s, [(off, old_hex, new_hex, why)]
+
+
 def _locate_movie_frame(module):
     """Locate both movie draw functions' +0x2f8 frame increments (immune to callee-hash drift across updates)."""
     starts = sorted(module.functions)
@@ -824,20 +1013,18 @@ def _locate_movie_frame(module):
 
 
 MATCH_CUTS = {'main': [
-    {'name': movie_pictures, 'size': 828, 'fingerprints': ['f61ad468b6b4e1d574fe8678f5a12dfc60e1aab71be7375142a4b48b0d73ce19'],   # v131072 main+0x3b5cec0
-     'cuts': [(452, '88b79c1a', '48008052', movie_pictures + ' (cinc w8, w28, ge → mov w8, #2; as v131072 main+0x3b5d084)')]},
-    {'name': movie_cap, 'size': 368, 'fingerprints': ['6a29b27559214b3b89cc31a5b85f14bda4a55685f1ae4fe486d53eda66855867'],   # v131072 main+0x3b5ca60, the update
-     'cuts': [(192, '092040b9', '69008052', movie_cap + ' (ldr w9, [x0, #0x20] → mov w9, #3; as v131072 main+0x3b5cb20)')]},
+    {'name': movie_pictures, 'locate': _locate_movie_pictures},
+    {'name': movie_cap, 'locate': _locate_movie_cap},
     {'name': movie_frame, 'locate': _locate_movie_frame},
 ]}
 
 BINDING = [
     {'what': 'movie pictures a frame: up to 2', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "the game's own movie player constructor, found by its function's fingerprint on any build that keeps the function; no other game has it: the fingerprint matches no function in the mains of Donkey Kong Bananza, Splatoon Raiders, Pokopia, Mario Tennis Fever, Switch Sports, Yoshi and the Mysterious Book, Mario Golf, Xenoblade Chronicles 2 or Super Mario 3D All-Stars, and Breath of the Wild's and Tears of the Kingdom's movies go through subsdk0's movie::Decoder, not a player in main",
-     'checked': 'v131072, 1.0.0 and 1.1.3 mains: one function with this fingerprint (1.0.0 main+0x3aff870, 1.1.1 main+0x3b5cec0, 1.1.3 main+0x3b3e800), the constructor, its one caller, the update and the advance read by disassembly; the limit and the count read in play with DM_PROBE, the opening movie timed at a 30 fps frame step without and with the cut (2026-11-12, 1.1.3 2026-12-12)'},
+     'why': "the game's own movie player constructor, located structurally via its MultimediaHeap/MovieOperateThread string references and +0x20/+0x50 limit-and-queue setup so updates that reorder code, reallocate registers, or change callees still match; Breath of the Wild's and Tears of the Kingdom's movies go through subsdk0's movie::Decoder, not a player in main",
+     'checked': 'v131072 (1.1.1) main: structural locator matches main+0x3b5cec0 +0x1c4 byte-identically to the former fingerprint and matches 0/40 other Switch 1/2 mains on the drive (2026-12-16); 1.0.0 (main+0x3aff870) and 1.1.3 (main+0x3b3e800) had the same constructor body and limit cut; the opening movie timed at a 30 fps frame step without and with the cut (2026-11-12, 1.1.3 2026-12-12)'},
     {'what': 'movie update cap: 3 pictures a frame', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "the game's own movie player update, found by its function's fingerprint on any build that keeps the function; it goes with the player's two-picture cut and has no wider binding",
-     'checked': 'v131072, 1.0.0 and 1.1.3 mains: one function with this fingerprint (1.0.0 main+0x3aff410, 1.1.1 main+0x3b5ca60, 1.1.3 main+0x3b3e3a0), the cap\'s only read of the limit, the pool and input slots the limit sizes and the advance read by disassembly; the opening with frames forced to three vsyncs at cap 2, limit 3 with pool 4 (decode error) and cap 3 (2026-11-16, 1.1.3 2026-12-12)'},
+     'why': "the game's own movie player update, located structurally via its +0x324 fps division, +0x20 cap load, min(pictures, cap) clamp, and +0xc advance increment with post-csel register-liveness verification so updates still match; it goes with the player's two-picture cut and has no wider binding",
+     'checked': 'v131072 (1.1.1) main: structural locator matches main+0x3b5ca60 +0xc0 byte-identically to the former fingerprint and matches 0/40 other Switch 1/2 mains on the drive (2026-12-16); 1.0.0 (main+0x3aff410) and 1.1.3 (main+0x3b3e3a0) had the same update body and cap cut; the opening with frames forced to three vsyncs at cap 2, limit 3 with pool 4 (decode error) and cap 3 (2026-11-16, 1.1.3 2026-12-12)'},
     {'what': 'movie frame: the pictures the player has taken', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own movie draw functions, located structurally by their shared player-query call and +0x2f8 increment so updates that change callees or layout still match; it is the counter the same game's player keeps, so it goes with the player's two-picture cut and has no wider binding",
      'checked': '1.0.0 and v131072 mains: structural locator matches both draws uniquely (1.0.0 main+0x3aff0c0/+0x3aff220, 1.1.1 main+0x3b5c710/+0x3b5c870, byte-identical on 1.1.1); 1.1.3 draws verified in PR #4018 (main+0x3b3e050/+0x3b3e1b0, same normalized body and cuts); structural match on 1.1.3 pending retest'},

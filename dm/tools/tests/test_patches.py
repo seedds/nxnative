@@ -1772,67 +1772,6 @@ class Registry(unittest.TestCase):
             self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
-    def test_acnh_screen_shape_locator(self):
-        import struct
-        from nso_asm import BL, NOP
-        from nso_match import locate_stub
-
-        m = MODS[REPO / 'dm/games/01006F8002326000/patches.py']
-        rule, = m.MATCH_FRAME_STEP['main']
-        self.assertTrue(callable(rule.get('locate')))
-
-        def make_img(*, dup_spm=False, drop_atanf=False, bad_tanf=False, no_drawself=False):
-            plts = {'tanf': 0x1c00, '__cxa_guard_release': 0x1c40}
-            if not drop_atanf:
-                plts['atanf'] = 0x1c20
-            spm = [0xf9400028, 0xf9400829, 0xf9001009, 0xf9000808, 0xf9401028, 0xf9401829, 0xf9002009, 0xf9001808, 0xd65f03c0]
-            calc = [0x121c0109, 0x2a491069] + [NOP] * 5 + [BL(0x31c, 0x380), 0x39416268, 0xd65f03c0]
-            ui_base = [NOP, NOP, 0x52808708, 0x5280f009, 0x290c2029, 0xd280a008, 0x52a01009, 0xf2c05a08, NOP, 0xf9001028, 0xd65f03c0]
-            ui_set0 = [0x52800048, 0xb9000028, 0xd280f008, 0xf2c08708, 0xf8014028, 0xd65f03c0]
-            ui_w = [0x52808709, 0x5280f008, NOP, 0x29002149, NOP, NOP, BL(0x580 + 24, 0x1c40), 0xd65f03c0]
-            ui_h = [NOP, NOP, NOP, NOP, 0xd2a89409, 0xf2e88689, 0xf902b909, BL(0x600 + 28, 0x1c40), 0xd65f03c0]
-            res_tab = [0x2d400500, 0xb982e548] + [NOP] * 9 + [0x2d400d02, 0xd65f03c0]
-            di_w = [0xd2a89e18, 0x910003e0, 0xf2e890f8, 0xd65f03c0]
-            di_h = [0xd280f008, 0xf2c08708, 0xa91322ca, 0xd65f03c0]
-            fcam = [0xbd42ce80, 0x1e2c1001, 0x1e210808, 0xbd00a2a0] + [NOP] * 7 + [
-                BL(0x900 + 0x2c, 0x1c20 if bad_tanf else 0x1c00)] + [NOP] * 7 + [0xbd42ce80, 0xd65f03c0]
-            gcam = [0x529f46a8, 0x72a791c8, 0xf940fe77, 0x1e270101, 0xbd40f2e0, 0x1e210800, 0x1e290808, 0xd65f03c0]
-            fns = {
-                0x200: spm,
-                0x300: calc,
-                0x380: [0xd65f03c0],
-                0x400: ui_base,
-                0x500: ui_set0,
-                0x580: ui_w,
-                0x600: ui_h,
-                0x680: res_tab,
-                0x700: di_w,
-                0x780: di_h,
-                0x900: fcam,
-                0xa00: gcam,
-            }
-            if dup_spm:
-                fns[0xb00] = list(spm)
-            out = self._make_fde_import_image(fns, plts)
-            if not no_drawself:
-                struct.pack_into('<QQQ', out, 0x2200, 0x300, 0, 0x380)
-            return out
-
-        img = make_img()
-        logs = []
-        res = locate_stub(img, 0x2000, [rule], logs.append)
-        self.assertIsNotNone(res, logs)
-        assert res is not None
-        _, base, others, found = res
-        self.assertEqual(base, 0x200)
-        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
-        self.assertEqual(len(sites), 14)
-        self.assertEqual(len(puts), 14)
-        for bad_kw in ({'dup_spm': True}, {'drop_atanf': True}, {'bad_tanf': True}, {'no_drawself': True}):
-            bad_logs = []
-            self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [rule], bad_logs.append))
-            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
-
     def test_unity_2018_threaded_stream_buffer_locator(self):
         import engine_patches
         from nso_asm import NOP

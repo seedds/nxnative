@@ -117,7 +117,7 @@ static int size_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_FRAMEGEN_SCALE", "0.5", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(W, H); mtl_present_layer(W, H);
+    mtl_present_layer(W, H);
     for (int i = 0; i < 5; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); }
     int k = last_slot(); id<MTLTexture> c = g_snap[k].tex;
     CHECK("size: snapshot at half shown size", c.width == W / 2 && c.height == H / 2);
@@ -186,7 +186,7 @@ static int stab_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
+    mtl_present_layer(g_sw, g_sh);
     const char *e = getenv("STAB_SPEEDS"); int sp[2] = {24, 96}; if (e) sscanf(e, "%d,%d", &sp[0], &sp[1]);
     for (int run = 0; run < 2; run++) {
         float off = 0, prev_off = 0, obj = 0, prev_obj = 0;
@@ -249,7 +249,7 @@ static int bench_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
+    mtl_present_layer(g_sw, g_sh);
     tex_t fr[4];
     for (int i = 0; i < 4; i++) { g_sb_obj = i * 32.0f; fr[i] = sb_tex(i * 48.0f, i); }
     double gpus[120]; int ng = 0;
@@ -271,7 +271,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(W, H); mtl_present_layer(W, H);
+    mtl_present_layer(W, H);
     CHECK("frame generation on", fg_on());
     CHECK("snapshots on with a ring of 3", mtl_snap_on() && g_snap_n == 3);
     int ok[6];
@@ -555,7 +555,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     {
         enum { SW = 1024, SH = 576 };
         g_test_layer.drawableSize = CGSizeMake(SW, SH);
-        mtl_present_screen(SW, SH); mtl_present_layer(SW, SH);
+        mtl_present_layer(SW, SH);
         for (int i = 0; i < 4; i++) tick();
         uint8_t *buf = malloc((size_t)SW * SH * 4);
         double (^stair_luma)(int, int, double) = ^double(int x, int y, double ang) {

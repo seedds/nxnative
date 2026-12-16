@@ -93,16 +93,16 @@ class PatchClassification(unittest.TestCase):
         self.assertIn('render_scale=2', r_fs['effects'])
         self.assertIn('step_max=3', r_fs['effects'])
 
-        def aspect_stub(ctx):
-            ctx.capabilities.add('SCREEN_ASPECT')
-            ctx.put(ctx.base + 4, [0xD503201F], "layouts' DrawInfo framebuffer size")
+        def rs_stub(ctx):
+            ctx.render_scale = 1
+            ctx.put(ctx.base + 4, [0xD503201F], "render scale framebuffer size")
 
-        r_aspect = patch_classify.classify_rule_group(
+        r_rs = patch_classify.classify_rule_group(
             'MATCH_FRAME_STEP', 'main',
-            [{'name': 'aspect', 'locate': lambda m: (0x100, None), 'stub': aspect_stub, 'reviewed': [None]}],
+            [{'name': 'render scale', 'locate': lambda m: (0x100, None), 'stub': rs_stub, 'reviewed': [None]}],
             source_kind='game',
         )
-        self.assertEqual(r_aspect['inferred_purposes'], [])
+        self.assertEqual(r_rs['inferred_purposes'], [])
 
         # 5. sdk_patches.py rules classify as now='sdk'.
         r_sdk = patch_classify.classify_rule_group(

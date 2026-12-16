@@ -611,7 +611,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testTallerPictureFillsAScreenOfItsShape {
-    // DM_SCREEN_ASPECT=1.43: the game presents 1920x1344, and an unfolded iPhone Duo's landscape view has that shape
+    // A sized vi::CreateLayer at 1920x1344 fills an unfolded iPhone Duo's matching landscape view
     CGFloat tall = 1920.0 / 1344.0;
     CGRect bounds = CGRectMake(0, 0, 1000, 700);
     DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, tall);

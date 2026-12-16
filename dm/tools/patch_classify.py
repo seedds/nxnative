@@ -273,8 +273,8 @@ def _inferred_rule_purposes(table, rule, eff):
             out.add('frame rate')
     if table == 'MATCH_FRAME_STEP' and not (
             eff and not eff['step_max']
-            and ((eff['render_scale'] and not eff['capabilities']) or set(eff['capabilities']) == {'SCREEN_ASPECT'})):
-        # Pure render-scale / screen-aspect stubs (e.g. Hades II, ACNH) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
+            and eff['render_scale'] and not eff['capabilities']):
+        # Pure render-scale stubs (e.g. Hades II) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
         if eff and any('frame' in why.lower() or 'step' in why.lower() or 'interval' in why.lower() for _, why in eff['sites']):
             out.add('frame rate')
     return out

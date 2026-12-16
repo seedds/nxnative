@@ -32,8 +32,8 @@ int front_screen_settling(void);
 // Whether no part of the window is on screen (other windows over it, another Space; front_mac.m; none on iOS). Any thread
 int front_window_covered(void);
 // The shape of the picture the game presents (nvn_mtl.m present_now, present_shape: the layer's, not the crop's, w x h), called when its width / height changes: the front end
-// lays the picture out in that shape instead of 16:9, so a profile with screen_aspect under DM_SCREEN_ASPECT (1920x1344) fills a 1.43:1 screen and touches map onto the picture
-// as drawn. Before the first call the picture is 16:9. Called from the present thread; the front end switches to its main thread and does not block
+// lays the picture out in that shape instead of 16:9, so a sized vi::CreateLayer fills its aspect and touches map onto the picture as drawn. Before the first call the picture
+// is 16:9. Called from the present thread; the front end switches to its main thread and does not block
 void front_picture_shape(int w, int h);
 // HDR output (DM_HDR=1 or 2; nvn_mtl.m, HDR output). front_layer_hdr: the layer the present wants, 0 SDR (BGRA8Unorm in kCGColorSpaceSRGB, set when the layer is made and
 // whenever it leaves HDR, never left to the format's default or NULL), 1 HDR for both HDR routes (RGBA16Float, wantsExtendedDynamicRangeContent, kCGColorSpaceExtendedLinearSRGB

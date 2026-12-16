@@ -7,7 +7,6 @@ void dm_thread_service_connect(void) {}   // threads started so far have nothing
 #include <stddef.h>
 #include <sys/wait.h>
 #include <unistd.h>
-void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }   // loader.c: a screen taller than 16:9; no renderer here
 int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
 // 40 fps (loader.c, compiled here): only a stub that takes ticks of 1/120 s (the FRAME_STEP_120 capability in its fixups table) gets it; the loader writes the step's unit (+0x38)
 // for it, 120, at every start, and 0 for every other stub. Elsewhere DM_FPS_TARGET=40 holds 30
@@ -17,7 +16,7 @@ static void fps_40(void) {
     _Alignas(8) uint8_t page[0x100] = {0};
     module_t m = {.base = page, .size = sizeof page};   // a stub in vsyncs (Tears of the Kingdom's, Breath of the Wild's)
     strcpy(m.name, "main");
-    unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION"); unsetenv("DM_SCREEN_ASPECT");
+    unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION");
     install_fps_state(&m);
     setenv("DM_FPS_TARGET", "40", 1); dm_fps_state_apply();
     assert(page_target(page) == 30 && page_unit(page) == 0);   // no tick stub: 30, the page stays in vsyncs

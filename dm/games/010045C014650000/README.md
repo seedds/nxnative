@@ -6,7 +6,6 @@ Base game 1.00 (v0), SDK 10.8.2: the Japanese eShop release, Japanese only, unde
 
 | Setting | Where | Why |
 |---|---|---|
-| `alloc_big_align on` | [`game.tsv`](game.tsv) | the engine's ring heaps are cut from a memory pool at 64 KB alignment ([the western note, Memory](../01003FC01670C000/README.md#memory)). The provisional profile, without it, crashed with a null write at `main+0x309080` (`x0 = 0`) right after the prologue's autosave, as it entered its first battle; with it, that battle plays |
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | as the western profile: no system resource in the NPDM, the game sets a heap |
 | `sys_resource 0x0` | `game.tsv` | the NPDM declares no system resource (the NSP script writes it from the NPDM) |
 | `depth_mode zero` | `game.tsv` | the game sets the near = 0 depth mode, so the pipeline bases made before it runs (the NSP script's Mac prebuild, and a [pipeline archive made offline](../../../docs/development.md#the-pipeline-archive-made-offline) for the iPhone when one is built with `DM_PSO_GPUS`) take its vertex shaders' `main0_z` entries (the host itself follows the mode the game sets) |

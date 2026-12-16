@@ -111,3 +111,11 @@ typedef struct { uint64_t dst, pad; uint32_t info[4]; uint32_t stride; int16_t s
 _Static_assert(__builtin_offsetof(nvn_geo_capture, info) == 16 && __builtin_offsetof(nvn_geo_capture, stride) == 32 && __builtin_offsetof(nvn_geo_capture, slot) == 36, "dm_geometry_capture layout");
 // The job record geo_pack reads (host side): the counts / offsets buffer holds a word per group
 typedef struct { uint64_t src, dst, args; uint32_t groups, stride, topology, capacity; uint64_t cnt; } nvn_geo_pack_job;
+_Static_assert(__builtin_offsetof(nvn_geo_pack_job, groups) == 24, "geo_pack.groups offset");
+// GPU-side setup record for indirect or GPU-written indexed geometry draws (geo_pack.metal geo_setup_ind / geo_setup_idx)
+typedef struct {
+    uint64_t ind, ibuf, map, info, cap_info, cap_args, pack_job, disp, stat, ib_elems;
+    uint32_t width, inv, prim_base, max_verts, max_groups, max_words;
+    uint32_t count, instances; int32_t base_vertex; uint32_t base_inst, itype, pad;
+} nvn_geo_setup;
+_Static_assert(sizeof(nvn_geo_setup) == 128 && __builtin_offsetof(nvn_geo_setup, width) == 80 && __builtin_offsetof(nvn_geo_setup, itype) == 120, "geo_setup layout");

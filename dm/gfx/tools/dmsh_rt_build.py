@@ -137,7 +137,7 @@ def _bytes(value, label: str) -> bytes:
     return bytes(value)
 
 
-def _module(control: bytes, code: bytes) -> Module:
+def _parse_record(control: bytes, code: bytes) -> Module:
     _require(len(control) >= 0x68, 'truncated RT control header')
     _require(struct.unpack_from('<II', control) == (0x98761234, 0xc9), 'unsupported RT control schema')
     _require(control[0x56] == 8, 'RT control is not stage 8')
@@ -146,7 +146,11 @@ def _module(control: bytes, code: bytes) -> Module:
              offset <= len(control) and size <= len(control) - offset, 'RT metadata extent outside control')
     _require(code_size == len(code) and struct.unpack_from('<I', control, 0x44)[0] == len(code),
              'RT control code size disagrees with code bytes')
-    module = parse_module(control[offset:offset + size], code)
+    return parse_module(control[offset:offset + size], code)
+
+
+def _module(control: bytes, code: bytes) -> Module:
+    module = _parse_record(control, code)
     _require(module.native_module160_bytes == 0 and all(e.native_stack_bytes == 0 for e in module.entries),
              'unsupported native RT stack requirement')
     _require(all(e.kind == 0 or len(e.regions) == 1 for e in module.entries),
@@ -154,6 +158,41 @@ def _module(control: bytes, code: bytes) -> Module:
     _require(all(e.continuation_frame_bytes <= 0x10000 for e in module.entries),
              'RT continuation frame exceeds 64 KiB')
     return module
+
+
+def _dedupe(records: Iterable[Mapping]) -> dict[int, tuple[bytes, bytes]]:
+    unique: dict[int, tuple[bytes, bytes]] = {}
+    for record in records:
+        _require(isinstance(record, Mapping) and all(k in record for k in ('key', 'control', 'code')),
+                 'RT record needs key, control and code')
+        key = _key(record['key'])
+        payload = (_bytes(record['control'], 'control'), _bytes(record['code'], 'code'))
+        _require(key not in unique or unique[key] == payload, f'conflicting RT records for key {key:016x}')
+        unique[key] = payload
+    _require(bool(unique), 'RT library has no modules')
+    return unique
+
+
+def group_records(records: Iterable[Mapping]) -> tuple[dict[bytes, list[dict]], list[tuple[int, str]]]:
+    """Partition stage-8 RT records by opaque RTCore link fingerprint.
+
+    Returns ``(groups, unparsed)`` with fingerprints in sorted byte order and
+    each group's records sorted by u64 key. Grouping inspects only outer/inner
+    metadata so an unsupported executable feature in one RTCore build (such as
+    native stack bytes or non-raygen continuations) cannot prevent another
+    RTCore build from planning and compiling.
+    """
+    unique = _dedupe(records)
+    groups: dict[bytes, list[dict]] = {}
+    unparsed: list[tuple[int, str]] = []
+    for key, (control, code) in sorted(unique.items()):
+        try:
+            module = _parse_record(control, code)
+        except InvalidModule as exc:
+            unparsed.append((key, str(exc)))
+            continue
+        groups.setdefault(module.fingerprint, []).append(dict(key=key, control=control, code=code))
+    return dict(sorted(groups.items())), unparsed
 
 
 def _layout(module: Module) -> tuple[ResourceLayout, ...]:
@@ -178,15 +217,7 @@ def make_job(records: Iterable[Mapping]) -> BuiltJob:
     layouts, including opaque fields and initializer bytes. No shader tool,
     native linker, GPU execution or filesystem access is performed here.
     """
-    unique = {}
-    for record in records:
-        _require(isinstance(record, Mapping) and all(k in record for k in ('key', 'control', 'code')),
-                 'RT record needs key, control and code')
-        key = _key(record['key'])
-        payload = (_bytes(record['control'], 'control'), _bytes(record['code'], 'code'))
-        _require(key not in unique or unique[key] == payload, f'conflicting RT records for key {key:016x}')
-        unique[key] = payload
-    _require(bool(unique), 'RT library has no modules')
+    unique = _dedupe(records)
     image = bytearray()
     modules, moves = [], []
     fingerprint, layout = b'', ()

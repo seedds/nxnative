@@ -114,8 +114,11 @@ typedef struct {
     uint8_t *span_slot;        // Mac contiguous startup reservation slot (start of pre-base patch area + image); NULL for JIT-placed or NRO modules
     size_t span_len;
     uint64_t text_end, ro_off, data_off, key_page_off, key_page_size;   // From the rewriter fixups header
-    uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
+    uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3/UE3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
     unsigned ue_malloc_slot;   // the slot of its name getter, which names the slot layout
+    uint64_t ue_malloc_obj;    // UE3's static GMalloc object in main's bss (ue_malloc.py find_ue3); 0 = UE4/5 Binned3 (OBS_UE_MALLOC) or none
+    uint64_t ue_malloc_cut;    // UE3 GMalloc constructor skip cut offset and instruction word checked before installing
+    uint32_t ue_malloc_cut_insn;
     struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
@@ -123,6 +126,9 @@ typedef struct {
     uint64_t fps_interval_u8;   // live frame interval byte in main's writable data (fps_target.py); 0 = none
     uint64_t fromsoft_flipper_table;   // FromSoftware CSFlipper target frame-time table in main's rodata (fps_target.py); 0 = none
     uint32_t fromsoft_flipper_count;
+    uint64_t nlg_limit_ms;     // Next Level Games' 33.333 ms frame-limiter target float in main's rodata (fps_target.py); 0 = none
+    uint64_t criterion_mode_off, criterion_step_ptr;   // Criterion's 60 fps mode flag and game step/timer root pointer (fps_target.py); 0 = none
+    uint32_t criterion_ticks_off;   // ticks/10 (+0) and ticks (+8) offsets within [criterion_step_ptr]
     uint64_t fps_startup_interval;   // timing-page byte the engine's startup interval read selects; 0 = no stub
     uint64_t fps_cut_mode;     // timing-page byte selecting runtime 60 fps MATCH_CUTS (1 = 60 fps, 0 = original); 0 = none
     uint32_t fps_target_field;
@@ -213,6 +219,7 @@ size_t dm_sdk_swkbd_workbuf_offset(void);   // ShowKeyboardArg.workBuf offset de
 #define DM_SDK_OLD(major) ((major) > 0 && (major) <= 10)   // SDK 10 and older: NVN API 53, the shared-font address points at the TTF itself
 int dm_game_imports(const char *prefix);   // main or an NRO imports a symbol whose name starts with prefix (loader.c)
 void *guest_sym(const char *name);
+void *guest_lookup_symbol(const char *name);   // nn::ro global lookup, including forced replacements
 void *guest_next_sym(const void *caller, const char *name);
 void *guest_module_sym(uintptr_t base, const char *name);
 module_t *module_of(const void *p);
@@ -306,6 +313,7 @@ int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size);   // 0 ok, -1 ou
 int dm_exl_mod_modules(const char **names, int n, int room);   // adds prepared mod code plugins from DM_ROMFS_OVERLAY before sdk (Mac only); returns new count
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size);
 void dm_exl_sync_all(void);
+void dm_mods_report(void);   // once in main after preload joins (main.c): the mods the run starts with, as "mods:" lines (hle_mods.c), which scripts/bug_report.py reads
 void dm_guest_heap_range(uint64_t *base, size_t *open_len);   // hle_svc.c: the guest heap's base and opened length (guest addresses), 0 / 0 when none
 int dm_guest_heap_read(uint64_t addr, void *out, size_t len);    // hle_svc.c: hole-free guest heap read for the cheat VM (under the memory lock); 0 = ok, 1 = a byte outside the opened span
 int dm_guest_heap_write(uint64_t addr, const void *src, size_t len);   // hle_svc.c: hole-free guest heap write (the dirty tracking sees it first)

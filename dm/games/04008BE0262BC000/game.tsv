@@ -1,0 +1,39 @@
+# FINAL FANTASY VII REBIRTH (Switch 2, 1.0.3, NUP base v0).
+# Unreal Engine 4.26.1 (IoStore, Oodle, NVN2, Square Enix MassiveEnvironment 3D task/mesh pipeline), Nintendo SDK 21.4.1 (Ounce).
+# Modules main + subsdk2 (NintendoSDK_movie) + sdk (nnSdk); subsdk0 (DLSS), subsdk1 (libc) and subsdk3 (GLSLC) are unused and not loaded.
+
+# ---- Identity ----
+title_id	04008BE0262BC000
+program_id	04008BE0262BC000
+
+# ---- App ----
+name	FINAL FANTASY VII REBIRTH
+ipa	FinalFantasyViiRebirth.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.3	main=12cca0469530607afe3c01584f405118	subsdk2=8e9e9f32249edaf6b703613ed15e2992	sdk=31945f745022d0232d2562252641b3d3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk2 sdk
+romfs_marker	End/Content/Paks/pakchunk22-Switch2.ucas
+zip_store	.mab:.pak:.ttf:.ucas:.utoc:.webm:.metallib
+
+# ---- Memory ----
+# 5 GiB guest block with a 4.375 GiB alias region; NPDM declares 80 MiB system resource and Ounce gives a 9 GiB pool
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	FINAL FANTASY VII REBIRTH shaders

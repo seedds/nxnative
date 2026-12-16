@@ -68,6 +68,46 @@ class ShaderCache(unittest.TestCase):
             self.ns['TOOL_FP'] = self.ns['tool_fingerprint']().encode()
         return self.ns['shader_key']('key', 'shader', b'original shader')
 
+    def test_matching_shader_survives_a_chain_change(self):
+        root = Path(self.tmp.name) / 'generations'
+        digest = self.digest()
+        old = shader_cache.for_chain(root, '111111111111')
+        for ext, data in [('json', b'{"chain":"old"}'), ('metal', b'MSL'), ('metallib', b'library')]:
+            old.put(f'shader/{digest}/mac/key_b.{ext}', data)
+        old.put('metallib/mac/base.metallib', b'library')
+        old.put('metallib/mac/unused.metallib', b'unused')
+        old.close()
+        current = shader_cache.for_chain(root, '222222222222')
+        current.put('metallib/mac/side.metallib', b'side')
+        self.ns.update(STORE=current, CHAIN='new')
+        try:
+            for field, changed in [('CODE_FP', 'changed translator'), ('METAL_FP', 'other compiler'), ('PROFILE_ROWS', b'other profile')]:
+                with mock.patch.dict(self.ns, {field: changed}):
+                    self.assertFalse(self.ns['restore_cache']('key', self.digest()))
+            self.assertTrue(self.ns['restore_cache']('key', self.digest()))
+            out = Path(self.ns['out'])
+            self.assertEqual(json.loads((out / 'key_b.json').read_text()), {'chain': 'new'})
+            self.assertEqual((out / 'key_b.metallib').read_bytes(), b'library')
+        finally: current.close()
+        shader_cache.drop_generations(root, '222222222222')
+        local = shader_cache.for_chain(root, '222222222222')
+        self.addCleanup(local.close)
+        self.assertEqual(local.get(f'shader/{digest}/mac/key_b.metal'), b'MSL')
+        self.assertEqual(local.get('metallib/mac/base.metallib'), b'library')
+        self.assertFalse(local.has('metallib/mac/unused.metallib'))
+
+    def test_typed_output_location_is_decided_again_on_restore(self):
+        out = Path(self.ns['out'])
+        (out / 'key_b.metal').write_text('MSL')
+        (out / 'key_b.metallib').write_bytes(b'base')
+        reflection = out / 'key_b.json'
+        reflection.write_text(json.dumps({'stage': 'ps', 'entry_u': 'main0_u', 'entry_u_side': True}))
+        self.ns['publish_cache']('key', 'digest', 'rule', 'source')
+        reflection.unlink()
+        self.assertTrue(self.ns['restore_cache']('key', 'digest'))
+        # If ps_libraries falls back to the base, its empty result must leave main0_u there.
+        self.assertEqual(json.loads(reflection.read_text()), {'stage': 'ps', 'entry_u': 'main0_u'})
+
     def test_return_to_tested_compiler_does_not_restore_override_libraries(self):
         for ios in (False, True):
             with self.subTest(ios=ios):

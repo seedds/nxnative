@@ -28,6 +28,7 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var canUpdatePrewarm: Bool { launcherCommands.contains("update-prewarm") }
     public let iconURL: URL?
+    public let iconModificationDate: Date?
     public let launcherJSONURL: URL?
     public let bundleEnvURL: URL
 
@@ -59,6 +60,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var prewarmManifestURL: URL {
         applicationSupportURL.appendingPathComponent("pso_manifest.tsv.gz")
+    }
+
+    public var customIconURL: URL {
+        applicationSupportURL.appendingPathComponent("custom_icon.png")
     }
 
     public var logURL: URL {
@@ -154,6 +159,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             }
         }
 
+        let iconModificationDate: Date? = iconURL.flatMap {
+            (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }
+
         return GameBundle(
             id: standardized.path,
             appURL: standardized,
@@ -172,9 +181,76 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             supportsPrewarmManifest: supportsPrewarmManifest,
             supportsPrewarmUpload: supportsPrewarmUpload,
             iconURL: iconURL,
+            iconModificationDate: iconModificationDate,
             launcherJSONURL: launcherJSONURL,
             bundleEnvURL: bundleEnvURL
         )
+    }
+
+    public enum TrashError: LocalizedError, Sendable {
+        case notNxNativeApp(URL)
+
+        public var errorDescription: String? {
+            switch self {
+            case .notNxNativeApp(let url):
+                return "Refused to move \(url.lastPathComponent) to the Trash because it is not a valid nxnative app bundle."
+            }
+        }
+    }
+
+    /// Whether `discover(in: scanRoots, maxDepth: maxDepth)` would find the `.app` bundle at `appURL`.
+    /// Used to avoid offering "Remove from Library" (unpin) for apps that a scanned folder would immediately re-add.
+    public static func isApp(_ appURL: URL, coveredBy scanRoots: [URL], maxDepth: Int = 3) -> Bool {
+        let appCandidates = uniquePathComponents(for: appURL)
+        for root in scanRoots {
+            let rootIsApp = root.pathExtension.lowercased() == "app"
+            let rootCandidates = uniquePathComponents(for: root)
+            for appParts in appCandidates {
+                for rootParts in rootCandidates {
+                    if rootIsApp {
+                        if appParts == rootParts { return true }
+                        continue
+                    }
+                    guard appParts.count > rootParts.count,
+                          Array(appParts.prefix(rootParts.count)) == rootParts else {
+                        continue
+                    }
+                    let relative = Array(appParts.dropFirst(rootParts.count))
+                    // depth 0 scans direct children (1 component), ..., depth maxDepth scans maxDepth + 1 components
+                    guard relative.count <= maxDepth + 1 else { continue }
+                    // discover skips hidden entries at every level and never descends into .app bundles
+                    if relative.contains(where: { $0.hasPrefix(".") }) { continue }
+                    if relative.dropLast().contains(where: { URL(fileURLWithPath: $0).pathExtension.lowercased() == "app" }) {
+                        continue
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Moves a built nxnative `.app` bundle to the macOS Trash. Returns the resulting Trash URL,
+    /// or `nil` if the bundle was already absent on disk. Refuses paths that are not valid nxnative `.app` bundles.
+    @discardableResult
+    public static func trashBundle(at appURL: URL) throws -> URL? {
+        let standardized = appURL.standardizedFileURL
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: standardized.path) else {
+            return nil
+        }
+        guard inspect(appURL: standardized) != nil else {
+            throw TrashError.notNxNativeApp(standardized)
+        }
+        var resultingURL: NSURL?
+        try fm.trashItem(at: standardized, resultingItemURL: &resultingURL)
+        return resultingURL as URL?
+    }
+
+    private static func uniquePathComponents(for url: URL) -> [[String]] {
+        let standardized = url.standardizedFileURL.pathComponents
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return standardized == resolved ? [standardized] : [standardized, resolved]
     }
 
     /// Scans one or more directories (recursively up to `maxDepth`, without descending into `.app` bundles)

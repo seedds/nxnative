@@ -518,7 +518,7 @@ jobs:
         run: |
           xcodebuild -version
           xcrun metal --version
-          python3 dm/gfx/tools/own_compilers.py --check-metal
+          python3 dm/gfx/tools/own_compilers.py --check-metal --strict
       - name: Mac host for three profiles (Vulkan, NVN, OpenGL)
         run: |
           mkdir -p logs

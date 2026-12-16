@@ -156,7 +156,9 @@ static bool boot_switches(NSString *doc, NSString *res) {
 #if DM_PLAYER_BUILD
     // Player-facing choices belong to the launcher, including saved choices.
     // Neither old diagnostic files nor bundled defaults may lock those rows.
-    NSMutableSet<NSString *> *launcher_keys = [NSMutableSet set];
+    // Dedicated iOS UI controls outside launcher.json are included too; DM_PAD_MAP has no iOS UI
+    // and remains configurable through Documents/env.txt.
+    NSMutableSet<NSString *> *launcher_keys = [NSMutableSet setWithArray:@[@"DM_USER", @"DM_LAN_PEERS", @"DM_SAVE_SYNC"]];
     NSData *settings_data = [NSData dataWithContentsOfFile:[res stringByAppendingPathComponent:@"dm/launcher.json"]];
     NSDictionary *settings_file = settings_data ? [NSJSONSerialization JSONObjectWithData:settings_data options:0 error:nil] : nil;
     for (NSDictionary *row in settings_file[@"settings"]) if ([row[@"env"] isKindOfClass:NSString.class]) [launcher_keys addObject:row[@"env"]];

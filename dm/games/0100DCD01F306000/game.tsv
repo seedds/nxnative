@@ -1,0 +1,33 @@
+# Mina the Hollower 1.0.6 (v327680), Nintendo SDK 21.4.3, NVN.
+
+# ---- Identity ----
+title_id	0100DCD01F306000
+program_id	0100DCD01F306000
+
+# ---- App ----
+name	Mina the Hollower
+ipa	MinaTheHollower.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.0.6	main=e86ae07bdfec77ee10d50d2163d0ff2e	sdk=cb82ed52216313df5626154efb64d45f
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	shaders.pak.yc
+zip_store	.yc:.metallib
+
+# ---- Memory ----
+# StandardAllocator reserves 16 GiB. The engine's pools bring the alias high-water mark to 24.32 GiB at boot.
+mem_reserve	0x6a8000000
+mem_alias	0x680000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/=romfs
+shader_note	Mina the Hollower shaders

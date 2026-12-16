@@ -63,6 +63,7 @@ typedef struct {
     uint32_t epoch;                            // counts Stop / Flush: the pictures of a packet taken before one are dropped
     struct { uint8_t *data; uint64_t size; int64_t ts; uint8_t eos; } q[CV_HOLD]; uint32_t qhead, qcount;   // the packets taken and not yet decoded, in order (copies)
     cv_times st, all;                          // decode times of the current run of CV_STAT packets and of the runs before it
+    uint64_t dec_ns;                           // last packet's decode time (under mu), passed to dm_movie_picture when a buffer waited for it
 } cv_dec;
 
 static cv_dec *g_cv[16];
@@ -129,7 +130,7 @@ static void fill(cv_dec *d, int decoded) {
             b->w = (uint16_t)im->d_w; b->h = (uint16_t)im->d_h; b->ts = ts; b->eos = eos;
             if (b->pool && b->pidx < b->pool->count) { pool_native_write(b->pool, b->pidx, im); if (b->pool->img[b->pidx]) vpx_img_free(b->pool->img[b->pidx]); b->pool->img[b->pidx] = im; } else vpx_img_free(im);
             if (!d->pictures++) LOG("[codec] %s decoder %u: first picture %ux%u into buffer %u", k_cv_name[d->codec], d->id, b->w, b->h, i);
-            dm_movie_picture(d, "nn::codec", ts, 0);   // the frame step follows its rate (hle_movie.c); its times are in ns
+            dm_movie_picture(d, "nn::codec", ts, 0, decoded ? d->dec_ns : 0);   // the frame step follows its rate (hle_movie.c); its times are in ns
             if (decoded) d->st.late++;
         } else { b->w = b->h = 0; b->ts = 0; b->eos = 1; d->eos_pending = 0; }
         if (b->eos) LOG("[codec] %s decoder %u: end of stream after %llu pictures", k_cv_name[d->codec], d->id, (unsigned long long)d->pictures);
@@ -475,6 +476,7 @@ static void *cv_worker(void *arg) {
         if (o.last) cv_room(d, &o);   // before the packet is counted out: the client finds the decoder full until then
         int before = cv_pending(d);
         d->busy = 0;
+        d->dec_ns = dt;
         if (d->quit || o.epoch != d->epoch) { if (o.last) vpx_img_free(o.last); if (d->quit) break; }   // Finalize, or a Stop / Flush since the packet was taken: its pictures are dropped
         else {
             if (o.last) cv_hold(d, o.last, o.last_ts, p.eos); else if (p.eos) d->eos_pending = 1;

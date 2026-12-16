@@ -178,7 +178,8 @@ static int test_steam_held(IOHIDDeviceRef d) { (void)d; return steam_running; }
 #undef dispatch_time
 #undef dispatch_after
 
-static int attached, changes;
+static int attached, changes, can_compare = 1;
+static int hidpad_can_compare(TestGC *c) { return c && can_compare; }
 static void hidpad_attach(hid_pad *d) { (void)d; attached++; }
 static void hidpad_detach(hid_pad *d) { assert(!hidpad_read_by(d->hid)); attached--; }
 static int reads;
@@ -265,27 +266,131 @@ static void gc_fallback(void) {
     for (TestDev *d in physical) { assert(!d.valueCallback); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
     assert(attached == 0 && !g_hidpads && !g_hidpads_gc);
 
-    // An already usable controller and one published during the wait stay with GameController. An unusable matching controller or an unrelated usable one cannot vouch.
+    // An already usable controller and one published during the wait stay with GameController (observing until GC delivers an event). An unusable matching controller or an unrelated usable one cannot vouch.
     TestDev *listed = virtual_pad(@"Listed pad", 0x045e, 109), *before = virtual_pad(@"Before timeout", 0x045e, 110);
     TestDev *unusable = virtual_pad(@"Unusable pad", 0x045e, 111), *after = virtual_pad(@"After timeout", 0x045e, 112);
-    controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
-    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && !g_hidpads_waiting);
+    TestGC *listed_gc = controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && find(listed)->observing && !g_hidpads_waiting);
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(before));
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(unusable)); hidpad_found(NULL, kIOReturnSuccess, NULL, ref(after));
     TestGC *early = controller(@"Before timeout", 1); hidpad_gc_connected(early);
     wait_ms(2200);
-    assert(attached == 2 && !g_hidpads_waiting && !listed.valueCallback && !before.valueCallback);
+    assert(attached == 2 && !g_hidpads_waiting && find(listed)->observing && find(before)->observing && !hidpad_read_by(ref(listed)) && !hidpad_read_by(ref(before)));
+    // Once a working GameController delivers an event, HID observation stops and closes the device.
+    hidpad_gc_event(listed_gc); assert(!find(listed)->observing && !listed.valueCallback && !listed.opened && !listed.scheduled);
+    hidpad_gc_event(early); assert(!find(before)->observing && !before.valueCallback && !before.opened && !before.scheduled);
     button(unusable, 1); button(after, 1);
     // A late notification without the profile front_mac.m reads must not remove the working HID reader.
-    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback); button(unusable, 0);
+    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback && !find(unusable)->observing); button(unusable, 0);
     no_profile.extendedGamepad = @1; hidpad_gc_connected(no_profile);
-    assert(attached == 1 && !unusable.valueCallback && find(unusable));
+    assert(attached == 1 && !hidpad_read_by(ref(unusable)) && find(unusable) && find(unusable)->observing);
     TestGC *late = controller(@"After timeout", 1); hidpad_gc_connected(late);
-    assert(attached == 0 && !after.valueCallback && find(after));
-    for (TestDev *d in @[listed, before, unusable, after]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+    assert(attached == 0 && !hidpad_read_by(ref(after)) && find(after) && find(after)->observing);
+    for (TestDev *d in @[listed, before, unusable, after]) { hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
+    for (TestGC *c in @[listed_gc, early, no_profile, late]) hidpad_gc_disconnected(c);
     [g_gc removeAllObjects];
     assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
     puts("t_pad_hid_mac: virtual fallback and GameController handoff passed");
+}
+
+static TestDev *virtual_xbox(void) {
+    TestDev *d = virtual_pad(@"Remote controller", 0x045e, 171);
+    NSMutableArray *elements = [d.elements mutableCopy];
+    for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
+    d.elements = elements;
+    return d;
+}
+static void observe_button(TestDev *d, int down) {
+    TestValue *v = [TestValue new]; v.element = d.elements[0]; v.value = down;
+    int before = reads;
+    d.valueCallback(d.valueContext, kIOReturnSuccess, ref(d), (__bridge IOHIDValueRef)v);
+    assert(reads == before);   // no HID input published while GC owns the device
+}
+static void virtual_auto_fallback(void) {
+    enum { Silent, SilentQuickTap, GCFirst, GCInFlight, LostFocus, Unplugged, Ambiguous };
+    for (int scenario = Silent; scenario <= Ambiguous; scenario++) {
+        TestDev *d = virtual_xbox();
+        TestGC *c = controller(d.name, 1);
+        if (scenario == GCFirst) hidpad_gc_event(c);   // a working profile can predate HID discovery
+        if (scenario == Ambiguous) controller(d.name, 1);
+        hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+        if (scenario == GCFirst) {
+            assert(!d.opened && !d.valueCallback && !find(d)->observing && !attached);
+        } else {
+            assert(d.opened == 1 && d.valueCallback && find(d)->observing && !attached);
+            observe_button(d, 0); wait_ms(250); assert(!attached);
+            observe_button(d, 1);
+            if (scenario == SilentQuickTap) observe_button(d, 0);   // released before the 200 ms comparison completes
+            if (scenario == GCInFlight) {
+                hidpad_gc_event(c);
+                assert(!find(d)->observing && !d.valueCallback && !d.opened && !d.scheduled);
+            }
+            if (scenario == LostFocus) can_compare = 0;
+            if (scenario == Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+            wait_ms(250);
+        }
+        int want_hid = scenario == Silent || scenario == SilentQuickTap;
+        assert(attached == want_hid && hidpad_gc_unread(c) == want_hid);
+        if (want_hid) {
+            assert(find(d)->virtual_hid && !find(d)->observing);
+            assert(pad_hid_buttons(&find(d)->st) == (scenario == Silent ? DM_BTN_B : 0));
+            if (scenario == Silent) button(d, 0);   // the release goes to the new reader
+            else { button(d, 1); button(d, 0); }    // subsequent input works after a quick-tap handoff
+            TestGC *other = controller(d.name, 1);
+            hidpad_gc_connected(other);
+            assert(hidpad_gc_unread(c) && !hidpad_gc_unread(other) && attached == 1);
+            hidpad_gc_disconnected(c); [g_gc removeObject:c];
+            hidpad_gc_connected(other);   // a replacement profile gets a chance to deliver input
+            assert(!hidpad_gc_unread(other) && !attached && find(d)->observing);
+        }
+        if (scenario != Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+        assert(!attached && !d.valueCallback && !d.opened && !d.scheduled);
+        for (TestGC *gc in [g_gc copy]) hidpad_gc_disconnected(gc);
+        [g_gc removeAllObjects]; can_compare = 1;
+    }
+
+    // Any non-composite virtual HID gamepad (not only Xbox 360) gets automatic silent-profile fallback, and a twin-able
+    // virtual pad keeps its report listener intact when a live GCController stops value observation.
+    TestDev *other_virt = virtual_pad(@"Virtual Generic Pad", 0x1234, 172);
+    TestGC *other_gc = controller(other_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    assert(find(other_virt)->observing && other_virt.valueCallback && other_virt.callback && other_virt.opened == 1);
+    observe_button(other_virt, 1); wait_ms(250);
+    assert(attached == 1 && find(other_virt)->virtual_hid && hidpad_gc_unread(other_gc));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    hidpad_gc_disconnected(other_gc); [g_gc removeAllObjects];
+
+    TestDev *live_twin_virt = virtual_pad(@"Virtual Twin Pad", 0x1234, 173);
+    TestGC *live_twin_gc = controller(live_twin_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(find(live_twin_virt)->observing && live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_gc_event(live_twin_gc);
+    assert(!find(live_twin_virt)->observing && !live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(!live_twin_virt.opened && !live_twin_virt.scheduled);
+    hidpad_gc_disconnected(live_twin_gc); [g_gc removeAllObjects];
+
+    // A composite virtual device that also declares a mouse/keyboard collection is not opened for observation while GC owns it,
+    // avoiding Input Monitoring prompts, and a physical device with a virtual-looking name/transport is not observed either.
+    TestDev *comp_virt = virtual_xbox(); comp_virt.entry = 174;
+    TestElem *col_mouse = elem(0, 0, kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse);
+    TestElem *mbtn = elem(0, 2, kHIDPage_Button, 1); mbtn.parent = col_mouse;
+    comp_virt.elements = [comp_virt.elements arrayByAddingObject:mbtn];
+    TestGC *comp_gc = controller(comp_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    assert(find(comp_virt) && !find(comp_virt)->observing && !comp_virt.opened && !comp_virt.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    hidpad_gc_disconnected(comp_gc); [g_gc removeAllObjects];
+
+    TestDev *phys = virtual_xbox(); phys.entry = 175; phys.name = @"GamePad-1"; phys.transport = @"Virtual"; phys.virtualDevice = @NO;
+    TestGC *phys_gc = controller(phys.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(phys));
+    assert(find(phys) && !find(phys)->observing && !phys.opened && !phys.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(phys));
+    hidpad_gc_disconnected(phys_gc); [g_gc removeAllObjects];
+
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle && !attached);
+    puts("t_pad_hid_mac: silent virtual GameController fallback passed");
 }
 
 static void hid_layouts(void) {
@@ -566,6 +671,7 @@ static void steam_controller(void) {
 int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
+    virtual_auto_fallback();
     hid_layouts();
     hid_composite_and_wrapped();
     refused_open();

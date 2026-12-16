@@ -846,6 +846,86 @@ static void sibling_write_texels_clears_gws(void) {
     free(px);
     h_nvnTextureFinalize(&stage); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
 }
+// Host flush upload (DM_NVN_FLUSH_UPLOAD=1 default):
+// 1. A non-IMAGE texture resolved as zeros first uploads later when written and flushed (any profile, no tex_flush_upload key needed).
+// 2. A GPU-written uncompressed texture does not get overwritten when its pool offset is flushed.
+// 3. A whole-pool flush of zeroed unresolved COMPRESSIBLE storage does not prematurely mark it CPU-written, while a later non-zero flush does upload.
+// 4. A compressed COMPRESSIBLE | IMAGE texture written after init and flushed uploads cleanly.
+static void flush_upload_checks(void) {
+    const size_t len = 524288;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    memset(mem, 0, len);
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "flush_upload_checks: pool initialized");
+
+    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+
+    // Case 1: non-IMAGE RGBA8 resolved at zeros first, then written and flushed -> uploads on next resolve.
+    NVNtexture t_live = {0};
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10000);
+    CHECK(h_nvnTextureInitialize(&t_live, &tb), "flush_upload_checks: live texture initialized");
+    const tex_t *tl = (const tex_t *)&t_live;
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    id<MTLTexture> im_zero = tex_mtl(tl);
+    CHECK(im_zero != nil && !tex_cpu_written(tl) && mtl_wait(mtl_sub_commit(), 5000000000ull), "flush_upload_checks: zero storage resolves as GPU texture first");
+    uint8_t px[64]; for (int i = 0; i < 64; i++) px[i] = (uint8_t)(i + 10);
+    CHECK(nvn_swizzle(&((const tex_builder_t *)&tb)->d, 0, 0, px, 16, mem + 0x10000) == 0, "flush_upload_checks: swizzle pixels into live texture storage");
+    h_nvnMemoryPoolFlushMappedRange((NVNmemoryPool *)&pool, 0x10000, tl->L.size);
+    CHECK(tex_cpu_written(tl), "flush_upload_checks: flushed non-IMAGE texture is marked CPU-written");
+    mtl_sub_begin();
+    id<MTLTexture> im_live = tex_mtl(tl);
+    CHECK(im_live != nil && mtl_wait(mtl_sub_commit(), 5000000000ull), "flush_upload_checks: flushed non-IMAGE texture resolves");
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+      [e copyFromTexture:im_live sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
+      [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+    CHECK(!memcmp(rb.contents, px, 64), "flush_upload_checks: readback sees flushed pixels after zero init");
+
+    // Case 2: GPU-written uncompressed storage is not overwritten by a pool flush over its span.
+    NVNtexture t_gpu = {0};
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x20000);
+    CHECK(h_nvnTextureInitialize(&t_gpu, &tb), "flush_upload_checks: GPU texture initialized");
+    const tex_t *tg = (const tex_t *)&t_gpu;
+    mtl_tex_gpu_written(tg);
+    p_clear_tex clr = {.tex = tg, .r = {0, 0, 0, 4, 4, 1}, .mask = 15, .c.f = {0.0f, 1.0f, 0.0f, 1.0f}};
+    mtl_sub_begin(); clear_tex(&clr); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "flush_upload_checks: GPU clear completes");
+    memset(mem + 0x20000, 0xaa, tg->L.size);
+    h_nvnMemoryPoolFlushMappedRange((NVNmemoryPool *)&pool, 0x20000, tg->L.size);
+    CHECK(!tex_cpu_written(tg), "flush_upload_checks: flushing GPU-written storage leaves GPU ownership intact");
+
+    // Case 3: unresolved zeroed COMPRESSIBLE texture survives whole-pool zero flush, then uploads when populated + flushed.
+    NVNtexture t_comp = {0};
+    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x30000);
+    CHECK(h_nvnTextureInitialize(&t_comp, &tb), "flush_upload_checks: COMPRESSIBLE texture initialized");
+    const tex_t *tc = (const tex_t *)&t_comp;
+    h_nvnMemoryPoolFlushMappedRange((NVNmemoryPool *)&pool, 0x30000, tc->L.size);
+    CHECK(!tex_cpu_written(tc), "flush_upload_checks: zeroed unresolved COMPRESSIBLE flush does not mark CPU-written");
+    CHECK(nvn_swizzle(&((const tex_builder_t *)&tb)->d, 0, 0, px, 16, mem + 0x30000) == 0, "flush_upload_checks: swizzle pixels into COMPRESSIBLE storage");
+    h_nvnMemoryPoolFlushMappedRange((NVNmemoryPool *)&pool, 0x30000, tc->L.size);
+    CHECK(tex_cpu_written(tc), "flush_upload_checks: non-zero COMPRESSIBLE flush marks CPU-written");
+
+    // Case 4: block-compressed COMPRESSIBLE | IMAGE texture written after init and flushed uploads cleanly.
+    NVNtextureBuilder tbc; h_nvnTextureBuilderSetDefaults(&tbc);
+    h_nvnTextureBuilderSetTarget(&tbc, NVN_TEXTURE_TARGET_2D);
+    h_nvnTextureBuilderSetSize2D(&tbc, 8, 8);
+    h_nvnTextureBuilderSetFormat(&tbc, NVN_FORMAT_RGBA_DXT1);
+    h_nvnTextureBuilderSetFlags(&tbc, NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE);
+    h_nvnTextureBuilderSetStorage(&tbc, (NVNmemoryPool *)&pool, 0x40000);
+    NVNtexture t_bc = {0};
+    CHECK(h_nvnTextureInitialize(&t_bc, &tbc), "flush_upload_checks: COMPRESSIBLE|IMAGE BC1 texture initialized");
+    const tex_t *tbc_p = (const tex_t *)&t_bc;
+    memset(mem + 0x40000, 0xff, tbc_p->L.size < 64 ? tbc_p->L.size : 64);
+    h_nvnMemoryPoolFlushMappedRange((NVNmemoryPool *)&pool, 0x40000, tbc_p->L.size);
+    CHECK(tex_cpu_written(tbc_p), "flush_upload_checks: COMPRESSIBLE|IMAGE compressed flush marks CPU-written");
+
+    h_nvnTextureFinalize(&t_live); h_nvnTextureFinalize(&t_gpu); h_nvnTextureFinalize(&t_comp); h_nvnTextureFinalize(&t_bc);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
+}
 int main(int argc, const char **argv) { @autoreleasepool {
     enum { N = 6442, BASE = 1000 };
     static tex_t t[N];
@@ -888,7 +968,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

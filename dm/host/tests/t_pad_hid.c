@@ -149,6 +149,13 @@ int main(void) {
     pad_hid_init(&h, NULL, pad_hid_layout_for(0, 0x0e6f, 0x0185, wired));
     { static const uint64_t want[] = {DM_BTN_Y, DM_BTN_B, DM_BTN_A, DM_BTN_X, DM_BTN_L, DM_BTN_R};
       for (unsigned i = 0; i < sizeof want / sizeof *want; i++) { h.buttons = 1u << i; CHECK(pad_hid_buttons(&h) == want[i]); } }
+    // PowerA's Core (Plus) Wired Controller (20d6:a711, PR #4029) uses the same layout: verified live across usages 1–12. Non-Switch PowerA IDs keep the default.
+    CHECK(pad_hid_layout_for(0, 0x20d6, 0xa711, wired) == PAD_HID_SWITCH_WIRED);
+    CHECK(pad_hid_layout_for(0, 0x20d6, 0x2001, wired) == PAD_HID_DEFAULT);
+    CHECK(pad_hid_layout_for(PAD_NIN_SIMPLE, 0x20d6, 0xa711, wired) == PAD_HID_NINTENDO);
+    pad_hid_init(&h, NULL, pad_hid_layout_for(0, 0x20d6, 0xa711, wired));
+    { static const uint64_t want[] = {DM_BTN_Y, DM_BTN_B, DM_BTN_A, DM_BTN_X, DM_BTN_L, DM_BTN_R, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
+      for (unsigned i = 0; i < sizeof want / sizeof *want; i++) { h.buttons = 1u << i; CHECK(pad_hid_buttons(&h) == want[i]); } }
     // DM_PAD_LETTERS: the default and Xbox 360 maps by an Xbox pad's letters (usage 1 A bottom, 2 B right); Nintendo's report and the Switch wired layout keep their map;
     // DM_HID_MAP still replaces entries
     setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();

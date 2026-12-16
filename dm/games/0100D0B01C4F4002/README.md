@@ -25,7 +25,33 @@ keeps stray triangles from crossing the scene.
 - [Queue builder size getters](../../../docs/reference/nvn-objects.md#queue-builder-size-getters)
   covers the size requested at startup.
 
-## Mac validation
+## Frame rate
+
+Program 2 targets 60 fps. The engine reads `[FPSLimiter]` from
+`config/mgs4.scalability_NX.ini` at startup. [ini_defaults.tsv](ini_defaults.tsv)
+sets the unique `FPS_NX` integer from 30 to 60 in the staged image. NVN
+still requests interval 2, so [game.tsv](game.tsv) uses display pacing
+with a 60 fps cap. Both settings belong to this program. Neither depends
+on a code address or build ID. The original image stays untouched.
+
+On an M4 Pro in the Virtual Range, display pacing alone gave 30.0 fps
+and the INI change alone gave 29.8 fps. With both, four consecutive
+300-frame samples at spawn measured 59.4, 59.4, 60.0 and 59.8 fps.
+
+The staged image also ran at 59.0–59.4 fps while testing the camera.
+With the same image, `DM_FPS_TARGET=30` restored 29.5–29.8 fps.
+The engine clock (1.4.4 `main+0x2367b9d0`, inspected only for this test)
+advanced 8.00 s at 30 fps and 7.95 s at 60 fps over approximately eight
+wall-clock seconds each. The frame delta at `main+0x2367b910` fell from
+about 33.4 ms to 16.7 ms.
+
+**Camera sensitivity.** At the default speed of 5, full right stick for
+0.70 s turned the camera about twice as far at 60 fps. A 0.35 s hold at
+60 fps gave roughly the original 0.70 s view. The game has a normal
+camera speed setting under Options → Camera Controls. Lower it if needed.
+The profile leaves player settings alone. Campaign timing remains untested.
+
+## Mac validation at the original 30 fps
 
 On an M4 Pro, the launcher passed the same 63 bytes captured for standalone
 boot. The game reached the Virtual Range and displayed Snake, the HUD,
@@ -37,9 +63,8 @@ getter runs at setup and no speedup is attributed to it.
 
 Campaign performance and later transitions remain untested.
 
-**Open.** The linked run logged a skipped draw on entry to the range
-(vertex stream 0 outside a tracked pool). Neither standalone run showed
-it. Repeating the transition with the linked host started on program 2
-and `DM_NVN_VLOG=1` showed the same scene and no red lines. The cause
-and any visible effect are unknown. The warning is reported only once
-per process, so it cannot establish a count of dropped draws.
+**Open.** A draw was skipped on some entries to the range at both 30
+and 60 fps (vertex stream 0 outside a tracked pool). The scene appeared
+intact in both modes. The cause and any visible effect are unknown.
+The warning is reported only once per process, so it cannot establish
+a count of dropped draws.

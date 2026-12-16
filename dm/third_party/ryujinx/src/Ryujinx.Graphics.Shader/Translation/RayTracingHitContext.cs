@@ -136,13 +136,13 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
             }
 
-            public HashSet<Operand> Needed(HashSet<INode> deleted = null, HashSet<INode> replaced = null)
+            public HashSet<Operand> Needed(HashSet<INode> deleted = null, HashSet<INode> replaced = null, bool ignoreTerminalFaultFlushes = false)
             {
                 HashSet<Operand> needed = new();
                 Stack<Operand> work = new();
                 foreach (var (_, node) in Nodes)
                 {
-                    if (deleted?.Contains(node.Value) != true && !_terminalFaultFlushes.Contains(node.Value) && IsObservable(node.Value))
+                    if (deleted?.Contains(node.Value) != true && (!ignoreTerminalFaultFlushes || !_terminalFaultFlushes.Contains(node.Value)) && IsObservable(node.Value))
                         foreach (Operand source in Sources(node.Value)) work.Push(source);
                 }
                 while (work.TryPop(out Operand value))
@@ -157,7 +157,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             public HashSet<int> LiveInputs(int stateMemory)
             {
                 if (Imports.Count != NativeFunctionState.Words) throw Unsupported("incomplete native entry import bank");
-                HashSet<Operand> needed = Needed();
+                HashSet<Operand> needed = Needed(ignoreTerminalFaultFlushes: true);
                 foreach (var (block, node) in Nodes)
                 {
                     if (node.Value is not Operation { Inst: Instruction.Call }) continue;
@@ -364,11 +364,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly Dictionary<(int, int), Wide> _pairs = new();
             private readonly Dictionary<int, List<(int High, Wide Value)>> _byLow = new();
             private readonly Dictionary<int, Operation> _deltas = new();
+            private readonly HashSet<int> _seedCarries = new();
             private readonly Operand _rootLow, _rootHigh;
             private readonly int _instance;
             private bool _changed;
             public readonly Dictionary<INode, int> Replacements = new();
-            public readonly HashSet<INode> Deleted = new(), DeadCone = new();
+            public readonly HashSet<INode> Deleted = new(), DeadCone = new(), Kept = new();
             public readonly SortedSet<int> RemovedSlots = new();
 
             public Analysis(Graph graph, ClosestEntrySeed seed)
@@ -422,11 +423,26 @@ namespace Ryujinx.Graphics.Shader.Translation
                         if (node.Value is not Operation { Inst: Instruction.Add } add) continue;
                         int a = e.Get(add.GetSource(0)), b = e.Get(add.GetSource(1));
                         foreach (var (ha, va) in Options(a)) foreach (var (hb, vb) in Options(b))
-                            if (va.TryAdd(vb, out Wide result)) Put(e.Get(add.Dest), e.Add(ha, hb, e.Carry(a, b)), result);
+                            if (va.TryAdd(vb, out Wide result))
+                            {
+                                int carry = e.Carry(a, b);
+                                Put(e.Get(add.Dest), e.Add(ha, hb, carry), result);
+                                // Record carries of real AS-offset adds whose inputs come only
+                                // from R18, R40 and constants (no loaded delta, single root).
+                                if (result.Root == 1 && result.Delta == null && e[carry].Kind == ExprKind.Carry)
+                                    _seedCarries.Add(carry);
+                            }
                     }
                     if (!_changed) return;
                 }
                 throw Unsupported("pointer analysis did not converge");
+            }
+            // A 0/1 carry or its predicate from an actual AS-offset Add discovered above.
+            private bool IsSeedCarry(Operand value)
+            {
+                int id = _expressions.Get(value);
+                if (_expressions[id].Kind == ExprKind.PredicateCarry) id = _expressions[id].Args[0];
+                return _seedCarries.Contains(id);
             }
             private Wide? Address(Operation operation) => operation.SourcesCount >= 2 &&
                 _pairs.TryGetValue((_expressions.Get(operation.GetSource(0)), _expressions.Get(operation.GetSource(1))), out Wide value) ? value : null;
@@ -470,15 +486,20 @@ namespace Ryujinx.Graphics.Shader.Translation
                     if (node.Value is Operation { Inst: Instruction.Store, StorageKind: StorageKind.LocalMemory } store &&
                         store.SourcesCount == 3 && taint.Contains(store.GetSource(2)) && TryStateSlot(store, stateMemory, out int slot))
                     {
-                        if (liveSuccessorInputs.Contains(slot)) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
-                        Deleted.Add(store); RemovedSlots.Add(slot);
+                        if (!liveSuccessorInputs.Contains(slot)) { Deleted.Add(store); RemovedSlots.Add(slot); continue; }
+                        // The driver enters a closest hit with R18:R19 equal to the traced AS
+                        // address and R40 the instance's index in the game's own record order,
+                        // so the carry out of an AS-offset add computes the console's bit.
+                        // It stays as written; an address itself never reaches a successor.
+                        if (!IsSeedCarry(store.GetSource(2))) throw Unsupported($"AS-derived boundary slot {slot} is live in a successor");
+                        Kept.Add(store);
                     }
                 }
                 HashSet<Operand> needed = _graph.Needed(Deleted, Replacements.Keys.ToHashSet());
                 foreach (var (_, node) in _graph.Nodes)
                 {
                     INode value = node.Value;
-                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
+                    if (Replacements.ContainsKey(value) || Deleted.Contains(value) || Kept.Contains(value) || !Sources(value).Any(taint.Contains)) continue;
                     if (IsObservable(value) || value is Operation { Inst: Instruction.Load } load &&
                         IsGlobal(load.StorageKind) && Dests(value).Any(needed.Contains))
                         throw Unsupported("unrecognized AS-derived observable operation");

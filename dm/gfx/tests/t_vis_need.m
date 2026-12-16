@@ -1,6 +1,6 @@
-// Occlusion queries count only the draws a report can see (DM_NVN_VIS_NEED, nvn_mtl.m vis_need_scan): after a samples-passed reset or report
+// Occlusion queries count only the draws a report can see (nvn_mtl.m vis_need_scan): after a samples-passed reset or report
 // whose next samples-passed op in the submission is a reset, the draws up to it are encoded with counting off. Every sequence reads the same
-// values either way; with DM_NVN_VIS_NEED=0 (the check's second run) no draw is left uncounted. Recorded with the public NVN entry points.
+// values. Recorded with the public NVN entry points.
 #include "game_profile.h"
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
@@ -19,7 +19,7 @@ static int checks, failures;
 static void require(int ok, const char *name) { CHECK(ok, name); if (!ok) exit(2); }
 enum { W = 8, H = 8, FULL = W * H, POOL_BYTES = 1 << 20, TEX = 0x80000, REPORTS = 0xa0000, INDIRECT = 0xa1000, CMD2 = 0xb0000 };
 static NVNdevice device; static NVNqueue queue; static NVNmemoryPool pool; static NVNcommandBuffer command, child; static NVNtexture target;
-static NVNprogram red; static uint8_t *memory; static int need_on;
+static NVNprogram red; static uint8_t *memory;
 static const NVNtexture *colors[] = {&target}; static const float viewport[] = {0, 0, W, H};
 
 static uint64_t *t_report(int i) { uint64_t *r = (uint64_t *)(memory + REPORTS + 64 * i); r[0] = 7; return r; }
@@ -42,13 +42,11 @@ static uint64_t t_run(void) {
     P(nvnSyncFinalize)(&sync); return g_vis_unseen - u0;
 }
 static void t_expect(uint64_t unseen, uint64_t want, const char *name) {
-    char s[200]; snprintf(s, sizeof s, "%s: %llu draws uncounted (want %llu)", name, (unsigned long long)unseen, (unsigned long long)(need_on ? want : 0)); CHECK(unseen == (need_on ? want : 0), s);
+    char s[200]; snprintf(s, sizeof s, "%s: %llu draws uncounted (want %llu)", name, (unsigned long long)unseen, (unsigned long long)want); CHECK(unseen == want, s);
 }
 
 int main(void) { @autoreleasepool {
     if (setvbuf(stdout, NULL, _IONBF, 0)) abort(); mtl_init(); NSError *error = nil;
-    const char *sw = getenv("DM_NVN_VIS_NEED"); need_on = !sw || atoi(sw);
-    printf("DM_NVN_VIS_NEED=%s\n", sw ? sw : "(default, on)");
     id<MTLLibrary> library = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i [[vertex_id]]) { const float2 p[] = {float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0.5,1); }\n"
         "fragment float4 red() { return float4(1,0,0,1); }\n" options:nil error:&error];
@@ -110,7 +108,7 @@ int main(void) { @autoreleasepool {
     t_draw(&command); t_reset(); t_draw(&command); t_rep(b);
     u = t_run();
     CHECK(a[0] == FULL && b[0] == FULL, "a multi-draw between a report and a reset: the same values");
-    CHECK(need_on ? u >= 2 : u == 0, "the scan steps over the multi-draw: the draws on both sides of it are uncounted");
+    CHECK(u >= 2, "the scan steps over the multi-draw: the draws on both sides of it are uncounted");
 
     // Draws of a called recording (CallCommands joins its records to the caller's)
     P(nvnCommandBufferBeginRecording)(&child); t_draw(&child); t_draw(&child); NVNcommandHandle ch = P(nvnCommandBufferEndRecording)(&child);
@@ -128,7 +126,7 @@ int main(void) { @autoreleasepool {
     g_ret_n = 9; vis_need_scan((const uint8_t *)&ops); int deep = g_vis_need; g_ret_n = 0;
     vis_need_scan((const uint8_t *)&rops); int to_report = g_vis_need;
     g_vis_need = 1; mtl_exec_rest(rest0, nrest0);
-    CHECK(direct == !need_on && deep == 1 && to_report == 1, "the scan: a reset next stops counting, a report next or a deep call stack keeps it");
+    CHECK(direct == 0 && deep == 1 && to_report == 1, "the scan: a reset next stops counting, a report next or a deep call stack keeps it");
 
     P(nvnQueueFinish)(&queue); P(nvnProgramFinalize)(&red); P(nvnTextureFinalize)(&target);
     P(nvnCommandBufferFinalize)(&command); P(nvnCommandBufferFinalize)(&child); P(nvnMemoryPoolFinalize)(&pool);

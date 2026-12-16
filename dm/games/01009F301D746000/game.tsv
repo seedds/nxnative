@@ -1,4 +1,4 @@
-# The Rise of the Golden Idol 1.5.0, Unity 2022.3.38f1 IL2CPP, Nintendo SDK 18.3.2.
+# The Rise of the Golden Idol 1.5.0 and 1.15.0, Unity 2022.3.38f1 IL2CPP, Nintendo SDK 18.3.2.
 
 # ---- Identity ----
 title_id	01009F301D746000
@@ -11,8 +11,9 @@ app_category	public.app-category.games
 
 # ---- Versions ----
 build	v327680	1.5.0	main=16da2ffee892055b3cdeac601f48c0d8	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
-package	v327680
-shader_versions	v327680
+build	v983040	1.15.0	main=2b0cf72b38090e5709d9ae193c378c22	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v983040
+shader_versions	v983040
 
 # ---- Files ----
 modules	main subsdk0 sdk

@@ -192,6 +192,12 @@ $(B)/t_exl: t_exl.c memory_profile/game_profile.h ../hle_exl.c ../hle_svc.c ../c
 .PHONY: exl
 exl: $(B)/t_exl
 	$(B)/t_exl
+run: mods
+$(B)/t_mods: t_mods.c memory_profile/game_profile.h ../hle_mods.c ../hle.h ../dm.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Imemory_profile -I.. -o $@ t_mods.c
+.PHONY: mods
+mods: $(B)/t_mods
+	TMPDIR="$(abspath $(B))" $(B)/t_mods
 run: exl
 # Regenerated on every make (FORCE), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
 $(GAME_H): FORCE
@@ -562,14 +568,14 @@ $(B)/t_svc_memory: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -o $@ t_svc_memory.c
 $(B)/t_svc_memory_aligned: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_ALIAS_ALIGN=0x100000000ull -o $@ t_svc_memory.c
+$(B)/t_svc_memory_39bit: $(MEM_DEPS) | $(B)
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_39BIT=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_unlimited: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -o $@ t_svc_memory.c
-$(B)/t_svc_memory_auto_nx: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=-1 -DTEST_SDK_OUNCE=0 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_SVC_NO_MAP_LIMIT -o $@ t_svc_memory.c
 $(B)/t_svc_memory_ounce: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=-1 -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_ounce_unlimited: $(MEM_DEPS) | $(B)
-	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_SVC_NO_MAP_LIMIT -DTEST_SDK_OUNCE=1 -o $@ t_svc_memory.c
 $(B)/t_svc_memory_16k: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=address,undefined -DTEST_PAGE_16K -o $@ t_svc_memory.c
 $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
@@ -577,14 +583,15 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
 $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c
 .PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
-memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned
+memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
 	$(B)/t_svc_memory
+	$(B)/t_svc_memory_39bit
+	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_39bit --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
-memory-unlimited: $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx
+memory-unlimited: $(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_unlimited
-	$(B)/t_svc_memory_auto_nx
 memory-ounce: $(B)/t_svc_memory_ounce
 	$(B)/t_svc_memory_ounce
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_ounce --alias-probe

@@ -22,7 +22,7 @@ dm/gfx/nvn/nvn_mtl.m	bugprone-signed-char-misuse	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	2
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-core.NullDereference	1
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullableDereferenced	4
-dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	14
+dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	13
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-unix.cstring.NullArg	2
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-unix.cstring.UninitializedRead	1
 dm/gfx/nvn/nvn_rec.h	clang-analyzer-nullability.NullablePassedToNonnull	1
@@ -57,7 +57,6 @@ dm/gfx/tests/t_tbuf_align.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_tex_fit_root.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_transform_feedback.m	bugprone-suspicious-memory-comparison	4
 dm/gfx/tests/t_transform_feedback.m	clang-analyzer-nullability.NullablePassedToNonnull	1
-dm/gfx/tests/t_unwritten_store.m	bugprone-suspicious-memory-comparison	1
 dm/gfx/tests/t_view_swizzle.m	clang-analyzer-nullability.NullablePassedToNonnull	2
 dm/gfx/vk/hle_vk.m	clang-analyzer-security.ArrayBound	1
 dm/gfx/vk/hle_vk.m	clang-analyzer-unix.Malloc	1

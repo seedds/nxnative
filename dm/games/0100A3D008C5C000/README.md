@@ -90,9 +90,9 @@ Scarlet's jump has yet to be measured on nxnative.
   since 2026-10-30 from the SDK-wide alignment rule (the row was removed).
 - **Resolved: freed startup pages stayed mapped past the application pool.**
   Startup probes all allocatable memory, frees it, and leaves those pages in
-  the SDK's cache. Without `mem_map_limit`, a physical-map census reaches
+  the SDK's cache. Without Horizon's pool limit, a physical-map census reaches
   `0xd1f41000` bytes in 8 seconds, above the `0xCD500000` pool even before
-  other process memory is counted. With the existing limit enabled, one
+  other process memory is counted. With the host's pool limit (now enabled by default for every game, formerly `mem_map_limit on`), one
   512 KB map fails at a full pool, the SDK unmaps its `0xc8a40000`-byte cached
   block and retries. The official rewriter outputs and rebuilt host pass the
   startup check with this setting.

@@ -758,12 +758,59 @@ static void native_buffers(void) {
 static void save_color_key(void *md, const char *key, int value) {
     if (!strcmp(key, "nv12-colorspace")) *(int *)md = value;
 }
+typedef struct { int has_in_fps, in_fps, out_fps, saw_out_fps; } fps_md;
+static int find_fps_i32(const void *md, const char *key, int *value) {
+    const fps_md *m = md;
+    if (!strcmp(key, "frame-rate") && m->has_in_fps) { *value = m->in_fps; return 1; }
+    return 0;
+}
+static int find_no_buf(const void *md, const char *key, void **buf) {
+    (void)md; (void)key; *buf = NULL; return 0;
+}
+static void save_fps_i32(void *md, const char *key, int value) {
+    fps_md *m = md;
+    if (!strcmp(key, "frame-rate")) { m->out_fps = value; m->saw_out_fps = 1; }
+}
 static void ignore_rect(void *md, const char *key, int l, int t, int r, int b) {
     (void)md; (void)key; (void)l; (void)t; (void)r; (void)b;
 }
 static const char *output_mime;
 static void save_mime(void *md, const char *key, const char *mime) {
     (void)md; assert(!strcmp(key, "mime")); output_mime = mime;
+}
+static void frame_rate_format(void) {
+    mdec_t d = {.type = MD_TYPE_VP9, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080};
+    pthread_mutex_init(&d.mu, NULL);
+    void *self[2] = {NULL, &d};
+    G.find_i32 = find_fps_i32;
+    G.find_buf = find_no_buf;
+    G.set_i32 = save_fps_i32;
+    G.set_rect = ignore_rect;
+    G.set_str = save_mime;
+
+    fps_md m = {0};
+    assert(!h_movie_Configure(self, &m));
+    assert(!h_movie_OutFmt(self, &m) && m.saw_out_fps && m.out_fps == 30);
+
+    m = (fps_md){.has_in_fps = 1, .in_fps = 60};
+    assert(!h_movie_Configure(self, &m));
+    assert(!h_movie_OutFmt(self, &m) && m.saw_out_fps && m.out_fps == 60);
+    m.saw_out_fps = 0; m.out_fps = 0;
+    assert(!h_movie_BufFmt(self, 0, &m) && m.saw_out_fps && m.out_fps == 60);
+
+    m = (fps_md){.has_in_fps = 1, .in_fps = 24};
+    assert(!h_movie_Configure(self, &m));
+    assert(!h_movie_OutFmt(self, &m) && m.saw_out_fps && m.out_fps == 24);
+
+    m = (fps_md){.has_in_fps = 1, .in_fps = 0};
+    assert(!h_movie_Configure(self, &m));
+    assert(!h_movie_OutFmt(self, &m) && m.saw_out_fps && m.out_fps == 30);
+
+    d.type = MD_TYPE_AAC;
+    m = (fps_md){0};
+    assert(!h_movie_OutFmt(self, &m) && !m.saw_out_fps);
+    pthread_mutex_destroy(&d.mu);
+    puts("movie frame-rate metadata: Configure propagates frame-rate into output format and defaults to 30");
 }
 static void color_keys(void) {
     mdec_t d = {.type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080, .avc = mavc_new(NULL)};
@@ -843,5 +890,6 @@ int main(void) {
     puts("AVC end of stream: one output per event drains every picture, then a pictureless output carries the flag; an empty queue stays quiet");
     terminal_inputs();
     color_keys();
+    frame_rate_format();
     puts("movie inputs: already-held inputs after EOS are returned once without another output; rejected sends keep the stream open, Flush accepts a new stream");
 }

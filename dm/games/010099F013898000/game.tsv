@@ -1,0 +1,31 @@
+# World War Z 1.0.8, Nintendo SDK 10.4.1, NVN.
+title_id	010099F013898000
+program_id	010099F013898000
+name	World War Z
+ipa	WorldWarZ.ipa
+app_category	public.app-category.games
+
+build	v458752	1.0.8	main=05ca2d8bfae05719e8eee7da75d90338	subsdk0=ebedb2645cb8a961714ebc29e9eee0a9	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v458752
+shader_versions	v458752
+
+modules	main subsdk0 sdk
+romfs_marker	preload/paks/client/shared_video.pak
+zip_store	.nro:.pak:.metallib
+
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+# Leave room for the 3.17 GiB reserved after StandardAllocator's 8 GiB request.
+stdalloc_cap	0x38000000
+
+depth_mode	zero
+
+# Saber steps by elapsed time. The stock two-tick present interval limits rendering to 30 fps.
+fps_target	60
+present_interval	display
+
+shader_groups	/preload/=preload /common/=common /.nrr/=nrr
+shader_note	World War Z shaders

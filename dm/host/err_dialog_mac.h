@@ -20,6 +20,10 @@ static inline NSAlert *err_dialog_alert(const char *title, const char *text, NSS
 
 static inline NSModalResponse err_dialog_run(NSAlert *a, NSWindow *game_win) {
     [a layout];
-    if (game_win && a.window.level <= game_win.level) a.window.level = game_win.level + 1;
+    if (game_win) {
+        NSWindowLevel need = game_win.level + 1;
+        if (need < NSModalPanelWindowLevel) need = NSModalPanelWindowLevel;
+        if (a.window.level < need) a.window.level = need;
+    }
     return [a runModal];
 }

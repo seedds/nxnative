@@ -128,7 +128,23 @@ class PatchIndex(unittest.TestCase):
 
     def test_switches_cover_header_and_header_one(self):
         keys = {k for k, _, _ in docs_patches.switches(docs_patches.games())}
-        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'tex_flush_upload'}, keys)
+        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'tex_dirty_upload'}, keys)
+
+    def test_locator_classification_and_watch_list(self):
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64]}), 'fingerprint')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'find': lambda fn: None}), 'fingerprint + find')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'calls': 'sym', 'find': lambda fn: None}), 'structural')
+        self.assertEqual(docs_patches.rule_locator({'name': 'a', 'locate': lambda m: None}), 'structural')
+        self.assertEqual(docs_patches.rule_fns({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64], 'called_by': {'size': 8, 'fingerprints': ['1' * 64], 'call': 0}}), 2)
+        text = docs_patches.OUT.read_text()
+        self.assertIn('### Update resilience (locators)', text)
+        self.assertIn('## Fingerprint watch list', text)
+        self.assertIn('| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', text)
+        watch = text.split('## Fingerprint watch list', 1)[1].split('## Summary', 1)[0]
+        rows = [l for l in watch.splitlines() if l.startswith('| `')]
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertTrue(row.startswith('| `fingerprint'), row)
 
 
 class Length(unittest.TestCase):

@@ -331,14 +331,17 @@ int main(void) { @autoreleasepool {
                 CHECK(own_view_drop_stale(t.serial, v) == 1 && !tex_get(t.serial) && !holds(b), "that resolution takes it");
                 CHECK(own_view_put(t.serial, &kb, view_of(b)) == 0 && !tex_get(t.serial), "the parent gone before the publish: nothing is published");
                 step("orders");
-                // parent replacement (an upgrade): every name of the parent moves to the upgraded texture, which takes its place in the sharing table; a view of the old one is stale
+                // parent replacement (an upgrade): every name of the parent moves to the upgraded texture, child views are rebuilt onto it, and replaced views go to deferred unref
                 share(b, 1); tex_t u = texture(93066); tex_live(&u); id<MTLTexture> uv = view_of(b); uint64_t pn = (1ull << 62) + 93067;
                 tex_put(pn, b); CHECK(own_view_put(u.serial, &kb, uv) == 1, "a view and its parent's own name");
                 pthread_mutex_lock(&g_smu); own_rename_locked(b, b2, pn); id under = own_alias_get_locked(&kb); pthread_mutex_unlock(&g_smu);
-                CHECK(tex_get(pn) == b2 && serial_get(u.serial) == uv && live_holds(b), "after the upgrade the parent's name is the new texture; the view still holds the old one");
+                id<MTLTexture> uv2 = serial_get(u.serial);
+                CHECK(tex_get(pn) == b2 && uv2 != uv && uv2.parentTexture == b2 && !holds(b) && live_holds(b2) && dropped(uv, 1),
+                      "after the upgrade the parent's name moves and child views rebuild onto the new texture while the old view is deferred");
                 CHECK(under == b2 && shared(b2) && !shared(b), "the rename moves the parent's place in the sharing table: its key names the new texture");
                 step("parent upgraded");
-                CHECK(own_view_drop_stale(u.serial, uv) == 1 && !serial_get(u.serial) && !holds(b), "the view of the old parent is stale: it goes, and the old parent with it");
+                CHECK(own_view_drop_stale(u.serial, uv) == 1 && serial_get(u.serial) == uv2 && own_view_drop_stale(u.serial, uv2) == 0,
+                      "the old view reports stale without dropping the rebuilt view on the new parent");
                 CHECK(own_view_put(u.serial, &kb, view_of(b)) == 0, "a view of the old parent made after the rename is refused (its key names the new texture)");
                 CHECK(own_view_put(u.serial, &kb, view_of(b2)) == 1 && [(id<MTLTexture>)serial_get(u.serial) parentTexture] == b2, "made again on the upgraded parent");
                 tex_end(&u); serial_del(pn); share(b, 0);   // b's key, which names b2 now
@@ -487,7 +490,9 @@ int main(void) { @autoreleasepool {
             CHECK(own_view_drop_stale(twin.serial, nv) == 0, "and the new view is valid");
             id<MTLTexture> up2 = [dev newTextureWithDescriptor:d];
             CHECK(own_upgrade(up, up2, base.serial, up2) == 1 && serial_get(base.serial) == up2 && shared(up2), "an upgrade through the parent's own serial: renamed, nothing more to publish");
-            CHECK(own_view_drop_stale(twin.serial, nv) == 1 && !serial_get(twin.serial), "the twin's view of the replaced parent is stale");
+            id<MTLTexture> nv2 = serial_get(twin.serial);
+            CHECK(nv2 != nv && nv2.parentTexture == up2 && dropped(nv, 1) && own_view_drop_stale(twin.serial, nv2) == 0 && own_view_drop_stale(twin.serial, nv) == 1 && serial_get(twin.serial) == nv2,
+                  "an upgrade through the parent rebuilds the twin's view onto the new parent and defers the old view");
             step("upgrade");
             // a finalized sRGB twin view in g_ghost whose parent is taken over leaves g_ghost too, so the parent retires without waiting in g_retire_wait
             tex_end(&base); tex_end(&twin);
@@ -622,10 +627,20 @@ int main(void) { @autoreleasepool {
                 step("buffer-backed texture held");
                 int before = ndropped(buf1, 0);
                 own_upgrade(t1, t2, s1, t2);
-                CHECK(tex_get(s1) == t2 && live_holds(buf2) && holds(buf1) && waiting() == 1, "upgrading s1 moves it to buf2 while ghost view s2 still keeps buf1 waiting");
-                CHECK(ndropped(buf1, 0) == before, "buf1 is not handed back while s2 still holds v1");
-                step("buffer-backed upgrade with remaining view");
-                CHECK(own_view_drop_stale(s2, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last view releases buf1 from g_retire_wait");
+                id<MTLTexture> v1_rebuilt = tex_get(s2);
+                CHECK(tex_get(s1) == t2 && v1_rebuilt != v1 && v1_rebuilt.parentTexture == t2 && live_holds(buf2) && !holds(buf1) && !waiting(),
+                      "upgrading s1 moves it and ghost view s2 to t2/buf2 and releases buf1 from g_retire_wait");
+                CHECK(ndropped(buf1, 0) == before + 1 && dropped(v1, 1), "buf1 is handed back once s2 migrates to t2, and old view v1 is deferred");
+                step("buffer-backed upgrade migrates ghost view");
+                CHECK(own_view_drop_stale(s2, v1) == 1 && tex_get(s2) == v1_rebuilt, "stale v1 check leaves migrated ghost view s2 intact");
+                // A non-renamed parent leaving the sharing table still leaves a stale ghost view holding buf1 in g_retire_wait until own_view_drop_stale drops it
+                uint64_t s1b = (1ull << 62) + 98004, s2b = 98005;
+                share(t1, 1); tex_put(s1b, t1); tex_put(s2b, v1);
+                CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while live t1 and ghost v1 hold it defers buf1 in g_retire_wait");
+                before = ndropped(buf1, 0);
+                serial_del(s1b); share(t1, 0);
+                CHECK(holds(buf1) && waiting() == 1 && ndropped(buf1, 0) == before, "buf1 stays waiting while stale ghost view s2b still holds v1");
+                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last stale view releases buf1 from g_retire_wait");
                 step("buffer-backed view dropped");
                 // own_drop_object drops live, ghost, and sharing-table entries naming t2 (or views of it) and releases buf2
                 id<MTLTexture> v2 = [t2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];

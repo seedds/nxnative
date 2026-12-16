@@ -44,7 +44,6 @@ mem_used	0x8000000
 # which follows this build's inlined static constructors; hle_fpslock.c). Unreal steps the game by the time that really passed. DM_FPS_TARGET=30 keeps the game's 30 and saves power
 fps_target	60
 
-tex_flush_upload	on
 tex_dirty_upload	on
 
 # ---- Shader split ----

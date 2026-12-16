@@ -127,6 +127,28 @@ def _setter_fields(module, start, relocations):
     return current, previous
 
 
+def locate_interval_setter(module, *, expected_current=None):
+    """Locate the unique 32-byte Monolith interval setter saving previous beside current."""
+    relocs = None
+    hits = []
+    for s, e in module.functions.items():
+        if e - s != 32:
+            continue
+        if struct.unpack_from('<4I', module.image, s + 16) != (0xb940010a, 0xb9000100, 0xb900012a, RET):
+            continue
+        if relocs is None:
+            relocs = got_values(module.image)
+        try:
+            current, _ = _setter_fields(module, s, relocs)
+        except MatchError:
+            continue
+        if expected_current is None or current == expected_current:
+            hits.append(s)
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Monolith interval setter, found {len(hits)}')
+    return hits[0]
+
+
 def _literal(img, page_at, load_at):
     page = adrp(struct.unpack_from('<I', img, page_at)[0], page_at)
     word = struct.unpack_from('<I', img, load_at)[0]

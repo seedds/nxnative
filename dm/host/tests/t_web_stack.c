@@ -8,11 +8,11 @@
 
 static uintptr_t guest_lo, guest_hi;
 int dm_guest_as_contains(uintptr_t a) { return a >= guest_lo && a < guest_hi; }
-static int held, signals, closes, expect_hidden, on_host;
+static int held, binds, signals, closes, expect_hidden, on_host;
 static atomic_int opened;
 static char root[] = "/tmp/nxnative-web-stack-XXXXXX";
 void dm_input_hold(int on) { held = on; }
-void hle_bind_system_event(void *g, int autoclear) { assert(g == g_ev_web && !autoclear); }
+void hle_bind_system_event(void *g, int autoclear) { assert(g == g_ev_web && !autoclear); binds++; }
 void hle_clear_system_event(void *g) { assert(g == g_ev_web); }
 void hle_signal_system_event(void *g) { assert(g == g_ev_web); signals++; }
 int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts) {
@@ -73,7 +73,7 @@ int main(void) {
     pthread_t thread; assert(!pthread_create(&thread, NULL, end_page, NULL));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_OK);
     assert(!pthread_join(thread, NULL));
-    assert(on_host && !held && signals == 2 && closes == 2);
+    assert(on_host && !held && signals == 1 && closes == 2);
     assert(*(uint64_t *)result == 3 && !strcmp((char *)result + 8, "http://localhost/done"));
     assert(*(uint64_t *)(result + 0x1008) == strlen("http://localhost/done") + 1);
     // Browser close() ends with exit reason 4 and no last URL.
@@ -82,12 +82,13 @@ int main(void) {
     assert(!pthread_create(&thread, NULL, end_page, NULL));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_OK);
     assert(!pthread_join(thread, NULL));
-    assert(on_host && !held && signals == 3 && closes == 3);
+    assert(on_host && !held && signals == 1 && closes == 3);
     assert(*(uint64_t *)result == 4 && result[8] == 0 && *(uint64_t *)(result + 0x1008) == 0);
     // Missing pages keep the established failure result, including on a small guest stack.
     assert(!unlink(file));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_FAIL);
     assert(!g_web_state && !held);
+    assert(binds == 1);   // Only the asynchronous session needs an SDK exit event.
     assert(!rmdir(root) && !munmap(m, page * 2));
     puts("t_web_stack: session, synchronous result and missing-page paths passed");
 }

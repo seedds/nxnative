@@ -206,6 +206,7 @@ Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both 
 - [Three late frames among frames on time raised the hold](../../../docs/reference/frame-rate.md#three-late-frames-among-frames-on-time-raised-the-hold): about 40 fps in races on an M4 Max (issue #1823)
 - [A lone stall among near-misses raised the hold](../../../docs/reference/frame-rate.md#a-lone-stall-among-near-misses-raised-the-hold): one-second dips to 30 after single long frames on an M4 Max (issue #1823)
 - [Frames held longer than the game's largest step](../../../docs/reference/frame-rate.md#frames-held-longer-than-the-games-largest-step): hold 3 at 2/3 speed
+- [A time-paced 60-picture video lifts a 30 fps cap](../../../docs/reference/frame-rate.md#a-time-paced-60-picture-video-lifts-a-30-fps-cap): 1.8.0 Mushroom Cup race 2's looping `640x360` 60 fps VP9 video lifted `DM_FPS_TARGET=30` for the whole race on an M1 Pro ([issue #4073](https://github.com/seedds/nxnative/issues/4073)); fixed in the host, live race 2 retest open.
 - [Render targets that move with the dynamic resolution get new Metal memory each time](../../../docs/reference/rendering.md#render-targets-that-move-with-the-dynamic-resolution-get-new-metal-memory-each-time): its resized targets, family heaps and feedback snapshots (issue #1823)
 - [Indirect-count multi-draws split the pass an earlier draw opened](../../../docs/reference/rendering.md#indirect-count-multi-draws-split-the-pass-an-earlier-draw-opened): the scene passes' colour and depth loaded again.
 

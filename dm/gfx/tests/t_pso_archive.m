@@ -120,6 +120,15 @@ static void concurrent_functions(id<MTLLibrary> library) {
     EXPECT("concurrent functions: reloading retains the result", 1, fn_dev(again) == first);
     EXPECT("concurrent functions: one library specialization", 1, gate->calls);
 }
+static ns_read_fn g_test_real_ns_read;
+static os_unfair_lock g_test_ns_read_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSArray *> *g_test_ns_reads;
+static id test_record_ns_read(id self, SEL cmd, NSString *path, NSUInteger options, NSUInteger max, NSError **err) {
+    os_unfair_lock_lock(&g_test_ns_read_lock);
+    if (g_test_ns_reads && path) [g_test_ns_reads addObject:@[path, @(options)]];
+    os_unfair_lock_unlock(&g_test_ns_read_lock);
+    return g_test_real_ns_read(self, cmd, path, options, max, err);
+}
 // Hold the first base build while other callers request colour variants and an unrelated base.
 @interface ArchiveGateCompiler : NSObject {
 @public id<MTL4Compiler> compiler; dispatch_semaphore_t entered, release; _Atomic int calls, lookup_calls; int fail, fail_spec;
@@ -2097,6 +2106,151 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("comp-lookup: incompatible probe returns nil without g_comp4 compile", 1, p_miss == nil && atomic_load(&gate->lookup_calls) == lc1 && atomic_load(&ac->state) == -1 && atomic_load(&g_arch_asks) == asks1 + 1);
             id p_skip = arch_lookup(b1, 0, NULL);
             EXPECT("comp-lookup: incompatible file skipped without further probes", 1, p_skip == nil && atomic_load(&g_arch_asks) == asks1 + 1 && atomic_load(&gate->lookup_calls) == lc1);
+        }
+        // 5. Persistent .mtl4a MappedAlways guard: lazy lookupArchives re-opens must still receive MappedAlways (not MappedIfSafe),
+        // while plain options=0 reads of .mtl4a and MappedIfSafe reads of non-.mtl4a files stay unchanged (#4007).
+        {
+            NSString *mpath = [g_arch_dir stringByAppendingPathComponent:archive_files(g_arch_dir).firstObject ?: @""];
+            ns_read_fn real_imp = atomic_load(&g_ns_read);
+            EXPECT("map-guard: installed after pso4_init", 1, real_imp != NULL);
+            if (real_imp && mpath.length) {
+                g_test_real_ns_read = real_imp;
+                g_test_ns_reads = [NSMutableArray array];
+                atomic_store(&g_ns_read, test_record_ns_read);
+                id<MTL4Archive> fresh = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mpath] error:&err];
+                int open_mapped = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads) {
+                    NSUInteger opts = [rec[1] unsignedIntegerValue];
+                    if ([rec[0] isEqualToString:mpath] && (opts & NSDataReadingMappedAlways) && !(opts & NSDataReadingMappedIfSafe)) open_mapped = 1;
+                }
+                [g_test_ns_reads removeAllObjects];
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: newArchiveWithURL uses MappedAlways", 1, fresh != nil && open_mapped);
+                if (fresh) {
+                    nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)fresh);
+                    arch_compat_attach(fresh, mpath.lastPathComponent, 1, 1);
+                    id hit_m = arch_lookup(b0, 0, NULL);
+                    int lazy_mapped = 0;
+                    os_unfair_lock_lock(&g_test_ns_read_lock);
+                    for (NSArray *rec in g_test_ns_reads) {
+                        NSUInteger opts = [rec[1] unsignedIntegerValue];
+                        if ([rec[0] isEqualToString:mpath] && (opts & NSDataReadingMappedAlways) && !(opts & NSDataReadingMappedIfSafe)) lazy_mapped = 1;
+                    }
+                    [g_test_ns_reads removeAllObjects];
+                    os_unfair_lock_unlock(&g_test_ns_read_lock);
+                    EXPECT("map-guard: lazy lookupArchives re-open uses MappedAlways", 1, hit_m != nil && lazy_mapped);
+                }
+                NSData *plain_d = [NSData dataWithContentsOfFile:mpath options:0 error:nil];
+                int plain_ok = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads)
+                    if ([rec[0] isEqualToString:mpath] && [rec[1] unsignedIntegerValue] == 0) plain_ok = 1;
+                [g_test_ns_reads removeAllObjects];
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: plain options=0 read of .mtl4a stays unmapped", 1, plain_d != nil && plain_ok);
+                NSString *other_p = [g_arch_dir stringByAppendingPathComponent:@"not_archive.bin"];
+                [@"hello" writeToFile:other_p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                NSData *other_d = [NSData dataWithContentsOfFile:other_p options:NSDataReadingMappedIfSafe error:nil];
+                int other_ok = 0;
+                os_unfair_lock_lock(&g_test_ns_read_lock);
+                for (NSArray *rec in g_test_ns_reads) {
+                    NSUInteger opts = [rec[1] unsignedIntegerValue];
+                    if ([rec[0] isEqualToString:other_p] && (opts & NSDataReadingMappedIfSafe) && !(opts & NSDataReadingMappedAlways)) other_ok = 1;
+                }
+                os_unfair_lock_unlock(&g_test_ns_read_lock);
+                EXPECT("map-guard: non-.mtl4a MappedIfSafe read stays unchanged", 1, other_d != nil && other_ok);
+                atomic_store(&g_ns_read, real_imp);
+                g_test_ns_reads = nil;
+                nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)a0);
+            }
+        }
+        // 6. Parallel pso_bundle_open_prewarm: preserves first-file key precedence, unindexed insertion order, and skips corrupt files.
+        {
+            NSString *src_a = [g_arch_dir stringByAppendingPathComponent:archive_files(g_arch_dir).firstObject ?: @""];
+            NSString *pwdir = [g_arch_dir stringByAppendingPathComponent:@"pw_bundle"];
+            [NSFileManager.defaultManager createDirectoryAtPath:pwdir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *f1 = [pwdir stringByAppendingPathComponent:@"g-prewarm-01.mtl4a"];
+            NSString *f2 = [pwdir stringByAppendingPathComponent:@"g-prewarm-02.mtl4a"];
+            NSString *f3 = [pwdir stringByAppendingPathComponent:@"g-prewarm-03.mtl4a"];
+            NSString *f4 = [pwdir stringByAppendingPathComponent:@"g-prewarm-04.mtl4a"];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f1 error:nil];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f2 error:nil];
+            [NSFileManager.defaultManager copyItemAtPath:src_a toPath:f3 error:nil];
+            [@"not-an-archive" writeToFile:f4 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            uint64_t kp1[2] = {0x1111000011110001ull, 0x2222000022220002ull};
+            uint64_t kp2[2] = {0x2222000022220002ull, 0x3333000033330003ull};
+            arch_keys_write(arch_keys_path(f1), [NSData dataWithBytes:kp1 length:sizeof kp1], 1);
+            arch_keys_write(arch_keys_path(f2), [NSData dataWithBytes:kp2 length:sizeof kp2], 1);
+            NSMutableArray<id<MTL4Archive>> *saved_pwo = g_prewarm_open;
+            NSUInteger saved_pwf = g_prewarm_files;
+            NSMutableArray<id<MTL4Archive>> *pw_arch = [NSMutableArray array];
+            ArchPlan *pw_plan = [ArchPlan new];
+            pw_plan->dir = pwdir;
+            pw_plan->prewarm = @[@"g-prewarm-01.mtl4a", @"g-prewarm-02.mtl4a", @"g-prewarm-03.mtl4a", @"g-prewarm-04.mtl4a"];
+            pso_bundle_open_prewarm(pw_arch, pw_plan);
+            EXPECT("prewarm-open: opens 3 of 4 valid files in parallel", 1, g_prewarm_files == 3 && g_prewarm_open.count == 3);
+            EXPECT("prewarm-open: unindexed valid file goes into arch", 1, pw_arch.count == 1 && g_prewarm_open.count == 3 && pw_arch[0] == g_prewarm_open[2]);
+            EXPECT("prewarm-open: first file keeps unique and overlapping keys", 1,
+                   g_prewarm_open.count >= 2 &&
+                   nvn_hm_get(&g_arch_ix, &kp1[0]) == (__bridge void *)g_prewarm_open[0] &&
+                   nvn_hm_get(&g_arch_ix, &kp1[1]) == (__bridge void *)g_prewarm_open[0] &&
+                   nvn_hm_get(&g_arch_ix, &kp2[1]) == (__bridge void *)g_prewarm_open[1]);
+            nvn_hm_del(&g_arch_ix, &kp1[0]); nvn_hm_del(&g_arch_ix, &kp1[1]); nvn_hm_del(&g_arch_ix, &kp2[1]);
+            g_prewarm_open = saved_pwo; g_prewarm_files = saved_pwf;
+        }
+        // 4. A file the run removes while the index still names it: the driver opens the path at the archive's first lookupArchives use and throws when it is gone, so such an archive is
+        // asked directly; one the driver has already opened keeps the fast way. By the compaction and by the sweep, both with the real file and driver.
+        ArchUse *us[4] = {0}; id<MTL4Archive> as[4] = {0}; MTL4RenderPipelineDescriptor *ds[4] = {0}; NSString *ps4[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = vf; rd.fragmentFunction = f0; rd.rasterSampleCount = i & 1 ? 4 : 1;
+            rd.alphaToCoverageEnabled = i >> 1; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; ds[i] = pso_desc4(rd, 1, 0);
+            NSSet<NSString *> *before = [NSSet setWithArray:archive_files(g_arch_dir)]; int cap = 0;
+            if (!i) { ps4[0] = [g_arch_dir stringByAppendingPathComponent:before.anyObject ?: @""]; }
+            else {
+                id made = arch_capture(ds[i], &err, 0, &cap); arch_flush_wait();
+                NSMutableSet<NSString *> *now = [NSMutableSet setWithArray:archive_files(g_arch_dir)]; [now minusSet:before];
+                EXPECT("gone file: a file of its own", 1, made != nil && cap == 1 && now.count == 1);
+                ps4[i] = [g_arch_dir stringByAppendingPathComponent:now.anyObject ?: @""];
+            }
+            as[i] = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[i]] error:&err];   // a fresh archive object, which the driver has not opened for lookupArchives
+            uint64_t k = arch_key(ds[i]); nvn_hm_put(&g_arch_ix, &k, (__bridge void *)as[i]);
+            if (as[i]) arch_compat_attach(as[i], ps4[i].lastPathComponent, 1, 1);
+            us[i] = [ArchUse new]; us[i]->path = ps4[i]; us[i]->a = as[i]; us[i]->keys = 1;
+        }
+        EXPECT("gone file: four archives", 1, as[0] && as[1] && as[2] && as[3]);
+        if (as[0] && as[1] && as[2] && as[3]) {
+            NSArray<id<MTL4Archive>> *saved_run = g_arch_run; NSArray<ArchUse *> *saved_use = g_arch_use;
+            EXPECT("gone file: the driver opens file 0 first", 1, arch_lookup(ds[0], 0, NULL) != nil);
+            g_arch_run = @[as[0], as[1]]; g_compact_files = @[ps4[0], ps4[1]]; g_compact_state = NULL; g_compacted = 2; g_compact_bad = 0;
+            arch_compact_finish();
+            EXPECT("gone file: the compaction removed both", 0, (access(ps4[0].fileSystemRepresentation, F_OK) == 0) + (access(ps4[1].fileSystemRepresentation, F_OK) == 0));
+            int lc = atomic_load(&gate->lookup_calls);
+            EXPECT("gone file: opened before, still by lookupArchives", 1, arch_lookup(ds[0], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            id p1 = nil; @try { p1 = arch_lookup(ds[1], 0, NULL); } @catch (NSException *x) { printf("  compacted file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: compacted before its first lookup, found directly", 1, p1 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            g_compacted = 0; g_arch_run = @[];
+            int warm = atomic_load(&g_sweep_warm), pairs = atomic_load(&g_sweep_pairs), stop = atomic_load(&g_warm_stop);
+            g_arch_use = @[us[2], us[3]]; us[3]->hits = 1; atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); atomic_store(&g_warm_stop, 0);
+            arch_sweep();
+            EXPECT("gone file: the sweep took the unused file alone", 1, access(ps4[2].fileSystemRepresentation, F_OK) != 0 && access(ps4[3].fileSystemRepresentation, F_OK) == 0);
+            id p2 = nil; @try { p2 = arch_lookup(ds[2], 0, NULL); } @catch (NSException *x) { printf("  swept file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: swept before its first lookup, found directly", 1, p2 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            EXPECT("gone file: the file kept, by lookupArchives", 1, arch_lookup(ds[3], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 2);
+            // A failed lookupArchives call (before the driver opens the file) must not mark the archive opened.
+            id<MTL4Archive> af = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[3]] error:&err];
+            if (af) {
+                uint64_t kf = arch_key(ds[3]); nvn_hm_put(&g_arch_ix, &kf, (__bridge void *)af);
+                arch_compat_attach(af, ps4[3].lastPathComponent, 1, 1);
+                gate->fail = 1;
+                EXPECT("gone file: failed lookupArchives falls back without marking opened", 1, arch_lookup(ds[3], 0, NULL) != nil);
+                gate->fail = 0;
+                int lcf = atomic_load(&gate->lookup_calls);
+                arch_path_gone(af); unlink(ps4[3].fileSystemRepresentation);
+                id pf = nil; @try { pf = arch_lookup(ds[3], 0, NULL); } @catch (NSException *x) { printf("  failed-open file: %s\n", x.reason.UTF8String); }
+                EXPECT("gone file: removed after failed lookupArchives, found directly", 1, pf != nil && atomic_load(&gate->lookup_calls) == lcf);
+            }
+            atomic_store(&g_sweep_warm, warm); atomic_store(&g_sweep_pairs, pairs); atomic_store(&g_warm_stop, stop); g_arch_run = saved_run; g_arch_use = saved_use;
         }
 
         g_comp4 = saved_comp4;

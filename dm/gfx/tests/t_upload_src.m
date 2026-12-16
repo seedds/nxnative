@@ -4,7 +4,7 @@
 // staging splits the batches (UP_BATCH_BYTES). A buffer copy over a texture's storage: after it completes, only that texture is uploaded again (its pages stamped at completion,
 // post_run); in the same submission, a texture already uploaded and one not yet uploaded both show the copied texels. Only an upload that depends on the copy submits its
 // prefix. A CPU upload waits for the copy before reading
-// its storage; a queue event keeps the copy pending until after the lookup starts. DM_NVN_COPY_CUT=0 fails the same-submission checks
+// its storage; a queue event keeps the copy pending until after the lookup starts.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }

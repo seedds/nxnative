@@ -534,8 +534,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return result;
         }
 
-        // BRX Ra, imm: to the next instruction + Ra + imm; the decoder found the targets in the c1 jump table. Each target but the last is taken where the
-        // address matches; the last one unconditionally (Ra holds one of the table's values).
+        // BRX Ra, imm: to the next instruction + Ra + imm; the decoder found the targets in the c1 jump table. Ra holds one of the table's values, so the
+        // last target is taken unconditionally. As Maxwell's Brx: when every target but the last comes after the BRX block and has it as its only
+        // predecessor, the targets are chained (each checks the address on entry and goes on to the next), which structures as nested if/else; otherwise
+        // the branches are emitted in descending order. Ascending sequential branches made a goto flag per target, carried around a loop that holds the BRX.
         public static void ABrx(EmitterContext context)
         {
             InstOp currOp = context.CurrOp;
@@ -549,13 +551,32 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             long next = (long)currOp.Address + Decoder.AmpereInstSize + op.BranchOffset;
             Operand address = context.IAdd(Register(op.Ra, op.Opcode == AmpereOpcodes.Brxu ? RegisterType.Uniform : RegisterType.Gpr), Const((int)next));
-            Block[] targets = context.CurrBlock.Successors.Skip(startIndex).OrderBy(b => b.Address).ToArray();
+            Block[] targets = context.CurrBlock.Successors.Skip(startIndex).OrderBy(b => b.Address).DistinctBy(b => b.Address).ToArray();
+            Block fallThrough = startIndex != 0 ? context.CurrBlock.Successors[0] : null;
+            bool chain = true;
 
-            for (int i = 0; i < targets.Length; i++)
+            // A target the BRX's own predicate can fall through to would check an address the skipped BRX never computed
+            for (int i = 0; i < targets.Length - 1 && chain; i++)
+            {
+                chain = targets[i].Predecessors.Count == 1 && targets[i].Address > context.CurrBlock.Address && targets[i] != fallThrough;
+            }
+
+            if (chain)
+            {
+                for (int i = 0; i < targets.Length - 1; i++)
+                {
+                    context.SetBrxTarget(targets[i].Address, address, (int)targets[i].Address, targets[i + 1].Address);
+                }
+
+                context.Branch(context.GetLabel(targets[0].Address));
+                return;
+            }
+
+            for (int i = targets.Length - 1; i >= 0; i--)
             {
                 Operand label = context.GetLabel(targets[i].Address);
 
-                if (i == targets.Length - 1)
+                if (i == 0)
                 {
                     context.Branch(label);
                 }

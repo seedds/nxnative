@@ -169,10 +169,10 @@ int main(void) { @autoreleasepool {
     sscanf(g_census_dh, "CPU_NO_ACCESS %llu (Metal %lf MB, guest %lf MB, wired %lf MB;", &na_n, &na_m, &na_g, &na_w);
     CHECK(nlines >= 7 && na_w >= 1.9 && na_w <= 2.2, "wiring CPU_NO_ACCESS pool reflects its double-held guest bytes as wired");
 
-    // Memory pressure trim logs both res_top and the census automatically before reclaiming spares / upload staging
+    // Memory pressure trim dispatches res_top and the census asynchronously off the submit thread
     mtl_sub_commit(); mtl_drain();
     atomic_store(&g_mp_want, 2);
-    int mp_lines = census_capture("[mem] memory pressure", ^{ mtl_sub_begin(); });
+    int mp_lines = census_capture("[mem] memory pressure", ^{ mtl_sub_begin(); mp_census_drain(); });
     CHECK(mp_lines >= 8 && g_restop_line[0] && g_census_dh[0] && g_census_he[0] && g_census_rp[0], "memory pressure trim logs res_top and the census automatically");
     settle();
 

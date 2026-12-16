@@ -17,6 +17,12 @@
 #include "hle.h"
 #include <math.h>
 #include <stdio.h>
+
+// UIKit stores a frame as center + bounds, so reading back a fractional-width frame can differ from the set rect in the last bits
+static BOOL DuoRectsMatch(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
+           fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
+}
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
 
@@ -1127,7 +1133,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         root.view.frame = landscape;
         [root.view setNeedsLayout]; [root.view layoutIfNeeded];
         DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, fit.game));
 
         dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
         dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
@@ -1135,7 +1141,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_Y", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, custom.game));
 
         // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
         [pad setValue:@YES forKey:@"tap"];
@@ -1151,7 +1157,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_X", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, moved.game));
         XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
         DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
         [self beginTouches:@[after] onPad:pad];
@@ -1254,7 +1260,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     BOOL duo = [[root valueForKey:@"hingeStatus"] integerValue] != 0 || !CGRectIsNull(division);
     UIEdgeInsets insets = dm_game_safe_insets(root.view.bounds, root.view.safeAreaInsets, duo);
     DmLayout layout = dm_layout(root.view.bounds, insets, partiallyOpen, division, DM_PICTURE_16_9);
-    XCTAssertTrue(CGRectEqualToRect(game.frame, layout.game),
+    XCTAssertTrue(DuoRectsMatch(game.frame, layout.game),
                   @"The production game view must use the current scene bounds and native division region: actual %@, expected %@",
                   NSStringFromCGRect(game.frame), NSStringFromCGRect(layout.game));
     XCTAssertTrue(CGRectEqualToRect(pad.frame, root.view.bounds));
@@ -1434,7 +1440,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
                           @"The root must query UIKit's IncludeInactive option for the division boundary");
             XCTAssertFalse(region.isActive, @"This boundary case must use an inactive native division");
             XCTAssertTrue(expected.separated);
-            XCTAssertTrue(CGRectEqualToRect(game.frame, expected.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, expected.game),
                           @"An inactive but valid horizontal division should still separate the panels");
 
             hinge.status = UIHingeStatusFullyOpen;
@@ -1443,7 +1449,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
             DmLayout fullyOpen = dm_layout(view.bounds, dm_game_safe_insets(view.bounds, view.safeAreaInsets, YES), NO, region.frame, DM_PICTURE_16_9);
             XCTAssertEqual(fullyOpen.separated, view.bounds.size.height > view.bounds.size.width,
                            @"A fully-open landscape display overlays while portrait remains separated");
-            XCTAssertTrue(CGRectEqualToRect(game.frame, fullyOpen.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, fullyOpen.game),
                           @"Fully-open layout follows the stable portrait-split, landscape-overlay policy");
         } @finally {
             object_setClass(view, originalClass);
@@ -2101,19 +2107,19 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [self flushMainQueue];
     CALayer *controls = [self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer;
     UIButton *menu = [self menuButtonInPad:pad];
-    CGPoint start = menu.center, faceA = [self faceAIn:layout bounds:bounds];
+    CGPoint start = menu.center, faceY = [self controlCenterNamed:@"Y" inPad:pad];
     XCTAssertFalse(controls.hidden);
 
-    // Hold virtual touch A, then connect a physical keyboard: controls stay visible and touch A stays held until a mapped key is pressed.
-    DuoFakeTouch *touchA = [self touchAt:faceA time:1];
-    [self beginTouches:@[touchA] onPad:pad];
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    // Hold virtual touch Y, then connect a physical keyboard: controls stay visible and touch Y stays held until a mapped key is pressed.
+    DuoFakeTouch *touchY = [self touchAt:faceY time:1];
+    [self beginTouches:@[touchY] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y);
 
     DuoFakeKeyboard *keyboard1 = [DuoFakeKeyboard new];
     [self setHarnessKeyboard:keyboard1 notification:GCKeyboardDidConnectNotification object:keyboard1];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden, @"Connecting a keyboard alone does not hide virtual controls");
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A, @"Connecting a keyboard alone does not drop held virtual controls");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"Connecting a keyboard alone does not drop held virtual controls");
 
     // First mapped key press hides controls, clears held virtual controls, and keeps the new keyboard input active.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
@@ -2125,7 +2131,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
     // Hit-testing the menu button or face area and indirect pointer clicks (Magic Keyboard trackpad) keep controls hidden and route game touches.
     XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu);
-    XCTAssertEqual([pad hitTest:faceA withEvent:nil], pad);
+    XCTAssertEqual([pad hitTest:faceY withEvent:nil], pad);
     XCTAssertTrue(controls.hidden, @"hitTest alone must not reveal keyboard-hidden controls");
     DuoFakeTouch *pointerTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:2];
     pointerTouch.touchType = UITouchTypeIndirectPointer;
@@ -2134,22 +2140,22 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().touch_count, 1, @"Game touches continue to route while keyboard hides virtual controls");
     [self endTouches:@[pointerTouch] onPad:pad cancelled:NO];
 
-    // Drag menu gear onto the hidden face-A area (allowed while keyboard-hidden).
+    // Drag menu gear onto the hidden face-Y area (allowed while keyboard-hidden; Y stays inside menuTravelArea under any window safe insets).
     DuoMenuPan *pan = [DuoMenuPan new];
     pan.phase = UIGestureRecognizerStateEnded;
-    pan.delta = CGPointMake(faceA.x - start.x, faceA.y - start.y);
+    pan.delta = CGPointMake(faceY.x - start.x, faceY.y - start.y);
     [pad dragMenu:pan];
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
-    // Direct touch on face A brings controls back immediately, counts as pressing A, and moves the overlapping gear back to default.
-    DuoFakeTouch *wakeA = [self touchAt:faceA time:3];
-    [self beginTouches:@[wakeA] onPad:pad];
+    // Direct touch on face Y brings controls back immediately, counts as pressing Y, and moves the overlapping gear back to default.
+    DuoFakeTouch *wakeY = [self touchAt:faceY time:3];
+    [self beginTouches:@[wakeY] onPad:pad];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden, @"Direct screen touch restores keyboard-hidden controls");
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A, @"The waking touch also counts as a normal control press");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"The waking touch also counts as a normal control press");
     XCTAssertTrue(CGPointEqualToPoint(menu.center, start), @"Menu gear returns to default when direct touch restores controls");
-    [self endTouches:@[wakeA] onPad:pad cancelled:NO];
+    [self endTouches:@[wakeY] onPad:pad cancelled:NO];
 
     // Hide again on a mapped key press; a direct touch off controls restores controls and routes to the game touch screen.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
@@ -2161,13 +2167,13 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().touch_count, 1);
     [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
 
-    // Hiding controls again automatically restores the saved gear spot on face A before testing controller and hotplug interactions.
+    // Hiding controls again automatically restores the saved gear spot on face Y before testing controller and hotplug interactions.
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:NO];
     [pad layoutIfNeeded];
     XCTAssertTrue(controls.hidden);
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // Connect two controllers alongside the keyboard: both stay independent and keyboard still feeds dm_input_set.
     GCController *first = [GCController controllerWithExtendedGamepad];
@@ -2209,8 +2215,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [pad layoutIfNeeded];
     XCTAssertTrue(controls.hidden, @"Pressing a mapped key on the new keyboard hides virtual controls");
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // A stale background disconnect notification for keyboard1 must not drop keyboard2.
     XCTestExpectation *staleDisconnect = [self expectationWithDescription:@"background disconnect posted"];
@@ -2225,7 +2231,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [keyboard2.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A | DM_BTN_B);
 
-    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face A.
+    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face Y.
     [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:keyboard2];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden);

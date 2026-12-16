@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dmsh_rt import InvalidModule
-from dmsh_rt_build import make_job
+from dmsh_rt_build import group_records, make_job
 from test_dmsh_rt import Writer, replace
 
 
@@ -159,6 +159,35 @@ class RtBuild(unittest.TestCase):
                         replace(item['control'], 0x64, 'I', 16), replace(item['control'], 0x44, 'I', 16)):
             with self.subTest(control=control[:8]), self.assertRaises(InvalidModule):
                 make_job([dict(item, control=control)])
+
+    def test_group_records_partitions_by_fingerprint_deterministically(self):
+        a, b = bytes(range(16)), bytes(16)
+        records = [record(k, fingerprint=a)[0] for k in (5, 1, 3)] + [record(k, fingerprint=b)[0] for k in (4, 2)]
+        for order in (records, records[::-1]):
+            groups, unparsed = group_records(order)
+            self.assertEqual(unparsed, [])
+            self.assertEqual(list(groups), [b, a])
+            self.assertEqual([r['key'] for r in groups[b]], [2, 4])
+            self.assertEqual([r['key'] for r in groups[a]], [1, 3, 5])
+            for group in groups.values():
+                make_job(group)
+        single, unparsed = group_records([record(k, fingerprint=a)[0] for k in (2, 1)])
+        self.assertEqual(unparsed, [])
+        self.assertEqual(list(single), [a])
+
+    def test_group_records_isolates_unsupported_and_unparseable_modules(self):
+        good, _ = record(1, fingerprint=bytes(range(16)))
+        bad_stack, marks = record(2, fingerprint=bytes(16))
+        bad_stack = dict(bad_stack, control=replace(bad_stack['control'], marks['fixed'] + 8, 'I', 32))
+        bad_ctl = dict(good, key=3, control=good['control'][:0x67])
+        groups, unparsed = group_records([bad_ctl, bad_stack, good])
+        self.assertEqual(list(groups), [bytes(16), bytes(range(16))])
+        self.assertEqual([k for k, _ in unparsed], [3])
+        self.assertEqual([m.key for m in make_job(groups[bytes(range(16))]).modules], [1])
+        with self.assertRaisesRegex(InvalidModule, 'native RT stack'):
+            make_job(groups[bytes(16)])
+        with self.assertRaisesRegex(InvalidModule, 'conflicting'):
+            group_records([good, dict(good, code=bytes(len(good['code'])))])
 
     def test_layout_and_fingerprint_disagreement(self):
         first, _ = record(1)

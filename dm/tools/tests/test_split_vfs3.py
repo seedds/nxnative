@@ -38,6 +38,27 @@ class Vfs3(unittest.TestCase):
             path.write_bytes(data)
             return ss.scan_file_in((str(path), path.name))[1]
 
+    def test_aligned_pack_with_legacy_zstd_frame(self):
+        import ctypes
+        import ctypes.util
+        try:
+            _ = ctypes.CDLL(ctypes.util.find_library('zstd') or 'libzstd.dylib').ZSTDv04_decompress
+        except (AttributeError, OSError):
+            self.skipTest('libzstd with v0.4 support unavailable')
+        vs, ctl, code = glslc_record()
+        body = b'PACK' + vs
+        # A v0.4 frame with one uncompressed block and the end marker.
+        frame = bytes.fromhex('24b52ffd08') + (0x400000 | len(body)).to_bytes(3, 'big') + body + bytes.fromhex('c00000')
+        payload = word(len(body)) + frame
+        folders = struct.pack('<IIiii', 0, 0, -1, 1, -1) + struct.pack('<IIiii', 1, 1, 0, -1, 0)
+        index = b'VFS3' + word(16) + word(2) + folders + word(1) + struct.pack('<6I', 0, 0, 3, 1, 0, len(payload))
+        start = (len(index) + 4 + 15) & ~15
+        names = word(1) + word(5) + b'a.pac' + word(2) + word(0) + word(3) + b'gfx'
+        data = (index + word(start + len(payload))).ljust(start, b'\0') + payload + names
+        self.assertEqual(self.scan(data), {ss.skey(ctl, code): ('/archive.vfs/gfx/a.pac#GLSLC@0x4', 'vs', ctl, code)})
+        with self.assertRaisesRegex(SystemExit, 'failed to decode'):
+            ss.vfs_pack(word(len(body) - 1) + frame, 3, 'short')
+
     def test_reads_stored_asset_and_rebuilds_a_dictionary_frame(self):
         vs, vs_ctl, vs_code = glslc_record('vs')
         ps, ps_ctl, ps_code = glslc_record('ps')

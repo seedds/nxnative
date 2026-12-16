@@ -19,6 +19,20 @@ static id fail_compute_pipeline(id self, SEL sel, id<MTLFunction> f, NSError **e
     return nil;
 }
 
+@interface FailingSpecLibrary : NSObject { @public id<MTLLibrary> lib; int fail_left, calls; } @end
+@implementation FailingSpecLibrary
+- (id)forwardingTargetForSelector:(SEL)selector { return lib; }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
+    calls++;
+    if (fail_left > 0) {
+        fail_left--;
+        if (error) *error = [NSError errorWithDomain:@"TestMetalCompiler" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed: XPC_ERROR_CONNECTION_INTERRUPTED"}];
+        return nil;
+    }
+    return [lib newFunctionWithName:name constantValues:cv error:error];
+}
+@end
+
 static NvShader *shader(id<MTLFunction> function, const char *key) {
     NvShader *cs = [NvShader new];
     snprintf(cs->key, sizeof cs->key, "%s", key);
@@ -80,9 +94,94 @@ int main(void) { @autoreleasepool {
     method_setImplementation(method, original);
     CHECK(compile_attempts == 1 && refused->cps_failed, "a permanent refusal is cached");
 
+    NvShader *crasher = shader(function, "3333333333333333");
+    program->sh[5] = crasher;
+    compile_attempts = 0;
+    compile_error = @"Compilation failed: XPC_ERROR_CONNECTION_INTERRUPTED";
+    original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+    for (int i = 0; i < CPS_DIED_RETRY_MAX - 1; i++) dispatch(&one);
+    int still_retryable = !crasher->cps_failed && compile_attempts == CPS_DIED_RETRY_MAX - 1;
+    dispatch(&one);
+    dispatch(&one);
+    dispatch(&one);
+    method_setImplementation(method, original);
+    CHECK(still_retryable, "compiler-service deaths stay retryable below the cap");
+    CHECK(compile_attempts == CPS_DIED_RETRY_MAX && crasher->cps_failed, "repeated compiler-service deaths cap retries and skip later dispatches");
+
+    if ([(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+        NSString *fcSrc =
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"constant bool fc_a [[function_constant(0)]];\n"
+            @"kernel void k_fc(device uint *out [[buffer(0)]]) { out[0] = fc_a ? 1u : 2u; }\n"
+            @"vertex float4 v_fc(uint vid [[vertex_id]]) { return float4(fc_a ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f); }\n"
+            @"fragment float4 f_fc() { return float4(fc_a ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f); }\n";
+        id<MTLLibrary> fcLib = [g_dev newLibraryWithSource:fcSrc options:nil error:&error];
+        MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        id<MTL4PipelineDataSetSerializer> ser = [g_dev newPipelineDataSetSerializerWithDescriptor:sd];
+        MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+        cd.pipelineDataSetSerializer = ser;
+        id<MTL4Compiler> comp = [g_dev newCompilerWithDescriptor:cd error:&error];
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        bool t = true; [cv setConstantValue:&t type:MTLDataTypeBool atIndex:0];
+        MTL4LibraryFunctionDescriptor *klf = [MTL4LibraryFunctionDescriptor new]; klf.library = fcLib; klf.name = @"k_fc";
+        MTL4SpecializedFunctionDescriptor *ksf = [MTL4SpecializedFunctionDescriptor new]; ksf.functionDescriptor = klf; ksf.constantValues = cv;
+        MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new]; cpd.computeFunctionDescriptor = ksf;
+        MTL4LibraryFunctionDescriptor *vlf = [MTL4LibraryFunctionDescriptor new]; vlf.library = fcLib; vlf.name = @"v_fc";
+        MTL4SpecializedFunctionDescriptor *vsf = [MTL4SpecializedFunctionDescriptor new]; vsf.functionDescriptor = vlf; vsf.constantValues = cv;
+        MTL4LibraryFunctionDescriptor *flf = [MTL4LibraryFunctionDescriptor new]; flf.library = fcLib; flf.name = @"f_fc";
+        MTL4SpecializedFunctionDescriptor *fsf = [MTL4SpecializedFunctionDescriptor new]; fsf.functionDescriptor = flf; fsf.constantValues = cv;
+        MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+        rpd.vertexFunctionDescriptor = vsf; rpd.fragmentFunctionDescriptor = fsf;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id c_ok = comp ? [comp newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&error] : nil;
+        id r_ok = comp ? [comp newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&error] : nil;
+        NSString *apath = [NSString stringWithFormat:@"/tmp/t_dispatch_arch_%d.mtl4a", getpid()];
+        id<MTL4Archive> arch = (c_ok && r_ok && [ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:apath] error:&error])
+            ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:apath] error:&error] : nil;
+        unlink(apath.fileSystemRepresentation);
+        CHECK(arch != nil, "built real Metal 4 test archive for direct lookup guards");
+        if (arch) {
+            NSArray<id<MTL4Archive>> *savedBundles = g_arch_bundles, *savedArch4 = g_arch4, *savedArch4p = g_arch4p;
+            g_arch_bundles = @[arch]; g_arch4 = @[arch]; g_arch4p = @[];
+            CHECK(bundle_compute(cpd) != nil, "bundle_compute hits valid specialized compute pipeline");
+            CHECK(bundle_render(rpd) != nil, "bundle_render hits valid specialized render pipeline");
+
+            MTL4LibraryFunctionDescriptor *badK = [MTL4LibraryFunctionDescriptor new]; badK.library = fcLib; badK.name = @"no_such_kernel";
+            MTL4ComputePipelineDescriptor *badCpd = [MTL4ComputePipelineDescriptor new]; badCpd.computeFunctionDescriptor = badK;
+            MTL4LibraryFunctionDescriptor *badV = [MTL4LibraryFunctionDescriptor new]; badV.library = fcLib; badV.name = @"no_such_vertex";
+            MTL4RenderPipelineDescriptor *badRpd = [MTL4RenderPipelineDescriptor new]; badRpd.vertexFunctionDescriptor = badV;
+            CHECK(bundle_compute(badCpd) == nil && arch_lookup(badCpd, 1, NULL) == nil, "missing compute function returns nil without aborting");
+            CHECK(bundle_render(badRpd) == nil && arch_lookup(badRpd, 0, NULL) == nil, "missing vertex function returns nil without aborting");
+
+            FailingSpecLibrary *fl = [FailingSpecLibrary new]; fl->lib = fcLib; fl->fail_left = 2;
+            MTL4LibraryFunctionDescriptor *dlf = [MTL4LibraryFunctionDescriptor new]; dlf.library = (id<MTLLibrary>)fl; dlf.name = @"k_fc";
+            MTL4SpecializedFunctionDescriptor *dsf = [MTL4SpecializedFunctionDescriptor new]; dsf.functionDescriptor = dlf; dsf.constantValues = cv;
+            MTL4ComputePipelineDescriptor *dcpd = [MTL4ComputePipelineDescriptor new]; dcpd.computeFunctionDescriptor = dsf;
+            CHECK(bundle_compute(dcpd) == nil && fl->calls == 2, "bundle_compute retries once on compiler death then returns nil without aborting");
+
+            fl->fail_left = 1; fl->calls = 0;
+            CHECK(bundle_compute(dcpd) != nil && fl->calls == 2, "bundle_compute recovers on a single transient compiler death");
+
+            // On an indexed archive with st==0 (unverified compat), a failed specialization must not poison ArchCompat state to -1
+            fl->fail_left = 2; fl->calls = 0;
+            uint64_t dk = arch_key(dcpd);
+            ArchCompat *ac = [ArchCompat new]; atomic_store(&ac->state, 0);
+            objc_setAssociatedObject(arch, &g_arch_compat_tag, ac, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            nvn_hm_put(&g_arch_ix, &dk, (__bridge void *)arch);
+            CHECK(arch_lookup(dcpd, 1, NULL) == nil && atomic_load(&ac->state) == 0, "failed specialization does not mark unverified archive incompatible");
+            nvn_hm_clear(&g_arch_ix, NULL);
+            objc_setAssociatedObject(arch, &g_arch_compat_tag, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+            g_arch_bundles = savedBundles; g_arch4 = savedArch4; g_arch4p = savedArch4p;
+        }
+    }
+
     // The reported failure occurs after the first three network dispatches have been consumed. g_nd.pos counts the network's dispatches taken; the next one's key is
     // k_ndve_m[m].first past that (1 for vid_seq5), its weights g_ndve_w[m][pos].
-    CHECK(ndve_offsets(0) && ndve_offsets(1), "both models' weight offsets are valid");
+    int offsets_ok = 1;
+    for (int m = 0; m < NDVE_NM; m++) offsets_ok &= ndve_offsets(m);
+    CHECK(offsets_ok, "all models' weight offsets are valid");
     g_nd.state = 2;
     g_nd.model = 0;
     g_nd.pos = 3;
@@ -120,6 +219,24 @@ int main(void) { @autoreleasepool {
     S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[1][4];
     dispatch(&one);
     CHECK(g_nd.pos == 5 && !g_nd.off, "the second model's following layer continues in order");
+
+    // The third model, RouleauForCinematics-vid_seq_2 (first is 0): its fourth and fifth dispatches the same way
+    g_nd.model = 2;
+    g_nd.pos = 3;
+    program->sh[5] = shader(function, k_mp4_keys[3]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[2][3];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[2][3];
+    compile_attempts = 0;
+    original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+    dispatch(&one);
+    method_setImplementation(method, original);
+    CHECK(compile_attempts == 0 && g_nd.pos == 4 && !g_nd.off, "the third model's layer is consumed the same way");
+
+    program->sh[5] = shader(function, k_mp4_keys[4]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[2][4];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[2][4];
+    dispatch(&one);
+    CHECK(g_nd.pos == 5 && !g_nd.off, "the third model's following layer continues in order");
 
     // A deviation right after the first dispatch was skipped (g_nd.pos == 1) must permanently disable the engine
     g_nd.model = 1;

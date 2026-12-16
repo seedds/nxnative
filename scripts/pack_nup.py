@@ -65,7 +65,7 @@ class Package:
         self.name = f'{nup.path.name} ({KINDS[self.kind]}' + (f' {self.version}' if self.kind == UPDATE else f' {self.title_id:016X}' if self.kind == ADDON else '') + ')'   # what pick_nsps prints
 
     def meta(self, *, say=None):
-        """First payload per TLV type, in SPEC §5 numbering, with wrong-size NACP records omitted."""
+        """First payload per TLV type, in SPEC §5 numbering. A package-root control.nacp fills in a missing NACP."""
         recs = {}
         b = self.nup.mm[self.meta_off:self.meta_off + self.meta_size] if self.meta_size else b''
         p = 0
@@ -80,6 +80,11 @@ class Package:
         if (control := recs.get(T_NACP)) is not None and len(control) != NACP_SIZE:
             bad_size = len(control)
             del recs[T_NACP]
+        # Some packers store control.nacp beside exefs/ and romfs/. Use the same source for scan IDs, version and extraction.
+        if T_NACP not in recs:
+            i = self.nup.child(self.root, b'control.nacp')
+            if i is not None and self.nup.files[i][1] == NACP_SIZE and nacp_like(data := self.nup.read(i)):
+                recs[T_NACP] = data
         if say is not None and not self._meta_reported:
             if shifted:
                 say(f'{self.name}: {SHIFTED}')
@@ -136,6 +141,7 @@ class Nup:
     def __init__(self, path):
         self.path = Path(path)
         self.application, self.aoc_base, self.siblings, self.multi_program = None, None, {}, False   # scan's: the application, its add-on content base ID, the other programs, whether same-family multi-program
+        self.apart = set()   # the caller's: indexes of siblings packed into the same app as programs of their own, whose RomFS sibling_romfs leaves out
         with open(self.path, 'rb') as f:   # the map keeps its own descriptor
             try: self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError: raise Error(f'{self.path}: empty file') from None
@@ -444,10 +450,16 @@ def sibling_romfs(n, k):
     if getattr(n, 'multi_program', False): return {}
     out = {}
     for idx, (_, sbase, svers) in sorted(n.siblings.items()):
+        if idx in getattr(n, 'apart', ()): continue   # packed into the same app as a program of its own, with its own RomFS (Super Mario Party Jamboree's two programs)
         u = max((v for v in svers if v <= k.version), default=None)
         d = svers[u].romfs if u is not None and svers[u].romfs != NO_DIR else sbase.romfs if sbase is not None else NO_DIR
         if d != NO_DIR: out[idx] = d
     return out
+
+
+def sibling_package(n, idx):   # (newest package, base package or None) of sibling program idx
+    _, sbase, svers = n.siblings[idx]
+    return (svers[max(svers)] if svers else sbase), sbase
 
 
 def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'

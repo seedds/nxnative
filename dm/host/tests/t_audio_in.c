@@ -260,46 +260,98 @@ int main(void) {
     uint64_t is_g1[8] = {0}, is_g2[8] = {0}, is_g3[8] = {0}, is_g4[8] = {0};
     char is_ev[64] = {0};
 
-    // Opt-in gating when DM_MIC is off.
+    // Muted mode when DM_MIC is off: RawAudioIn is always listed, queryable, and opens muted without capture.
     assert(setenv("DM_MIC", "0", 1) == 0);
+    char vlist[2][DM_AUDIO_INPUT_NAME_SIZE];
+    memset(vlist, 0xaa, sizeof vlist);
+    if (h_is_List(vlist, 2) != 1 || strcmp(vlist[0], VDEV_IN) || vlist[0][0x40]) FAIL("ListVirtualInputDevices with DM_MIC=0");
+    if (h_is_List(vlist, 0) != 0 || h_is_List(NULL, 2) != 0) FAIL("ListVirtualInputDevices invalid args");
     memset(dev_name, 0xaa, sizeof dev_name);
     h_is_DefaultDev(dev_name);
-    if (dev_name[0] != '\0') FAIL("GetDefaultVirtualInputDevice non-empty with DM_MIC=0");
-    if (h_is_Props(&vprops, DM_AUDIO_INPUT_DEVICE) == RES_OK) FAIL("GetVirtualInputDeviceProperties succeeded with DM_MIC=0");
-    if (h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1)) FAIL("IsVirtualInputDeviceStreamFormatSupported true with DM_MIC=0");
-    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) succeeded with DM_MIC=0");
-
-    // Enabled: virtual device discovery, properties, and format checks.
-    assert(setenv("DM_MIC", "1", 1) == 0);
+    if (strcmp(dev_name, VDEV_IN) || dev_name[0x40]) FAIL("GetDefaultVirtualInputDevice with DM_MIC=0");
     memset(dev_name, 0xaa, sizeof dev_name);
-    h_is_DefaultDev(dev_name);
-    if (strcmp(dev_name, DM_AUDIO_INPUT_DEVICE) || dev_name[0x40]) FAIL("GetDefaultVirtualInputDevice output");
+    h_is_RawDevice(dev_name);
+    if (strcmp(dev_name, VDEV_IN) || dev_name[0x40]) FAIL("GetTrueRawAudioInputDevice with DM_MIC=0");
     memset(&vprops, 0xbb, sizeof vprops);
-    if (h_is_Props(&vprops, DM_AUDIO_INPUT_DEVICE) != RES_OK || strcmp(vprops.name, DM_AUDIO_INPUT_DEVICE) || vprops.min_ns != OS_MIN_NS || vprops.word_108 != 0)
+    if (h_is_Props(&vprops, VDEV_IN) != RES_OK || strcmp(vprops.name, VDEV_IN) || vprops.min_ns != OS_MIN_NS || vprops.word_108 != 0)
+        FAIL("GetVirtualInputDeviceProperties(RawAudioIn) with DM_MIC=0");
+    if (h_is_Props(&vprops, DM_AUDIO_INPUT_DEVICE) == RES_OK || h_is_Props(&vprops, "OtherDevice") == RES_OK)
+        FAIL("GetVirtualInputDeviceProperties accepted unknown device with DM_MIC=0");
+    if (!h_is_FmtSupported(VDEV_IN, &fmt_pcm16_1) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_pcm16_2) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_float_1) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_float_2))
+        FAIL("IsVirtualInputDeviceStreamFormatSupported(RawAudioIn) rejected valid format with DM_MIC=0");
+    if (h_is_FmtSupported(VDEV_IN, &fmt_bad_rate) ||
+        h_is_FmtSupported(VDEV_IN, &fmt_bad_ch) ||
+        h_is_FmtSupported(VDEV_IN, &fmt_bad_fmt) ||
+        h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1) ||
+        h_is_FmtSupported("OtherDevice", &fmt_pcm16_1))
+        FAIL("IsVirtualInputDeviceStreamFormatSupported accepted invalid input with DM_MIC=0");
+
+    // Polling muted RawAudioIn: opens, starts, never fills, zeroes read buffer, stops, closes.
+    if (h_is_Open(is_g1, NULL, 0, VDEV_IN, &fmt_pcm16_2, 16) != RES_OK || h_is_Start(is_g1) != RES_OK || h_is_State(is_g1) != DM_AUDIO_INPUT_STARTED)
+        FAIL("muted RawAudioIn open/start");
+    feed(four, 4, 48000.0);
+    int16_t muted_pcm[8];
+    memset(muted_pcm, 0x77, sizeof muted_pcm);
+    if (h_is_Filled(is_g1) != 0 || h_is_Free(is_g1) != 16 || h_is_Read(is_g1, muted_pcm, 4) != 0) FAIL("muted RawAudioIn filled");
+    for (int i = 0; i < 8; i++) if (muted_pcm[i] != 0) FAIL("muted RawAudioIn read did not zero buffer");
+    h_is_Stop(is_g1);
+    if (h_is_State(is_g1) != DM_AUDIO_INPUT_STOPPED) FAIL("muted RawAudioIn stop");
+    h_is_Close(is_g1);
+
+    // Event-based muted RawAudioIn: binds/destroys SystemEvent, never signals on feed.
+    int mb0 = atomic_load(&g_bound), md0 = atomic_load(&g_destroyed), ms0 = atomic_load(&g_sig);
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, VDEV_IN, &fmt_pcm16_1, 16, 4) != RES_OK || h_is_Start(is_g1) != RES_OK)
+        FAIL("muted RawAudioIn event open/start");
+    if (atomic_load(&g_bound) != mb0 + 1 || atomic_load(&g_last_autoclear) != 1) FAIL("muted RawAudioIn event did not bind AutoClear");
+    feed(four, 4, 48000.0);
+    usleep(20000);
+    if (atomic_load(&g_sig) != ms0 || h_is_Filled(is_g1) != 0) FAIL("muted RawAudioIn event fired or filled");
+    h_is_Close(is_g1);
+    if (atomic_load(&g_destroyed) != md0 + 1) FAIL("muted RawAudioIn event close did not destroy SystemEvent");
+    if (h_is_Open(is_g1, NULL, 0, "OtherDevice", &fmt_pcm16_2, 16) == RES_OK ||
+        h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK)
+        FAIL("unknown device opened with DM_MIC=0");
+
+    // Enabled: virtual device discovery, properties, and format checks on RawAudioIn.
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    memset(vlist, 0xaa, sizeof vlist);
+    if (h_is_List(vlist, 2) != 1 || strcmp(vlist[0], VDEV_IN)) FAIL("ListVirtualInputDevices with DM_MIC=1");
+    if (h_is_List(vlist, 1) != 1 || strcmp(vlist[0], VDEV_IN)) FAIL("ListVirtualInputDevices with room for one");
+    memset(dev_name, 0xaa, sizeof dev_name);
+    h_is_DefaultDev(dev_name);
+    if (strcmp(dev_name, VDEV_IN) || dev_name[0x40]) FAIL("GetDefaultVirtualInputDevice output");
+    memset(dev_name, 0xaa, sizeof dev_name);
+    h_is_RawDevice(dev_name);
+    if (strcmp(dev_name, VDEV_IN) || dev_name[0x40]) FAIL("GetTrueRawAudioInputDevice output");
+    memset(&vprops, 0xbb, sizeof vprops);
+    if (h_is_Props(&vprops, VDEV_IN) != RES_OK || strcmp(vprops.name, VDEV_IN) || vprops.min_ns != OS_MIN_NS || vprops.word_108 != 0)
         FAIL("GetVirtualInputDeviceProperties output");
     if (h_is_Props(&vprops, "OtherDevice") == RES_OK) FAIL("GetVirtualInputDeviceProperties accepted unknown device");
-    if (!h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1) ||
-        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_2) ||
-        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_float_1) ||
-        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_float_2))
+    if (!h_is_FmtSupported(VDEV_IN, &fmt_pcm16_1) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_pcm16_2) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_float_1) ||
+        !h_is_FmtSupported(VDEV_IN, &fmt_float_2))
         FAIL("IsVirtualInputDeviceStreamFormatSupported rejected supported format");
-    if (h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_rate) ||
-        h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_ch) ||
-        h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_fmt) ||
+    if (h_is_FmtSupported(VDEV_IN, &fmt_bad_rate) ||
+        h_is_FmtSupported(VDEV_IN, &fmt_bad_ch) ||
+        h_is_FmtSupported(VDEV_IN, &fmt_bad_fmt) ||
         h_is_FmtSupported("OtherDevice", &fmt_pcm16_1))
         FAIL("IsVirtualInputDeviceStreamFormatSupported accepted invalid input");
 
     // Event-based OpenInputStream validation and threshold signaling.
-    if (h_is_OpenEv(is_g1, NULL, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) accepted NULL event");
-    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, -1) == RES_OK) FAIL("OpenInputStream(event) accepted negative threshold");
-    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 17) == RES_OK) FAIL("OpenInputStream(event) accepted threshold > capacity");
+    if (h_is_OpenEv(is_g1, NULL, NULL, 0, VDEV_IN, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) accepted NULL event");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, VDEV_IN, &fmt_pcm16_1, 16, -1) == RES_OK) FAIL("OpenInputStream(event) accepted negative threshold");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, VDEV_IN, &fmt_pcm16_1, 16, 17) == RES_OK) FAIL("OpenInputStream(event) accepted threshold > capacity");
 
     int b0 = atomic_load(&g_bound), d0 = atomic_load(&g_destroyed);
-    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 6) != RES_OK) FAIL("OpenInputStream(event) mono PCM16");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, VDEV_IN, &fmt_pcm16_1, 16, 6) != RES_OK) FAIL("OpenInputStream(event) mono PCM16");
     if (atomic_load(&g_bound) != b0 + 1 || atomic_load(&g_last_autoclear) != 1) FAIL("OpenInputStream(event) did not bind AutoClear event");
-    if (h_is_Open(is_g2, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_2, 16) != RES_OK) FAIL("OpenInputStream stereo PCM16");
-    if (h_is_Open(is_g3, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_1, 16) != RES_OK) FAIL("OpenInputStream mono float");
-    if (h_is_Open(is_g4, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_2, 16) != RES_OK) FAIL("OpenInputStream stereo float");
+    if (h_is_Open(is_g2, NULL, 0, VDEV_IN, &fmt_pcm16_2, 16) != RES_OK) FAIL("OpenInputStream stereo PCM16");
+    if (h_is_Open(is_g3, NULL, 0, VDEV_IN, &fmt_float_1, 16) != RES_OK) FAIL("OpenInputStream mono float");
+    if (h_is_Open(is_g4, NULL, 0, VDEV_IN, &fmt_float_2, 16) != RES_OK) FAIL("OpenInputStream stereo float");
 
     os_format got_f = h_is_Format(is_g4);
     if (got_f.format != OS_FLOAT || got_f.channels != 2 || got_f.rate != RATE) FAIL("GetInputStreamFormat mismatch");
@@ -353,7 +405,7 @@ int main(void) {
 
     // Repeated event-based open/start/feed/close cycles (clean under ASan/TSan).
     for (int i = 0; i < 8; i++) {
-        if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_1, 16, 4) != RES_OK || h_is_Start(is_g1) != RES_OK)
+        if (h_is_OpenEv(is_g1, is_ev, NULL, 0, VDEV_IN, &fmt_float_1, 16, 4) != RES_OK || h_is_Start(is_g1) != RES_OK)
             FAIL("InputStream event cycle %d open/start", i);
         feed(four, 4, 48000.0);
         h_is_Close(is_g1);

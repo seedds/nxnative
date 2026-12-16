@@ -1,0 +1,38 @@
+# FINAL FANTASY VII REMAKE INTERGRADE (Switch 2, 1.0.1, NUP base v0).
+# Unreal Engine 4.18.3 (custom Switch 2 port with IoStore, Oodle, NVN2, DLSS), Nintendo SDK 20.5.15 (Ounce), Bink 2 movies.
+# Modules main + subsdk0 (NintendoSDK_movie) + sdk (nnSdk); subsdk1 (dlss.nss), subsdk2 (cuda.nss) and subsdk3 (drvcuda / GLSLC) are not loaded.
+
+# ---- Identity ----
+title_id	040093D0233B0000
+program_id	040093D0233B0000
+
+# ---- App ----
+name	FINAL FANTASY VII REMAKE INTERGRADE
+ipa	FinalFantasyVIIRemakeIntergrade.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.1	main=f9e3a6396ecb7f38d5e9c578dfe038f0	subsdk0=2f1ad4154aecbb0c128030906af67685	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	End/Content/Paks/pakchunk0-Switch2.pak
+zip_store	.bk2:.pak:.ucas:.utoc:.webm:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	GlobalShaderCache=global #Engine/=engine #End/=game
+shader_note	FINAL FANTASY VII REMAKE INTERGRADE shaders

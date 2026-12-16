@@ -68,6 +68,11 @@ class FindTest(unittest.TestCase):
         off, reg, call, why = find(image(csel(), option=b'SageVirtualAddressSpaceSize'))
         self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
 
+    def test_switch2_option_form(self):
+        # Switch 2 Unreal builds named Switch2 (FINAL FANTASY VII REMAKE INTERGRADE, UE 4.18): -Switch2VirtualAddressSpaceSize=
+        off, reg, call, why = find(image(csel(), option=b'Switch2VirtualAddressSpaceSize'))
+        self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
+
     def test_sage_option_broken_chain_is_red(self):
         words = csel()
         words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)
@@ -78,6 +83,23 @@ class FindTest(unittest.TestCase):
     def test_flag_form_stores_x8(self):
         off, reg, call, why = find(image(flag()))
         self.assertEqual((off, reg, call), (ENGINE + 28, 8, ENGINE + 32), why)
+
+    def test_separate_size_guards_the_reservation(self):
+        words = flag()
+        words[1] = LDRX(8, 22, 12)
+        words[2] = lambda a: cbnz(8, a, a + 28)
+        words[7] = STRX(8, 22, 12)
+        off, reg, call, why = find(image(words))
+        self.assertEqual((off, reg, call), (ENGINE + 28, 8, ENGINE + 32), why)
+        for i, other in ((1, LDRX(8, 22, 13)), (2, lambda a: cbnz(8, a, a + 24)),
+                         (2, lambda a: cbnz(9, a, a + 28)), (6, 0xb25e03e1), (7, STRX(8, 23, 12))):
+            bad = words.copy()
+            bad[i] = other
+            self.assertIsNone(find(image(bad))[0], i)
+        # The same register and displacement now address another word.
+        words.insert(3, ADDI(22, 22, 8))
+        words[2] = lambda a: cbnz(8, a, a + 32)
+        self.assertIsNone(find(image(words))[0])
 
     def test_engine_function_called_by_nninit(self):
         # Unreal Engine 4.18 (DRAGON QUEST XI S): nninitStartup calls the engine's function; x0 through mov x0, x19

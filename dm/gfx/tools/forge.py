@@ -10,8 +10,8 @@
   0xbc-byte name records (NUL-terminated name at +0x2c). Each entry's compressed blocks have magic 33 AA FB 57 99 FA 04 10, u16 version 1, u8 type (4 Mermaid, 6 Leviathan), u16 0x8000,
   u16 0x8000, u16 chunk count, {u16 raw size, u16 stored size} per chunk, then per chunk u32 checksum and stored bytes; equal sizes are stored, the others are Oodle. The decoded material
   templates hold NVN control sections (+0x20 its length, 0x880) each followed directly by its code area (length at control +0x704).
-· Version 27 (Assassin's Creed III Remastered): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
-  and 0xc0-byte name records. The blocks use the same version 1 u16 chunk sizes with type 0 (LZO1X). Material templates contain complete BNSH files.
+· Version 27 (Assassin's Creed III Remastered and The Rebel Collection): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
+  and 0xc0-byte name records. Type 0 (LZO1X) blocks have a u16 chunk count and either u16 (block v1) or u32 (block v2) sizes. Material templates contain complete BNSH files.
 Used by shader_split.py (forge_jobs, forge_shaders)."""
 import ctypes
 import ctypes.util
@@ -27,6 +27,7 @@ ANVIL_VERSIONS = frozenset((28,))
 KNOWN_VERSIONS = SCIMITAR_VERSIONS | ANVIL_VERSIONS
 OODLE = {4: 'Mermaid', 6: 'Leviathan'}   # v25/v31 block types: Oodle compressors (stored chunks in either)
 LZO = {0: 'LZO1X'}
+CHUNK_V1, CHUNK_V2 = struct.Struct('<HH'), struct.Struct('<II')
 NAME_REC, NAME_AT = 0xbc, 0x2c
 ENTRY_HEAD = 0x1b8   # v25/v31 entry FILEDATA header, which the index's size leaves out
 CTL_MAGIC, GFX_MAGIC, CS_MAGIC = bytes.fromhex('34127698'), bytes.fromhex('78563412'), bytes.fromhex('79563412')
@@ -99,13 +100,18 @@ def blocks(d, off, size, what='entry', version=31):
     p, end, out = off, off + size, []
     while (p := d.find(BLOCK, p, end)) >= 0:
         if p + 17 > end: raise ValueError(f'{what}: a block header at {p - off:#x} runs past the entry')
-        ver, typ, _, _, n = struct.unpack_from('<HBHHH', d, p + 8)
-        if ver != 1 or typ not in types: raise ValueError(f'{what}: a block at {p - off:#x} of version {ver}, type {typ} (known: version 1, types {sorted(types)})')
-        q = p + 17 + 4 * n
+        ver, typ, chunk_size, n = struct.unpack_from('<HBIH', d, p + 8)
+        if ver == 1: sizes = CHUNK_V1
+        elif ver == 2 and version == SCIMITAR_LZO_VERSION: sizes = CHUNK_V2
+        else: raise ValueError(f'{what}: unsupported block version {ver} at {p - off:#x} in forge version {version}')
+        if typ not in types: raise ValueError(f'{what}: unsupported compression type {typ} at {p - off:#x} (known: {sorted(types)})')
+        q = p + 17 + sizes.size * n
         if q > end: raise ValueError(f'{what}: the chunk table of the block at {p - off:#x} runs past the entry')
         chunks = []
         for i in range(n):
-            raw, stored = struct.unpack_from('<HH', d, p + 17 + 4 * i)
+            raw, stored = sizes.unpack_from(d, p + 17 + sizes.size * i)
+            # Rogue's v2 header has 0x80040000 at +11 for 256 KiB chunks. Bound the LZO output before allocating it.
+            if ver == 2 and raw > (chunk_size & 0x7fffffff): raise ValueError(f'{what}: chunk {i} exceeds the block chunk size at {p - off:#x}')
             if q + 4 + stored > end: raise ValueError(f'{what}: chunk {i} of the block at {p - off:#x} runs past the entry')
             chunks.append((raw, stored, q + 4)); q += 4 + stored
         out.append((typ, chunks)); p = q

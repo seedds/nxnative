@@ -96,13 +96,53 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static bool IsNormalNonZeroConstF32(Operand v) =>
             TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
 
+        private static bool TryUnwrapNeg32(Operand operand, out Operand inner)
+        {
+            if (operand.AsgOp is Operation op && op.Inst == (Instruction.FP32 | Instruction.Negate))
+            {
+                inner = op.GetSource(0);
+                return true;
+            }
+
+            inner = null;
+            return false;
+        }
+
         // nxnative: FMNMX and HMNMX2 order -0 below +0 whatever the operand order: min(+0, -0) is -0 and max(+0, -0) is +0. Metal's fmin and fmax may return
         // either zero. Where both operands are zeros, the minimum is their bits ORed (-0 if either is) and the maximum their bits ANDed (+0 unless both are -0).
         // The test is on the bits, so a NaN (never a zero) keeps fmin and fmax's own result and fast math, which assumes no signed zeros, cannot fold it away.
         // When either operand is a non-zero constant, bothZero is always false and the signed-zero tie-break is omitted; a constant predicate emits only one side.
+        // Identical operands (min/max(x, x) = x) and opposite-sign operands (max(x, -x) = |x|, min(x, -x) = -|x|, which NVIDIA compilers emit for abs(x))
+        // satisfy the signed-zero ordering directly and avoid the 7-op tie-break expansion (which in UE4's DiaphragmDOF gather kernels pushed AGX3 / applegpu_g17*
+        // and g18p past an LLVM backend encoding failure, issue #4093).
         public static Operand FPMinMax(EmitterContext context, Operand isMin, Operand a, Operand b)
         {
             bool hasConstPred = TryGetConstPred(isMin, out bool pickMin);
+            if (IsSameFloatOperand(a, b))
+            {
+                return a;
+            }
+
+            Operand oppBase = null;
+            if (TryUnwrapNeg32(b, out Operand nb) && IsSameFloatOperand(a, nb))
+            {
+                oppBase = a;
+            }
+            else if (TryUnwrapNeg32(a, out Operand na) && IsSameFloatOperand(na, b))
+            {
+                oppBase = b;
+            }
+
+            if (oppBase != null)
+            {
+                Operand absVal = context.FPAbsolute(oppBase);
+                if (hasConstPred)
+                {
+                    return pickMin ? context.FPNegate(absVal) : absVal;
+                }
+                return context.ConditionalSelect(isMin, context.FPNegate(absVal), absVal);
+            }
+
             if (IsNonZeroConstF32(a) || IsNonZeroConstF32(b))
             {
                 if (hasConstPred)

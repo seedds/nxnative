@@ -1,0 +1,37 @@
+# Picross S+, Switch 1.0.0.
+# Unity 2021.3.30f1 IL2CPP, FMOD, Nintendo SDK 16.2.0, NVN.
+
+# ---- Identity ----
+title_id	0100D7B01AE58000
+program_id	0100D7B01AE58000
+
+# ---- App ----
+name	Picross S+
+ipa	PicrossSPlus.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=8ba04068aa05ab45b15e9566fe5452d5	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Picross S+ shaders
+
+# Match the near plane selected at boot for pipeline prebuilds.
+depth_mode	zero

@@ -20,5 +20,9 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# The game advances by elapsed time. See "Frame rate" in README.md.
+present_interval	display
+fps_target	60
+
 shader_groups	/=root
 shader_note	Luigi's Mansion 2 HD shaders

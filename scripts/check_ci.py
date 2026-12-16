@@ -102,6 +102,7 @@ WORKFLOW_TESTS: dict[str, tuple[str, ...]] = {
     'docs/env_switches.tsv': (
         'dm/tools/tests/test_env_switches.py',
         'dm/tools/tests/test_launcher_settings.py',
+        'dm/tools/tests/test_player_env.py',
     ),
     'docs/launcher.schema.json': ('dm/tools/tests/test_launcher_settings.py',),
     'pyproject.toml': (
@@ -917,7 +918,7 @@ def build_job_steps(
         ]
 
     if job == 'build':
-        steps = [Step('Metal compiler lock check', [sys.executable, 'dm/gfx/tools/own_compilers.py', '--check-metal'])]
+        steps = [Step('Metal compiler lock check', [sys.executable, 'dm/gfx/tools/own_compilers.py', '--check-metal', '--strict'])]
         for g in profiles:
             steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, *ccache_args, 'dmhost']))
         if covered_gfx_targets and {'host-tests', 'sanitizers'} <= jobs_set:

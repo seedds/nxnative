@@ -1,0 +1,25 @@
+# Downwell 1.0.2 (Switch), GameMaker, Nintendo SDK 5.4.0, OpenGL ES through EGL.
+title_id	010093D00C726000
+program_id	010093D00C726000
+name	Downwell
+ipa	Downwell.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.2	main=9fc6b689dd6be97744473ddf98ea6253	subsdk1=41097c438a36afd2e879fa6f5e0f0850	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v131072
+shader_versions	v131072
+
+# The host supplies EGL and OpenGL ES. subsdk1 supplies NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	game.win
+zip_store	.ogg:.win:.metallib
+
+# The NPDM declares no system resource. The runner requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	Runtime GLSL captured on the Mac and translated by gl_shaders.py

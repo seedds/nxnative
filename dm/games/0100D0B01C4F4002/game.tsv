@@ -23,6 +23,10 @@ sys_resource	0x0
 
 depth_mode	zero
 
+# The engine limit is set in ini_defaults.tsv. NVN still requests two display ticks.
+present_interval	display
+fps_target	60
+
 shader_groups	/common/shaders/=game
 shader_note	METAL GEAR SOLID 4: Guns of the Patriots - Master Collection Version shaders
 

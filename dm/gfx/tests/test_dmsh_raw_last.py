@@ -18,6 +18,7 @@ from test_dmsh_ampere_alu import STORE, waiting, s2r_tid   # noqa: E402
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
+import dmsh_abi   # noqa: E402
 from dmsh_chain import MAC_METAL   # noqa: E402  (the build's Mac compile)
 from dmsh_rewrite import raw_cache_by_value, raw_noinline   # noqa: E402
 
@@ -32,10 +33,15 @@ HELPER2 = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int
 RW_LOAD_HELPER2 = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+' + CACHE12 + r'\)\n\{\n')
 RW_ATOM_HELPER2 = re.compile(r'(?m)^int (_\d+)\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device (_\d+)& \w+, device (_\d+)& \w+' + CACHE12 + r'\)\n\{\n')
 
-# The pool table as the host writes it (nvn_mtl.m gmem_map, dmsh_abi.h DMSH_GMEM_MAP_*): 8,192 entries of 8 words {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, span}, sorted by start,
-# entry 0 empty, unused entries starting at ~0. Pools A and B are adjacent, C lies past a gap and above 4 GiB, and its 2 MiB chunk has a hint naming it (the only pool there; the gap after it is in
+# The pool table as the host writes it (nvn_mtl.m gmem_map, dmsh_abi.h DMSH_GMEM_MAP_*): GMEM_MAP_ENTRIES entries of 8 words {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, span}, sorted by start,
+# entry 0 empty, unused entries starting at ~0. Pools A and B are adjacent, C lies past a gap and above 4 GiB, and its 4 MiB chunk has a hint naming it (the only pool there; the gap after it is in
 # the chunk too, so the hint's entry does not hold that address)
-RUNNER = '''#import <Metal/Metal.h>
+MAP_DEFINES = (
+    f'#define MAP_LOG2 {dmsh_abi.GMEM_MAP_LOG2}\n'
+    f'#define MAP_ENTRIES {dmsh_abi.GMEM_MAP_ENTRIES}\n'
+    f'#define HINT_SHIFT {dmsh_abi.GMEM_HINT_SHIFT}\n'
+)
+RUNNER = MAP_DEFINES + '''#import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
 enum { POOLS = 4, WORDS = 1024, LANES = 64, STEPS = 26 };
@@ -46,14 +52,14 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
     id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, 8192 * 32); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 options:MTLResourceStorageModeShared];
+    uint32_t *t = map.contents; memset(t, 0, MAP_ENTRIES * 32); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
         uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;
         if ((s >> 32) == ((end - 1) >> 32)) t[(p + 1) * 8 + 7] = WORDS * 4;
     }
-    uint32_t chunk = (uint32_t)(GUEST[2] >> 32) << 11 | (uint32_t)GUEST[2] >> 21; t[(chunk & 8191) * 8 + 6] = 3 | chunk << 13;   // C's chunk: entry 3 (starts at +0x40000 inside chunk, leaving unmapped gaps both before and after)
+    uint32_t chunk = (uint32_t)(GUEST[2] >> 32) << (32 - HINT_SHIFT) | (uint32_t)GUEST[2] >> HINT_SHIFT; t[(chunk & (MAP_ENTRIES - 1)) * 8 + 6] = 3 | chunk << MAP_LOG2;   // C's chunk: entry 3 (starts at +0x40000 inside chunk, leaving unmapped gaps both before and after)
     // D straddles a 4 GiB boundary, so its repeated loads must use the full range. Also exercise A<->B ping-pong (Slot B hits),
     // eviction by C, unmapped gaps both before (0x200000000, 0x20003fffc) and after (0x200041000) C in its hinted 2 MiB chunk, and same low word as A in a different window.
     static const int64_t SEQ[STEPS][2] = {{0, 0}, {0, 4}, {0, 8}, {1, 0}, {1, 4}, {0, 12}, {1, 8}, {0, 16}, {1, 12}, {-1, 0x10002000}, {2, 0}, {2, 4}, {-1, 0x200000000}, {-1, 0x20003fffc}, {-1, 0x200041000}, {2, 8}, {0, 20}, {2, 12}, {1, 16}, {-1, 0}, {-1, 0xfff}, {0, 24}, {0, 28}, {-1, 0x110000000}, {3, 0}, {3, 0x800}};
@@ -101,7 +107,7 @@ class RawLast(Translated):
         find_sig = re.search(r'(?m)^int dmsh_raw_find\(([^)]+)\)', msl)
         self.assertTrue(find_sig and 'thread uint&' not in find_sig.group(1), msl[:1500])
         find = msl[msl.index('dmsh_raw_find('):msl.index(name + '(')]
-        self.assertIn('>> uint(21)', find)
+        self.assertIn(f'>> uint({dmsh_abi.GMEM_HINT_SHIFT})', find)
         # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written.
         # Slot B (cw[0..4]) is allocated before Slot A (cw[5..9]) so LLVM SROA emits Slot B PHIs first,
         # avoiding a write-before-read parallel-copy hazard on Apple's G13/G14 backend (#3524).
@@ -167,15 +173,15 @@ class RawLast(Translated):
                   '    int lo5 = int(addr[id * 6 + 5].x), hi5 = int(addr[id * 6 + 5].y);\n'
                   f'    out[id * 6 + 5] = {ma.group(1)}(lo5, hi5, 0, 99, map, log, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11);\n'
                   '}\n')
-        rw_runner = '''#import <Metal/Metal.h>
+        rw_runner = MAP_DEFINES + '''#import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
     id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[3], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, 8192 * 32); memset(log.contents, 0, 1024); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLBuffer> pool[3], map = [d newBufferWithLength:MAP_ENTRIES * 32 options:MTLResourceStorageModeShared], log = [d newBufferWithLength:(MAP_ENTRIES / 32) * 4 options:MTLResourceStorageModeShared];
+    uint32_t *t = map.contents; memset(t, 0, MAP_ENTRIES * 32); memset(log.contents, 0, (MAP_ENTRIES / 32) * 4); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     // Entry 1: pool A (span != 0). Entry 2: pool B (span != 0). Entry 3: 4 GiB-straddling pool C (span == 0).
     uint64_t guest[3] = {0x10000000ull, 0x10002000ull, 0x3fffff800ull};
     for (int p = 0; p < 3; p++) {
@@ -317,7 +323,7 @@ class RawVectorPair(Translated):
 # Unpredicated LDG.E [R5.64 + URZ + imm]: PT (bits 64..67 = 0) so loads live in one basic block, UR = URZ (63 in bits 32..37) so all share R5.64 directly.
 LDG_PT = (LDG[0] & ~0xf, (LDG[1] & ~(0x3f << 32)) | 63 << 32)
 LDG128_PT = (LDG128[0] & ~0xf, (LDG128[1] & ~(0x3f << 32)) | 63 << 32)
-COALESCE_RUNNER = '''#import <Metal/Metal.h>
+COALESCE_RUNNER = MAP_DEFINES + '''#import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
 enum { POOLS = 4, WORDS = 1024, CASES = 8, OFFS = 4 };
@@ -329,8 +335,8 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
     id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:8192 * 32 options:MTLResourceStorageModeShared];
-    uint32_t *t = map.contents; memset(t, 0, 8192 * 32); for (int k = 1; k < 8192; k++) memset(t + k * 8, 0xff, 8);
+    id<MTLBuffer> pool[POOLS], map = [d newBufferWithLength:MAP_ENTRIES * 32 options:MTLResourceStorageModeShared];
+    uint32_t *t = map.contents; memset(t, 0, MAP_ENTRIES * 32); for (int k = 1; k < MAP_ENTRIES; k++) memset(t + k * 8, 0xff, 8);
     for (int p = 0; p < POOLS; p++) {
         pool[p] = [d newBufferWithLength:WORDS * 4 options:MTLResourceStorageModeShared]; uint32_t *w = pool[p].contents; for (int i = 0; i < WORDS; i++) w[i] = value(p, i * 4);
         uint64_t s = GUEST[p], end = s + WORDS * 4, delta = pool[p].gpuAddress - s, *ent = (uint64_t *)(t + (p + 1) * 8); ent[0] = s; ent[1] = end; ent[2] = delta;

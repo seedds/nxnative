@@ -20,7 +20,9 @@ class Translated(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ampere_mem_') as d:
             work = Path(d); (work / 'k.bin').write_bytes(code)
             # c0 layout (QueryAmpereComputeC0Layout): no uniform or storage buffers, 3 texture handles from 0x10, image handles from 0x28 (word 12 = image slot 1), 0x40 bytes
-            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0]), **extra)]
+            stage = extra.pop('stage', 'cs')
+            nvn2_cs = extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0] if stage == 'cs' else None)
+            job = [dict(key='k', stage=stage, arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, debug=True, **({'local': [32, 1, 1], 'nvn2_cs': nvn2_cs} if nvn2_cs is not None else {}), **extra)]
             (work / 'jobs.json').write_text(json.dumps(job))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -440,9 +442,21 @@ class Sured(Translated):
         self.assertIn('atomic_fetch_add', msl)
         self.assertIn('texture2d', msl)
 
+    def test_memory_order_and_eviction_priority(self):
+        # Pokémon Scarlet's Switch 2 program (3f474981ab7d7c14 +0x420): SURED.D.2D.MAX.U32.STRONG.SYS (77..80 = 0xa, op 2).
+        msl = self.translate(inst(0x004fe20001114000, 0x60804a000600759f) + inst(*EXIT))
+        self.assertIn('atomic_fetch_max', msl)
+        self.assertIn('texture2d', msl)
+        # Other SM80+ memory orders (.WEAK = 0x0, .STRONG.CTA = 0x5) and L2 eviction priorities (84..86 = 3, LastUse) also translate.
+        for hi in (0x000fe20000100000, 0x000fe2000010a000, 0x000fe2000030e000):
+            msl = self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('atomic_fetch_add', msl)
+
     def test_another_form_is_refused(self):
-        with self.assertRaises(AssertionError) as e: self.translate(inst(0x000fe200001ee000, self.FORM[1]) + inst(*EXIT))
-        self.assertIn('SURED form', str(e.exception))
+        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), and invalid op bit 90 (op >= 8) stay refused.
+        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000):
+            with self.assertRaises(AssertionError) as e: self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('SURED form', str(e.exception))
 
 
 class StageMemory(Translated):
@@ -855,6 +869,35 @@ class Sured64(Translated):
 
     def test_add_is_refused(self):
         self.assertIn('Metal 64-bit image atomics', self.refused(b''.join((mov(0, 5), mov(1, 2), inst(*SURED_ADD_U64), inst(*EXIT)))))
+
+
+class Al2p(Translated):
+    AL2P = (0x000e300000000000, 0x0000bc0007107920)   # AL2P R16, R7, 0xbc as Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders encode it (44,958 of them failed on it)
+    MOV_R7_C4 = (0x000fe20000000f00, 0x0100000000077a02)   # MOV R7, c4[0]
+    USE_R16 = (SUATOM[0] | 1 << 52, 0x00000c10030c7593)    # wait for AL2P's barrier 0, then atomically add R16 to the image so DCE keeps it
+
+    def test_adds_immediate_to_register(self):   # was "Ampere instruction 920 ... is not implemented"
+        msl = self.translate(inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'\+\s*188u?\b')
+
+    def test_rz_reads_as_zero(self):
+        al2p_rz = (self.AL2P[0], (self.AL2P[1] & ~(0xff << 24)) | 0xff << 24)
+        msl = self.translate(inst(*al2p_rz) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'atomic_fetch_add[^\n]*\b188u?\b')
+
+    def test_feeds_physical_attribute_load_in_vertex_shader(self):
+        # Vertex shader: R7 = c4[0]; AL2P R16, R7, 0xbc; ALD.PHYS R4, a[R16]; AST a[0x70], R4; EXIT
+        sph = bytearray(0x80)
+        struct.pack_into('<I', sph, 0, 1 | 4 << 5 | 1 << 10)   # sph type 1, version 4, vertex stage (1)
+        sph[0x35] = 0xf0   # position output
+        ald_phys = (0x001fe20000002000, 0x000000ff10047321)    # ALD.PHYS R4, a[R16], wait barrier 0, bit 77 (phys)
+        ast_pos = (0x000fe200000000ff, 0x00007004ff007322)     # AST a[0x70], R4
+        code = bytes(sph) + inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*ald_phys) + inst(*ast_pos) + inst(*EXIT)
+        msl = self.translate(code, stage='vs', nvn2_cs=None)
+        self.assertIn('[[attribute(0)]]', msl)
+        self.assertRegex(msl, r'\+\s*188\b')
+        self.assertRegex(msl, r'-\s*128\b')
+        self.assertRegex(msl, r'_\d+\[int\(_\d+\)\]\[_\d+\]')
 
 
 class WideAtomics(unittest.TestCase):

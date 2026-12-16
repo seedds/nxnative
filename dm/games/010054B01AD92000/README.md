@@ -4,7 +4,7 @@ Update 1.05 (v262144) over the base game, SDK 16.2.4: the Korean / Chinese relea
 
 ## What it needs
 
-The western profile's keys as they are: `alloc_big_align on`, `mem_used 0x5c00000` and the 4 GB layout (`mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`), with this release's title ID and build row ([`game.tsv`](game.tsv)). The western note's [What it needs](../010069401ADB8000/README.md#what-it-needs) says why. The `sdk_patches.py` node area cut for `sdk` build `12f16103…` applies to it as to the western release.
+The western profile's keys as they are: `mem_used 0x5c00000` and the 4 GB layout (`mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`), with this release's title ID and build row ([`game.tsv`](game.tsv)). The western note's [What it needs](../010069401ADB8000/README.md#what-it-needs) says why. The `sdk_patches.py` node area cut for `sdk` build `12f16103…` applies to it as to the western release.
 
 No `patches.py`, no `pad_layout` (the iPhone pad starts in the 2D layout).
 

@@ -338,6 +338,46 @@ int main(void) { @autoreleasepool {
     EXPECT("indexed prebuild walk: zero MTL4Archive instantiations", asks0, atomic_load(&g_arch_asks));
     EXPECT("indexed prebuild walk: marks live archive file used", 1, ix_use->hits >= 1);
 
+    // Done-stamp path (prebuilt.tsv matches) and DM_PSO_PREBUILD=0 (#4075):
+    // With a current prebuilt.tsv, both paths run plain-only sweep (g_sweep_pairs = 2), retiring unused plain files while keeping p*.mtl4a and prebuilt.tsv.
+    // With DM_PSO_PREBUILD=0 and a stale/missing prebuilt.tsv, prepare_prebuild runs full sweep (g_sweep_pairs = 3), retiring unused p*.mtl4a and unlinking the stale stamp.
+    {
+        NSString *stamp6 = [arch6 stringByAppendingPathComponent:@"prebuilt.tsv"];
+        NSString *plain1 = [arch6 stringByAppendingPathComponent:@"99991-1.mtl4a"];
+        NSString *plain2 = [arch6 stringByAppendingPathComponent:@"99993-1.mtl4a"];
+        NSString *pf_file = [arch6 stringByAppendingPathComponent:@"p99992.mtl4a"];
+        put(plain1, @"x"); put(plain2, @"x"); put(pf_file, @"x");
+        ArchUse *u1 = [ArchUse new]; u1->path = plain1; u1->pf = 0;
+        ArchUse *u2 = [ArchUse new]; u2->path = pf_file; u2->pf = 1;
+        g_arch_use = @[u1, u2];
+        atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 0);
+        EXPECT("done-stamp sweep: pso_prebuild skips walk", -1, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+        EXPECT("done-stamp sweep: sets plain-only mode", 2, atomic_load(&g_sweep_pairs));
+        EXPECT("done-stamp sweep: retired unused plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:plain1]);
+        EXPECT("done-stamp sweep: preserved p*.mtl4a", 1, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("done-stamp sweep: preserved current prebuilt.tsv", 1, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        ArchUse *u3 = [ArchUse new]; u3->path = plain2; u3->pf = 0;
+        g_arch_use = @[u3, u2];
+        setenv("DM_PSO_PREBUILD", "0", 1);
+        atomic_store(&g_sweep_pairs, 0);
+        prepare_prebuild();
+        EXPECT("prebuild=0 current stamp: sets plain-only mode", 2, atomic_load(&g_sweep_pairs));
+        EXPECT("prebuild=0 current stamp: retired unused plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:plain2]);
+        EXPECT("prebuild=0 current stamp: preserved p*.mtl4a", 1, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("prebuild=0 current stamp: preserved current prebuilt.tsv", 1, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        put(stamp6, @"chain\toldchain\ndepth\tnear=-w\npairs\t0\t0000000000000000\nlibs\tall\n");
+        atomic_store(&g_sweep_pairs, 0);
+        prepare_prebuild();
+        EXPECT("prebuild=0 stale stamp: sets full sweep mode", 3, atomic_load(&g_sweep_pairs));
+        EXPECT("prebuild=0 stale stamp: retired unused p*.mtl4a", 0, [NSFileManager.defaultManager fileExistsAtPath:pf_file]);
+        EXPECT("prebuild=0 stale stamp: unlinked stale prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:stamp6]);
+
+        unsetenv("DM_PSO_PREBUILD");
+        g_arch_use = nil; atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+    }
+
     // prepare_prebuild still does not hang past g_pre_tail_ms when a compile never returns (#294)
     NSString *arch7 = [root stringByAppendingPathComponent:@"archive7"];
     [NSFileManager.defaultManager createDirectoryAtPath:arch7 withIntermediateDirectories:YES attributes:nil error:nil];

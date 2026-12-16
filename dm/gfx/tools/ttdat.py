@@ -85,10 +85,11 @@ def entries(path):
         f.seek(offset); data = f.read(length)
     if len(data) != length: raise ValueError(f'{path}: truncated CC4 index')
     if struct.unpack_from('>iI', data, files_at - 8) != (kind, count): raise ValueError(f'{path}: CC4 file counts disagree')
-    hashes = {}
+    hashes, ambiguous = {}, set()
     for i in range(count):
         key = hash_record.unpack_from(data, hashes_at + hash_record.size * i)[0]
-        if key in hashes: raise ValueError(f'{path}: duplicate CC4 file hash')
+        # Non-shader entries can share a hash (e.g., 32-bit layout -11 collisions); only an ambiguous shader lookup is an error.
+        if key in hashes: ambiguous.add(key)
         hashes[key] = i
     folders, out = {0: ''}, []
     for i in range(names):
@@ -106,6 +107,7 @@ def entries(path):
         if not full.lower().endswith('.nnx_shaders'): continue
         key = name_hash(full, kind)
         if key not in hashes: raise ValueError(f'{path}/{full}: no matching CC4 file hash')
+        if key in ambiguous: raise ValueError(f'{path}/{full}: its CC4 file hash is shared by several files')
         encoded, stored, raw = struct.unpack_from('>QII', data, files_at + 16 * hashes[key])
         at = encoded & 0x00ffffffffffffff if kind == -13 else encoded
         raw &= 0x7fffffff

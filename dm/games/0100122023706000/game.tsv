@@ -1,0 +1,36 @@
+# PICROSS S SNK CLASSICS ＆ NEOGEO edition, Switch update 1.0.3.
+# Unity 6000.0.52f1 IL2CPP, FMOD, Nintendo SDK 20.5.14, NVN 55.15.
+
+# ---- Identity ----
+title_id	0100122023706000
+program_id	0100122023706000
+
+# ---- App ----
+name	PICROSS S SNK CLASSICS ＆ NEOGEO edition
+ipa	PicrossSSnkClassicsNeogeoEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=423396dfe9c6bb0e5981b330bebb0ffe	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets15.assets.resS
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	PICROSS S SNK CLASSICS ＆ NEOGEO edition shaders
+
+# ---- Graphics ----
+# Match the game’s near = 0 depth mode for pipeline prebuilds.
+depth_mode	zero

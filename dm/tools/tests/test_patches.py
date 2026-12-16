@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
+import types
 from typing import Any
 import runpy
 import unittest
@@ -87,6 +88,10 @@ class Registry(unittest.TestCase):
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
             for e in m.BINDING: self.assertIsNone(docs_patches.binding_error(e, own=p.name == 'patches.py'), f'{p}')
+
+    def test_patch_classification_invariants(self):
+        import patch_classify
+        self.assertEqual(patch_classify.audit(), [])
 
     def test_unreviewed_goals_stay_in_a_games_own_build_bound_patches(self):
         e = {'what': 'a cut', 'now': 'build', 'goal': 'unreviewed', 'purpose': 'memory', 'why': 'found at bring-up'}
@@ -251,7 +256,7 @@ class Registry(unittest.TestCase):
                              0xf9400611 if valid_plt else 0xd503201f,
                              0x91002210,
                              0xd61f0220)
-            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
+            return types.SimpleNamespace(image=img, text_end=0x1000)
 
         check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
         with self.assertRaises(MatchError):
@@ -264,7 +269,8 @@ class Registry(unittest.TestCase):
         from nso_asm import ADDI, ADRP, B, BL, NOP
         from nso_match import resolve
         m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        rule, = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+        rules = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+        self.assertEqual(len(rules), 2)
 
         def build(
             *,
@@ -349,7 +355,7 @@ class Registry(unittest.TestCase):
         # Matches Region::create wrapper with both orr and movz encodings for w4/w5.
         for w4, w5 in ((0x320003e4, 0x321c03e5), (0x52800024, 0x52800205)):
             img, te, and_pc = build(wrap_w4=w4, wrap_w5=w5)
-            got = resolve(img, te, [rule], lambda _: None, red=False)
+            got = resolve(img, te, rules, lambda _: None, red=False)
             self.assertEqual([c[:3] for c in got], [(and_pc, '63000012', '23008052')])
 
         # Fails closed on every invalid variant.
@@ -363,7 +369,195 @@ class Registry(unittest.TestCase):
             ('clobbered w3', build(clobber_w3_after_and=True)),
             ('branch in wrapper', build(branch_in_wrap=True)),
         ):
-            self.assertEqual(resolve(img, te, [rule], lambda _: None, red=False), [], f'should fail closed for {label}')
+            self.assertEqual(resolve(img, te, rules, lambda _: None, red=False), [], f'should fail closed for {label}')
+
+    def test_monolith_region_lock_s2_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rules = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+
+        def adr(rd, pc, target):
+            imm = target - pc
+            immlo = imm & 3
+            immhi = (imm >> 2) & 0x7ffff
+            return 0x10000000 | (immlo << 29) | (immhi << 5) | rd
+
+        def build(
+            *,
+            include_shd=True,
+            use_adr=False,
+            include_s1_names=False,
+            extra_holder_caller=False,
+            wrap_calls=3,
+            small_wrap=False,
+            wrap_w4_3=0x52800064,        # mov w4, #3
+            wrap_w4_1=0x52800024,        # mov w4, #1
+            wrap_w5=0x52800205,          # mov w5, #0x10
+            include_reg_and=True,
+            same_slot_alloc=True,
+            r_false=9,
+            r_true=10,
+            r_out=None,
+            r_bits=8,
+            r_slot=0,
+            csel_eq=False,
+            flag_clobber=False,
+            clobber_false_before_csel=False,
+            clobber_out_before_orr=False,
+            bad_and_mask=False,
+            bad_str_off=False,
+            use_false_after_csel=False,
+        ):
+            if r_out is None:
+                r_out = r_false
+            img = bytearray(0x4000)
+            text_end = 0x2000
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            ro = 0x2200
+            shd = b'/monolib/shader/cloud/shd_cloud.wishp'
+            shd_va = ro
+            if include_shd:
+                img[ro:ro + len(shd) + 1] = shd + b'\0'
+                ro += len(shd) + 1
+            s1_vas = {}
+            if include_s1_names:
+                for s in (b'CloudTop', b'CloudData', b'CloudWork'):
+                    img[ro:ro + len(s) + 1] = s + b'\0'
+                    s1_vas[s] = ro
+                    ro += len(s) + 1
+
+            slot_alloc = 0x0300
+            slot_alloc2 = 0x0320
+            holder = 0x0400
+            cloud = 0x0500
+            extra_caller = 0x0600
+            wrap = 0x0700
+            impl = 0x0900
+            reg = 0x0b00
+
+            holder_words = ([adr(8, holder, shd_va), 0xd65f03c0] if use_adr else
+                            [ADRP(8, holder, shd_va), ADDI(8, 8, shd_va & 0xfff), 0xd65f03c0])
+
+            cloud_words = []
+            def cpc(): return cloud + 4 * len(cloud_words)
+            if include_s1_names:
+                for s in (b'CloudTop', b'CloudData', b'CloudWork')[:wrap_calls]:
+                    va = s1_vas[s]
+                    cloud_words.extend([ADRP(2, cpc(), va), ADDI(2, 2, va & 0xfff), BL(cpc() + 8, wrap)])
+            else:
+                for _ in range(wrap_calls):
+                    cloud_words.append(BL(cpc(), wrap))
+            cloud_words.extend([BL(cpc(), holder), 0xd65f03c0])
+
+            wrap_pad = 0 if small_wrap else 28
+            wrap_words = [
+                0x120002a3,              # and w3, w21, #1
+                wrap_w4_3,
+                wrap_w4_1,
+                wrap_w5,
+                *([NOP] * wrap_pad),
+                BL(wrap + 4 * (4 + wrap_pad), impl),
+                0xd65f03c0,
+            ]
+
+            def flag_block(base, alloc_target, *, mutate=False):
+                ws = [BL(base, alloc_target)]
+                ws.append(0x720002ff)                             # tst w23, #1
+                pc_38 = base + 4 * len(ws)
+                ws.append(0x52800700 | r_false)                   # mov wF, #0x38
+                ws.append(0x52800740 | r_true)                    # mov wT, #0x3a
+                if mutate and flag_clobber:
+                    ws.append(0x7100011f)                         # cmp w8, #0
+                if mutate and clobber_false_before_csel:
+                    ws.append(0x52800000 | r_false)               # mov wF, #0
+                cond = 0 if csel_eq else 1
+                rn, rm = (r_false, r_true) if csel_eq else (r_true, r_false)
+                ws.append(0x1a800000 | (rm << 16) | (cond << 12) | (rn << 5) | r_out)
+                if mutate and clobber_out_before_orr:
+                    ws.append(0x52800000 | r_out)                 # mov wOut, #0
+                ws.append(0xb940c800 | (r_slot << 5) | r_bits)    # ldr wB, [xS, #0xc8]
+                if mutate and bad_and_mask:
+                    ws.append(0x12000000 | (r_bits << 5) | r_bits)
+                else:
+                    ws.append(0x121e7800 | (r_bits << 5) | r_bits)  # and wB, wB, #0xfffffffd
+                ws.append(0x2a000000 | (r_out << 16) | (r_bits << 5) | r_bits)  # orr wB, wB, wOut
+                str_op = 0xb900cc00 if (mutate and bad_str_off) else 0xb900c800
+                ws.append(str_op | (r_slot << 5) | r_bits)        # str wB, [xS, #0xc8]
+                if r_out != r_false:
+                    if mutate and use_false_after_csel:
+                        ws.append(0x2a0003e0 | (r_false << 16))   # mov w0, wF (reads wF!)
+                    ws.append(0x52800000 | r_false)               # mov wF, #0 (kills wF)
+                ws.append(0xd65f03c0)
+                return ws, pc_38
+
+            impl_prefix = [0x120002e3 if include_reg_and else NOP, BL(impl + 4, reg)]
+            impl_tail, impl_pc = flag_block(impl + 8, slot_alloc, mutate=True)
+            impl_words = impl_prefix + impl_tail
+            reg_words, reg_pc = flag_block(reg, slot_alloc if same_slot_alloc else slot_alloc2, mutate=False)
+
+            funcs = {
+                slot_alloc: [NOP, 0xd65f03c0],
+                slot_alloc2: [NOP, 0xd65f03c0],
+                holder: holder_words,
+                cloud: cloud_words,
+                wrap: wrap_words,
+                impl: impl_words,
+                reg: reg_words,
+            }
+            if extra_holder_caller:
+                funcs[extra_caller] = [BL(extra_caller, holder), 0xd65f03c0]
+
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(funcs) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(funcs))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, ws) in enumerate(sorted(funcs.items())):
+                struct.pack_into('<' + 'I' * len(ws), img, s, *ws)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(ws))
+            return img, text_end, impl_pc, reg_pc
+
+        # Standard Switch 2 stripped layout and alternate registers / adr / csel eq / non-stripped names all match impl 2 only.
+        for label, built, rd in (
+            ('default stripped S2', build(), 9),
+            ('alt regs + adr + csel eq + S1 names kept', build(
+                use_adr=True, include_s1_names=True, r_false=11, r_true=12, r_out=13, r_bits=14, r_slot=19,
+                csel_eq=True, wrap_w4_3=0x320007e4, wrap_w4_1=0x320003e4, wrap_w5=0x321c03e5,
+            ), 11),
+        ):
+            with self.subTest(case=label):
+                img, te, impl_pc, reg_pc = built
+                old_hex = struct.pack('<I', 0x52800700 | rd).hex()
+                new_hex = struct.pack('<I', 0x52800740 | rd).hex()
+                got = resolve(img, te, rules, lambda _: None, red=False)
+                self.assertEqual([c[:3] for c in got], [(impl_pc, old_hex, new_hex), (reg_pc, old_hex, new_hex)])
+
+        # Fails closed on every broken invariant.
+        for label, built in (
+            ('missing shd_cloud.wishp', build(include_shd=False)),
+            ('two CloudShaderHolder callers', build(extra_holder_caller=True)),
+            ('only two Region::create calls', build(wrap_calls=2)),
+            ('Switch 1 wrapper size', build(small_wrap=True)),
+            ('missing w4=#3', build(wrap_w4_3=NOP)),
+            ('missing w4=#1', build(wrap_w4_1=NOP)),
+            ('missing w5=#0x10', build(wrap_w5=NOP)),
+            ('missing and w3 delegation', build(include_reg_and=False)),
+            ('mismatched slot allocators', build(same_slot_alloc=False)),
+            ('flag clobber before csel', build(flag_clobber=True)),
+            ('w_false clobber before csel', build(clobber_false_before_csel=True)),
+            ('w_out clobber before orr', build(clobber_out_before_orr=True)),
+            ('wrong and mask', build(bad_and_mask=True)),
+            ('wrong store offset', build(bad_str_off=True)),
+            ('live r_false read after csel', build(r_out=13, use_false_after_csel=True)),
+        ):
+            with self.subTest(bad=label):
+                img, te, _, _ = built
+                self.assertEqual(resolve(img, te, rules, lambda _: None, red=False), [], f'should fail closed for {label}')
 
     def test_sora_allocator_multiplier_finder(self):
         # sora_allocator_reservation anchors on the sole AllocateAddressRegion caller, survives register
@@ -505,7 +699,7 @@ class Registry(unittest.TestCase):
                         for off, why in got: self.assertTrue(0 <= off < rule['others'][label]['size'], f'{p}: {label} site {off:#x} outside its function')
                     if rule.get('others'):   # none found: the stub leaves those parts out
                         rest = []
-                        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
+                        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=lambda w: None, site=lambda off, orig: None, put=lambda off, words, why, rest=rest: rest.append(off),
                                                                  state=0x9000000, render_scale=0, step_max=0, base=0x100000, others={label: None for label in rule['others']}, capabilities=set(), fps_ready=False)
                         rule['stub'](ctx)
                         self.assertTrue(all(0x100000 <= off < 0x100000 + rule['size'] for off in rest), f'{p}: {rule["name"]} writes outside its function without its others')
@@ -515,10 +709,11 @@ class Registry(unittest.TestCase):
         # its stub caps the step it gives the game at 2 (mov w8,#2; csel ls), the game's own intervals, and says so (ctx.step_max), or the host holds frames 3 vsyncs while the game
         # steps 2 (slow motion) and loses the debt it pays back with a step of 3
         m = MODS[REPO / 'dm/games/0400C3F00006E000/patches.py']
+        rule = m.MATCH_FRAME_STEP['main'][0]
         words = []
-        ctx = docs_patches.types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
-                                                 render_scale=0, step_max=0, base=0x100000, others={}, found=None, capabilities=set(), address=lambda off: 0)
-        m.MATCH_FRAME_STEP['main'][0]['stub'](ctx)
+        ctx = types.SimpleNamespace(here=lambda: 0x8000000, emit=words.append, site=lambda off, orig: None, put=lambda off, words, why: None, state=0x9000000,
+                                    render_scale=0, step_max=0, base=0x100000, others={}, found=rule['reviewed'][0], capabilities=set(), address=lambda off: 0)
+        rule['stub'](ctx)
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap
         self.assertEqual(ctx.step_max, 2)
 
@@ -549,21 +744,1287 @@ class Registry(unittest.TestCase):
     def test_ocarina_movie_frame_counts_pictures(self):
         # the movie's frame, which its event's timeline (subtitles, voice, logo) follows, gained 1 per frame drawn, half the pictures once the player takes two a frame. Both draws
         # replace ldr w8, [x20, #0x2f8]; add w8, w8, #1 with ldr x8, [x20, #0x10]; ldr w8, [x8, #0xc] (the player's pictures taken), keeping the store after them
+        import struct
+        from nso_asm import BL
+        from nso_match import resolve
         m = MODS[REPO / 'dm/games/0400486024DEC000/patches.py']
         rule, = [r for r in m.MATCH_CUTS['main'] if r['name'] == m.movie_frame]
-        self.assertEqual(len(rule['functions']), 2)
-        for fn in rule['functions']:
-            (delta, old, new, why), = fn['cuts']
+        self.assertTrue(callable(rule.get('locate')))
+        def draw(start):
+            return [0xf9400a80, BL(start + 4, 0x100), 0x360000c0, 0x52800028, 0x3900a688, 0xb942fa88, 0x11000508, 0xb902fa88, 0xd65f03c0]
+        fns = {0x100: [0xd65f03c0], 0x200: draw(0x200), 0x300: draw(0x300)}
+        out = bytearray(0x4000)
+        struct.pack_into('<I', out, 4, 0x20); out[0x20:0x24] = b'MOD0'
+        struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+        out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+        struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
+        struct.pack_into('<II', out, 0x3200, 16, 0); out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+        for i, (s, ws) in enumerate(sorted(fns.items())):
+            struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
+            fde = 0x3240 + i * 24
+            struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
+            struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
+        cuts = resolve(out, 0x2000, [rule], report=lambda _: None)
+        self.assertEqual(len(cuts), 2)
+        for off, old, new, why in cuts:
             self.assertEqual((old, new), ('88fa42b908050011', '880a40f9080d40b9'), why)
-            self.assertLess(delta + 8, fn['size'])
+            self.assertIn(off, (0x214, 0x314))
         self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
 
+    def _make_fde_image(self, fns):
+        import struct
+        out = bytearray(0x4000)
+        struct.pack_into('<I', out, 4, 0x20)
+        out[0x20:0x24] = b'MOD0'
+        struct.pack_into('<ii', out, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+        out[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+        struct.pack_into('<iI', out, 0x3004, 0x3200 - 0x3004, len(fns))
+        struct.pack_into('<II', out, 0x3200, 16, 0)
+        out[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+        for i, (s, ws) in enumerate(sorted(fns.items())):
+            struct.pack_into('<' + 'I' * len(ws), out, s, *ws)
+            fde = 0x3240 + i * 24
+            struct.pack_into('<ii', out, 0x300c + i * 8, s - 0x3000, fde - 0x3000)
+            struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, s - (fde + 8), len(ws) * 4)
+        return out
+
+    def test_cyberpunk_shader_cache_loader_locator(self):
+        # Structural MATCH_STUBS locator for Cyberpunk 2077's shader-cache loader: locates reserve/typed/regular/compute/epilogue
+        # on shifted offsets and reallocated registers, and fails closed on missing, ambiguous, clobbered, or extra-exit code.
+        import types
+        from nso_asm import B, BL, CBNZW, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0400DDB020648000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        make_image = self._make_fde_image
+
+        def bcond(cond, frm, to):
+            return 0x54000000 | ((((to - frm) >> 2) & 0x7ffff) << 5) | cond
+
+        def loader(start, *, ref_reg=23, rb_reg=None, mode_reg=11, res_rt=9,
+                   with_lookup=True, post_res=None, extra_exit=False,
+                   clobber_ref=False, clobber_comp_ref=False, epilogue_reads=()):
+            if rb_reg is None:
+                rb_reg = ref_reg
+            # Layout (all sizes >= 32 words):
+            # 0..5: lookup loop (ldapr; cmp #1; b.lt; casal; nop; nop)
+            # 6..11: reserve (mov w9,#1; swpal w9, w<rt>, [x<ref>]; stlrb wzr,[x22]; post_res; bl helper; nop)
+            # 12..15: body / clobber / extra_exit
+            # 16..18: mode dispatch (cmp w<mode>,#2; b.eq comp; cbnz w<mode>, ret)
+            # 19..21: regular load (nop; nop; b ret)
+            # 22..25: rollback (mov w8,#-1; swpal w8,w8,[x<rb>]; mov w19,wzr; stlrb wzr,[x20])
+            # 26..26+E: epilogue (optional reads of scratch regs; mov w0, w19; retab)
+            # comp..comp+4: compute block (optional ref clobber; blr x8; nop; nop; b ret)
+            ep_extra = [0xaa0003e0 | (r << 16) for r in epilogue_reads]   # mov x0, x<r>
+            ret_i = 26
+            comp_i = ret_i + len(ep_extra) + 2
+            end_i = comp_i + 5
+            ws = [NOP] * end_i
+            if with_lookup:
+                ws[0] = 0xb8bfc18e                   # ldapr w14, [x12]
+                ws[1] = 0x710005df                   # cmp w14, #1
+                ws[2] = bcond(0xb, start + 8, start) # b.lt start
+                ws[3] = 0x88f0fd8f                   # casal w16, w15, [x12]
+            ws[6] = 0x52800029                       # mov w9, #1
+            ws[7] = 0xb8e98000 | (ref_reg << 5) | res_rt  # swpal w9, w<res_rt>, [x<ref_reg>]
+            ws[8] = 0x089ffedf                       # stlrb wzr, [x22]
+            ws[9] = post_res if post_res is not None else NOP
+            ws[10] = BL(start + 40, 0x100)
+            if clobber_ref:
+                ws[12] = 0xd2800000 | ref_reg        # mov x<ref_reg>, #0
+            if extra_exit:
+                ws[13] = B(start + 52, start + 4 * ret_i)
+            ws[16] = 0x7100081f | (mode_reg << 5)    # cmp w<mode>, #2
+            ws[17] = bcond(0x0, start + 68, start + 4 * comp_i)
+            ws[18] = CBNZW(mode_reg, start + 72, start + 4 * ret_i)
+            ws[21] = B(start + 84, start + 4 * ret_i)
+            ws[22] = 0x12800008                      # mov w8, #-1
+            ws[23] = 0xb8e88008 | (rb_reg << 5)      # swpal w8, w8, [x<rb_reg>]
+            ws[24] = 0x2a1f03f3                      # mov w19, wzr
+            ws[25] = 0x089ffe9f                      # stlrb wzr, [x20]
+            for k, ins_w in enumerate(ep_extra):
+                ws[ret_i + k] = ins_w
+            ws[ret_i + len(ep_extra)] = 0x2a1303e0   # mov w0, w19
+            ws[ret_i + len(ep_extra) + 1] = 0xd65f0fff  # retab
+            if clobber_comp_ref:
+                ws[comp_i] = 0xd2800000 | ref_reg
+            ws[comp_i + 1] = 0xd63f0100              # blr x8
+            ws[end_i - 1] = B(start + 4 * (end_i - 1), start + 4 * ret_i)
+            return ws
+
+        # Positive: shifted offset (0x400), reallocated ref_reg=23, mode_reg=11, and w8 read in epilogue -> picks w9.
+        img = make_image({0x100: [0xd65f03c0], 0x400: loader(0x400, epilogue_reads=(8,))})
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        self.assertFalse([line for line in logs if line.startswith('[RED]')], logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x400, {}))
+        self.assertEqual((found['ref_reg'], found['mode_reg'], found['scratch_reg']), (23, 11, 9))
+        self.assertEqual(
+            (found['reserve_off'], found['finish_typed_off'], found['finish_regular_off'],
+             found['return_handle_off'], found['finish_compute_off']),
+            (28, 72, 84, 104, 132),
+        )
+        emitted, sites, puts = [], [], []
+        patch_base = 0x1000
+        ctx = types.SimpleNamespace(
+            base=base, others=others, found=found,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+        )
+        rule['stub'](ctx)
+        self.assertEqual(len(sites), 4)
+        self.assertEqual(emitted[:2], [0x52800029, 0x889ffee9])   # mov w9, #1; stlr w9, [x23]
+        self.assertEqual(emitted[2], B(patch_base + 8, base + 104))
+        self.assertEqual(emitted[3], CBNZW(11, patch_base + 12, patch_base))
+        self.assertEqual(emitted[4], B(patch_base + 16, base + 76))
+        self.assertEqual([p[0] for p in puts], [base + 28, base + 72, base + 84, base + 132])
+        self.assertEqual(puts[0][1], [NOP])
+
+        # Fail-closed negatives: missing, ambiguous, clobbered ref_reg, live swpal output, extra exit, wrong rollback reg, no lookup, no dead scratch.
+        negatives = [
+            ('missing', {0x100: [0xd65f03c0]}),
+            ('ambiguous', {0x100: [0xd65f03c0], 0x400: loader(0x400), 0x800: loader(0x800)}),
+            ('clobber_ref', {0x100: [0xd65f03c0], 0x400: loader(0x400, clobber_ref=True)}),
+            ('clobber_comp_ref', {0x100: [0xd65f03c0], 0x400: loader(0x400, clobber_comp_ref=True)}),
+            ('live_reserve_rt', {0x100: [0xd65f03c0], 0x400: loader(0x400, post_res=0x11000520)}),   # add w0, w9, #1
+            ('extra_exit', {0x100: [0xd65f03c0], 0x400: loader(0x400, extra_exit=True)}),
+            ('mismatch_rollback_reg', {0x100: [0xd65f03c0], 0x400: loader(0x400, rb_reg=24)}),
+            ('no_lookup', {0x100: [0xd65f03c0], 0x400: loader(0x400, with_lookup=False)}),
+            ('no_dead_scratch', {0x100: [0xd65f03c0], 0x400: loader(0x400, epilogue_reads=tuple(range(8, 16)))}),
+        ]
+        for label, fns in negatives:
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800, unity_qs=None, unity_target=None):
+        import types
+        emitted, sites, puts = [], [], []
+        ctx = types.SimpleNamespace(
+            base=base, others=others, found=found, state=slot,
+            render_scale=0, step_max=0, capabilities=set(), unity_qs=unity_qs, unity_target=unity_target,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+            address=lambda off, lo_off=None: slot,
+        )
+        rule['stub'](ctx)
+        for off, orig in sites:
+            want = bytes.fromhex(orig)
+            self.assertEqual(bytes(img[off:off + len(want)]), want)
+        return emitted, sites, puts
+
+    def test_pikmin4_sequence_fade_rate_locator(self):
+        import struct
+        from nso_asm import B, LDRX, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100B7C00933A000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(sites=(0x500,), *, with_player=True, with_time_fields=True):
+            out = self._make_fde_image({})
+            for s in sites:
+                ws = [NOP] * 25
+                if with_player:
+                    ws[0] = 0xf9401e69                               # ldr x9, [x19, #0x38]
+                    ws[1] = 0xb4000049                               # cbz x9, .+8
+                if with_time_fields:
+                    ws[4] = 0x91165128                               # add x8, x9, #0x594
+                    ws[5] = 0xbd447921                               # ldr s1, [x9, #0x478]
+                    ws[6] = 0x9111d128                               # add x8, x9, #0x474
+                ws[18:25] = [
+                    0x1e224c29, 0xb9400115, 0x90000008, 0xf9400908,
+                    0xbd47a901, 0x1e210800, 0x1e380016,
+                ]
+                struct.pack_into(f'<{len(ws)}I', out, s - 0x48, *ws)
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        self.assertFalse([line for line in logs if line.startswith('[RED]')], logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x500, {}))
+        emitted, _, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(emitted[2], LDRX(8, 19, 7))
+        self.assertEqual(emitted[-2], 0x1e210800)
+        self.assertEqual(emitted[-1], B(0x1800 + 4 * (len(emitted) - 1), 0x518))
+        self.assertEqual(puts, [(0x500, [B(0x500, 0x1800)], rule['name'])])
+
+        for label, bad_img in (
+            ('missing_player', make_img(with_player=False)),
+            ('missing_fields', make_img(with_time_fields=False)),
+            ('ambiguous', make_img(sites=(0x400, 0x800))),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def _adrp_add_insns(self, pc, target, reg):
+        page_delta = ((target & ~0xfff) - (pc & ~0xfff)) >> 12
+        w0 = 0x90000000 | ((page_delta & 3) << 29) | (((page_delta >> 2) & 0x7ffff) << 5) | reg
+        w1 = 0x91000000 | ((target & 0xfff) << 10) | (reg << 5) | reg
+        return w0, w1
+
+    def test_tetris_effect_eos_delegate_guard_locator(self):
+        import struct
+        from nso_asm import B, MOVX, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100DE501433A000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(sites=(0x440,), *, reg=22, eos=True, bad_epilogue=False):
+            out = self._make_fde_image({})
+            if eos:
+                s = 'RedpointEOS\0'.encode('utf-16-le')
+                out[0x2100:0x2100 + len(s)] = s
+            for base in sites:
+                ws = [NOP] * 32
+                ws[0], ws[1] = self._adrp_add_insns(base - 0x20, 0x2100, 1)
+                ws[8], ws[9] = 0xf9402d08, 0xd63f0100            # ldr x8, [x8, #0x58]; blr x8
+                ws[10] = 0xaa0003e0 | reg                        # mov x<reg>, x0
+                ws[11], ws[12], ws[13] = 0xaa1f03e0, 0x52800601, 0x2a1f03e2
+                ws[16] = 0xf9400008 | (reg << 5)
+                ws[17] = 0xf940bd08
+                ws[18] = 0xaa0003e0 | (reg << 16)
+                ws[19] = 0xd63f0100
+                ws[24] = 0xa9427bfd                              # ldp x29, x30, [sp, #0x20]
+                ws[25] = 0xb9000008 if bad_epilogue else 0x9100c3ff
+                ws[26] = 0xd65f03c0                              # ret
+                struct.pack_into(f'<{len(ws)}I', out, base - 0x20, *ws)
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['reg'], found['leave_delta']), (0x448, 22, 0x38))
+        emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(emitted, [0xb5000040, B(0x1804, 0x480), MOVX(22, 0), B(0x180c, 0x44c)])
+        self.assertEqual(puts[0][0], 0x448)
+
+        for label, bad_img in (
+            ('missing_string', make_img(eos=False)),
+            ('caller_saved_reg', make_img(reg=9)),
+            ('bad_epilogue', make_img(bad_epilogue=True)),
+            ('ambiguous', make_img(sites=(0x440, 0x840))),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_crossworlds_single_player_rate_locator(self):
+        import struct
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/01006E001823C000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def add_leaf(out, at, k=9, *, with_tbl_ref=True):
+            ws = [0x7100041f, 0x52800020 | k, 0x1a80c400 | (k << 16) | (k << 5), 0xd65f03c0]
+            struct.pack_into('<4I', out, at, *ws)
+            if with_tbl_ref:
+                struct.pack_into('<2I', out, at - 0x40, *self._adrp_add_insns(at - 0x40, 0x2200, 9))
+
+        def add_inline(out, at, k=11, d=12, mode2=14, g_reg=13, *, with_tail=True):
+            a0, a1 = self._adrp_add_insns(at + 12, 0x2400, g_reg)
+            ws = [
+                0x52800040 | mode2, 0x7100041f | (k << 5),
+                0x52800020 | k, 0x1a80c400 | (k << 16) | (k << 5) | d,
+                a0, a1,
+                0x39000400 | (g_reg << 5) | d,
+                0x39000000 | (g_reg << 5) | mode2,
+                (0x39000800 if with_tail else 0xd503201f) | ((g_reg << 5) | mode2 if with_tail else 0),
+            ]
+            struct.pack_into(f'<{len(ws)}I', out, at, *ws)
+
+        # Positive 1: standalone leaf (1.00 layout)
+        leaf_img = self._make_fde_image({})
+        leaf_img[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(leaf_img, 0x500, k=9)
+        matched = locate_stubs(leaf_img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['k'], found['d']), (0x504, 9, 0))
+        emitted, _, puts = self._run_stub_ctx(rule, base, others, found, leaf_img)
+        self.assertEqual(emitted, [])
+        self.assertEqual(puts, [(0x504, [0x52800089, 0x1a9fd520], m.single_player_rate)])
+
+        # Positive 2: inlined selector (1.41 layout) with shifted k/d/mode2/g_reg
+        inl_img = self._make_fde_image({})
+        inl_img[0x2200:0x22a0] = m._timing_table_sig
+        add_inline(inl_img, 0x700, k=11, d=12, mode2=14, g_reg=13)
+        matched = locate_stubs(inl_img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['k'], found['d']), (0x708, 11, 12))
+        _, _, puts = self._run_stub_ctx(rule, base, others, found, inl_img)
+        self.assertEqual(puts, [(0x708, [0x5280008b, 0x1a9fd56c], m.single_player_rate)])
+
+        bad_no_tbl = self._make_fde_image({})
+        add_leaf(bad_no_tbl, 0x500, with_tbl_ref=True)
+        bad_dup_tbl = self._make_fde_image({})
+        bad_dup_tbl[0x2200:0x22a0] = m._timing_table_sig
+        bad_dup_tbl[0x2300:0x23a0] = m._timing_table_sig
+        add_leaf(bad_dup_tbl, 0x500)
+        bad_no_ref = self._make_fde_image({})
+        bad_no_ref[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(bad_no_ref, 0x500, with_tbl_ref=False)
+        bad_tail = self._make_fde_image({})
+        bad_tail[0x2200:0x22a0] = m._timing_table_sig
+        add_inline(bad_tail, 0x700, with_tail=False)
+        bad_both = self._make_fde_image({})
+        bad_both[0x2200:0x22a0] = m._timing_table_sig
+        add_leaf(bad_both, 0x500)
+        add_inline(bad_both, 0x700)
+        for label, bad_img in (
+            ('missing_table', bad_no_tbl),
+            ('dup_table', bad_dup_tbl),
+            ('no_tbl_ref', bad_no_ref),
+            ('missing_tail_strb', bad_tail),
+            ('ambiguous_both', bad_both),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_grime2_order_first_run_loads_locator(self):
+        import struct
+        from nso_asm import ADRP, B, BL, STRX
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/010003402954C000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, in_fde=True, with_splash_read=True, with_accepted=True, extra_anchor=False):
+            s_reg, self_reg, boot_reg, obj_reg, load_reg, splash_off = 9, 19, 21, 23, 10, 0x50
+            preload_off = splash_off + 1
+            fn = [0xd503201f] * 36
+            fn[0] = 0xb9401000 | (self_reg << 5) | s_reg             # ldr w<s_reg>, [x19, #0x10]
+            fn[1] = 0x2a1f03e0
+            fn[2] = 0x7100081f | (s_reg << 5)                        # cmp w<s_reg>, #2
+            fn[3] = 0xf9401400 | (self_reg << 5) | boot_reg          # ldr x<boot_reg>, [x19, #0x28]
+            if with_splash_read:
+                fn[4] = 0x39400000 | (splash_off << 10) | (boot_reg << 5) | s_reg
+            fn[8] = 0x52800080 | s_reg                               # mov w<s_reg>, #4
+            fn[9] = B(0x400 + 36, 0x400 + 30 * 4)                    # b store_return
+            fn[10] = 0x7100141f | (s_reg << 5)                       # cmp w<s_reg>, #5
+            fn[11] = 0x54000041                                      # b.ne .+8
+            fn[14] = 0x39000000 | (preload_off << 10) | (obj_reg << 5) | 20  # strb w20, [x<obj>, #preload_off]
+            fn[16] = 0x90000000 | load_reg                           # adrp x<load_reg>, ...
+            fn[17] = 0xf9400000 | (load_reg << 5)                    # ldr x0, [x<load_reg>, #0]
+            fn[20:25] = [0x2a1f03e1, 0x2a1f03e2, 0x52800c83, 0x2a1f03e4, 0xaa1f03e5]
+            fn[30] = 0xb9001000 | (self_reg << 5) | s_reg            # store_return: str w<s>, [x19, #0x10]
+            fn[31] = 0x52800020                                      # mov w0, #1
+            fn[32] = 0xd65f03c0
+
+            splash = [0xd503201f] * 12
+            if with_accepted:
+                splash[2] = 0xaa1f03e0
+                splash[3] = BL(0x800 + 12, 0x200)                    # get_Accepted at 0x200
+                splash[4] = 0x36000080                               # tbz w0, #0, ...
+                splash[6] = 0x39000000 | (splash_off << 10) | (obj_reg << 5) | 20
+            fns = {0x200: [0xd65f03c0], 0x800: splash}
+            if in_fde:
+                fns[0x400] = fn
+            out = self._make_fde_image(fns)
+            if not in_fde:
+                struct.pack_into(f'<{len(fn)}I', out, 0x400, *fn)
+            if extra_anchor:
+                struct.pack_into('<5I', out, 0xc00, *fn[20:25])
+            return out
+
+        img = make_img()
+        logs = []
+        matched = locate_stubs(img, 0x2000, [rule], logs.append)
+        self.assertEqual(len(matched), 1, logs)
+        _, base, others, found = matched[0]
+        self.assertEqual(base, 0x400)
+        self.assertEqual(
+            (found['load_delta'], found['resume_delta'], found['store_delta'], found['get_accepted']),
+            (0x40, 0x28, 0x78, 0x200),
+        )
+        self.assertEqual((found['state_reg'], found['boot_reg'], found['obj_reg'], found['splash_off']), (9, 21, 23, 0x50))
+        emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img, slot=0x2800)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(emitted[1], BL(0x1804, 0x200))
+        self.assertEqual(emitted[3], 0x394142e9)                       # ldrb w9, [x23, #0x50]
+        self.assertEqual(emitted[5], STRX(31, 19, 3))
+        self.assertEqual(emitted[7], B(0x181c, 0x478))
+        self.assertEqual(emitted[8], ADRP(10, 0x1820, 0x2800))
+        self.assertEqual(puts[0][0], 0x440)
+        self.assertEqual(puts[1][0], 0x428)
+
+        for label, bad_img in (
+            ('outside_fde', make_img(in_fde=False)),
+            ('missing_splash_read', make_img(with_splash_read=False)),
+            ('missing_accepted', make_img(with_accepted=False)),
+            ('ambiguous_anchor', make_img(extra_anchor=True)),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def _make_fde_import_image(self, fns, sym_plts):
+        """Build a minimal 0x6000-byte MOD0+FDE image with PLT import stubs {sym: plt_off}."""
+        import struct
+        from nso_asm import ADRP
+        out = self._make_fde_image(fns)
+        out.extend(bytes(0x2000))  # extend to 0x6000 for dynamic/plt metadata cleanly below 0x4000..0x6000
+        struct.pack_into('<i', out, 0x24, 0x4000 - 0x20)  # MOD0->DT_DYNAMIC at 0x4000
+        strtab, symtab, jmprel, got = 0x4200, 0x4400, 0x4800, 0x5000
+        str_pos = strtab + 1
+        items = list(sym_plts.items())
+        for idx, (sym, plt) in enumerate(items, 1):
+            raw = sym.encode('ascii') + b'\0'
+            out[str_pos:str_pos + len(raw)] = raw
+            struct.pack_into('<I', out, symtab + idx * 24, str_pos - strtab)
+            str_pos += len(raw)
+            slot = got + idx * 8
+            struct.pack_into('<QQq', out, jmprel + (idx - 1) * 24, slot, (idx << 32) | 1026, 0)
+            lo = slot & 0xfff
+            struct.pack_into(
+                '<4I', out, plt,
+                ADRP(16, plt, slot),
+                0xf9400211 | ((lo // 8) << 10),
+                0x91000210 | (lo << 10),
+                0xd61f0220,
+            )
+        dyn = [(5, strtab), (6, symtab), (20, 7), (23, jmprel), (2, len(items) * 24), (0, 0)]
+        for i, (t, v) in enumerate(dyn):
+            struct.pack_into('<qQ', out, 0x4000 + i * 16, t, v)
+        return out
+
+    def test_links_awakening_physx_completion_release_locator(self):
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/01006BB00C6F0000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, get_name=0x500, rel_off=0x510, with_str=True, extra_str=False, wrong_release=False):
+            a0, a1 = self._adrp_add_insns(get_name, 0x2100, 0)
+            rel_ws = [0xaa0003e0 if wrong_release else 0xf9400008, 0xf9400101, 0xd61f0020]
+            out = self._make_fde_image({get_name: [a0, a1, 0xd65f03c0], rel_off: rel_ws})
+            if with_str:
+                s = b'Substep Completion Task\0'
+                out[0x2100:0x2100 + len(s)] = s
+            if extra_str:
+                out[0x2200:0x2218] = b'Substep Completion Task\0'
+            return out
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None)
+        self.assertEqual(cuts, [(0x510, '080040f9', 'c0035fd6', cuts[0][3])])
+        for bad_img in (
+            make_img(with_str=False),
+            make_img(extra_str=True),
+            make_img(wrong_release=True),
+            make_img(rel_off=0x700),
+        ):
+            bad_logs = []
+            self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_paper_mario_ttyd_frame_step_locators(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import locate_stub, resolve
+
+        m = MODS[REPO / 'dm/games/0100ECD018EBE000/patches.py']
+        cut_rule, = m.MATCH_CUTS['main']
+        fs_rule, = m.MATCH_FRAME_STEP['main']
+        self.assertEqual(cut_rule['calls'], fs_rule['calls'])
+
+        def make_img(*, at=0x400, floor_reg=10, dup_caller=False, with_floor=True, with_step=True):
+            plts = {'_ZN2nn2oe25GetProgramTotalActiveTimeEv': 0x1c00, '_ZN2nn2os13ConvertToTickENS_8TimeSpanE': 0x1c20}
+            fn = [NOP] * 24
+            fn[1] = BL(at + 4, 0x1c00)
+            fn[2] = BL(at + 8, 0x1c20)
+            if with_floor:
+                fn[5] = 0x52800040 | floor_reg                  # mov w<reg>, #2
+                fn[7] = 0x7100091f                              # cmp w8, #2
+                fn[8] = 0x1a80c108 | (floor_reg << 16)          # csel w8, w8, w<reg>, gt
+            if with_step:
+                fn[14] = 0x91008260                             # add x0, x19, #0x20
+                fn[15] = 0xbd004660                             # str s0, [x19, #0x44]
+                fn[16] = BL(at + 64, 0x200)
+                fn[17] = 0x91016260                             # add x0, x19, #0x58
+            fns = {0x200: [0xd65f03c0], at: fn}
+            if dup_caller:
+                fns[0x700] = [BL(0x700, 0x1c00), BL(0x704, 0x1c20), 0xd65f03c0]
+            return self._make_fde_import_image(fns, plts)
+
+        img = make_img()
+        cuts = resolve(img, 0x2000, [cut_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(0x414, '4a008052', '2a008052')])
+        fs_res = locate_stub(img, 0x2000, [fs_rule], lambda _: None)
+        assert fs_res is not None
+        _, base, others, found = fs_res
+        self.assertEqual((base, found), (0x400, {'step_delta': 60, 'orig': '604600bd'}))
+        emitted, sites, puts = self._run_stub_ctx(fs_rule, base, others, found, img)
+        self.assertEqual(sites, [(0x43c, '604600bd')])
+        self.assertEqual(emitted[-1], B(0x1800 + 4 * (len(emitted) - 1), 0x440))
+        self.assertEqual(puts[0][0], 0x43c)
+
+        for bad_kw in ({'dup_caller': True}, {'with_floor': False}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [cut_rule], lambda _: None), [])
+        for bad_kw in ({'dup_caller': True}, {'with_step': False}):
+            self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [fs_rule], lambda _: None))
+
+    def test_dark_souls_remastered_limiter_and_step_locators(self):
+        import struct
+        from nso_asm import ADRP, BL, NOP
+        from nso_match import Image, resolve
+
+        m = MODS[REPO / 'dm/games/01004AB00A260000/patches.py']
+        lim_rule, step_rule = m.MATCH_CUTS['main']
+
+        # Ensure synthetic step_fn matches _step_fn_fp using a 0x3c helper stub (identical words via nso_match body).
+        # Build step_fn image first? Actually we check negative invariants + real signature logic by mocking _step_fn_fp or using exact words!
+        # Since _step_fn_fp hashes 15 exact instructions + no branches, reproduce those exact 15 words from DSR:
+        step_fn_words = [
+            0xbd402001, 0x1e203821, 0x1e202028, 0xbd002001, 0x54000065,
+            0xb900201f, 0x3900701f, 0xbd402801, 0x1e203820, 0x1e202008,
+            0xbd002800, 0x54000065, 0xb9402408, 0xb9002808, 0xd65f03c0,
+        ]
+        self.assertEqual(Image(self._make_fde_image({0x300: step_fn_words}), 0x2000).fingerprint(0x300), m._step_fn_fp)
+
+        def make_img(*, wrong_tick=False, extra_lim=False, wrong_const=False, dup_60=False):
+            plts = {'_ZN2nn2os13GetSystemTickEv': 0x1c00}
+            fns = {
+                0x300: step_fn_words,
+                0x360: [BL(0x360, 0x1c00), 0xd65f03c0] if not wrong_tick else [0xd65f03c0],
+                0x500: [NOP, 0x321f0fe1, 0xaa1303e0, BL(0x50c, 0x360), 0xf9401660, 0xd65f03c0],
+                0x600: [ADRP(8, 0x600, 0x2000), 0xbd404108, 0x4ea81d00, BL(0x60c, 0x300), 0xd65f03c0],  # +0x40 in page 0x2000
+            }
+            if extra_lim:
+                fns[0x700] = [0x321f0fe1, 0xaa1303e0, BL(0x708, 0x360), 0xf9401660, 0xd65f03c0]
+            out = self._make_fde_import_image(fns, plts)
+            struct.pack_into('<I', out, 0x2040, 0x3f800000 if wrong_const else 0x3d088889)
+            struct.pack_into('<I', out, 0x2080, 0x3c888889)  # imm12 = 0x20 -> 0xbd408108 = '088140bd'
+            if dup_60:
+                struct.pack_into('<I', out, 0x2084, 0x3c888889)
+            return out
+
+        img = make_img()
+        cuts = resolve(img, 0x2000, [lim_rule, step_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x504, 'e10f1f32', '81078052'),
+            (0x604, '084140bd', '088140bd'),
+        ])
+        for bad_kw in ({'wrong_tick': True}, {'extra_lim': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [lim_rule], lambda _: None), [])
+        for bad_kw in ({'wrong_const': True}, {'dup_60': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [step_rule], lambda _: None), [])
+
+    def test_trails_from_zero_dxvk_predicates_locator(self):
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/01001920156C2000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, count=67, omit=None, split_fail=False):
+            # Build DXVK feature checker at 0x200..0x200 + (count * 4 + 2) * 4 bytes
+            ws = []
+            fail_idx = count * 4
+            offs = [0x14 + 4 * i for i in range(count - 1)] + [0x1e0]
+            if omit is not None:
+                offs = [0x200 + i * 4 if x == omit else x for i, x in enumerate(offs)]
+            for idx, b_off in enumerate(offs):
+                base = idx * 4
+                target_idx = fail_idx + 1 if (split_fail and idx == 10) else fail_idx
+                delta_words = target_idx - (base + 3)
+                a_off = 0x75c + 4 * idx
+                ws.extend([
+                    0xb9400008 | ((a_off // 4) << 10),
+                    0x35000068,
+                    0xb9400028 | ((b_off // 4) << 10),
+                    0x35000008 | ((delta_words & 0x7ffff) << 5),
+                ])
+            ws.extend([0x52800000, 0xd65f03c0])  # fail: mov w0, #0; ret
+            return self._make_fde_image({0x200: ws})
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(cuts), 9)
+        self.assertTrue(all(c[2] == '1f2003d5' for c in cuts))
+        for bad_img in (make_img(count=40), make_img(omit=0x24), make_img(split_fail=True)):
+            self.assertEqual(resolve(bad_img, 0x2000, [rule], lambda _: None), [])
+
+    def test_xc3_malloc_region_and_arena_locator(self):
+        from nso_asm import B, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/010074F013262000/patches.py']
+        rule, = [r for r in m.MATCH_CUTS['main'] if r.get('alias_only')]
+
+        def make_img(*, wrong_region=False, extra_arena=False, missing_cap=False):
+            reg = [0xd2c001c0 if wrong_region else 0xd2c001e0, 0x52800021, 0x2a1f03e2, B(0x20c, 0x100)]
+            arena = [NOP] * 16
+            arena[2] = 0xb24083e9
+            arena[3] = 0xf2a00049
+            arena[8] = 0xb25f7be9
+            arena[9] = 0xf2bfffc9
+            arena[10] = NOP if missing_cap else 0xf2c00028
+            fns = {0x100: [0xd65f03c0], 0x200: reg, 0x400: arena}
+            if extra_arena:
+                fns[0x600] = list(arena)
+            return self._make_fde_image(fns)
+
+        alias = set()
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None, alias_only=alias)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x200, 'e001c0d2', '2000c0d2'),
+            (0x408, 'e98340b2', 'e9ff9fd2'),
+            (0x40c, '4900a0f2', '4900a4f2'),
+            (0x420, 'e97b5fb2', 'e98361b2'),
+            (0x424, 'c9ffbff2', 'c9ffbbf2'),
+            (0x428, '2800c0f2', '4800a4f2'),
+        ])
+        self.assertEqual(alias, {0x200, 0x408, 0x40c, 0x420, 0x424, 0x428})
+        for bad_kw in ({'wrong_region': True}, {'extra_arena': True}, {'missing_cap': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None), [])
+
+    def test_batman_arkham_knight_gmalloc_and_task_ring_locators(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100ACD0163D0000/patches.py']
+        gm_rule, ring_rule = m.MATCH_CUTS['main']
+        plts = {
+            '__cxa_guard_acquire': 0x1c00,
+            '__cxa_guard_release': 0x1c20,
+            '_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE': 0x1c40,
+        }
+
+        def make_img(*, guard_mismatch=False, far_push=False, with_37gb=True):
+            a0, a1 = self._adrp_add_insns(0x400, 0x2200, 0)
+            r0, r1 = self._adrp_add_insns(0x440, 0x2220 if guard_mismatch else 0x2200, 0)
+            s0, _ = self._adrp_add_insns(0x414, 0x2400, 8)
+            gm = [NOP] * 20
+            gm[0], gm[1], gm[2] = a0, a1, BL(0x408, 0x1c00)
+            gm[3], gm[4], gm[5] = NOP, 0x34000040, s0
+            gm[10], gm[11] = (0xd2a80001, 0xf2c00121) if with_37gb else (NOP, NOP)
+            gm[16], gm[17], gm[18] = r0, r1, BL(0x448, 0x1c20)
+
+            pop_fn = [
+                BL(0x800, 0x1c40), 0xf9400268, 0x52800035,
+                0xb9401e69, 0x92403d29, 0xf8697908, 0xd65f03c0,
+            ]
+            push_at = 0x1900 if far_push else 0xa00
+            push_fn = [
+                BL(push_at, 0x1c40), 0x92403d4a, 0xf82a7928,
+                0xb9401a68, 0x11000508, 0xd65f03c0,
+            ]
+            return self._make_fde_import_image({0x400: gm, 0x800: pop_fn, push_at: push_fn}, plts)
+
+        img = make_img()
+        gm_cuts = resolve(img, 0x2000, [gm_rule], lambda _: None)
+        self.assertEqual(len(gm_cuts), 1)
+        self.assertEqual(gm_cuts[0][:3], (0x414, gm_cuts[0][1], (B(0x414, 0x440) & 0xffffffff).to_bytes(4, 'little').hex()))
+        ring_cuts = resolve(img, 0x2000, [ring_rule], lambda _: None)
+        self.assertEqual(len(ring_cuts), 7)
+        self.assertEqual([c[0] for c in ring_cuts], [0xa04, 0xa08, 0xa0c, 0xa10, 0x804, 0x80c, 0x810])
+        for bad_kw in ({'guard_mismatch': True}, {'with_37gb': False}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [gm_rule], lambda _: None), [])
+        self.assertEqual(resolve(make_img(far_push=True), 0x2000, [ring_rule], lambda _: None), [])
+
+    def test_nfs_hot_pursuit_spin_limiter_locator(self):
+        from nso_asm import BL, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/010029B0118E8000/patches.py']
+        rule, = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rule.get('locate')))
+        plts = {'_ZN2nn2os13GetSystemTickEv': 0x1c00}
+
+        def make_img(*, forward_branch=False, bad_loop=False, duplicate=False):
+            benign = [BL(0x200, 0x1c00), NOP, 0xd65f03c0]
+            def spin(start):
+                bgt = 0x5400002c if forward_branch else 0x54ffff2c
+                w1 = NOP if bad_loop else 0xa940a668
+                return [BL(start, 0x1c00), w1, 0xf940126a, 0x8b000129, 0xcb080128, 0x8b0a0108, 0xeb0802ff, bgt, 0xd65f03c0]
+            fns = {0x200: benign, 0x600: spin(0x600)}
+            if duplicate:
+                fns[0x800] = spin(0x800)
+            return self._make_fde_import_image(fns, plts)
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(0x61c, '2cffff54', '1f2003d5')])
+        for bad_kw in ({'forward_branch': True}, {'bad_loop': True}, {'duplicate': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None), [])
+
+    def test_fe3h_interval_readers_and_render_wait_locators(self):
+        import struct
+        from nso_asm import ADRP, B, NOP
+        from nso_match import locate_stubs, resolve
+
+        m = MODS[REPO / 'dm/games/010055D009F78000/patches.py']
+        cut_rule, = m.MATCH_CUTS['main']
+        stub_rule, = m.MATCH_STUBS['main']
+        self.assertTrue(cut_rule.get('fps_60'))
+        self.assertTrue(callable(cut_rule.get('locate')))
+        self.assertTrue(callable(stub_rule.get('locate')))
+
+        def make_img(*, dup_int_table=False, missing_flt_reader=False, bad_const=False,
+                     interior_branch=False, missing_forced=False):
+            a0, a1 = self._adrp_add_insns(0x400, 0x2200, 9)
+            b0, b1 = self._adrp_add_insns(0x600, 0x2200, 10)
+            c0, c1 = self._adrp_add_insns(0x620, 0x2200, 10)
+            d0, d1 = self._adrp_add_insns(0x800, 0x2240, 10)
+            wait_ws = [NOP] * 24
+            if interior_branch:
+                wait_ws[0] = B(0xa00, 0xa14)
+            wait_ws[4:9] = [0x1e2e1001, 0x1e201820, ADRP(8, 0xa18, 0x2400), 0xbd400908, 0x1e280800]
+            if not missing_forced:
+                wait_ws[12:17] = [0x2a080128, NOP, 0x7100011f, 0x321f03e8, 0x1a880123]
+            wait_ws[-1] = 0xd65f03c0
+            fns = {
+                0x400: [a0, a1, 0xb8687920, 0xd65f03c0],
+                0x600: [b0, b1, 0xb8697949, NOP, NOP, NOP, NOP, NOP, c0, c1, 0xb8697949, 0xd65f03c0],
+                0x800: [d0 if missing_flt_reader else d0, d1, NOP if missing_flt_reader else 0xbc697941, 0xd65f03c0],
+                0xa00: wait_ws,
+            }
+            if missing_flt_reader:
+                fns[0x800] = [NOP, 0xd65f03c0]
+            out = self._make_fde_image(fns)
+            out[0x2200:0x2218] = m._t_int_sig
+            if dup_int_table:
+                out[0x2220:0x2238] = m._t_int_sig
+            out[0x2240:0x2258] = m._t_flt_sig
+            struct.pack_into('<f', out, 0x2008, 999.0 if bad_const else 1000.0)
+            return out
+
+        fps_offs = set()
+        cuts = resolve(make_img(), 0x2000, [cut_rule], lambda _: None, fps_60=fps_offs)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x408, '207968b8', 'e0030032'),
+            (0x608, '497969b8', 'e9030032'),
+            (0x628, '497969b8', 'e9030032'),
+            (0x808, '417969bc', '01102e1e'),
+        ])
+        self.assertEqual(fps_offs, {0x408, 0x608, 0x628, 0x808})
+        for bad_kw in ({'dup_int_table': True}, {'missing_flt_reader': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [cut_rule], lambda _: None), [])
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, found['wait_delta'], found['forced_delta']), (0xa00, 0x10, 0x30))
+        _, _, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
+        self.assertEqual([p[0] for p in puts], [0xa10, 0xa14, 0xa18, 0xa1c, 0xa30])
+        self.assertEqual(puts[4][1], [0x2a1f03e8])
+        for bad_kw in ({'bad_const': True}, {'interior_branch': True}, {'missing_forced': True}):
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [stub_rule], lambda _: None), [])
+
+    def test_ori_wotw_registry_lock_locator(self):
+        import struct
+        from nso_asm import ADRP, B, BL, CBNZW, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/01008DD013200000/patches.py']
+        rule, = m.MATCH_STUBS['main']
+        self.assertTrue(callable(rule.get('locate')))
+        plts = {
+            '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE': 0x1c00,
+            '_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE': 0x1c20,
+        }
+
+        def pad(ws, n=26):
+            return ws + [NOP] * (n - 1 - len(ws)) + [0xd65f03c0]
+
+        def make_img(*, drop_lock=False, drop_copy=False, dup_bind=False):
+            fns = {
+                0x300: pad([0xb96f8808, CBNZW(8, 0x304, 0x140), 0x52862b17]),
+                0x400: pad([0x2a2003e8, 0x72003d1f, 0x52860b08]),
+                0x500: pad([NOP, NOP, NOP, 0xf9582c0a, NOP, 0x52860b08]),
+                0x600: pad([0xb9400808, 0x3100051f, 0x784046e8]),
+                0x700: pad([0x2a2603e8, 0x72003d1f, 0x39400108]),
+                0x800: pad([0x52862b08, 0x52861609, 0x52861988]),
+                0x900: pad([0xf9583409, 0xf958400a, 0x5280050b]),
+                0xa00: pad([0x72003c76, 0x5ac012c8, 0x321b03e9]),
+                0xb00: [0xf9583808, 0xf958340a, NOP, NOP, NOP, 0xd65f03c0],
+            }
+            if not drop_copy:
+                fns[0xc00] = pad([0x52826008, 0x8b080000, 0x8b080021, 0x52845f08, 0x52846708, 0x52846f08])
+            if dup_bind:
+                fns[0xd00] = list(fns[0xb00])
+            out = self._make_fde_import_image(fns, plts)
+            if not drop_lock:
+                struct.pack_into('<2I', out, 0x100, 0x91002000, B(0x104, 0x1c00))
+            struct.pack_into('<2I', out, 0x110, 0x91002000, B(0x114, 0x1c20))
+            struct.pack_into('<4I', out, 0x140, ADRP(0, 0x140, 0x2200), 0xf9400000, BL(0x148, 0x100), B(0x14c, 0x300))
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, len(found['wrapped'])), (0x300, 10))
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(len(sites), 10)
+        self.assertEqual([p[0] for p in puts], [0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xa00, 0xb00, 0xc00])
+        for bad_kw in ({'drop_lock': True}, {'drop_copy': True}, {'dup_bind': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_acnh_screen_shape_locator(self):
+        import struct
+        from nso_asm import BL, NOP
+        from nso_match import locate_stub
+
+        m = MODS[REPO / 'dm/games/01006F8002326000/patches.py']
+        rule, = m.MATCH_FRAME_STEP['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, dup_spm=False, drop_atanf=False, bad_tanf=False, no_drawself=False):
+            plts = {'tanf': 0x1c00, '__cxa_guard_release': 0x1c40}
+            if not drop_atanf:
+                plts['atanf'] = 0x1c20
+            spm = [0xf9400028, 0xf9400829, 0xf9001009, 0xf9000808, 0xf9401028, 0xf9401829, 0xf9002009, 0xf9001808, 0xd65f03c0]
+            calc = [0x121c0109, 0x2a491069] + [NOP] * 5 + [BL(0x31c, 0x380), 0x39416268, 0xd65f03c0]
+            ui_base = [NOP, NOP, 0x52808708, 0x5280f009, 0x290c2029, 0xd280a008, 0x52a01009, 0xf2c05a08, NOP, 0xf9001028, 0xd65f03c0]
+            ui_set0 = [0x52800048, 0xb9000028, 0xd280f008, 0xf2c08708, 0xf8014028, 0xd65f03c0]
+            ui_w = [0x52808709, 0x5280f008, NOP, 0x29002149, NOP, NOP, BL(0x580 + 24, 0x1c40), 0xd65f03c0]
+            ui_h = [NOP, NOP, NOP, NOP, 0xd2a89409, 0xf2e88689, 0xf902b909, BL(0x600 + 28, 0x1c40), 0xd65f03c0]
+            res_tab = [0x2d400500, 0xb982e548] + [NOP] * 9 + [0x2d400d02, 0xd65f03c0]
+            di_w = [0xd2a89e18, 0x910003e0, 0xf2e890f8, 0xd65f03c0]
+            di_h = [0xd280f008, 0xf2c08708, 0xa91322ca, 0xd65f03c0]
+            fcam = [0xbd42ce80, 0x1e2c1001, 0x1e210808, 0xbd00a2a0] + [NOP] * 7 + [
+                BL(0x900 + 0x2c, 0x1c20 if bad_tanf else 0x1c00)] + [NOP] * 7 + [0xbd42ce80, 0xd65f03c0]
+            gcam = [0x529f46a8, 0x72a791c8, 0xf940fe77, 0x1e270101, 0xbd40f2e0, 0x1e210800, 0x1e290808, 0xd65f03c0]
+            fns = {
+                0x200: spm,
+                0x300: calc,
+                0x380: [0xd65f03c0],
+                0x400: ui_base,
+                0x500: ui_set0,
+                0x580: ui_w,
+                0x600: ui_h,
+                0x680: res_tab,
+                0x700: di_w,
+                0x780: di_h,
+                0x900: fcam,
+                0xa00: gcam,
+            }
+            if dup_spm:
+                fns[0xb00] = list(spm)
+            out = self._make_fde_import_image(fns, plts)
+            if not no_drawself:
+                struct.pack_into('<QQQ', out, 0x2200, 0x300, 0, 0x380)
+            return out
+
+        img = make_img()
+        logs = []
+        res = locate_stub(img, 0x2000, [rule], logs.append)
+        self.assertIsNotNone(res, logs)
+        assert res is not None
+        _, base, others, found = res
+        self.assertEqual(base, 0x200)
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(len(sites), 14)
+        self.assertEqual(len(puts), 14)
+        for bad_kw in ({'dup_spm': True}, {'drop_atanf': True}, {'bad_tanf': True}, {'no_drawself': True}):
+            bad_logs = []
+            self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [rule], bad_logs.append))
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_unity_2018_threaded_stream_buffer_locator(self):
+        import engine_patches
+        from nso_asm import NOP
+        from nso_match import resolve
+
+        rule, = [r for r in engine_patches.MATCH_CUTS['main'] if 'ThreadedStreamBuffer' in r['name']]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_spin=False, drop_tail=False, dup_sleep=False, drop_ws=False):
+            fn1 = [NOP, 0x710f9eff if not drop_spin else NOP, NOP, 0x91046268, 0x889ffd19, 0x91020268, 0xb9400108, 0xd65f03c0]
+            fn2 = [
+                NOP,
+                0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                0x91010269, 0x889ffd28, 0x91036268, 0xb9400108, NOP,
+                0x91010269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400fe8, NOP if drop_tail else 0xb9400108, 0x34000048,
+                0xd65f03c0,
+            ]
+            fn3 = [
+                NOP,
+                0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                0x91020269, 0x889ffd28, 0x91046268, 0xb9400108, NOP,
+                0x91020269, 0x889ffd28, 0x7100069f, 0x54000080, 0xf9400be8, 0xb9400108, 0x34000048,
+                0xd65f03c0,
+            ]
+            fn4 = [NOP, 0x710f9edf, NOP, 0x91036289, 0x889ffd39, 0x91010289, 0xb9400129, 0xd65f03c0]
+            fns = {0x200: fn1, 0x300: fn2, 0x500: fn3}
+            if not drop_ws:
+                fns[0x700] = fn4
+            if dup_sleep:
+                fns[0x800] = list(fn1)
+            return self._make_fde_image(fns)
+
+        cuts = resolve(make_img(), 0x2000, [rule], lambda _: None, red=False)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x218, '080140b9', '08fddf88'),
+            (0x310, '080140b9', '08fddf88'),
+            (0x324, '080140b9', '08fddf88'),
+            (0x340, '080140b9', '08fddf88'),
+            (0x510, '080140b9', '08fddf88'),
+            (0x524, '080140b9', '08fddf88'),
+            (0x540, '080140b9', '08fddf88'),
+            (0x718, '290140b9', '29fddf88'),
+        ])
+        for bad_kw in ({'drop_spin': True}, {'drop_tail': True}, {'dup_sleep': True}, {'drop_ws': True}):
+            self.assertEqual(resolve(make_img(**bad_kw), 0x2000, [rule], lambda _: None, red=False), [])
+
+    def test_bf2_camera_step_locator(self):
+        import struct
+        import engine_patches
+        from nso_asm import ADRP, BL, NOP
+        from nso_match import locate_stubs
+
+        rule = engine_patches.bf2_camera_step
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False):
+            orb, c1, c2, setter = 0x200, 0x300, 0x400, 0x500
+            interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
+            orb_ws = [
+                NOP, 0x528a5c09, 0xbc696900, NOP, NOP, NOP,
+                0x1e200929 if not drop_orbit else NOP, 0xbd40ba60, 0x1e202900, 0xbd00be60, 0x1e212000, 0xd65f03c0,
+            ]
+            set_ws = [
+                ADRP(8, setter, got0), 0xf9400108 | ((got0 & 0xfff) // 8 << 10),
+                ADRP(9, setter + 8, got1), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+            fns = {orb: orb_ws, c1: [BL(c1, orb), 0xd65f03c0], setter: set_ws}
+            if two_callers:
+                fns[c2] = [BL(c2, orb), 0xd65f03c0]
+            out = self._make_fde_image(fns)
+            struct.pack_into('<i', out, 0x24, 0x3500 - 0x20)
+            struct.pack_into('<qQqQqQ', out, 0x3500, 7, 0x3600, 8, 48, 0, 0)
+            struct.pack_into('<QQq', out, 0x3600, got0, 1027, interval_addr + (0x10 if wrong_got else 0))
+            struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(sites, [(0x218, '2909201e')])
+        self.assertEqual(len(puts), 1)
+        for bad_kw in ({'two_callers': True}, {'wrong_got': True}, {'drop_orbit': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_ffcc_cflat_timing_locator(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100CE4010AAC000/patches.py']
+        rule, = [
+            {k: v for k, v in r.items() if k != 'fps_required'}
+            for r in m.MATCH_STUBS['main']
+        ]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_pad=False, drop_late=False, drop_tmg=False, bad_upd_pro=False):
+            upd, pad, late, tmu, tmg = 0x200, 0x400, 0x500, 0x600, 0x700
+            pad_wrap = 0x3f0
+            upd_ws = [NOP if bad_upd_pro else 0xa9be4ff4, NOP, 0xf9402a60, 0xaa1f03e1, BL(upd + 16, pad_wrap), 0xd65f03c0]
+            pad_ws = [NOP] * 8
+            if not drop_pad:
+                pad_ws[1:7] = [0xb900017f, 0x2a080148, 0xb9000128, 0x3940b268, 0x34fffe28, 0xf9001274]
+            pad_ws[7] = 0xd65f03c0
+            late_ws = [0xa9bd57f6, NOP, 0x7100013f, 0x1a88b548, 0x121f7908, 0x4b080128, 0xb900f268, 0x39422268, 0xd65f03c0]
+            if drop_late:
+                late_ws[2] = NOP
+            tmu_ws = [NOP, 0x2958a408, 0x11000508, 0xb900c408, 0x11000528, 0xb900c808, 0xb940d268, 0x7100051f, 0xfd003a61, 0xbd007e62, 0xd65f03c0]
+            tmg_ws = [0xa9bf7bfd, 0x910003fd, NOP if drop_tmg else 0x32000be0, BL(tmg + 12, 0x100), 0xa8c17bfd, 0xd65f03c0]
+            out = self._make_fde_image({0x100: [0xd65f03c0], upd: upd_ws, pad: pad_ws, late: late_ws, tmu: tmu_ws, tmg: tmg_ws})
+            import struct
+            struct.pack_into('<I', out, pad_wrap, B(pad_wrap, pad))
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual(
+            (base, others),
+            (0x200, {'PadController.UpdatePad': 0x400, 'CFlatEngine.LateUpdate': 0x500,
+                     'Unity TimeManager frame update': 0x600, 'Unity GetTimeManager': 0x700}),
+        )
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img, unity_target=0x2a00)
+        self.assertEqual(len(sites), 4)
+        self.assertEqual(len(puts), 3)
+        for bad_kw in ({'drop_pad': True}, {'drop_late': True}, {'drop_tmg': True}, {'bad_upd_pro': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_rs3_script_and_transition_timing_locator(self):
+        from nso_asm import ADRP, BL, LDRX, NOP
+        from nso_match import locate_stubs
+
+        m = MODS[REPO / 'dm/games/0100D0400D27A000/patches.py']
+        rule, = [
+            {k: v for k, v in r.items() if k != 'fps_required'}
+            for r in m.MATCH_STUBS['main']
+        ]
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_swap=False, dup_bf=False, wrong_ss_pro=False, drop_fc_caller=False):
+            clamp = 0x100
+            sd = 0x200
+            step = 0x380
+            act = 0x400
+            ev_fade = 0x480
+            gs_uf = 0x500
+            gs_tr = 0x600
+            gs_fl = 0x680
+            gs_sb = 0x700
+            op = 0x800
+            mv = 0x900
+            bf = 0x980
+            bf_caller = 0xa00
+            ss = 0xb00
+            ss_caller = 0xb80
+            fs = 0xc00
+            fc = 0xc80
+            fs_caller = 0xd00
+
+            sd_ws = [NOP] * 0x40
+            sd_ws[2:6] = [0x71000508, 0x540000ab, 0xb9000268, 0x540000a1]   # sub1 (+0x8, after=+0x28)
+            sd_ws[8:10] = [BL(sd + 32, step), 0x36000000]
+            sd_ws[14:17] = [BL(sd + 56, act), 0x910006b5, 0xf10102bf]
+            sd_ws[20] = 0x91000508                                          # vframe (+0x50)
+            sd_ws[24:26] = [0x528847e8, 0x72a001e8]                         # 999999
+            sd_ws[30] = BL(sd + 120, ev_fade)
+            sd_ws[34:38] = [0x71000508, 0x540000eb, 0xb9000268, 0x540000e1] # sub2 (+0x88, after=+0xb0)
+            sd_ws[0x3f] = 0xd65f03c0
+
+            ef_ws = [NOP, 0x11000921, BL(ev_fade + 8, clamp), 0xd65f03c0]
+            gs_tr_ws = [NOP, 0x11000921, BL(gs_tr + 8, clamp), 0xd65f03c0]
+            gs_fl_ws = [NOP, 0x11000921, BL(gs_fl + 8, clamp), 0xd65f03c0]
+            gs_uf_ws = [
+                NOP, 0x11000921, 0xaa1f03e0, 0xaa1f03e3, BL(gs_uf + 16, clamp),
+                BL(gs_uf + 20, gs_tr), BL(gs_uf + 24, gs_fl), 0xd65f03c0,
+            ]
+            gs_sb_ws = [NOP] * 14
+            gs_sb_ws[2] = ADRP(21, gs_sb + 8, 0x2200)
+            gs_sb_ws[3] = LDRX(21, 21, 0)
+            gs_sb_ws[5] = 0xf94002a8
+            gs_sb_ws[6:10] = [0x11000921, 0xaa1f03e0, 0xaa1f03e3, BL(gs_sb + 36, clamp)]
+            if not drop_swap:
+                gs_sb_ws[11] = 0x32110129
+            gs_sb_ws[13] = 0xd65f03c0
+
+            op_ws = [NOP] * 24
+            op_ws[2:6] = [0x11000528, 0xb9001268, 0x39409268, 0x7101653f]
+            op_ws[8:11] = [0x11000509, 0x7101691f, 0xb9001269]
+            op_ws[14] = BL(op + 56, sd)
+            op_ws[18] = BL(op + 72, mv)
+            op_ws[23] = 0xd65f03c0
+
+            mv_ws = [NOP, 0xb9015a7f, 0x11000508, 0xb9015668, 0xd65f03c0]
+            bf_ws = [NOP, 0x11000901, NOP, BL(bf + 12, clamp), 0xd65f03c0]
+            bf_caller_ws = [NOP] * 16
+            bf_caller_ws[2] = BL(bf_caller + 8, bf)
+            bf_caller_ws[6] = BL(bf_caller + 24, bf)
+            bf_caller_ws[12] = 0x52827254
+            bf_caller_ws[15] = 0xd65f03c0
+
+            ss_ws = [0x1100052b if wrong_ss_pro else 0xf81d0ff5, 0x1100052b, 0xd65f03c0]
+            ss_caller_ws = [NOP, BL(ss_caller + 4, ss), 0xb9419a68, 0xb9419269, 0x11000508, 0x7100293f, 0xd65f03c0]
+            fs_ws = [NOP, 0x11000529, 0x295ba668, 0xf80dc27f, 0x291aa668, 0xf80ec27f, 0xd65f03c0]
+            fc_ws = [0xa9bc5ff8, NOP, 0xd65f03c0]
+            fs_caller_ws = [
+                NOP,
+                0xaa0003e1, 0xaa1303e0, NOP if drop_fc_caller else BL(fs_caller + 12, fc),
+                NOP, BL(fs_caller + 20, fs), 0xd65f03c0,
+            ]
+
+            fns = {
+                clamp: [0xd65f03c0], sd: sd_ws, step: [NOP, 0xd65f03c0], act: [NOP, 0xd65f03c0],
+                ev_fade: ef_ws, gs_uf: gs_uf_ws, gs_tr: gs_tr_ws, gs_fl: gs_fl_ws, gs_sb: gs_sb_ws,
+                op: op_ws, mv: mv_ws, bf: bf_ws, bf_caller: bf_caller_ws,
+                ss: ss_ws, ss_caller: ss_caller_ws, fs: fs_ws, fc: fc_ws, fs_caller: fs_caller_ws,
+            }
+            if dup_bf:
+                fns[0xe00] = [0x52827254, 0xd65f03c0]
+            return self._make_fde_image(fns)
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual(base, 0x200)
+        self.assertEqual(set(others), set(rule['others']))
+        _, sites, _ = self._run_stub_ctx(rule, base, others, found, img, unity_qs=(0x2a00, 0x10, 0x18, 8, 4))
+        self.assertEqual(len(sites), 17)
+        for bad_kw in ({'drop_swap': True}, {'dup_bf': True}, {'wrong_ss_pro': True}, {'drop_fc_caller': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_xcx_de_locators(self):
+        import struct
+        from nso_asm import ADRP, B, BL, NOP
+        from nso_match import locate_stubs, resolve
+
+        m = MODS[REPO / 'dm/games/0100453019AA8000/patches.py']
+        cut_rule, = m.MATCH_CUTS['main']
+        stub_rule, = [
+            {k: v for k, v in r.items() if k != 'fps_required'}
+            for r in m.MATCH_STUBS['main']
+        ]
+        self.assertTrue(callable(cut_rule.get('locate')))
+        self.assertTrue(callable(stub_rule.get('locate')))
+
+        # XCX uses x10 and a +8-byte gap between subtraction cuts in the first arena.
+        reg = [0xd2c001e0, 0x52800021, 0x2a1f03e2, B(0x20c, 0x100)]
+        arena = [NOP] * 16
+        arena[2] = 0xb24083e9
+        arena[3] = 0xf2a00049
+        arena[8] = 0xb25f7bea
+        arena[9] = NOP
+        arena[10] = 0xf2bfffca
+        arena[11] = 0xf2c00028
+        img_cuts = self._make_fde_image({0x100: [0xd65f03c0], 0x200: reg, 0x400: arena})
+        cuts = resolve(img_cuts, 0x2000, [cut_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x200, 'e001c0d2', '2000c0d2'),
+            (0x408, 'e98340b2', 'e9ff9fd2'),
+            (0x40c, '4900a0f2', '4900a4f2'),
+            (0x420, 'ea7b5fb2', 'ea8361b2'),
+            (0x428, 'caffbff2', 'caffbbf2'),
+            (0x42c, '2800c0f2', '4800a4f2'),
+        ])
+
+        def make_stub_img(*, drop_clamp=False, wrong_got=False, dup_orbit=False):
+            cs, es, getter, setter, orb = 0x200, 0x300, 0x400, 0x500, 0x600
+            interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
+            es_ws = [ADRP(8, es, 0x2200), 0x91000108, 0xf9400108, 0xb4000068, 0xbd626d00, 0xd65f03c0, 0x2f00e400, 0xd65f03c0]
+            get_ws = [ADRP(8, getter, interval_addr), 0x91000108 | ((interval_addr & 0xfff) << 10), 0xb9400100, 0xd65f03c0]
+            set_ws = [
+                ADRP(8, setter, got0), ADRP(9, setter + 4, got1),
+                0xf9400108 | ((got0 & 0xfff) // 8 << 10), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+            cs_ws = [NOP] * 18
+            cs_ws[2:5] = [BL(cs + 8, getter), 0x7100001f, 0x52800048]
+            if not drop_clamp:
+                cs_ws[6:12] = [0x52800789, 0x1ac80d28, 0x1e220108, 0xb9000fe8, 0x1e281809, 0xbd0013e9]
+            cs_ws[12] = BL(cs + 48, es)
+            cs_ws[17] = 0xd65f03c0
+            orb_ws = [NOP, NOP, 0xbd40b6a8, 0x5286f7a8, 0x72a6b0c8, 0xd65f03c0]
+            fns = {cs: cs_ws, es: es_ws, getter: get_ws, setter: set_ws, orb: orb_ws}
+            if dup_orbit:
+                fns[0x700] = list(orb_ws)
+            out = self._make_fde_image(fns)
+            # Attach DT_RELA relative entries in out[0x3500..] via MOD0+4.
+            struct.pack_into('<i', out, 0x24, 0x3500 - 0x20)
+            struct.pack_into('<qQqQqQ', out, 0x3500, 7, 0x3600, 8, 48, 0, 0)
+            struct.pack_into('<QQq', out, 0x3600, got0, 1027, interval_addr + (0x10 if wrong_got else 0))
+            struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
+            return out
+
+        img = make_stub_img()
+        matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual((base, others), (0x600, {'interval setter': 0x500, 'elapsed seconds': 0x300, 'clamped task step': 0x200}))
+        _, sites, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
+        self.assertEqual(sites, [(0x608, 'a8b640bd')])
+        self.assertEqual(len(puts), 1)
+        for bad_kw in ({'drop_clamp': True}, {'wrong_got': True}, {'dup_orbit': True}):
+            bad_logs = []
+            self.assertEqual(locate_stubs(make_stub_img(**bad_kw), 0x2000, [stub_rule], bad_logs.append), [])
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_aoc_frame_step_locator(self):
+        from nso_asm import ADRP, NOP
+        from nso_match import locate_stub
+
+        m = MODS[REPO / 'dm/games/01002B00111A2000/patches.py']
+        rule, = m.MATCH_FRAME_STEP['main']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_kids=False, drop_nn=False, drop_sc=False, drop_bw=False):
+            kids, nn, sc, bw = 0x200, 0x400, 0x500, 0x600
+            kids_ws = [NOP] * 30
+            if not drop_kids:
+                kids_ws[2:5] = [0x39437368, 0xb940cb74, 0xb9000fe8]
+            kids_ws[8:11] = [0xb94036e8, 0xb9001a68, 0xbd4046e0]
+            kids_ws[14:22] = [
+                ADRP(19, kids + 56, 0x2200), 0xf9400268, 0xb4000048, NOP,
+                0xb96a9109, 0xb96a9508, 0x910143e0, 0x290b23e9,
+            ]
+            kids_ws[29] = 0xd65f03c0
+
+            nn_ws = [NOP, 0xd28000a9, 0xf2c00049, 0x9104e3e1, 0xa914abe9, 0xb26003e9, 0xa915a7e8, 0xd65f03c0]
+            if drop_nn:
+                nn_ws[2] = NOP
+
+            sc_ws = [NOP] * 20
+            sc_ws[2:5] = [0x39400d2b, 0x1100054a, 0x3730004b]
+            sc_ws[11:14] = [0x39400d2b, 0x5100054a, 0x3730004b]
+            if drop_sc:
+                sc_ws[12] = NOP
+            sc_ws[19] = 0xd65f03c0
+
+            bw_ws = [NOP, 0x53047d29, 0x321e0fea, 0x1ac9094a, 0x1e230140, ADRP(11, bw + 20, 0x2400), 0xb900016a, 0xd65f03c0]
+            if drop_bw:
+                bw_ws[1] = NOP
+
+            return self._make_fde_image({kids: kids_ws, nn: nn_ws, sc: sc_ws, bw: bw_ws})
+
+        img = make_img()
+        res = locate_stub(img, 0x2000, [rule], lambda _: None)
+        self.assertIsNotNone(res)
+        assert res is not None
+        _, base, others, found = res
+        self.assertEqual((base, others), (0x200, {'nnMain': 0x400, 'scene update': 0x500, 'frame-rate block writer': 0x600}))
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(len(sites), 5)
+        self.assertEqual(len(puts), 5)
+        for bad_kw in ({'drop_kids': True}, {'drop_nn': True}, {'drop_sc': True}, {'drop_bw': True}):
+            bad_logs = []
+            self.assertIsNone(locate_stub(make_img(**bad_kw), 0x2000, [rule], bad_logs.append))
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_sdk_wide_rules_change_what_their_names_say(self):
-        # The modern rules replace the node area with 62 MB and the three large-region alignments with 2 MB, keeping the destination register.
-        # The older VammManager rules patch the reservation and alignment together. Check the exact replacements in each function.
+        # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
+        # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.
+        import nso_asm, nso_match
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
-        words = {m.node_area: ({'08fca752', '09fca752', 'e8230b32', 'e9230b32'}, {'087ca052', '097ca052'}),
-                 m.alignment: ({'0808a052', 'e8030a32', '0b40a052', 'eb030732', '0a00a852', 'ea030232'}, {'0804a052', '0b04a052', '0a04a052'})}
+        rules = {r['name']: r for r in m.MATCH_CUTS['sdk']}
         for rule in m.MATCH_CUTS['sdk']:
             with self.subTest(rule=rule['name']):
                 if rule['name'] == m.old_vamm:
@@ -572,10 +2033,229 @@ class Registry(unittest.TestCase):
                         [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
                     )
                     continue
-                old_words, new_words = words[rule['name']]
-                for _, old, new, why in rule['cuts']:
-                    self.assertIn(old, old_words, why); self.assertIn(new, new_words, why)
-                    self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)
+                self.assertTrue(callable(rule.get('locate')))
+
+        NOP = 0xd503201f
+
+        make_sdk_image = self._make_fde_image
+
+        def make_node_fn(start, *, rd0=8, rd1=9, orr=False, stp_limit=False, with_stp12=True, with_limit_store=True):
+            ws = [NOP] * 50
+            c0 = (0x320b23e0 if orr else 0x52a7fc00) | rd0
+            c1 = (0x320b23e0 if orr else 0x52a7fc00) | rd1
+            ws[4] = c0
+            ws[6] = 0x8b000020 | (rd0 << 16) | rd0   # add x<rd0>, x1, x<rd0>
+            if with_stp12:
+                ws[8] = 0xa9000801                    # stp x1, x2, [x0]
+            if with_limit_store:
+                ws[10] = (0xa9028000 | rd0) if stp_limit else (0xf9001400 | rd0)
+            ws[12] = nso_asm.BL(start + 48, 0x100)
+            ws[30] = c1
+            ws[32] = 0xa9020000 | (rd1 << 10)         # stp x0, x<rd1>, [x0, #0x20]
+            ws[49] = 0xd65f03c0
+            return ws
+
+        def make_align_fn(*, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True):
+            ws = [NOP] * 60
+            ws[10] = 0xd35efc00 | (sz_hi << 5) | 10   # lsr x10, x<sz_hi>, #0x1e
+            ws[11] = 0xd359fc00 | (sz_mid << 5) | 9   # lsr x9, x<sz_mid>, #0x19
+            ws[12] = (0x320703e0 if orr else 0x52a04000) | r32m
+            ws[14] = (0x320203e0 if orr else 0x52a80000) | r1g
+            ws[16] = (0x320a03e0 if orr else 0x52a00800) | r4m
+            if with_csel:
+                ws[17] = 0x9a800000 | (r1g << 16) | (r32m << 5) | mid
+                ws[19] = 0x9a800000 | (mid << 16) | (r4m << 5) | out
+            if with_guard:
+                ws[24] = 0xb2402c00 | (out << 5) | 9   # orr x9, x<out>, #0xfff
+                ws[25] = 0xcb0003e0 | (out << 16) | out
+            ws[59] = 0xd65f03c0
+            return ws
+
+        node_rule, align_rule = rules[m.node_area], rules[m.alignment]
+        # The old allocator also matches the structural size-class test. Only
+        # a complete constructor + allocator pair owns its 1 GB instruction.
+        ctor = [0x320203e9, 0x320203ea, 0xd65f03c0]
+        img = make_sdk_image({0x100: ctor, 0x400: make_align_fn(orr=True)})
+        legacy = nso_match.Image(img, 0x2000).patch_recipe([
+            (0x100, 'e9030232', '0980a052', 'limit'),
+            (0x104, 'ea030232', '0a80a052', 'occupied'),
+            (0x438, 'ea030232', '0a40a052', 'alignment'),
+        ], m.old_vamm)
+        with mock.patch.dict(m.MATCH_CUTS, sdk=[legacy, node_rule, align_rule]):
+            def resolve_sdk(data):
+                return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
+            self.assertEqual([(c[0], c[2]) for c in resolve_sdk(img)],
+                             [(0x100, '0980a052'), (0x104, '0a80a052'), (0x438, '0a40a052')])
+            self.assertEqual([c[2] for c in resolve_sdk(make_sdk_image({0x400: make_align_fn(orr=True)}))],
+                             ['0b04a052', '0a04a052', '0804a052'])
+
+        for label, fns, exp_offs, exp_news in [
+            ('node_mov_reallocated_regs', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, rd0=12, rd1=14)},
+             [0x400 + 16, 0x400 + 120], ['0c7ca052', '0e7ca052']),
+            ('node_orr_stp_limit', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, orr=True, stp_limit=True)},
+             [0x400 + 16, 0x400 + 120], ['087ca052', '097ca052']),
+        ]:
+            with self.subTest(pos=label):
+                cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [node_rule], lambda _: None, red=False)
+                self.assertEqual([c[0] for c in cuts], exp_offs)
+                self.assertEqual([c[2] for c in cuts], exp_news)
+
+        for label, fns, exp_news in [
+            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(r32m=15, r1g=14, r4m=13, mid=12, out=11)},
+             ['0f04a052', '0e04a052', '0d04a052']),
+            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True)},
+             ['0b04a052', '0a04a052', '0804a052']),
+        ]:
+            with self.subTest(pos=label):
+                cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [align_rule], lambda _: None, red=False)
+                self.assertEqual([c[2] for c in cuts], exp_news)
+
+        for label, rule, fns in [
+            ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
+            ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),
+            ('node_ambiguous', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400), 0x600: make_node_fn(0x600)}),
+            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(sz_hi=20, sz_mid=19)}),
+            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_csel=False)}),
+            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_guard=False)}),
+            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(), 0x600: make_align_fn()}),
+        ]:
+            with self.subTest(neg=label):
+                self.assertEqual(nso_match.resolve(make_sdk_image(fns), 0x2000, [rule], lambda _: None, red=False), [])
+
+    def test_region_placement_takes_the_lowest_hole(self):
+        # The placement rule's loop, run before and after its cuts by a small interpreter of the instructions it uses, over trees of regions laid out as the SDK's (node +0x0 left,
+        # +0x8 right, +0x10 parent, +0x20 start, +0x28 size; a fixed region at the bottom and an empty one at the end). Before: the highest hole that fits, 4 KB clear on both sides.
+        # After: the lowest hole that fits, regions may touch. Both fail with no hole, the cut search included at the empty top region (its successor climbs to the root, parent 0).
+        import random, struct
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+        from capstone.arm64 import ARM64_OP_REG, ARM64_OP_MEM
+        import nso_match
+        m = MODS[REPO / 'dm/tools/sdk_patches.py']
+        loop = m._place_loop
+        cut = bytearray(loop)
+        for off, old, new, _ in m._place_cuts:
+            self.assertEqual(loop[off:off + 4].hex(), old); cut[off:off + 4] = bytes.fromhex(new)
+        CODE, M64 = 0x10000, (1 << 64) - 1
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
+        def decode(code):   # address → (mnemonic, condition, operands: ('r', name) / ('i', value) / ('m', base name, displacement))
+            prog = {}
+            for i in md.disasm(bytes(code), CODE):
+                ops = []
+                for o in i.operands:
+                    if o.type == ARM64_OP_REG: ops.append(('r', str(i.reg_name(o.reg))))
+                    elif o.type == ARM64_OP_MEM: ops.append(('m', str(i.reg_name(o.mem.base)), o.mem.disp))
+                    else: ops.append(('i', (o.imm & M64) << o.shift.value & M64))
+                prog[i.address] = (i.mnemonic, i.cc, ops, i.op_str)
+            self.assertEqual(len(prog) * 4, len(code))
+            return prog
+        def run(code, mem, header, align, size):
+            prog = decode(code)
+            x = {'x0': header, 'x9': 0, 'x10': align, 'x20': size, 'xzr': 0}
+            nzcv = [0, 0, 0, 0]
+            def sub_flags(a, b):
+                r = (a - b) & M64
+                nzcv[:] = [r >> 63, int(r == 0), int(a >= b), ((a ^ b) & (a ^ r)) >> 63 & 1]
+            def cond(cc):   # capstone 5: EQ 1, NE 2, HS 3, LO 4, HI 9
+                n, z, c, v = nzcv
+                return {1: z, 2: not z, 3: c, 4: not c, 9: c and not z}[cc]
+            def val(o): return x[o[1]] if o[0] == 'r' else o[1]
+            def addr(o): return x[o[1]] + o[2]
+            pc = CODE
+            for _ in range(100000):
+                if pc == CODE + len(code): return None                     # the cbz at +0x70 or fallthrough at +0xa0: no parent left, no hole
+                if pc == CODE + len(code) + 0x14: return x['x13']        # the b at +0x68: the region starts at x13
+                mn, cc, ops, text = prog[pc]; nxt = pc + 4
+                rd = ops[0][1] if ops and ops[0][0] == 'r' else ''
+                if mn == 'nop': pass
+                elif mn == 'mov': x[rd] = val(ops[1])
+                elif mn in ('add', 'sub', 'and', 'orr'):
+                    a, b = val(ops[1]), val(ops[2])
+                    x[rd] = {'add': a + b, 'sub': a - b, 'and': a & b, 'orr': a | b}[mn] & M64
+                elif mn == 'neg': x[rd] = -val(ops[1]) & M64
+                elif mn == 'cmp': sub_flags(x[rd], val(ops[1]))
+                elif mn == 'ccmp':
+                    if cond(cc): sub_flags(x[rd], val(ops[1]))
+                    else: nzcv[:] = [ops[2][1] >> k & 1 for k in (3, 2, 1, 0)]
+                elif mn == 'ldr': x[rd] = mem.get(addr(ops[1]), 0)
+                elif mn == 'ldp': a = addr(ops[2]); x[rd], x[ops[1][1]] = mem.get(a, 0), mem.get(a + 8, 0)
+                elif mn in ('cbz', 'cbnz'):
+                    if (x[rd] == 0) == (mn == 'cbz'): nxt = ops[1][1]
+                elif mn == 'b': nxt = ops[0][1]
+                elif mn.startswith('b.'):
+                    if cond(cc): nxt = ops[0][1]
+                else: self.fail(f'{mn} {text}')
+                x['xzr'] = 0; pc = nxt
+            self.fail('the search did not end')
+        def tree(regions, shape='balanced'):   # a tree of (start, size), in order; returns (memory, header address)
+            mem, header = {}, 0x1000
+            def build(lo, hi, parent):
+                if lo >= hi: return 0
+                mid = lo if shape == 'right' else hi - 1 if shape == 'left' else (lo + hi) // 2
+                node = 0x100000 + mid * 0x40
+                mem[node + 0x10], mem[node + 0x20], mem[node + 0x28] = parent, *regions[mid]
+                mem[node], mem[node + 8] = build(lo, mid, node), build(mid + 1, hi, node)
+                return node
+            mem[header] = build(0, len(regions), 0)
+            return mem, header
+        def expect(regions, align, size, lowest):
+            holes = [(a + n, b) for (a, n), (b, _) in zip(regions, regions[1:])]
+            if lowest:
+                fits = [s for lo, hi in holes for s in [(lo + align - 1) // align * align] if s + size <= hi]
+                return fits[0] if fits else None
+            fits = [s for lo, hi in reversed(holes) for s in [(lo + 0x1000 + align - 1) // align * align] if s + size + 0x1000 <= hi]
+            return fits[0] if fits else None
+        MB, base, end = 1 << 20, 0x8000000, 0x8000000 + (5 << 30)
+        rng = random.Random(4079)
+        for trial in range(300):
+            regions, at = [(base, 62 * MB)], base + 62 * MB
+            while at < end - 64 * MB:
+                at += rng.choice((0, 0, 0x1000, 2 * MB, 64 * MB)) ; n = rng.choice((2 * MB, 2 * MB, 2 * MB - 0x1000, 4 * MB, 16 * MB, 200 * MB))
+                if at + n > end - MB: break
+                regions.append((at, n)); at += n
+            regions.append((end, 0))
+            mem, header = tree(regions)
+            size = rng.choice((2 * MB, 2 * MB - 0x1000, 3 * MB, 192 * MB, 224 * MB, 6 << 30))
+            align = 0x10000 if size < 2 * MB else 2 * MB
+            with self.subTest(trial=trial, size=size):
+                self.assertEqual(run(loop, mem, header, align, size), expect(regions, align, size, False))
+                self.assertEqual(run(cut, mem, header, align, size), expect(regions, align, size, True))
+        # edge topologies: 2-sentinel empty alias region, exact-fit touching the top sentinel, and left/right-skewed trees (exercises root-exit cbz and multi-step parent climbs)
+        for label, regions, align, size in [
+            ('two_sentinels_fit', [(base, 62 * MB), (end, 0)], 2 * MB, 2 * MB),
+            ('two_sentinels_exact', [(base, 62 * MB), (end, 0)], 2 * MB, (5 << 30) - 62 * MB),
+            ('two_sentinels_full', [(base, 62 * MB), (end, 0)], 2 * MB, 6 << 30),
+            ('touching_regions', [(base, 62 * MB), (base + 62 * MB, 2 * MB), (base + 66 * MB, 2 * MB), (end, 0)], 2 * MB, 2 * MB),
+            ('touching_top_sentinel', [(base, 62 * MB), (end - 4 * MB, 2 * MB), (end, 0)], 2 * MB, 2 * MB),
+        ]:
+            for shape in ('balanced', 'left', 'right'):
+                mem, header = tree(regions, shape=shape)
+                with self.subTest(edge=label, shape=shape):
+                    self.assertEqual(run(loop, mem, header, align, size), expect(regions, align, size, False))
+                    self.assertEqual(run(cut, mem, header, align, size), expect(regions, align, size, True))
+        # two regions of 2 MB that touch, and a hole that holds a region exactly: only the cut search uses them
+        regions = [(base, 62 * MB), (base + 62 * MB, 2 * MB), (base + 66 * MB, 2 * MB), (end, 0)]
+        mem, header = tree(regions)
+        self.assertEqual(run(cut, mem, header, 2 * MB, 2 * MB), base + 64 * MB)
+        self.assertEqual(run(loop, mem, header, 2 * MB, 2 * MB), base + 70 * MB)
+        # the locator finds the loop + +0xb4 exit once, propagates alias_only, and fails closed on duplicates, loop edits, or exit mismatches
+        exit_words = list(struct.unpack('<2I', m._place_exit)) + [0x94000001]
+        def place_fn(loop_bytes=loop, tail=None):
+            tail = exit_words if tail is None else tail
+            return [0xd503201f] * 10 + list(struct.unpack('<40I', loop_bytes)) + [0xd503201f] * 5 + tail + [0xd65f03c0]
+        img = self._make_fde_image({0x400: place_fn()})
+        rule = m.place()
+        self.assertTrue(rule.get('alias_only'))
+        alias_offs = set()
+        cuts = nso_match.resolve(img, 0x2000, [rule], lambda _: None, red=False, alias_only=alias_offs)
+        expected = [(0x400 + 40 + off, old, new) for off, old, new, _ in m._place_cuts]
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], expected)
+        self.assertEqual(alias_offs, {o for o, _, _ in expected})
+        twice = self._make_fde_image({0x400: place_fn(), 0x800: place_fn()})
+        self.assertEqual(nso_match.resolve(twice, 0x2000, [rule], lambda _: None, red=False), [])
+        changed = bytearray(loop); changed[0x30:0x34] = bytes.fromhex('1f2003d5')
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(changed)}), 0x2000, [rule], lambda _: None, red=False), [])
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=[0xd503201f, 0xd503201f, 0x94000001])}), 0x2000, [rule], lambda _: None, red=False), [])
+        self.assertEqual(nso_match.resolve(self._make_fde_image({0x400: place_fn(tail=exit_words[:2] + [0xd503201f])}), 0x2000, [rule], lambda _: None, red=False), [])
 
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
@@ -694,7 +2374,7 @@ class RewriteKey(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
-        gid = '0100ECD018EBE000'   # Paper Mario: The Thousand-Year Door: a main in its own patches.py, an sdk build in sdk_patches.py
+        gid = '01000F0002BB6000'   # Wargroove: a kept build-bound main in its own patches.py, an sdk build in sdk_patches.py
         for bid, m in builds_of(gid).items():
             if m in ('main', 'sdk'): (tmp / m).write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
         got = nsp.patch_files(REPO, tmp, ['main', 'sdk'])
@@ -723,6 +2403,598 @@ class RewriteKey(unittest.TestCase):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide)
         with mock.patch.dict(os.environ, {'DM_GAMES_DIR': os.pathsep.join([str(tmp / 'profiles')] * 2)}):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide + [mine])
+
+
+class LunarControlBufferTest(unittest.TestCase):
+    def _build_image(self, *, cur1_off=0x100, cur2_off=0x280, same_cur=False, extra_ref=False, bad_alloc=False):
+        import struct
+        from types import SimpleNamespace
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_lunar_control_buffer']
+        img = bytearray(0x4000)
+        page = 0x3000
+        rec_fn, init_fn, alloc_fn, malloc_fn = 0x200, 0x600, 0x700, 0x900
+        text_end = 0x1000
+
+        def adrp_x8(pc, tgt):
+            imm = ((tgt & ~0xfff) - (pc & ~0xfff)) >> 12
+            return 0x90000008 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+
+        def ldr_x(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def bl(pc, tgt):
+            return 0x94000000 | (((tgt - pc) // 4) & 0x3ffffff)
+
+        if same_cur:
+            cur2_off = cur1_off
+
+        # Recording function (>= 0x180 bytes): two sequential control-memory reservations
+        rec = [0xd503201f] * 0x60
+        b1 = 8
+        rec[b1:b1 + 17] = [
+            0x52a00203,  # mov w3, #0x100000
+            *[0xd503201f] * 6,
+            adrp_x8(rec_fn + (b1 + 7) * 4, page),
+            0xcb0003ea,  # neg x10, x0
+            ldr_x(8, 8, cur1_off),
+            0x52808002,  # mov w2, #0x400
+            0xf9400109,  # ldr x9, [x8]
+            0x8b090009,  # add x9, x0, x9
+            0xaa1403e0,  # mov x0, x20
+            0xd1000529,  # sub x9, x9, #1
+            0x8a0a0121,  # and x1, x9, x10
+            0xf9000101,  # str x1, [x8]
+        ]
+        b2 = 30
+        rec[b2:b2 + 12] = [
+            0x52a00203,
+            *[0xd503201f] * 6,
+            adrp_x8(rec_fn + (b2 + 7) * 4, page),
+            0xcb0003ea,
+            ldr_x(8, 8, cur2_off),
+            0x52808002,
+            0xd503201f,
+        ]
+        struct.pack_into(f'<{len(rec)}I', img, rec_fn, *rec)
+
+        # Initializer: loads cur2 and writes NULL
+        init = [adrp_x8(init_fn, page), ldr_x(8, 8, cur2_off), 0xf900011f, 0xd65f03c0]  # str xzr, [x8]; ret
+        struct.pack_into(f'<{len(init)}I', img, init_fn, *init)
+
+        # 1 MiB allocator: allocates 0x100000 bytes (or bad size), stores x0 into cur2
+        alloc = [
+            0x52a00400 if bad_alloc else 0x52a00200,  # mov w0, #0x100000 (or #0x200000)
+            bl(alloc_fn + 4, malloc_fn),
+            adrp_x8(alloc_fn + 8, page),
+            ldr_x(8, 8, cur2_off),
+            0xf9000100,  # str x0, [x8]
+            0xd65f03c0,
+        ]
+        struct.pack_into(f'<{len(alloc)}I', img, alloc_fn, *alloc)
+
+        funcs = {rec_fn: rec_fn + len(rec) * 4, init_fn: init_fn + 0x20, alloc_fn: alloc_fn + 0x20}
+        if extra_ref:
+            ext_fn = 0x800
+            struct.pack_into('<3I', img, ext_fn, adrp_x8(ext_fn, page), ldr_x(8, 8, cur2_off), 0xd65f03c0)
+            funcs[ext_fn] = ext_fn + 0x10
+
+        mod = SimpleNamespace(image=bytes(img), text_end=text_end, functions=funcs)
+        return locate, mod, rec_fn, rec_fn + (b1 + 9) * 4, rec_fn + (b1 + 16) * 4
+
+    def test_finds_shifted_lunar_cursor_and_fails_closed(self):
+        locate, mod, rec_fn, ldr_off, str_off = self._build_image(cur1_off=0x120, cur2_off=0x300)
+        start, cuts = locate(mod)
+        self.assertEqual(start, rec_fn)
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(cuts[0][0], ldr_off - rec_fn)
+        self.assertEqual(cuts[1][0], str_off - rec_fn)
+        self.assertEqual(cuts[1][2], '21001091')
+
+        from nso_match import MatchError
+        for kw in ({'same_cur': True}, {'extra_ref': True}, {'bad_alloc': True}):
+            locate_bad, mod_bad, _, _, _ = self._build_image(**kw)
+            with self.assertRaises(MatchError):
+                locate_bad(mod_bad)
+
+
+def _synth_module(*, funcs, code_writes=(), ro_writes=(), imports=(), relas=(), text_end=0x2000, img_size=0x6000):
+    """Build a minimal synthetic Module with MOD0, DT_JMPREL PLT imports, DT_RELA, code, and rodata."""
+    import struct
+    img = bytearray(img_size)
+    # MOD0 at 0x10 pointing to DT_DYNAMIC at text_end + 0x100
+    dyn = text_end + 0x100
+    struct.pack_into('<I', img, 4, 0x10)
+    img[0x10:0x14] = b'MOD0'
+    struct.pack_into('<i', img, 0x14, dyn - 0x10)
+    strtab, symtab, jmprel, rela_base, got_base = (
+        text_end + 0x200, text_end + 0x600, text_end + 0xa00, text_end + 0xd00, text_end + 0x1000
+    )
+    for off, words in code_writes:
+        struct.pack_into(f'<{len(words)}I', img, off, *words)
+    for off, data in ro_writes:
+        img[off:off + len(data)] = data
+    dyn_entries = []
+    if imports:
+        dyn_entries.extend([(5, strtab), (6, symtab), (23, jmprel), (2, 24 * len(imports)), (20, 7)])
+        s_pos = strtab + 1
+        for idx, (plt_pc, sym_name) in enumerate(imports, 1):
+            raw = sym_name.encode('ascii') + b'\0'
+            img[s_pos:s_pos + len(raw)] = raw
+            struct.pack_into('<I', img, symtab + idx * 24, s_pos - strtab)
+            s_pos += len(raw)
+            got = got_base + idx * 8
+            struct.pack_into('<QQq', img, jmprel + (idx - 1) * 24, got, (idx << 32) | 1026, 0)
+            imm = ((got & ~0xfff) - (plt_pc & ~0xfff)) >> 12
+            lo = (got & 0xfff) // 8
+            struct.pack_into('<4I', img, plt_pc,
+                             0x90000010 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5),
+                             0xf9400211 | (lo << 10),
+                             0x91000210 | ((lo * 8) << 10),
+                             0xd61f0220)
+    if relas:
+        dyn_entries.extend([(7, rela_base), (8, 24 * len(relas))])
+        for idx, (slot, target) in enumerate(relas):
+            struct.pack_into('<QQq', img, rela_base + idx * 24, slot, 1027, target)
+    if dyn_entries:
+        dyn_entries.append((0, 0))
+        for i, (t, v) in enumerate(dyn_entries):
+            struct.pack_into('<qQ', img, dyn + i * 16, t, v)
+    from nso_match import Image
+    mod = Image.__new__(Image)
+    mod.image, mod.text_end, mod.functions = bytes(img), text_end, dict(funcs)
+    mod.imports, mod.bodies, mod.fingerprints = None, {}, {}
+    return mod
+
+
+def _adrp_enc(reg, pc, tgt):
+    imm = ((tgt & ~0xfff) - (pc & ~0xfff)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | reg
+
+
+def _add_imm_enc(rd, rn, imm):
+    return 0x91000000 | ((imm & 0xfff) << 10) | (rn << 5) | rd
+
+
+def _branch_enc(op, pc, tgt):
+    return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+
+class Batch2StructuralLocatorTests(unittest.TestCase):
+    def test_peace_walker_render_thread_sync_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_peace_walker_render_thread_sync']
+        sig_plt, wait_plt, clr_plt = 0x100, 0x120, 0x140
+        sig_thk, wait_thk, clr_thk = 0x160, 0x164, 0x168
+        sig_w, clr_w, wait_w = 0x200, 0x210, 0x220
+        kick_fn, wait_fn, render_fn = 0x400, 0x600, 0x700
+        do_r, kick_o, done_o, slot_b = 0x460, 0x480, 0x490, 0x190
+
+        def build(bad_done=False):
+            d_o = done_o + 4 if bad_done else done_o
+            cw = [
+                (sig_thk, [_branch_enc(0x14000000, sig_thk, sig_plt)]),
+                (wait_thk, [_branch_enc(0x14000000, wait_thk, wait_plt)]),
+                (clr_thk, [_branch_enc(0x14000000, clr_thk, clr_plt)]),
+                (sig_w, [0xf9400000, _branch_enc(0x14000000, sig_w + 4, sig_thk)]),
+                (clr_w, [0xf9400000, _branch_enc(0x14000000, clr_w + 4, clr_thk)]),
+                (wait_w, [0xf9400000, _branch_enc(0x94000000, wait_w + 4, wait_thk), 0x52800020, 0xd65f03c0]),
+                (wait_fn, [0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0x52800909, 0x9ba90114]),
+                (wait_fn + 0x48, [_add_imm_enc(19, 19, d_o), 0x2a1f03e1, 0xaa1303e0,
+                                  _branch_enc(0x94000000, wait_fn + 0x54, wait_w),
+                                  0xaa1303e0, 0xa9414ff4, 0xa8c27bfd, _branch_enc(0x14000000, wait_fn + 0x64, clr_w)]),
+                (render_fn + 0x10, [_add_imm_enc(20, 0, kick_o),
+                                    _branch_enc(0x94000000, render_fn + 0x14, wait_w),
+                                    _branch_enc(0x94000000, render_fn + 0x18, clr_w),
+                                    _add_imm_enc(21, 19, d_o),
+                                    _branch_enc(0x94000000, render_fn + 0x20, sig_w),
+                                    0x39400268 | (do_r << 10), 0x7100011f]),
+                (kick_fn, [0xa9bc7bfd, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x910003fd, 0xaa0003f3,
+                           0x39000001 | (do_r << 10), _add_imm_enc(0, 0, kick_o),
+                           _branch_enc(0x94000000, kick_fn + 0x20, sig_w),
+                           0xb9400268 | ((do_r - 8) << 10), 0xaa1303e0, 0x92400114,
+                           _add_imm_enc(23, 19, slot_b)]),
+                (kick_fn + 0x180, [0xa9434ff4, 0xa94257f6, 0xa9415ff8, 0xa8c47bfd, 0x14000001]),
+            ]
+            funcs = {sig_thk: sig_thk + 4, wait_thk: wait_thk + 4, clr_thk: clr_thk + 4,
+                     sig_w: sig_w + 8, clr_w: clr_w + 8, wait_w: wait_w + 0x10,
+                     wait_fn: wait_fn + 0x68, render_fn: render_fn + 0xa0, kick_fn: kick_fn + 0x194}
+            imps = [(sig_plt, '_ZN2nn2os11SignalEventEPNS0_9EventTypeE'),
+                    (wait_plt, '_ZN2nn2os9WaitEventEPNS0_9EventTypeE'),
+                    (clr_plt, '_ZN2nn2os10ClearEventEPNS0_9EventTypeE')]
+            return _synth_module(funcs=funcs, code_writes=cw, imports=imps)
+
+        base, fnd, oth = locate(build())
+        self.assertEqual((base, fnd), (kick_fn, {'do_render_off': do_r, 'done_off': done_o, 'x23_kick_off': 0x2f0,
+                                                 'end_off': 0x180, 'wait_epilogue_off': 0x58}))
+        self.assertEqual(oth['wait_render'], wait_fn)
+        with self.assertRaises(MatchError):
+            locate(build(bad_done=True))
+
+    def test_saber_visibility_barrier_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        locate = m['_locate_saber_visibility_barrier']
+        vis, direct, indirect, bar1, bar2 = 0x200, 0x900, 0x980, 0xa00, 0xc00
+
+        def build(extra_bar_got=False):
+            clear = vis + 0x200
+            cw = [
+                (clear - 12, [0x321f07e0, 0x2a1803e1, 0x320003e2, _branch_enc(0x94000000, clear, direct)]),
+                (clear + 0x40, [0x2a1f03e0, 0x2a1803e1, 0x2a1503e2]),
+                (clear + 0x98, [0xf9455a81, 0x321f03e0, _branch_enc(0x94000000, clear + 0xa0, indirect),
+                                0x320007e0, 0x2a1803e1, 0x320003e2, 0xd503201f, 0xf9400320 | ((0xa10 // 8) << 10)]),
+                (bar1 + 0x50, [0xf954f268, _adrp_enc(9, bar1 + 0x54, 0x3000), 0x321d03e1,
+                               0xf9400129 | ((0x40 // 8) << 10), 0x91028100, 0xd63f0120]),
+            ]
+            if extra_bar_got:
+                cw.append((bar2 + 0x10, [0xf954f268, _adrp_enc(9, bar2 + 0x14, 0x3000), 0x321d03e1,
+                                         0xf9400129 | ((0x80 // 8) << 10), 0x91028100, 0xd63f0120]))
+            funcs = {vis: vis + 0x320, direct: direct + 0x40, indirect: indirect + 0x40,
+                     bar1: bar1 + 0x80, bar2: bar2 + 0x40}
+            return _synth_module(funcs=funcs, code_writes=cw)
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (vis, {'clear_off': 0x200, 'pass0_off': 0x240, 'test_off': 0x2a0,
+                                              'renderer_off': 0xa10, 'barrier_off': 0x50}))
+        self.assertEqual(oth, {'direct': direct, 'indirect': indirect, 'barrier': bar1})
+        with self.assertRaises(MatchError):
+            locate(build(extra_bar_got=True))
+
+    def test_ssbu_nu_allocator_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/01006A800016E000/patches.py'))
+        locate = m['_locate_nu_allocator_region']
+        aar_plt, amp_plt = 0x100, 0x120
+        init, f2, f3, f4 = 0x300, 0x500, 0x600, 0x700
+
+        def build(reg_mismatch=False, missing_companion=False):
+            r_top_hi = 13 if reg_mismatch else 9
+            cw = [
+                (init + 0x10, [0xb26113e1, _branch_enc(0x94000000, init + 0x14, aar_plt),
+                               0xb27c7fe9, 0xd2afe40c, 0xf2afe400 | r_top_hi, 0xf2c001ec,
+                               0xb26113e9, _branch_enc(0x94000000, init + 0x2c, amp_plt),
+                               0x528fe401, 0x72a001e1]),
+                (f2 + 0x10, [0xb26113e9, _branch_enc(0x94000000, f2 + 0x14, amp_plt)]),
+                (f3 + 0x10, [0xb26113e8, _branch_enc(0x94000000, f3 + 0x14, amp_plt)]),
+            ]
+            funcs = {init: init + 0x60, f2: f2 + 0x40, f3: f3 + 0x40}
+            if not missing_companion:
+                cw.append((f4 + 0x10, [0xb26113ea, _branch_enc(0x94000000, f4 + 0x14, amp_plt)]))
+                funcs[f4] = f4 + 0x40
+            imps = [(aar_plt, '_ZN2nn2os21AllocateAddressRegionEPmm'),
+                    (amp_plt, '_ZN2nn2os19AllocateMemoryPagesEmm')]
+            return _synth_module(funcs=funcs, code_writes=cw, imports=imps)
+
+        entries = locate(build())
+        self.assertEqual([s for s, _ in entries], [init, f2, f3, f4])
+        self.assertEqual(sum(len(cs) for _, cs in entries), 11)
+        for kw in ({'reg_mismatch': True}, {'missing_companion': True}):
+            with self.assertRaises(MatchError):
+                locate(build(**kw))
+
+    def test_storm_connections_locator(self):
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100D2D0190A4000/patches.py'))
+        locate = m['_locate_storm_connections_60fps']
+        enter, su, startup, wrap, setter, logo = 0x200, 0x280, 0x400, 0x500, 0x540, 0x600
+
+        def build(dup_logo=False):
+            cw = [
+                (enter, [0xf81e0ffe, _adrp_enc(1, enter + 4, 0x2400), _add_imm_enc(1, 1, 0x400)]),
+                (su + 0x14, [_branch_enc(0x94000000, su + 0x14, 0x100), 0x910003e0,
+                             _branch_enc(0x94000000, su + 0x1c, 0x100),
+                             0xa9454ff4, 0xf94023fe, 0x910183ff, 0xd65f03c0]),
+                (startup + 0x14, [0x52800020, 0xaa0103f4, _adrp_enc(1, startup + 0x1c, 0x2480),
+                                  _add_imm_enc(1, 1, 0x480), _adrp_enc(23, startup + 0x24, 0x3000),
+                                  0xb9400e81, _branch_enc(0x94000000, startup + 0x2c, wrap)]),
+                (wrap, [0x12001c21, _branch_enc(0x14000000, wrap + 4, setter)]),
+                (setter, [0x7100f03f, 0x39280801, 0xd65f03c0]),
+                (logo + 0x10, [0x3d680941, 0x7e21d821, 0x1e211800, 0x1e38000a]),
+                (logo + 0x2c, [0x6b09015f]),
+                (logo + 0x60, [0x6b09011f]),
+            ]
+            if dup_logo:
+                cw.append((logo + 0x80, [0x3d680941, 0x7e21d821, 0x1e211800, 0x1e38000a]))
+            ro = [(0x2400, b'ccSceneBattleStageSelect.cpp\0'), (0x2480, b'ccFramework.cpp\0'),
+                  (0x2800, struct.pack('<4Q', enter, 0, 0, su))]
+            funcs = {enter: enter + 0x20, su: su + 0x40, startup: startup + 0x60,
+                     wrap: wrap + 8, setter: setter + 0x10, logo: logo + 0xc0}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro)
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (enter, {'startup_fps_off': 0x28, 'app_off': 0x24,
+                                                'logo_clock': 0x1c, 'transition_off': 0x18}))
+        self.assertEqual(oth, {'startup': startup, 'boot logo': logo, 'stage update': su, 'rate setter': setter})
+        with self.assertRaises(MatchError):
+            locate(build(dup_logo=True))
+
+    def test_romance_xiv_locator(self):
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100ED7012DB2000/patches.py'))
+        locate = m['_locate_romance_xiv_60fps']
+        boost_plt, startup, disp, clk, cur = 0x100, 0x200, 0x400, 0x600, 0x700
+
+        def build(bad_clk=False):
+            lit_1_30 = struct.pack('<f', 1.0 / 60.0 if bad_clk else 1.0 / 30.0)
+            lit_55k = struct.pack('<f', 55000.0)
+            cw = [
+                (startup + 8, [_branch_enc(0x94000000, startup + 8, boost_plt), 0xb900091f]),
+                (disp + 0x20, [0xd28000a9, 0xd280f008, 0xf2c00049, 0xf2c08708]),
+                (clk, [_adrp_enc(8, clk, 0x2400), 0xbd40a000, 0xbd400101 | ((0x400 // 4) << 10),
+                       0x1e212800, 0xbd00a000, 0xd65f03c0]),
+                (cur + 0x10, [0x1e20182a, 0xfd404a60, _adrp_enc(8, cur + 0x18, 0x2400),
+                              0xbd400101 | ((0x404 // 4) << 10)]),
+            ]
+            ro = [(0x2400, lit_1_30 + lit_55k)]
+            funcs = {startup: startup + 0x30, disp: disp + 0x40, clk: clk + 0x18, cur: cur + 0x30}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro,
+                                 imports=[(boost_plt, '_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE')])
+
+        start, fnd, oth = locate(build())
+        self.assertEqual((start, fnd), (startup, {'mode_off': 0xc, 'interval_off': 0x28, 'cursor_off': 0x18}))
+        self.assertEqual(oth, {'display setup': disp, 'fixed-step clock': clk, 'map cursor': cur})
+        with self.assertRaises(MatchError):
+            locate(build(bad_clk=True))
+
+    def test_strikers_60hz_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/0100801011C3E000/patches.py'))
+        locate = m['_locate_strikers_60hz']
+        ss_plt, ktgl = 0x100, 0xd00
+        g_half, g_rate, g_step, g_float = 0x2100, 0x2200, 0x2204, 0x2300
+
+        def writer_seq(pc, reg=9):
+            return [
+                _adrp_enc(8, pc, g_half), 0x320003e0 | reg, 0x39000100 | ((g_half & 0xfff) << 10) | reg,
+                _adrp_enc(8, pc + 12, g_rate), 0x321f0fe0 | reg, 0xb9000100 | (((g_rate & 0xfff) // 4) << 10) | reg,
+                0x321f03e0 | reg, 0xb9000100 | (((g_step & 0xfff) // 4) << 10) | reg,
+                _adrp_enc(8, pc + 32, g_float), 0x52a83e00 | reg, 0xb9000100 | (((g_float & 0xfff) // 4) << 10) | reg,
+            ]
+
+        def build(missing_ktgl=False):
+            cw = [(ss_plt - ss_plt + 0x200, [_branch_enc(0x94000000, 0x200, ss_plt)] + writer_seq(0x204, 10))]
+            funcs = {0x200: 0x260}
+            for i in range(5):
+                fn = 0x300 + i * 0x100
+                cw.append((fn, writer_seq(fn, 9 + (i % 3))))
+                funcs[fn] = fn + 0x50
+            if not missing_ktgl:
+                cw.append((ktgl, [0xd28000a8, 0xf2c00048, 0xb26003e8]))
+                funcs[ktgl] = ktgl + 0x20
+            return _synth_module(funcs=funcs, code_writes=cw,
+                                 imports=[(ss_plt, '_ZN2nn2oe16EnableScreenShotEv')])
+
+        entries = locate(build())
+        self.assertEqual(len(entries), 7)
+        self.assertEqual(sum(len(cs) for _, cs in entries), 25)
+        with self.assertRaises(MatchError):
+            locate(build(missing_ktgl=True))
+
+    def test_vc4_fenrir_locator(self):
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/01005C600AC68000/patches.py'))
+        locate = m['_locate_fenrir_frame_step']
+        main_fn, set_int, set_step, store_fn = 0x200, 0x400, 0x500, 0x600
+        g_mult, g_base, g_scaled = 0x2100, 0x2108, 0x2200
+
+        def ldr_got(pc_a, pc_l, rt, got):
+            return [_adrp_enc(rt, pc_a, got), 0xf9400000 | (((got & 0xfff) // 8) << 10) | (rt << 5) | rt]
+
+        def build(missing_main=False):
+            cw = [
+                (store_fn + 0x18, [_adrp_enc(8, store_fn + 0x18, 0x2400), 0xd503201f,
+                                   _add_imm_enc(8, 8, 0x400), 0xb9003513, 0xbd003900]),
+                (set_int + 0x10, [_branch_enc(0x94000000, set_int + 0x10, store_fn), 0x1e230260]),
+                (set_int + 0x18, [ldr_got(set_int + 0x18, set_int + 0x1c, 8, g_mult)[0],
+                                  ldr_got(set_int + 0x18, set_int + 0x1c, 8, g_mult)[1],
+                                  ldr_got(set_int + 0x20, set_int + 0x24, 9, g_base)[0],
+                                  ldr_got(set_int + 0x20, set_int + 0x24, 9, g_base)[1]]),
+                (set_int + 0x2c, ldr_got(set_int + 0x2c, set_int + 0x30, 8, g_scaled)),
+                (set_step, [_adrp_enc(8, set_step, g_base), _adrp_enc(9, set_step + 4, g_mult),
+                            0xf9400000 | (((g_base & 0xfff) // 8) << 10) | (8 << 5) | 8,
+                            0xf9400000 | (((g_mult & 0xfff) // 8) << 10) | (9 << 5) | 9]),
+                (set_step + 0x18, ldr_got(set_step + 0x18, set_step + 0x1c, 8, g_scaled) + [0x1e200820, 0xbd000100]),
+            ]
+            if not missing_main:
+                cw.append((main_fn + 0x20, [0x7100029f, 0x1a9f1682]))
+                cw.append((main_fn + 0x60, [0xd65f03c0]))
+            funcs = {main_fn: main_fn + 0x64, set_int: set_int + 0x50,
+                     set_step: set_step + 0x2c, store_fn: store_fn + 0x34}
+            return _synth_module(funcs=funcs, code_writes=cw)
+
+        base, fnd, oth = locate(build())
+        self.assertEqual((base, fnd), (main_fn, {'end_off': 0x60}))
+        self.assertEqual(oth, {'interval setter': set_int, 'step setter': set_step, 'interval storage': store_fn})
+        with self.assertRaises(MatchError):
+            locate(build(missing_main=True))
+
+    def test_fefw_physics_timing_locators_and_stub(self):
+        import nso_asm
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/games/04007EF01F8AE000/patches.py'))
+        locate_cloth = m['_locate_cloth_solver']
+        patch_cloth = m['_patch_cloth_solver']
+        locate_physx = m['_locate_physx_dispatchers']
+
+        lam, upd, slv, px_a, px_b = 0x200, 0x300, 0x400, 0x800, 0x900
+        time_mgr, rtti_off, ti_off, vt_off = 0x5200, 0x3400, 0x4000, 0x4100
+        r_slot = 0x90
+
+        def ldr_x(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def build(missing_rtti=False, bad_damp=False, branch_to_damp=False, drop_px_b=False):
+            cw = [
+                (lam + 0x08, [_adrp_enc(9, lam + 0x08, time_mgr),
+                              ldr_x(9, 9, time_mgr & 0xfff),
+                              0xbd409d20,  # ldr s0, [x9, #0x9c]
+                              _branch_enc(0x14000000, lam + 0x14, upd)]),
+                (upd + 0x10, [0x1e200900, _branch_enc(0x94000000, upd + 0x14, slv)]),
+                (slv + 0x04, [0x1e2e100e, 0x1e2e2000, 0x1e20cdc3, 0x3d8003e3 | ((r_slot // 16) << 10)]),
+                (slv + 0x40, [0x52911128, 0x72b79108, 0xd503201f, 0xd503201f,
+                              0x1e2239c0 if bad_damp else 0x1e2239c2,
+                              0x4e23d403, 0x4e24d400, 0x1e270104, 0x1e240821, 0x6f00e404]),
+                (slv + 0x80, [0x4e20d442, 0x3dc01300, 0x3dc003e1 | ((r_slot // 16) << 10),
+                              0x4f819041, 0x4e21d400]),
+                (slv + 0xb0, [0x1e2539c2, 0x4f859081, 0x4f829000]),
+                # Async PhysX dispatcher (w9/x9)
+                (px_a + 0x08, [0x52911129, 0x72a7a109, 0x1e270121,
+                               _adrp_enc(9, px_a + 0x14, time_mgr), ldr_x(9, 9, time_mgr & 0xfff),
+                               0x1e210800, 0xbd409d21, 0x1e210808]),
+            ]
+            if branch_to_damp:
+                cw.append((slv + 0x20, [_branch_enc(0x14000000, slv + 0x20, slv + 0x50)]))
+            if not drop_px_b:
+                # Sync PhysX dispatcher (w8/x8)
+                cw.append((px_b + 0x08, [0x52911128, 0xbd403800, 0x72a7a108, 0x1e270101,
+                                         _adrp_enc(8, px_b + 0x18, time_mgr), ldr_x(8, 8, time_mgr & 0xfff),
+                                         0x1e210800, 0xbd409d01, 0x1e210800]))
+            ro = [] if missing_rtti else [(rtti_off, m['_cloth_lambda_rtti'])]
+            relas = [(ti_off + 8, rtti_off + 1), (vt_off + 8, ti_off), (vt_off + 0x40, lam)]
+            funcs = {lam: lam + 0x20, upd: upd + 0x24, slv: slv + 0xd0, px_a: px_a + 0x40, px_b: px_b + 0x40}
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro, relas=relas)
+
+        start, fnd, oth = locate_cloth(build())
+        self.assertEqual(start, lam)
+        self.assertEqual(oth, {'cloth solver': slv})
+        self.assertEqual(fnd, {
+            'lambda_delta': 0x10, 'lambda_reg': 9, 'lambda_orig': '209d40bd', 'r_slot': r_slot,
+            'damp_delta': 0x50, 'grav_delta': 0x60, 'wind_delta': 0x80,
+            'inertia_delta': 0x8c, 'stiff_delta': 0xb0,
+        })
+
+        # Verify stub code generation (specifically fmsub 0x1f06b842, never fnmsub 0x1f26b842)
+        patch_base = 0x10000
+        emitted, sites, puts = [], [], []
+        ctx = types.SimpleNamespace(
+            base=start, others=oth, found=fnd,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+        )
+        patch_cloth(ctx)
+        self.assertEqual(len(puts), 6)
+        self.assertIn(0x1f06b842, emitted)       # fmsub s2, s2, s6, s14 (1.0 - d * r)
+        self.assertNotIn(0x1f26b842, emitted)    # fnmsub would negate Verlet velocity
+        self.assertIn(0xbd40a120, emitted)       # ldr s0, [x9, #0xa0] (Clock3.step)
+        self.assertEqual(puts[4][1], [0x4ea21c41])  # mov v1.16b, v2.16b
+        self.assertEqual(puts[0][1], [nso_asm.B(lam + 0x10, patch_base)])
+
+        # Verify PhysX structural cuts
+        px_cuts = locate_physx(build())
+        self.assertEqual([fn for fn, _ in px_cuts], [px_a, px_b])
+        self.assertEqual(px_cuts[0][1][0][:3], (0x0c, '09a1a772', '0991a772'))
+        self.assertEqual(px_cuts[0][1][1][:3], (0x20, '219d40bd', '21a140bd'))
+        self.assertEqual(px_cuts[1][1][0][:3], (0x10, '08a1a772', '0891a772'))
+        self.assertEqual(px_cuts[1][1][1][:3], (0x24, '019d40bd', '01a140bd'))
+
+        # Verify fail-closed rejections
+        with self.assertRaises(MatchError):
+            locate_cloth(build(missing_rtti=True))
+        with self.assertRaises(MatchError):
+            locate_cloth(build(bad_damp=True))
+        with self.assertRaises(MatchError):
+            locate_cloth(build(branch_to_damp=True))
+        with self.assertRaises(MatchError):
+            locate_physx(build(drop_px_b=True))
+
+    def test_mkw_frame_interval_locator(self):
+        from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+        from nso_match import MatchError
+        m = MODS[REPO / 'dm/games/0400C3F00006E000/patches.py']
+        locate = m._locate_mkw_frame_interval
+        hdr_plt = 0x100
+        fn, other = 0x300, 0x900
+
+        def b19(op, pc, tgt):
+            return op | ((((tgt - pc) // 4) & 0x7ffff) << 5)
+
+        def build(at=0x80, interval_delta=0x9c, clobber_x16=False, branch_to_next=False, dup_caller=False):
+            site, interval, fixed = fn + at, fn + at + interval_delta, fn + 0x160
+            cw = [
+                (fn, [0xd503201f] * (0x1a0 // 4 - 1) + [0xd65f03c0]),
+                (other, [0xd503201f] * (0x100 // 4 - 1) + [0xd65f03c0]),
+                (fn, [_branch_enc(0x94000000, fn, hdr_plt)]),
+                (site, [0xb9421268, b19(0x35000008, site + 4, fixed)]),
+                (interval - 4, [0x52800028, 0xb9021668]),
+                (fixed, [0x51000509, 0x7100093f, b19(0x54000003, fixed + 8, interval)]),
+                (other, [_branch_enc(0x94000000, other, hdr_plt)]),
+            ]
+            if clobber_x16:
+                cw.append((fn + 0x10, [0x52800030]))  # mov w16, #1
+            if branch_to_next:
+                cw.append((fn + 0x20, [_branch_enc(0x14000000, fn + 0x20, site + 4)]))
+            if dup_caller:
+                s2, i2, fx2 = other + 0x20, other + 0x80, other + 0xc0
+                cw.extend([
+                    (s2, [0xb9421268, b19(0x35000008, s2 + 4, fx2)]),
+                    (i2 - 4, [0x52800028, 0xb9021668]),
+                    (fx2, [0x51000509, 0x7100093f, b19(0x54000003, fx2 + 8, i2)]),
+                ])
+            funcs = {fn: fn + 0x1a0, other: other + 0x100}
+            mod = _synth_module(funcs=funcs, code_writes=cw, imports=[(hdr_plt, m._hdr_status_sym)])
+            mod.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            mod.md.detail = True
+            return mod
+
+        start, found = locate(build(at=0x80, interval_delta=0x9c))
+        self.assertEqual((start, found), (fn, {'at': 0x80, 'interval': 0x11c}))
+        start2, found2 = locate(build(at=0xa4, interval_delta=0x70))
+        self.assertEqual((start2, found2), (fn, {'at': 0xa4, 'interval': 0x114}))
+
+        for kw in ({'clobber_x16': True}, {'branch_to_next': True}, {'dup_caller': True}):
+            with self.assertRaises(MatchError):
+                locate(build(**kw))
+
+    def test_skyrim_performance_default_locator(self):
+        from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+        from nso_match import MatchError
+        m = MODS[REPO / 'dm/games/04008C6024BB4000/patches.py']
+        locate = m._locate_performance_default
+        fn, str_va = 0x300, 0x2800
+
+        def ref_block(pc, store, reg=9, live_x10=False):
+            words = [
+                _adrp_enc(reg, pc, str_va),
+                _add_imm_enc(reg, reg, str_va & 0xfff),
+                0xf9000900 | reg,  # str xR, [x8, #0x10]
+            ]
+            # Place str wzr, [x8, #8] at store and either read or clobber/call after it.
+            pad = (store - (pc + 12)) // 4
+            tail = [0xf9000109, 0xd65f03c0] if not live_x10 else [0xaa0a03e0, 0xd65f03c0]
+            return words + [0xd503201f] * pad + [0xb900091f] + tail
+
+        def build(s1=0x138, s2=0x218, one_ref=False, live_x10=False, dup_str=False, no_store=False):
+            cw = [
+                (fn, [0xd503201f] * (0x300 // 4 - 1) + [0xd65f03c0]),
+                (fn + 0x120, ref_block(fn + 0x120, fn + s1, live_x10=live_x10)),
+            ]
+            if not one_ref:
+                second = ref_block(fn + 0x200, fn + s2)
+                if no_store:
+                    second = second[:3] + [0xd503201f] * (len(second) - 3)
+                cw.append((fn + 0x200, second))
+            ro = [(str_va, m.setting)]
+            if dup_str:
+                ro.append((str_va + 0x100, m.setting))
+            mod = _synth_module(funcs={fn: fn + 0x300}, code_writes=cw, ro_writes=ro)
+            mod.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            mod.md.detail = True
+            return mod
+
+        start, found = locate(build(s1=0x138, s2=0x218))
+        self.assertEqual((start, found), (fn, (0x138, 0x218)))
+        start2, found2 = locate(build(s1=0x140, s2=0x220))
+        self.assertEqual((start2, found2), (fn, (0x140, 0x220)))
+
+        for kw in ({'one_ref': True}, {'live_x10': True}, {'dup_str': True}, {'no_store': True}):
+            with self.assertRaises(MatchError):
+                locate(build(**kw))
 
 
 if __name__ == '__main__':

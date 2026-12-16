@@ -1,0 +1,33 @@
+# The Journey Down Trilogy (Switch 1.0.0, SDK 5.3.0). OpenGL launcher and NVN chapters.
+
+# ---- Identity ----
+title_id	01008EF00C900000
+program_id	01008EF00C900000
+
+# ---- App ----
+name	The Journey Down Trilogy
+ipa	TheJourneyDownTrilogy.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=517baca76a02b121698c65d4a8e114d2	subsdk1=6dbbe68dde7a6f62d09368152b83586a	sdk=2871b9db62524ed042cb2018f618c715
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The host supplies EGL and OpenGL. subsdk1 provides NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	Chapter_2/bwana.pak
+zip_store	.mp4:.ogg:.pak:.raw:.metallib
+
+# ---- Memory ----
+# The 3.14 GiB startup heap fits the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Chapter_3/=chapter3 /Chapter_2/=chapter2 /Chapter_1/=chapter1 /Launcher/=launcher
+shader_note	The Journey Down Trilogy shaders

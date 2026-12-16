@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, B, BL, LDRX
+from nso_asm import ADRP, ADDI, B, BL, LDRX, MOVX, NOP
 import fps_target
 
 RET = 0xd65f03c0
@@ -222,14 +222,24 @@ class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
 
-    def make_image(self, *, other_slot=False, other_fixed_rate=False):
+    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, base_mismatch=False):
         img = image()
         names = b'via.Application\0get_MaxFps\0set_MaxFps\0'
         img[RO:RO + len(names)] = names
         limit = FIELD + 4
-        loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
-                0xbd041e60, 0x1e2021e0, ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9, fdiv(1, 13, 0)]
-        struct.pack_into('<8I', img, self.LOOP, *loop)
+        if rise_schedule:
+            base_reg = 14
+            fixed_base = 13 if base_mismatch else base_reg
+            loop = [ldr_s(base_reg, 19, FIELD), ldr_s(1, 19, limit), fdiv(11, base_reg, 1),
+                    0x1e202160, 0xbd041e60,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), fdiv(0, fixed_base, 0),
+                    0xaa1803fa, 0xbd041e60]
+        else:
+            loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
+                    0xbd041e60, 0x1e2021e0,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9,
+                    fdiv(1, 12 if base_mismatch else 13, 0)]
+        struct.pack_into(f'<{len(loop)}I', img, self.LOOP, *loop)
         for j, field in enumerate((FIELD, FIELD, limit, limit)):
             at = self.ACCESSORS + j * 20
             load = ldr_s(0, 8, field)
@@ -240,14 +250,46 @@ class REEngineTest(unittest.TestCase):
         return img
 
     def test_re_engine_rate_and_global(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            ptr, field, why = fps_target.find_float(bytes(self.make_image()), TEXT, DATA, END)
-        self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
+        for kw in ({}, {'rise_schedule': True}):
+            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+                ptr, field, why = fps_target.find_float(bytes(self.make_image(**kw)), TEXT, DATA, END)
+            self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            for img in (self.make_image(other_slot=True), self.make_image(other_fixed_rate=True)):
-                self.assertIsNone(fps_target.find_re_engine(bytes(img), TEXT, DATA)[0])
+        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+            for kw in ({'other_slot': True}, {'other_fixed_rate': True}, {'base_mismatch': True},
+                       {'rise_schedule': True, 'other_fixed_rate': True},
+                       {'rise_schedule': True, 'base_mismatch': True}):
+                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
+
+
+class MTFrameworkTest(unittest.TestCase):
+    def clock(self, *, slot=GLOBAL, base=0x48, cap=0x4c, poll_base=None, step=0x78, branch=0x54ffff8c, copies=1):
+        store_step = 0xbd000268 | (step << 8)
+        code = [ldr_s(0, 19, base), ldr_s(1, 19, cap), ADRP(8, 0x1008, RO),
+                fdiv(10, 0, 1), ldr_s(1, 8, 0), fdiv(0, 1, 0), 0x1e201001,
+                0x1e283942, 0x1e220800, 0x1e212000, store_step, 0x1e2a2100,
+                ldr_s(1, 19, base if poll_base is None else poll_base),
+                0x1e282140, 0xf9002e69, store_step, branch, RET]
+        img = image(lambda _: code * copies)
+        syms = {'_ZN5sMain10mpInstanceE': (slot, 8), '_ZN5sMain4moveEv': (0x1000, 4 * len(code) * copies)}
+        names = b''.join(k.encode() + b'\0' for k in syms)
+        img[RO:RO + len(names)] = names
+        with patch('nso_syms.defined', return_value=syms):
+            return fps_target.find_float(bytes(img), TEXT, DATA, END)
+
+    def test_targets_only_the_denominator(self):
+        self.assertEqual(self.clock()[:2], (GLOBAL, 0x4c))
+        self.assertEqual(self.clock(slot=GLOBAL2, base=0x50, cap=0x54, step=0x80)[:2], (GLOBAL2, 0x54))
+
+    def test_rejects_invalid_slot_or_unverified_wait(self):
+        for kw in ({'slot': END}, {'slot': RO}, {'slot': GLOBAL + 4},
+                   {'base': 0x4c}, {'poll_base': 0x4c}, {'step': 0x4c},
+                   {'branch': 0x54ffffac}, {'branch': RET}):  # skips the base reload or never loops
+            self.assertIsNone(self.clock(**kw)[0], kw)
+        ptr, _, why = self.clock(copies=2)
+        self.assertIsNone(ptr)
+        self.assertIn('[RED]', why)
 
 
 class HedgehogEngineTest(unittest.TestCase):
@@ -365,6 +407,167 @@ class FromSoftwareCSFlipperTest(unittest.TestCase):
             tbl, cnt, why = fps_target.fromsoft_flipper_table(bytes(img), TEXT, RO, DATA)
         self.assertIsNone(tbl)
         self.assertEqual(cnt, 0)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
+class NlgLimiterTest(unittest.TestCase):
+    FN = 0x1200
+    TARGET = RO + 0x180
+    TARGET2 = RO + 0x184
+
+    def make_image(self, *, val=1000.0 / 30.0, with_cmp=True, extra_read=False, second_fn=False):
+        img = image()
+        strs = b'\0_ZN2nn2os11SleepThreadENS_8TimeSpanE\0_ZN2nn2os13GetSystemTickEv\0_ZN2nn2os11GetTlsValueENS0_7TlsSlotE\0'
+        img[RO:RO + len(strs)] = strs
+        struct.pack_into('<f', img, self.TARGET, val)
+        struct.pack_into('<f', img, self.TARGET2, val)
+
+        def emit_limiter(at, tgt):
+            code = [0x7101043f if with_cmp else NOP]
+            code += [
+                BL(at + 4, 0x500), BL(at + 8, 0x520), BL(at + 12, 0x540),
+                ADRP(8, at + 16, tgt),
+                0xbd400101 | (((tgt & 0xfff) // 4) << 10),  # ldr s1, [x8, #lo]
+                RET,
+            ]
+            struct.pack_into(f'<{len(code)}I', img, at, *code)
+
+        emit_limiter(self.FN, self.TARGET)
+        if extra_read:
+            at = self.FN + 0x80
+            struct.pack_into('<3I', img, at, ADRP(8, at, self.TARGET),
+                             0xbd400101 | (((self.TARGET & 0xfff) // 4) << 10), RET)
+        if second_fn:
+            emit_limiter(self.FN + 0xc0, self.TARGET2)
+        return img
+
+    def _callers(self, img, second=False):
+        fns = {self.FN: self.FN + 0x40}
+        if second:
+            fns[self.FN + 0xc0] = self.FN + 0x100
+        return fns
+
+    def test_finds_nlg_limiter_at_shifted_offset(self):
+        img = self.make_image()
+        callers = {self.FN: [4]}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = self._callers(img)
+            inst.callers.side_effect = lambda s: callers
+            got, why = fps_target.find_nlg_limiter(bytes(img), TEXT, RO, DATA)
+        self.assertEqual(got, self.TARGET, why)
+
+    def test_rejects_missing_cmp_bad_float_external_read_and_ambiguity(self):
+        cases = (
+            (self.make_image(with_cmp=False), False, False, 'with_cmp=False'),
+            (self.make_image(val=16.666666), False, False, 'val=16.666666'),
+            (self.make_image(extra_read=True), False, True, 'extra_read=True'),
+            (self.make_image(second_fn=True), True, True, 'second_fn=True'),
+        )
+        for img, second, expect_red, label in cases:
+            callers = {self.FN: [4]}
+            if second:
+                callers[self.FN + 0xc0] = [4]
+            with patch('nso_match.Image') as MockImg:
+                inst = MockImg.return_value
+                inst.functions = self._callers(img, second)
+                inst.callers.side_effect = lambda _s, callers=callers: callers
+                got, why = fps_target.find_nlg_limiter(bytes(img), TEXT, RO, DATA)
+            self.assertIsNone(got, label)
+            self.assertEqual(why.startswith('[RED] '), expect_red, f'{label}: {why}')
+
+
+class CriterionTimingTest(unittest.TestCase):
+    SPIN = 0x1000
+    TICK = 0x1400
+    MAIN = 0x1800
+    SETUP = 0x1c00
+    GETTER = 0x800
+    PLT_TICK = 0x500
+
+    def make_image(self, *, timer_off=0x123400, step_ptr=0xa200, mode_off=0xec, include_step=True):
+        img = bytearray(0xe000)
+        strs = b'\0_ZN2nn2os13GetSystemTickEv\0'
+        img[RO:RO + len(strs)] = strs
+        env_base = step_ptr + 0x6e0
+
+        # mode_getter
+        struct.pack_into('<3I', img, self.GETTER, 0xf9400408, 0xf9400100 | ((0x200 // 8) << 10), RET)
+
+        # spin_fn: calls GetSystemTick twice with a loop back to the second call, ldr [x19,#0x20], ldpsw [x19,#0x28]
+        spin_code = [
+            0xaa0003f3,  # mov x19, x0
+            BL(self.SPIN + 4, self.PLT_TICK),
+            0xf9401268,  # ldr x8, [x19, #0x20]
+            BL(self.SPIN + 12, self.PLT_TICK),
+            0x54ffffcc,  # b.gt self.SPIN + 12 (imm = -2 -> -8? wait -1 is 0x7ffff -> imm=-1*4=-4: b.gt at +16 -> +12)
+            0x69452668,  # ldpsw x8, x9, [x19, #0x28]
+            RET,
+        ]
+        # imm7=-1 for +12 from +16: (-1 & 0x7ffff) << 5 | 0xc = 0x54ffffec
+        spin_code[4] = 0x54ffffec
+        struct.pack_into(f'<{len(spin_code)}I', img, self.SPIN, *spin_code)
+
+        # tick_fn: mov x19, x0; bl getter; ldr w10,[x0,#mode_off]; cmp w10,#1; movz+movk / add x0,x19,x8; bl spin; ldp s0,s1,[x19,#0x50]; ret
+        tick_code = [
+            0xaa0003f3,  # mov x19, x0
+            BL(self.TICK + 4, self.GETTER),
+            0xb940000a | ((mode_off // 4) << 10),  # ldr w10, [x0, #mode_off]
+            0x7100055f,  # cmp w10, #1
+            0x52800008 | ((timer_off & 0xffff) << 5),
+            0x72a00008 | (((timer_off >> 16) & 0xffff) << 5),
+            0x8b080260,  # add x0, x19, x8
+            BL(self.TICK + 28, self.SPIN),
+            0x2d4a0660 if include_step else NOP,  # ldp s0, s1, [x19, #0x50]
+            RET,
+        ]
+        struct.pack_into(f'<{len(tick_code)}I', img, self.TICK, *tick_code)
+
+        # fn_main: env_base init x2, adrp x21 setup_ptr page, bl SETUP, ldr x0, [x21, #(step_ptr+8)&0xfff], bl TICK, ret
+        main_code = [
+            ADRP(19, self.MAIN, env_base), ADDI(19, 19, env_base & 0xfff),
+            MOVX(0, 19), BL(self.MAIN + 12, self.GETTER),
+            MOVX(0, 19), BL(self.MAIN + 20, self.GETTER),
+            ADRP(21, self.MAIN + 24, step_ptr + 8),
+            BL(self.MAIN + 28, self.SETUP),
+            LDRX(0, 21, ((step_ptr + 8) & 0xfff) // 8),
+            BL(self.MAIN + 36, self.TICK),
+            RET,
+        ]
+        struct.pack_into(f'<{len(main_code)}I', img, self.MAIN, *main_code)
+
+        # setup_fn: adrp/add step_ptr into x21; add x19, x21, #0x6e0; str x0, [x21]; str x20, [x21, #8]; ret
+        setup_code = [
+            ADRP(21, self.SETUP, step_ptr), ADDI(21, 21, step_ptr & 0xfff),
+            0x91000000 | (0x6e0 << 10) | (21 << 5) | 19,  # add x19, x21, #0x6e0
+            0xf90002a0,  # str x0, [x21]
+            0xf90006b4,  # str x20, [x21, #8]
+            RET,
+        ]
+        struct.pack_into(f'<{len(setup_code)}I', img, self.SETUP, *setup_code)
+        return img
+
+    def test_finds_criterion_timing(self):
+        img = self.make_image(timer_off=0x123400, step_ptr=0xa200, mode_off=0xec)
+        fns = {self.GETTER: self.GETTER + 12, self.SPIN: self.SPIN + 32,
+               self.TICK: self.TICK + 44, self.MAIN: self.MAIN + 48, self.SETUP: self.SETUP + 28}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = fns
+            inst.callers.return_value = {self.SPIN: [4, 12]}
+            got, why = fps_target.find_criterion_timing(bytes(img), TEXT, DATA, 0xe000)
+        self.assertEqual(got, (0xa200 + 0x6e0 + 0xec, 0xa200, 0x123400 + 0x18), why)
+
+    def test_rejects_missing_step_read_with_red(self):
+        img = self.make_image(include_step=False)
+        fns = {self.GETTER: self.GETTER + 12, self.SPIN: self.SPIN + 32,
+               self.TICK: self.TICK + 44, self.MAIN: self.MAIN + 48, self.SETUP: self.SETUP + 28}
+        with patch('nso_match.Image') as MockImg:
+            inst = MockImg.return_value
+            inst.functions = fns
+            inst.callers.return_value = {self.SPIN: [4, 12]}
+            got, why = fps_target.find_criterion_timing(bytes(img), TEXT, DATA, 0xe000)
+        self.assertIsNone(got)
         self.assertTrue(why.startswith('[RED] '), why)
 
 

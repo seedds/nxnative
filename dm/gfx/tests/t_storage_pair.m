@@ -2,7 +2,7 @@
 // of pixel (x, y) being texel (2x + (s & 1), 2y + (s >> 1)) (Metro 2033 Redux's effects target over its scene target). Checked here on the host's own textures: whichever of the
 // pair is made first, the second is placed over it in its heap and reads and writes the same samples, compressed (recycled memory) and uncompressed (a resolution family); it holds
 // the heap, so the first one's release does not hand the heap to another texture while it lives, and a first one made again joins it with the content kept; other sample counts,
-// sizes, formats, depth and CPU-visible pools stay apart. Runs with DM_NVN_RT_RECYCLE=0 (a partner outside a heap stays apart) and DM_NVN_STORAGE_ALIAS=0 (nothing is paired)
+// sizes, formats, depth and CPU-visible pools stay apart. Runs with DM_NVN_RT_RECYCLE=0 (a partner outside a heap stays apart)
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -190,13 +190,6 @@ int main(void) { @autoreleasepool {
         " if (p.x < t.get_width() && p.y < t.get_height()) for (uint s = 0; s < 4; s++) o[(p.y * t.get_width() + p.x) * 4 + s] = t.read(p, s); }\n" options:nil error:&e];
     if (!g_lib) { fprintf(stderr, "%s\n", e.description.UTF8String); return 1; }
     mtl_sub_begin();
-    if (!pair_on()) {   // DM_NVN_STORAGE_ALIAS=0
-        tex_t s = tex(0, 1280, 720, 1, NVN_FORMAT_RGBA8_SRGB, 0), m = tex(0, 640, 360, 4, NVN_FORMAT_RGBA8_SRGB, 0);
-        id<MTLTexture> a = tex_mtl(&s), b = tex_mtl(&m);
-        CHECK(a && b && (!a.heap || b.heap != a.heap) && g_pair_n == 0, "with the switch off the pair stays apart");
-        mtl_tex_release(&s); mtl_tex_release(&m); mtl_alias_drop_pool(&g_pool); settle();
-        printf("storage pairs (off): %d checks, %d failed\n", checks, failed); return failed != 0;
-    }
     pair_in_recycled_memory(0);
     pair_in_recycled_memory(1);
     pair_in_family();

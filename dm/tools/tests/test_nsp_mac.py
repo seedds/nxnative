@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         self.sh, self.logs, self.ran = self.tmp / 'shader', self.tmp / 'logs', []
-        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial = b'lib', set(), set(), False
+        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial, self.layer_failed = b'lib', set(), set(), False, 0
         self.cas_used = [LIVE]   # the cache entries a full dmsh_build.py run lists as used
         self.logs.mkdir()
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_run)):
@@ -43,7 +43,8 @@ class Base(unittest.TestCase):
                 if target in self.omit_targets: continue
                 (o / api).mkdir(parents=True, exist_ok=True); (o / api / f'{api}_shaders.metallib').write_bytes(self.lib_bytes)
                 if target not in self.omit_tables: (o / api / f'{api}_shaders.tsv').write_text('# table\n')
-            log.write_text('macosx: 3 shaders\n' + ('iphoneos: 3 shaders\n' if '--ios' in a else ''))
+            suffix = f'; {self.layer_failed} failed' if self.layer_failed else ''
+            log.write_text(f'macosx: 3 shaders{suffix}\n' + (f'iphoneos: 3 shaders{suffix}\n' if '--ios' in a else ''))
             if self.fail_partial: raise nsp.BuildError('simulated translator failure after partial write')
         elif tool == 'own_compilers.py':   # a full dmsh_build.py run: the libraries, their stamp, and the profile's tables naming it
             outs = [self.sh / 'cache'] + ([Path(env['IOSOUT'])] if 'IOSOUT' in env else [])
@@ -147,6 +148,17 @@ class Layer(Base):
         self.run_layer('vk', 'Vulkan', True, 'K2'); self.assertEqual(len(self.ran), 1)
         self.assertTrue((self.sh / 'ios/vk/vk_shaders.metallib').is_file())   # the iPhone library stays, under its own (older) key
         self.assertEqual(nsp.reused(self.sh / 'ios/vk.key', 'K'), '3 shaders for the Mac and iOS')
+
+    def test_failed_shaders_reported_in_summary(self):
+        self.layer_failed = 5
+        try:
+            self.run_layer('gl', 'GL', False, 'K')
+        finally:
+            self.layer_failed = 0
+        expected_log = self.logs / 'gl_shaders.log'
+        self.assertEqual(nsp.PROG.end.call_args.args[0], f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'gl.key', 'K'), f'3 shaders for the Mac; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'ios/gl.key', 'K'), f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
 
     def test_missing_table_triggers_rebuild_and_keeps_targets_independent(self):
         for api, name in self.APIS:

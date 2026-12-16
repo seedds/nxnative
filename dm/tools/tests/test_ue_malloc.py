@@ -4,6 +4,7 @@ import struct
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nso_asm import ADRP, ADDI, B, BR, LDRX, MOVX, NOP, STRX
@@ -171,6 +172,80 @@ class FindTest(unittest.TestCase):
         put(img, cb_alloc + 8, BR(8))
         tls2 = ue_malloc.tls_virtual_calls(bytes(img), TEXT, (CALLER + 4,), 26)
         self.assertEqual(tls2, ((cb_free + 8, 10),))
+
+
+class FindUe3Test(unittest.TestCase):
+    def make_image(self, *, guard_obj=0xc200, rel_guard=None, vt=0xa200, obj=0xc400, nslots=25, duplicate=False):
+        img = bytearray(0xd000)
+        text_end, ro_off, data_off, bss_end = 0x8000, 0x8000, 0xa000, 0xd000
+        strtab, symtab, jmprel = 0x8200, 0x8400, 0x8600
+        got_acq, got_rel = 0xb000, 0xb008
+        plt_acq, plt_rel = 0x3000, 0x3020
+        names = b'\0__cxa_guard_acquire\0__cxa_guard_release\0'
+        img[strtab:strtab + len(names)] = names
+        struct.pack_into('<I', img, symtab + 24, 1)
+        struct.pack_into('<I', img, symtab + 48, 1 + len('__cxa_guard_acquire\0'))
+        struct.pack_into('<QQq', img, jmprel, got_acq, (1 << 32) | 1026, 0)
+        struct.pack_into('<QQq', img, jmprel + 24, got_rel, (2 << 32) | 1026, 0)
+        struct.pack_into('<I', img, 4, 0x20)
+        img[0x20:0x24] = b'MOD0'
+        struct.pack_into('<i', img, 0x24, 0xb800 - 0x20)
+        rela = 0x8800
+        stub_slot = 0x1500
+        put(img, stub_slot, RET)
+        for k in range(nslots):
+            struct.pack_into('<QQq', img, rela + 24 * k, vt + 8 * k, 1027, stub_slot)
+        dyn = [(5, strtab), (6, symtab), (20, 7), (23, jmprel), (2, 48), (7, rela), (8, 24 * nslots), (0, 0)]
+        for k, (tag, v) in enumerate(dyn):
+            struct.pack_into('<qQ', img, 0xb800 + 16 * k, tag, v)
+        put(img, plt_acq, ADRP(16, plt_acq, got_acq), LDRX(17, 16, (got_acq & 0xfff) // 8),
+            ADDI(16, 16, got_acq & 0xfff), BR(17))
+        put(img, plt_rel, ADRP(16, plt_rel, got_rel), LDRX(17, 16, (got_rel & 0xfff) // 8),
+            ADDI(16, 16, got_rel & 0xfff), BR(17))
+
+        def emit_setup(fn_pc):
+            put(img, fn_pc, *([NOP] * 32))
+            g_rel = guard_obj if rel_guard is None else rel_guard
+            acq_pc = fn_pc + 0x10
+            site = fn_pc + 0x20
+            rel_pc = fn_pc + 0x58
+            put(img, acq_pc - 8, ADRP(0, acq_pc - 8, guard_obj), ADDI(0, 0, guard_obj & 0xfff), bl(acq_pc, plt_acq))
+            put(img, acq_pc + 4, ADRP(19, acq_pc + 4, obj), ADDI(19, 19, obj & 0xfff),
+                0x34000000)  # cbz w0, +0
+            put(img, site, ADRP(8, site, vt), ADDI(8, 8, vt & 0xfff), NOP, STRX(8, 19),
+                0xd2a80001, 0xf2c00121)  # mov x1, #0x40000000; movk x1, #0x9, lsl #32
+            put(img, rel_pc - 8, ADRP(0, rel_pc - 8, g_rel), ADDI(0, 0, g_rel & 0xfff), bl(rel_pc, plt_rel), RET)
+            return site, rel_pc - 8
+
+        site, rel_setup = emit_setup(0x1000)
+        if duplicate:
+            emit_setup(0x1800)
+        return img, text_end, ro_off, data_off, bss_end, site, rel_setup
+
+    def test_finds_ue3_at_shifted_offsets(self):
+        img, te, ro, da, be, site, rel_setup = self.make_image(vt=0xa440, obj=0xc680)
+        with patch('nso_match.fde_ranges', return_value=[(0x1000, 0x1080)]):
+            got, why = ue_malloc.find_ue3(bytes(img), te, ro, da, be)
+        self.assertEqual(got, (0xc680, 0xa440, site, B(site, rel_setup) & 0xffffffff), why)
+
+    def test_fails_closed_on_missing_mismatch_or_short_vtable(self):
+        img, te, ro, da, be, _, _ = self.make_image(rel_guard=0xc240)
+        with patch('nso_match.fde_ranges', return_value=[(0x1000, 0x1080)]):
+            got, why = ue_malloc.find_ue3(bytes(img), te, ro, da, be)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+        img, te, ro, da, be, _, _ = self.make_image(nslots=24)
+        with patch('nso_match.fde_ranges', return_value=[(0x1000, 0x1080)]):
+            got, why = ue_malloc.find_ue3(bytes(img), te, ro, da, be)
+        self.assertIsNone(got)
+        self.assertIn('25 text slots', why)
+
+        img, te, ro, da, be, _, _ = self.make_image(duplicate=True)
+        with patch('nso_match.fde_ranges', return_value=[(0x1000, 0x1080), (0x1800, 0x1880)]):
+            got, why = ue_malloc.find_ue3(bytes(img), te, ro, da, be)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
 
 
 if __name__ == '__main__':

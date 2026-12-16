@@ -22,6 +22,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x3ad, InstName.Ipa, ALdTram, N);
             x(AmpereOpcodes.Ald, InstName.Ald, AAld, N);
             x(AmpereOpcodes.Ast, InstName.Ast, AAst, N, writesRd: false);
+            x(0x920, InstName.Al2p, AAl2p, N);
 
             x(0x981, InstName.Ldg, ALdg, N);
             x(0x381, InstName.Ldg, ALdg, N);
@@ -279,6 +280,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (x.Rd + 1 < RegisterConsts.RegisterZeroIndex)
             {
                 context.Copy(Register(x.Rd + 1, RegisterType.Gpr), Const(0));
+            }
+        }
+
+        // AL2P Rd, Ra, addr (40..50): the physical address of attribute addr indexed by Ra, which ALD / AST with bit 77 then read and write, Ra + addr as on Maxwell
+        // (InstEmitAttribute Al2p). Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders index their attributes this way (44,958 of its shaders)
+        public static void AAl2p(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Rd < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(x.Rd, RegisterType.Gpr), context.IAdd(AGpr(x.Ra), Const(x.Bits(40, 50))));
             }
         }
 
@@ -729,18 +742,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // SURED [Ra], Rb (0x59f): an image reduction through a handle, laid out as SUATOM with no result: the coordinates from Ra, the value in Rb, the handle at 40..59, the dimension
-        // at 61..64, the size at 73..76 and the operation at 87..91 (Eglantine's lowering to Maxwell names the fields). Mario Kart World's compute shader adds 1 at (R4, R5) of a 2D
-        // image; its word 2 is SUATOM's in Donkey Kong Bananza's encoding less the predicate result. Yoshi and the Mysterious Book's compute shaders take other operations in SUATOM's field (MAX, OR, MIN on
-        // 32 bits); signed 32-bit forms use signed image atomics. Only the supported U64 min/max forms take the wide path.
+        // SURED [Ra], Rb (0x59f, register handle 0x3a0): an image reduction through a handle, laid out as SUATOM with no result (Mesa NAK sm70_encode.rs OpSuAtom):
+        // coordinates in Ra, value in Rb, handle at 40..59 (or Rc at 64..72 for 0x3a0), dimension 61..64, .BA bit 72, size 73..76, SM80+ memory scope/order 77..81,
+        // eviction priority 84..87 and operation 87..90. Memory scope/order (e.g. 0x7 .STRONG.GPU, 0xa .STRONG.SYS in Pokemon Scarlet's Switch 2 program) and eviction
+        // priority are ignored on Metal's unified-memory atomics, matching SUATOM/SULD/SUST/ATOMG/RED. Signed and unsigned 32-bit reductions go through EmitSured;
+        // only the supported U64 min/max forms take the wide path.
         public static void ASured(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             SuatomSize size = (SuatomSize)x.Bits(73, 76);
 
-            int handleReg = x.Opcode == 0x3a0 ? 0xff : 0;   // 64..72: the register form's handle
-
-            if ((x.Bits(64, 96) & ~(0xf << 23) & ~(0x7 << 9) & ~handleReg) != 0x0010e000 || x.Bits(59, 61) != 0 ||
+            if (x.Bits(59, 61) != 0 || (x.Opcode != 0x3a0 && x.Bits(64, 72) != 0) || x.Bit(72) || x.Bit(76) ||
+                x.Bits(81, 84) != 0 || x.Bits(90, 96) != 0 ||
                 size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.U64))
             {
                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");
@@ -752,11 +765,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // 64-bit texture atomics (it refuses every other 64-bit form). The value is the pair Rb (low word), Rb + 1. After uncraftablexd's PRAGMATA bring-up (PR #1801)
             if (size == SuatomSize.U64)
             {
-                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), SuatomSize.U64, handle, x.Ra, x.Rb, x.Rc, RegisterConsts.RegisterZeroIndex, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
+                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 90), SuatomSize.U64, handle, x.Ra, x.Rb, x.Rc, RegisterConsts.RegisterZeroIndex, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
                 return;
             }
 
-            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 91), size, handle, x.Ra, x.Rb, x.Rc, false, isBindless: bindless, cbufSlot: cbufSlot);
+            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 90), size, handle, x.Ra, x.Rb, x.Rc, false, isBindless: bindless, cbufSlot: cbufSlot);
         }
 
         // SUATOM Rd, [Ra], Rb (0x593): an atomic on an image through a handle, laid out as SUST's (handle 40..59, dimension 61..64) and as ATOMG's (operation

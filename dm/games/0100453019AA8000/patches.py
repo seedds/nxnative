@@ -1,6 +1,108 @@
 # Xenoblade Chronicles X DE: changes to the game's own module, by NSO build ID.
 # Nintendo SDK changes belong to dm/tools/sdk_patches.py.
+import bisect
+import struct
+
+from loader_census import adrp
+from monolith_fps import locate_interval_setter
+from monolith_region import locate_compact_region_and_arena
 from nso_asm import ADRP, B, LDRX
+from nso_match import MatchError
+
+
+def _bl_target(w, pc):
+    if (w & 0xfc000000) != 0x94000000:
+        return None
+    imm = w & 0x3ffffff
+    if imm & (1 << 25):
+        imm -= 1 << 26
+    return pc + (imm << 2)
+
+
+def _adrp_add(img, pc):
+    w0, w1 = struct.unpack_from('<2I', img, pc)
+    page = adrp(w0, pc)
+    if page is None or (w1 & 0xffc00000) != 0x91000000:
+        return None
+    rd0 = page[0]
+    rn1, rd1 = (w1 >> 5) & 0x1f, w1 & 0x1f
+    if rn1 != rd0 or rd1 != rd0:
+        return None
+    return page[1] + ((w1 >> 10) & 0xfff)
+
+
+def _locate_camera_step(module):
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    def scan_words(pat_words):
+        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+        hits, pos = [], img.find(pat, 0, text_end)
+        while pos >= 0:
+            if pos % 4 == 0:
+                hits.append(pos)
+            pos = img.find(pat, pos + 1, text_end)
+        return hits
+
+    # 1. clamped task step: unique 60 / interval -> scvtf -> fdiv s9 -> bl elapsed_sec -> fadd s1, s9, s9 -> fmov s2, #30.
+    cs_sig = (0x52800789, 0x1ac80d28, 0x1e220108, 0xb9000fe8, 0x1e281809, 0xbd0013e9)
+    cs_hits = scan_words(cs_sig)
+    if len(cs_hits) != 1 or fn_of(cs_hits[0]) is None:
+        raise MatchError(f'expected 1 XCX clamped task step anchor, found {len(cs_hits)}')
+    cs_s, cs_e = fn_of(cs_hits[0])
+    mark = cs_hits[0]
+
+    # Locate elapsed_sec call immediately after str s9, [sp, #0x10].
+    es_s = _bl_target(struct.unpack_from('<I', img, mark + 24)[0], mark + 24)
+    if es_s is None or es_s not in module.functions or module.functions[es_s] - es_s != 32:
+        raise MatchError('clamped task step does not call 32-byte elapsed seconds getter')
+    if (struct.unpack_from('<I', img, es_s + 8)[0], struct.unpack_from('<I', img, es_s + 24)[0],
+            struct.unpack_from('<I', img, es_s + 28)[0]) != (0xf9400108, 0x2f00e400, 0xd65f03c0):
+        raise MatchError('unexpected elapsed seconds body')
+    es_ldr = struct.unpack_from('<I', img, es_s + 16)[0]
+    if (es_ldr & 0xffc003ff) != 0xbd400100:
+        raise MatchError('elapsed seconds getter does not load float from [x8, #off]')
+
+    # Locate interval getter call just before cmp w0, #0; mov w8, #2 in clamped task step.
+    getters = [
+        _bl_target(struct.unpack_from('<I', img, p)[0], p)
+        for p in range(max(cs_s, mark - 0x20), mark, 4)
+        if _bl_target(struct.unpack_from('<I', img, p)[0], p) is not None
+        and struct.unpack_from('<2I', img, p + 4) == (0x7100001f, 0x52800048)
+    ]
+    if len(getters) != 1 or getters[0] not in module.functions or module.functions[getters[0]] - getters[0] != 16:
+        raise MatchError(f'expected 1 16-byte interval getter call, found {len(getters)}')
+    g_s = getters[0]
+    interval_addr = _adrp_add(img, g_s)
+    if interval_addr is None or struct.unpack_from('<2I', img, g_s + 8) != (0xb9400100, 0xd65f03c0):
+        raise MatchError('unexpected interval getter body')
+
+    # 2. interval setter: unique 32-byte function writing w0 to GOT[0] (== interval_addr) and previous to GOT[1].
+    setter_s = locate_interval_setter(module, expected_current=interval_addr)
+
+    # 3. orbit controller: unique ldr s8, [x21, #0xb4]; mov w8, #0x37bd; movk w8, #0x3586, lsl #16 (1e-6f).
+    orb_hits = scan_words((0xbd40b6a8, 0x5286f7a8, 0x72a6b0c8))
+    if len(orb_hits) != 1 or fn_of(orb_hits[0]) is None:
+        raise MatchError(f'expected 1 camera orbit controller site, found {len(orb_hits)}')
+    orb_s, _ = fn_of(orb_hits[0])
+    site = orb_hits[0]
+
+    return orb_s, {
+        'site_delta': site - orb_s,
+        'gain_orig': bytes(img[site:site + 4]).hex(),
+        'elapsed_ldr_s2': (es_ldr & 0xffffffe0) | 2,
+    }, {
+        'interval setter': setter_s,
+        'elapsed seconds': es_s,
+        'clamped task step': cs_s,
+    }
 
 
 CUTS = {
@@ -26,18 +128,8 @@ CUTS = {
 # The base is static enrollment evidence, not another supported build row.
 # A forged 1.0.1 build ID takes this rule and rewrites byte-identically to CUTS.
 MATCH_CUTS = {'main': [
-    {'name': 'Monolith malloc region and first arena', 'functions': [
-        {'size': 696, 'fingerprints': ['b00403a9284d46d15659fc765ce9c0d0474170eb6b9fe2369a4fb69f5458bba2'], 'cuts': [
-            (0x10, 'e98340b2', 'e9ff9fd2', 'first arena bump size, low part: mov x9,#0xffff'),
-            (0x20, '4900a0f2', '4900a4f2', 'first arena bump size: 512 MB + 128 KB + 64 KB - 1'),
-            (0xa4, 'ea7b5fb2', 'ea8361b2', 'first arena subtraction, sign extension'),
-            (0xac, 'caffbff2', 'caffbbf2', 'first arena subtraction: -(512 MB + 128 KB)'),
-            (0xbc, '2800c0f2', '4800a4f2', 'first arena stored capacity: 512 MB + 128 KB'),
-        ]},
-        {'size': 16, 'fingerprints': ['df6920c64d84efc7c01f51f9b17e9bd252f9058ed5903bfe6fd5a7ff1a7f4ca3'], 'cuts': [
-            (0, 'e001c0d2', '2000c0d2', 'malloc address region: 60 GB to 4 GB'),
-        ]},
-    ]},
+    {'name': 'Monolith malloc region and first arena',
+     'locate': locate_compact_region_and_arena},
 ]}
 
 
@@ -58,10 +150,11 @@ def camera_step(ctx):
     interval = ctx.address(other['interval setter'], other['interval setter'] + 8)
     elapsed = ctx.address(other['elapsed seconds'])
     assert interval % 8 == elapsed % 8 == 0
-    site = ctx.base + 0x1ec
-    ctx.site(site, 'a8b640bd')  # ldr s8,[x21,#0xb4]: common angular gain
+    f = ctx.found
+    site = ctx.base + f['site_delta']
+    ctx.site(site, f['gain_orig'])
     start = ctx.here()
-    ctx.emit(0xbd40b6a8)  # the original gain load
+    ctx.emit(int.from_bytes(bytes.fromhex(f['gain_orig']), 'little'))  # ldr s8,[x21,#0xb4]: common angular gain
     ctx.emit(ADRP(8, ctx.here(), interval))
     ctx.emit(LDRX(8, 8, (interval & 0xfff) // 8))  # GOT -> interval pointer
     for word in (
@@ -81,7 +174,7 @@ def camera_step(ctx):
     for word in (
         0x1e204022,  # fmov s2,s1: absent frame object clamps to nominal
         0xb4000048,  # cbz x8,+8
-        0xbd626d02,  # ldr s2,[x8,#0x226c]: elapsed seconds
+        f['elapsed_ldr_s2'],  # ldr s2,[x8,#elapsed_off]: elapsed seconds
         0x1e212825,  # fadd s5,s1,s1: upper bound
         0x1e252040,  # fcmp s2,s5
         0x1e22cca5,  # fcsel s5,s5,s2,gt
@@ -104,22 +197,20 @@ def camera_step(ctx):
 # and the timing assumptions below were independently checked in base 1.0.0 and
 # update 1.0.1. The base remains static evidence, not a supported profile build.
 MATCH_STUBS = {'main': [
-    {'name': 'camera angular integration uses elapsed time', 'size': 2780,
-     'fingerprints': ['42a7fb59ce3cc9292102bfb463f9e4a56886e88a998ad8f14999767331b9fb72',
-                      '5d789f70bf12105dd2ae10c6822b8d840055330e9db6893271e4b56349d14c83'],
-     'stub': camera_step, 'fps_required': True,
-     'others': {
-         'interval setter': {'size': 32, 'fingerprints': ['5b3276a0309456b63d7a5ebf4477d5b4249b49b769e9033d540beb29823345ce']},
-         'elapsed seconds': {'size': 32, 'fingerprints': ['4aa168a4c43f8e25311f1983d975a58457ab41b00497892fc6cf433e1a54bd97']},
-         'clamped task step': {'size': 224, 'fingerprints': ['8480c574e5a54f7e9f79b72a4e903daade2896eaa663a517666edb968d013f03']},
-     }},
+    {'name': 'camera angular integration uses elapsed time',
+     'anchor': 'clamped task step + elapsed getter + interval setter + orbit gain',
+     'locate': _locate_camera_step,
+     'others': ('interval setter', 'elapsed seconds', 'clamped task step'),
+     'stub': camera_step,
+     'fps_required': True,
+     'reviewed': [{'site_delta': 0x1ec, 'gain_orig': 'a8b640bd', 'elapsed_ldr_s2': 0xbd626d02}]},
 ]}
 
 BINDING = [
     {'what': 'malloc region 60 GB → 4 GB and its first arena', 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "Monolith's allocator calls nn::os directly; its sizes span two functions matched atomically. The 512 MB first arena is sized for this game; an engine rule needs shared-layout proof and dynamic sizing",
-     'checked': 'both complete functions and their callees in base 1.0.0 and update 1.0.1; forged-build rewrite byte-identical; 1.0.1 opening-field gameplay with the iPhone alias size, first arena 95 MB committed'},
+     'checked': 'structural locator verified against 1.0.0 main and 1.0.1 CUTS'},
     {'what': 'camera angular integration uses elapsed time', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's orbit camera integrates configured angular speed once per update; multiply the loaded gain by its own 30 Hz elapsed-time ratio. Engine input is amplitude state and must not be scaled",
-     'checked': 'complete orbit bodies, scratch-register liveness, unique interval setter, elapsed getter and clamped task-step functions in base 1.0.0 and update 1.0.1'},
+     'checked': 'structural locator verified against 1.0.0 main (orbit gain, interval setter GOT, elapsed seconds getter, clamped task step)'},
 ]

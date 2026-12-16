@@ -1,0 +1,26 @@
+# Ken Follett's The Pillars of the Earth, Visionaire, SDK 14.3.0, NVN
+title_id	010000C013C42000
+program_id	010000C013C42000
+
+name	Ken Follett's The Pillars of the Earth
+ipa	KenFollettsThePillarsOfTheEarth.ipa
+app_category	public.app-category.games
+
+build	v0	1.2.13170	main=16682b2dbfb74a3fff61b657a9548b87	subsdk0=2aef2cffb104ee7c9e212fd2f4c731e9	subsdk1=1da80b86dbec7b78d16ed8f10c688606	subsdk3=c781dd63daf0ddcdb9975da50a198f93
+package	v0
+shader_versions	v0
+
+# subsdk0 contains the SDK and NVN, subsdk1 provides GLSLC and subsdk3 handles movies.
+modules	main subsdk0 subsdk1 subsdk3
+romfs_marker	scenes/scene.vs017
+zip_store	.img:.metallib
+
+# The NPDM declares no system resource. The 3.14 GB heap fits in the 3.25 GB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/characters/=characters /lua/=lua /scenes/=scenes /videos/=videos
+shader_note	Ken Follett's The Pillars of the Earth shaders

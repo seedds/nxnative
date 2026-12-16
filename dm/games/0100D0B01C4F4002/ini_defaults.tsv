@@ -1,0 +1,3 @@
+# The Switch renderer reads this platform-specific file at startup.
+config/mgs4.scalability_NX.ini
+FPS_NX	30	60

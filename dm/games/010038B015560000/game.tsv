@@ -27,9 +27,8 @@ zip_store	.dat:.tga:.usm:.metallib
 
 # ---- Graphics ----
 # The engine reads its .tex files straight into a CPU_UNCACHED | GPU_CACHED | COMPRESSIBLE pool (flags 0xa2) after creating the textures: 231 textures by the title screen, no packaged layout,
-# no WriteTexels, no copies, and writes to an uncached pool need no flush. tex_dirty_upload uploads a registered texture whose pages the CPU wrote after nvnTextureInitialize; without both
-# keys every texture read 0 and the screen stayed black
-tex_flush_upload	on
+# no WriteTexels, no copies, and writes to an uncached pool need no flush. tex_dirty_upload uploads a registered texture whose pages the CPU wrote after nvnTextureInitialize; without it
+# every texture read 0 and the screen stayed black
 tex_dirty_upload	on
 
 # ---- Memory ----

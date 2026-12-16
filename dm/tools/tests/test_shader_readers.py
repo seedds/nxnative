@@ -76,6 +76,34 @@ def xnb_effect(effect: bytes) -> bytes:
     return b'XNBS\x05\x01' + struct.pack('<I', 10 + len(body)) + body
 
 
+class YcdReaders(unittest.TestCase):
+    def test_relative_descriptors_and_stage_bounds(self):
+        data = bytearray(0x140)
+        data[:8] = b'YCD\0\x08\0\0\0'
+        struct.pack_into('<4I', data, 0xc0, 32, 8, 16, 8)
+        ctl, code = fz.VS
+        shader = struct.pack('<II', len(ctl), len(code)) + ctl + code
+        for i, (name, body) in enumerate(((b'sprite.vert.meta', b'ignored!'), (b'sprite.vert.bin', shader))):
+            pos, at = 0xd0 + 32 * i, 0x110 + 17 * i
+            data[at:at + len(name)] = name
+            struct.pack_into('<8I', data, pos, 0, len(name), 16, at - pos - 8, len(body), 8, 16, len(data) - pos - 24)
+            data.extend(body)
+        struct.pack_into('<3Q', data, 0x28, 0xc0, 0x140, len(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sample.pak.yc'
+            path.write_bytes(data)
+            _, shaders, pairs, _ = ss.scan_file_in((str(path), path.name))
+        self.assertEqual(shaders, {ss.skey(*fz.VS): ('/sample.pak.yc#sprite.vert.bin#NVN@0x148', 'vs', *fz.VS)})
+        self.assertFalse(pairs)
+        with self.assertRaisesRegex(SystemExit, 'stage disagrees'):
+            ss.ycd_shaders(data.replace(b'vert.bin', b'frag.bin'), 'sample')
+        for offset, error in ((0xc0, 'directory'), (0xfc, 'name'), (0x10c, 'range'), (0x148, 'lengths')):
+            bad = bytearray(data)
+            struct.pack_into('<I', bad, offset, 0xffffffff)
+            with self.subTest(offset=offset), self.assertRaisesRegex(SystemExit, error):
+                ss.ycd_shaders(bad, 'sample')
+
+
 class MgfxV10Readers(unittest.TestCase):
     def test_embedded_mgfx8_still_parses(self):
         rows = ss.mgfx_shaders(b'prefix' + mgfx_v8_effect() + b'suffix', 'main')

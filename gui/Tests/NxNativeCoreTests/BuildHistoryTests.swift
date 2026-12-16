@@ -397,4 +397,214 @@ final class BuildHistoryTests: XCTestCase {
         XCTAssertNil(history.load(titleID: legacyIOSTID))
         XCTAssertNil(history.cleanableBuildFolder(titleID: legacyIOSTID))
     }
+
+    func testConfirmedCleanupCancelsWhenTargetChangesIsReplacedOrBecomesIneligible() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-confirm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let tid = "01002CD00A51C000"
+        let folderA = root.appendingPathComponent("LocA/\(tid)_build", isDirectory: true)
+        let folderB = root.appendingPathComponent("LocB/\(tid)_build", isDirectory: true)
+        try fm.createDirectory(at: folderA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: folderB, withIntermediateDirectories: true)
+
+        let history = BuildHistory(defaults: defaults, appSupportRoot: appSupport)
+
+        // 1. GUI caches folder A for confirmation.
+        var macCfg = BuildJobConfig()
+        macCfg.inputPath = root.appendingPathComponent("Game.nup").path
+        macCfg.platform = .macApp
+        history.recordCompletedBuild(macCfg, buildFolder: folderA.path, titleID: tid)
+        let confirmedA = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        XCTAssertEqual(confirmedA.folder.path, folderA.path)
+        XCTAssertNotNil(confirmedA.identity)
+
+        // 2. CLI build finishes in folder B and updates last_build.json before user confirms A.
+        let jsonURL = try XCTUnwrap(history.lastBuildURL(titleID: tid))
+        let cliPayload: [String: Any] = [
+            "inputPath": root.appendingPathComponent("Game.nup").path,
+            "platform": "mac-app",
+            "buildFolder": folderB.path
+        ]
+        try JSONSerialization.data(withJSONObject: cliPayload).write(to: jsonURL)
+
+        // Executing the stale confirmation for A must cancel and leave BOTH A and B intact.
+        let mismatch = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: confirmedA.folder,
+            expectedIdentity: confirmedA.identity
+        )
+        if case .cancelled = mismatch {
+            // expected
+        } else {
+            XCTFail("Expected cancellation when target changed from A to B, got \(mismatch)")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: folderA.path))
+        XCTAssertTrue(fm.fileExists(atPath: folderB.path))
+
+        // 3. Reconfirming B, then making B ineligible (run/save appears), cancels without deleting B.
+        let confirmedB = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        XCTAssertEqual(confirmedB.folder.path, folderB.path)
+        let runSave = folderB.appendingPathComponent("run/save", isDirectory: true)
+        try fm.createDirectory(at: runSave, withIntermediateDirectories: true)
+        let ineligible = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: confirmedB.folder,
+            expectedIdentity: confirmedB.identity
+        )
+        if case .cancelled = ineligible {
+            // expected
+        } else {
+            XCTFail("Expected cancellation when folder became ineligible, got \(ineligible)")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: folderB.path))
+        try fm.removeItem(at: folderB.appendingPathComponent("run"))
+
+        // 4. Replacing folder B in-place with a new directory (different inode) cancels confirmation of old B.
+        let movedAside = root.appendingPathComponent("LocB/old_build", isDirectory: true)
+        try fm.moveItem(at: folderB, to: movedAside)
+        try fm.createDirectory(at: folderB, withIntermediateDirectories: true)
+        let replaced = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: confirmedB.folder,
+            expectedIdentity: confirmedB.identity
+        )
+        if case .cancelled = replaced {
+            // expected
+        } else {
+            XCTFail("Expected cancellation when folder identity changed in-place, got \(replaced)")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: folderB.path))
+
+        // 5. Replacing folder B with a symlink is rejected everywhere and never deletes the symlink or its target.
+        let symlinkTarget = root.appendingPathComponent("RealData", isDirectory: true)
+        try fm.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+        try fm.removeItem(at: folderB)
+        try fm.createSymbolicLink(at: folderB, withDestinationURL: symlinkTarget)
+        XCTAssertFalse(BuildFolderCleaner.isCleanable(folderB, savedConfig: macCfg))
+        XCTAssertThrowsError(try BuildFolderCleaner.delete(folderB, savedConfig: macCfg))
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+        let symlinkResult = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: folderB,
+            expectedIdentity: nil
+        )
+        if case .cancelled = symlinkResult {
+            // expected
+        } else {
+            XCTFail("Expected cancellation for symlink build folder, got \(symlinkResult)")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: symlinkTarget.path))
+        try fm.removeItem(at: folderB)
+
+        // 6. Fresh confirmation of an unchanged, eligible real directory deletes it cleanly.
+        try fm.createDirectory(at: folderB, withIntermediateDirectories: true)
+        let freshB = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        let deleted = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: freshB.folder,
+            expectedIdentity: freshB.identity
+        )
+        XCTAssertEqual(deleted, .deleted(freshB.folder))
+        XCTAssertFalse(fm.fileExists(atPath: folderB.path))
+    }
+
+    func testMalformedOrUnreadableSharedHistoryDisablesCleanupWhileLegacyWithoutFileStillWorks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-malformed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let tid = "01002CD00A51C001"
+        let legacyBuild = root.appendingPathComponent("\(tid)_build", isDirectory: true)
+        try fm.createDirectory(at: legacyBuild, withIntermediateDirectories: true)
+
+        let history = BuildHistory(defaults: defaults, appSupportRoot: appSupport)
+
+        // 1. Legitimate legacy installation without last_build.json still resolves and can clean from UserDefaults.
+        var legacyCfg = BuildJobConfig()
+        legacyCfg.inputPath = root.appendingPathComponent("LegacyNSPs").path
+        legacyCfg.platform = .macApp
+        defaults.set(try JSONEncoder().encode(legacyCfg), forKey: BuildHistory.keyPrefix + tid)
+        defaults.set(legacyBuild.path, forKey: BuildHistory.folderPrefix + tid)
+
+        let legacyTarget = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        XCTAssertEqual(legacyTarget.folder.path, legacyBuild.path)
+
+        let jsonURL = try XCTUnwrap(history.lastBuildURL(titleID: tid))
+        try fm.createDirectory(at: jsonURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // 2. Malformed JSON at last_build.json disables cleanup instead of falling back to UserDefaults.
+        try Data("{corrupt json".utf8).write(to: jsonURL)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+        let malformedResult = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: legacyTarget.folder,
+            expectedIdentity: legacyTarget.identity
+        )
+        if case .cancelled = malformedResult {
+            // expected
+        } else {
+            XCTFail("Expected cancellation when shared history is malformed, got \(malformedResult)")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: legacyBuild.path))
+
+        // 3. Non-object JSON disables cleanup.
+        try Data("[1, 2, 3]".utf8).write(to: jsonURL)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+
+        // 4. Undecodable config / buildFolderConfig fails closed instead of running with savedConfig == nil.
+        let badTopConfig: [String: Any] = [
+            "buildFolder": legacyBuild.path,
+            "platform": "unknown-platform"
+        ]
+        try JSONSerialization.data(withJSONObject: badTopConfig).write(to: jsonURL)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+
+        let badNestedConfig: [String: Any] = [
+            "inputPath": legacyCfg.inputPath,
+            "platform": "mac-app",
+            "buildFolder": legacyBuild.path,
+            "buildFolderConfig": ["platform": "ios", "romfsMode": "future-mode"]
+        ]
+        try JSONSerialization.data(withJSONObject: badNestedConfig).write(to: jsonURL)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+
+        // 5. Unreadable existing last_build.json disables cleanup instead of falling back to UserDefaults.
+        if geteuid() != 0 {
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: jsonURL.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: jsonURL.path) }
+            XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: jsonURL.path)
+        }
+
+        // 6. Broken symlink at last_build.json is treated as an existing unreadable record, not absent.
+        try fm.removeItem(at: jsonURL)
+        try fm.createSymbolicLink(
+            at: jsonURL,
+            withDestinationURL: root.appendingPathComponent("does_not_exist.json")
+        )
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+        try fm.removeItem(at: jsonURL)
+
+        // 7. Saving a Mac recipe over a malformed last_build.json does NOT resurrect stale UserDefaults buildFolder.
+        try Data("{corrupt json".utf8).write(to: jsonURL)
+        var updatedMac = legacyCfg
+        updatedMac.seenShadersOnly = true
+        history.save(updatedMac, titleID: tid)
+        XCTAssertNil(history.cleanableBuildTarget(titleID: tid))
+        let rewritten = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: jsonURL)) as? [String: Any])
+        XCTAssertNil(rewritten["buildFolder"])
+
+        // 8. Removing last_build.json restores legitimate legacy UserDefaults behavior and allows cleanup.
+        try fm.removeItem(at: jsonURL)
+        let restoredLegacy = try XCTUnwrap(history.cleanableBuildTarget(titleID: tid))
+        let cleanedLegacy = try history.cleanConfirmedBuildFolder(
+            titleID: tid,
+            expectedFolder: restoredLegacy.folder,
+            expectedIdentity: restoredLegacy.identity
+        )
+        XCTAssertEqual(cleanedLegacy, .deleted(restoredLegacy.folder))
+        XCTAssertFalse(fm.fileExists(atPath: legacyBuild.path))
+    }
 }

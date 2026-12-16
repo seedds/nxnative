@@ -175,6 +175,15 @@ ALIAS_OFFS = set(PATCHES['ALIAS_CUTS'].get(BUILD_ID, ()))
 FPS60_OFFS = set()
 assert ALIAS_OFFS <= {c[0] for c in PATCHES['CUTS'].get(BUILD_ID, [])}, f'ALIAS_CUTS of build {BUILD_ID} name offsets that are not among its CUTS: {sorted(ALIAS_OFFS - {c[0] for c in PATCHES["CUTS"].get(BUILD_ID, [])})}'
 SDK_KEY = 'sdk' if NAME == 'sdk' or (NAME.startswith('subsdk') and NAME[6:].isdigit() and (b'NintendoSDK_nnSdk-' in IMG or b'NintendoSdk_nnSdk-' in IMG)) else NAME
+_MATCH_IMAGE = None
+def _match_image():
+    global _MATCH_IMAGE
+    if _MATCH_IMAGE is None:
+        from nso_match import Image, MatchError
+        try: _MATCH_IMAGE = Image(IMG, TEXT_END)
+        except MatchError: _MATCH_IMAGE = IMG
+    return _MATCH_IMAGE
+
 if BUILD_ID not in PATCHES['CUTS']:
     from nso_match import resolve
     profile = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
@@ -191,8 +200,8 @@ if BUILD_ID not in PATCHES['CUTS']:
             if bid: own.add(bid)
             if bid and bid != BUILD_ID and PATCHES['CUTS'].get(bid): known.append((bid, c[2], len(PATCHES['CUTS'][bid])))
     outcomes, sdk_outcomes = [], []
-    cuts += resolve(IMG, TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
-    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(SDK_KEY, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
+    cuts += resolve(_match_image(), TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
+    cuts += resolve(_match_image(), TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(SDK_KEY, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS, fps_60=FPS60_OFFS)
     if BUILD_ID not in own and (known or outcomes or sdk_outcomes):   # a build the game was brought up on lost nothing
         os.makedirs(outdir, exist_ok=True)
         with open(os.path.join(outdir, NAME + '.match.tsv'), 'w') as f:
@@ -207,7 +216,7 @@ cuts = [c for c in cuts if c[0] not in FPS60_OFFS]
 FS_MATCH = None
 if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
     from nso_match import locate_stub
-    FS_MATCH = locate_stub(IMG, TEXT_END, PATCHES['MATCH_FRAME_STEP'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, []))
+    FS_MATCH = locate_stub(_match_image(), TEXT_END, PATCHES['MATCH_FRAME_STEP'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, []))
 # Ordinary matched stubs do not declare a frame step. Keep their FPS dependency
 # separate: finding the engine interval alone does not prove every consumer scales.
 STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
@@ -217,12 +226,12 @@ NATIVE_FPS_BLOCKED = bool(FPS_REQUIRED_STUBS)
 STUB_MATCHES = []
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
     from nso_match import locate_stubs
-    STUB_MATCHES = locate_stubs(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
+    STUB_MATCHES = locate_stubs(_match_image(), TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
 SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(SDK_KEY, [])
 SHARED_STUB_MATCHES = []
 if SHARED_STUB_RULES:
     from nso_match import locate_stubs
-    SHARED_STUB_MATCHES = locate_stubs(IMG, TEXT_END, SHARED_STUB_RULES, red=False)
+    SHARED_STUB_MATCHES = locate_stubs(_match_image(), TEXT_END, SHARED_STUB_RULES, red=False)
 # Keep the timing data on the writable page just after the key page. When that
 # is also the start of the appended patch area, move the executable area up.
 HAS_FRAME_STEP = NAME == 'main' and bool(BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH)
@@ -290,6 +299,15 @@ FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
 if FROMSOFT_FLIPPER_TABLE is not None: print(f'{NAME}: {fromsoft_flipper_why} (fps_target.py)')
 elif fromsoft_flipper_why.startswith('[RED] '): print(f'[RED] {NAME}: {fromsoft_flipper_why[6:]}: the host cannot write it')
+NLG_LIMIT_MS, nlg_why = fps_target.find_nlg_limiter(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, '')
+if NLG_LIMIT_MS is not None: print(f'{NAME}: {nlg_why} (fps_target.py)')
+elif nlg_why.startswith('[RED] '): print(f'[RED] {NAME}: {nlg_why[6:]}: the host cannot write it')
+CRITERION_TIMING, criterion_why = (
+    fps_target.find_criterion_timing(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, DATA_OFF, DATA_END)
+    if NAME == 'main' else (None, '')
+)
+if CRITERION_TIMING is not None: print(f'{NAME}: {criterion_why} (fps_target.py)')
+elif criterion_why.startswith('[RED] '): print(f'[RED] {NAME}: {criterion_why[6:]}: the host cannot write it')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -323,6 +341,18 @@ for _c in UE_CALLS or ():
     struct.pack_into('<I', IMG, _c, NOP)
 if UE_CALLS: print(f'{NAME}: {ue_why}')
 elif ue_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_why[6:]}: Unreal\'s own allocator runs')
+UE3_MALLOC, ue3_why = (
+    ue_malloc.find_ue3(ORIG_TEXT + bytes(IMG[TEXT_END:]), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if not UE_CALLS and not ue_why.startswith('[RED] ') else (None, '')
+)
+if UE3_MALLOC:
+    if struct.unpack_from('<I', IMG, UE3_MALLOC[2])[0] != UE3_MALLOC[3]:
+        print(f'[RED] {NAME}: {ue3_why}: rewritten without the allocator cut; Unreal\'s own allocator runs')
+        UE3_MALLOC = None
+    else:
+        print(f'{NAME}: {ue3_why}')
+elif ue3_why.startswith('[RED] '):
+    print(f'[RED] {NAME}: {ue3_why[6:]}: Unreal\'s own allocator runs')
 
 # ---- Unity's ALLOC_BUCKET BucketAllocator (main: dm/tools/unity_bucket.py finds its construction by the allocator's name, without a build ID) ----
 # Unity 2019 reserves (255 + 1) x 4 MB for it at once; its block limit is cut to what 256 MB holds (a platform limit: an iPhone's alias region is 4.375 GB)
@@ -1629,7 +1659,7 @@ obs += region_obs
 # With FRAME_STEP_VARIABLE the host publishes one aligned u64 at +0x300 (low f32: elapsed interval in 30 Hz units,
 # high u32: its carried whole-vsync count, zero pair selects the integer path). The guest latches the ratio at +0x30c,
 # may keep per-frame accounting at +0x308, and accumulates fractional seconds consumed at +0x18.
-# Breath of the Wild has one private 32-bit phase at +0x320 through +0x338 for each of its seven VFR ramps.
+# Breath of the Wild has one private 32-bit phase at +0x320 through +0x338 for each of its seven VFR ramps, and eight 128-byte per-world Havok deactivation slots at +0x340 through +0x73f.
 # A build's stubs are FRAME_STEP[build ID](ctx) in its patches.py: ctx.here() / ctx.emit(word) assemble into the patch area, ctx.site(offset, original bytes) asserts a site and that it is
 # no rewrite site, ctx.put(offset, words, reason) writes it (listed with the cuts), ctx.state is the state page's offset, ctx.render_scale = n marks a render-scale stub that takes scales up to n (1: it only lowers the game's size),
 # ctx.step_max = n says the stubs hand the game steps of at most n vsyncs (its own interval logic stops there; 0 = FSTEP_MAX, 3), so the host holds frames and pays back at most n,
@@ -2178,12 +2208,17 @@ with open(P('fixups.tsv'), 'w') as f:
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
+    elif UE3_MALLOC:
+        f.write(f'# UE_MALLOC_VT\t{UE3_MALLOC[1]:#x}\n# UE_MALLOC_OBJ\t{UE3_MALLOC[0]:#x}\n# UE_MALLOC_CUT\t{UE3_MALLOC[2]:#x}\n# UE_MALLOC_CUT_INSN\t{UE3_MALLOC[3]:#x}\n')
     if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
+    if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
+    if CRITERION_TIMING is not None:
+        f.write(f'# CRITERION_MODE_OFF\t{CRITERION_TIMING[0]:#x}\n# CRITERION_STEP_PTR\t{CRITERION_TIMING[1]:#x}\n# CRITERION_TICKS_OFF\t{CRITERION_TIMING[2]:#x}\n')
     if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
     if FPS_CUTS: f.write(f'# FPS_CUT_MODE\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')

@@ -135,11 +135,12 @@ class NoTree(ValueError):
 # {(class ID, type hash): (root type, layout)}. The layout is one struct per line, "Name: type field; type field; …", in serialization order. A type is a primitive, a struct of the layout,
 # string, vector<element name:type>, map<data:pair(key type,value type)>; a trailing ~ = the container's Array is not aligned after it, ! = the field itself is aligned after it (the 0x4000 flags).
 # The structs up to SerializedProgramParameters are the same in both layouts below
+_HASH128 = 'Hash128: ' + '; '.join(f'UInt8 bytes[{i}]' for i in range(16))
 _SHADER_COMMON = '''
 SerializedTextureProperty: string m_DefaultName; int m_TexDim
 SerializedProperty: string m_Name; string m_Description; vector<data:string> m_Attributes; int m_Type; unsigned int m_Flags; float m_DefValue[0]; float m_DefValue[1]; float m_DefValue[2]; float m_DefValue[3]; SerializedTextureProperty m_DefTexture
 SerializedProperties: vector<data:SerializedProperty> m_Props
-Hash128: ''' + '; '.join(f'UInt8 bytes[{i}]' for i in range(16)) + '''
+''' + _HASH128 + '''
 SerializedShaderFloatValue: float val; string name
 SerializedShaderRTBlendState: SerializedShaderFloatValue srcBlend; SerializedShaderFloatValue destBlend; SerializedShaderFloatValue srcBlendAlpha; SerializedShaderFloatValue destBlendAlpha; SerializedShaderFloatValue blendOp; SerializedShaderFloatValue blendOpAlpha; SerializedShaderFloatValue colMask
 SerializedStencilOp: SerializedShaderFloatValue pass; SerializedShaderFloatValue fail; SerializedShaderFloatValue zFail; SerializedShaderFloatValue comp
@@ -261,6 +262,10 @@ SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'v
 SHADER_2020_1 = SHADER_2019_4.replace(
     'SerializedShaderFloatValue culling; ', 'SerializedShaderFloatValue culling; SerializedShaderFloatValue conservative; ').replace(
     'BufferBinding: int m_NameIndex; int m_Index\n', 'BufferBinding: int m_NameIndex; int m_Index; int m_ArraySize\n')
+# Unity 2020.2.0f1 adds four arrays to each pass, still with the 2020.1 subprogram parameters.
+# All 1,531 nodes and alignment flags match AssetRipper's StructsDump/release/2020.2.0f1.dump.
+SHADER_2020_2 = _HASH128 + '\n' + SHADER_2020_1.replace('SerializedPass: ',
+    'SerializedPass: vector<data:Hash128> m_EditorDataHash; vector<data:UInt8> m_Platforms; vector<data:UInt16> m_LocalKeywordMask; vector<data:UInt16> m_GlobalKeywordMask; ')
 # The Unity 2022.3 ComputeShader (Monster Train 2, Unity 2022.3.54f1: 12 in Data/sharedassets2.assets, which carries no type trees, and no bundle has one), from Unity 2022.3.54f1's type tree
 # as AssetRipper's TypeTreeDumps records it (StructsDump/release/2022.3.54f1.dump). Each kernel variant's code is a program code of one stage, compute (the layout of a Shader's subprogram code)
 COMPUTE_2022_3 = '''ComputeShaderResource: string name; string generatedName; int bindPoint; int samplerBindPoint; int texDimension
@@ -361,6 +366,7 @@ KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751'))
                (CLASS_SHADER, bytes.fromhex('2ec7223dce3af4232b14ae1441bd7999')): ('Shader', SHADER_6000_0),
                (CLASS_SHADER, bytes.fromhex('57f0dd2d4ef24437b4655529a673a936')): ('Shader', SHADER_6000_3),
                (CLASS_SHADER, bytes.fromhex('a30e3dcf6c6d25153d6f64e5e41caf4e')): ('Shader', SHADER_2020_3),
+               (CLASS_SHADER, bytes.fromhex('472bfa4c1a5c40f3919aaa36ff509188')): ('Shader', SHADER_2020_2),
                (CLASS_SHADER, bytes.fromhex('31c1d774d30883c78dfe966a3fc76e7e')): ('Shader', SHADER_2020_1),
                (CLASS_SHADER, bytes.fromhex('ed2a06ce7fb8203f6efb5ab5e0ce20d5')): ('Shader', SHADER_2019_4),
                (CLASS_SHADER, bytes.fromhex('8db760073e1392061e4a36995f0735af')): ('Shader', SHADER_2018_3),

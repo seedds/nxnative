@@ -428,6 +428,48 @@ static void budget_stop_case(NSString *dir) {
     g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
 }
 
+static WarmTask *make_warm_task(int kind, NSString *vkey, NSString *fkey, NSString *tkey, NSUInteger nrows) {
+    WarmTask *t = [WarmTask new];
+    t->kind = kind;
+    if (kind == 2) { t->key = vkey; t->stage = 5; }
+    else {
+        t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
+        t->rs = [NSMutableArray arrayWithCapacity:nrows];
+        NSData *dummy = [NSData dataWithBytes:"x" length:1];
+        for (NSUInteger i = 0; i < nrows; i++) [t->rs addObject:dummy];
+    }
+    return t;
+}
+
+static void warm_order_case(void) {
+    EXPECT("warm_order: empty array stays empty", 0, warm_order(@[]).count);
+    WarmTask *solo = make_warm_task(2, @"c_only", nil, nil, 1);
+    NSArray<WarmTask *> *one = warm_order(@[solo]);
+    EXPECT("warm_order: single task stays unchanged", 1, one.count == 1 && one[0] == solo);
+
+    // Interleave C, R, and M tasks:
+    //   ts_big (M, task shader): 4 rows (t4, t6, t8, t10) — outranks all R chains (#4074)
+    //   vs_a (R): 1 + 2 = 3 rows (t3, t9) and vs_b (R): 2 + 1 = 3 rows (t1, t7) — equal counts grouped by key in list order
+    //   ms_solo (M, mesh shader): 2 rows (t2 without task + t8 with ts_big) — t2 ranks by mesh count (2) ahead of singletons
+    //   single-row tasks (t0 C, t5 R, t11 M): keep original list order
+    WarmTask *t0 = make_warm_task(2, @"c0", nil, nil, 1);
+    WarmTask *t1 = make_warm_task(1, @"vs_b", @"fs0", nil, 2);
+    WarmTask *t2 = make_warm_task(3, @"ms_solo", @"fs0", nil, 1);
+    WarmTask *t3 = make_warm_task(1, @"vs_a", @"fs0", nil, 1);
+    WarmTask *t4 = make_warm_task(3, @"ms0", @"fs0", @"ts_big", 1);
+    WarmTask *t5 = make_warm_task(1, @"vs_single", @"fs0", nil, 1);
+    WarmTask *t6 = make_warm_task(3, @"ms1", @"fs0", @"ts_big", 1);
+    WarmTask *t7 = make_warm_task(1, @"vs_b", @"fs1", nil, 1);
+    WarmTask *t8 = make_warm_task(3, @"ms_solo", @"fs1", @"ts_big", 1);
+    WarmTask *t9 = make_warm_task(1, @"vs_a", @"fs1", nil, 2);
+    WarmTask *t10 = make_warm_task(3, @"ms2", @"fs0", @"ts_big", 1);
+    WarmTask *t11 = make_warm_task(3, @"ms_one", @"fs0", nil, 1);
+
+    NSArray<WarmTask *> *got = warm_order(@[t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]);
+    NSArray<WarmTask *> *want = @[t4, t6, t8, t10, t3, t9, t1, t7, t2, t0, t5, t11];
+    EXPECT("warm_order: longest claimed-shader chains first across R/M/C, grouped stably", 1, [got isEqualToArray:want]);
+}
+
 static NSString *compile_only_manifest(NSString *dir) {
     pso_key k0 = {0}, k1 = {0}, k_depth = {0};
     k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
@@ -499,19 +541,26 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             }
         }
     } else if (!strcmp(mode, "--compile-only-warm")) {
-        // Plant an extra obsolete indexed archive file beside the live files from cold run so arch_sweep retires only it.
+        // Plant an obsolete plain file, an obsolete pulling-base file (like an aborted prebuild left behind when DM_PSO_PREBUILD=0, #4075),
+        // and a stale prebuilt.tsv beside the live files from cold run so warm_start() -> prepare_prebuild() sweeps them automatically.
         NSArray<NSString *> *live = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil]
             filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
         EXPECT("warm compile-only: cold run left live archive files", 1, live.count >= 1);
         NSString *obs = [arch stringByAppendingPathComponent:@"99999-1.mtl4a"];
+        NSString *obsp = [arch stringByAppendingPathComponent:@"p99998.mtl4a"];
+        NSString *stale_stamp = [arch stringByAppendingPathComponent:@"prebuilt.tsv"];
         if (live.count) {
             EXPECT("warm compile-only: copied obsolete fixture", 1,
                    [NSFileManager.defaultManager copyItemAtPath:[arch stringByAppendingPathComponent:live[0]] toPath:obs error:nil]);
-            uint64_t dead_key = 0xdeadbeefcafebabeull;
+            EXPECT("warm compile-only: copied obsolete pulling fixture", 1,
+                   [NSFileManager.defaultManager copyItemAtPath:[arch stringByAppendingPathComponent:live[0]] toPath:obsp error:nil]);
+            uint64_t dead_key = 0xdeadbeefcafebabeull, dead_key2 = 0xdeadbeefcafebabfull;
             NSData *dk = [NSData dataWithBytes:&dead_key length:sizeof dead_key];
+            NSData *dk2 = [NSData dataWithBytes:&dead_key2 length:sizeof dead_key2];
             EXPECT("warm compile-only: wrote obsolete index", 1, arch_keys_write(arch_keys_path(obs), dk, 1));
+            EXPECT("warm compile-only: wrote obsolete pulling index", 1, arch_keys_write(arch_keys_path(obsp), dk2, 1));
+            EXPECT("warm compile-only: wrote stale stamp", 1, [@"chain\toldchain\ndepth\tnear=-w\npairs\t0\t0000000000000000\nlibs\tall\n" writeToFile:stale_stamp atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         }
-        atomic_store(&g_sweep_pairs, 1);
         warm_start();
         EXPECT("warm compile-only: active", 1, atomic_load(&g_warm_compile_only));
         EXPECT("warm compile-only: 0 bases compiled", 0, atomic_load(&g_warm_compiled));
@@ -520,7 +569,10 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         EXPECT("warm compile-only: 0 specializations", 0, g_pb_spec);
         EXPECT("warm compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
         EXPECT("warm compile-only: triggers arch_sweep", 1, atomic_load(&g_sweep_warm));
-        EXPECT("warm compile-only: arch_sweep retired unused obsolete file", 0, [NSFileManager.defaultManager fileExistsAtPath:obs]);
+        EXPECT("warm compile-only: DM_PSO_PREBUILD=0 sets full sweep without pair walk", 3, atomic_load(&g_sweep_pairs));
+        EXPECT("warm compile-only: arch_sweep retired unused obsolete plain file", 0, [NSFileManager.defaultManager fileExistsAtPath:obs]);
+        EXPECT("warm compile-only: arch_sweep retired unused obsolete pulling file", 0, [NSFileManager.defaultManager fileExistsAtPath:obsp]);
+        EXPECT("warm compile-only: arch_sweep unlinked stale prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:stale_stamp]);
         for (NSString *lf in live)
             EXPECT("warm compile-only: arch_sweep preserved live file", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:lf]]);
     } else if (!strcmp(mode, "--compile-only-compact")) {
@@ -629,7 +681,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
         return run_compile_only_sub(argv[1], @(argv[2]), @(argv[3]));
     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
-    unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
+    unsetenv("DM_NVN_HILITE"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
     char dir[] = "/tmp/t_pso_warm.XXXXXX"; if (!mkdtemp(dir)) return 1;
     mtl_init();
     if (!fixtures(@(dir))) { fprintf(stderr, "failed to compile synthetic shader fixtures\n"); [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil]; return 1; }
@@ -640,6 +692,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     native_mesh(@(dir));
     geometry_reader(@(dir));
     budget_stop_case(@(dir));
+    warm_order_case();
     if (g_comp4) run_compile_only_suite(argv[0], @(dir));
     const char *mode = getenv("DM_PSO_MTL4");
     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);

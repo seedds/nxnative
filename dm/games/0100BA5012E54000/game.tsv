@@ -1,0 +1,28 @@
+# Quake, Switch update 1.9.
+
+title_id	0100BA5012E54000
+program_id	0100BA5012E54000
+name	Quake
+ipa	Quake.ipa
+app_category	public.app-category.games
+
+build	v589824	1.9	main=6754b00b77346e7b6fec9e843886ad3a	subsdk2=7e5b952013e907d36f2dda62210eabb2	sdk=5f92c62d545bd33edcc4fc1353350873
+package	v589824
+shader_versions	v589824
+
+# The host supplies the Vulkan and OpenGL imports. Keep the GLSLC module.
+modules	main subsdk2 sdk
+romfs_marker	mg1/pak0.pak
+zip_store	.kpf:.nro:.ogg:.pak:.metallib
+
+# A 3 GiB heap region covers the 2.91 GiB startup request. The NPDM declares no system resource memory.
+mem_reserve	0xf0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the NVN depth range observed at startup when preparing pipelines offline.
+depth_mode	zero
+shader_groups	/mg3/=mg3 /id1/=id1 /hipnotic/=hipnotic /rogue/=rogue /dopa/=dopa /mg1/=mg1 /.nrr/=nrr /ctf/=ctf /nro/=nro
+shader_note	Quake shaders

@@ -79,11 +79,11 @@ def _read(p):
 
 
 def install_chunks(romfs):
-    """{persistentIndex (u32): the install chunk's folder under the platform, 'superbundlelayout/<name>'} from Data/layout.toc"""
+    """Map each persistentIndex (or ordinal in older layouts) to its install folder."""
     d = _read(os.path.join(romfs, 'Data', 'layout.toc'))
     (_, lay), _ = dbobject(d, TOC_BODY)
     if not isinstance(lay, dict) or 'installManifest' not in lay: raise ValueError('Data/layout.toc: no installManifest')
-    return {c['persistentIndex'] & 0xffffffff: c['name'] for c in lay['installManifest']['installChunks']}
+    return {c.get('persistentIndex', i) & 0xffffffff: c['name'] for i, c in enumerate(lay['installManifest']['installChunks'])}
 
 
 def tocs(romfs):
@@ -97,44 +97,52 @@ def tocs(romfs):
                 if f.endswith('.toc'): yield platform, os.path.join(dp, f)
 
 
-def toc_bundles(d, what='toc'):
-    """[[(cas id, offset, stored size), …] per bundle] of a superbundle .toc (entry 0 the manifest); [] for a toc without a body"""
+def toc_bundles(d, what, sb=None):
+    """Yield manifest location and item entries. Frostbite 2018 puts big-endian manifests
+    in a separate .sb and uses four-byte cas IDs (reserved, patch, chunk ordinal, file)."""
     if d[:4] != TOC_MAGIC: raise ValueError(f'{what}: not a Frostbite toc (magic {bytes(d[:4]).hex()})')
-    if len(d) < TOC_BODY + 0x20: return []
+    if len(d) < TOC_BODY + 0x20: return
     B = TOC_BODY; bo, nb = struct.unpack_from('>II', d, B + 4)
-    out = []
     for i in range(nb):
         _, sz, off = struct.unpack_from('>IIQ', d, B + bo + 16 * i)
-        s = B + off; end = s + (sz & 0xffffff)
-        if end > len(d): raise ValueError(f'{what}: bundle {i}\'s data runs past the end')
-        fo, n, p = struct.unpack_from('>III', d, s + 8)
-        p += s; fo += s; cas, ents = None, []
-        if fo + n > end: raise ValueError(f'{what}: bundle {i}\'s flags run past its data')
+        data, s = (sb, off) if sb is not None else (d, B + off)
+        end = s + (sz & 0xffffff)
+        if end > len(data) or end < s + 20: raise ValueError(f'{what}: bundle {i} outside the file')
+        mo, ml, fo, n, entries = struct.unpack_from('>5I', data, s)
+        p = s + entries; fo += s; cas, ents = None, []
+        if not s + 20 <= p <= fo <= end - n: raise ValueError(f'{what}: bundle {i} entries or flags outside its data')
+        width, mask = (4, 1) if sb is not None else (8, 0x80)
         for k in range(n):
-            if d[fo + k] & 0x80 or cas is None: cas = bytes(d[p:p + 8]); p += 8
-            ents.append((cas,) + struct.unpack_from('>II', d, p)); p += 8
-        if p != fo: raise ValueError(f'{what}: bundle {i}\'s entries end at {p - s:#x}, its flags start at {fo - s:#x}')
-        out.append(ents)
-    return out
+            if data[fo + k] & mask or cas is None: cas = bytes(data[p:p + width]); p += width
+            if p + 8 > fo: raise ValueError(f'{what}: bundle {i} entries overlap its flags')
+            ents.append((cas,) + struct.unpack_from('>II', data, p)); p += 8
+        if p != fo: raise ValueError(f'{what}: bundle {i} entries end at {p - s:#x}, flags start at {fo - s:#x}')
+        if sb is not None:
+            if mo < 20 or ml < 36 or mo + ml > entries:
+                raise ValueError(f'{what}: bundle {i} manifest outside its header')
+            yield (None, s + mo, ml), ents
+        else:
+            if not ents: raise ValueError(f'{what}: bundle {i} has no manifest entry')
+            yield ents[0], ents[1:]
 
 
 def cas_path(romfs, platform, cid, chunks):
     """The cas file a cas id names"""
-    pi, n = struct.unpack_from('>IH', cid, 2)
+    pi, n = cid[2:] if len(cid) == 4 else struct.unpack_from('>IH', cid, 2)
     if pi not in chunks: raise ValueError(f'cas id {cid.hex()}: no install chunk has persistentIndex {pi:#x}')
     return os.path.join(romfs, 'Patch' if cid[1] else 'Data', platform, *(p for p in chunks[pi].split('/') if p), f'cas_{n:02d}.cas')
 
 
-def manifest(d, off):
-    """A bundle manifest at off in a cas file → (manifest length, [(ebx name, size)], [(res name, size, type)], [(chunk GUID, logical offset, logical size)])"""
-    hl = struct.unpack_from('>I', d, off)[0]; magic, tot, ne, nr, nc, so = struct.unpack_from('<6I', d, off + 4)
+def manifest(d, off, order='<'):
+    """A bundle manifest in a cas or sb file → (manifest length, [(ebx name, size)], [(res name, size, type)], [(chunk GUID, logical offset, logical size)])"""
+    hl = struct.unpack_from('>I', d, off)[0]; magic, tot, ne, nr, nc, so = struct.unpack_from(order + '6I', d, off + 4)
     if magic != BUNDLE_MAGIC: raise ValueError(f'no bundle manifest at {off:#x} (magic {magic:#x})')
     if ne + nr + nc != tot: raise ValueError(f'bundle manifest at {off:#x}: {ne} + {nr} + {nc} items, not the {tot} it counts')
     h = off + 4; p = h + 0x20 + 20 * tot
-    ebx = [struct.unpack_from('<II', d, p + 8 * i) for i in range(ne)]; p += 8 * ne
-    res = [struct.unpack_from('<II', d, p + 8 * i) for i in range(nr)]; p += 8 * nr
-    types = struct.unpack_from(f'<{nr}I', d, p); p += 4 * nr + 24 * nr
-    ch = [struct.unpack_from('<16sII', d, p + 24 * i) for i in range(nc)]
+    ebx = [struct.unpack_from(order + 'II', d, p + 8 * i) for i in range(ne)]; p += 8 * ne
+    res = [struct.unpack_from(order + 'II', d, p + 8 * i) for i in range(nr)]; p += 8 * nr
+    types = struct.unpack_from(f'{order}{nr}I', d, p); p += 4 * nr + 24 * nr
+    ch = [struct.unpack_from(order + '16sII', d, p + 24 * i) for i in range(nc)]
     def name(o):
         a = h + so + o; e = d.find(b'\0', a, h + hl)
         if e < 0: raise ValueError(f'bundle manifest at {off:#x}: a name at {a - off:#x} runs past the manifest')
@@ -152,12 +160,14 @@ def resources(romfs, rtype):
         return maps[p]
     try:
         for platform, t in tocs(romfs):
-            for ents in toc_bundles(_read(t), t):
-                cid, off, size = ents[0]
-                mlen, ebx, res, ch = manifest(view(cas_path(romfs, platform, cid, chunks)), off)
+            sibling = t[:-4] + '.sb'
+            sb = _read(sibling) if os.path.exists(sibling) else None
+            for (cid, off, size), ents in toc_bundles(_read(t), t, sb):
+                if cid is None: mlen, ebx, res, ch = manifest(sb, off, '>')
+                else: mlen, ebx, res, ch = manifest(view(cas_path(romfs, platform, cid, chunks)), off)
                 if mlen != size: raise ValueError(f'{t}: a bundle manifest of {mlen:#x} bytes, the toc says {size:#x}')
-                if len(ebx) + len(res) + len(ch) != len(ents) - 1: raise ValueError(f'{t}: a bundle of {len(ebx) + len(res) + len(ch)} items with {len(ents) - 1} entries')
-                for (nm, sz, ty), (c, o, s) in zip(res, ents[1 + len(ebx):]):
+                if len(ebx) + len(res) + len(ch) != len(ents): raise ValueError(f'{t}: a bundle of {len(ebx) + len(res) + len(ch)} items with {len(ents)} entries')
+                for (nm, sz, ty), (c, o, s) in zip(res, ents[len(ebx):]):
                     if ty == rtype: out[(cas_path(romfs, platform, c, chunks), o, s)] = (sz, nm)
     finally:
         for m in maps.values(): m.close()
@@ -174,7 +184,7 @@ def read(d, off, stored, size, decode):
         if cs & 0xf0 != 0x70 or o + 8 + c > end: raise ValueError(f'a damaged block at {o:#x} ({bytes(d[o:o + 8]).hex()})')
         blk = d[o + 8:o + 8 + c]
         if codec == 0: out += blk
-        elif codec == 0x19: out += decode(bytes(blk), n)
+        elif codec in (0x15, 0x19): out += decode(bytes(blk), n)
         else: raise ValueError(f'block at {o:#x}: codec {codec:#x} is not known')
         o += 8 + c
     if len(out) != size: raise ValueError(f'item at {off:#x}: {len(out):#x} bytes decoded, not {size:#x}')

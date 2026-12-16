@@ -94,6 +94,24 @@ class FrostbiteTests(unittest.TestCase):
         self.assertEqual(Path(cas).parts[-2:], ('installpackage_00', 'cas_01.cas'))
         self.assertEqual((off, stored), (len(self.man), len(self.items[0])))
 
+    def test_external_superbundle(self):
+        root = Path(self.root)
+        chunks = dbo_obj('installChunks', [dbo_obj(None, [dbo_str('name', 'first')]),
+                                           dbo_obj(None, [dbo_str('name', 'second')])], kind=1)
+        (root / 'Data/layout.toc').write_bytes(toc_file(dbo_obj(None, [dbo_obj('installManifest', [chunks])])))
+        # One big-endian resource in a Patch file of chunk 1. The manifest itself lives in test.sb.
+        body = struct.pack('>8I', fb.BUNDLE_MAGIC, 1, 0, 1, 0, 88, 0, 0) + bytes(20)
+        body += struct.pack('>3I', 0, 42, fb.COMPILED_BYTECODE) + bytes(24) + b'example\0'
+        man = struct.pack('>I', len(body)) + body
+        p = 32 + len(man)
+        sb = struct.pack('>8I', 32, len(man), p + 12, 1, p, p, p, 0) + man
+        sb += struct.pack('>4BII', 0, 1, 1, 2, 123, 30) + bytes([1])
+        (root / 'Data/NX/test.sb').write_bytes(bytes(4) + sb)
+        toc = struct.pack('>24I', 0, 0x60, 1, *([0] * 21)) + struct.pack('>IIQ', 0, len(sb), 4)
+        (root / 'Data/NX/test.toc').write_bytes(toc_file(toc))
+        self.assertEqual(fb.resources(self.root, fb.COMPILED_BYTECODE),
+                         {(str(root / 'Patch/NX/second/cas_02.cas'), 123, 30): (42, 'example')})
+
     def test_patch_table_references_base_cas_on_same_platform(self):
         root = Path(self.root)
         (root / 'Data/NX').rename(root / 'Data/Sprout')
@@ -118,13 +136,14 @@ class FrostbiteTests(unittest.TestCase):
         self.assertEqual(fb.nvn_shader(shader), (code, ctl))
         with self.assertRaisesRegex(ValueError, '2NVN record'): fb.nvn_shader(shader[:-1])
 
-    def test_decoded_blocks(self):   # codec 0x19 goes to the decoder with the block's raw size
+    def test_decoded_blocks(self):
         data = b'0123456789' * 10
-        d = block(data[:60], 0x19, b'A' * 7) + block(data[60:])
-        seen = []
-        def decode(comp, n): seen.append((comp, n)); return data[:n]
-        self.assertEqual(fb.read(d, 0, len(d), len(data), decode), data)
-        self.assertEqual(seen, [(b'A' * 7, 60)])
+        for codec in (0x15, 0x19):
+            d = block(data[:60], codec, b'A' * 7) + block(data[60:])
+            seen = []
+            def decode(comp, n): seen.append((comp, n)); return data[:n]
+            self.assertEqual(fb.read(d, 0, len(d), len(data), decode), data)
+            self.assertEqual(seen, [(b'A' * 7, 60)])
 
     def test_cas_path_and_frostbite_jobs_use_native_separators(self):
         class _WinOS:

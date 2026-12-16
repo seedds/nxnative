@@ -4082,6 +4082,157 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_xc3_event_completion_locator(self):
+        import struct
+        from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+        import nso_asm
+        from nso_match import MatchError
+        m = MODS[REPO / 'dm/games/010074F013262000/patches.py']
+        locate = m._locate_event_completion
+        stub = m._event_completion_step
+
+        end_fn, alt_end_fn, base_fn, track_fn, setter_fn = 0x200, 0x240, 0x300, 0x500, 0x700
+        got_cur, got_prev, global_cur = 0x2100, 0x2108, 0x2300
+
+        def b19(op, pc, tgt):
+            return op | ((((tgt - pc) // 4) & 0x7ffff) << 5)
+
+        def mov_const32(reg, val):
+            return [0x52800000 | ((val & 0xffff) << 5) | reg, 0x72a00000 | (((val >> 16) & 0xffff) << 5) | reg]
+
+        def build(
+            *,
+            base_r30=8,
+            base_r001=8,
+            track_r30=21,
+            track_r001=22,
+            pad_base=0,
+            interleaved_setter=False,
+            drop_001=False,
+            mismatch_callee=False,
+            drop_ge=False,
+            live_x8=False,
+            branch_to_site=False,
+            drop_setter=False,
+        ):
+            # Monolith 32-byte interval setter: sequential (ADRP/LDR/ADRP/LDR) or interleaved (ADRP/ADRP/LDR/LDR).
+            s_a0, s_l0 = nso_asm.ADRP(8, setter_fn, got_cur), nso_asm.LDRX(8, 8, (got_cur & 0xfff) // 8)
+            s_a1, s_l1 = nso_asm.ADRP(9, setter_fn + (4 if interleaved_setter else 8), got_prev), nso_asm.LDRX(9, 9, (got_prev & 0xfff) // 8)
+            s_words = ([s_a0, s_a1, s_l0, s_l1] if interleaved_setter else [s_a0, s_l0, s_a1, s_l1]) + [
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+
+            # base_fn (b.mi check): bl get_end_time; mov wR30, 1/30; fmov s1, wR30; mov wR001, 0.001; fmov s2, wR001; fadd s0, s0, s1; ldr s1, [x20, #0x10]; fadd s1, s1, s2; fcmp s1, s0; b.mi
+            b_words = [0xd503201f] * pad_base
+            if branch_to_site:
+                b_words.append(_branch_enc(0x14000000, base_fn + len(b_words) * 4, base_fn + (len(b_words) + 4) * 4))
+            b_words.append(_branch_enc(0x94000000, base_fn + len(b_words) * 4, end_fn))
+            b_words.extend(mov_const32(base_r30, 0x3d088889))
+            base_site = len(b_words) * 4
+            base_fmov = 0x1e270001 | (base_r30 << 5)
+            b_words.append(base_fmov)
+            if not drop_001:
+                b_words.extend(mov_const32(base_r001, 0x3a83126f))
+            b_words.extend([
+                0x1e270002 | (base_r001 << 5),          # fmov s2, wR001
+                0x1e212800,                             # fadd s0, s0, s1
+                0xbd401281,                             # ldr s1, [x20, #0x10]
+                0x1e222821,                             # fadd s1, s1, s2
+                0x1e202020,                             # fcmp s1, s0
+                b19(0x54000004, base_fn + (len(b_words) + 5) * 4, base_fn + (len(b_words) + 7) * 4),  # b.mi
+                0xd65f03c0,
+                0xd65f03c0,
+            ])
+
+            # track_fn (b.ge check): load constants in prologue; bl get_end_time; fmov s1, wR30; fadd s0, s0, s1; ldr s1, [x19, #0x10]; fmov s2, wR001; fadd s1, s1, s2; fcmp s1, s0; b.ge
+            t_words = mov_const32(track_r30, 0x3d088889) + mov_const32(track_r001, 0x3a83126f)
+            t_words.append(_branch_enc(0x94000000, track_fn + len(t_words) * 4, alt_end_fn if mismatch_callee else end_fn))
+            track_site = len(t_words) * 4
+            track_fmov = 0x1e270001 | (track_r30 << 5)
+            t_words.append(track_fmov)
+            if live_x8:
+                t_words.append(0xaa0803e9)  # mov x9, x8 (reads x8 while live!)
+            t_words.extend([
+                0x1e212800,                             # fadd s0, s0, s1
+                0xbd401261,                             # ldr s1, [x19, #0x10]
+                0x1e270002 | (track_r001 << 5),         # fmov s2, wR001
+                0x1e222821,                             # fadd s1, s1, s2
+                0x1e202020,                             # fcmp s1, s0
+                b19(0x54000000 if drop_ge else 0x5400000a, track_fn + (len(t_words) + 5) * 4, track_fn + (len(t_words) + 7) * 4),
+                0xd65f03c0,
+                0xd65f03c0,
+            ])
+
+            cw = [
+                (end_fn, [0xd65f03c0]),
+                (alt_end_fn, [0xd65f03c0]),
+                (base_fn, b_words),
+                (track_fn, t_words),
+            ]
+            funcs = {
+                end_fn: end_fn + 4,
+                alt_end_fn: alt_end_fn + 4,
+                base_fn: base_fn + len(b_words) * 4,
+                track_fn: track_fn + len(t_words) * 4,
+            }
+            if not drop_setter:
+                cw.append((setter_fn, s_words))
+                funcs[setter_fn] = setter_fn + 32
+            relas = [(got_cur, global_cur), (got_prev, global_cur + 4)]
+            mod = _synth_module(funcs=funcs, code_writes=cw, relas=relas)
+            mod.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            mod.md.detail = True
+            return mod, base_site, base_fmov, track_site, track_fmov
+
+        # Positive 1: baseline XC3 registers + sequential setter.
+        mod1, bs1, bf1, ts1, tf1 = build()
+        start1, found1, oth1 = locate(mod1)
+        self.assertEqual(start1, base_fn)
+        self.assertEqual(oth1, {'blocking event tracks': track_fn, 'Monolith interval setter': setter_fn})
+        self.assertEqual(found1, {
+            'base_delta': bs1, 'base_orig': struct.pack('<I', bf1).hex(),
+            'track_delta': ts1, 'track_orig': struct.pack('<I', tf1).hex(),
+            'setter_adrp': 0, 'setter_ldr': 4,
+        })
+        emitted1, puts1 = [], []
+        patch_base = 0x10000
+        ctx1 = types.SimpleNamespace(
+            base=start1, others=oth1, found=found1, fps_ready=False,
+            here=lambda: patch_base + 4 * len(emitted1),
+            emit=lambda w: emitted1.append(w & 0xffffffff),
+            site=lambda off, orig: None,
+            put=lambda off, words, why: puts1.append((off, list(words), why)),
+            address=lambda off, lo_off=None: got_cur,
+        )
+        stub(ctx1)
+        self.assertTrue(ctx1.fps_ready)
+        self.assertEqual([p[0] for p in puts1], [track_fn + ts1, base_fn + bs1])
+
+        # Positive 2: reallocated registers, shifted offset, interleaved setter GOT load.
+        mod2, bs2, bf2, ts2, tf2 = build(
+            base_r30=10, base_r001=11, track_r30=23, track_r001=24, pad_base=5, interleaved_setter=True,
+        )
+        start2, found2, oth2 = locate(mod2)
+        self.assertEqual(start2, base_fn)
+        self.assertEqual(found2['setter_adrp'], 0)
+        self.assertEqual(found2['setter_ldr'], 8)
+        self.assertEqual(found2['base_orig'], struct.pack('<I', bf2).hex())
+        self.assertEqual(found2['track_orig'], struct.pack('<I', tf2).hex())
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('drop_001', build(drop_001=True)[0]),
+            ('mismatch_callee', build(mismatch_callee=True)[0]),
+            ('drop_ge', build(drop_ge=True)[0]),
+            ('live_x8', build(live_x8=True)[0]),
+            ('branch_to_site', build(branch_to_site=True)[0]),
+            ('drop_setter', build(drop_setter=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

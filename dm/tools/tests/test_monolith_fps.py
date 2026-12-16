@@ -1,19 +1,18 @@
 """Synthetic unwind functions, relocations and vtables for Monolith timing.
 
-The test registers identities of its own small AArch64 functions; discovery,
-whole-function matching and all address/layout checks use production code.
-No function bodies or other bytes from games are included.
+The test constructs small AArch64 functions covering every structural engine
+variant (interleaved/sequential setter, reallocated registers, literal/immediate
+1/60 period, fadd/fcsel duration getter, optional 0.997 wait margin) and verifies
+all fail-closed rejections. No function bodies or other bytes from games are
+included.
 """
-from dataclasses import replace
 from pathlib import Path
 import struct
 import sys
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nso_asm import ADRP, LDRX
-from nso_match import Image
 import monolith_fps as fps
 
 TEXT, RO, DATA, END = 0x1000, 0x1000, 0x2000, 0x4000
@@ -34,37 +33,64 @@ def address(at, reg, slot):
     return [ADRP(reg, at, slot), LDRX(reg, reg, (slot & 0xfff) // 8)]
 
 
-def reader(at, slots, extra=False, margin=False):
+def reader(at, slots, extra=False, fcsel_two=False, margin=False, divider=False):
     out = address(at, 19, slots[0]) + [ldr_w(8, 19)]
     out += address(at + 12, 20, slots[2]) + [LDRX(0, 20), LDRX(9, 0), LDRX(9, 9, 0x140 // 8), 0xd63f0120]
     out += [0x1e220101, 0x1e210800]  # scvtf s1,w8; fmul s0,s0,s1
-    if extra: out += [0x1e202800]  # fadd s0,s0,s0 makes this a distinct complete function
+    if extra:
+        if fcsel_two:
+            out += [0x1e201002, 0x1e210c41]  # fmov s2,#2.0; fcsel s1,s2,s1,eq
+        else:
+            out += [0x1e202800]  # fadd s0,s0,s0
+    if divider:
+        out += [0x1e211800]  # fdiv s0,s0,s1 (disqualifies as duration getter)
     if margin:
         out += [ADRP(10, at + 4 * len(out), MARGIN), ldr_s(2, 10, MARGIN & 0xfff)]
     return out + [RET]
 
 
-def setter(at, slots, interleaved=False):
-    a, b = address(at, 8, slots[0]), address(at + 8, 9, slots[1])
+def setter(at, slots, interleaved=False, regs=(8, 9, 10)):
+    r0, r1, rt = regs
+    a, b = address(at, r0, slots[0]), address(at + 8, r1, slots[1])
     if interleaved: out = a + b
     else:
-        # Both forms occur in the reviewed engine, with equivalent data flow.
-        out = [ADRP(8, at, slots[0]), ADRP(9, at + 4, slots[1]), a[1], b[1]]
-    return out + [ldr_w(10, 8), str_w(0, 8), str_w(10, 9), RET]
+        # Both forms occur in the engine, with equivalent data flow.
+        out = [ADRP(r0, at, slots[0]), ADRP(r1, at + 4, slots[1]), a[1], b[1]]
+    return out + [ldr_w(rt, r0), str_w(0, r0), str_w(rt, r1), RET]
 
 
-def image(shift=0, interval=GLOBAL, previous=None, interleaved=False, literal=False, margin=False, duplicate=False):
+def image(
+    shift=0,
+    interval=GLOBAL,
+    previous=None,
+    interleaved=False,
+    setter_regs=(8, 9, 10),
+    literal=False,
+    margin=False,
+    fcsel_two=False,
+    duplicate_wait=False,
+    duplicate_setter=False,
+    drop_setter=False,
+    bad_duration=False,
+):
     """Build complete unwind tables and RELA records for synthetic engine code."""
     previous = interval + 4 if previous is None else previous
-    waits = [WAIT + shift] + ([WAIT + shift + 0x500] if duplicate else [])
+    waits = [WAIT + shift] + ([WAIT + shift + 0x500] if duplicate_wait else [])
     starts = [waits[0], DURATION + shift, SETTER + shift, PERIOD + shift]
     slots = [GOT + 8 * i for i in range(3)]
     period = [ADRP(8, starts[3], LITERAL), ldr_s(0, 8, LITERAL & 0xfff), RET] if literal else [
         movz(8, 0x8889), movk_hi(8, 0x3c88), 0x1e270100, RET]
-    functions = {starts[0]: reader(starts[0], slots, margin=margin),
-                 starts[1]: reader(starts[1], slots, extra=True),
-                 starts[2]: setter(starts[2], slots, interleaved), starts[3]: period}
-    if duplicate: functions[waits[1]] = reader(waits[1], slots, margin=margin)
+    functions = {
+        starts[0]: reader(starts[0], slots, margin=margin),
+        starts[1]: reader(starts[1], slots, extra=True, fcsel_two=fcsel_two, divider=bad_duration),
+        starts[3]: period,
+    }
+    if not drop_setter:
+        functions[starts[2]] = setter(starts[2], slots, interleaved, regs=setter_regs)
+    if duplicate_wait:
+        functions[waits[1]] = reader(waits[1], slots, margin=margin)
+    if duplicate_setter:
+        functions[SETTER + shift + 0x600] = setter(SETTER + shift + 0x600, slots, interleaved, regs=setter_regs)
     out = bytearray(END)
     struct.pack_into('<I', out, 4, 0x20); out[0x20:0x24] = b'MOD0'
     struct.pack_into('<i', out, 0x24, DYN - 0x20)
@@ -79,6 +105,8 @@ def image(shift=0, interval=GLOBAL, previous=None, interleaved=False, literal=Fa
         struct.pack_into('<ii', out, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
         struct.pack_into('<IIiI', out, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
     relocations = [*zip(slots, (interval, previous, CONTEXT)), (VTABLE, starts[3]), (VTABLE + 24, starts[0])]
+    if duplicate_wait:
+        relocations += [(VTABLE + 0x40, starts[3]), (VTABLE + 0x40 + 24, waits[1])]
     struct.pack_into('<qQqQqQ', out, DYN, 7, RELA, 8, len(relocations) * 24, 0, 0)
     for i, (slot, value) in enumerate(relocations): struct.pack_into('<QQq', out, RELA + 24 * i, slot, 1027, value)
     struct.pack_into('<ii', out, interval, -1, -1)
@@ -87,24 +115,15 @@ def image(shift=0, interval=GLOBAL, previous=None, interleaved=False, literal=Fa
     return out, starts
 
 
-def implementation(img, starts, margin=False):
-    module = Image(img, TEXT)
-    def signature(start): return fps.Signature(module.functions[start] - start, module.fingerprint(start))
-    margin_offsets = (44, 48) if margin else None
-    return fps.Implementation('synthetic engine', signature(starts[0]), signature(starts[1]), signature(starts[2]), margin_offsets)
-
-
 class Discovery(unittest.TestCase):
     def setUp(self):
         self.original, self.starts = image()
-        self.reviewed = implementation(self.original, self.starts)
 
-    def find(self, img, reviewed=None):
-        with patch.object(fps, 'REVIEWED', (reviewed or self.reviewed,)):
-            return fps.find(bytes(img), TEXT, RO, DATA)
+    def find(self, img):
+        return fps.find(bytes(img), TEXT, RO, DATA)
 
-    def rejected(self, img, text, reviewed=None):
-        off, why = self.find(img, reviewed)
+    def rejected(self, img, text):
+        off, why = self.find(img)
         self.assertIsNone(off, why)
         self.assertTrue(why.startswith('[RED] '), why)
         self.assertIn(text, why)
@@ -113,35 +132,33 @@ class Discovery(unittest.TestCase):
         moved, _ = image(shift=0x80, interval=GLOBAL + 0x40)
         self.assertEqual(self.find(moved)[0], GLOBAL + 0x40)
 
-    def test_interleaved_setter_codegen(self):
-        img, starts = image(interleaved=True)
-        self.assertEqual(self.find(img, implementation(img, starts))[0], GLOBAL)
+    def test_interleaved_setter_and_reallocated_registers(self):
+        img, _ = image(interleaved=True, setter_regs=(11, 12, 13), fcsel_two=True)
+        self.assertEqual(self.find(img)[0], GLOBAL)
 
     def test_literal_period(self):
-        img, starts = image(literal=True)
-        reviewed = implementation(img, starts)
-        self.assertEqual(self.find(img, reviewed)[0], GLOBAL)
-        struct.pack_into('<I', img, LITERAL, 0x3d088889)  # 1/30: code fingerprint alone cannot see this change
-        self.rejected(img, '1/60 period', reviewed)
+        img, _ = image(literal=True)
+        self.assertEqual(self.find(img)[0], GLOBAL)
+        struct.pack_into('<I', img, LITERAL, 0x3d088889)  # 1/30: must be rejected
+        self.rejected(img, '1/60 period')
 
     def test_literal_margin_is_checked_beyond_code_identity(self):
-        img, starts = image(margin=True)
-        reviewed = implementation(img, starts, margin=True)
-        self.assertEqual(self.find(img, reviewed)[0], GLOBAL)
+        img, _ = image(margin=True)
+        self.assertEqual(self.find(img)[0], GLOBAL)
         struct.pack_into('<I', img, MARGIN, 0x3f800000)
-        self.rejected(img, 'margin literal', reviewed)
+        self.rejected(img, 'margin literal')
 
     def test_ambiguous_waits(self):
-        self.rejected(image(duplicate=True)[0], '2 matching waits')
+        self.rejected(image(duplicate_wait=True)[0], '2 matching waits')
+
+    def test_ambiguous_setters(self):
+        self.rejected(image(duplicate_setter=True)[0], '2 interval setters')
 
     def test_changed_duration_is_an_incomplete_implementation(self):
-        changed = bytearray(self.original)
-        struct.pack_into('<I', changed, DURATION + 40, 0x1e202800)
-        self.rejected(changed, '0 duration getters')
+        self.rejected(image(bad_duration=True)[0], '0 duration getters')
 
     def test_wait_and_duration_must_read_the_same_current_global(self):
         changed = bytearray(self.original)
-        # Change only the wait's relocated interval slot, preserving its code identity.
         alternate = GOT + 0x40
         struct.pack_into('<I', changed, WAIT + 4, LDRX(19, 19, (alternate & 0xfff) // 8))
         struct.pack_into('<QQq', changed, RELA + 5 * 24, alternate, 1027, GLOBAL + 0x80)
@@ -173,11 +190,11 @@ class Discovery(unittest.TestCase):
         self.assertIsNone(off)
         self.assertFalse(why.startswith('[RED] '), why)
 
-    def test_two_reviewed_implementations_fail_closed(self):
-        with patch.object(fps, 'REVIEWED', (self.reviewed, replace(self.reviewed, name='second engine'))):
-            off, why = fps.find(self.original, TEXT, RO, DATA)
+    def test_non_monolith_image_skips_without_red(self):
+        img, _ = image(drop_setter=True)
+        off, why = self.find(img)
         self.assertIsNone(off)
-        self.assertIn('2 complete implementations', why)
+        self.assertFalse(why.startswith('[RED] '), why)
 
 
 if __name__ == '__main__': unittest.main()

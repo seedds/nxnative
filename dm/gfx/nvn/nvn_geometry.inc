@@ -495,6 +495,11 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     os_unfair_lock_unlock(&g_pso_mesh_lock);
     if (!ps) {
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
+        if (pso_desc_has_src1_mrt(d)) {
+            MLOG("[RED] geometry mesh pipeline: vertex %s fragment %s: dual-source blending with multiple render targets is unsupported on mesh pipelines", vs->key, fs ? fs->key : "-");
+            os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &k, NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
+            return nil;
+        }
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
         uint64_t off = pso_off(&k, fs, 0);
         m.meshFunction = fn_dev_b(fn, off & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(d.fragmentFunction ?: mtk_nop_fragment(), off);
@@ -704,6 +709,10 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
     if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+    if (pso_desc_has_src1_mrt(d)) {
+        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on mesh pipelines"}];
+        return nil;
+    }
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
     uint64_t off = pso_off(k, fs, 0);

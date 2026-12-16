@@ -915,7 +915,8 @@ t_clear_msaa: $(OBJ_DIR)/t/t_clear_msaa.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_clear_msaa: RUN_ENV = MTL_DEBUG_LAYER=1
 check_t_integer_blend: RUN_ENV = MTL_DEBUG_LAYER=1
-check_t_missing_src1: RUN_ENV = MTL_DEBUG_LAYER=1
+check_t_missing_src1: t_missing_src1
+	@set -e; for m in 1 0; do DM_PSO_MTL4=$$m MTL_DEBUG_LAYER=1 ./t_missing_src1; done
 t_omap_mask: $(OBJ_DIR)/t/t_omap_mask.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_omap_mask: RUN_ENV = MTL_DEBUG_LAYER=1

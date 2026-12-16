@@ -1,7 +1,7 @@
 """The Metal compiler policy (minimum + recommended/tested, GitHub issues #242 and #717): dm/gfx/tools/own_compilers.py requires the pinned spirv-cross,
 allows Metal compilers at or above MIN_METAL_VERSION (Xcode 27.0 / 32023.920) with a note when they differ from the recommended tested compiler in
-dmsh_chain.lock (Xcode 27.2), and stops on compilers below the minimum (or unparseable) unless DM_ALLOW_OTHER_METAL=1. --check-metal --strict enforces
-the exact recommended lock for CI. A missing compiler or another translator still fails as dmsh_build.py reports it.
+dmsh_chain.lock (Xcode 27.2), and stops on compilers below the minimum (or unparseable) unless DM_ALLOW_OTHER_METAL=1. CI and local pre-push
+checks use the same --check-metal policy. A missing compiler or another translator still fails as dmsh_build.py reports it.
 The NSP script checks the Metal compiler before an NVN game's shader steps (check_metal), prints any note for an accepted untested compiler, and
 ALLOW_OTHER_METAL / --allow-other-metal skips the check and passes the override to the shader step. No Xcode, translator or game files needed."""
 import importlib.util
@@ -92,13 +92,12 @@ class CheckTools(unittest.TestCase):
 
     def test_other_metal_says_to_select_the_tested_xcode(self):   # another Xcode selected downloads its own toolchain again (GitHub issue #717)
         sel = ' (selected: Xcode 27.3 in /Applications/Xcode.app/Contents/Developer)'
-        for strict_mode in (False, True):
-            with self.subTest(strict=strict_mode), mock.patch.object(own_compilers, 'selected_xcode', lambda: sel):
-                msg = own_compilers.other_metal_message([('metal_macosx', LOCKED['metal_macosx'], OLDER)], strict=strict_mode)
-            app = own_compilers.XCODE_APP
-            for want in (sel, 'https://developer.apple.com/download/all/', f'sudo xcode-select -s {app}', f'DEVELOPER_DIR={app}/Contents/Developer'):
-                self.assertIn(want, msg)
-            self.assertLess(msg.index('xcode-select -s'), msg.index('-downloadComponent'), 'select the recommended Xcode before downloading its toolchain')
+        with mock.patch.object(own_compilers, 'selected_xcode', lambda: sel):
+            msg = own_compilers.other_metal_message([('metal_macosx', LOCKED['metal_macosx'], OLDER)])
+        app = own_compilers.XCODE_APP
+        for want in (sel, 'https://developer.apple.com/download/all/', f'sudo xcode-select -s {app}', f'DEVELOPER_DIR={app}/Contents/Developer'):
+            self.assertIn(want, msg)
+        self.assertLess(msg.index('xcode-select -s'), msg.index('-downloadComponent'), 'select the recommended Xcode before downloading its toolchain')
 
     def test_selected_xcode_without_xcode(self):   # no xcode-select or xcodebuild: the message goes without the selected Xcode
         with mock.patch.object(own_compilers.subprocess, 'run', side_effect=FileNotFoundError):
@@ -129,27 +128,23 @@ class CheckTools(unittest.TestCase):
                 self.assertEqual(self.check([missing])[0], want)
         with mock.patch.dict(os.environ, {'DMSH_TARGETS': 'mac'}): self.assertEqual(self.check([mismatch('metal_macosx', 'missing')])[0], [mismatch('metal_macosx', 'missing')])
 
-    def test_check_metal(self):   # --check-metal (minimum + note) and --check-metal --strict (exact recommended lock for CI)
+    def test_check_metal(self):   # --check-metal: minimum + note when differing from the recommended lock
         cases = (
-            (LOCKED['metal_macosx'], False, False, False, False),
-            (LOCKED['metal_macosx'], False, True, False, False),
-            (NEWER, False, False, False, True),
-            (ACCEPTED_OLD, False, False, False, True),
-            (AT_MIN, False, False, False, True),
-            (NEWER, False, True, True, False),
-            (NEWER, True, True, True, False),   # --strict ignores DM_ALLOW_OTHER_METAL
-            (OLDER, False, False, True, False),
-            (OLDER, True, False, False, True),
-            ('missing', False, False, False, False),
-            ('missing', False, True, False, False),
+            (LOCKED['metal_macosx'], False, False, False),
+            (NEWER, False, False, True),
+            (ACCEPTED_OLD, False, False, True),
+            (AT_MIN, False, False, True),
+            (OLDER, False, True, False),
+            (OLDER, True, False, True),
+            ('missing', False, False, False),
         )
-        for actual, allow, strict_mode, want_stop, want_note in cases:
-            with self.subTest(actual=actual, allow=allow, strict=strict_mode):
+        for actual, allow, want_stop, want_note in cases:
+            with self.subTest(actual=actual, allow=allow):
                 env = {k: v for k, v in os.environ.items() if k != own_compilers.ALLOW}
                 if allow: env[own_compilers.ALLOW] = '1'
                 with mock.patch.object(own_compilers, 'metal_version', lambda sdk, a=actual: a), mock.patch.dict(os.environ, env, clear=True):
-                    stop, note = own_compilers.inspect_metal(strict=strict_mode)
-                    self.assertEqual(own_compilers.check_metal(strict=strict_mode), stop)
+                    stop, note = own_compilers.inspect_metal()
+                    self.assertEqual(own_compilers.check_metal(), stop)
                 self.assertEqual(bool(stop), want_stop)
                 self.assertEqual(bool(note), want_note)
                 if want_stop: self.assertIn(f'metal_macosx {actual}', stop); self.assertIn(f'metal_iphoneos {actual}', stop)
@@ -216,11 +211,10 @@ class NspScript(unittest.TestCase):
         run.assert_not_called()
 
     def test_check_metal_runs(self):   # the real tool with the real lock: exit 0 or 1 with the message, never a traceback (no Xcode: no compiler, which dmsh_build.py reports)
-        for args in (['--check-metal'], ['--check-metal', '--strict']):
-            r = subprocess.run([sys.executable, str(REPO / 'dm/gfx/tools/own_compilers.py'), *args], capture_output=True, text=True,
-                               env={k: v for k, v in os.environ.items() if k != own_compilers.ALLOW})
-            self.assertIn(r.returncode, (0, 1), r.stderr)
-            if r.returncode: self.assertIn(f'Xcode {own_compilers.XCODE_VERSION}', r.stdout)
+        r = subprocess.run([sys.executable, str(REPO / 'dm/gfx/tools/own_compilers.py'), '--check-metal'], capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if k != own_compilers.ALLOW})
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        if r.returncode: self.assertIn(f'Xcode {own_compilers.XCODE_VERSION}', r.stdout)
 
     def test_flag(self):
         self.assertTrue(nsp.parse_args(['x', '--allow-other-metal']).allow_other_metal)

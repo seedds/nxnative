@@ -397,6 +397,8 @@ class WorkflowParsing(unittest.TestCase):
             use_ccache=True,
         )
         gfx_compile = next(s for s in build_steps if 'gfx tests' in s.label)
+        self.assertEqual(build_steps[0].cmd[-2:], ['dm/gfx/tools/own_compilers.py', '--check-metal'])
+        self.assertNotIn('--strict', build_steps[0].cmd)
         self.assertIn('DEBUG=', gfx_compile.cmd)
         self.assertIn('CCACHE=ccache', gfx_compile.cmd)
         self.assertIn('t_nvn', gfx_compile.cmd)

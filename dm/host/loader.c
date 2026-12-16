@@ -798,8 +798,7 @@ void dm_fps_state_apply(void) {
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
 #if !TARGET_OS_IPHONE
     const char *canvas = getenv("DM_CANVAS_4K");
-    g_canvas_ready = g_native_canvas && canvas && *canvas && strcmp(canvas, "0") &&
-                     dm_opmode() == 1 && !(dyn && sc == 1.0f);
+    g_canvas_ready = g_native_canvas && canvas && *canvas && strcmp(canvas, "0") && !(dyn && sc == 1.0f);
 #endif
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");

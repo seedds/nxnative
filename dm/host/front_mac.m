@@ -104,6 +104,7 @@ static CGSize screen_native_pixels(NSScreen *screen) {
 }
 
 unsigned front_canvas_width(void) {
+    if (dm_opmode() != 1) return 0;   // only docked mode has the matching scene and canvas sizes
     @autoreleasepool {
         if (front_mac_window_top(getenv("DM_WINDOW_TOP")) == FRONT_MAC_TOP_SPACES) return 0;
         unsigned widest = 0;

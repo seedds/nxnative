@@ -220,6 +220,89 @@ class Registry(unittest.TestCase):
         self.assertEqual(eval_stub(0x2478 + 0x203, mgr_valid=False), 0x2678)  # null sInstance keeps original req_size
         self.assertEqual(eval_stub(0x2478 + 0x203, flags=3), 0x2678)          # single-block pool mode keeps original req_size
 
+    def test_gsys_model_cmd_pool_locator(self):
+        import struct
+        from nso_asm import ADRP, BL, LDRX, NOP
+        from nso_match import locate_stubs
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rule, = [r for r in m['MATCH_STUBS']['main'] if r['stub'].__name__ == 'gsys_model_cmd_pool_round']
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, r_tmp=8, r_size=19, flags_off=0x80, min_pool_off=0x78, via_wrapper=True,
+                     clobber_scratch=False, omit_add200=False, omit_108=False, omit_ubfx=False):
+            img = bytearray(0x4000)
+            te = 0x2000
+            struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
+            model_fn, alloc_wrap, alloc_impl, mgr_alloc = 0x200, 0x400, 0x500, 0x600
+            target_alloc = alloc_wrap if via_wrapper else alloc_impl
+
+            mws = [
+                0x91080c00 | (r_size << 5) | r_tmp,                              # add xTmp, xSize, #0x203
+                0x927ef401 | (r_tmp << 5),                                       # and x1, xTmp, #~3
+                0x52800083,                                                      # mov w3, #4
+                0x52800024,                                                      # mov w4, #1
+                *([0xaa0903e2] if clobber_scratch else []),                      # optional mov x2, x9 (reads scratch x9!)
+                BL(model_fn + 4 * (4 + int(clobber_scratch)), target_alloc),
+                0x91080000 | (r_size << 5) | r_size if not omit_add200 else NOP, # add xSize, xSize, #0x200
+                0xd65f03c0,
+            ]
+            wrap_ws = [BL(alloc_wrap, alloc_impl), 0x79005693, 0xd65f03c0]       # bl allocImpl; strh w19, [x20, #0x2a]; ret
+            impl_ws = [
+                0x3940a008,                                                      # ldrb w8, [x0, #0x28]
+                0xf900181f,                                                      # str xzr, [x0, #0x30]
+                0x7900541f,                                                      # strh wzr, [x0, #0x2a]
+                ADRP(8, alloc_impl + 12, 0x2080),
+                LDRX(8, 8, 0x80 // 8),
+                0xf9400100,                                                      # ldr x0, [x8]
+                BL(alloc_impl + 24, mgr_alloc),
+                0xd65f03c0,
+            ]
+            mgr_ws = [
+                0x913ffc68,                                                      # add x8, x3, #0xfff
+                0x39400308 | (flags_off << 10),                                  # ldrb w8, [x24, #flags_off]
+                0x36000088,                                                      # tbz w8, #0, +16
+                0x52802108 if not omit_108 else NOP,                             # mov w8, #0x108
+                0xd65f03c0,
+                0xf9400308 | ((min_pool_off // 8) << 10),                        # ldr x8, [x24, #min_pool_off]
+                0x913ffd08,                                                      # add x8, x8, #0xfff
+                0x9274cd06,                                                      # and x6, x8, #~0xfff
+                0x39400308 | (flags_off << 10),                                  # ldrb w8, [x24, #flags_off]
+                0x53010508 if not omit_ubfx else NOP,                            # ubfx w8, w8, #1, #1
+                0xd65f03c0,
+            ]
+            fns = {model_fn: mws, alloc_impl: impl_ws, mgr_alloc: mgr_ws}
+            if via_wrapper:
+                fns[alloc_wrap] = wrap_ws
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(fns) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(fns))
+            struct.pack_into('<II', img, 0x3200, 16, 0); img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, code) in enumerate(sorted(fns.items())):
+                struct.pack_into('<' + 'I' * len(code), img, s, *code)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(code))
+            return img, te, model_fn, alloc_impl, mgr_alloc
+
+        # Matches BotW layout (via alloc wrapper) and shifted registers/offsets (direct allocImpl).
+        for r_tmp, r_size, f_off, p_off, wrap in ((8, 19, 0x80, 0x78, True), (11, 21, 0x88, 0x80, False)):
+            img, te, model_fn, alloc_impl, mgr_alloc = make_img(
+                r_tmp=r_tmp, r_size=r_size, flags_off=f_off, min_pool_off=p_off, via_wrapper=wrap)
+            got = locate_stubs(img, te, [rule], lambda _: None, red=False)
+            self.assertEqual(len(got), 1)
+            _, base, others, found = got[0]
+            self.assertEqual(base, model_fn)
+            self.assertEqual(others, {'GPUMemBlockBase::allocImpl': alloc_impl, 'GPUMemMgr::alloc': mgr_alloc})
+            self.assertEqual(found, {'site_off': 4, 'src_reg': r_tmp, 'adrp_off': 12, 'ldr_off': 16, 'flags_off': f_off, 'min_pool_off': p_off})
+
+        for label, img, te in (
+            ('live scratch x9 before bl', *make_img(clobber_scratch=True)[:2]),
+            ('missing add +0x200', *make_img(omit_add200=True)[:2]),
+            ('missing single-block 0x108', *make_img(omit_108=True)[:2]),
+            ('missing flags ubfx', *make_img(omit_ubfx=True)[:2]),
+        ):
+            self.assertEqual(locate_stubs(img, te, [rule], lambda _: None, red=False), [], label)
+
     def test_redengine_va_reserve_check(self):
         # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
         import struct

@@ -1849,13 +1849,156 @@ def ktgl_batch_inflate_tasks(ctx):
     ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
 
 
+def _locate_gsys_model_cmd_pool(module):
+    """Locate gsys::ModelResource::create's command-pool allocation and agl::GPUMemMgr::alloc structurally."""
+    ws = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(pc):
+        i = bisect.bisect_right(starts, pc) - 1
+        if i >= 0 and starts[i] <= pc < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    def parse_alloc_impl(fn_s):
+        fn_e = module.functions[fn_s]
+        if fn_e - fn_s > 0x100:
+            return None
+        fws = ws[fn_s // 4:fn_e // 4]
+        if not any((u & 0xffffffe0) == 0x3940a000 for u in fws):   # ldrb w*, [x0, #0x28]
+            return None
+        if 0x7900541f not in fws or 0xf900181f not in fws:        # strh wzr, [x0, #0x2a]; str xzr, [x0, #0x30]
+            return None
+        adrps, got_pair, mgr_alloc = {}, None, None
+        for idx, u in enumerate(fws):
+            pc = fn_s + idx * 4
+            p = adrp(u, pc)
+            if p is not None:
+                adrps[p[0]] = pc
+                continue
+            ld = ldr64(u)
+            if got_pair is None and ld is not None and ld[1] in adrps:
+                got_pair = (adrps.pop(ld[1]) - fn_s, pc - fn_s, ld[0])
+            elif (t2 := _bl_target(u, pc)) is not None and t2 in module.functions:
+                mgr_alloc = t2
+        if got_pair is None or mgr_alloc is None:
+            return None
+        if not any(u == (0xf9400000 | (got_pair[2] << 5)) for u in fws[got_pair[1] // 4 + 1:]):   # ldr x0, [xG]
+            return None
+        return fn_s, got_pair[0], got_pair[1], mgr_alloc
+
+    hits = []
+    for k, w in enumerate(ws):
+        if (w & 0xfffffc00) != 0x91080c00:   # add xTmp, xSize, #0x203
+            continue
+        r_tmp, r_size = w & 31, (w >> 5) & 31
+        if r_tmp == 31 or r_size == 31 or r_tmp == r_size:
+            continue
+        s = fn_of(k * 4)
+        if s is None:
+            continue
+        end_k = module.functions[s] // 4
+        and_k = bl_k = None
+        has_w3_4 = has_w4_1 = False
+        alloc_fn = None
+        for j in range(k + 1, min(end_k, k + 12)):
+            u = ws[j]
+            if u == (0x927ef401 | (r_tmp << 5)):   # and x1, xTmp, #~3
+                and_k = j
+            elif u in (0x52800083, 0x321e03e3):    # mov w3, #4
+                has_w3_4 = True
+            elif u in (0x52800024, 0x320003e4):    # mov w4, #1
+                has_w4_1 = True
+            elif (t := _bl_target(u, j * 4)) is not None:
+                bl_k, alloc_fn = j, t
+                break
+            elif _is_branch_or_ret(u):
+                break
+        if and_k is None or bl_k is None or alloc_fn is None or not (has_w3_4 and has_w4_1) or alloc_fn not in module.functions:
+            continue
+        # Confirm add xSize, xSize, #0x200 follows after bl GPUMemBlockBase::alloc.
+        if not any(ws[j] == (0x91080000 | (r_size << 5) | r_size) for j in range(bl_k + 1, min(end_k, bl_k + 28))):
+            continue
+        # Verify no branch target enters k..bl_k, stub scratch (x8, x9, x10, NZCV) is dead, and x1 survives to bl.
+        fn = Function(module, s, [])
+        targets = fn.branch_targets()
+        if any(j * 4 in targets for j in range(k + 1, bl_k + 1)):
+            continue
+        mid_bytes = bytes(module.image[(and_k + 1) * 4:bl_k * 4])
+        mid_ins = list(module.md.disasm(mid_bytes, (and_k + 1) * 4))
+        if len(mid_ins) * 4 != len(mid_bytes):
+            continue
+        scratch = {'x8', 'w8', 'x9', 'w9', 'x10', 'w10', 'nzcv'}
+        if any(({op.reg_name(r) for r in op.regs_access()[0]} & scratch)
+               or ({op.reg_name(r) for r in op.regs_access()[1]} & {'x1', 'w1'})
+               for op in mid_ins):
+            continue
+
+        impl_info = parse_alloc_impl(alloc_fn)
+        if impl_info is None and module.functions[alloc_fn] - alloc_fn <= 0xa0:
+            for p in range(alloc_fn, module.functions[alloc_fn], 4):
+                t2 = _bl_target(ws[p // 4], p)
+                if t2 is not None and t2 in module.functions:
+                    impl_info = parse_alloc_impl(t2)
+                    if impl_info is not None:
+                        break
+        if impl_info is None:
+            continue
+        alloc_impl, adrp_off, ldr_off, mgr_alloc = impl_info
+
+        # Verify GPUMemMgr::alloc layout: align4K(x3), single-block #0x108, flags_off (tbz #0 + ubfx #1,#1), min_pool_off.
+        me = module.functions[mgr_alloc]
+        mws = ws[mgr_alloc // 4:me // 4]
+        if not any((u & 0xffffffe0) == 0x913ffc60 for u in mws):   # add x*, x3, #0xfff
+            continue
+        if not any((u & 0xffffffe0) == 0x52802100 for u in mws):   # mov w*, #0x108
+            continue
+        flags_cands = set()
+        for idx in range(len(mws) - 1):
+            u, u1 = mws[idx], mws[idx + 1]
+            if (u & 0xffc00000) == 0x39400000:
+                rd, rn, off = u & 31, (u >> 5) & 31, (u >> 10) & 0xfff
+                if 19 <= rn <= 28 and u1 == (0x53010400 | (rd << 5) | rd):   # ubfx wR, wR, #1, #1
+                    if any((mws[j] & 0xffffffe0) == (0x39400000 | (off << 10) | (rn << 5))
+                           and any((mws[j2] & 0xfff8001f) == (0x36000000 | (mws[j] & 31))
+                                   for j2 in range(j + 1, min(len(mws), j + 4)))
+                           for j in range(idx)):
+                        flags_cands.add((rn, off))
+        if len(flags_cands) != 1:
+            continue
+        mgr_reg, flags_off = next(iter(flags_cands))
+        pool_cands = set()
+        for idx, u in enumerate(mws):
+            if (u & 0xffc003e0) == (0xf9400000 | (mgr_reg << 5)):
+                rp = u & 31
+                poff = ((u >> 10) & 0xfff) * 8
+                for j in range(idx + 1, min(len(mws) - 1, idx + 12)):
+                    if mws[j] == (0x913ffc00 | (rp << 5) | rp) and mws[j + 1] == (0x9274cc06 | (rp << 5)):
+                        pool_cands.add(poff)
+        if len(pool_cands) != 1:
+            continue
+        min_pool_off = next(iter(pool_cands))
+        if min_pool_off % 8 or min_pool_off >= 0x8000 or flags_off >= 0x1000:
+            continue
+        hits.append((
+            s,
+            {'site_off': and_k * 4 - s, 'src_reg': r_tmp, 'adrp_off': adrp_off,
+             'ldr_off': ldr_off, 'flags_off': flags_off, 'min_pool_off': min_pool_off},
+            {'GPUMemBlockBase::allocImpl': alloc_impl, 'GPUMemMgr::alloc': mgr_alloc},
+        ))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 gsys ModelResource::create cmd pool site, found {len(hits)}')
+    return hits[0]
+
+
 def gsys_model_cmd_pool_round(ctx):
     """Round gsys::ModelResource::create's one-shot command-memory pool request up to the
     backing pool size so agl::GPUMemMgr does not allocate unused sub-allocator free-list
     metadata when compact host NVN recordings are smaller than Switch NVN1 pushbuffers.
 
     agl::GPUMemMgr::createPool sizes a new pool to pool_size = max(align4K(req), min_pool_size)
-    (min_pool_size at [GPUMemMgr + 0x78], 0x4000 in Breath of the Wild) and allocates
+    (min_pool_size at [GPUMemMgr + min_pool_off], 0x4000 in Breath of the Wild) and allocates
     32 * min(pool_size >> 9, 0x80) + 0x240 bytes of sub-allocator metadata before the 4 KB-aligned
     pool whenever pool_size - req >= 0x200, against 0x260 bytes (1 node) when slack < 0x200.
     Compact host records are smaller than Switch NVN1's fixed 16-slot vertex attrib/stream writes
@@ -1869,14 +2012,16 @@ def gsys_model_cmd_pool_round(ctx):
     alloc_impl = ctx.others['GPUMemBlockBase::allocImpl']
     if alloc_impl is None or ctx.others['GPUMemMgr::alloc'] is None:
         return
-    gpumem_got = ctx.address(alloc_impl + 0x2c, alloc_impl + 0x34)
+    f = getattr(ctx, 'found', None) or {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78}
+    gpumem_got = ctx.address(alloc_impl + f['adrp_off'], alloc_impl + f['ldr_off'])
     assert gpumem_got % 8 == 0
-    site = ctx.base + 0xc1c
-    ctx.site(site, '01f57e92')  # and x1, x8, #0xfffffffffffffffc
+    site = ctx.base + f['site_off']
+    orig_word = 0x927ef401 | (f['src_reg'] << 5)   # and x1, x<src_reg>, #0xfffffffffffffffc
+    ctx.site(site, struct.pack('<I', orig_word).hex())
 
-    # x8 holds x19 + 0x203; x8, x9, x10 and NZCV are dead before bl GPUMemBlockBase::alloc at +0xc30.
+    # x8, x9, x10 and NZCV are verified dead before bl GPUMemBlockBase::alloc.
     start = ctx.here()
-    ctx.emit(0x927ef501)  # and  x1, x8, #~3 (original req_size; kept if mgr is null or single-block mode)
+    ctx.emit(orig_word)   # and  x1, x<src_reg>, #~3 (original req_size; kept if mgr is null or single-block mode)
     ctx.emit(0x913ffc28)  # add  x8, x1, #0xfff
     ctx.emit(0x9274cd08)  # and  x8, x8, #~0xfff (align4K(req_size))
     ctx.emit(nso_asm.ADRP(9, ctx.here(), gpumem_got))
@@ -1884,10 +2029,10 @@ def gsys_model_cmd_pool_round(ctx):
     ctx.emit(0xf9400129)  # ldr  x9, [x9] (agl::GPUMemMgr::sInstance)
     cbz_at = ctx.here()
     ctx.emit(0xb4000109)  # cbz  x9, done (+32)
-    ctx.emit(0x3942012a)  # ldrb w10, [x9, #0x80] (GPUMemMgr flags)
+    ctx.emit(0x3940012a | (f['flags_off'] << 10))         # ldrb w10, [x9, #flags_off] (GPUMemMgr flags)
     tbnz_at = ctx.here()
     ctx.emit(0x370000ca)  # tbnz w10, #0, done (+24: single-block pool mode uses align4K(req) + 0x108)
-    ctx.emit(0xf9403d29)  # ldr  x9, [x9, #0x78] (GPUMemMgr min_pool_size)
+    ctx.emit(0xf9400129 | ((f['min_pool_off'] // 8) << 10))  # ldr  x9, [x9, #min_pool_off] (GPUMemMgr min_pool_size)
     ctx.emit(0x913ffd29)  # add  x9, x9, #0xfff
     ctx.emit(0x9274cd29)  # and  x9, x9, #~0xfff (align4K(min_pool_size))
     ctx.emit(0xeb09011f)  # cmp  x8, x9
@@ -2011,13 +2156,13 @@ MATCH_STUBS = {'main': [
      'find': find_idtech_immediate_tick_scale, 'stub': idtech_immediate_tick_scale,
      'reviewed': [('DOOM (2016) 1.4.1', 0x1ecea00)]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
-     'size': 0xd6c,
-     'fingerprints': ['9dec09fa1d9b6807a6c4ea1e37e802c5bc5342a359f18543e31b9d8b909cee99'],
+     'anchor': 'gsys::ModelResource::create +0x203 align-4 command-pool alloc -> GPUMemBlockBase::allocImpl -> agl::GPUMemMgr::alloc',
+     'locate': _locate_gsys_model_cmd_pool,
      'stub': gsys_model_cmd_pool_round,
-     'others': {
-         'GPUMemBlockBase::allocImpl': {'size': 0x7c, 'fingerprints': ['2d46d09ee232269116e4c7052a7c1e6d8a7dcb74684caf7b9d17d6bd36a5586a']},
-         'GPUMemMgr::alloc': {'size': 0x2fc, 'fingerprints': ['fa7cdd275d4a39761ffee799722db81ede03e5cf5e76613cfaf1c2c0c8d2ad75']},
-     }},
+     'others': ['GPUMemBlockBase::allocImpl', 'GPUMemMgr::alloc'],
+     'reviewed': [
+         {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78},  # BotW 1.9.0
+     ]},
     {'name': 'KTGL compressed stream parallel inflate batching',
      'size': 0x3b8,
      'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],

@@ -1,6 +1,39 @@
 // Exercise real manifest loading, shader loading, pipeline builds, cache claims and GPU draws.
 // Synthetic shaders need no game files; old rows differ in unused state, while live changes and logical target 7 in a merged pass must remain distinct.
+#define FRONT_PROGRESS_DEFINED
 #include "../nvn/nvn_mtl.m"
+
+typedef struct {
+    int show_calls, hide_calls, out_of_bounds, monotonic_bad, show_after_hide, total_bad;
+    long expected_total, last_done, hide_done, hide_total;
+} prog_rec_t;
+static os_unfair_lock g_test_prog_lock = OS_UNFAIR_LOCK_INIT;
+static prog_rec_t g_test_prog;
+static void test_prog_reset(long expected_total) {
+    os_unfair_lock_lock(&g_test_prog_lock);
+    memset(&g_test_prog, 0, sizeof g_test_prog);
+    g_test_prog.expected_total = expected_total;
+    g_test_prog.last_done = -1;
+    os_unfair_lock_unlock(&g_test_prog_lock);
+}
+void front_progress(const char *title, long done, long total) {
+    os_unfair_lock_lock(&g_test_prog_lock);
+    if (g_test_prog.expected_total > 0) {
+        if (total != g_test_prog.expected_total) g_test_prog.total_bad++;
+        if (done < 0 || done > total) g_test_prog.out_of_bounds++;
+        if (title) {
+            if (g_test_prog.hide_calls > 0) g_test_prog.show_after_hide++;
+            if (g_test_prog.last_done >= 0 && done < g_test_prog.last_done) g_test_prog.monotonic_bad++;
+            g_test_prog.last_done = done;
+            g_test_prog.show_calls++;
+        } else {
+            g_test_prog.hide_calls++;
+            g_test_prog.hide_done = done;
+            g_test_prog.hide_total = total;
+        }
+    }
+    os_unfair_lock_unlock(&g_test_prog_lock);
+}
 
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -658,6 +691,129 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             EXPECT("uncaptured compile-only: g_pb_built ignores cap==0", pbu0, g_pb_built);
             EXPECT("uncaptured compile-only: row still processed", rps0 + 1, g_warm_rps);
         }
+    } else if (!strcmp(mode, "--compile-only-progress-cold") || !strcmp(mode, "--compile-only-progress-partial")) {
+        // Multi-list warm_start() under warm_keys.bin (#4122):
+        // - cold: 3 lists (pso_user.tsv: 2 rows, seed pso_manifest.tsv: 3 rows including 1 non-archiveable depth-only row,
+        //   downloaded pso_manifest.tsv.gz: 1 row -> 6 total) must drive one unified progress bar (total=6, 0<=done<=6,
+        //   no close/reopen between lists).
+        // - partial: seed + downloaded hit warm_keys.bin (3 cached lines + 1 cached non-archiveable row), while modified
+        //   pso_user.tsv has 1 unarchived compute row (total=2 < cached_lines=3): progress must start at 0 of 2, stay
+        //   in bounds, and still show instead of computing a negative ETA.
+        // - standalone: warm_prepare(tasks, 1) with pre-seeded g_warm_done=50 must report 0..1 of 1.
+        NSString *multi = [arch stringByAppendingPathComponent:@"multi_lists"];
+        NSString *seed_dir = [multi stringByAppendingPathComponent:@"seed"];
+        NSString *dl_dir = [multi stringByAppendingPathComponent:@"dl"];
+        NSString *save_dir = [dl_dir stringByAppendingPathComponent:@"save"];
+        [NSFileManager.defaultManager createDirectoryAtPath:seed_dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [NSFileManager.defaultManager createDirectoryAtPath:save_dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *shmap_file = [seed_dir stringByAppendingPathComponent:@"shader_map.tsv"];
+        NSString *seed_file = [seed_dir stringByAppendingPathComponent:@"pso_manifest.tsv"];
+        NSString *user_file = [multi stringByAppendingPathComponent:@"pso_user.tsv"];
+        NSString *dl_file = [dl_dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+        NSString *shmap_txt = @"warm-vs\tvertex\nwarm-fs\tpixel\nwarm-ms\tmesh\nwarm-cs\tcompute\n";
+        EXPECT("progress multi: wrote shader_map.tsv", 1, [shmap_txt writeToFile:shmap_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        g_shmap_path = shmap_file;
+        unsetenv("DM_PSO_MANIFEST");
+        setenv("DM_PSO_USER", user_file.UTF8String, 1);
+        setenv("DM_SAVE", save_dir.UTF8String, 1);
+
+        pso_key k0 = {0}, k1 = {0}, k2 = {0}, k_depth = {0};
+        k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
+        k1 = k0; k1.chmask = 2;
+        k2 = k0; k2.chmask = 7;
+        k_depth.dfmt = MTLPixelFormatDepth32Float; k_depth.samples = 1;
+        NvShader *vs_k = [NvShader new], *ms_k = [NvShader new], *fs_k = [NvShader new];
+        strcpy(vs_k->key, "warm-vs"); strcpy(ms_k->key, "warm-ms"); ms_k->stage = 4; strcpy(fs_k->key, "warm-fs"); fs_k->stage = 1;
+        pso_skey sk_depth = {0}, sk_ms = {0}; char h_depth[sizeof(pso_skey) * 2 + 1], h_ms[sizeof(pso_skey) * 2 + 1];
+        pso_skey_from(&k_depth, vs_k, nil, 0, NULL, &sk_depth); pso_skey_hex(&sk_depth, h_depth);
+        pso_key km = {0}; km.cfmt[0] = MTLPixelFormatRGBA8Unorm; km.samples = 1; km.chmask = 15;
+        pso_skey_from(&km, ms_k, fs_k, 0, NULL, &sk_ms); pso_skey_hex(&sk_ms, h_ms);
+
+        if (!strcmp(mode, "--compile-only-progress-cold")) {
+            NSString *user_txt = [NSString stringWithFormat:@"%@%@", row(&k0, 0), row(&k1, 0)];
+            NSString *seed_txt = [NSString stringWithFormat:@"%@R\t%s\nM\t-\t%s\n", row(&k2, 0), h_depth, h_ms];
+            NSString *dl_txt = [NSString stringWithFormat:@"M\t-\t%s\n", h_ms];
+            EXPECT("progress cold: wrote user list", 1, [user_txt writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            EXPECT("progress cold: wrote seed list", 1, [seed_txt writeToFile:seed_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            EXPECT("progress cold: wrote dl list", 1, [dl_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            pso4_init();
+            NvShader *vs = shader_load(@"warm-vs", 0, 0), *fs = shader_load(@"warm-fs", 1, 0);
+            EXPECT("progress cold: shaders loaded", 1, vs && fs);
+            if (vs && fs) {
+                state_reset(); memset(g_pass.cfmt, 0, sizeof g_pass.cfmt);
+                g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.samples = 1; S.chmask.mask = 15;
+                pso_key kb; pso_key_fill(&kb, vs, fs, g_pass.cfmt, 0, 0, 1, 0);
+                MTLRenderPipelineDescriptor *rd = pso_desc(&kb, vs, fs, nil, 0);
+                MTL4RenderPipelineDescriptor *b4 = pso_desc4(rd, 1, pso_off(&kb, fs, 0));
+                uint64_t fk[3], *fkp = fk; int fn = fn_ids(b4, fk);
+                EXPECT("progress cold: claimed vertex fn", 1, fn == 1 && fn_claim(fk, fn, 0));
+                test_prog_reset(6);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+                warm_start();
+                os_unfair_lock_lock(&g_test_prog_lock);
+                prog_rec_t rec = g_test_prog;
+                os_unfair_lock_unlock(&g_test_prog_lock);
+                EXPECT("progress cold: showed progress screen", 1, rec.show_calls >= 1);
+                EXPECT("progress cold: closed progress screen once", 1, rec.hide_calls);
+                EXPECT("progress cold: never reopened after close between lists", 0, rec.show_after_hide);
+                EXPECT("progress cold: every update used unified total 6", 0, rec.total_bad);
+                EXPECT("progress cold: done never exceeded total or went negative", 0, rec.out_of_bounds);
+                EXPECT("progress cold: done stayed monotonic across all 3 lists", 0, rec.monotonic_bad);
+                EXPECT("progress cold: final hide reported 6 of 6", 1, rec.hide_done == 6 && rec.hide_total == 6);
+                EXPECT("progress cold: wrote warm_keys.bin", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
+            }
+        } else {
+            // Seed (2 archiveable + 1 non-archiveable) and dl (1 archiveable) hit warm_keys.bin -> cached_lines == 3,
+            // cached_na_datas has 1 depth-only row; modified user list has 1 unarchived compute row -> total == 2 (< cached_lines).
+            EXPECT("progress partial: wrote modified user list", 1, [@"C\twarm-cs\n" writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            pso4_init();
+            NvShader *cs = shader_load(@"warm-cs", 5, 0);
+            EXPECT("progress partial: compute shader loaded", 1, cs != nil);
+            if (cs) {
+                MTL4FunctionDescriptor *fd = fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE);
+                MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new]; cd.computeFunctionDescriptor = fd;
+                uint64_t fk[3], *fkp = fk; int fn = fn_ids(cd, fk);
+                EXPECT("progress partial: claimed compute fn", 1, fn == 1 && fn_claim(fk, fn, 0));
+                test_prog_reset(2);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+                warm_start();
+                os_unfair_lock_lock(&g_test_prog_lock);
+                prog_rec_t rec = g_test_prog;
+                os_unfair_lock_unlock(&g_test_prog_lock);
+                EXPECT("progress partial: showed screen even with cached_lines > total", 1, rec.show_calls >= 1);
+                EXPECT("progress partial: closed screen once", 1, rec.hide_calls);
+                EXPECT("progress partial: never reopened between na_tasks and scan_files", 0, rec.show_after_hide);
+                EXPECT("progress partial: every update used live total 2 (na + scan)", 0, rec.total_bad);
+                EXPECT("progress partial: done stayed within 0..2 despite cached_lines=3", 0, rec.out_of_bounds);
+                EXPECT("progress partial: done stayed monotonic", 0, rec.monotonic_bad);
+                EXPECT("progress partial: final hide reported 2 of 2", 1, rec.hide_done == 2 && rec.hide_total == 2);
+
+                // Also verify standalone warm_prepare() when g_warm_done starts non-zero.
+                NSString *solo_file = [multi stringByAppendingPathComponent:@"solo.tsv"];
+                EXPECT("progress solo: wrote single-row list", 1, [@"C\twarm-cs\n" writeToFile:solo_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                nvn_hm_clear(&g_arch_ix, NULL); nvn_hm_clear(&g_arch_ix3, NULL); g_arch4 = nil; g_arch4p = nil;
+                warm_load_begin();
+                atomic_store(&g_warm_done, 50);
+                atomic_store(&g_warm_compile_only, 1);
+                atomic_store(&g_warm_running, 1);
+                long solo_lines = 0;
+                NSArray<WarmTask *> *solo_tasks = warm_parse(@[solo_file], &solo_lines);
+                EXPECT("progress solo: parsed 1 row", 1, solo_lines);
+                EXPECT("progress solo: claimed compute fn", 1, fn_claim(fk, fn, 0));
+                test_prog_reset(1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ fn_release(fkp, fn); });
+                warm_prepare(solo_tasks, solo_lines);
+                warm_finish();
+                os_unfair_lock_lock(&g_test_prog_lock);
+                rec = g_test_prog;
+                os_unfair_lock_unlock(&g_test_prog_lock);
+                EXPECT("progress solo: showed screen despite pre-seeded g_warm_done=50", 1, rec.show_calls >= 1);
+                EXPECT("progress solo: closed screen once", 1, rec.hide_calls);
+                EXPECT("progress solo: every update used total 1", 0, rec.total_bad);
+                EXPECT("progress solo: done stayed within 0..1", 0, rec.out_of_bounds);
+                EXPECT("progress solo: final hide reported 1 of 1", 1, rec.hide_done == 1 && rec.hide_total == 1);
+            }
+        }
     }
     printf("t_pso_warm %s: %d checks, %d failed\n", mode, checks, failed);
     return failed != 0;
@@ -688,6 +844,19 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
     if (bok) [bt waitUntilExit];
     EXPECT("--compile-only-busy", 0, bok ? bt.terminationStatus : 1);
     [NSFileManager.defaultManager removeItemAtPath:busy_arch error:nil];
+    char prog_tmpl[] = "/tmp/t_pso_warm_prog.XXXXXX";
+    if (!mkdtemp(prog_tmpl)) { EXPECT("compile-only progress archive dir", 1, 0); return; }
+    NSString *prog_arch = @(prog_tmpl);
+    for (NSString *mode in @[@"--compile-only-progress-cold", @"--compile-only-progress-partial"]) {
+        NSTask *pt = [NSTask new];
+        pt.executableURL = [NSURL fileURLWithPath:@(self_path)];
+        pt.arguments = @[mode, dir, prog_arch];
+        NSError *perr = nil;
+        int pok = [pt launchAndReturnError:&perr];
+        if (pok) [pt waitUntilExit];
+        EXPECT(mode.UTF8String, 0, pok ? pt.terminationStatus : 1);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:prog_arch error:nil];
 }
 
 int main(int argc, char **argv) { @autoreleasepool {

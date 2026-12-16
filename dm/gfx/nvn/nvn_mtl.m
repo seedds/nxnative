@@ -21010,7 +21010,9 @@ int mtl_warm_wait(int timeout_ms) {
 // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
 // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
 void front_progress(const char *title, long done, long total);
+#ifndef FRONT_PROGRESS_DEFINED
 __attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
+#endif
 static int prepare_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_PSO_PREPARE");
@@ -21074,17 +21076,36 @@ static NSArray<WarmTask *> *warm_order(NSArray<WarmTask *> *tasks) {
     free(cnt); free(tag);
     return out;
 }
-static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
-    int workers = prepare_workers();
+typedef struct {
+    long done0, total;
+    uint64_t t0, built0, arch0, reused0, spec0;
+    uint64_t shaders0, rps0, cps0, hits0, comp0;
+    int workers, shown;
+} warm_prog_t;
+static void warm_prog_begin(warm_prog_t *p, long total) {
+    memset(p, 0, sizeof *p);
+    p->done0 = atomic_load(&g_warm_done);
+    p->total = total;
+    p->t0 = bp_now();
+    p->built0 = g_pb_built; p->arch0 = g_pb_archived; p->reused0 = g_pb_reused; p->spec0 = g_pb_spec;
+    p->shaders0 = g_warm_shaders; p->rps0 = g_warm_rps; p->cps0 = g_warm_cps;
+    p->hits0 = atomic_load(&g_warm_arch_hits); p->comp0 = atomic_load(&g_warm_compiled);
+    p->workers = prepare_workers();
+}
+static long warm_prog_done(const warm_prog_t *p) {
+    long done = atomic_load(&g_warm_done) - p->done0;
+    if (done < 0) done = 0;
+    if (done > p->total) done = p->total;
+    return done;
+}
+static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
     NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
     long n = (long)ordered.count;
-    uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
-    arch_batch_begin();
     warm_later_reset();
     atomic_store(&g_warm_defer_on, 1);
     __block _Atomic long next = 0;
     dispatch_group_t g = dispatch_group_create();
-    for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (;;) {
             if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
             WarmLater *wl = warm_later_take(0);
@@ -21095,30 +21116,58 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         }
         for (WarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
-    int shown = 0;
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
         // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
-        uint64_t el = bp_now() - t0; long done = g_warm_done; double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
-        if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
-        if (shown) front_progress("Preparing shaders", g_warm_done, lines);
+        uint64_t el = bp_now() - prog->t0;
+        long done = warm_prog_done(prog);
+        double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
+        if (!prog->shown && el >= 500000000ull && rest >= 3e8) {
+            prog->shown = 1;
+            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
+        }
+        if (prog->shown) front_progress("Preparing shaders", done, prog->total);
     }
     atomic_store(&g_warm_defer_on, 0);
     warm_later_reset();
-    arch_batch_end();
-    if (shown) front_progress(NULL, lines, lines);
+    if (prog->shown) {
+        long done = warm_prog_done(prog);
+        if (done < prog->total) front_progress("Preparing shaders", done, prog->total);
+    }
+}
+static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
+    if (prog->shown) front_progress(NULL, prog->total, prog->total);
     char again[64] = "";   // only a compacting start captures bases again
     if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them captured again for the compaction)", (int)g_compact_bases);
-    long done = atomic_load(&g_warm_done);
+    long done = warm_prog_done(prog);
     char stopped[64] = "";
-    if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, lines);
-    char co_info[96] = "";
-    if (atomic_load(&g_warm_compile_only))
-        snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled",
-                 (unsigned long long)atomic_load(&g_warm_arch_hits), (unsigned long long)atomic_load(&g_warm_compiled));
+    if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, prog->total);
+    char co_info[144] = "";
+    if (atomic_load(&g_warm_compile_only)) {
+        uint64_t hits = cached_lines ? atomic_load(&g_warm_arch_hits) : atomic_load(&g_warm_arch_hits) - prog->hits0;
+        uint64_t comp = cached_lines ? atomic_load(&g_warm_compiled) : atomic_load(&g_warm_compiled) - prog->comp0;
+        if (cached_lines)
+            snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled (%ld lines from cached keys)",
+                     (unsigned long long)hits, (unsigned long long)comp, cached_lines);
+        else
+            snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled",
+                     (unsigned long long)hits, (unsigned long long)comp);
+    }
+    long log_lines = cached_lines + done;
+    uint64_t log_shaders = cached_lines ? g_warm_shaders : g_warm_shaders - prog->shaders0;
+    uint64_t log_rps = cached_lines ? g_warm_rps : g_warm_rps - prog->rps0;
+    uint64_t log_cps = cached_lines ? g_warm_cps : g_warm_cps - prog->cps0;
     MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen %s%s; "
          "bases %llu compiled, %llu from the archive%s, %llu reused; %llu specializations%s",
-         done, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, shown ? "shown" : "not shown", stopped,
-         (unsigned long long)(g_pb_built - built0), (unsigned long long)(g_pb_archived - arch0), again, (unsigned long long)(g_pb_reused - reused0), (unsigned long long)(g_pb_spec - spec0), co_info);
+         log_lines, (unsigned long long)log_shaders, (unsigned long long)log_rps, (unsigned long long)log_cps, (bp_now() - prog->t0) / 1e9, prog->workers, prog->shown ? "shown" : "not shown", stopped,
+         (unsigned long long)(g_pb_built - prog->built0), (unsigned long long)(g_pb_archived - prog->arch0), again, (unsigned long long)(g_pb_reused - prog->reused0), (unsigned long long)(g_pb_spec - prog->spec0), co_info);
+}
+static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
+    warm_prog_t prog;
+    warm_prog_begin(&prog, lines);
+    arch_batch_begin();
+    warm_prepare_run(tasks, &prog);
+    arch_batch_end();
+    warm_prog_end(&prog, 0);
 }
 // Opens newly written archive files into g_arch_ix / g_arch4 / g_arch4p before frame 0, so the session that just ran prepare_prebuild() or compile-only warm_prepare()
 // finds those pipelines without waiting for a restart (and without duplicating them). Called synchronously before frame 0 (no draw or worker runs concurrently, keeping
@@ -21814,6 +21863,14 @@ int mtl_pso_prebuild_tool(void) {
     if (!g_comp4 || !g_arch_cap) { MLOG("[RED] pipeline prebuild: no Metal 4 compiler or pipeline serializer: nothing for the app"); return 2; }
     return pre_bundle_out(g_pre_out, lines);
 }
+@interface WarmScanFile : NSObject {
+    @public
+    NSData *file_hash;
+    NSArray<WarmTask *> *tasks;
+    long lines, skipped;
+    uint32_t skip_stale;
+} @end
+@implementation WarmScanFile @end
 static void warm_start(void) {
     if (g_warm_started++) return;
     const char *manifest_env = getenv("DM_PSO_MANIFEST");
@@ -21847,92 +21904,95 @@ static void warm_start(void) {
         int use_kcache = compile_only && !g_pre_tool && g_arch_dir && warm_keys_env_hash(env_hash);
         NSMutableArray<WarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
         NSMutableArray<WarmKeyRec *> *new_recs = use_kcache ? [NSMutableArray array] : nil;
-        NSMutableArray<NSString *> *scan_paths = nil;
-        NSMutableArray<NSData *> *scan_hashes = nil;
+        NSMutableArray<WarmScanFile *> *scan_files = use_kcache ? [NSMutableArray array] : nil;
         NSMutableArray<NSData *> *cached_na_datas = use_kcache ? [NSMutableArray array] : nil;
-        long cached_lines = 0;
+        long cached_lines = 0, total_lines = 0;
         if (use_kcache) {
             NSMutableArray<WarmKeyRec *> *loaded = warm_keys_load();
-            scan_paths = [NSMutableArray array];
-            scan_hashes = [NSMutableArray array];
             for (NSString *p in paths) {
-                NSData *raw = pso_manifest_read_data(p);
-                if (!raw) { [scan_paths addObject:p]; [scan_hashes addObject:[NSData data]]; continue; }
-                uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
-                WarmKeyRec *match = nil;
-                for (WarmKeyRec *r in loaded)
-                    if (!memcmp(r->env_hash, env_hash, 32) && !memcmp(r->file_hash, fh, 32)) { match = r; break; }
-                if (match && warm_keys_verify_hit(match)) {
-                    cached_lines += match->lines;
-                    g_warm_rps += match->rps; g_warm_cps += match->cps; g_warm_mps += match->mps;
-                    g_warm_skip_fz += match->skip_fz; g_warm_skip_stale += match->skip_stale;
-                    atomic_fetch_add(&g_warm_arch_hits, match->arch_hits);
-                    atomic_fetch_add(&g_warm_done, match->lines);
-                    if (match->non_arch_text.length) [cached_na_datas addObject:match->non_arch_text];
-                    [kept_recs addObject:match];
-                } else {
-                    [scan_paths addObject:p];
-                    [scan_hashes addObject:[NSData dataWithBytes:fh length:32]];
+                @autoreleasepool {
+                    NSData *raw = pso_manifest_read_data(p);
+                    if (!raw) { MLOG("[RED] cannot read prewarm list: %s", p.UTF8String); continue; }
+                    uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
+                    WarmKeyRec *match = nil;
+                    for (WarmKeyRec *r in loaded)
+                        if (!memcmp(r->env_hash, env_hash, 32) && !memcmp(r->file_hash, fh, 32)) { match = r; break; }
+                    if (match && warm_keys_verify_hit(match)) {
+                        cached_lines += match->lines;
+                        g_warm_rps += match->rps; g_warm_cps += match->cps; g_warm_mps += match->mps;
+                        g_warm_skip_fz += match->skip_fz; g_warm_skip_stale += match->skip_stale;
+                        atomic_fetch_add(&g_warm_arch_hits, match->arch_hits);
+                        atomic_fetch_add(&g_warm_done, match->lines);
+                        if (match->non_arch_text.length) [cached_na_datas addObject:match->non_arch_text];
+                        [kept_recs addObject:match];
+                    } else {
+                        uint64_t st0 = g_warm_skip_stale;
+                        long lines = 0, skipped = 0;
+                        NSArray<WarmTask *> *tasks = warm_parse_datas(@[raw], @[p], cap, &lines, &skipped);
+                        if (lines > 0) {
+                            WarmScanFile *sf = [WarmScanFile new];
+                            sf->file_hash = [NSData dataWithBytes:fh length:32];
+                            sf->tasks = tasks; sf->lines = lines; sf->skipped = skipped;
+                            sf->skip_stale = (uint32_t)(g_warm_skip_stale - st0);
+                            [scan_files addObject:sf];
+                            total_lines += lines;
+                        }
+                    }
                 }
             }
         }
-        if (use_kcache && !scan_paths.count) {
+        if (use_kcache) {
             long na_lines = 0, na_skipped = 0;
-            if (cached_na_datas.count) {
-                NSArray<WarmTask *> *na_tasks = warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped);
-                if (na_lines) warm_prepare(na_tasks, na_lines);
-            }
-            if (!na_lines) {
-                if (cached_lines)
-                    MLOG("pipeline prepare: %ld lines (0 shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen not shown; "
-                         "bases 0 compiled, 0 from the archive, 0 reused; 0 specializations; archive compile-only: %llu indexed, 0 compiled (cached keys)",
-                         cached_lines, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - prep_t0) / 1e9, prepare_workers(),
-                         (unsigned long long)atomic_load(&g_warm_arch_hits));
-                else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
-            }
-        } else if (use_kcache) {
-            int had_any = cached_lines > 0;
-            if (cached_na_datas.count) {
-                long na_lines = 0, na_skipped = 0;
-                NSArray<WarmTask *> *na_tasks = warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped);
-                if (na_lines) { warm_prepare(na_tasks, na_lines); had_any = 1; }
-            }
-            for (NSUInteger pi = 0; pi < scan_paths.count; pi++) {
-                if (atomic_load(&g_warm_stop)) break;
-                NSString *p = scan_paths[pi];
-                NSData *fh = scan_hashes[pi];
-                uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz, st0 = g_warm_skip_stale;
-                uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
-                long lines = 0, skipped = 0;
-                NSArray<WarmTask *> *tasks = warm_parse_cap(@[p], cap, &lines, &skipped);
-                warm_rec_begin();
-                if (lines) { warm_prepare(tasks, lines); had_any = 1; }
-                uint32_t uncacheable = 0, uncaptured = 0, na_lines = 0, na_rps = 0, na_cps = 0;
-                NSData *na_text = nil;
-                NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &na_lines, &na_rps, &na_cps);
-                if (!atomic_load(&g_warm_stop) && fh.length == 32 && lines > 0 && !skipped &&
-                    !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
-                    g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
-                    WarmKeyRec *r = [WarmKeyRec new];
-                    memcpy(r->env_hash, env_hash, 32); memcpy(r->file_hash, fh.bytes, 32);
-                    uint32_t tot_rps = (uint32_t)(g_warm_rps - rps0), tot_cps = (uint32_t)(g_warm_cps - cps0), tot_mps = (uint32_t)(g_warm_mps - mps0);
-                    r->lines = (uint32_t)lines > na_lines ? (uint32_t)lines - na_lines : 0;
-                    r->rps = tot_rps > na_rps ? tot_rps - na_rps : 0;
-                    r->cps = tot_cps > na_cps ? tot_cps - na_cps : 0;
-                    r->mps = tot_mps;
-                    r->skip_fz = (uint32_t)(g_warm_skip_fz - fz0); r->skip_stale = (uint32_t)(g_warm_skip_stale - st0);
-                    r->arch_hits = (uint32_t)(atomic_load(&g_warm_arch_hits) - hits0);
-                    // Include newly compiled archiveable rows in arch_hits for subsequent warm starts so total arch_hits matches full scan.
-                    uint32_t total_arch = r->rps + r->cps + r->mps;
-                    if (total_arch > r->arch_hits) r->arch_hits = total_arch;
-                    r->n_keys = (uint32_t)(kdata.length / sizeof(warm_key_pair_t));
-                    r->keys = kdata;
-                    r->non_arch_text = na_text.length ? na_text : nil;
-                    r->non_arch_bytes = (uint32_t)r->non_arch_text.length;
-                    [new_recs addObject:r];
+            NSArray<WarmTask *> *na_tasks = cached_na_datas.count ? warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped) : nil;
+            total_lines += na_lines;
+            if (total_lines > 0) {
+                warm_prog_t prog;
+                warm_prog_begin(&prog, total_lines);
+                arch_batch_begin();
+                if (na_lines > 0) { warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
+                for (NSUInteger pi = 0; pi < scan_files.count; pi++) {
+                    if (atomic_load(&g_warm_stop)) break;
+                    WarmScanFile *sf = scan_files[pi];
+                    uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz;
+                    uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
+                    warm_rec_begin();
+                    warm_prepare_run(sf->tasks, &prog);
+                    sf->tasks = nil;
+                    uint32_t uncacheable = 0, uncaptured = 0, rec_na_lines = 0, rec_na_rps = 0, rec_na_cps = 0;
+                    NSData *na_text = nil;
+                    NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &rec_na_lines, &rec_na_rps, &rec_na_cps);
+                    if (!atomic_load(&g_warm_stop) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
+                        !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
+                        g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
+                        WarmKeyRec *r = [WarmKeyRec new];
+                        memcpy(r->env_hash, env_hash, 32); memcpy(r->file_hash, sf->file_hash.bytes, 32);
+                        uint32_t tot_rps = (uint32_t)(g_warm_rps - rps0), tot_cps = (uint32_t)(g_warm_cps - cps0), tot_mps = (uint32_t)(g_warm_mps - mps0);
+                        r->lines = (uint32_t)sf->lines > rec_na_lines ? (uint32_t)sf->lines - rec_na_lines : 0;
+                        r->rps = tot_rps > rec_na_rps ? tot_rps - rec_na_rps : 0;
+                        r->cps = tot_cps > rec_na_cps ? tot_cps - rec_na_cps : 0;
+                        r->mps = tot_mps;
+                        r->skip_fz = (uint32_t)(g_warm_skip_fz - fz0); r->skip_stale = sf->skip_stale;
+                        r->arch_hits = (uint32_t)(atomic_load(&g_warm_arch_hits) - hits0);
+                        // Include newly compiled archiveable rows in arch_hits for subsequent warm starts so total arch_hits matches full scan.
+                        uint32_t total_arch = r->rps + r->cps + r->mps;
+                        if (total_arch > r->arch_hits) r->arch_hits = total_arch;
+                        r->n_keys = (uint32_t)(kdata.length / sizeof(warm_key_pair_t));
+                        r->keys = kdata;
+                        r->non_arch_text = na_text.length ? na_text : nil;
+                        r->non_arch_bytes = (uint32_t)r->non_arch_text.length;
+                        [new_recs addObject:r];
+                    }
                 }
+                arch_batch_end();
+                warm_prog_end(&prog, cached_lines);
+            } else if (cached_lines) {
+                MLOG("pipeline prepare: %ld lines (0 shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen not shown; "
+                     "bases 0 compiled, 0 from the archive, 0 reused; 0 specializations; archive compile-only: %llu indexed, 0 compiled (cached keys)",
+                     cached_lines, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - prep_t0) / 1e9, prepare_workers(),
+                     (unsigned long long)atomic_load(&g_warm_arch_hits));
+            } else {
+                MLOG("pipeline prepare: the prewarm lists hold nothing to build");
             }
-            if (!had_any) MLOG("pipeline prepare: the prewarm lists hold nothing to build");
         } else {
             long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
             if (skipped_community) atomic_store(&g_warm_capped, 1);

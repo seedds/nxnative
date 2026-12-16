@@ -14,18 +14,14 @@ struct Setting: Decodable, Identifiable {
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
     // The first option is always system MetalFX. A single alternative uses
     // the same saved key whether displayed as a switch or in a longer list.
-    static func temporalUpscaler(_ choices: [[String]], recommended: String? = nil) -> Setting? {
+    static func temporalUpscaler(_ choices: [[String]]) -> Setting? {
         guard choices.count > 1 else { return nil }
-        // Only explicit model keys have a provider/model separator. A provider
-        // without a catalog remains available via its opt-in switch.
-        let models = choices.dropFirst().filter { $0[0].contains("/") }
-        let initial = models.first { $0[0] == recommended } ?? models.first
         let single = choices.count == 2
-        let toggleLabel = choices[1][0].contains("/") ? "Use " + choices[1][1] : choices[1][1]
+        let toggleLabel = "Use " + choices[1][1]
         return Setting(env: "DM_TEMPORAL_MODEL", kind: single ? "toggle" : "choice",
                        label: single ? toggleLabel : "Temporal upscaler",
                        note: single ? "When off, games use system MetalFX." : "For games that use temporal upscaling.",
-                       def: initial?[0] ?? "", section: "Graphics", needs: nil, level: "basic", base: nil,
+                       def: "", section: "Graphics", needs: nil, level: "basic", base: nil,
                        options: single ? nil : choices, min: nil, max: nil, step: nil,
                        on: single ? choices[1][0] : nil, off: single ? "" : nil)
     }

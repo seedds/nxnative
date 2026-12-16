@@ -31355,10 +31355,6 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
     return ps;
 }
 
-#ifdef DM_MFX_IOS
-#include "mfxswitch_live.h"
-#endif
-
 // One scaler per network and input box, not one per network: a game with dynamic resolution renders into textures of a few sizes and steps between them every few
 // seconds, and each synchronous build stalls the replay about 80 ms (Xenoblade Chronicles DE, 0400FF500E34A001: 1280x720 to 960x540, 191 builds and 190 frames of
 // about 88 ms in 5 minutes of play). A kept scaler that becomes the network's current one again starts with a reset, as a new one does: its history is from another size.
@@ -31366,9 +31362,6 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 typedef struct {
     uint64_t net, used;
     id<MTL4FXTemporalScaler> sc;
-#ifdef DM_MFX_IOS
-    DmLiveOwner *owner;
-#endif
     id<MTLTexture> inputs[DLSS_TEXTURES];
     id<MTLTexture> mv_in;       // pre-27 fallback: output-size motion vectors drawn down to the input's size (dlss_motion_to_input)
     id<MTLTexture> out_stage;   // pre-27 fallback: ow x oh output texture blitted into a larger or offset output texture
@@ -31383,10 +31376,6 @@ static id<MTL4Compiler> g_dlss_comp;
 static int g_dlss_no_native_out_mv;   // test hook for t_dlss_mfx.m to exercise the pre-27 downscale fallback on macOS 27+
 static int g_dlss_no_native_subout;   // test hook for t_dlss_mfx.m to exercise the pre-27 staged-output fallback on macOS 27+
 static void dlss_scaler_drop(dlss_scaler *e) {
-#ifdef DM_MFX_IOS
-    if (e->owner) defer_obj_unref(e->owner);
-    e->owner = nil;
-#endif
     if (e->sc) defer_obj_release(e->sc);
     e->sc = nil;
     for (int k = 0; k < DLSS_TEXTURES; k++) {
@@ -31580,14 +31569,6 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu%s, colour format %lu, depth %lu, motion %lu%s, output %lu, reactive mask %lu", (unsigned long)bw, (unsigned long)bh, e->lo, e->hi,
               (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh, out_sub, (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat,
               e->out_mv ? " (output-size)" : "", (unsigned long)out.pixelFormat, e->mask ? (unsigned long)bias.pixelFormat : 0ul);
-#ifdef DM_MFX_IOS
-    if (e->sc && dm_mfx_api()) {
-        e->owner = [DmLiveOwner new];
-        e->owner->device = g_dev;
-        e->owner->outputMV = e->out_mv;
-        e->owner->autoExposure = d.autoExposureEnabled;
-    }
-#endif
     return e->sc ? e : NULL;
 }
 static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *src, NSUInteger iw, NSUInteger ih) {
@@ -31858,10 +31839,6 @@ static void dlss_eval(const p_dlss *c) {
         out = tex_upgrade(c->tex[DLSS_OUTPUT], out, out_use, out.pixelFormat);
         if (!stage_out) sc_out = out;
     }
-#ifdef DM_MFX_IOS
-    // A provider can still accept a valid mask format MetalFX declined.
-    id<MTLTexture> provider_mask = e->mask ? nil : bias;
-#endif
     if (!e->mask) bias = nil;
     if (bias) {
         MTLTextureUsage u;
@@ -31879,7 +31856,7 @@ static void dlss_eval(const p_dlss *c) {
     if (@available(macOS 27.0, iOS 27.0, *)) {} else if (a.base[DLSS_COLOR][0] || a.base[DLSS_COLOR][1] || a.base[DLSS_DEPTH][0] || a.base[DLSS_DEPTH][1] || a.base[DLSS_MOTION][0] || a.base[DLSS_MOTION][1] || (!stage_out && (a.base[DLSS_OUTPUT][0] || a.base[DLSS_OUTPUT][1])) || (bias && (a.base[DLSS_BIAS][0] || a.base[DLSS_BIAS][1]))) {
         static int once; if (!once++) MLOG("[RED] DLSS: rectangles away from the origin need macOS / iOS 27's MetalFX; taken from the origin");
     }
-    const int fresh = e->fresh, reset = c->reset || fresh; e->fresh = 0;
+    const int reset = c->reset || e->fresh; e->fresh = 0;
     id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; NSUInteger ow = sc.outputWidth, oh = sc.outputHeight;
     if (keep_alpha) {
         int sx = a.base[DLSS_COLOR][0], sy = a.base[DLSS_COLOR][1], dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];
@@ -31900,9 +31877,6 @@ static void dlss_eval(const p_dlss *c) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
     // evaluation through the same scaler may already have been recorded
-#ifdef DM_MFX_IOS
-    DmLiveOwner *owner = e->owner;
-#endif
     void (^encode_scaler)(id<MTL4CommandBuffer>) = ^(id<MTL4CommandBuffer> cb) {
         sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = sc_out; sc.exposureTexture = expo; sc.reactiveMaskTexture = bias;
         sc.inputContentWidth = iw; sc.inputContentHeight = ih;
@@ -31918,11 +31892,7 @@ static void dlss_eval(const p_dlss *c) {
         sc.preExposure = a.pre_exposure;
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
-#ifdef DM_MFX_IOS
-        if (fresh && owner) live_resume(owner);
-        if (!owner || !live_encode(owner, sc, cb, &a, stage_out, bias ?: provider_mask))
-#endif
-            [sc encodeToCommandBuffer:cb];
+        [sc encodeToCommandBuffer:cb];
         if (stage_out) {
             id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];

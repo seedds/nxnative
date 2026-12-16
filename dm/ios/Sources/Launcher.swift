@@ -315,7 +315,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     guard let url = dir?.appendingPathComponent("launcher.json"), let data = try? Data(contentsOf: url) else { return false }
     guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return false }
     var settings = file.settings
-    if let upscaler = Setting.temporalUpscaler(dm_mfx_choices(), recommended: dm_mfx_recommendation()) { settings.append(upscaler) }
+    if let upscaler = Setting.temporalUpscaler(dm_mfx_choices()) { settings.append(upscaler) }
     let model = LauncherModel(settings)
     gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
     if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }

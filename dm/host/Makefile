@@ -118,17 +118,24 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
-# The NSP builder fingerprints the compile line. Track the same switch for
-# incremental make builds, including when returning to the default.
-MFX_ENABLED := 0
-ifeq ($(value DM_MFXSWITCH),1)
-MFX_ENABLED := 1
+# The NSP builder also fingerprints this stamp before deciding to reuse dmhost.
+MFX_STAMP = $(OBJ_DIR)/mfxswitch.flag
+MFX_FLAGS = -DDM_MFXSWITCH=0
+MFX_INPUTS = echo 0
+MFX_LIB =
+# iOS uses make -n to derive its sources and flags, then links its own runtime.
+ifeq ($(MSL_SDK):$(value DM_MFXSWITCH),macosx:1)
+DM_MFXSWITCH_SDK ?= ../third_party/mfxswitch
+MFX_FLAGS = -DDM_MFXSWITCH=1 -I"$(DM_MFXSWITCH_SDK)/include"
+MFX_LIB = "$(DM_MFXSWITCH_SDK)/lib/libMFXSwitchRuntime.a"
+MFX_INPUTS = shasum -a 256 $(MFX_LIB) "$(DM_MFXSWITCH_SDK)/include/"*.h
 endif
-$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += -DDM_MFXSWITCH=$(MFX_ENABLED)
-$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(OBJ_DIR)/mfxswitch.flag
-$(OBJ_DIR)/mfxswitch.flag: FORCE
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += $(MFX_FLAGS)
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(MFX_STAMP)
+$(MFX_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	@echo $(MFX_ENABLED) | cmp -s - $@ || echo $(MFX_ENABLED) > $@
+	@$(MFX_INPUTS) > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(HOST_GEN_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
@@ -140,7 +147,7 @@ $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
 $(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) -lc++ $(HOST_FRAMEWORKS)
+	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) $(MFX_LIB) -lc++ $(HOST_FRAMEWORKS)
 	./$@ --check-tables || { rm -f $@; exit 1; }
 	dsymutil $@
 ifneq ($(strip $(GAME)),)

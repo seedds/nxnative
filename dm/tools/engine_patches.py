@@ -9,7 +9,7 @@ import struct
 import nso_asm
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError, _signed, adrp_add_target
+from nso_match import Function, MatchError, _relative, _signed, adrp_add_target
 
 
 def check_redengine_va_reserve(module, start):
@@ -2364,6 +2364,277 @@ def hal_basil_initialize_base_system_88(ctx):
     _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
 
 
+_ktgl_flag_only_ops = frozenset(('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn'))
+_ktgl_flag_readers = frozenset((
+    'b.eq', 'b.ne', 'b.cs', 'b.hs', 'b.cc', 'b.lo', 'b.mi', 'b.pl',
+    'b.vs', 'b.vc', 'b.hi', 'b.ls', 'b.ge', 'b.lt', 'b.gt', 'b.le',
+    'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'cinc', 'cinv', 'cneg',
+    'ccmp', 'ccmn', 'fcsel', 'fccmp', 'fccmpe', 'adc', 'adcs', 'sbc', 'sbcs',
+    'ngc', 'ngcs', 'mrs',
+))
+
+
+def _ktgl_gpr_num(name):
+    if len(name) >= 2 and name[0] in ('x', 'w') and name[1:].isdigit():
+        return int(name[1:])
+    return None
+
+
+def _ktgl_op_gprs(op):
+    rd, wr = op.regs_access()
+    rset = {n for r in rd if (n := _ktgl_gpr_num(op.reg_name(r))) is not None}
+    if op.mnemonic in _ktgl_flag_only_ops:
+        wset = set()
+    else:
+        wset = {n for r in wr if (n := _ktgl_gpr_num(op.reg_name(r))) is not None}
+    return rset, wset
+
+
+def _ktgl_reg_dead_at(fn, ops, start_idx, reg_num):
+    """True when no intra-function path from start_idx reads x/w<reg_num> before overwriting it or returning."""
+    n = len(ops)
+    seen, stack = set(), [start_idx]
+    while stack:
+        i = stack.pop()
+        if i in seen or not 0 <= i < n:
+            continue
+        seen.add(i)
+        op = ops[i]
+        rset, wset = _ktgl_op_gprs(op)
+        if reg_num in rset:
+            return False
+        if reg_num in wset:
+            continue
+        mn = op.mnemonic
+        if mn in ('ret', 'retaa', 'retab'):
+            continue
+        if mn == 'br':
+            return False
+        if mn in ('bl', 'blr') and reg_num < 19:
+            continue
+        br = _relative(fn.words[i])
+        if br:
+            tgt = (op.address + br[1] - fn.start) // 4
+            if mn == 'b':
+                if not 0 <= tgt < n:
+                    return False
+                stack.append(tgt)
+            else:
+                if 0 <= tgt < n:
+                    stack.append(tgt)
+                stack.append(i + 1)
+        else:
+            stack.append(i + 1)
+    return True
+
+
+def _locate_ktgl_batch_inflate_tasks(module):
+    """Locate KTGL's unbatched 16 KiB parallel compressed-stream inflate reader structurally."""
+    ws = module.text
+    starts = sorted(module.functions)
+    hits = []
+    seen_fns = set()
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    for idx_abs, w_cap in enumerate(ws):
+        if (w_cap & 0xfffffc00) != 0xd34efc00:  # lsr xChunks, xRem, #14
+            continue
+        r_chunks, r_rem = w_cap & 31, (w_cap >> 5) & 31
+        if not (19 <= r_chunks <= 28) or r_rem == 31 or r_chunks == r_rem:
+            continue
+        fn_start = fn_of(idx_abs * 4)
+        if fn_start is None or fn_start in seen_fns:
+            continue
+        fn_end = module.functions[fn_start]
+        fws = ws[fn_start // 4:fn_end // 4]
+        # Fast pre-filter: KTGL's compressed stream reader holds its sync/queue pointer past the 16 KiB inline buffer.
+        if not any((u & 0xffc00000) == 0xf9400000 and 0x4000 <= (((u >> 10) & 0xfff) * 8) < 0x4100 for u in fws):
+            continue
+        seen_fns.add(fn_start)
+        fn = Function(module, fn_start, [])
+        ops = fn._decoded()
+        targets = fn.branch_targets()
+        cap_idx = idx_abs - fn_start // 4
+
+        # 1. Straight-line from cap_site (lsr xChunks, xRem, #14) -> cbz w/xChunks -> cmp wChunks, #1 -> b.ne loop_entry.
+        zero_idx = cmp_idx = loop_idx = None
+        cap_ok = True
+        for j in range(cap_idx + 1, min(len(fws) - 1, cap_idx + 10)):
+            if fn_start + j * 4 in targets:
+                cap_ok = False
+                break
+            u = fws[j]
+            if zero_idx is None and (u & 0x7f00001f) == (0x34000000 | r_chunks):  # cbz w/xChunks, zero_tgt
+                zero_idx = j + _signed((u >> 5) & 0x7ffff, 19)
+                continue
+            if u == (0x7100041f | (r_chunks << 5)):  # cmp wChunks, #1
+                nxt = fws[j + 1]
+                if (nxt & 0xff00001f) == 0x54000001 and fn_start + (j + 1) * 4 not in targets:  # b.ne loop_entry
+                    cmp_idx = j
+                    loop_idx = (j + 1) + _signed((nxt >> 5) & 0x7ffff, 19)
+                break
+            op = ops[j]
+            if op.mnemonic in _ktgl_flag_readers or _relative(u) or op.mnemonic in ('bl', 'br', 'blr', 'ret', 'retaa', 'retab'):
+                cap_ok = False
+                break
+        if not cap_ok or zero_idx is None or cmp_idx is None or loop_idx is None:
+            continue
+        if not (cap_idx < loop_idx < len(fws)):
+            continue
+
+        # 2. At loop_entry: load [xSelf, #0x40xx], compute chunks + 1 (unbatched), and atomically publish to [xSync, #cnt_off].
+        r_self = r_sync = cnt_off = add1_reg = pub_idx = None
+        for j in range(loop_idx, min(len(fws), loop_idx + 14)):
+            u = fws[j]
+            if r_sync is None and (u & 0xffc00000) == 0xf9400000:
+                off = ((u >> 10) & 0xfff) * 8
+                rs, rb = u & 31, (u >> 5) & 31
+                if 0x4000 <= off < 0x4100 and 19 <= rb <= 28 and rs != 31:
+                    r_sync, r_self = rs, rb
+            if add1_reg is None and (u & 0xffffffe0) == (0x11000400 | (r_chunks << 5)):  # add wT, wChunks, #1
+                add1_reg = u & 31
+            if r_sync is not None and cnt_off is None and (u & 0xffc003e0) == (0x91000000 | (r_sync << 5)):
+                cand_off = (u >> 10) & 0xfff
+                r_cnt = u & 31
+                if cand_off > 0:
+                    for k in range(j + 1, min(len(fws), j + 6)):
+                        uk = fws[k]
+                        is_swpal = (uk & 0xffe0fc00) == 0xb8e08000 and ((uk >> 5) & 31) == r_cnt
+                        is_stlxr = (uk & 0xffe0fc00) == 0x8800fc00 and ((uk >> 5) & 31) == r_cnt
+                        if is_swpal or is_stlxr:
+                            cnt_off, pub_idx = cand_off, k
+                            break
+        if r_self is None or r_sync is None or cnt_off is None or add1_reg is None or pub_idx is None:
+            continue
+
+        # 3. Per-chunk dispatch loop: vtable +0x40 call on xSelf, fixed +0x4000 stride on xDone, loop count == wChunks.
+        disp_back_idx = r_done = add_done_idx = None
+        for j in range(pub_idx + 1, len(fws)):
+            u = fws[j]
+            if (u & 0xff00001f) != 0x54000001:  # b.ne disp_body
+                continue
+            disp_body = j + _signed((u >> 5) & 0x7ffff, 19)
+            if not (pub_idx < disp_body < j):
+                continue
+            seg = fws[disp_body:j]
+            # Confirm vtable +0x40 call on xSelf: ldr xVt, [xSelf]; ldr xFn, [xVt, #0x40]; blr xFn.
+            vt_regs = {s & 31 for s in seg if (s & 0xffffffe0) == (0xf9400000 | (r_self << 5))}
+            fn_regs = {s & 31 for s in seg if (s & 0xfffffc00) == 0xf9402000 and ((s >> 5) & 31) in vt_regs}
+            has_vcall = any(s in {(0xd63f0000 | (r << 5)) for r in fn_regs} for s in seg)
+            if not has_vcall:
+                continue
+            # Confirm fixed 16 KiB increment: add xDone, xDone, #4, lsl #12 (not variable lsl #14 batching).
+            done_hits = [
+                (disp_body + k, s & 31) for k, s in enumerate(seg)
+                if (s & 0xfffffc00) == 0x91401000 and (s & 31) == ((s >> 5) & 31)
+                and 19 <= (s & 31) <= 28 and (s & 31) != r_self
+            ]
+            if len(done_hits) != 1:
+                continue
+            cand_done_idx, cand_done = done_hits[0]
+            # Confirm loop counter compares against wChunks right before b.ne.
+            if j < 2:
+                continue
+            w_cmp = fws[j - 1]
+            r_idx = None
+            if (w_cmp & 0xffe0fc1f) == 0x6b00001f:  # cmp wA, wB
+                a, b = (w_cmp >> 5) & 31, (w_cmp >> 16) & 31
+                if a == r_chunks:
+                    r_idx = b
+                elif b == r_chunks:
+                    r_idx = a
+            if r_idx is None or not any(s == (0x11000400 | (r_idx << 5) | r_idx) for s in seg[-6:]):
+                continue
+            disp_back_idx, r_done, add_done_idx = j, cand_done, cand_done_idx
+            break
+        if disp_back_idx is None or r_done is None or add_done_idx is None:
+            continue
+
+        # 4. Drain loop -> next_site: subs xTotal, xTotal, xDone; b.hi tail_inflate.
+        next_idx = r_total = None
+        for j in range(disp_back_idx + 1, min(len(fws) - 1, disp_back_idx + 48)):
+            u = fws[j]
+            if (u & 0xffe0fc00) != 0xeb000000:  # subs xD, xN, xM
+                continue
+            rd, rn, rm = u & 31, (u >> 5) & 31, (u >> 16) & 31
+            if rd != rn or rm != r_done or not (19 <= rd <= 28) or rd in (r_self, r_done, r_chunks, r_rem):
+                continue
+            nxt = fws[j + 1]
+            if (nxt & 0xff00001f) != 0x54000008:  # b.hi tail
+                continue
+            tail_idx = (j + 1) + _signed((nxt >> 5) & 0x7ffff, 19)
+            if not (j + 1 < tail_idx < len(fws)):
+                continue
+            next_idx, r_total = j, rd
+            break
+        if next_idx is None or r_total is None or zero_idx < next_idx:
+            continue
+
+        # Confirm drain loop checks/decrements [xSync, #cnt_off] and calls a work-stealing helper, with no udiv batching.
+        parallel_seg = fws[loop_idx:next_idx]
+        if any((u & 0xffe0fc00) == 0x1ac00800 for u in parallel_seg):  # udiv (already batched, e.g. Pokopia)
+            continue
+        drain_seg = fws[disp_back_idx + 1:next_idx]
+        has_drain_cnt = any((u & 0xffffffe0) == (0x91000000 | (cnt_off << 10) | (r_sync << 5)) for u in drain_seg)
+        has_drain_bl = any((u & 0xfc000000) == 0x94000000 for u in drain_seg)
+        if not (has_drain_cnt and has_drain_bl):
+            continue
+
+        # 5. Confirm xRem before cap_site was computed as xTotal - xDone (or x3 - xDone with mov xTotal, x3).
+        has_mov_x3 = any(u == (0xaa0303e0 | r_total) for u in fws[:cap_idx])
+        valid_srcs = {r_total} | ({3} if has_mov_x3 else set())
+        if not any(
+            (u & 0xdfe0fc00) == 0xcb000000 and (u & 31) == r_rem
+            and ((u >> 16) & 31) == r_done and ((u >> 5) & 31) in valid_srcs
+            for u in fws[max(0, cap_idx - 24):cap_idx]
+        ):
+            continue
+
+        # 6. Verify loop-invariant preservation (sp, xSelf, xTotal untouched; xDone updated only by +0x4000)
+        #    and scratch liveness (xRem dead at loop_entry and next_site+4; xChunks dead at next_site+4).
+        preserved_ok = True
+        for j in range(loop_idx, next_idx):
+            op = ops[j]
+            _, wr = op.regs_access()
+            wnames = {op.reg_name(r) for r in wr}
+            if 'sp' in wnames:
+                preserved_ok = False
+                break
+            _, wset = _ktgl_op_gprs(op)
+            if r_self in wset or r_total in wset:
+                preserved_ok = False
+                break
+            if r_done in wset and j != add_done_idx:
+                preserved_ok = False
+                break
+        if not preserved_ok:
+            continue
+        if not _ktgl_reg_dead_at(fn, ops, loop_idx, r_rem):
+            continue
+        if not (_ktgl_reg_dead_at(fn, ops, next_idx + 1, r_rem) and _ktgl_reg_dead_at(fn, ops, next_idx + 1, r_chunks)):
+            continue
+
+        hits.append((fn_start, {
+            'cap_off': cap_idx * 4,
+            'loop_off': loop_idx * 4,
+            'next_off': next_idx * 4,
+            'r_chunks': r_chunks,
+            'r_rem': r_rem,
+            'r_total': r_total,
+            'r_done': r_done,
+            'loop_word': struct.pack('<I', fws[loop_idx]).hex(),
+        }))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KTGL unbatched parallel inflate reader, found {len(hits)}')
+    return hits[0]
+
+
 # Koei Tecmo's KTGL compressed stream reader splits reads into 16 KiB chunks and
 # enqueues every CInflateTask up front before entering its work-stealing drain
 # loop. All tasks share a fixed 16,000-slot slab allocator (0x1f4000 / 0x80)
@@ -2374,41 +2645,53 @@ def hal_basil_initialize_base_system_88(ctx):
 # batch to 512 chunks (8 MiB, <= 2,560 slots across 5 workers) and loop back to
 # the parallel dispatch after draining while full 16 KiB chunks remain.
 def ktgl_batch_inflate_tasks(ctx):
-    cap_site = ctx.base + 0x84    # lsr x26, x24, #14
-    loop_entry = ctx.base + 0x140 # ldr x24, [x20, #0x4030]
-    next_site = ctx.base + 0x2a0  # subs x23, x23, x19
-    ctx.site(cap_site, '1aff4ed3')
-    ctx.site(loop_entry, '981a60f9')
-    ctx.site(next_site, 'f70213eb')
+    f = getattr(ctx, 'found', None) or {
+        'cap_off': 0x84,
+        'loop_off': 0x140,
+        'next_off': 0x2a0,
+        'r_chunks': 26,
+        'r_rem': 24,
+        'r_total': 23,
+        'r_done': 19,
+        'loop_word': '981a60f9',
+    }
+    r_chunks, r_rem, r_total, r_done = f['r_chunks'], f['r_rem'], f['r_total'], f['r_done']
+    cap_site = ctx.base + f['cap_off']
+    loop_entry = ctx.base + f['loop_off']
+    next_site = ctx.base + f['next_off']
 
     batch = 512
-    lsr_x26_x24_14 = 0xd34eff1a
-    cmp_x26_batch = 0xf100001f | (batch << 10) | (26 << 5)  # cmp x26, #512
-    bls_skip_mov = 0x54000049                                # b.ls +8
-    mov_w26_batch = 0x52800000 | (batch << 5) | 26           # mov w26, #512
-    sub_x24_x23_x19 = 0xcb1302f8                             # sub x24, x23, x19
-    subs_x23_x23_x19 = 0xeb1302f7                            # subs x23, x23, x19
+    lsr_chunks = 0xd34efc00 | (r_rem << 5) | r_chunks                # lsr xChunks, xRem, #14
+    cmp_batch = 0xf100001f | (batch << 10) | (r_chunks << 5)         # cmp xChunks, #512
+    bls_skip_mov = 0x54000049                                        # b.ls +8
+    mov_batch = 0x52800000 | (batch << 5) | r_chunks                 # mov wChunks, #512
+    sub_rem = 0xcb000000 | (r_done << 16) | (r_total << 5) | r_rem   # sub xRem, xTotal, xDone
+    subs_total = 0xeb000000 | (r_done << 16) | (r_total << 5) | r_total  # subs xTotal, xTotal, xDone
+
+    ctx.site(cap_site, struct.pack('<I', lsr_chunks).hex())
+    ctx.site(loop_entry, f['loop_word'])
+    ctx.site(next_site, struct.pack('<I', subs_total).hex())
 
     # Cap the initial batch size before deciding between 0, 1, or parallel chunks.
     cap_stub = ctx.here()
-    ctx.emit(lsr_x26_x24_14)
-    ctx.emit(cmp_x26_batch)
+    ctx.emit(lsr_chunks)
+    ctx.emit(cmp_batch)
     ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
+    ctx.emit(mov_batch)
     ctx.emit(nso_asm.B(ctx.here(), cap_site + 4))
 
     # After draining a batch, loop while at least one full 16 KiB chunk remains.
     next_stub = ctx.here()
-    ctx.emit(sub_x24_x23_x19)
-    ctx.emit(lsr_x26_x24_14)
+    ctx.emit(sub_rem)
+    ctx.emit(lsr_chunks)
     cbz_at = ctx.here()
-    ctx.emit(0xb4000000 | (5 << 5) | 26)  # cbz x26, +20 (done)
-    ctx.emit(cmp_x26_batch)
+    ctx.emit(0xb4000000 | (5 << 5) | r_chunks)  # cbz xChunks, +20 (done)
+    ctx.emit(cmp_batch)
     ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
+    ctx.emit(mov_batch)
     ctx.emit(nso_asm.B(ctx.here(), loop_entry))
     assert ctx.here() == cbz_at + 20
-    ctx.emit(subs_x23_x23_x19)
+    ctx.emit(subs_total)
     ctx.emit(nso_asm.B(ctx.here(), next_site + 4))
 
     ctx.put(cap_site, [nso_asm.B(cap_site, cap_stub)], 'KTGL: cap parallel CInflateTask batch to 512 chunks')
@@ -2730,9 +3013,12 @@ MATCH_STUBS = {'main': [
          {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78},  # BotW 1.9.0
      ]},
     {'name': 'KTGL compressed stream parallel inflate batching',
-     'size': 0x3b8,
-     'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
-     'stub': ktgl_batch_inflate_tasks},
+     'anchor': 'KTGL unbatched 16 KiB parallel compressed-stream inflate reader',
+     'locate': _locate_ktgl_batch_inflate_tasks,
+     'stub': ktgl_batch_inflate_tasks,
+     'reviewed': [
+         {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
+     ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
      'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
      'locate': _locate_hal_basil_init,

@@ -29,7 +29,7 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 - [A dynamic size query reads the wrong texture pool](../../../docs/reference/shaders.md#a-dynamic-size-query-reads-the-wrong-texture-pool) — 3D volume size queries in `2f537e583274ea15`.
 - [Active render targets in the bindless uncompressed-alias list collapsed passes to one draw](../../../docs/reference/rendering.md#active-render-targets-in-the-bindless-uncompressed-alias-list-collapsed-passes-to-one-draw) — eliminated 1,200-pass collapses and bindless alias copy storms.
 - Pool depth snapshots, bindless image pool admission and rebuilds, consecutive clear batching, buffer-copy upload dependencies, and dedicated MetalFX temporal queue in [rendering](../../../docs/reference/rendering.md).
-- Sparse virtual pool deferred buffer materialization, page-granularity writeback comparison, ordered shadow-range lookups, and shadow-backing reuse in [NVN objects](../../../docs/reference/nvn-objects.md).
+- Sparse virtual pool deferred buffer materialization, page-granularity writeback comparison, ordered shadow-range lookups, shadow-backing reuse, and [watched shadow sync plus cell-indexed sampled packaged-texture invalidation](../../../docs/reference/nvn-objects.md#shadow-sync-and-sampled-packaged-texture-checks-scan-every-entry-on-every-dirty-clock-bump) in [NVN objects](../../../docs/reference/nvn-objects.md).
 
 ## Driving it on the Mac
 

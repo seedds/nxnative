@@ -3116,7 +3116,7 @@ static void sub_cut_begin(void); static void ts_sub_begin(void), ts_boundary(voi
 static void tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
 static void treg_sparse_notes(void);
-static void treg_sampled_pkg_notes(void);
+static void treg_sampled_pkg_notes(int force_full);
 static void pass_split_try(void);
 static uint64_t g_setrt_n;   // render target changes so far (pass_split_try: splits per NVN pass)
 static int g_split_resume;   // the pass was split at this draw: it opens again where the dispatch scan already looked (cs_hoist_try)
@@ -3136,8 +3136,9 @@ void mtl_sub_begin(void) {
     treg_sparse_notes();   // the mappings made before this submission
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
-    if (g_pkg_kept) { g_pkg_kept = 0; nvn_dirty_touch(); } seg_clk_put(g_sclk); g_sclk = NULL;
-    treg_sampled_pkg_notes();
+    int pkg_kept = g_pkg_kept;
+    if (pkg_kept) { g_pkg_kept = 0; nvn_dirty_touch(); } seg_clk_put(g_sclk); g_sclk = NULL;
+    treg_sampled_pkg_notes(pkg_kept);
     movie_kept_flush();
     sub_cut_begin();
     defer_drain();
@@ -13028,6 +13029,7 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view, *view_fam, *v
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
                  int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient
                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
+                 uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi;
                  uint32_t used; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration
 enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
 static treg_t *g_treg; static int g_ntreg;
@@ -13064,36 +13066,181 @@ static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync()
 // A sampled pool can keep a resource ID across CPU writes to its backing storage. Note the
 // written textures at the next submission, as for sparse mappings, so pool_walk re-resolves
 // those IDs and patches a new table while earlier submissions keep theirs.
-static int *g_sampled_pkg_ids;
+// Indexed by 256 KB address cells (SPKG_CELL_SHIFT) so submissions with a few dirtied host pages
+// check only the sampled packaged textures overlapping those pages instead of scanning all live IDs.
+enum { SPKG_CELL_SHIFT = 18, SPKG_MAX_CELLS = 64 };   // 256 KB cells; textures > 16 MB live in g_sampled_pkg_large
+typedef struct { int *ids; uint32_t n, cap; } spkg_cell;
+static int *g_sampled_pkg_ids, *g_sampled_pkg_nospan, *g_sampled_pkg_large;
 static size_t g_sampled_pkg_n, g_sampled_pkg_cap;
+static size_t g_sampled_pkg_nospan_n, g_sampled_pkg_nospan_cap;
+static size_t g_sampled_pkg_large_n, g_sampled_pkg_large_cap;
+static _Atomic size_t g_sampled_pkg_live, g_sampled_pkg_nospan_live;
+static nvn_hmap g_sampled_pkg_cells = {.klen = 8};   // (addr >> SPKG_CELL_SHIFT) -> spkg_cell *, under g_rmu
 static int treg_sampled_pkg(const treg_t *r) {
     return r->ok && !r->gone && r->view && r->view_pkg && r->t.serial && (!r->t.pool || !nvn_sparse_pool(r->t.pool));
 }
+static void spkg_cell_add(uint64_t cell, int tid) {   // caller holds g_rmu
+    spkg_cell *c = nvn_hm_get(&g_sampled_pkg_cells, &cell);
+    if (!c) { c = calloc(1, sizeof *c); if (!c) MDIE("sampled pool texture cell allocation failed"); nvn_hm_put(&g_sampled_pkg_cells, &cell, c); }
+    if (c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 4; c->ids = realloc_or_die(c->ids, c->cap * sizeof *c->ids, "sampled pool texture cell"); }
+    c->ids[c->n++] = tid;
+}
+static void spkg_cell_del(uint64_t cell, int tid) {   // caller holds g_rmu
+    spkg_cell *c = nvn_hm_get(&g_sampled_pkg_cells, &cell);
+    if (!c) return;
+    for (uint32_t i = 0; i < c->n; i++) if (c->ids[i] == tid) {
+        c->ids[i] = c->ids[--c->n];
+        if (!c->n) { nvn_hm_del(&g_sampled_pkg_cells, &cell); free(c->ids); free(c); }
+        return;
+    }
+}
+static void treg_sampled_pkg_del(int tid) {   // caller holds g_rmu
+    treg_t *r = &g_treg[tid];
+    uint8_t mode = r->sampled_pkg;
+    if (!mode) return;
+    uint32_t pos = r->sampled_pkg_pos;
+    if (pos < g_sampled_pkg_n && g_sampled_pkg_ids[pos] == tid) {
+        int last = g_sampled_pkg_ids[--g_sampled_pkg_n];
+        if (pos < g_sampled_pkg_n) { g_sampled_pkg_ids[pos] = last; g_treg[last].sampled_pkg_pos = pos; }
+    }
+    if (mode == 1) {
+        uint64_t c0 = (uint64_t)(r->sampled_pkg_lo >> SPKG_CELL_SHIFT), c1 = (uint64_t)((r->sampled_pkg_hi - 1) >> SPKG_CELL_SHIFT);
+        for (uint64_t c = c0; c <= c1; c++) spkg_cell_del(c, tid);
+    } else if (mode == 2) {
+        uint32_t ap = r->sampled_pkg_aux_pos;
+        if (ap < g_sampled_pkg_nospan_n && g_sampled_pkg_nospan[ap] == tid) {
+            int last = g_sampled_pkg_nospan[--g_sampled_pkg_nospan_n];
+            if (ap < g_sampled_pkg_nospan_n) { g_sampled_pkg_nospan[ap] = last; g_treg[last].sampled_pkg_aux_pos = ap; }
+        }
+    } else if (mode == 3) {
+        uint32_t ap = r->sampled_pkg_aux_pos;
+        if (ap < g_sampled_pkg_large_n && g_sampled_pkg_large[ap] == tid) {
+            int last = g_sampled_pkg_large[--g_sampled_pkg_large_n];
+            if (ap < g_sampled_pkg_large_n) { g_sampled_pkg_large[ap] = last; g_treg[last].sampled_pkg_aux_pos = ap; }
+        }
+    }
+    r->sampled_pkg = 0;
+    atomic_store_explicit(&g_sampled_pkg_live, g_sampled_pkg_n, memory_order_release);
+    atomic_store_explicit(&g_sampled_pkg_nospan_live, g_sampled_pkg_nospan_n, memory_order_release);
+}
 static void treg_sampled_pkg_add(int tid) {   // caller holds g_rmu on the submit thread
     treg_t *r = &g_treg[tid];
-    if (r->sampled_pkg || !treg_sampled_pkg(r)) return;
+    if (!treg_sampled_pkg(r)) { if (r->sampled_pkg) treg_sampled_pkg_del(tid); return; }
+    uintptr_t lo = (uintptr_t)r->t.mem, hi = r->t.mem && r->t.L.size ? lo + r->t.L.size : lo;
+    uint8_t want = 1;
+    if (!r->view_span || hi <= lo) want = 2;
+    else {
+        uint64_t c0 = (uint64_t)(lo >> SPKG_CELL_SHIFT), c1 = (uint64_t)((hi - 1) >> SPKG_CELL_SHIFT);
+        if (c1 - c0 + 1 > SPKG_MAX_CELLS) want = 3;
+    }
+    if (r->sampled_pkg) {
+        if (r->sampled_pkg == want && (want != 1 || (r->sampled_pkg_lo == lo && r->sampled_pkg_hi == hi))) return;
+        treg_sampled_pkg_del(tid);
+    }
     if (g_sampled_pkg_n == g_sampled_pkg_cap) {
         g_sampled_pkg_cap = g_sampled_pkg_cap ? 2 * g_sampled_pkg_cap : 256;
         g_sampled_pkg_ids = realloc_or_die(g_sampled_pkg_ids, g_sampled_pkg_cap * sizeof *g_sampled_pkg_ids, "sampled pool texture IDs");
     }
+    r->sampled_pkg_pos = (uint32_t)g_sampled_pkg_n;
     g_sampled_pkg_ids[g_sampled_pkg_n++] = tid;
-    r->sampled_pkg = 1;
-}
-static void treg_sampled_pkg_notes(void) {
-    static uint64_t checked;
-    uint64_t dirty = nvn_dirty_now();
-    if (!g_sampled_pkg_n || checked == dirty) return;
-    checked = dirty;
-    size_t live = 0;
-    os_unfair_lock_lock(&g_rmu);
-    for (size_t i = 0; i < g_sampled_pkg_n; i++) {
-        int tid = g_sampled_pkg_ids[i];
-        treg_t *r = &g_treg[tid];
-        if (!treg_sampled_pkg(r)) { r->sampled_pkg = 0; continue; }
-        g_sampled_pkg_ids[live++] = tid;
-        if (!r->view_span || nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp)) own_note(r->t.serial);
+    r->sampled_pkg_lo = lo; r->sampled_pkg_hi = hi;
+    if (want == 1) {
+        uint64_t c0 = (uint64_t)(lo >> SPKG_CELL_SHIFT), c1 = (uint64_t)((hi - 1) >> SPKG_CELL_SHIFT);
+        for (uint64_t c = c0; c <= c1; c++) spkg_cell_add(c, tid);
+    } else if (want == 2) {
+        if (g_sampled_pkg_nospan_n == g_sampled_pkg_nospan_cap) {
+            g_sampled_pkg_nospan_cap = g_sampled_pkg_nospan_cap ? 2 * g_sampled_pkg_nospan_cap : 32;
+            g_sampled_pkg_nospan = realloc_or_die(g_sampled_pkg_nospan, g_sampled_pkg_nospan_cap * sizeof *g_sampled_pkg_nospan, "sampled pool untracked IDs");
+        }
+        r->sampled_pkg_aux_pos = (uint32_t)g_sampled_pkg_nospan_n;
+        g_sampled_pkg_nospan[g_sampled_pkg_nospan_n++] = tid;
+    } else {
+        if (g_sampled_pkg_large_n == g_sampled_pkg_large_cap) {
+            g_sampled_pkg_large_cap = g_sampled_pkg_large_cap ? 2 * g_sampled_pkg_large_cap : 32;
+            g_sampled_pkg_large = realloc_or_die(g_sampled_pkg_large, g_sampled_pkg_large_cap * sizeof *g_sampled_pkg_large, "sampled pool large IDs");
+        }
+        r->sampled_pkg_aux_pos = (uint32_t)g_sampled_pkg_large_n;
+        g_sampled_pkg_large[g_sampled_pkg_large_n++] = tid;
     }
-    g_sampled_pkg_n = live;
+    r->sampled_pkg = want;
+    atomic_store_explicit(&g_sampled_pkg_live, g_sampled_pkg_n, memory_order_release);
+    atomic_store_explicit(&g_sampled_pkg_nospan_live, g_sampled_pkg_nospan_n, memory_order_release);
+}
+static int spkg_pg_cmp(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x > y) - (x < y);
+}
+static void treg_sampled_pkg_notes(int force_full) {
+    static uint64_t checked_dirty, dlog_cur, checked_adds;
+    if (!atomic_load_explicit(&g_sampled_pkg_live, memory_order_acquire)) return;
+    uint64_t dirty = nvn_dirty_now();
+    if (!force_full && checked_dirty == dirty && nvn_dirty_log_now() == dlog_cur) return;
+    checked_dirty = dirty;
+    uint64_t adds = nvn_dirty_adds();
+    enum { DLOG_BATCH = 512 };
+    uintptr_t pgs[DLOG_BATCH];
+    int npg = nvn_dirty_log_take(&dlog_cur, pgs, DLOG_BATCH);
+    int full = force_full || adds != checked_adds || npg < 0;
+    checked_adds = adds;
+    if (!full && !npg && !atomic_load_explicit(&g_sampled_pkg_nospan_live, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_rmu);
+    if (full) {
+        for (size_t i = 0; i < g_sampled_pkg_n; ) {
+            int tid = g_sampled_pkg_ids[i];
+            treg_t *r = &g_treg[tid];
+            if (!treg_sampled_pkg(r)) { treg_sampled_pkg_del(tid); continue; }
+            if (!r->view_span || nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp)) own_note(r->t.serial);
+            i++;
+        }
+    } else {
+        for (size_t i = 0; i < g_sampled_pkg_nospan_n; ) {
+            int tid = g_sampled_pkg_nospan[i];
+            treg_t *r = &g_treg[tid];
+            if (!treg_sampled_pkg(r)) { treg_sampled_pkg_del(tid); continue; }
+            own_note(r->t.serial);
+            i++;
+        }
+        if (npg > 0) {
+            if (npg > 1) qsort(pgs, (size_t)npg, sizeof pgs[0], spkg_pg_cmp);
+            int u = 0;
+            for (int k = 0; k < npg; k++) if (!u || pgs[k] != pgs[u - 1]) pgs[u++] = pgs[k];
+            uintptr_t host_pg = (uintptr_t)getpagesize();
+            for (size_t i = 0; i < g_sampled_pkg_large_n; ) {
+                int tid = g_sampled_pkg_large[i];
+                treg_t *r = &g_treg[tid];
+                if (!treg_sampled_pkg(r)) { treg_sampled_pkg_del(tid); continue; }
+                uintptr_t lo = (uintptr_t)r->t.mem, hi = lo + r->t.L.size;
+                int a = 0, b = u;
+                while (a < b) { int m = (a + b) / 2; if (pgs[m] + host_pg <= lo) a = m + 1; else b = m; }
+                if (a < u && pgs[a] < hi && (!r->view_span || nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp))) own_note(r->t.serial);
+                i++;
+            }
+            for (int p0 = 0; p0 < u; ) {
+                uint64_t cell = (uint64_t)(pgs[p0] >> SPKG_CELL_SHIFT);
+                int p1 = p0 + 1;
+                while (p1 < u && (uint64_t)(pgs[p1] >> SPKG_CELL_SHIFT) == cell) p1++;
+                spkg_cell *c = nvn_hm_get(&g_sampled_pkg_cells, &cell);
+                if (c) {
+                    for (uint32_t j = 0; j < c->n; ) {
+                        int tid = c->ids[j];
+                        treg_t *r = &g_treg[tid];
+                        if (!treg_sampled_pkg(r)) {
+                            int last = c->n == 1;
+                            treg_sampled_pkg_del(tid);
+                            if (last) break;
+                            continue;
+                        }
+                        uintptr_t lo = (uintptr_t)r->t.mem, hi = lo + r->t.L.size;
+                        int hit = 0;
+                        for (int k = p0; k < p1; k++) if (pgs[k] < hi && pgs[k] + host_pg > lo) { hit = 1; break; }
+                        if (hit && (!r->view_span || nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp))) own_note(r->t.serial);
+                        j++;
+                    }
+                }
+                p0 = p1;
+            }
+        }
+    }
     os_unfair_lock_unlock(&g_rmu);
 }
 // Sparse mappings as serial notes. A mapping request changes what a texture of a sparse pool reads (its page table, nvn_sparse_copy) with no registration, serial change or CPU
@@ -13178,6 +13325,7 @@ static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage);
 // so a linear texture built directly on a pool kept the whole pool buffer alive (6 to 17 finalized 16 MB pool buffers stayed alive in Engage's title demo). If the ID is still used, the next lookup rebuilds it on the slow path
 static void treg_drop_im(treg_t *r) { if (r->im) { defer_obj_unref((__bridge id)r->im); CFRelease(r->im); r->im = r->im_of = NULL; r->im_rid = 0; } }   // the image class view (img_fit)
 static void treg_drop_views(treg_t *r) {
+    if (r->sampled_pkg) treg_sampled_pkg_del((int)(r - g_treg));
     if (r->view_tbuf_root) { own_treg_hold(r->view_tbuf_root, -1); r->view_tbuf_root = NULL; }
     if (r->view) { defer_obj_unref((__bridge id)r->view); CFRelease(r->view); r->view = NULL; r->view_fam = NULL; r->view_id = r->view_rid = r->view_fam_wh = 0; r->view_pf = 0; r->view_tt = 0; r->view_nl = 0; }
     if (r->alt) { defer_obj_unref((__bridge id)r->alt); CFRelease(r->alt); r->alt = r->alt_of = NULL; r->alt_rid = 0; }
@@ -13956,9 +14104,10 @@ static id<MTLTexture> treg_tex(const treg_t *r) {   // Caller holds g_rmu
 }
 // The upload stamp of the packaged texture an ID's view was made from (tex_by_id's guest-write shortcut); none for sparse ones (their page table changes too) or another base. Caller holds g_rmu
 static void treg_pkg_stamp(treg_t *rp, id<MTLTexture> base) {
-    rp->view_span = NULL; if (!rp->view_pkg) return;
+    rp->view_span = NULL; if (!rp->view_pkg) { if (rp->sampled_pkg) treg_sampled_pkg_del((int)(rp - g_treg)); return; }
     id h = (__bridge id)own_peek_ref(rp->t.serial); NvPkg *pk = [h isKindOfClass:[NvPkg class]] ? h : nil;
     if (pk && !pk->sparse && pk->span && pk->tex == base) { rp->view_span = pk->span; rp->view_stamp = pk->stamp; }
+    if (rp->sampled_pkg) treg_sampled_pkg_add((int)(rp - g_treg));
 }
 // The channel swizzle of an ID's view (sw; returns whether it is not the identity) and the Metal format its view asks for (*view_pf, 0: the texture's own), over a base texture of format
 // base_pf; in_place: the base reads guest memory in place (a linear or buffer texture). The rule is described where tex_by_id applies it; an ID's stand-in takes the same (stand_make)

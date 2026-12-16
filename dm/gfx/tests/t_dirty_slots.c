@@ -288,6 +288,87 @@ static void test_overlapping_and_shared_page_protect(void) {
     munmap(blk, map_sz);
 }
 
+// Verify per-range max_gen fast-skip, WATCH_SHADOW isolation/coexistence with WATCH_SPARSE,
+// and the lock-free dirty-page ring (exact pages + overflow recovery).
+static void test_watch_shadow_and_dlog(void) {
+    size_t pg = (size_t)getpagesize();
+    uint8_t *p1 = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *p2 = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p1 == MAP_FAILED || p2 == MAP_FAILED) { perror("mmap"); exit(2); }
+    nvn_dirty_add_range(p1, 4 * pg);
+    nvn_dirty_add_range(p2, 4 * pg);
+    const void *s1 = nvn_dirty_span(p1, 4 * pg), *s2 = nvn_dirty_span(p2, 4 * pg);
+
+    // 1. WATCH_SHADOW isolation vs plain protect and WATCH_SPARSE
+    nvn_dirty_protect(p1, pg);
+    nvn_dirty_protect_sparse(p1 + pg, pg);
+    nvn_dirty_protect_shadow(p2, pg);
+    uint64_t stamp = nvn_dirty_now();
+    uint64_t sp0 = nvn_dirty_sparse_writes(), sh0 = nvn_dirty_shadow_writes();
+    uint64_t cur = nvn_dirty_log_now();
+
+    p1[0] = 1;
+    EXPECT("plain protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
+    EXPECT("plain protected write leaves sparse_writes unchanged", 0, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("max_gen fast-skip keeps untouched pool p2 clean", 0, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
+
+    p1[pg] = 2;
+    EXPECT("sparse-protected write bumps sparse_writes only", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("sparse-protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
+
+    p2[0] = 3;
+    EXPECT("shadow-protected write bumps shadow_writes", 1, (long long)(nvn_dirty_shadow_writes() - sh0));
+    EXPECT("shadow-protected write leaves sparse_writes unchanged", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("shadow-protected write marks p2 dirty via span", 1, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
+
+    uintptr_t pgs[16];
+    int n = nvn_dirty_log_take(&cur, pgs, 16);
+    EXPECT("dlog captured exact 3 dirtied host pages", 3, n);
+    EXPECT("dlog page 0 matches p1[0]", 1, n == 3 && pgs[0] == (uintptr_t)p1);
+    EXPECT("dlog page 1 matches p1[pg]", 1, n == 3 && pgs[1] == (uintptr_t)(p1 + pg));
+    EXPECT("dlog page 2 matches p2[0]", 1, n == 3 && pgs[2] == (uintptr_t)p2);
+    EXPECT("dlog returns 0 when nothing new was stamped", 0, nvn_dirty_log_take(&cur, pgs, 16));
+
+    // 2. Dual WATCH_SPARSE | WATCH_SHADOW on the same host page notifies both counters
+    nvn_dirty_protect_sparse(p2 + pg, pg);
+    nvn_dirty_protect_shadow(p2 + pg, pg);
+    sp0 = nvn_dirty_sparse_writes(); sh0 = nvn_dirty_shadow_writes();
+    p2[pg] = 4;
+    EXPECT("dual-watched page bumps sparse_writes", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
+    EXPECT("dual-watched page bumps shadow_writes", 1, (long long)(nvn_dirty_shadow_writes() - sh0));
+
+    // 3. GPU write on shadow-protected page bumps shadow_writes and records in dlog
+    nvn_dirty_protect_shadow(p2 + 2 * pg, pg);
+    sh0 = nvn_dirty_shadow_writes();
+    cur = nvn_dirty_log_now();
+    nvn_dirty_gpu_written((uintptr_t)(p2 + 2 * pg), pg);
+    EXPECT("GPU write on shadow-protected page bumps shadow_writes", 1, (long long)(nvn_dirty_shadow_writes() - sh0));
+    n = nvn_dirty_log_take(&cur, pgs, 16);
+    EXPECT("GPU write recorded in dlog", 1, n == 1 && pgs[0] == (uintptr_t)(p2 + 2 * pg));
+
+    // 4. dlog overflow (> max_pages) returns -1, advances cursor, and recovers cleanly
+    nvn_dirty_protect(p1, 4 * pg);
+    cur = nvn_dirty_log_now();
+    for (int i = 0; i < 4; i++) p1[(size_t)i * pg] = (uint8_t)(10 + i);
+    EXPECT("dlog returns -1 when batch exceeds max_pages", -1, nvn_dirty_log_take(&cur, pgs, 2));
+    EXPECT("dlog is caught up after overflow", 0, nvn_dirty_log_take(&cur, pgs, 16));
+    nvn_dirty_protect(p1, pg);
+    p1[0] = 99;
+    n = nvn_dirty_log_take(&cur, pgs, 16);
+    EXPECT("dlog recovers cleanly after overflow", 1, n == 1 && pgs[0] == (uintptr_t)p1);
+
+    // 5. Slot reuse with max_gen == 0 still reports old stamp (< born) as dirty
+    uint64_t old_stamp = nvn_dirty_now();
+    nvn_dirty_remove_range(p1);
+    nvn_dirty_add_range(p1, 4 * pg);
+    EXPECT("re-added pool with max_gen==0 still reports pre-born stamp dirty", 1, nvn_dirty_since_span(s1, p1, pg, old_stamp));
+
+    nvn_dirty_remove_range(p1);
+    nvn_dirty_remove_range(p2);
+    munmap(p1, 4 * pg);
+    munmap(p2, 4 * pg);
+}
+
 int main(void) {
     crash_install();
 
@@ -434,5 +515,6 @@ int main(void) {
     test_cache_slot_reuse();
     test_adjacent_multi_range_span();
     test_overlapping_and_shared_page_protect();
+    test_watch_shadow_and_dlog();
     return g_fail != 0;
 }

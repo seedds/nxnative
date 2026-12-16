@@ -14295,11 +14295,33 @@ static void img_fit_upgrade(void) {
 // formats have no sRGB ones, while Metal decodes a read and encodes a write through an sRGB format. Star Fox's upscaler network (ddc729bcdb4c8df9) samples its RGBA8_SRGB input, which
 // the game encodes once more beforehand, and stores its output, sRGB-encoded already, into an RGBA8_SRGB image (1536x864): Metal encoded it a second time, and the picture came out
 // pale and washed out, its dark parts lifted (median 0.16 → 0.46) and with them the bloom's haze and the fur's grain
-static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType want, uint64_t *rid) {
+// Pixel format required by Metal for an atomic image binding (32-bit R32Uint/R32Sint, or 64-bit RG32Uint on Apple9+).
+static MTLPixelFormat img_atomic_pf(int dpf, int atom) {
+    if (atom == 2) return dev_atomic64() ? MTLPixelFormatRG32Uint : MTLPixelFormatInvalid;
+    if (atom == 1) return dpf == NVN_DPF_SINT ? MTLPixelFormatR32Sint : MTLPixelFormatR32Uint;
+    return MTLPixelFormatInvalid;
+}
+// Zero-copy sibling texture buffer directly on base's backing MTLBuffer in format `pf` (same texel byte size, offset, width, and row pitch) with full tbuf_usage(pf),
+// including MTLTextureUsageShaderAtomic when pf_atomic(pf). Metal rejects texture atomics on a newTextureViewWithPixelFormat: view of a non-atomic base (e.g. UE4's
+// FRecomputeTangentsPerTrianglePassCS running atomic_fetch_add on an R32Float UAV buffer in Stellar Blade, #4093). Shares base.buffer's residency; cached in vc_set. Caller holds g_rmu.
+static id<MTLTexture> tbuf_format_view(id<MTLTexture> base, MTLPixelFormat pf) {
+    id<MTLBuffer> buf = base.buffer;
+    if (!buf || base.textureType != MTLTextureTypeTextureBuffer || pf == MTLPixelFormatInvalid) return nil;
+    size_t sb = mtl_pf_bytes(base.pixelFormat), db = mtl_pf_bytes(pf);
+    if (!sb || sb != db) return nil;
+    NSUInteger al = tbuf_view_align(pf), off = base.bufferOffset, row = base.bufferBytesPerRow;
+    if (!al || (off % al) || (row % al) || off + row > buf.length) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pf width:base.width resourceOptions:buf.resourceOptions usage:tbuf_usage(pf)];
+    return [buf newTextureWithDescriptor:d offset:off bytesPerRow:row];
+}
+static id<MTLTexture> img_fit_for(int tid, id<MTLTexture> t, int dpf, MTLTextureType want, int atom, uint64_t *rid) {
     size_t n = mtl_pf_bytes(t.pixelFormat); int u = dpf == NVN_DPF_UINT, cls = img_needs_class_view(t, dpf);
     const char *class_name = dpf == NVN_DPF_FLOAT ? "float" : u ? "uint" : "int";
     MTLPixelFormat lin = pf_srgb_linear(t.pixelFormat);
-    MTLPixelFormat pf = !cls ? (lin != MTLPixelFormatInvalid ? lin : t.pixelFormat) : dpf == NVN_DPF_FLOAT ? tbuf_view_format(t.pixelFormat, dpf)
+    MTLPixelFormat apf = atom && want == MTLTextureTypeTextureBuffer && t.textureType == MTLTextureTypeTextureBuffer ? img_atomic_pf(dpf, atom) : MTLPixelFormatInvalid;
+    if (apf != MTLPixelFormatInvalid && mtl_pf_bytes(apf) != n) apf = MTLPixelFormatInvalid;
+    MTLPixelFormat pf = apf != MTLPixelFormatInvalid ? apf
+                      : !cls ? (lin != MTLPixelFormatInvalid ? lin : t.pixelFormat) : dpf == NVN_DPF_FLOAT ? tbuf_view_format(t.pixelFormat, dpf)
                       : n == 1 ? (u ? MTLPixelFormatR8Uint : MTLPixelFormatR8Sint) : n == 2 ? (u ? MTLPixelFormatR16Uint : MTLPixelFormatR16Sint) : n == 4 ? (u ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint)
                       : n == 8 ? (u ? MTLPixelFormatRG32Uint : MTLPixelFormatRG32Sint) : n == 16 ? (u ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Sint) : MTLPixelFormatInvalid;
     id<MTLTexture> base = t; NSUInteger l0 = 0, s0 = 0;
@@ -14321,7 +14343,12 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType
     vc_key k; memset(&k, 0, sizeof k); k.pf = (uint32_t)pf; k.tt = (uint8_t)want; k.l0 = (uint32_t)l0; k.nl = (uint32_t)t.mipmapLevelCount; k.s0 = (uint32_t)s0; k.ns = (uint32_t)ns;
     k.sw[0] = MTLTextureSwizzleRed; k.sw[1] = MTLTextureSwizzleGreen; k.sw[2] = MTLTextureSwizzleBlue; k.sw[3] = MTLTextureSwizzleAlpha;   // no channel mapping: the same view as tex_by_id's of these parameters
     id<MTLTexture> v = vc_get(base, &k);
-    if (!v && (v = [base newTextureViewWithPixelFormat:pf textureType:want levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns)])) vc_put(base, r->t.pool, &k, v);
+    if (!v) {
+        v = want == MTLTextureTypeTextureBuffer && base.textureType == MTLTextureTypeTextureBuffer && base.buffer && pf_atomic(pf)
+          ? tbuf_format_view(base, pf)
+          : [base newTextureViewWithPixelFormat:pf textureType:want levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns)];
+        if (v) vc_put(base, r->t.pool, &k, v);
+    }
     if (!v) { RED_ONCE(107, "cannot create the image view of class %s, Metal type %lu (texture ID %d, Metal format %lu, type %lu)", !cls ? "unchanged" : class_name, (unsigned long)want, tid, (unsigned long)t.pixelFormat, (unsigned long)t.textureType); return nil; }
     { static int once; if (cls && !once++) MLOG("image read in another class than its texture: first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
     { static int once; if (t.textureType != want && !once++) MLOG("image slot of another type than its texture: first case texture ID %d, Metal type %lu → %lu, %lu layers", tid, (unsigned long)t.textureType, (unsigned long)want, (unsigned long)ns); }
@@ -14329,6 +14356,7 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType
     r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl;
     *rid = r->im_rid; return v;
 }
+static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, MTLTextureType want, uint64_t *rid) { return img_fit_for(tid, t, dpf, want, 0, rid); }
 // A 32-bit integer texture in a slot the shader declares float: a shader with no type answer declares float (the answer table cannot say: the texture's format is known only here), and Metroid Prime
 // Remastered's clustered lighting (fde1a3e769219a77 and the other world materials) fetches its R32Uint light grid through it and takes the bits back with as_type<int>. Reading an integer texture through
 // a float declaration is undefined in Metal: an M6 happens to hand the bits over (no visible change), an M2 was reported to read wrong light offsets (GitHub issue #783). The slot gets the float view of
@@ -21859,7 +21887,7 @@ static uint32_t tbuf_lead(int tid, id<MTLTexture> t) {
     if (!t || t.textureType != MTLTextureTypeTextureBuffer || tid < 0 || tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].t.d.target != NVN_TEXTURE_TARGET_BUFFER) return 0;
     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;   // a format or swizzle view keeps its parent's buffer and width
     void *ov = NULL; tex_fast_rid(tid, &ov); id<MTLTexture> own = (__bridge id<MTLTexture>)ov; while (own.parentTexture) own = own.parentTexture;   // the ID's view may be a swizzle view of it
-    if (root != own) return 0;
+    if (root != own && (!own || !root.buffer || root.buffer != own.buffer || root.bufferOffset != own.bufferOffset || root.width != own.width)) return 0;
     uint32_t n = g_treg[tid].t.d.width;
     return root.width > n ? (uint32_t)(root.width - n) : 0;
 }
@@ -22945,20 +22973,23 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
 static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }
+static int img_atomic_ok(id<MTLTexture> t, const nvn_rbind *b);
 // The texture of an image slot (a view of the shader's class and type when the texture's differ, img_fit), else the write sink. Caller holds g_rmu
 static id<MTLTexture> img_binding(int tid, const nvn_rbind *b, uint64_t *rid, int *real) {
     void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; *rid = tid >= 0 ? tex_fast_rid_meta(tid, &tv, &vtt, &vpf) : 0;
     id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    MTLPixelFormat apf = b->atom && vtt == MTLTextureTypeTextureBuffer ? img_atomic_pf(b->dpf, b->atom) : MTLPixelFormatInvalid;
+    int atom_tbuf = t && apf != MTLPixelFormatInvalid && mtl_pf_bytes((MTLPixelFormat)vpf) == mtl_pf_bytes(apf) && ((MTLPixelFormat)vpf != apf || !img_atomic_ok(t, b));
     int swz_only = t && !(t.usage & MTLTextureUsageShaderWrite) && (t.parentTexture.usage & MTLTextureUsageShaderWrite);
-    if (t && (b->rw || b->atom) && !(t.usage & MTLTextureUsageShaderWrite) && !swz_only) {
+    if (t && (b->rw || b->atom) && !(t.usage & MTLTextureUsageShaderWrite) && !swz_only && !atom_tbuf) {
         const tex_t *tt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
         RED_ONCE(32, "texture bound to an image slot lacks the shader-write usage (texture ID %d, serial %llu, target %d, format %#x, flags %#x, Metal usage %#lx, parent usage %#lx, slot %u, writes %u)",
                  tid, tt ? (unsigned long long)tt->serial : 0ull, tt ? (int)tt->d.target : -1, tt ? (unsigned)tt->d.format : 0u, tt ? (unsigned)tt->d.flags : 0u,
                  (unsigned long)t.usage, (unsigned long)t.parentTexture.usage, (unsigned)b->reg, (unsigned)b->rw);
         t = nil;
     }
-    if (t && (swz_only || vtt != b->dtt || img_needs_class_view_pf((MTLTextureType)vtt, (MTLPixelFormat)vpf, b->dpf) || (pf_srgb_linear((MTLPixelFormat)vpf) != MTLPixelFormatInvalid && vtt != MTLTextureTypeTextureBuffer))) {   // img_fit: a view of the shader's class, type, or of an sRGB's linear twin
-        uint64_t r2 = 0; id<MTLTexture> v = img_fit(tid, t, b->dpf, (MTLTextureType)b->dtt, &r2);
+    if (t && (swz_only || atom_tbuf || vtt != b->dtt || img_needs_class_view_pf((MTLTextureType)vtt, (MTLPixelFormat)vpf, b->dpf) || (pf_srgb_linear((MTLPixelFormat)vpf) != MTLPixelFormatInvalid && vtt != MTLTextureTypeTextureBuffer))) {   // img_fit: a view of the shader's class, type, or of an sRGB's linear twin
+        uint64_t r2 = 0; id<MTLTexture> v = img_fit_for(tid, t, b->dpf, (MTLTextureType)b->dtt, b->atom, &r2);
         if (v) { t = v; *rid = r2; } else if (swz_only) t = nil;
     }
     *real = t != nil;
@@ -22983,7 +23014,6 @@ static int *g_ipool_ids, g_ipool_nids, g_ipool_cap; static uint64_t g_ipool_ids_
 static int *g_ipool_img_ids, g_ipool_img_nids, g_ipool_img_cap; static uint64_t g_ipool_img_rg;
 static uint8_t *g_ipool_img_in; static int g_ipool_img_incap;
 static uint64_t g_stat_ipool_builds, g_stat_ipool_patched, g_stat_ipool_kept;
-static int img_atomic_ok(id<MTLTexture> t, const nvn_rbind *b);
 
 static int img_pool_target_ok(const treg_t *r, int want) {
     int tgt = r->has_v && r->v.set_target ? r->v.target : r->t.d.target;
@@ -23020,8 +23050,13 @@ static int img_pool_matches(const treg_t *r, const nvn_rbind *b) {
     if (!nvn_fmt_to_mtl(r->t.d.format, &base_pf, NULL)) return 0;
     if (r->has_v && r->v.set_format && !nvn_fmt_to_mtl(r->v.format, &view_pf, NULL)) return 0;
     MTLPixelFormat pf = (MTLPixelFormat)(view_pf ? view_pf : base_pf);
-    if (b->atom == 2) return pf == MTLPixelFormatRG32Uint && dev_atomic64();
-    return pf == (b->dpf == NVN_DPF_SINT ? MTLPixelFormatR32Sint : MTLPixelFormatR32Uint);
+    MTLPixelFormat apf = img_atomic_pf(b->dpf, b->atom);
+    if (apf == MTLPixelFormatInvalid) return 0;
+    if (r->t.d.target == NVN_TEXTURE_TARGET_BUFFER) {
+        size_t need = mtl_pf_bytes(apf);
+        return !rgb3_comp_bytes(r->t.d.format) && mtl_pf_bytes(pf) == need && mtl_pf_bytes((MTLPixelFormat)base_pf) == need;
+    }
+    return pf == apf;
 }
 static void img_pool_note_bound(int st) {   // caller holds g_rmu; a texture registered with RegisterTexture and bound to an image slot (Snowdrop) gets IMAGE intent so img_pool includes it
     if ((unsigned)st >= 6) return;
@@ -23100,7 +23135,9 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
     const int cls = img_needs_class_view_pf(have, source, b->dpf);
     const MTLPixelFormat lin = have != MTLTextureTypeTextureBuffer ? pf_srgb_linear(source) : MTLPixelFormatInvalid;
     const int writable = (t.usage & MTLTextureUsageShaderWrite) != 0;
-    int needs_view = have != want || cls || lin != MTLPixelFormatInvalid;
+    const MTLPixelFormat apf = b->atom && have == MTLTextureTypeTextureBuffer && want == MTLTextureTypeTextureBuffer ? img_atomic_pf(b->dpf, b->atom) : MTLPixelFormatInvalid;
+    const int atom_tbuf = apf != MTLPixelFormatInvalid && mtl_pf_bytes(source) == mtl_pf_bytes(apf) && (source != apf || !img_atomic_ok(t, b));
+    int needs_view = have != want || cls || lin != MTLPixelFormatInvalid || atom_tbuf;
     id<MTLTexture> base = t;
     NSUInteger l0 = 0, s0 = 0;
     // A matching writable view already supplies the exact resource ID. Only follow its parents
@@ -23111,12 +23148,13 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
             s0 += base.parentRelativeSlice;
         }
         const int swz_only = !writable && base != t && (base.usage & MTLTextureUsageShaderWrite);
-        if (b->rw && !writable && !swz_only) return 0;
+        if (b->rw && !writable && !swz_only && !atom_tbuf) return 0;
         needs_view |= swz_only;
     }
     if (needs_view) {
         size_t nb = mtl_pf_bytes(source); int u = b->dpf == NVN_DPF_UINT;
-        MTLPixelFormat pf = !cls ? (lin != MTLPixelFormatInvalid ? lin : source) : b->dpf == NVN_DPF_FLOAT ? tbuf_view_format(source, b->dpf)
+        MTLPixelFormat pf = atom_tbuf ? apf
+                          : !cls ? (lin != MTLPixelFormatInvalid ? lin : source) : b->dpf == NVN_DPF_FLOAT ? tbuf_view_format(source, b->dpf)
                           : nb == 1 ? (u ? MTLPixelFormatR8Uint : MTLPixelFormatR8Sint) : nb == 2 ? (u ? MTLPixelFormatR16Uint : MTLPixelFormatR16Sint)
                           : nb == 4 ? (u ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint) : nb == 8 ? (u ? MTLPixelFormatRG32Uint : MTLPixelFormatRG32Sint)
                           : nb == 16 ? (u ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Sint) : MTLPixelFormatInvalid;
@@ -23128,8 +23166,11 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
         k.sw[0] = MTLTextureSwizzleRed; k.sw[1] = MTLTextureSwizzleGreen; k.sw[2] = MTLTextureSwizzleBlue; k.sw[3] = MTLTextureSwizzleAlpha;
         NvPkg *pkg = nil;
         id<MTLTexture> v = vc_get_registered(base, &k, r->t.serial, &pkg);
-        if (!v && (v = [base newTextureViewWithPixelFormat:pf textureType:want levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns)])) {
-            if (!vc_put_registered(base, r->t.pool, &k, v, pkg)) { defer_obj_release(v); *flags |= IMG_POOL_TRANSIENT; }
+        if (!v) {
+            v = want == MTLTextureTypeTextureBuffer && base.textureType == MTLTextureTypeTextureBuffer && base.buffer && pf_atomic(pf)
+              ? tbuf_format_view(base, pf)
+              : [base newTextureViewWithPixelFormat:pf textureType:want levels:NSMakeRange(l0, t.mipmapLevelCount) slices:NSMakeRange(s0, ns)];
+            if (v && !vc_put_registered(base, r->t.pool, &k, v, pkg)) { defer_obj_release(v); *flags |= IMG_POOL_TRANSIENT; }
         }
         if (!v) return 0;
         t = v; tr = v.gpuResourceID._impl;

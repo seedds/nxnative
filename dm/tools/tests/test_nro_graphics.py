@@ -39,6 +39,21 @@ class NroGraphics(unittest.TestCase):
         s = pg.shader_sources(SDL_MAIN | {'glslcCompile'}, 4, ['subsdk2'], 0, 0, gl_names=2)
         self.assertEqual(s['graphics'][0], 'gl')
 
+    def test_sdl_vulkan_backend_with_packaged_spirv(self):   # SDL's Vulkan backend (SDLGPU) with packaged SPIR-V and no NVN loader import: the backend is the one used
+        s = pg.shader_sources(set(), 0, [], 84, 0, sdl_vulkan=True)
+        self.assertEqual(s['graphics'][0], 'vulkan')
+
+    def test_sdl_vulkan_backend_without_spirv_is_not_vulkan(self):   # Balatro: SDL links the Vulkan loader but ships no SPIR-V; its EGL path is untouched
+        s = pg.shader_sources(SDL_MAIN, 0, [], 0, 0, sdl_vulkan=True, gl_names=1)
+        self.assertNotEqual(s['graphics'][0], 'vulkan')
+
+    def test_packaged_spirv_and_creation_names_override_the_nvn_loader(self):   # Mewgenics: SDL links the NVN loader but draws with Vulkan; SPIR-V plus vkCreateInstance/vkCreateDevice outweigh the import
+        s = pg.shader_sources({'nvnBootstrapLoader', 'vkGetInstanceProcAddr'}, 0, [], 84, 0, vk_named=True, vk_creation_names=True)
+        self.assertEqual(s['graphics'][0], 'vulkan')
+
+    def test_creation_names_without_spirv_stay_nvn(self):   # a bare vkCreateInstance/vkCreateDevice name proves nothing without the shaders a Vulkan game ships
+        self.assertEqual(pg.shader_sources({'nvnBootstrapLoader'}, 0, [], 0, 0, vk_creation_names=True)['graphics'][0], 'nvn')
+
     def test_nro_glslc_needs_a_module_that_defines_it(self):
         s = pg.shader_sources(set(), 0, [], 0, 0, nro_imports={'nvnBootstrapLoader', 'glslcCompile'})
         self.assertEqual(s['graphics'][0], 'nvn')

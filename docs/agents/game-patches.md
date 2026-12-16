@@ -57,7 +57,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 54 `fingerprint` / `fingerprint + find` groups (23 already carrying multiple variants), and 71 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 53 `fingerprint` / `fingerprint + find` groups (23 already carrying multiple variants), and 72 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -1148,7 +1148,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 |---|---|---|---|---:|---:|---|
 | Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases | `structural` | yes | inline cut | 1 | 1 | `fde` |
 | REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region | `fingerprint` | yes | alias_only cut | 2 | 2 | `alias_only`, `fde` |
-| Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `fingerprint` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
+| Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region | `structural` | yes | alias_only cut | 1 | 1 | `alias_only`, `fde` |
 | Monolith ml::Memory::Region: enable recursive mutex for concurrent DevFileThread loads | `structural` | yes | inline cut | 1 | 2 | `fde` |
 | Saber visibility barrier | `structural` | no | trampoline stub | 4 | 1 | `no_fde`, `trampoline` |
 | id Tech adaptive gameplay present interval | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |

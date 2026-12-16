@@ -4233,6 +4233,156 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_snowdrop_unused_slot_pool_locator(self):
+        import struct
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate
+        rule = [r for r in m.MATCH_CUTS['main'] if 'Snowdrop unused 272-byte' in r['name']][0]
+        validate(rule)
+        self.assertTrue(rule.get('alias_only'))
+        locate = rule['locate']
+
+        plt_acq, plt_rel, plt_mem = 0x100, 0x110, 0x120
+        pools_fn, reserve_fn, init_fn, init_fn2, pool_ctor = 0x200, 0x300, 0x400, 0x600, 0x800
+        got_pool = 0x3100
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(
+            *,
+            include_snowdrop_pools=True,
+            use_orr=False,
+            r_pool=19,
+            use_bss_add=False,
+            use_cbz=False,
+            swap_umull=False,
+            pad_init=0,
+            off1=0x48,
+            off2=0x60,
+            slot_size=0x110,
+            drop_umull=False,
+            drop_post_check=False,
+            drop_guard_rel=False,
+            drop_got_load=False,
+            branch_into_setup=False,
+            duplicate=False,
+        ):
+            # Minimal synthetic Snowdrop three-pool allocator accepted by snowdrop_pools.find().
+            # f = 0x98 -> f/8 = 19, (f+0x10)/8 = 21, (f+0x18)/8 = 22, (f+0x28)/8 = 24
+            p_words = [
+                0xaa0003f3,                          # mov x19, x0
+                0xd2c00028,                          # movz x8, #1, lsl #32 (4 GiB)
+                0xa9000000 | (19 << 15) | (8 << 10) | (19 << 5) | 8,   # stp x8, x8, [x19, #0x98]
+                0xf9000000 | (21 << 10) | (19 << 5) | 8,               # str x8, [x19, #0xa8]
+                b_imm26(0x94000000, pools_fn + 16, reserve_fn + 4),    # bl meta_sz
+                b_imm26(0x94000000, pools_fn + 20, reserve_fn),        # bl reserve
+                0xa9000000 | (24 << 15) | (1 << 10) | (19 << 5) | 0,   # stp x0, x1, [x19, #0xc0]
+                0xd2c00076,                          # movz x22, #3, lsl #32 (12 GiB)
+                0xd2c00060,                          # movz x0, #3, lsl #32 (12 GiB)
+                b_imm26(0x94000000, pools_fn + 36, reserve_fn),        # bl reserve
+                0x8b160001,                          # add x1, x0, x22
+                0xa9000000 | (22 << 15) | (1 << 10) | (19 << 5) | 0,   # stp x0, x1, [x19, #0xb0]
+                0x52a00025,                          # movz w5, #0x10000
+                b_imm26(0x94000000, pools_fn + 52, reserve_fn + 8),    # bl large_init
+                0xd65f03c0,                          # ret
+            ]
+
+            def make_init(fn_addr):
+                w = [0xd503201f] * pad_init
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_acq))
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_mem))
+                if not drop_got_load:
+                    w.append(nso_asm.ADRP(r_pool, fn_addr + len(w) * 4, got_pool))
+                    if use_bss_add:
+                        w.append(0x91000000 | ((got_pool & 0xfff) << 10) | (r_pool << 5) | r_pool)
+                    else:
+                        w.append(nso_asm.LDRX(r_pool, r_pool, (got_pool & 0xfff) // 8))
+                if branch_into_setup:
+                    # Branch forward into the middle of the argument setup (right onto mov w1).
+                    w.append(b_imm26(0x14000000, fn_addr + len(w) * 4, fn_addr + (len(w) + 2) * 4))
+                w.append(0x52800002 | ((slot_size & 0xffff) << 5))  # mov w2, #slot_size
+                w1_off = len(w) * 4
+                w_cnt = 0x320a03e1 if use_orr else 0x52a00801       # mov w1, #0x400000
+                w.append(w_cnt)
+                w.append(0x2a1f03e3)                                # mov w3, wzr
+                w.append(0xaa0003e0 | (r_pool << 16))               # mov x0, xP
+                w.append(0x52800004 if use_orr else 0x2a1f03e4)     # mov w4, #0 / wzr
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, pool_ctor))
+                if not drop_post_check:
+                    w.append(0x34000060 if use_cbz else 0x36000060)  # cbz/tbz w0, +12
+                else:
+                    w.append(0xd503201f)
+                w.append(0xf9400000 | ((off1 // 8) << 10) | (r_pool << 5) | 8)  # ldr x8, [xP, #off1]
+                w.append(0xf9000000 | ((off2 // 8) << 10) | (r_pool << 5) | 8)  # str x8, [xP, #off2]
+                if not drop_guard_rel:
+                    w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_rel))
+                w.append(0xd65f03c0)
+                return w, w1_off, w_cnt
+
+            ctor_words = [
+                0xd503201f if drop_umull else (0x9ba27c23 if swap_umull else 0x9ba17c43),
+                0xaa1f03e1,
+                0xaa1f03e2,
+                0xd65f03c0,
+            ]
+            i1_words, w1_off, w_cnt = make_init(init_fn)
+            cw = [
+                (reserve_fn, [0xd65f03c0, 0xd65f03c0, 0xd65f03c0]),
+                (pool_ctor, ctor_words),
+                (init_fn, i1_words),
+            ]
+            funcs = {
+                reserve_fn: reserve_fn + 12,
+                pool_ctor: pool_ctor + len(ctor_words) * 4,
+                init_fn: init_fn + len(i1_words) * 4,
+            }
+            if include_snowdrop_pools:
+                cw.append((pools_fn, p_words))
+                funcs[pools_fn] = pools_fn + len(p_words) * 4
+            if duplicate:
+                i2_words, _, _ = make_init(init_fn2)
+                cw.append((init_fn2, i2_words))
+                funcs[init_fn2] = init_fn2 + len(i2_words) * 4
+            imports = [(plt_acq, '__cxa_guard_acquire'), (plt_rel, '__cxa_guard_release'), (plt_mem, 'memset')]
+            mod = _synth_module(funcs=funcs, code_writes=cw, imports=imports)
+            return mod, w1_off, w_cnt
+
+        # Positive 1: canonical Sparks of Hope encoding.
+        mod1, off1_s, cnt1 = build()
+        hits1 = locate(mod1)
+        self.assertEqual(len(hits1), 1)
+        self.assertEqual(hits1[0][0], init_fn)
+        self.assertEqual(len(hits1[0][1]), 1)
+        self.assertEqual(hits1[0][1][0][:3], (off1_s, struct.pack('<I', cnt1).hex(), '2100a052'))
+
+        # Positive 2: orr bitmask encoding, shifted prologue, reallocated register x20, BSS adrp+add, cbz, swapped umull.
+        mod2, off2_s, cnt2 = build(
+            use_orr=True, r_pool=20, use_bss_add=True, use_cbz=True, swap_umull=True, pad_init=6, off1=0x50, off2=0x70,
+        )
+        hits2 = locate(mod2)
+        self.assertEqual(len(hits2), 1)
+        self.assertEqual(hits2[0][0], init_fn)
+        self.assertEqual(hits2[0][1][0][:3], (off2_s, 'e1030a32', '2100a052'))
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('no_snowdrop_pools', build(include_snowdrop_pools=False)[0]),
+            ('wrong_slot_size', build(slot_size=0x100)[0]),
+            ('missing_umull', build(drop_umull=True)[0]),
+            ('missing_post_check', build(drop_post_check=True)[0]),
+            ('same_post_offsets', build(off1=0x48, off2=0x48)[0]),
+            ('missing_guard_rel', build(drop_guard_rel=True)[0]),
+            ('missing_got_load', build(drop_got_load=True)[0]),
+            ('branch_into_setup', build(branch_into_setup=True)[0]),
+            ('duplicate_init', build(duplicate=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

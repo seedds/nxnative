@@ -7,6 +7,7 @@ import bisect
 import struct
 
 import nso_asm
+import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
 from nso_match import Function, MatchError, _relative, _signed, adrp_add_target
@@ -1527,6 +1528,121 @@ def locate_unity_2018_threaded_stream_buffer(module):
     ]
 
 
+def _locate_snowdrop_unused_slot_pool(module):
+    """Locate Snowdrop's guarded startup initializer reserving 4,194,304 x 272-byte slots before the three-pool allocator."""
+    if snowdrop_pools.find(module.image, module.text_end)[0] is None:
+        raise MatchError('not a Snowdrop three-pool engine binary')
+    ws = module.text
+    starts = sorted(module.functions)
+    hits = []
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    for idx_abs, w_cnt in enumerate(ws):
+        if w_cnt not in (0x52a00801, 0x320a03e1):  # mov w1, #0x400000 (movz or orr bitmask)
+            continue
+        fn_start = fn_of(idx_abs * 4)
+        if fn_start is None:
+            continue
+        fn_end = module.functions[fn_start]
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        w1_k = idx_abs - base_i
+        # Find the direct bl right after mov w1, #0x400000 (straight-line arg setup).
+        bl_k = None
+        for k in range(w1_k + 1, min(len(fws), w1_k + 8)):
+            u = fws[k]
+            if (u & 0xfc000000) == 0x94000000:
+                bl_k = k
+                break
+            if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                break
+            if (u & 31) == 1 and (u & 0xffc00000) not in (0xb9000000, 0xf9000000, 0x39000000):
+                break
+        if bl_k is None:
+            continue
+        arg_lo = max(0, bl_k - 7)
+        # Verify Pool::Init(xP, 0x400000, 0x110, 0, 0): w2=#0x110, w3=0, w4=0, mov x0, xP.
+        w2_ks = [k for k in range(arg_lo, bl_k) if fws[k] == 0x52802202]
+        w3_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e3, 0xaa1f03e3, 0x52800003)]
+        w4_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e4, 0xaa1f03e4, 0x52800004)]
+        x0_ks = [k for k in range(arg_lo, bl_k)
+                 if (fws[k] & 0xffe0ffff) == 0xaa0003e0 and 19 <= ((fws[k] >> 16) & 31) <= 28]
+        if not (w2_ks and w3_ks and w4_ks and len(x0_ks) == 1):
+            continue
+        r_pool = (fws[x0_ks[0]] >> 16) & 31
+        setup_lo = min(w1_k, w2_ks[-1], w3_ks[-1], w4_ks[-1], x0_ks[0])
+        if any(_relative(fws[k]) or fws[k] in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for k in range(setup_lo, bl_k)):
+            continue
+        # Reject any branch landing inside the argument setup window.
+        fn = Function(module, fn_start, [])
+        targets = fn.branch_targets()
+        if any(fn_start + j * 4 in targets for j in range(setup_lo + 1, bl_k + 1)):
+            continue
+        # Verify the pool pointer xP was materialized from a GOT/BSS address before the call.
+        got_ok = False
+        for m in range(bl_k - 1, -1, -1):
+            um = fws[m]
+            is_ldr = (um & 0xffc0001f) == (0xf9400000 | r_pool)
+            is_add = (um & 0xffc0001f) == (0x91000000 | r_pool)
+            if not (is_ldr or is_add):
+                continue
+            rp = (um >> 5) & 31
+            if any((fws[k] & 0x9f00001f) == (0x90000000 | rp) for k in range(max(0, m - 5), m)):
+                got_ok = True
+                break
+        if not got_ok:
+            continue
+        # Verify the callee computes umull x3, w2, w1 (slot_size * slot_count).
+        callee = (base_i + bl_k) * 4 + _signed(fws[bl_k] & 0x3ffffff, 26) * 4
+        if callee not in module.functions:
+            continue
+        callee_ws = ws[callee // 4:min(module.functions[callee] // 4, callee // 4 + 10)]
+        if not any(u in (0x9ba17c43, 0x9ba27c23) for u in callee_ws):  # umull x3, w2, w1 / umull x3, w1, w2
+            continue
+        # Verify post-call check: tbz/cbz w0, skip; ldr xT, [xP, #off1]; str xT, [xP, #off2].
+        if bl_k + 3 >= len(fws):
+            continue
+        w_chk, w_ld, w_st = fws[bl_k + 1], fws[bl_k + 2], fws[bl_k + 3]
+        if (w_chk & 0xfff8001f) != 0x36000000 and (w_chk & 0xff00001f) != 0x34000000:
+            continue
+        if (w_ld & 0xffc003e0) != (0xf9400000 | (r_pool << 5)):
+            continue
+        r_tmp = w_ld & 31
+        off1 = ((w_ld >> 10) & 0xfff) * 8
+        if (w_st & 0xffc003ff) != (0xf9000000 | (r_pool << 5) | r_tmp):
+            continue
+        off2 = ((w_st >> 10) & 0xfff) * 8
+        if off1 == off2:
+            continue
+        # Verify guarded static initializer imports (__cxa_guard_acquire, memset, __cxa_guard_release).
+        imports = set()
+        for k, u in enumerate(fws):
+            if (u & 0x7c000000) == 0x14000000:  # b or bl
+                tgt = (base_i + k) * 4 + _signed(u & 0x3ffffff, 26) * 4
+                sym = module._plt_import(tgt)
+                if sym:
+                    imports.add(sym)
+        if not {'__cxa_guard_acquire', '__cxa_guard_release', 'memset'} <= imports:
+            continue
+        hits.append((
+            fn_start,
+            [(
+                w1_k * 4,
+                struct.pack('<I', w_cnt).hex(),
+                '2100a052',
+                'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)',
+            )],
+        ))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Snowdrop unused 272-byte slot pool initializer, found {len(hits)}')
+    return hits
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -1577,11 +1693,7 @@ MATCH_CUTS = {'main': [
     # page pools and UI contexts across updates and regional SKUs. Marked alias_only so 64 GiB Mac hosts restore the original instruction at load.
     {'name': 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region',
      'alias_only': True,
-     'size': 0x168,
-     'fingerprints': ['fbdd5e03b2b3efd6558df12bfddad8ec015d50ac92c2e0dd46f27a6285a5fb9d'],
-     'cuts': [
-         (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
-     ]},
+     'locate': _locate_snowdrop_unused_slot_pool},
 
     # Monolith creates several ml::Memory::Region heaps (including CloudData and LayerData) through Region::create's wrapper with isThreadSafe=0 (w3=wzr) and immediately
     # queues concurrent async DevFileThread loads into them. On Switch all four DevFileThread workers share Core 1 at equal priority 46 so mspace_malloc never overlaps; on

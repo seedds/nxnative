@@ -3602,6 +3602,216 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             with self.assertRaises(MatchError):
                 locate(build(**kw))
 
+    def test_fft_job_pool_wake_locator(self):
+        import nso_asm
+        from nso_match import MatchError
+        m = MODS[REPO / 'dm/games/010038B015560000/patches.py']
+        locate = m._locate_job_pool_wake
+        stub = m.job_pool_wake
+
+        wait_plt, sig_plt, unlock_plt = 0x100, 0x120, 0x140
+        wait_fn, decoy_sig, sig_fn = 0x300, 0x400, 0x420
+        worker_fn, decoy_caller, submit_fn, extra_submit = 0x500, 0x600, 0x700, 0x800
+
+        def b19(op, pc, tgt):
+            return op | ((((tgt - pc) // 4) & 0x7ffff) << 5)
+
+        def mov_x(rd, rm):
+            return 0xaa0003e0 | (rm << 16) | rd
+
+        def ldr_x(rt, rn, off):
+            return 0xf9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+        def ldr_w(rt, rn, off):
+            return 0xb9400000 | ((off // 4) << 10) | (rn << 5) | rt
+
+        def ldr_x_post(rt, rn, simm):
+            return 0xf8400400 | ((simm & 0x1ff) << 12) | (rn << 5) | rt
+
+        def build(
+            *,
+            pending_off=8,
+            event_off=0x230,
+            submit_event_off=None,
+            state_off=0x20c,
+            worker_reg=21,
+            state_reg=22,
+            save_base=19,
+            save_pend=20,
+            val_reg=8,
+            st_reg=9,
+            use_add_pend=False,
+            reorder_cold=False,
+            tail_submit=False,
+            bad_stxr_reg=False,
+            bad_resignal=False,
+            drop_reload=False,
+            drop_unlock=False,
+            ambiguous_sig=False,
+        ):
+            if submit_event_off is None:
+                submit_event_off = event_off
+            # Wait wrapper: save x0, load [x0] -> bl WaitEvent -> atomic clear [x0, #pending_off] -> re-signal if nonzero.
+            w_words = [
+                0xa9be7bfd,  # stp x29, x30, [sp, #-0x20]!
+                0xa9014ff4,  # stp x20, x19, [sp, #0x10]
+                0x910003fd,  # mov x29, sp
+                mov_x(save_base, 0),
+            ]
+            if use_add_pend:
+                w_words.append(ldr_x(0, save_base, 0))
+                w_words.append(_branch_enc(0x94000000, wait_fn + len(w_words) * 4, wait_plt))
+                w_words.append(_add_imm_enc(save_pend, save_base, pending_off))
+            else:
+                w_words.append(mov_x(save_pend, 0))
+                w_words.append(ldr_x_post(0, save_pend, pending_off))
+                w_words.append(_branch_enc(0x94000000, wait_fn + len(w_words) * 4, wait_plt))
+            ldxr_idx = len(w_words)
+            st_val = 10 if bad_stxr_reg else 31
+            w_words.extend([
+                (0xc85ffc00 if use_add_pend else 0xc85f7c00) | (save_pend << 5) | val_reg,
+                (0xc800fc00 if use_add_pend else 0xc8007c00) | (st_reg << 16) | (save_pend << 5) | st_val,
+                b19(0x35000000 | st_reg, wait_fn + (ldxr_idx + 2) * 4, wait_fn + ldxr_idx * 4),
+            ])
+            br_idx = len(w_words)
+            if reorder_cold:
+                # Fallthrough = ret block (3 words), branch target = signal block.
+                sig_blk = wait_fn + (br_idx + 4) * 4
+                w_words.append(b19(0xb5000000 | val_reg, wait_fn + br_idx * 4, sig_blk))
+                w_words.extend([0xa9414ff4, 0xa8c27bfd, 0xd65f03c0])
+                if not drop_reload:
+                    w_words.append(ldr_x(0, save_base, 0))
+                w_words.extend([0xa9414ff4, 0xa8c27bfd])
+                w_words.append(0xd65f03c0 if bad_resignal else _branch_enc(0x14000000, wait_fn + len(w_words) * 4, sig_plt))
+            else:
+                sig_len = (0 if drop_reload else 1) + 3
+                ret_blk = wait_fn + (br_idx + 1 + sig_len) * 4
+                w_words.append(b19(0xb4000000 | val_reg, wait_fn + br_idx * 4, ret_blk))
+                if not drop_reload:
+                    w_words.append(ldr_x(0, save_base, 0))
+                w_words.extend([0xa9414ff4, 0xa8c27bfd])
+                w_words.append(0xd65f03c0 if bad_resignal else _branch_enc(0x14000000, wait_fn + len(w_words) * 4, sig_plt))
+                w_words.extend([0xa9414ff4, 0xa8c27bfd, 0xd65f03c0])
+
+            # Two identical 8-byte SignalEvent wrappers: decoy_sig and sig_fn.
+            decoy_words = [0xf9400000, _branch_enc(0x14000000, decoy_sig + 4, sig_plt)]
+            sig_words = [0xf9400000, _branch_enc(0x14000000, sig_fn + 4, sig_plt)]
+
+            # Worker loop calling UnlockMutex then ldr x0, [x19, #event_off]; bl wait_fn.
+            wrk_words = [
+                _branch_enc(0x94000000, worker_fn, unlock_plt),
+                ldr_x(0, 19, event_off),
+                ldr_w(1, 19, 0x208),
+                _branch_enc(0x94000000, worker_fn + 12, wait_fn),
+                0xd65f03c0,
+            ]
+
+            # Decoy caller: add x0, x0, #0x18; mov x1, #-1; b decoy_sig (no UnlockMutex / state check).
+            dcall_words = [
+                _add_imm_enc(0, 0, 0x18),
+                0xd2800001,
+                _branch_enc(0x14000000, decoy_caller + 8, decoy_sig),
+            ]
+
+            def make_submit(base, target):
+                out = [ldr_w(state_reg, worker_reg, state_off), mov_x(0, 20)]
+                if not drop_unlock:
+                    out.append(_branch_enc(0x94000000, base + len(out) * 4, unlock_plt))
+                out.extend([
+                    0x7100041f | (state_reg << 5),  # cmp wState, #1
+                    b19(0x54000001, base + (len(out) + 1) * 4, base + (len(out) + 7) * 4),  # b.ne skip
+                    ldr_x(0, worker_reg, submit_event_off),
+                    ldr_w(1, worker_reg, 0x208),
+                ])
+                if tail_submit:
+                    out.extend([0xa9414ff4, 0xa8c27bfd])
+                    out.append(_branch_enc(0x14000000, base + len(out) * 4, target))
+                else:
+                    out.append(_branch_enc(0x94000000, base + len(out) * 4, target))
+                    out.append(0xd65f03c0)
+                return out
+
+            sub_words = make_submit(submit_fn, sig_fn)
+            cw = [
+                (wait_fn, w_words),
+                (decoy_sig, decoy_words),
+                (sig_fn, sig_words),
+                (worker_fn, wrk_words),
+                (decoy_caller, dcall_words),
+                (submit_fn, sub_words),
+            ]
+            funcs = {
+                wait_fn: wait_fn + len(w_words) * 4,
+                decoy_sig: decoy_sig + 8,
+                sig_fn: sig_fn + 8,
+                worker_fn: worker_fn + len(wrk_words) * 4,
+                decoy_caller: decoy_caller + len(dcall_words) * 4,
+                submit_fn: submit_fn + len(sub_words) * 4,
+            }
+            if ambiguous_sig:
+                ex_words = make_submit(extra_submit, decoy_sig)
+                cw.append((extra_submit, ex_words))
+                funcs[extra_submit] = extra_submit + len(ex_words) * 4
+            return _synth_module(
+                funcs=funcs,
+                code_writes=cw,
+                imports=[
+                    (wait_plt, m._sym_wait_event),
+                    (sig_plt, m._sym_signal_event),
+                    (unlock_plt, m._sym_unlock_mutex),
+                ],
+            )
+
+        # Positive 1: standard layout with adjacent decoy wrapper ignored.
+        start, pending_off, oth = locate(build())
+        self.assertEqual((start, pending_off, oth), (sig_fn, 8, {'wait wrapper': wait_fn}))
+        emitted, sites, puts = [], [], []
+        patch_base = 0x10000
+        ctx = types.SimpleNamespace(
+            base=start, others=oth, found=pending_off,
+            here=lambda: patch_base + 4 * len(emitted),
+            emit=lambda w: emitted.append(w & 0xffffffff),
+            site=lambda off, orig: sites.append((off, orig)),
+            put=lambda off, words, why: puts.append((off, list(words), why)),
+        )
+        stub(ctx)
+        self.assertEqual(sites, [(sig_fn, '000040f9')])
+        self.assertEqual(emitted, [nso_asm.STRX(0, 0, 1), nso_asm.LDRX(0, 0), nso_asm.B(patch_base + 8, sig_fn + 4)])
+        self.assertEqual(puts[0][:2], (sig_fn, [nso_asm.B(sig_fn, patch_base)]))
+
+        # Positive 2: reallocated registers, shifted pending_off/event_off/state_off, reordered cold block, tail-call submitter.
+        mod2 = build(
+            pending_off=0x10, event_off=0x280, state_off=0x240,
+            worker_reg=25, state_reg=26, save_base=22, save_pend=23, val_reg=11, st_reg=12,
+            use_add_pend=True, reorder_cold=True, tail_submit=True,
+        )
+        start2, pending2, oth2 = locate(mod2)
+        self.assertEqual((start2, pending2, oth2), (sig_fn, 0x10, {'wait wrapper': wait_fn}))
+        emitted2, puts2 = [], []
+        ctx2 = types.SimpleNamespace(
+            base=start2, others=oth2, found=pending2,
+            here=lambda: patch_base + 4 * len(emitted2),
+            emit=lambda w: emitted2.append(w & 0xffffffff),
+            site=lambda off, orig: None,
+            put=lambda off, words, why: puts2.append((off, list(words), why)),
+        )
+        stub(ctx2)
+        self.assertEqual(emitted2[0], nso_asm.STRX(0, 0, 2))
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('stxr_nonzero', build(bad_stxr_reg=True)),
+            ('no_resignal', build(bad_resignal=True)),
+            ('drop_reload', build(drop_reload=True)),
+            ('event_off_mismatch', build(submit_event_off=0x238)),
+            ('drop_unlock', build(drop_unlock=True)),
+            ('ambiguous_sig', build(ambiguous_sig=True)),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

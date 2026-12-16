@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 62 `fingerprint` / `fingerprint + find` groups (27 already carrying multiple variants), and 64 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 61 `fingerprint` / `fingerprint + find` groups (27 already carrying multiple variants), and 65 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -86,7 +86,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
 | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `structural` |
-| [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
+| [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [FINAL FANTASY VII](#final-fantasy-vii) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (2 variants) |
 | [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Fire Emblem Fortune's Weave](#fire-emblem-fortunes-weave) | 0 | 0 | 6 | 1 | 0 | `game` ×2 | `structural` |
@@ -437,9 +437,9 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md), `010038B015560000`, [patches.py](../../dm/games/010038B015560000/patches.py).
 
-- **`game`**, race, at goal, checked: 1.0.0 (v0) and 1.4.0 (v393216) mains: complete signal wrapper, submit caller, queue push and wait wrapper verified by disassembly, rewrite and instruction replay (2026-11-23): job pool wake-up. A lost wake-up in the game's own job pool, not a host or SDK difference; function-matched (MATCH_STUBS) across updates via its submit caller and wait wrapper
+- **`game`**, race, at goal, checked: 1.0.0 (v0) and 1.4.0 (v393216) mains: structural WaitEvent/SignalEvent wrapper locator verified byte-identical against baseline rewrite and zero false positives across 10 unrelated mains (2026-12-16): job pool wake-up. A lost wake-up in the game's own job pool, not a host or SDK difference; structurally matched across updates via WaitEvent/SignalEvent wrappers and worker wake callers
 
-- **function-matched stub** (`fingerprint`, `main` of builds without STUBS): job pool wake-up: a function of 0x8 bytes, `+0x0` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): job pool wake-up: nn::os::WaitEvent/SignalEvent job-pool wrapper, on the reviewed builds `+0x0` in it
 
 ### FINAL FANTASY VII
 

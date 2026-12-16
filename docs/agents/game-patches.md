@@ -58,7 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 66 `fingerprint` / `fingerprint + find` groups (29 already carrying multiple variants), and 60 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 6 `fixed` (`build`-bound) patches, 64 `fingerprint` / `fingerprint + find` groups (28 already carrying multiple variants), and 62 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -83,7 +83,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 0 | 0 | 4 | 2 | 0 | `game` ×2 | `structural`, `fingerprint` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` |
-| [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 fns, 2 variants) |
+| [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 2 | 0 | `game` ×2 | `structural` |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 | `fingerprint` (2 variants) |
 | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` | `structural` |
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns) |
@@ -408,12 +408,11 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 [Digimon Story Time Stranger](../../dm/games/010062E01FE0C000/README.md), `010062E01FE0C000`, [patches.py](../../dm/games/010062E01FE0C000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: both startup callers and the engine limiter verified by disassembly on v0 and 1.2.2. Cyber Sleuth 1.0.3 shares neither caller nor the limiter fingerprint: Time Stranger 60 fps startup. The game selects 30 fps through MVGL's engine setter. The host already respects its one-refresh present interval
-- **`game`**, race, at goal, checked: PoseManager::WorkerRun, Enqueue, WaitAll, QueueReset and destructor verified by disassembly on v0 and 1.2.2; no other extracted game on the drive contains PoseWorker: PoseManager lock scope. Game-level lock-scope races in MVGL PoseManager release mutex_A before signalling main_cv_mu and before checking queue2 / setting state = 1; Horizon mutex and condvar semantics are already satisfied
+- **`game`**, frame rate, at goal, checked: structural locator verified with byte-identical rewrite parity on v0 (main+0x7ca94c/+0x7cae64) and 1.2.2 (main+0x7d3b7c/+0x7d40a4); clean fail-closed rejection on Cyber Sleuth 1.0.3: Time Stranger 60 fps startup. The game selects 30 fps through MVGL's engine setter. The host already respects its one-refresh present interval
+- **`game`**, race, at goal, checked: structural locator (PoseWorker%02d + nn::os::LockMutex/UnlockMutex + std::mutex/cv) verified with byte-identical rewrite parity on v0 and 1.2.2; clean fail-closed rejection on Cyber Sleuth 1.0.3: PoseManager lock scope. Game-level lock-scope races in MVGL PoseManager release mutex_A before signalling main_cv_mu and before checking queue2 / setting state = 1; Horizon mutex and condvar semantics are already satisfied
 
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): Time Stranger 60 fps startup: 2 functions, 2 cuts
-- **function-matched** (`fingerprint`, `main` of builds without CUTS): PoseManager lock scope: 2 functions, 5 cuts
+- **anchored cut** (`structural`, `main` of builds without CUTS): Time Stranger 60 fps startup: its image-anchored locator
+- **anchored cut** (`structural`, `main` of builds without CUTS): PoseManager lock scope: its image-anchored locator
 
 ### DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH
 

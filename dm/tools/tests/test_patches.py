@@ -2527,6 +2527,183 @@ class Registry(unittest.TestCase):
                 self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def test_time_stranger_rate_and_pose_locators(self):
+        from nso_asm import B, BL, NOP
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/010062E01FE0C000/patches.py']
+        rate_rule, pose_rule = m.MATCH_CUTS['main']
+        self.assertTrue(callable(rate_rule.get('locate')))
+        self.assertTrue(callable(pose_rule.get('locate')))
+
+        # ---- 1. Time Stranger 60 fps startup ----
+        def make_rate_img(*, budget_reg=8, flag_reg=19, pad1=2, pad2=4,
+                          drop_const=False, drop_cmp61=False, n_const30=2, clobber_w0=False):
+            present_at, inner_at, outer_at = 0x100, 0x140, 0x1c0
+            inner = [
+                NOP if drop_const else (0x52909000 | budget_reg),       # movz wR, #0x8480
+                0x72a003c0 | budget_reg,                                # movk wR, #0x1e, lsl #16 (2,000,000)
+                0x1ac00c00 | (budget_reg << 5) | budget_reg,            # sdiv wR, wR, w0
+                NOP if drop_cmp61 else 0x7100f41f,                      # cmp w0, #61
+                0x1a9fa7e0,                                             # cset w0, lt
+                0x11000400 | (budget_reg << 5) | budget_reg,            # add wR, wR, #1
+                0x13017c00 | (budget_reg << 5) | budget_reg,            # asr wR, wR, #1
+                0xb9000120 | budget_reg,                                # str wR, [x9]
+                B(inner_at + 32, present_at),
+            ]
+            outer = [
+                0x2a0103e0 | flag_reg,                                  # mov w<flag>, w1
+                0xb9000100,                                             # str w0, [x8]
+                BL(outer_at + 8, inner_at),
+                0x39000100 | flag_reg,                                  # strb w<flag>, [x8]
+                0xd65f03c0,
+            ]
+            fns = {
+                present_at: [0xd65f03c0],
+                inner_at: inner,
+                outer_at: outer,
+                # Dynamic option-handler caller (not mov w0, #30)
+                0x240: [0xb9400100, 0x2a1f03e1, BL(0x248, outer_at), 0xd65f03c0],
+            }
+            cut_offs = []
+            for idx, (at, pad) in enumerate(((0x300, pad1), (0x400, pad2), (0x500, 1))[:n_const30]):
+                ws = [NOP] * pad + [0x528003c0]                         # mov w0, #30
+                if clobber_w0 and idx == 0:
+                    ws.append(0x52800020)                               # mov w0, #1
+                ws.extend([0x2a1f03e1, BL(at + (len(ws) + 1) * 4, outer_at), 0xd65f03c0])
+                fns[at] = ws
+                cut_offs.append(at + pad * 4)
+            return self._make_fde_image(fns), cut_offs
+
+        r_img, r_offs = make_rate_img(budget_reg=10, flag_reg=21, pad1=3, pad2=5)
+        r_cuts = resolve(r_img, 0x2000, [rate_rule], lambda _: None)
+        self.assertEqual([(c[0], c[1], c[2]) for c in r_cuts], [
+            (r_offs[0], 'c0038052', '80078052'),
+            (r_offs[1], 'c0038052', '80078052'),
+        ])
+        for label, bad_img in (
+            ('drop_const', make_rate_img(drop_const=True)[0]),
+            ('drop_cmp61', make_rate_img(drop_cmp61=True)[0]),
+            ('only_one_caller', make_rate_img(n_const30=1)[0]),
+            ('three_callers', make_rate_img(n_const30=3)[0]),
+            ('clobber_w0', make_rate_img(clobber_w0=True)[0]),
+        ):
+            with self.subTest(rate_bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(bad_img, 0x2000, [rate_rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+        # ---- 2. PoseManager lock scope ----
+        plts = {
+            m._sym_lock_mutex: 0x1c00,
+            m._sym_unlock_mutex: 0x1c20,
+            m._sym_std_lock: 0x1c40,
+            m._sym_std_unlock: 0x1c60,
+            m._sym_std_notify: 0x1c80,
+        }
+
+        def make_pose_img(*, use_thunks=True, mu_reg=19, extra_mid_nops=0,
+                          worker_load=0xf85b83a0, drop_str=False, dup_str=False,
+                          bad_restore_mismatch=False, drop_notify=False,
+                          worker_load_mismatch=False, bad_cut5_target=False):
+            lock_t = 0x100 if use_thunks else plts[m._sym_lock_mutex]
+            unlock_t = 0x104 if use_thunks else plts[m._sym_unlock_mutex]
+            str_va = 0x2200
+            a0, a1 = self._adrp_add_insns(0x180, str_va, 2)
+            pw_init = [a0, a1, 0xd65f03c0]
+
+            mov_mu = 0xaa0003e0 | (mu_reg << 16)
+            restores = [0xa9424ff4, 0xa94157f6, 0xa8c37bfd]
+            enq_at = 0x300
+            enq = [
+                mov_mu, BL(enq_at + 4, lock_t),                         # hold mutex_A at entry
+                # cut1 at idx 2:
+                mov_mu, BL(enq_at + 12, unlock_t),                      # early unlock
+                0xd343fd08,                                             # lsr x8, x8, #3
+                0x7100211f,                                             # cmp w8, #8
+                0x540000aa,                                             # b.ge set_state (+5 words -> idx 11)
+                # cut2 at idx 7..10: early epilogue + ret
+                *restores, 0xd65f03c0,
+                # set_state at idx 11..14:
+                0x52800028, 0x889ffe88,                                 # mov w8, #1; stlr w8, [x20]
+                mov_mu, BL(enq_at + 56, lock_t),                        # cut3 at idx 13
+                *([NOP] * extra_mid_nops),
+            ]
+            unlock_epi_i = len(enq)
+            tail_restores = [NOP, *restores[1:]] if bad_restore_mismatch else restores
+            enq.extend([mov_mu, *tail_restores, B(enq_at + (unlock_epi_i + 1 + len(tail_restores)) * 4, unlock_t)])
+
+            wrk_at = 0x600
+            # idx 0..1: lock_t call so WorkerRun calls both Lock and Unlock
+            # idx 2..6: pending ldar+cbnz, cmp #3, b.ne unlock_mu (idx 18), stlr wzr
+            # idx 7..8: cut4 (worker_load; bl unlock_t)
+            # idx 9..16: std_lock, ldarb, stlrb wzr, notify_one, std_unlock
+            # idx 17: cut5 (b idx 20)
+            # idx 18..19: unlock_mu (worker_load; bl unlock_t)
+            # idx 20: ret
+            wrk = [
+                mov_mu, BL(wrk_at + 4, lock_t),
+                0x88dffd08, 0x35000008 | (((18 - 3) & 0x7ffff) << 5),   # ldar w8,[x8]; cbnz w8, idx 18
+                0xf1000d1f, 0x54000001 | (((18 - 5) & 0x7ffff) << 5),   # cmp x8,#3; b.ne idx 18
+                0x889ffe9f,                                             # stlr wzr, [x20]
+                worker_load, BL(wrk_at + 32, unlock_t),                 # cut4 at idx 7
+                NOP, BL(wrk_at + 40, plts[m._sym_std_lock]),
+                0x08dffd09, 0x089ffd1f,                                 # ldarb w9,[x8]; stlrb wzr,[x8]
+                NOP, NOP if drop_notify else BL(wrk_at + 56, plts[m._sym_std_notify]),
+                NOP, BL(wrk_at + 64, plts[m._sym_std_unlock]),
+                B(wrk_at + 68, wrk_at + (19 if bad_cut5_target else 20) * 4),  # cut5 at idx 17
+                (0xf94003e0 if worker_load_mismatch else worker_load), BL(wrk_at + 76, unlock_t),
+                0xd65f03c0,
+            ]
+            fns = {0x180: pw_init, enq_at: enq, wrk_at: wrk}
+            if use_thunks:
+                fns[0x100] = [B(0x100, plts[m._sym_lock_mutex])]
+                fns[0x104] = [B(0x104, plts[m._sym_unlock_mutex])]
+            out = self._make_fde_import_image(fns, plts)
+            if not drop_str:
+                out[str_va:str_va + len(m._pose_worker_str)] = m._pose_worker_str
+            if dup_str:
+                out[str_va + 0x40:str_va + 0x40 + len(m._pose_worker_str)] = m._pose_worker_str
+            return out, enq_at, unlock_epi_i, wrk_at
+
+        # Positive 1: 4-byte thunks, canonical registers
+        p_img, enq_at, epi_i, wrk_at = make_pose_img()
+        p_cuts = resolve(p_img, 0x2000, [pose_rule], lambda _: None)
+        self.assertEqual([(c[0], c[2]) for c in p_cuts], [
+            (enq_at + 8, '02000014'),
+            (enq_at + 28, m._word_hex(B(28, epi_i * 4))),
+            (enq_at + 52, '02000014'),
+            (wrk_at + 28, '02000014'),
+            (wrk_at + 68, '1f2003d5'),
+        ])
+
+        # Positive 2: direct PLT calls, reallocated mu_reg=23, shifted epilogue (+6 words), ldr x0, [sp, #0x20]
+        p_img2, enq_at2, epi_i2, wrk_at2 = make_pose_img(
+            use_thunks=False, mu_reg=23, extra_mid_nops=6, worker_load=0xf94013e0,
+        )
+        p_cuts2 = resolve(p_img2, 0x2000, [pose_rule], lambda _: None)
+        self.assertEqual([(c[0], c[2]) for c in p_cuts2], [
+            (enq_at2 + 8, '02000014'),
+            (enq_at2 + 28, m._word_hex(B(28, epi_i2 * 4))),
+            (enq_at2 + 52, '02000014'),
+            (wrk_at2 + 28, '02000014'),
+            (wrk_at2 + 68, '1f2003d5'),
+        ])
+
+        # Fail-closed negatives
+        for label, bad_img in (
+            ('drop_str', make_pose_img(drop_str=True)[0]),
+            ('dup_str', make_pose_img(dup_str=True)[0]),
+            ('bad_restore_mismatch', make_pose_img(bad_restore_mismatch=True)[0]),
+            ('drop_notify', make_pose_img(drop_notify=True)[0]),
+            ('worker_load_mismatch', make_pose_img(worker_load_mismatch=True)[0]),
+            ('bad_cut5_target', make_pose_img(bad_cut5_target=True)[0]),
+        ):
+            with self.subTest(pose_bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(bad_img, 0x2000, [pose_rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
             if p.name != 'patches.py' or not (p.parent / 'game.tsv').is_file(): continue

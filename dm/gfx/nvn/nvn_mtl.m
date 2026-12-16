@@ -243,7 +243,16 @@ static id<MTLResidencySet> g_res, g_snap_res;   // g_snap_res: the present snaps
 typedef struct { CFTypeRef o; int add; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken before g_res_mu, never inside it
-static _Atomic uint64_t g_res_alloc_bytes;   // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
+static _Atomic uint64_t g_res_alloc_bytes;       // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
+static _Atomic uint64_t g_snap_res_alloc_bytes;  // last committed g_snap_res.allocatedSize (safe to read outside g_res_commit_mu)
+static inline uint64_t res_alloc_bytes_total(void) {
+    return atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+}
+static void snap_res_note(char *buf, size_t n) {
+    uint64_t sb = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+    if (sb) snprintf(buf, n, " (+%.1f MB snapshots)", sb / 1048576.0);
+    else buf[0] = 0;
+}
 // Residency by command buffer (PR #2715). No residency set is attached to a queue: every command buffer names the host's sets itself, a Metal 4 one in cb_end just before its end (a
 // begin drops a command buffer's sets), a classic one in cl_cb when it is made, the present's also its drawable's layer set. With g_res attached to both queues instead, as it was,
 // Ocarina of Time with guest files on fell in about half its launches into a state where the driver wired memory 53,000-93,000 times a second (IOGPUScheduler::freeToWireSysMemory
@@ -877,9 +886,10 @@ static void mem_pressure_event(int lv) {   // lv: 0 normal, 1 warn, 2 critical (
 #if TARGET_OS_IPHONE
     snprintf(room, sizeof room, "%llu MB", (unsigned long long)(os_proc_available_memory() >> 20));
 #endif
+    char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
     int act = lv && mp_act_level() && lv >= mp_act_level();
-    MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), room,
+    MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB%s; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, room,
          act ? "trimming at the next submission" : lv ? "no trim at this level here" : "");
     if (act) { int cur = atomic_load(&g_mp_want); while (lv > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, lv)) {} }
 }
@@ -973,13 +983,26 @@ static void snap_res_add_many(__unsafe_unretained id<MTLAllocation> const *objs,
     pthread_mutex_lock(&g_res_commit_mu);
     int added = 0;
     for (int i = 0; i < n; i++) if (objs[i]) { [g_snap_res addAllocation:objs[i]]; added = 1; }
-    if (added) [g_snap_res commit];
+    if (added) {
+        [g_snap_res commit];
+        atomic_store_explicit(&g_snap_res_alloc_bytes, (uint64_t)g_snap_res.allocatedSize, memory_order_relaxed);
+    }
     pthread_mutex_unlock(&g_res_commit_mu);
 }
 static void snap_res_add(id<MTLAllocation> o) {
     if (!o) return;
     __unsafe_unretained id<MTLAllocation> one = o;
     snap_res_add_many(&one, 1);
+}
+// Hold removed allocations alive in objs until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
+static void snap_res_remove_many(NSArray<id<MTLAllocation>> *objs) {
+    if (!g_snap_res || !objs.count) return;
+    pthread_mutex_lock(&g_res_commit_mu);
+    for (id<MTLAllocation> o in objs) [g_snap_res removeAllocation:o];
+    [g_snap_res commit];
+    atomic_store_explicit(&g_snap_res_alloc_bytes, (uint64_t)g_snap_res.allocatedSize, memory_order_relaxed);
+    pthread_mutex_unlock(&g_res_commit_mu);
+    (void)objs.count;
 }
 static int res_pending(void) { pthread_mutex_lock(&g_res_mu); int n = g_res_qn != 0; pthread_mutex_unlock(&g_res_mu); return n; }
 static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n);
@@ -1020,6 +1043,7 @@ static void res_top_once(NSError *err) {
 void mtl_res_stats(char *out, size_t n) {
     pthread_mutex_lock(&g_res_commit_mu);   // the set's counts, which a commit changes
     unsigned long set_n = g_res ? (unsigned long)g_res.allocationCount : 0ul; double set_mb = g_res ? g_res.allocatedSize / 1048576.0 : 0;
+    double snap_mb = g_snap_res ? g_snap_res.allocatedSize / 1048576.0 : 0;
     pthread_mutex_unlock(&g_res_commit_mu);
     pthread_mutex_lock(&g_res_mu);
     uint64_t tn = 0, tb = 0; for (int k = 0; k < RS_SITES; k++) { tn += g_rs_site[k].n; tb += g_rs_site[k].bytes; }
@@ -1027,6 +1051,7 @@ void mtl_res_stats(char *out, size_t n) {
     for (int i = 0; i < 4 && o < n; i++) { int best = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_site[k].n && (best < 0 || g_rs_site[k].bytes > g_rs_site[best].bytes)) best = k;
         if (best < 0) break; o += snprintf(out + o, n - o, "%sline %d: %llu, %.0f MB", i ? ", " : "", g_rs_site[best].line, (unsigned long long)g_rs_site[best].n, g_rs_site[best].bytes / 1048576.0); g_rs_site[best].n = 0; }
     if (o < n) o += snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, set_n, set_mb);
+    if (snap_mb > 0 && o < n) o += snprintf(out + o, n - o, " (+%.1f MB snapshots)", snap_mb);
     if (o < n) snprintf(out + o, n - o, ", named on %llu command buffers in %.2f ms, longest %.2f ms", (unsigned long long)atomic_exchange(&g_res_names, 0), atomic_exchange(&g_res_name_ns, 0) / 1e6, atomic_exchange(&g_res_name_max, 0) / 1e6);
     { uint64_t ffail = atomic_load(&g_fwire_fail);
       if (g_fwire_n + ffail) { o = strlen(out); if (o < n) snprintf(out + o, n - o, ", file-backed buffers wired before their commit %llu, %.0f MB, %.1f ms (refused %llu)", (unsigned long long)g_fwire_n, g_fwire_bytes / 1048576.0, g_fwire_ns / 1e6, (unsigned long long)ffail); }
@@ -6739,7 +6764,7 @@ static void mem_trim(void) {
     int lv = atomic_exchange(&g_mp_want, 0);
     int from_budget = 0;
     if (!lv && mp_act_level()) {
-        int bp = res_budget_pressure(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0);
+        int bp = res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0);
         if (bp >= 2 && (!g_budget_trim_last || g_tu_now < g_budget_trim_last || g_tu_now - g_budget_trim_last >= PKG_SWEEP_DS)) {
             g_budget_trim_last = g_tu_now;
             lv = bp >= 3 ? 2 : 1;
@@ -6784,10 +6809,10 @@ static void mem_trim(void) {
     pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     res_commit();
     atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
-    sys_mem_t m = sys_mem();
-    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
+    sys_mem_t m = sys_mem(); char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
+    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
          from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20));
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s);
 }
 
 // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
@@ -10446,10 +10471,10 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
          (unsigned long long)atomic_load_explicit(&g_lib_data_n, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed) >> 20),
          atomic_load_explicit(&g_msl_img_whole_state, memory_order_relaxed) == 1 ? "sliced" : lib_borrow() ? "borrowed" : "copied",
          (unsigned long long)atomic_load_explicit(&g_lib_data_fails, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_fail_bytes, memory_order_relaxed) >> 10), avail);
-    if (sm.ok) { char pl[220]; mem_pressure_said(pl, sizeof pl);
-        MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB; %s", frame,
+    if (sm.ok) { char pl[220], snap_s[40]; mem_pressure_said(pl, sizeof pl); snap_res_note(snap_s, sizeof snap_s);
+        MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB%s; %s", frame,
              (unsigned long long)sm.free, (unsigned long long)sm.wired, (unsigned long long)sm.compressed, (unsigned long long)sm.file, (unsigned long long)sm.purgeable, (unsigned long long)sm.total,
-             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), pl); }
+             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, pl); }
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void); unsigned vn; uint64_t vh, vm, vu, tb, tm, tf, tc, tcb;
       mtl_vc_stats(&vn, &vh, &vm, &vu); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb);
       MLOG("texture views by Metal texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu could not be cached); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
@@ -22835,7 +22860,7 @@ static void pkg_sweep(void) {
     }
     int mp_lv = mp_act_level();
     int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
-    int bp = mp_lv ? res_budget_pressure(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
+    int bp = mp_lv ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
     int under_pressure = (mp_lv && mp_cur >= mp_lv) || bp >= 1;
     if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
     g_sweep_last = g_tu_now;
@@ -36345,7 +36370,6 @@ static struct {
     int gen_ok;
     _Atomic uint64_t ticket, ev, pq;
 } g_snap[SNAP_MAX];
-static _Atomic uint64_t g_snap_bytes;
 static id<MTL4CommandAllocator> g_snap_alloc[SNAP_MAX]; static id<MTL4CommandBuffer> g_snap_cb[SNAP_MAX];
 static uint64_t g_snap_v;
 static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
@@ -36371,6 +36395,7 @@ static void snap_drain(int strict) {
     while (![g_snap_ev waitUntilSignaledValue:v timeoutMS:10000]) {
         if (strict) MDIE("present snapshots: GPU did not drain within 10 s");
     }
+    fgw_retire_drain();
 }
 static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken);
 // Under g_pq_mu: with frame generation a slot's ticket is tk + 1 (its owed real picture runs before tk + 1 is taken, or is skipped when it is), so the slot is free once
@@ -36438,19 +36463,17 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     pthread_mutex_lock(&g_pq_mu); int busy = !snap_slot_free(atomic_load(&g_snap[k].ticket)); pthread_mutex_unlock(&g_pq_mu);
     uint64_t ev = atomic_load(&g_snap[k].ev);
     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+    fgw_retire_drain();
     // The completed replacement copy followed the old texture's last present by queue order on g_q4 or by g_pres_ev from g_pq4.
     // Hold removed allocations alive until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
-    id<MTLTexture> old = g_snap[k].old, gen_old = g_snap[k].gen_old, pyr_old[FGW_LEVELS];
-    int rm = old != nil || gen_old != nil;
-    for (int l = 0; l < FGW_LEVELS; l++) { pyr_old[l] = g_snap[k].pyr_old[l]; if (pyr_old[l]) rm = 1; }
-    if (rm) {
-        pthread_mutex_lock(&g_res_commit_mu);
-        if (old) { atomic_fetch_sub_explicit(&g_snap_bytes, old.allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:old]; g_snap[k].old = nil; }
-        if (gen_old) { atomic_fetch_sub_explicit(&g_snap_bytes, gen_old.allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:gen_old]; g_snap[k].gen_old = nil; }
-        for (int l = 0; l < FGW_LEVELS; l++) if (pyr_old[l]) { atomic_fetch_sub_explicit(&g_snap_bytes, pyr_old[l].allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:pyr_old[l]]; g_snap[k].pyr_old[l] = nil; }
-        [g_snap_res commit];
-        pthread_mutex_unlock(&g_res_commit_mu);
+    NSMutableArray<id<MTLAllocation>> *rm = nil;
+    if (g_snap[k].old) { if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS]; [rm addObject:g_snap[k].old]; g_snap[k].old = nil; }
+    if (g_snap[k].gen_old) { if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS]; [rm addObject:g_snap[k].gen_old]; g_snap[k].gen_old = nil; }
+    for (int l = 0; l < FGW_LEVELS; l++) if (g_snap[k].pyr_old[l]) {
+        if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS];
+        [rm addObject:g_snap[k].pyr_old[l]]; g_snap[k].pyr_old[l] = nil;
     }
+    if (rm) snap_res_remove_many(rm);
     g_snap[k].gen_ok = 0;
     // A present of the current texture may still be pending on g_pq4. The next copy waits for it on the GPU.
     uint64_t pt = atomic_load(&g_snap[k].pq); int pwait = pt && g_pres_ev && g_pres_ev.signaledValue < pt;
@@ -36486,7 +36509,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
         // The old texture stays resident (and referenced) until the slot's next use: the busy check above means its last present was committed, not that the GPU has run it,
         // and a texture removed here was sampled outside the residency set by a display command buffer still queued
         g_snap[k].old = dst; dst = nt;
-        snap_res_add(dst); atomic_fetch_add_explicit(&g_snap_bytes, dst.allocatedSize, memory_order_relaxed);
+        snap_res_add(dst);
         if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
         serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
         MLOG("present snapshots: ring slot %d %lux%lu format %lu%s%s", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat,
@@ -37068,7 +37091,7 @@ void mem_census(const char *why) { @autoreleasepool {
     uint64_t arena_n = atomic_load_explicit(&g_arena_live, memory_order_relaxed);
     uint64_t arena_b = atomic_load_explicit(&g_arena_live_bytes, memory_order_relaxed);
     uint64_t geo_b = atomic_load_explicit(&g_gb_live_bytes, memory_order_relaxed);
-    uint64_t snap_b = atomic_load_explicit(&g_snap_bytes, memory_order_relaxed);
+    uint64_t snap_b = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
     uint64_t edge_b = atomic_load_explicit(&g_pkg_edge_bytes, memory_order_relaxed);
     uint64_t lib_n = atomic_load_explicit(&g_lib_data_n, memory_order_relaxed);
     uint64_t lib_b = atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed);

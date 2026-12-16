@@ -137,6 +137,57 @@ static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_f
 static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
 static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
 static id<MTLBuffer> g_fgw_params[SNAP_MAX];   // per ring slot: 8 fgw_params structs (zero CPU/GPU race)
+typedef struct { uint64_t ev; void *objs; } fgw_retire_ent;
+static os_unfair_lock g_fgw_retire_lk = OS_UNFAIR_LOCK_INIT;
+static fgw_retire_ent *g_fgw_retire;
+static size_t g_fgw_retire_n, g_fgw_retire_cap;
+
+// Retire completed scratch-texture sets from g_snap_res once g_snap_ev passes the last snapshot command buffer that could reference them.
+static void fgw_retire_drain(void) {
+    uint64_t done = g_snap_ev ? g_snap_ev.signaledValue : 0;
+    NSMutableArray<id<MTLAllocation>> *rm = nil;
+    os_unfair_lock_lock(&g_fgw_retire_lk);
+    if (g_fgw_retire_n) {
+        size_t keep = 0;
+        for (size_t i = 0; i < g_fgw_retire_n; i++) {
+            if (g_fgw_retire[i].ev && g_fgw_retire[i].ev > done) {
+                g_fgw_retire[keep++] = g_fgw_retire[i];
+                continue;
+            }
+            NSArray<id<MTLAllocation>> *a = CFBridgingRelease(g_fgw_retire[i].objs);
+            if (!a) continue;
+            if (!rm) rm = [NSMutableArray arrayWithCapacity:a.count];
+            [rm addObjectsFromArray:a];
+        }
+        g_fgw_retire_n = keep;
+    }
+    os_unfair_lock_unlock(&g_fgw_retire_lk);
+    if (rm.count) snap_res_remove_many(rm);
+}
+
+static void fgw_retire_cur(void) {
+    NSMutableArray<id<MTLAllocation>> *old = nil;
+    for (int l = 0; l < FGW_LEVELS; l++) {
+        if (g_fgw_mv[l]) { if (!old) old = [NSMutableArray arrayWithCapacity:FGW_LEVELS + 5]; [old addObject:g_fgw_mv[l]]; g_fgw_mv[l] = nil; }
+    }
+    __strong id<MTLTexture> *rest[5] = {&g_fgw_mvt, &g_fgw_mvf, &g_fgw_mvp, &g_fgw_conf, &g_fgw_msel};
+    for (int i = 0; i < 5; i++) {
+        if (*rest[i]) { if (!old) old = [NSMutableArray arrayWithCapacity:5]; [old addObject:*rest[i]]; *rest[i] = nil; }
+    }
+    if (!old.count) return;
+    uint64_t ev = g_snap_v;
+    if (!ev || (g_snap_ev && g_snap_ev.signaledValue >= ev)) {
+        snap_res_remove_many(old);
+        return;
+    }
+    os_unfair_lock_lock(&g_fgw_retire_lk);
+    if (g_fgw_retire_n == g_fgw_retire_cap) {
+        g_fgw_retire_cap = g_fgw_retire_cap ? g_fgw_retire_cap * 2 : 4;
+        g_fgw_retire = realloc_or_die(g_fgw_retire, g_fgw_retire_cap * sizeof *g_fgw_retire, "frame generation scratch retirements");
+    }
+    g_fgw_retire[g_fgw_retire_n++] = (fgw_retire_ent){.ev = ev, .objs = (void *)CFBridgingRetain(old)};
+    os_unfair_lock_unlock(&g_fgw_retire_lk);
+}
 
 static int fgw_init(void) {
     if (g_fgw_ok >= 0) return g_fgw_ok;
@@ -175,28 +226,33 @@ static int fgw_for(id<MTLTexture> col) {
     }
     NSUInteger key[3] = {col.pixelFormat, col.width, col.height};
     if (!memcmp(key, g_fgw_key, sizeof key)) return g_fgw_msel != nil;
-    memcpy(g_fgw_key, key, sizeof key); g_fgw_msel = nil; g_fg_warm = 0;
+    fgw_retire_cur();
+    fgw_retire_drain();
+    memcpy(g_fgw_key, key, sizeof key); g_fg_warm = 0;
     uint64_t t0 = now_ns();
     NSUInteger lw = MAX((col.width + 3) / 4, 1), lh = MAX((col.height + 3) / 4, 1);
+    id<MTLTexture> mv[FGW_LEVELS];
     for (int l = 0; l < FGW_LEVELS; l++) {
         g_fgw_lw[l] = lw; g_fgw_lh[l] = lh;
-        g_fgw_mv[l] = fgw_tex(MTLPixelFormatRG16Float, lw, lh);
-        if (!g_fgw_mv[l]) { RED_ONCE(185, "frame generation: no motion textures"); return 0; }
+        mv[l] = fgw_tex(MTLPixelFormatRG16Float, lw, lh);
+        if (!mv[l]) { RED_ONCE(185, "frame generation: no motion textures"); return 0; }
         lw = MAX((lw + 1) / 2, 1); lh = MAX((lh + 1) / 2, 1);
     }
     int top = 0;
     while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
-    g_fgw_mvt = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[top], g_fgw_lh[top]);
-    g_fgw_mvf = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
-    g_fgw_mvp = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
-    g_fgw_conf = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[0], g_fgw_lh[0]);
-    g_fgw_msel = fgw_tex(MTLPixelFormatRGBA32Float, MAX((col.width + 1) / 2, 1), MAX((col.height + 1) / 2, 1));
+    id<MTLTexture> mvt = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[top], g_fgw_lh[top]);
+    id<MTLTexture> mvf = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
+    id<MTLTexture> mvp = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
+    id<MTLTexture> conf = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[0], g_fgw_lh[0]);
+    id<MTLTexture> msel = fgw_tex(MTLPixelFormatRGBA32Float, MAX((col.width + 1) / 2, 1), MAX((col.height + 1) / 2, 1));
+    if (!mvt || !mvf || !mvp || !conf || !msel) { RED_ONCE(185, "frame generation: no scratch textures"); return 0; }
+    for (int l = 0; l < FGW_LEVELS; l++) g_fgw_mv[l] = mv[l];
+    g_fgw_mvt = mvt; g_fgw_mvf = mvf; g_fgw_mvp = mvp; g_fgw_conf = conf; g_fgw_msel = msel;
     __unsafe_unretained id<MTLAllocation> added[FGW_LEVELS + 5];
     int n_added = 0;
     for (int l = 0; l < FGW_LEVELS; l++) added[n_added++] = g_fgw_mv[l];
     added[n_added++] = g_fgw_mvt; added[n_added++] = g_fgw_mvf; added[n_added++] = g_fgw_mvp; added[n_added++] = g_fgw_conf; added[n_added++] = g_fgw_msel;
     snap_res_add_many(added, n_added);
-    if (!g_fgw_mvt || !g_fgw_mvf || !g_fgw_mvp || !g_fgw_conf || !g_fgw_msel) { g_fgw_msel = nil; RED_ONCE(185, "frame generation: no scratch textures"); return 0; }
     MLOG("frame generation: synthesizer %lux%lu format %lu (motion %lux%lu, pick %lux%lu), ready in %.1f ms",
          (unsigned long)col.width, (unsigned long)col.height, (unsigned long)col.pixelFormat,
          (unsigned long)g_fgw_lw[0], (unsigned long)g_fgw_lh[0], (unsigned long)g_fgw_msel.width, (unsigned long)g_fgw_msel.height, (now_ns() - t0) / 1e6);
@@ -224,7 +280,6 @@ static int fgw_pyramid(id<MTL4CommandBuffer> cb, int k, int write_start_ts) {
             g_snap[k].pyr_old[l] = p;
             p = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[l], g_fgw_lh[l]);
             if (!p) { g_snap[k].pyr[l] = nil; RED_ONCE(185, "frame generation: no pyramid texture"); return 0; }
-            atomic_fetch_add_explicit(&g_snap_bytes, p.allocatedSize, memory_order_relaxed);
             g_snap[k].pyr[l] = p;
             added[n_added++] = p;
         }
@@ -253,7 +308,7 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
         d.storageMode = MTLStorageModePrivate; d.usage = want_u;
         g_snap[k].gen_old = gen;
         gen = [g_dev newTextureWithDescriptor:d]; if (!gen) { RED_ONCE(183, "frame generation: no output texture"); return; }
-        snap_res_add(gen); atomic_fetch_add_explicit(&g_snap_bytes, gen.allocatedSize, memory_order_relaxed);
+        snap_res_add(gen);
         if (!g_snap[k].gen_serial) { static _Atomic uint64_t n; g_snap[k].gen_serial = (1ull << 61) + (1ull << 40) + atomic_fetch_add(&n, 1) + 1; }
         serial_put(g_snap[k].gen_serial, gen); g_snap[k].gen = gen;
     }

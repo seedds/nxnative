@@ -373,6 +373,41 @@ int main(int argc, char **argv) { @autoreleasepool {
     gate2.signaledValue = 1; if (!acquired) dispatch_semaphore_wait(acq, DISPATCH_TIME_FOREVER);
     copied();
 
+    // Scratch-texture retirement across resizes & g_snap_res telemetry: old fgw_* textures stay resident while in flight on g_q4, then leave g_snap_res once g_snap_ev advances.
+    {
+        for (int i = 0; i < 4; i++) tick();
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 4; i++) { tex_t t = frame(50 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        id<MTLTexture> old_msel = g_fgw_msel, old_mv0 = g_fgw_mv[0];
+        id<MTLSharedEvent> gate_r = [g_dev newSharedEvent];
+        [g_q4 waitForEvent:gate_r value:1];
+        tex_t tr0 = frame(54); present_enqueue(&tr0, 1 / 30.0, NULL, 0, 0, NULL); tick(); tick();
+        g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+        tex_t tr1 = frame(55); present_enqueue(&tr1, 1 / 30.0, NULL, 0, 0, NULL); tick(); tick();
+        int held_in_flight = old_msel && old_mv0 && g_fgw_msel != old_msel &&
+                             [g_snap_res containsAllocation:old_msel] && [g_snap_res containsAllocation:old_mv0] &&
+                             g_fgw_retire_n >= 1;
+        CHECK("resize: old fgw scratch textures stay resident in g_snap_res while previous snapshot is in flight", held_in_flight);
+        gate_r.signaledValue = 1;
+        copied();
+        tex_t tr2 = frame(56); present_enqueue(&tr2, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        CHECK("resize: old fgw scratch textures leave g_snap_res after g_snap_ev completes",
+              ![g_snap_res containsAllocation:old_msel] && ![g_snap_res containsAllocation:old_mv0] &&
+              g_fgw_retire_n == 0 && [g_snap_res containsAllocation:g_fgw_msel]);
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(57 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        NSUInteger steady_count = g_snap_res.allocationCount;
+        g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(63 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(69 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        uint64_t snap_alloc = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+        char rbuf[512]; mtl_res_stats(rbuf, sizeof rbuf);
+        CHECK("resize: g_snap_res allocation count stays exact across resizes and telemetry tracks g_snap_res.allocatedSize",
+              g_snap_res.allocationCount <= steady_count + SNAP_MAX && g_fgw_retire_n == 0 &&
+              snap_alloc > 0 && snap_alloc == (uint64_t)g_snap_res.allocatedSize && strstr(rbuf, "snapshots)") != NULL);
+    }
+
     // Smaller screen and crops
     for (int i = 0; i < 4; i++) tick();
     g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);

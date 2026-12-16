@@ -9,7 +9,7 @@ import struct
 import nso_asm
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError
+from nso_match import Function, MatchError, _signed
 
 
 def check_redengine_va_reserve(module, start):
@@ -541,21 +541,147 @@ peace_walker_render_thread_sync_binding = [{
     'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; structurally located across updates and SKUs",
 }]
 
+def _find_peace_walker_vblank_setter(module):
+    """Locate Peace Walker's unique VBlank mode setter (`mode in 0..3 -> store mode + 1`)."""
+    words = module.text
+    setters = []
+    for start, end in sorted(module.functions.items()):
+        if not (0x40 <= end - start <= 0x100):
+            continue
+        lo, hi = start // 4, end // 4
+        matched = False
+        for i in range(lo, hi):
+            if words[i] != 0x71000c1f:  # cmp w0, #3
+                continue
+            bhi_idx = skip_idx = None
+            for j in range(i + 1, min(i + 5, hi)):
+                w = words[j]
+                if (w & 0xff00001f) == 0x54000008:  # b.hi
+                    tgt = j * 4 + _signed((w >> 5) & 0x7ffff, 19) * 4
+                    if start < tgt < end and tgt > j * 4:
+                        bhi_idx, skip_idx = j, tgt // 4
+                    break
+                if (w & 0x7c000000) == 0x14000000 or (w & 0xfe000000) == 0x54000000 or (w & 0x7e000000) == 0x34000000:
+                    break
+            if bhi_idx is None or skip_idx is None:
+                continue
+            # Fallthrough block: `add wR, w0, #1` followed by `str wR, [xP]` where `[xP]` was also read earlier.
+            ptr_reg = None
+            for k in range(bhi_idx + 1, skip_idx - 1):
+                wk = words[k]
+                if (wk & 0xffffffe0) != 0x11000400:  # add wR, w0, #1
+                    continue
+                val_reg = wk & 31
+                if val_reg == 31:
+                    continue
+                for m in range(k + 1, min(k + 3, skip_idx)):
+                    wm = words[m]
+                    if (wm & 0xfffffc1f) == (0xb9000000 | val_reg):  # str wR, [xP]
+                        rn = (wm >> 5) & 31
+                        if rn != 31:
+                            ptr_reg = rn
+                            break
+                if ptr_reg is not None:
+                    break
+            if ptr_reg is None:
+                continue
+            has_old_load = any((words[k] & 0xffffffe0) == (0xb9400000 | (ptr_reg << 5)) for k in range(lo, bhi_idx))
+            has_after_bl = any((words[k] & 0xfc000000) == 0x94000000 for k in range(skip_idx, hi))
+            if has_old_load and has_after_bl:
+                matched = True
+                break
+        if matched:
+            setters.append(start)
+    if len(setters) != 1:
+        raise MatchError(f'expected 1 Peace Walker VBlank mode setter, found {len(setters)}')
+    return setters[0]
+
+
+def _locate_peace_walker_60_fps(module):
+    """Locate Peace Walker's ordinary-frame `csinc wOut, wSrc, wzr, ne` selector via its VBlank mode setter."""
+    setter = _find_peace_walker_vblank_setter(module)
+    words = module.text
+    callers = {}
+    for start, end in module.functions.items():
+        for idx in range(start // 4, end // 4):
+            w = words[idx]
+            if (w & 0xfc000000) == 0x94000000 and idx * 4 + _signed(w & 0x3ffffff, 26) * 4 == setter:
+                callers.setdefault(start, []).append(idx * 4)
+    multi_callers = [(s, cs) for s, cs in sorted(callers.items()) if len(cs) >= 2]
+    if len(multi_callers) != 1:
+        raise MatchError(f'expected 1 Peace Walker timing selector calling setter {setter:#x} (>=2x), found {len(multi_callers)}')
+    fn_start, call_addrs = multi_callers[0]
+    fn_end = module.functions[fn_start]
+    targets = Function(module, fn_start, []).branch_targets()
+    lo, hi = fn_start // 4, fn_end // 4
+
+    hits = []
+    for idx in range(lo, hi - 1):
+        w = words[idx]
+        if (w & 0xfffffc00) != 0x1a9f1400:  # csinc wOut, wSrc, wzr, ne
+            continue
+        out_reg, src_reg = w & 31, (w >> 5) & 31
+        if out_reg == 31 or src_reg == 31 or idx * 4 in targets:
+            continue
+        # Must be followed immediately by `tbz`/`tbnz wFlag, #0, <inside fn>` branching to the ordinary-frame path.
+        nxt = words[idx + 1]
+        if (nxt & 0xfef80000) != 0x36000000:
+            continue
+        nxt_tgt = (idx + 1) * 4 + _signed((nxt >> 5) & 0x3fff, 14) * 4
+        if not (fn_start <= nxt_tgt < fn_end):
+            continue
+        # Preceded within 4 straight-line instructions by `tst wMask, #1` and `ldr wSrc, [xPtr]` without intervening flag-setters.
+        saw_tst = saw_ldr = False
+        for k in range(idx - 1, max(lo - 1, idx - 5), -1):
+            wk = words[k]
+            if (wk & 0x7c000000) == 0x14000000 or (wk & 0xfe000000) == 0x54000000 or (wk & 0x7e000000) == 0x34000000:
+                break
+            if not saw_tst and (wk & 0xfffffc1f) == 0x7200001f and ((wk >> 5) & 31) != 31:  # tst wMask, #1
+                saw_tst = True
+            elif not saw_tst and (wk & 0x7f000000) in (0x31000000, 0x71000000, 0x2b000000, 0x6b000000, 0x72000000, 0x6a000000):
+                break
+            if not saw_ldr and (wk & 0xffc0001f) == (0xb9400000 | src_reg) and ((wk >> 5) & 31) != 31:
+                saw_ldr = True
+        if not (saw_tst and saw_ldr):
+            continue
+        # Verify every `bl setter` in this function receives `wOut` as its mode argument (`mov w0, wOut`).
+        feeds_all = True
+        mov_w0_out = 0x2a0003e0 | (out_reg << 16)
+        for ca in call_addrs:
+            cidx = ca // 4
+            fed = False
+            for k in range(cidx - 1, max(lo - 1, cidx - 5), -1):
+                wk = words[k]
+                if wk == mov_w0_out:
+                    fed = True
+                    break
+                if (wk & 0x7c000000) == 0x14000000 or (wk & 0xfe000000) == 0x54000000 or (wk & 0x7e000000) == 0x34000000:
+                    break
+                if (wk & 0x1f) == 0 and (wk & 0x3b000000) in (0x11000000, 0x2a000000, 0x39000000):
+                    break
+            if not fed:
+                feeds_all = False
+                break
+        if feeds_all:
+            hits.append((idx * 4 - fn_start, w))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Peace Walker timing csinc site in {fn_start:#x}, found {len(hits)}')
+    delta, orig = hits[0]
+    patched = orig & ~0x400  # csinc wOut, wSrc, wzr, ne -> csel wOut, wSrc, wzr, ne
+    return fn_start, [(delta, struct.pack('<I', orig).hex(), struct.pack('<I', patched).hex(),
+                       'select one VBlank for ordinary game frames')]
+
+
 peace_walker_60_fps = {
     'name': 'Peace Walker native 60 Hz timing',
     # Mode 0 waits one display VBlank and advances the game clock by one 60 Hz tick.
-    # Use it for the ordinary frame path. Explicit scene rates still come from w8.
-    'size': 0x570,
-    'fingerprints': [
-        '2e0fa526f37d582172896856ec47952c63ff38bd8288b3864d4f7558c46f6f96',  # 1.3.0
-        '970495664cab082e26d582c9a0109642841c130e06a62b12e87a0125d93d9832',  # base
-    ],
-    'cuts': [(0xb8, '13159f1a', '13119f1a', 'select one VBlank for ordinary game frames')],  # csinc → csel w19, w8, wzr, ne
+    # Use it for the ordinary frame path. Explicit scene rates still come from wSrc.
+    'locate': _locate_peace_walker_60_fps,
 }
 
 peace_walker_60_fps_binding = [{
     'what': 'Peace Walker native 60 Hz timing', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs',
+    'checked': '1.0.0 (328c9fe5…) and 1.3.0 (bca1a793…) mains: structural VBlank setter + csinc selector verified byte-identical against baseline rewrite and zero false positives across 12 unrelated mains (2026-12-16); 1.3.0 stock and patched Mac campaign runs',
     'why': "Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.",
 }]
 

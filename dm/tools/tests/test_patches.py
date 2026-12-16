@@ -3812,6 +3812,124 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_peace_walker_60_fps_locator(self):
+        import struct
+        import engine_patches
+        from nso_match import MatchError
+        locate = engine_patches._locate_peace_walker_60_fps
+
+        helper_fn, setter_fn, sel_fn = 0x200, 0x300, 0x500
+
+        def b19(op, pc, tgt):
+            return op | ((((tgt - pc) // 4) & 0x7ffff) << 5)
+
+        def tb14(op, pc, tgt, reg):
+            return op | ((((tgt - pc) // 4) & 0x3fff) << 5) | reg
+
+        def mov_w(rd, rm):
+            return 0x2a0003e0 | (rm << 16) | rd
+
+        def build(
+            *,
+            out_reg=19,
+            src_reg=8,
+            mask_reg=23,
+            ptr_reg=23,
+            add_reg=8,
+            pad_words=0,
+            use_tbnz=False,
+            bad_bound=False,
+            drop_old_load=False,
+            single_call=False,
+            clobber_flags=False,
+            drop_src_load=False,
+            branch_to_csinc=False,
+            wrong_call_reg=False,
+            dup_csinc=False,
+        ):
+            # VBlank mode setter: cmp w0, #3; ldr w22, [xP]; b.hi skip; add wR, w0, #1; str wR, [xP]; skip: bl helper; ret
+            s_words = [
+                0x7100101f if bad_bound else 0x71000c1f,              # cmp w0, #4 / #3
+                0xd503201f if drop_old_load else (0xb9400000 | (ptr_reg << 5) | 22),  # ldr w22, [xP]
+                b19(0x54000008, setter_fn + 8, setter_fn + 20),       # b.hi skip
+                0x11000400 | add_reg,                                 # add wR, w0, #1
+                0xb9000000 | (ptr_reg << 5) | add_reg,                # str wR, [xP]
+                _branch_enc(0x94000000, setter_fn + 20, helper_fn),   # bl helper
+                0xd65f03c0,
+            ]
+            # Pad to at least 0x40 bytes (real setter is 0x90).
+            s_words += [0xd503201f] * (16 - len(s_words))
+
+            # Timing selector: optional pad + tst wMask, #1 + ldr wSrc, [x9] + csinc wOut, wSrc, wzr, ne + tbz/tbnz + calls.
+            words = [0xd503201f] * pad_words
+            if branch_to_csinc:
+                # Branch straight to the csinc word (3 instructions ahead after tst+ldr).
+                words.append(_branch_enc(0x14000000, sel_fn + len(words) * 4, sel_fn + (len(words) + 3) * 4))
+            words.append(0x7200001f | (mask_reg << 5))                # tst wMask, #1
+            if clobber_flags:
+                words.append(0x7100041f | (mask_reg << 5))            # cmp wMask, #1 clobbers NZCV
+            words.append(0xd503201f if drop_src_load else (0xb9400120 | src_reg))  # ldr wSrc, [x9]
+            csinc_idx = len(words)
+            csinc_word = 0x1a9f1400 | (src_reg << 5) | out_reg
+            words.append(csinc_word)
+            tb_op = 0x37000000 if use_tbnz else 0x36000000
+            words.append(tb14(tb_op, sel_fn + len(words) * 4, sel_fn + (len(words) + 4) * 4, 20))
+            words.extend([0xd503201f, 0xd503201f, 0xd503201f])
+            if dup_csinc:
+                words.append(0x7200001f | (mask_reg << 5))
+                words.append(0xb9400120 | src_reg)
+                words.append(csinc_word)
+                words.append(tb14(tb_op, sel_fn + len(words) * 4, sel_fn + (len(words) + 2) * 4, 20))
+                words.append(0xd503201f)
+            arg_reg = (out_reg ^ 1) if wrong_call_reg else out_reg
+            words.append(mov_w(0, arg_reg))
+            words.append(_branch_enc(0x94000000, sel_fn + len(words) * 4, setter_fn))
+            if not single_call:
+                words.append(mov_w(0, out_reg))
+                words.append(_branch_enc(0x94000000, sel_fn + len(words) * 4, setter_fn))
+            words.append(0xd65f03c0)
+
+            cw = [
+                (helper_fn, [0xd65f03c0]),
+                (setter_fn, s_words),
+                (sel_fn, words),
+            ]
+            funcs = {
+                helper_fn: helper_fn + 4,
+                setter_fn: setter_fn + len(s_words) * 4,
+                sel_fn: sel_fn + len(words) * 4,
+            }
+            return _synth_module(funcs=funcs, code_writes=cw), csinc_idx * 4, csinc_word
+
+        # Positive 1: baseline registers (w19, w8) produce exact csinc -> csel bytes.
+        mod1, delta1, _ = build()
+        start1, cuts1 = locate(mod1)
+        self.assertEqual(start1, sel_fn)
+        self.assertEqual(cuts1, [(delta1, '13159f1a', '13119f1a', 'select one VBlank for ordinary game frames')])
+
+        # Positive 2: reallocated registers, shifted offset, tbnz instead of tbz.
+        mod2, delta2, w2 = build(out_reg=22, src_reg=10, mask_reg=24, ptr_reg=25, add_reg=11, pad_words=7, use_tbnz=True)
+        start2, cuts2 = locate(mod2)
+        self.assertEqual(start2, sel_fn)
+        self.assertEqual(cuts2, [(delta2, struct.pack('<I', w2).hex(), struct.pack('<I', w2 & ~0x400).hex(),
+                                  'select one VBlank for ordinary game frames')])
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('bad_bound', build(bad_bound=True)[0]),
+            ('drop_old_load', build(drop_old_load=True)[0]),
+            ('single_call', build(single_call=True)[0]),
+            ('clobber_flags', build(clobber_flags=True)[0]),
+            ('drop_src_load', build(drop_src_load=True)[0]),
+            ('branch_to_csinc', build(branch_to_csinc=True)[0]),
+            ('wrong_call_reg', build(wrong_call_reg=True)[0]),
+            ('dup_csinc', build(dup_csinc=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

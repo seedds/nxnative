@@ -1311,11 +1311,17 @@ static void quit_reply(void) {
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
     CFRunLoopWakeUp(rl);
 }
+// The final UnlockExit after message 4 ends the guest. Only AppKit's main thread can finish the pending quit.
+// Returning to the game here lets it start a second teardown while AppKit is still closing the window.
+static _Noreturn void quit_after_unlock(void) {
+    quit_reply();
+    for (;;) pause();   // the main thread owns termination, including when the timeout already queued the reply
+}
 @interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
 @implementation DmAppDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
     (void)a;
-    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_reply)) return NSTerminateNow;
+    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_after_unlock)) return NSTerminateNow;
     if (!atomic_exchange(&g_quit_waiting, 1)) {
         if (g_sync_hold) g_sync_hold();   // release focus-pause / minimize hold so the guest can handle message 4
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC),

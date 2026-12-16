@@ -2570,6 +2570,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Open:** live Mac gameplay re-verification on Tears of the Kingdom 1.4.3 (confirming reaction to `NFP_RES_WRONG_STATE` on remount and 0.5 s tap lift) and Breath of the Wild 1.9.0 (confirming the 0.5 s hold window).
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md#found-on-this-game) 1.4.3 and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game) 1.9.0 ([PR #3744](https://github.com/seedds/nxnative/pull/3744), reworked into the timed-tap design).
 
+### Final unlock during a Mac quit
+
+- **Symptom:** the game crashes during shutdown after logging `the game left the exit request handling section`. The process can still exit with status zero.
+- **Cause:** after message 4, the outermost `LeaveExitRequestHandlingSection` gives the system permission to terminate the process. Scheduling the AppKit reply and returning to guest code let the game continue teardown while the main thread was still terminating.
+- **Fix:** the Mac completion `quit_after_unlock` hands termination to AppKit and never returns to the guest. It runs only for the final unlock of a pending quit, outside the exit mutex. The timeout still schedules the same once-only reply from its worker and returns.
+- **Check:** a nested-lock AppKit test wrote and synced a file after the inner unlock. The original callback let the guest execute past the outer unlock. The new callback preserved the file and let AppKit finish without returning to the guest. Fast Fusion also handled message 4 and quit cleanly.
+- **Found on:** [EA SPORTS FC 26 on Switch 2](../../dm/games/0400C460219B2000/README.md#mac-testing).
+
 ### Exit request handling section (`MSG_EXIT` / `LockExit`)
 
 - **Symptom:** saves made in-game are lost when quitting the Mac app (`⌘Q`, holding Home → Quit, or closing the window), and the next launch shows an older save even though periodic in-game saves succeed.

@@ -10,6 +10,8 @@ The renderer uses all six [NVN2 graphics and compute debug annotations](../../..
 
 The [Frostbite simulation rate](../../../docs/reference/frame-rate.md#frostbites-simulation-rate-found-by-name) uses an indirect type-info load in this build.
 
+The [final unlock during a Mac quit](../../../docs/reference/services.md#final-unlock-during-a-mac-quit) ends guest execution on the releasing thread.
+
 ## Memory and graphics
 
 The Mac uses [`mem_39bit on`](../../../docs/reference/memory.md#the-macs-alias-region-is-the-switchs-64-gb). Frostbite looks up the allocator for the frame array at `main+0xcff7888` using address bits 16–38 (`main+0xbc10dc` through `main+0xbc1118`). In the failing layout, the field at `0x120807888` shared its lookup with `0x8120807888` in the title arena. The array was already there at frame zero. Advancing to the menu unmapped it and `main+0x89132ac` faulted reading the array count at `0x812c693474`. Six short replays at the original guest base reproduced the fault across 30 and 60 FPS. A 32-minute replay at another base passed.
@@ -34,6 +36,8 @@ The registered profile built all 15,449 Mac shader libraries. At the original ra
 
 The player reached 0:57 in the original 30 FPS match without shader misses. The player reported possible darkening. The original captures show the pause overlay. Active play was captured at 60 FPS and the Mac present tests preserved all 64 sRGB sample pixels. Brightness remains open pending a comparison with the same stadium, lighting, camera and display mode on Switch 2. A full match and iOS remain unverified.
 
-The original 30 FPS session faulted at `main+0x1ba4f88` during quit. This remains open.
+Before the quit fix, returning to FC 26 after the final exit unlock let its front-end thread destroy an object during unregistration and then call through the freed object's cleared vtable at `main+0x1ba4f88`. A normal AppKit quit reproduced this at both rates even with the 39-bit layout. SIGTERM bypasses that path. Check the log for a fault even if the process exits with status zero.
+
+Both crashes are resolved in the Mac tests on 2026-12-16. The rebuilt host reached the main menu and completed an AppKit quit at the default 60 FPS (16 GiB alias), at 30 FPS (11 GiB alias) and at 60 FPS with the profile minimum (11 GiB alias and 256 MiB stack). All three runs logged the final unlock and finished writing the pipeline archive without a fault.
 
 Build with `scripts/build_ipa_from_nsp.py "<game folder>" --platform mac` and run the printed command with `DM_METAL_HUD=1`. On the default keyboard map, J confirms, K goes back and the arrow keys navigate. Use offline Kick Off for a match test.

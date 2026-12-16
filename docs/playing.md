@@ -18,6 +18,12 @@ A connected game controller hides the touch controls. The gear follows the [Menu
 
 In portrait (an iPad, an iPhone Duo's inner screen) the picture sits above the controls; so it does on a Duo half folded, the picture on the upper half. An iPad game also runs in a window of any size (Stage Manager).
 
+## Button prompts
+
+Connect a controller before starting the game. In **Controls → Button prompts**, **Automatic** uses the first extended gamepad that Apple lists. On a Mac where Apple has yet to list a pad, Automatic also checks for an unambiguous family of connected physical gamepads. Unrecognized pads keep the original icons. Choose **PlayStation 4**, **PlayStation 5**, **Xbox** or **Original** to override it. Restart the game after changing controllers. This setting only changes hints. The actual inputs still follow **Buttons by letter** and your bindings.
+
+New builds include alternative face and shoulder buttons for games that use the system extension font. Games that draw their own icons need a [prompt pack](../dm/games/0400486024DEC000/README.md#button-prompts). Old builds can use a single pack's `romfs` folder as a normal mod.
+
 ## Rumble
 
 Game vibration uses the iPhone's haptic engine or a compatible connected controller. Controllers with separate left/right haptic outputs keep those effects separate. The settings screen's **Game rumble** and **Rumble strength** control it independently of **Touch feedback**. Phone rumble approximates the Switch's effects; physical feel and controller compatibility still need device testing.

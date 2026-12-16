@@ -32,6 +32,14 @@ def rows_with_languages(listed):   # the settings rows, by variable, of a game w
 
 
 class LauncherSettingsTests(unittest.TestCase):
+    def test_button_prompts_are_independent_of_face_button_input(self):
+        for platform in ('mac', 'ios'):
+            rows = build(WONDER, 'nvn', platform)
+            prompts = rows['DM_BUTTON_PROMPTS']
+            self.assertEqual(prompts['default'], 'auto')
+            self.assertEqual([v for v, _ in prompts['options']], ['auto', 'original', 'ps4', 'ps5', 'xbox'])
+            self.assertEqual(rows['DM_PAD_LETTERS']['default'], '0')
+
     def test_game_language_row_offers_the_games_own_or_every_language_when_unknown(self):
         self.assertNotIn('DM_LANG', rows_with_languages(['ja']))   # one language: nothing to pick
         s = rows_with_languages(['en-US', 'ja'])['DM_LANG']

@@ -67,13 +67,35 @@ def cross(cx, cy, half, arm):   # D-pad outline (one closed ring)
     return [(cx - a, cy + h, 1), (cx + a, cy + h, 1), (cx + a, cy + a, 1), (cx + h, cy + a, 1), (cx + h, cy - a, 1), (cx + a, cy - a, 1),
             (cx + a, cy - h, 1), (cx - a, cy - h, 1), (cx - a, cy - a, 1), (cx - h, cy - a, 1), (cx - h, cy + a, 1), (cx - a, cy + a, 1)]
 
-def build(out, letter_font):
+def ps_symbol(pen, cx, pos):
+    # Right, bottom, top, left. A hole for the stroke and a solid centre.
+    if pos == 1:
+        contour(pen, rot(cross(cx, CY, 293, 100), cx, CY, 45), hole=True)
+        return
+    for outer in (True, False):
+        r = 275 if outer else 183
+        if pos == 0:
+            shape = circle(cx, CY, r)
+        elif pos == 2:
+            h = 320 if outer else 158
+            shape = [(cx + dx * h, CY + dy * h - 50, 1) for dx, dy in [(0, 1), (0.9, -0.5), (-0.9, -0.5)]]
+        else:
+            r -= 42
+            shape = rect(cx - r, CY - r, cx + r, CY + r)
+        contour(pen, shape, hole=outer)
+
+
+def build(out, letter_font, face='switch', letters=False):
     L = Letters(letter_font); glyphs = {}; adv = {}; cmap = {}
     def glyph(name, codes, width, draw):
         pen = TTGlyphPen(None); draw(pen, width / 2); glyphs[name] = pen.glyph(); adv[name] = width
         for c in codes: cmap[c] = name
-    def round_btn(t):
-        def d(pen, cx): contour(pen, circle(cx, CY, R)); L.knock(pen, t, cx, CY, 470)
+    def round_btn(i):
+        def d(pen, cx):
+            contour(pen, circle(cx, CY, R))
+            pos = i ^ int(letters)
+            if face == 'ps': ps_symbol(pen, cx, pos)
+            else: L.knock(pen, ('BAYX' if face == 'xbox' else 'ABXY')[pos], cx, CY, 470)
         return d
     def plate(t, w, h=620, th=400):
         def d(pen, cx): contour(pen, rrect(cx - w / 2, CY - h / 2, cx + w / 2, CY + h / 2, 220)); L.knock(pen, t, cx, CY, th)
@@ -104,9 +126,10 @@ def build(out, letter_font):
         return d
 
     pen = TTGlyphPen(None); glyphs['.notdef'] = pen.glyph(); adv['.notdef'] = 500
-    for i, t in enumerate(['A', 'B', 'X', 'Y']): glyph('btn' + t, [0xE0A0 + i, 0xE0E0 + i], 1000, round_btn(t))
+    for i, t in enumerate(['A', 'B', 'X', 'Y']): glyph('btn' + t, [0xE0A0 + i, 0xE0E0 + i], 1000, round_btn(i))
+    shoulders = {'ps': ['L1', 'R1', 'L2', 'R2'], 'xbox': ['LB', 'RB', 'LT', 'RT']}.get(face, [])
     for i, (t, w) in enumerate([('L', 900), ('R', 900), ('ZL', 1200), ('ZR', 1200), ('SL', 1200), ('SR', 1200)]):
-        glyph('btn' + t, [0xE0A4 + i, 0xE0E4 + i], w + 100, plate(t, w))
+        glyph('btn' + t, [0xE0A4 + i, 0xE0E4 + i], w + 100, plate(shoulders[i], w, th=320) if i < len(shoulders) else plate(t, w))
     glyph('btnPlus', [0xE0B5, 0xE0EF], 1000, sign(False)); glyph('btnMinus', [0xE0B6, 0xE0F0], 1000, sign(True))
     glyph('dpad', [0xE0EA], 1000, dpad(None))
     for c, dr in [(0xE0AB, 'right'), (0xE0AC, 'down'), (0xE0AD, 'up'), (0xE0AE, 'left')]: glyph('dpad_' + dr, [c, c + 0x40], 1000, dpad(dr))

@@ -41,6 +41,21 @@ The dungeon-minimap, full-screen capture, quick-item, loading-icon and Options-b
 
 One [NUP container](../../../docs/development.md#the-packing-script-in-detail) of 25.6 GB: `scripts/pack_nup.py` unpacks it to `extract/v131072/`. The RomFS keeps most files as zstd with dictionaries from `Pack/ZsDic.pack.zs`. The movies are AV1.
 
+## Button prompts
+
+**Current, Mac 1.1.1.** Build the optional packs after packing the game. Use the same Python environment as the packer. Substitute the path to your build folder.
+
+```sh
+python3 -m pip install fonttools pillow numpy zstandard texture2ddecoder astc-encoder-py==0.1.12
+python3 scripts/build_button_prompts.py /path/to/0400486024DEC000_build --fetch --link-mac
+```
+
+`--fetch` downloads the standalone [Longshot Oberon generator](https://github.com/rimidalv333/longshot-oberon/tree/bd5c93982f2799055c5f5937959c1c7ae4e10618/nx2) (GPL-3.0) and Kenney Input Prompts (CC0). The builder checks [SHA-256 hashes](longshot.sha256) before running it in a separate process in the game work folder. The temporary configuration uses Share/Create for the secondary menu button on Apple. No game files are uploaded. Keep generated packs with your own game.
+
+`--link-mac` links the build's `prompts` folder into the game's Application Support directory without replacing an existing folder. Alternatively set `DM_PROMPT_DIR` to that absolute path. On iOS copy `prompts` to the app's Documents folder. Use `--face ps4` (or `ps5`, `xbox`) for a smaller pack. Both positional and letter orders are generated. For a custom one-to-one map, pass the same `--pad-map 'A=B,B=A'` as your `DM_PAD_MAP`. With multiple packages select `--version v131072` for 1.1.1. See [Button prompts](../../../docs/playing.md#button-prompts).
+
+[The builder](prompts.py) binds External's button characters, updates the resource size table, patches Common's BNTX note icons, Talk ring letters, controller picture and lines, and adjusts the BLARC ring and note spacing. Mac gameplay with scripted input and PS4 prompts verified the load screen, HUD, ocarina, score and controller diagram. Switching to Buttons by letter changed the load and ocarina prompts and score. PS5 and Xbox prompts were checked on the load screen. On a Mac with a Bluetooth DualShock 4 (054c:09cc) the first controller notification arrived 52 ms after an empty initial list, after the original launcher had already selected Switch prompts. [Startup detection](../../../docs/reference/services.md#button-prompts-follow-the-controller-at-launch) picked the PS4 pack on eight consecutive cold selector launches. A subsequent launch of the Mac app with the DualShock 4 connected received the PS4 positional overlay and mounted it ahead of the base files. Visual confirmation for that session, iOS, 1.1.3 and other custom bindings remain open.
+
 ## Update 1.1.3
 
 The 1.1.3 NUP (26.3 GB) is one base package holding the whole updated game, its header at `v262144`; a NUP's base package is `v0` whatever its header says, so it is registered as `v0 1.1.3` ([`game.tsv`](game.tsv)). It rebuilt `main` only (`b2881798…`): its `subsdk0` and `sdk` are 1.1.1's. The core patches (frame ratio, dynamic resolution, render scale, and movie-frame counter) now use structural locators in [`patches.py`](patches.py) (`locate_ocarina`, `_locate_movie_frame`) so future recompiles keep them without per-build hashes, while the 18-function `screen_shape` sets remain optional verified fingerprint tables inside the same rule so an unmatched update still keeps the core patches. Checked on the 1.1.3 module (PR #4018, 2026-12-12) and locally on 1.0.0 and 1.1.1 (2026-12-14):
@@ -407,6 +422,8 @@ The prewarm built the 551 specialized bases of that scene in 11 s at the start, 
 Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 ms more (GPU per frame 25.09 and 25.24 ms with their corrections, 24.97 and 24.86 ms without, interleaved runs; their compute encoders 0.3 ms faster in the profiled frames). Chain `da29694f3f98` contains the change for every stage; a full shader conversion with it is pending, and so is the target of at least 55 fps at these settings.
 
 ## Found on this game
+
+- [Button prompts follow the controller at launch](../../../docs/reference/services.md#button-prompts-follow-the-controller-at-launch).
 
 - [Fullscreen used a 5K drawable on a 4K display](../../../docs/reference/rendering.md#fullscreen-uses-a-5k-drawable-on-a-4k-display). Resolved on the HP M27P (M4 Pro, 2026-12-15). In two fullscreen runs from copies of the same save, the game submitted 2560×1440 and MetalFX produced 5120×2880 before the change and 3840×2160 after it, including in HDR. Frames 1501–2100 of the cutscene averaged 56.86 and 60.00 fps respectively. One run each on the same locally modified host (mapped-range waits off). The control window was covered after frame 2100, so later frames are excluded. In a separate fullscreen HDR run, the Metal HUD showed 3840×2160 and Direct at frames 300, 900, 1500 and 2100, including gameplay.
 

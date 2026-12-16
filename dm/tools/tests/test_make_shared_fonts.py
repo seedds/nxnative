@@ -100,6 +100,17 @@ class WholeSet(unittest.TestCase):
                 self.assertNotIn('fpgm', f); self.assertNotIn('prep', f)
                 names.add(f['name'].getDebugName(4))
             self.assertEqual(len(names), 6, 'six fonts, six full names (the name the font engine reports)')
+            default = TTFont(os.path.join(d, msf.EXT))
+            for face in ('ps', 'xbox'):
+                by_pos, by_letter = [TTFont(os.path.join(d, f'buttons_{face}_{order}.ttf')) for order in ('0123', '1032')]
+                for font in (by_pos, by_letter):
+                    self.assertEqual(set(cmap(font)), set(cmap(default)))
+                    self.assertEqual([font['hmtx'][g][0] for g in font.getGlyphOrder()],
+                                     [default['hmtx'][g][0] for g in default.getGlyphOrder()])
+                for pos in range(4):
+                    def points(f, i): return list(f['glyf'][cmap(f)[0xe0e0 + i]].coordinates)
+                    self.assertEqual(points(by_pos, pos), points(by_letter, pos ^ 1))
+                    self.assertNotEqual(points(by_pos, pos), points(by_letter, pos))
             std = cmap(TTFont(os.path.join(d, 'standard.ttf')))
             for cp in (0x41, 0xE9, 0x416, 0x3042, 0x30A2, 0x6F22, 0xFF01): self.assertIn(cp, std)
             self.assertNotIn(0xAC00, std)

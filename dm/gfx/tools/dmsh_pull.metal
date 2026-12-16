@@ -36,6 +36,10 @@ static inline uint dm_uf(uint m, uint mb) {
 }
 // p: the element; al: its address is a multiple of 4 (a whole-word read then stays inside the vertex's stride)
 static inline uint4 dm_decode(device const uchar *p, uint fmt, bool al) {
+    if (fmt == 0x3eu) {   // RGB10A2UI has no native Metal vertex format. Preserve the four unsigned register values.
+        uint v = *(device const uint *)p;
+        return uint4(v & 1023u, (v >> 10) & 1023u, (v >> 20) & 1023u, v >> 30);
+    }
     uint t = dm_ftab[fmt], kind = t >> 4, n = (t & 3u) + 1u, sz = (t >> 2) & 3u;
     if (kind == 0u) return uint4(0u);
     uint4 w = uint4(0u);   // 32-bit components, or the packed bytes / halves: w.x = components 0-3 (8-bit) or 0-1 (16-bit), w.y = 2-3 (16-bit)

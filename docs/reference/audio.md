@@ -262,6 +262,13 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Found on:** [Devil May Cry 3 Special Edition 1.0.1](../../dm/games/01007B600D5BC000/README.md), SDK 8.2.0. The movie teardown calls Stop, Flush, then Close.
 - **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state. The Mac build reaches the title menu with the fix.
 
+### AudioOut format queries during open
+
+- **Symptom:** `FATAL AudioOut … was not created by the host` in `h_au_Rate` during headset initialization.
+- **Cause:** The game queries the sample rate and channel count while a different thread opens the output. The host looked up a live output before it had been published. SDK 19.3.11 reads the sample rate, channel count and sample format with single 32-bit loads at offsets 0, 4 and 8 (`sdk+0x1e7be0`, `+0x1e7bf0`, `+0x1e7c00`). None needs a service session.
+- **Fix:** Leave all three getters to the SDK. The host already writes the guest fields in `au_info`.
+- **Found on:** [MLB The Show 26](../../dm/games/0100AA7024094000/README.md) 1.0.20, queries at `main+0x18ce34c` and `+0x18ce358` concurrent with the open at `+0x18cff3c`.
+
 ### AudioOut played samples come from the host output
 
 - **Symptom:** `nn::audio::GetAudioOutPlayedSampleCount` reads a null pointer during an opening movie.
@@ -384,6 +391,13 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Cause:** the call is on the AudioOut the game opens for the movie's AAC sound (`OpenDefaultAudioOut` without an event, `main+0x1c48c0`). The SDK's version calls the audout session's virtual method, and the host never made the session. The game sets the volume every frame while a movie plays.
 - **Fix:** the host keeps the volume per output and scales the PCM16 it plays, saturating; `GetAudioOutVolume` reads it back (`hle_audio.c`).
 - **Found on:** [STEINS;GATE RE:BOOT](../../dm/games/01008BC024FDE000/README.md) (SDK 20.5.17, M2's ADV engine; the one call it needed).
+
+### AudioOut buffer ownership
+
+- **Symptom:** A null read in `nn::audio::ContainsAudioOutBuffer` (`sdk+0x1e7e24` on SDK 19.3.11) on the headset thread.
+- **Cause:** The SDK looks for an audout session and dereferences the missing session pointer. The host opened the output and owns its descriptors.
+- **Fix:** Check descriptor identity from the first unreclaimed entry to the append tail under the producer lock. A release moves the descriptor to the return queue, but the append ring retains its pointer until the game reclaims it. The playback count alone cannot answer this query. `t_audio` covers wraparound, release and reclaim.
+- **Found on:** [MLB The Show 26](../../dm/games/0100AA7024094000/README.md) at `main+0x18d0120`.
 
 ### AudioOut buffer count from the host queue
 

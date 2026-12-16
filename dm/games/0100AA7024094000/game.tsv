@@ -1,0 +1,27 @@
+# MLB The Show 26, Nintendo SDK 19.3.11, NVN.
+title_id	0100AA7024094000
+program_id	0100AA7024094000
+
+name	MLB® The Show™ 26
+ipa	MLBTheShow26.ipa
+app_category	public.app-category.sports-games
+
+# The sparse base needs the update.
+build	v1310720	1.0.20	main=aee20bbc6f47c0d8fe62946826c8f3b4	sdk=df7a3960c74c3a4803f826c587153252
+package	v1310720
+shader_versions	v1310720
+
+modules	main sdk
+romfs_marker	NSW/AUDIO/PXP.SKX
+zip_store	.bik:.bk2:.skx:.xvag:.webp:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+shader_groups	/NSW/=nsw /CROSS/=cross /AND/=and /PS4/=ps4 /FLUX/=flux /FRONTEND/=frontend /PS5/=ps5 /BOOT/=boot
+shader_note	MLB® The Show™ 26 shaders

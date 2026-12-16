@@ -1596,6 +1596,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause / Fix:** Mario uses `RGB10A2SN` (0x69) → `MTLVertexFormatInt1010102Normalized`. Unmapped formats fall back to a 4-component read and print the line once. Signed/unsigned 8- and 16-bit integer-read-as-float formats (`*_UI2F` / `*_I2F`, 0x51–0x68) use [native integer-to-float vertex fetch](#native-integer-to-float-vertex-fetch) when eligible; 32-bit formats and ineligible routes stay pulled or on the CPU fallback (`vconv_i2f`).
 - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) (`RGB10A2SN`); [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) has an `RG8_UI2F` attribute.
 
+### Packed unsigned 10:10:10:2 vertex input
+
+- **Symptom:** `vertex attribute format 0x3e not mapped` during pipeline preparation. The attribute reads zeros.
+- **Cause:** NVN `RGB10A2UI` supplies four unsigned integers from a single word. Metal's normalized 10:10:10:2 vertex format converts them to floating point.
+- **Fix:** Pull the four fields on the GPU and zero-extend each to its own register. For entries without pulling, select the CPU conversion before checking for a native descriptor. `t_pull` checks both paths against known integer words.
+- **Found on:** [MLB The Show 26](../../dm/games/0100AA7024094000/README.md).
+
 ### Native integer-to-float vertex fetch
 
 - **Symptom:** 8- and 16-bit integer-read-as-float vertex attributes (`*_UI2F` / `*_I2F`, 0x51–0x68) routed through software vertex pulling (`pull_pso`) or CPU conversion (`vconv_bind` / `vconv_fill`) even though Metal's fixed-function stage-in supports numeric conversion of 8- and 16-bit integer formats into `float4` with `(0, 0, 0, 1.0)` padding.

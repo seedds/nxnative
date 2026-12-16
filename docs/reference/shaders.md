@@ -3623,6 +3623,20 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `TryArrayBase` finds an index plus a constant base; when the base is past the length, the array starts at the base and the index is the handle's place in the table. `nvn_mtl.m` fills element k from the array's offset + 8k (`NVN_RB_TEXU`, `NVN_RB_SAMPU`). A base inside the array keeps the array at 0, as before.
 - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): `e496014da6497fad` and the character shaders.
 
+### Multiple driver arrays in one argument buffer
+
+- **Symptom:** `unexpected argument buffer layout: encodedLength=9664 maxAid=1207` during pipeline preparation.
+- **Cause:** The reflected layout agrees with Metal. Two pairs of [c2 arrays](#an-array-of-handles-from-the-driver-table-c2) take 1,204 entries, with four more scalar bindings. A 768-entry stack buffer in the host limited the total even though each entry occupies the expected eight bytes.
+- **Fix:** Check Metal's encoded length against the last reflected array element as before. Fill the argument block directly in the submission arena at that length. Keep the allocation's own addresses and buffer across nested allocations that can move to a new arena.
+- **Found on:** [MLB The Show 26](../../dm/games/0100AA7024094000/README.md).
+
+### Unused driver array sampler combinations
+
+- **Symptom:** `[RED] sampler ID 767 not registered` while preparing a crowd draw.
+- **Cause:** A full c2 array extends through the separate sampler table. Combining each candidate with a fixed sampler word also combines two sampler IDs at unrelated positions. At index 175 the host ORed `0x2df00000` with `0x2e900000`, producing ID 767 even though the game never bound that combination.
+- **Fix:** For a combination of two sampler words, resolve a registered ID normally and leave an unregistered candidate on the array's dummy sampler, as for uniform arrays. Direct sampler lookups retain their diagnostics.
+- **Found on:** [MLB The Show 26](../../dm/games/0100AA7024094000/README.md). The Metal test `t_rect_tex` checks the combined case and a valid texture in the second array.
+
 ### An array of handles from the driver table c2
 
 - **Symptom:** `shaders with a binding whose slot was not decoded 588`; shadow cascades read through `array<texture2d_array<float>, 32> fp_t2das_cb2_0`.

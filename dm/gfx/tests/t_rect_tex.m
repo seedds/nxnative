@@ -37,6 +37,8 @@ int main(void) { @autoreleasepool {
         "struct S1 { texture2d<float> t [[id(0)]]; sampler s [[id(1)]]; sampler sw [[id(2)]]; device float *out [[id(3)]]; };\n"
         "struct SA { array<texture2d<float>, 2> t [[id(0)]]; array<sampler, 2> s [[id(2)]]; device float *out [[id(4)]]; };\n"
         "struct SH { constant uint64_t *h [[id(0)]]; };\n"
+        "struct Wide { array<texture2d<float>, 301> t0; array<sampler, 301> s0; array<texture2d<float>, 301> t1; array<sampler, 301> s1; };\n"
+        "kernel void k_wide(constant Wide &a [[buffer(0)]]) { (void)a.s1; }\n"
         // out[0..1]: sample at pixel centre (7.5, 3.5); out[2..3]: sample at normalized (7.5/32, 3.5/16)
         "kernel void k_one(constant S1 &a [[buffer(0)]]) {\n"
         "    float4 u = a.t.sample(a.s, float2(7.5f, 3.5f), level(0.0f));\n"
@@ -220,6 +222,22 @@ int main(void) { @autoreleasepool {
     CHECK(encoded_slot(sh_sampa, 2) == r257_u && encoded_slot(sh_sampa, 3) == exp_2d257,
           "SAMPA array pairs RECTANGLE with unnormalized twin and 2D with normalized");
     enc_c_pso(en, p_arr); enc_c_dispatch(en, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+
+    // Two full c2 pairs exceed the old 768-slot scratch buffer. Each array includes the
+    // sampler table itself, where 257 | 258 produces 259 without a binding for that ID.
+    S.samp[5][1] = (uint64_t)258 << 20;
+    NvShader *wide = make_shader(lib, @"k_wide");
+    wide->rf.nb = 4;
+    for (int i = 0; i < 4; i++) {
+        nvn_rbind *b = &wide->rf.b[i];
+        *b = sh_sampa->rf.b[i % 2];
+        b->aid = 301 * i; b->n = 301; b->off = 0;
+    }
+    CHECK(wide->arg_len == 1204 * 8, "Metal layout holds both c2 pairs");
+    args_dirty(5); encode_args((id<MTLCommandEncoder>)en, wide, 5, 0);
+    CHECK(encoded_slot(wide, 903 + DMSH_C2_SEPTEX / 8) == r257_u, "second c2 sampler array reaches the rectangle twin");
+    CHECK(encoded_slot(wide, 903 + DMSH_C2_SAMP / 8 + 1) == dummy_samp_rid() && !g_red_once[12], "unregistered sampler combination stays empty");
+    S.samp[5][1] = 0;
 
     // 8. SAMPH (htab_gpu UBO handle table)
     os_unfair_lock_lock(&g_rmu);

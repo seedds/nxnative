@@ -2317,6 +2317,13 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPushDebugGroupStatic",
     "nvnCommandBufferPopDebugGroupId",
     "nvnCommandBufferInsertDebugMarkerStatic",
+    // NVN2 separates graphics and compute annotations. Like the shared markers above, these only label work for debugging tools.
+    "nvnCommandBufferPushDebugGroupGraphics",
+    "nvnCommandBufferPopDebugGroupGraphics",
+    "nvnCommandBufferInsertDebugMarkerGraphics",
+    "nvnCommandBufferPushDebugGroupCompute",
+    "nvnCommandBufferPopDebugGroupCompute",
+    "nvnCommandBufferInsertDebugMarkerCompute",
 };
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup

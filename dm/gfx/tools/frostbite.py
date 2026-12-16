@@ -2,11 +2,11 @@
 """Frostbite's game data on the Switch (EA SPORTS FC 27, Frostbite 2025.1.2): the superbundle tables (.toc), the bundle manifests and the compressed data in the cas files, and the
 NVN shaders of its CompiledBytecode resources. Used by shader_split.py (frostbite_jobs, frostbite_shaders) and dm/games/profile_guess.py (is_frostbite).
 
-The RomFS holds Data/ (the base data) and Patch/ (the update's), each with NX/<superbundle>.toc files and NX/superbundlelayout/<install chunk>/cas_NN.cas files, and Data/layout.toc,
+The RomFS holds Data/ (the base data) and Patch/ (the update's), each with <platform>/<superbundle>.toc files and <platform>/superbundlelayout/<install chunk>/cas_NN.cas files, and Data/layout.toc,
 whose installManifest names the install chunks. Every .toc starts with the magic 00 D1 CE 01, a signature and padding; its body is at +0x22c. Data/initfs_NX is encrypted (the game decrypts
 it); nothing here needs it.
-· layout.toc's body is a DbObject (dbobject): installManifest.installChunks lists {name 'superbundlelayout/<name>', the folder under NX/, persistentIndex}, which the cas ids name
-  (installBundle is the same path under NX/, empty for two install chunks with no bundles of their own).
+· layout.toc's body is a DbObject (dbobject): installManifest.installChunks lists {name 'superbundlelayout/<name>', the folder under the platform, persistentIndex}, which the cas ids name
+  (installBundle is the same path under NX/ or Sprout/, empty for two install chunks with no bundles of their own).
 · A superbundle .toc's body (big-endian): u32 offsets and counts, relative to the body: +4 bundle table, +8 bundle count, +0x14 chunk count, +0x18 chunk table. A bundle is
   {u32 name, u32 0x40000000 | data size, u64 data offset}; its data is {u32 0, 0, flag offset, entry count, entry offset, …}, then the entries, then one flag byte per entry: an entry is
   {u32 offset, u32 stored size} in a cas file, preceded by an 8-byte cas id when its flag has bit 7 set (the first one always). A cas id is {u8 0, u8 1 = Patch / 0 = Data,
@@ -19,7 +19,8 @@ it); nothing here needs it.
   stored bytes. Codec 0 is stored as it is, 0x19 Oodle (Leviathan, 8C 0C), which only the game's own decoder reads (shader_split.py oodle). Blocks hold at most 256 KB.
 · A CompiledBytecode resource (shaders/bytecode/<guid>) is a 0x20-byte header (u8 5, u8 stage: 0 vertex, 1 pixel, 5 compute; …) and a VNVN record, fb::NvnCustomShaderData
   (Engine.Render.Core2.PlatformNvn.nro, NvnCustomShaderData::read): 'VNVN', u32 size, u16 version (9), …, a byte from version 3 on, four lists of register mappings {u16 count, 4 bytes
-  each}, one list {u16 count, 8 bytes each}, then {u32 code offset, u32 code length, u32 control offset, u32 control length, u64 GPU code bits}, offsets from the record. The code area and
+  each}, one list {u16 count, 8 bytes each}, then {u32 code offset, u32 code length, u32 control offset, u32 control length, u64 GPU code bits}, offsets from the record.
+  Switch 2's '2NVN' (version 28) uses the same lists and offsets for its NVN2 stages. The code area and
   control section are NVN's own (compiled offline); 10,401 of them in FC 27 1.8d.310c, 7,084 graphics and 3,317 compute."""
 import os, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
@@ -78,7 +79,7 @@ def _read(p):
 
 
 def install_chunks(romfs):
-    """{persistentIndex (u32): the install chunk's folder under NX/, 'superbundlelayout/<name>'} from Data/layout.toc"""
+    """{persistentIndex (u32): the install chunk's folder under the platform, 'superbundlelayout/<name>'} from Data/layout.toc"""
     d = _read(os.path.join(romfs, 'Data', 'layout.toc'))
     (_, lay), _ = dbobject(d, TOC_BODY)
     if not isinstance(lay, dict) or 'installManifest' not in lay: raise ValueError('Data/layout.toc: no installManifest')
@@ -86,12 +87,14 @@ def install_chunks(romfs):
 
 
 def tocs(romfs):
-    """The superbundle tables of Data/ and Patch/ (Patch/ holds the update's bundles and chunks, which name Patch/ cas files)"""
-    out = []
+    """Yield the platform directory and table path together. A Patch table can refer to Data cas files under the same platform."""
     for top in ('Data', 'Patch'):
-        for dp, _, fs in os.walk(os.path.join(romfs, top, 'NX')):
-            out += [os.path.join(dp, f) for f in sorted(fs) if f.endswith('.toc')]
-    return out
+        root = os.path.join(romfs, top)
+        for dp, _, fs in os.walk(root):
+            if dp == root: continue   # layout.toc is a DbObject, not a superbundle
+            platform = os.path.relpath(dp, root).split(os.sep)[0]
+            for f in sorted(fs):
+                if f.endswith('.toc'): yield platform, os.path.join(dp, f)
 
 
 def toc_bundles(d, what='toc'):
@@ -115,11 +118,11 @@ def toc_bundles(d, what='toc'):
     return out
 
 
-def cas_path(romfs, cid, chunks):
+def cas_path(romfs, platform, cid, chunks):
     """The cas file a cas id names"""
     pi, n = struct.unpack_from('>IH', cid, 2)
     if pi not in chunks: raise ValueError(f'cas id {cid.hex()}: no install chunk has persistentIndex {pi:#x}')
-    return os.path.join(romfs, 'Patch' if cid[1] else 'Data', 'NX', *(p for p in chunks[pi].split('/') if p), f'cas_{n:02d}.cas')
+    return os.path.join(romfs, 'Patch' if cid[1] else 'Data', platform, *(p for p in chunks[pi].split('/') if p), f'cas_{n:02d}.cas')
 
 
 def manifest(d, off):
@@ -148,14 +151,14 @@ def resources(romfs, rtype):
             with open(p, 'rb') as f: maps[p] = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         return maps[p]
     try:
-        for t in tocs(romfs):
+        for platform, t in tocs(romfs):
             for ents in toc_bundles(_read(t), t):
                 cid, off, size = ents[0]
-                mlen, ebx, res, ch = manifest(view(cas_path(romfs, cid, chunks)), off)
+                mlen, ebx, res, ch = manifest(view(cas_path(romfs, platform, cid, chunks)), off)
                 if mlen != size: raise ValueError(f'{t}: a bundle manifest of {mlen:#x} bytes, the toc says {size:#x}')
                 if len(ebx) + len(res) + len(ch) != len(ents) - 1: raise ValueError(f'{t}: a bundle of {len(ebx) + len(res) + len(ch)} items with {len(ents) - 1} entries')
                 for (nm, sz, ty), (c, o, s) in zip(res, ents[1 + len(ebx):]):
-                    if ty == rtype: out[(cas_path(romfs, c, chunks), o, s)] = (sz, nm)
+                    if ty == rtype: out[(cas_path(romfs, platform, c, chunks), o, s)] = (sz, nm)
     finally:
         for m in maps.values(): m.close()
     return out
@@ -179,11 +182,12 @@ def read(d, off, stored, size, decode):
 
 
 def nvn_shader(b):
-    """A CompiledBytecode resource → (code area, control section), or None when it holds no VNVN record"""
-    if len(b) < 0x24 or b[0x20:0x24] != b'VNVN': return None
-    r = 0x20; v = struct.unpack_from('<H', b, r + 8)[0]; p = r + (0x11 if v >= 3 else 0x10)
+    """A CompiledBytecode resource → (code area, control section), or None for other record formats"""
+    r = 0x20; magic = b[r:r + 4]
+    if magic not in (b'VNVN', b'2NVN'): return None
+    v = struct.unpack_from('<H', b, r + 8)[0]; p = r + (0x11 if v >= 3 else 0x10)
     for _ in range(4): p += 2 + 4 * struct.unpack_from('<H', b, p)[0]
     p += 2 + 8 * struct.unpack_from('<H', b, p)[0]
     co, cl, ko, kl = struct.unpack_from('<4I', b, p)
-    if r + co + cl > len(b) or r + ko + kl > len(b): raise ValueError(f'VNVN record: code {co:#x}+{cl:#x} or control {ko:#x}+{kl:#x} outside its {len(b) - r:#x} bytes')
+    if r + co + cl > len(b) or r + ko + kl > len(b): raise ValueError(f'{magic.decode()} record: code {co:#x}+{cl:#x} or control {ko:#x}+{kl:#x} outside its {len(b) - r:#x} bytes')
     return b[r + co:r + co + cl], b[r + ko:r + ko + kl]

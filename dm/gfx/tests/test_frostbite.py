@@ -40,8 +40,8 @@ def block(data, codec=0, stored=None):   # an item block: stored bytes as they a
     return struct.pack('>IBBH', len(data), codec, 0x70 | len(s) >> 16, len(s) & 0xffff) + s
 
 
-def vnvn(code, ctl):   # a CompiledBytecode resource: a 0x20-byte header, then the VNVN record (version 9, one register mapping in the first list)
-    head = b'VNVN' + struct.pack('<IHHI', 0, 9, 0, 0) + b'\0' + struct.pack('<H', 1) + bytes(4) + struct.pack('<HHHH', 0, 0, 0, 0)
+def vnvn(code, ctl, magic=b'VNVN', version=9):   # one register mapping in the first list
+    head = magic + struct.pack('<IHHI', 0, version, 0, 0) + b'\0' + struct.pack('<H', 1) + bytes(4) + struct.pack('<HHHH', 0, 0, 0, 0)
     co = len(head) + 24; ko = co + len(code)
     rec = head + struct.pack('<4IQ', co, len(code), ko, len(ctl), 0) + code + ctl
     return bytes([5, 0, 8, 0]) + bytes(0x1c) + rec
@@ -94,12 +94,29 @@ class FrostbiteTests(unittest.TestCase):
         self.assertEqual(Path(cas).parts[-2:], ('installpackage_00', 'cas_01.cas'))
         self.assertEqual((off, stored), (len(self.man), len(self.items[0])))
 
+    def test_patch_table_references_base_cas_on_same_platform(self):
+        root = Path(self.root)
+        (root / 'Data/NX').rename(root / 'Data/Sprout')
+        (root / 'Patch/Sprout').mkdir(parents=True)
+        (root / 'Data/Sprout/test.toc').rename(root / 'Patch/Sprout/test.toc')
+        (cas, _, _), = fb.resources(self.root, fb.COMPILED_BYTECODE)
+        self.assertEqual(Path(cas), root / 'Data/Sprout/superbundlelayout/installpackage_00/cas_01.cas')
+
     def test_read_and_nvn_shader(self):
         (cas, off, stored), (size, _) = next(iter(fb.resources(self.root, fb.COMPILED_BYTECODE).items()))
         d = Path(cas).read_bytes()
         b = fb.read(d, off, stored, size, None)
         self.assertEqual(b, self.shader)
         self.assertEqual(fb.nvn_shader(b), (self.code, self.ctl))
+
+    def test_nvn2_record(self):
+        code = bytes(0x200)
+        ctl = bytearray(0xe0)
+        struct.pack_into('<II', ctl, 0, 0x98761234, 0xc9)
+        struct.pack_into('<I', ctl, 0x44, len(code))
+        shader = vnvn(code, ctl, b'2NVN', 28)
+        self.assertEqual(fb.nvn_shader(shader), (code, ctl))
+        with self.assertRaisesRegex(ValueError, '2NVN record'): fb.nvn_shader(shader[:-1])
 
     def test_decoded_blocks(self):   # codec 0x19 goes to the decoder with the block's raw size
         data = b'0123456789' * 10
@@ -118,7 +135,7 @@ class FrostbiteTests(unittest.TestCase):
         win_os = _WinOS()
         cid = bytes([0, 0]) + struct.pack('>IH', CHUNK, 1)
         with patch.object(fb, 'os', win_os):
-            cas = fb.cas_path('C:\\RomFS\\', cid, {CHUNK: 'superbundlelayout/installpackage_00'})
+            cas = fb.cas_path('C:\\RomFS\\', 'NX', cid, {CHUNK: 'superbundlelayout/installpackage_00'})
         self.assertEqual(cas, r'C:\RomFS\Data\NX\superbundlelayout\installpackage_00\cas_01.cas')
 
         with patch.dict(os.environ, {'DM_GAME': '0100C49025D3E000'}):

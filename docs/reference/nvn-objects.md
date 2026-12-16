@@ -61,6 +61,13 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Fix:** Accept the device label like the queue and window labels. NVN debugging tools consume these names, and they have no effect on rendering.
 - **Found on:** [HITMAN World of Assassination](../../dm/games/04006CC0223D2000/README.md).
 
+### NVN2 graphics and compute debug annotations
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnCommandBufferInsertDebugMarkerGraphics` and similar reports for compute markers and debug groups.
+- **Cause:** NVN2 separates graphics and compute annotations. The host recognized only the shared commands.
+- **Fix:** Register both sets of push, pop and marker commands alongside the existing debug annotations in `hle_nvn.c`. They have no effect on rendering or dispatch.
+- **Found on:** [EA SPORTS FC 26 on Switch 2](../../dm/games/0400C460219B2000/README.md).
+
 ### Native NVN defaults
 
 - **Symptom:** a default sampler selects mipmaps unexpectedly; builder reset loses the assigned device or reports different initial state from native NVN.

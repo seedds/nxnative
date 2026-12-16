@@ -421,6 +421,14 @@ To enroll a cut for any game's own module:
 
 ## Exclusive windows
 
+### Split exclusive windows across an unconditional branch
+
+- **Symptom:** `AssertionError: branch into window 4e8f54` while rewriting Plants vs. Zombies: Battle for Neighborville `main` (v1.0.2 / v1.0.4).
+- **Cause:** the compiler laid out a 128-bit compare-and-exchange (`ldxp x18, x17, [x12]; cmp; b.ne; cmp; b.ne; b <tail>`) with an unrelated loop-exit block (ending in `ret` and targeted by branches in the function) placed physically between `b <tail>` and `<tail>: add; stxp; cbnz`. `find_windows` scanned linearly from `ldxp` to `stxp` (`< 16` instructions), swallowing the unrelated block into the window.
+- **Fix:** `split_window` in `patch_nso.py` follows an unconditional `b` before the store to a non-adjacent tail with no fall-through (preceded by `b`, `ret`, `br`, `udf`, `brk`, or `hlt`) that reaches the store-exclusive within 16 instructions total. Both parts are emitted under one `x18` stand-in prologue through `site_retry_window` (relocating `b` inside the copy with no fall-through stub after it), while leaving the intervening block untouched. Direct branches (within the function, across functions, or from jump tables) into the head's interior or any instruction of the tail are rejected, and `changed.tsv`, `sites.tsv`, and gate/cut conflict checks cover only the two copied parts.
+- **Found on:** Plants vs. Zombies: Battle for Neighborville (`0100C56010FD8000`, v1.0.2 issue #3532 and v1.0.4 `5ad255d6…`), 2 sites (`main+0x4e9064` and `main+0x4e91dc`). Its `main` rewrites with the fix; gameplay remains unverified.
+- **Check:** `dm/tools/tests/test_exclusive_windows.py` covers forward and backward split windows, branches into the intervening block, rejection of same- and cross-function entries and fall-through into the tail, and non-`x18` split windows around an `x18` gap.
+
 ### Branches within an exclusive window
 
 - **Symptom:** `AssertionError: retry block overlaps a window 34b790` while rewriting Trails in the Sky 2nd Chapter 1.0.4 `main`.

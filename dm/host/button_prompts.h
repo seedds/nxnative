@@ -72,7 +72,7 @@ static inline NSString *prompt_mapping(const char *spec, int letters) {
     char key[IM_BUTTONS + 1] = {0};
     unsigned seen = 0;
     for (int i = 0; i < IM_BUTTONS; ++i) {
-        int b = m.to[letters && i < 4 ? i ^ 1 : i];
+        int8_t b = m.to[letters && i < 4 ? i ^ 1 : i];
         if (b < 0 || (seen & (1u << b))) return nil;
         seen |= 1u << b;
         key[i] = "0123456789abcdef"[b];

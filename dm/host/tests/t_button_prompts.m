@@ -39,15 +39,18 @@ int main(void) {
         assert(!getenv("DM_SHARED_FONT_EXT"));
         button_prompts_start("build", "ps4", root.fileSystemRepresentation);
         assert(!getenv("DM_ROMFS_OVERLAY"));   // incomplete transfer
-        assert(!strcmp(getenv("DM_SHARED_FONT_EXT"), font.fileSystemRepresentation));
+        const char *selected = getenv("DM_SHARED_FONT_EXT");
+        assert(selected && !strcmp(selected, font.fileSystemRepresentation));
         assert([fm createFileAtPath:[rom stringByAppendingPathComponent:@"icons"] contents:[@"1234" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil]);
         button_prompts_start("other", "ps4", root.fileSystemRepresentation);
         assert(!getenv("DM_ROMFS_OVERLAY"));
         setenv("DM_ROMFS_OVERLAY", root.fileSystemRepresentation, 1);
         setenv("DM_SHARED_FONT_EXT", "explicit.ttf", 1);
         button_prompts_start("build", "ps4", root.fileSystemRepresentation);
-        assert(!strcmp(getenv("DM_SHARED_FONT_EXT"), "explicit.ttf"));
-        assert(([@(getenv("DM_ROMFS_OVERLAY")) isEqual:[NSString stringWithFormat:@"%@:%@", root, rom]]));
+        selected = getenv("DM_SHARED_FONT_EXT");
+        assert(selected && !strcmp(selected, "explicit.ttf"));
+        const char *overlay = getenv("DM_ROMFS_OVERLAY");
+        assert((overlay && [@(overlay) isEqual:[NSString stringWithFormat:@"%@:%@", root, rom]]));
         assert([fm createFileAtPath:[root stringByAppendingPathComponent:@"icons"] contents:nil attributes:nil]);
         assert(!prompt_complete(base, root));
         assert([fm removeItemAtPath:root error:nil]);

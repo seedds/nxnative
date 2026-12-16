@@ -190,6 +190,15 @@ static void launcher_done(void) { [g_root startGame]; }
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
     const char *dev = front_ios_device_check();
     if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
+    // Match the landscape app window, including a window smaller than the display.
+    const char *wide = getenv("DM_WIDE_ASPECT");
+    if (wide && !strcmp(wide, "auto")) {
+        CGSize sz = self.view.window ? self.view.window.bounds.size : self.view.bounds.size;
+        double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
+        char value[24] = "0";
+        if (r > 16.0 / 9.0 && r <= 2.5) snprintf(value, sizeof value, "%.6f", r);
+        setenv("DM_WIDE_ASPECT", value, 1);
+    }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
     self.customPicture = custom && atoi(custom) != 0;

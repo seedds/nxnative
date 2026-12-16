@@ -35,6 +35,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 IoVariable.PointSize => (BuiltIn.PointSize, AggregateType.FP32),
                 IoVariable.Position => (BuiltIn.Position, AggregateType.Vector4 | AggregateType.FP32),
                 IoVariable.PrimitiveId => (BuiltIn.PrimitiveId, AggregateType.S32),
+                IoVariable.SampleMaskIn => (BuiltIn.SampleMask, AggregateType.Array | AggregateType.S32),
                 IoVariable.SampleId => (BuiltIn.SampleId, AggregateType.S32),
                 IoVariable.SubgroupEqMask => (BuiltIn.SubgroupEqMask, AggregateType.Vector4 | AggregateType.U32),
                 IoVariable.SubgroupGeMask => (BuiltIn.SubgroupGeMask, AggregateType.Vector4 | AggregateType.U32),

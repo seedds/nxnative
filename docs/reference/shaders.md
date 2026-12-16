@@ -3267,6 +3267,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the translation reads the word from Metal's `[[base_instance]]`, which holds every draw's base instance, direct, indirect or masked (`dmsh_entry.py` `vs_base_instance`: in vertex functions `c0[100].y` becomes the base instance's bits, and `main0` gets the parameter when it lacks it). `encode_args` still writes the word for the other stages.
 - **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md): every board. Its culling (`2b5485a2a731a231`, 62 points with rasterization off) writes 80-byte transforms per visible instance into a 30 KB buffer and counts them, `276504dc5c987ecf` writes nine indirect records from the count, and the instanced draws (`5a805bbb08421b86` in the depth pre-pass, `4b05556737e9535f` and `eaa3a44ba28f0744` in the colour pass) draws them, both reading record = instance + `c0[0x644]`. 5,249 of its vertex shaders read the word.
 
+### Maxwell pixel coverage mask
+
+- **Symptom:** opaque surfaces and the title logo appear black or missing while foliage and sky remain visible. Translation reports `Shader instruction Pixld (Covmask) is not implemented.`
+- **Cause:** GLSLC reads `PIXLD.COVMASK` and discards a fragment when bit zero is clear. The translator left the destination unwritten. The generated Metal tested `0 & 1` and discarded every fragment.
+- **Fix:** for the fragment input with RZ, zero offset and no predicate output, read word zero of SPIR-V's input `SampleMask` array. SPIRV-Cross emits Metal's `[[sample_mask]]`. This preserves the rasterizer's per-sample coverage bits.
+- **Found on:** [Plants vs. Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md). A Mac comparison restored the house, logo and characters on the title screen.
+
 ### Pixel `c0 + 0x620`: the sample index and GLSLC's sample position table
 
 - **Symptom:** `[RED] shader … reflection conversion failed: reads driver-bank locations at run time that the replay layer cannot fill: c0 dynamic index c0+0x630` (or `c0 dynamic index` alone), and that shader's draws are missing (`[RED] shader … (pixel) failed to load`); the build notes `Shader instruction Pixld is not implemented` for pixel shaders; `[RED] NVN unimplemented function called: nvnProgramSetSampleShading`.

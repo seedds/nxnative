@@ -3263,7 +3263,8 @@ static inline void m4_end(id e) {
 // fragment stage, which costs no allocator memory (see m4_end). Only vertex-stage reads of the previous pass's results without a primitive barrier change order, which NVN does not order either.
 // DM_NVN_BARRIER=full waits for all earlier GPU work; ab... alternates game and full with the DM_AB phases (measurement)
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
-static int barrier_game(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_BARRIER"); v = e && !strncmp(e, "ab", 2) ? sw_mode("DM_NVN_BARRIER", 0) : e ? !strcmp(e, "game") : 1; if (e || v != 1) MLOG("DM_NVN_BARRIER=%s: %s", e ? e : "full", v ? "draw passes are ordered by the game's own barriers (fragment work still has barriers between passes; vertex work may overlap the previous pass's fragments)" : "every draw pass waits for all earlier GPU work"); } return sw_on(v); }
+static int barrier_relax_prim(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_BARRIER"); v = e && !strcmp(e, "aggressive"); if (v) MLOG("DM_NVN_BARRIER=aggressive: draw passes overlap vertex work across ORDER_PRIMITIVES_BIT (only ORDER_INDIRECT_DATA_BIT forces full barrier)"); } return v; }
+static int barrier_game(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_BARRIER"); v = e && !strncmp(e, "ab", 2) ? sw_mode("DM_NVN_BARRIER", 0) : e ? (!strcmp(e, "game") || !strcmp(e, "aggressive")) : 1; if (e || v != 1) MLOG("DM_NVN_BARRIER=%s: %s", e ? e : "full", v ? "draw passes are ordered by the game's own barriers (fragment work still has barriers between passes; vertex work may overlap the previous pass's fragments)" : "every draw pass waits for all earlier GPU work"); } return sw_on(v); }
 // The alias flush where it is needed (T-225). While aliases exist (resource_vis), a draw pass that skips the full barrier begins with the alias flush, a consumer barrier before its
 // fragment stage with ResourceAlias. On Apple GPUs that option makes the barrier wait like a full one, whatever stages it names: no vertex work of the pass runs beside the previous
 // pass's fragments (bench and traced Ocarina of Time frames, Kokiri: 0.02 ms of vertex beside fragment a frame with it, 0.57 without). So a relaxed pass flushes only when it, or a
@@ -3327,7 +3328,7 @@ uint64_t mtl_cut_count(void);
 // A render pass line also gives what it loaded and stored of its attachments (KB, the bandwidth ledger's view: DontCare stores are not counted) and the Metal pixel formats of
 // colour attachment 0 and of the depth / stencil attachment (0: none)
 enum { GP_MAX = 4096, GP_ENC_CHUNK = GP_MAX / 2, GP_HEAPS = 8, GP_ENC_MAX = GP_HEAPS * GP_ENC_CHUNK, GP_SLOTS = 4 };   // each heap holds GP_MAX timestamps (GP_ENC_CHUNK encoders); GP_HEAPS chains up to 16,384 encoders per frame; GP_SLOTS rotates heaps so every:1 profiles consecutive frames from encoder 0
-typedef struct { char kind; uint16_t w, h; uint8_t nc, depth, loads; uint32_t draws, seg; uint64_t pass; uint32_t ld_kb, st_kb; uint16_t cfmt, dfmt; } gp_lab;   // seg: the command buffer (segment) of the submission it is in
+typedef struct { char kind; uint16_t w, h; uint8_t nc, depth, loads; uint32_t draws, seg; uint64_t pass; uint32_t ld_kb, st_kb; uint16_t cfmt, dfmt; char ckey[24]; } gp_lab;   // seg: the command buffer (segment) of the submission it is in
 typedef struct { id<MTL4CounterHeap> heaps[GP_HEAPS]; int heaps_used; _Atomic int busy; } gp_slot;   // busy: a completion report has not finished reading this slot's heaps yet
 static gp_slot g_gp_slots[GP_SLOTS]; static int g_gp_slot = -1, g_gp_last_slot = -1;
 static gp_lab *g_gp_lab; static int g_gp_lab_cap;
@@ -3411,6 +3412,7 @@ static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right 
     else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:sl->heaps[hi] atIndex:2 * (NSUInteger)lo];
     g_gp_n++;
 }
+static void gp_note_cs(const char *k) { if (g_gp_cur >= 0 && g_gp_lab && g_gp_cur < g_gp_lab_cap && g_gp_lab[g_gp_cur].kind != 'R' && !g_gp_lab[g_gp_cur].ckey[0] && k) snprintf(g_gp_lab[g_gp_cur].ckey, sizeof g_gp_lab[g_gp_cur].ckey, "%s", k); }
 static void gp_end(id e) {   // right before that encoder ends
     if (g_gp_cur < 0 || (__bridge const void *)e != g_gp_e || g_gp_slot < 0) return;   // another queue's encoder: the open pass keeps its label and gets its end stamp from its own end
     int k = g_gp_cur; g_gp_cur = -1; g_gp_e = NULL;
@@ -3447,7 +3449,7 @@ static void gp_report(int slot, int heaps_used, int n, int dropped, gp_lab *lab,
         double us = (b - a) * tick_ns / 1e3, rel_us = (double)(int64_t)(a - base) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
         if (l->kind == 'R') { np++; ld += l->ld_kb; st += l->st_kb;
             MLOG("[gpuprof] F%llu %4d %8.1f us render pass %llu %ux%u colors %u depth %u loads %u draws %u start %+.1f seg %u load %u KB store %u KB fmt %u/%u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, l->w, l->h, l->nc, l->depth, l->loads, l->draws, rel_us, l->seg, l->ld_kb, l->st_kb, l->cfmt, l->dfmt); }
-        else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, rel_us, l->seg, l->draws, l->h, l->w); }
+        else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u%s%s", (unsigned long long)frame, i, us, (unsigned long long)l->pass, rel_us, l->seg, l->draws, l->h, l->w, l->ckey[0] ? " cs=" : "", l->ckey); }
     char extra[96] = ""; size_t eo = 0;
     if (dropped) eo += (size_t)snprintf(extra + eo, sizeof extra - eo, ", %d encoders dropped", dropped);
     if (missing) eo += (size_t)snprintf(extra + eo, sizeof extra - eo, ", %d without timestamps", missing);
@@ -3461,7 +3463,8 @@ static void tf_pass_end(void); static id<MTL4RenderCommandEncoder> g_tf_enc;   /
 static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
     id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; cm_enc_mark(0);
     int bg = barrier_game();
-    if (g_last_end_relaxed && !(g_game_barrier & GAME_BARRIER_FULL) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
+    uint32_t _full_mask = barrier_relax_prim() ? NVN_BARRIER_ORDER_INDIRECT_DATA_BIT : GAME_BARRIER_FULL;
+    if (g_last_end_relaxed && !(g_game_barrier & _full_mask) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
         MTL4VisibilityOptions vis = resource_vis(); int need = ad_pass(d), sc = alias_scope(), on = sc && sw_on(sc);   // see ad_pass
         ad_dump(d, need, 1);
         if (need || !on) { g_ad_need += need; g_ad_free += !need; ad_clear(); } else g_ad_free++;
@@ -14040,7 +14043,33 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     }
     if (!same && id_ < (1 << 20)) atomic_store_explicit(&g_tser[id_], t ? t->serial : 0, memory_order_release);
     if (!same || was_gone) fbc_gen_bump();
+    int need_warm = 0;
+    if ((!same || was_gone) && t && (unsigned)id_ < (POOL_SEEN_WORDS << 5)) {
+        static int warm_cd = -1;
+        static uint64_t last_warm_f = 0, burst_f = 0;
+        static unsigned burst_n = 0;
+        if (warm_cd < 0) {
+            const char *e = getenv("DM_NVN_POOL_WARM_REG");
+            warm_cd = (e && atoi(e) > 0) ? atoi(e) : 0;
+            if (warm_cd) MLOG("DM_NVN_POOL_WARM_REG=%d: waking pool_mark (1 frame) at most every %d frames (or on >=40 unseen tex burst)", warm_cd, warm_cd);
+        }
+        if (warm_cd) {
+            uint32_t b = 1u << ((unsigned)id_ & 31);
+            int seen = 0;
+            for (unsigned s_ = 0; s_ < POOL_SEEN_TYPES; s_++) if (g_seen_typed[s_][(unsigned)id_ >> 5] & b) { seen = 1; break; }
+            if (!seen) {
+                uint64_t f = atomic_load(&g_cur_frame);
+                if (f != burst_f) { burst_f = f; burst_n = 0; }
+                burst_n++;
+                if (last_warm_f == 0 || f >= last_warm_f + (uint64_t)warm_cd || burst_n == 40) {
+                    last_warm_f = f;
+                    need_warm = 1;
+                }
+            }
+        }
+    }
     os_unfair_lock_unlock(&g_rmu);
+    if (need_warm) pool_mark_warm(0);
     // Both lines below give the view's levels and layers as pool_first_read does, "set:first+count", and its target as "set:target": the guest's values (count 0: the rest; a 2D
     // view or a 3D texture still has one layer, tex_by_id_ref), which say which levels a draw through this ID samples
     {   // DM_NVN_TREG_ID=n logs every registration of texture ID n: what it holds from then on, and when (the frame being recorded)
@@ -22256,7 +22285,8 @@ enum { POOL_FRAME_BYTES = 32u << 20, POOL_REQ_BYTES = 128u << 20, POOL_SUB_MS = 
 static uint64_t g_walk_frame = ~0ull, g_walk_spent, g_walk_sub = ~0ull; static double g_walk_ms; static int g_walk_over;
 static uint64_t pool_tex_size(const tex_t *t) { return t->L.size ? t->L.size : 1; }
 static int pool_size_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
-static uint64_t pool_budget(void) { return g_dev.recommendedMaxWorkingSetSize / 20; }
+static uint64_t pool_budget(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_NVN_POOL_BUDGET_MB"); v = (e && atoi(e) > 0) ? ((uint64_t)atoi(e) << 20) : (g_dev.recommendedMaxWorkingSetSize / 20); } return v; }
+static uint64_t pool_frame_bytes(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_NVN_POOL_FRAME_MB"); v = (e && atoi(e) > 0) ? ((uint64_t)atoi(e) << 20) : (uint64_t)POOL_FRAME_BYTES; } return v; }
 static uint64_t g_walk_req;
 // A render target no pass has written holds nothing to read, and a pass makes its texture when it renders. Made for a read, one that only registers next frame's target took three times the
 // textures and 17 GB allocated on Ocarina of Time: the game re-registers its IDs with transient targets, whose IDs a shader read as the previous texture
@@ -22277,7 +22307,7 @@ static uint64_t pool_room(void) {   // what this frame may still make: its share
     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
     uint64_t want = pool_budget(), have = g_dev.currentAllocatedSize, room = have < want ? want - have : 0;
     g_walk_over = have >= want;
-    uint64_t left = g_walk_spent < POOL_FRAME_BYTES ? POOL_FRAME_BYTES - g_walk_spent : 0; if (room > left) room = left;
+    uint64_t fb = pool_frame_bytes(); uint64_t left = g_walk_spent < fb ? fb - g_walk_spent : 0; if (room > left) room = left;
     return room;
 }
 static uint64_t pool_walk_limit(int base, int n) {   // the largest texture this walk may make: this frame's room, spent from the smallest up. UINT64_MAX while they all fit
@@ -23190,7 +23220,8 @@ static int pool_mark_off(void) {
     if (f <= atomic_load_explicit(&g_pm_on_until, memory_order_relaxed)) { g_pm_probe_tu = g_tu_now; return 0; }
     if (g_pm_tu_probe_frame && f <= g_pm_tu_probe_frame) { g_pm_probe_tu = g_tu_now; return 0; }
     // Periodic 1-frame discovery probe every 30 frames (covers stand-in promotion, evicted reload, type bridges, and tu_pass usage).
-    if ((f % 30) == 0) { g_pm_probe_tu = g_tu_now; return 0; }
+    static uint64_t pe; if (!pe) { const char *e = getenv("DM_NVN_POOL_PROBE_EVERY"); pe = (e && atoi(e) > 0) ? (uint64_t)atoi(e) : 30; }
+    if ((f % pe) == 0) { g_pm_probe_tu = g_tu_now; return 0; }
     g_pm_skipped_since_tu = 1;
     return 1;
 }
@@ -23201,7 +23232,8 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
     static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
     g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
     if (g_tu_now - g_tu_last >= 10) {
-        if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= 15)) {
+        static uint32_t tu_gap; if (!tu_gap) { const char *e = getenv("DM_NVN_POOL_PROBE_EVERY"); tu_gap = (e && atoi(e) > 30) ? (uint32_t)(atoi(e) / 2) : 15; }
+        if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= tu_gap)) {
             // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
             g_pm_tu_probe_frame = atomic_load(&g_cur_frame) + 1;
             g_pm_tu_probe_fence = 0;
@@ -26414,7 +26446,9 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
     // no in-pass shader writes, and no pending pass-end mirror/alias flush is a state-only no-op in NVN:
     // unknown bindless texture/buffer pools cannot legally observe earlier writes of this pass without a
     // barrier, while direct/uniform handles (and fb_prepare / fb_pool_depth) remain checked as usual.
-    int same_nobar = g_samples_fb_left && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
+    static int rt_sub_nobar = -1;
+    if (rt_sub_nobar < 0) { const char *e = getenv("DM_NVN_RT_SUB_NOBAR"); rt_sub_nobar = e && atoi(e) != 0; if (rt_sub_nobar) MLOG("DM_NVN_RT_SUB_NOBAR=1: allow barrier-free leading-target continuation for pool shaders"); }
+    int same_nobar = g_samples_fb_left && g_enc && (!g_rt_sub_ever || rt_sub_nobar) && g_fb_bar == g_pass_fb_bar
         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
@@ -28936,7 +28970,10 @@ static void rt_sub_check(NvProg *pr) {
         for (int k = 0; k < n; k++) x.color[k] = NULL;
         x.depth = NULL; x.has_dview = 0;
         R.rt = x;
+        static int sub_nobar = -1; if (sub_nobar < 0) { const char *e = getenv("DM_NVN_RT_SUB_NOBAR"); sub_nobar = e && atoi(e) != 0; }
+        int prev_fbl = g_samples_fb_left; if (sub_nobar) g_samples_fb_left = 1;
         if (draw_samples_rt(pr)) why = "reads one of the pass's other targets";
+        g_samples_fb_left = prev_fbl;
         R.rt = keep;
     }
     if (why) { PD("M %llu leading-target continuation ends: the draw %s (%s)", g_stat_pass, why, g_dsr_why ?: "-"); rp_end(); }
@@ -30497,11 +30534,11 @@ static uint64_t g_dbar_game, g_dbar_copy, g_dbar_unknown, g_dbar_free, g_dbar_uf
 void mtl_dispatch_barrier_stats(uint64_t *game, uint64_t *copy, uint64_t *unknown, uint64_t *none) {   // the periodic [nvn] line (hle_nvn.c)
     *game = g_dbar_game; *copy = g_dbar_copy; *unknown = g_dbar_unknown; *none = g_dbar_free + g_dbar_ufree; }
 static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind) {
-    if (!dbar_game()) { g_dsp_game_bar = 0; return dispatch_enc(); }
+    if (!dbar_game()) { g_dsp_game_bar = 0; id<MTL4ComputeCommandEncoder> e = dispatch_enc(); gp_note_cs(cs ? cs->key : NULL); return e; }
     geo_access a = cs_access_of(cs, ind);
-    if (a.unknown && !dbar_unknown_game()) { g_dbar_unknown++; g_dsp_game_bar = 0; return dispatch_enc(); }
+    if (a.unknown && !dbar_unknown_game()) { g_dbar_unknown++; g_dsp_game_bar = 0; id<MTL4ComputeCommandEncoder> e = dispatch_enc(); gp_note_cs(cs ? cs->key : NULL); return e; }
     if (a.unknown) {
-        id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
+        id<MTL4ComputeCommandEncoder> e = blit_open(); gp_note_cs(cs ? cs->key : NULL); g_gp_disp++;
         if (g_blit_ops && (g_dsp_game_bar || g_bw_n || g_br_n)) { g_dbar_unknown++; blit_barrier(); } else g_dbar_ufree++;   // after the game's barrier or a copy: as before
         g_dsp_game_bar = 0;
         g_dw_lo[0] = 0; g_dw_hi[0] = ~0ull; g_dw_n = 1; g_dr_lo[0] = 0; g_dr_hi[0] = ~0ull; g_dr_n = 1;   // read and written everything, for the copies after it (blit_buf, blit)
@@ -30510,7 +30547,7 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
         args_dirty_all();
         return e;
     }
-    id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
+    id<MTL4ComputeCommandEncoder> e = blit_open(); gp_note_cs(cs ? cs->key : NULL); g_gp_disp++;
     int copy = g_dr_n + a.n > DW_MAX || g_dw_n + a.n > DW_MAX;
     for (int i = 0; i < a.n && !copy; i++) copy = bw_hit(a.r[i].lo, a.r[i].hi) || (a.r[i].write && br_hit(a.r[i].lo, a.r[i].hi));
     if (g_blit_ops && (g_dsp_game_bar || copy)) { if (g_dsp_game_bar) g_dbar_game++; else g_dbar_copy++; blit_barrier(); } else g_dbar_free++;
@@ -31048,7 +31085,9 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(23, "buffer→texture copy source is in no memory pool"); return; }
         sb = (__bridge id<MTLBuffer>)mb;
     }
-    g_cut_copy = 1;
+    static int cut_copy_on = -1;
+    if (cut_copy_on < 0) { const char *e = getenv("DM_NVN_CUT_COPY"); cut_copy_on = !(e && !strcmp(e, "0")); if (!cut_copy_on) MLOG("DM_NVN_CUT_COPY=0: buffer->texture copies do not force a segment cut"); }
+    if (cut_copy_on) g_cut_copy = 1;
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }

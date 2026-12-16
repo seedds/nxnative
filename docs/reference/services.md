@@ -2586,3 +2586,10 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_oe` (plain, ASan/UBSan, and ThreadSanitizer, 121 checks) covers unlocked requests, unbalanced `Leave`, nested `Enter`/`Leave`, single `MSG_EXIT` delivery, event signalling, and concurrent `Leave` vs `dm_oe_request_exit`. `t_front_input` (63 checks) verifies exit handling releases unfocused and minimized window holds. Five live macOS AppKit end-to-end runs against `front_mac.m` + `hle_oe.c` verified immediate unlocked quit, deferred locked quit (`kAEQuitApplication`), close-button quit (`windowShouldClose:`), focus-paused/minimized quit (`DM_PAUSE_ON_FOCUS_LOSS=1`), and the 15 s timeout fallback.
 - **Open:** iOS has no equivalent `NSTerminateLater` quit gate (backgrounding suspends GPU/clock because background Metal is disallowed, and swiping away a suspended app sends `SIGKILL` without calling `applicationWillTerminate:`).
 - **Found on:** [KINGDOM HEARTS II FINAL MIX](../../dm/games/010090C022978003/README.md#found-on-this-game) (`010090C022978003`, [issue #4008](https://github.com/seedds/nxnative/issues/4008)): the reporter verified that delivering message 4 on quit flushes the game's 24-write `nn::fs::Commit` and leaves the section in 2.70 s on macOS, preserving the save on relaunch.
+
+### Console motion sensor initialization before controller selection
+
+- **Symptom:** Super Mario Party 1.0.0 reaches the SDK's console motion sensor initialization on startup, even when playing with a single Joy-Con on the Mac.
+- **Cause:** The console's built-in sensor and an Npad's motion sensors use different handle types. The SDK needs the former's lifecycle before controller selection, while the host has only the controller sensors to start.
+- **Fix:** Bind the console overloads separately. Return the SDK's 32-bit console handle (`0x13`). On the Mac there is no console sensor to initialize, start or stop. These calls leave attached controller motion unchanged. This does not implement console motion samples.
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md) (1.0.0).

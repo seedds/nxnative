@@ -262,7 +262,7 @@ struct SettingLine: View, Equatable {
     private var changed: Bool { held ?? differs }
     private var resets: Bool { s.kind == "range" || (s.kind == "choice" && options.count > 2) }
     private var segmented: Bool {
-        guard (2...3).contains(options.count) else { return false }
+        guard s.env != "DM_TEMPORAL_MODEL", (2...3).contains(options.count) else { return false }
         let room = SlidingChoice.width / CGFloat(options.count) - 16
         #if os(macOS)
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)

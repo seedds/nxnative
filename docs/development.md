@@ -680,7 +680,7 @@ At launch the runtime follows the user's `~/Library/Application Support/MFXSwitc
 
 Both the IPA and Xcode builds link the selected installation's `iOS/lib/libMFXSwitchRuntime.a` and put the contents of `iOS/Resources/` under `MFXSwitch/` at the app bundle root. The runtime loads no external providers on iOS. Rebuild to change the SDK or models.
 
-Before Play, **Temporal upscaler** defaults to **System MetalFX**. Choose a model by name, or use the on/off switch if the SDK offers one model. The launcher stores the provider and model IDs. Reset and unavailable saved choices return to system MetalFX. No control appears for an empty catalog.
+Before Play, **Temporal upscaler** defaults to **System MetalFX**. The dropdown lists System MetalFX and each available model, even when there is only one model. The launcher stores the provider and model IDs. Reset and unavailable saved choices return to system MetalFX. No control appears for an empty catalog.
 
 On Apple silicon, use **My Mac (Designed for iPad)** with a development signing identity and provisioning. Disable **Debug executable** in the scheme's Run options so the debugger leaves dirty-page tracking to the host. Check a physical device separately for memory limits and GPU behavior.
 

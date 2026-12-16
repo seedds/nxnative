@@ -12,18 +12,12 @@ struct Setting: Decodable, Identifiable {
     let options: [[String]]?   // choice: [value, label]
     let min, max, step: Double?   // range
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
-    // The first option is always system MetalFX. A single alternative uses
-    // the same saved key whether displayed as a switch or in a longer list.
     static func temporalUpscaler(_ choices: [[String]]) -> Setting? {
-        guard choices.count > 1 else { return nil }
-        let single = choices.count == 2
-        let toggleLabel = "Use " + choices[1][1]
-        return Setting(env: "DM_TEMPORAL_MODEL", kind: single ? "toggle" : "choice",
-                       label: single ? toggleLabel : "Temporal upscaler",
-                       note: single ? "When off, games use system MetalFX." : "For games that use temporal upscaling.",
+        guard choices.count > 1 else { return nil }   // System MetalFX alone needs no picker.
+        return Setting(env: "DM_TEMPORAL_MODEL", kind: "choice", label: "Temporal upscaler",
+                       note: "For games that use temporal upscaling.",
                        def: "", section: "Graphics", needs: nil, level: "basic", base: nil,
-                       options: single ? nil : choices, min: nil, max: nil, step: nil,
-                       on: single ? choices[1][0] : nil, off: single ? "" : nil)
+                       options: choices, min: nil, max: nil, step: nil, on: nil, off: nil)
     }
     var id: String { env }
     var sectionTitle: String { section ?? "Game" }

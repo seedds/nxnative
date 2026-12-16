@@ -46,10 +46,10 @@ private func gzipTest(_ text: String) -> Data {
     static func main() {
         let system = [["", "System MetalFX"]]
         precondition(Setting.temporalUpscaler(system) == nil)
-        let toggle = Setting.temporalUpscaler(system + [["test.local/opaque", "Example"]])!
-        precondition(toggle.kind == "toggle" && toggle.options == nil && toggle.label == "Use Example")
-        precondition(toggle.onValue == "test.local/opaque" && toggle.offValue == "" && toggle.def == "")
-        precondition(toggle.accepts("test.local/opaque") && toggle.accepts("") && !toggle.accepts("other.local"))
+        let twoOptions = system + [["test.local/a", "A"]]
+        let one = Setting.temporalUpscaler(twoOptions)!
+        precondition(one.kind == "choice" && one.options == twoOptions && one.label == "Temporal upscaler")
+        precondition(one.def == "" && one.accepts("test.local/a") && one.accepts("") && !one.accepts("other.local"))
         let picker = Setting.temporalUpscaler(system + [["test.local/a", "A"], ["test.local/b", "B"]])!
         precondition(picker.kind == "choice" && picker.accepts("test.local/a") && !picker.accepts("test.local"))
         var failed = 0
@@ -71,14 +71,13 @@ private func gzipTest(_ text: String) -> Data {
         saved.apply()
         unsetenv(picker.env)
         expect(d.object(forKey: "launcher." + picker.env) == nil, "reset clears the saved override")
-        let one = Setting.temporalUpscaler(system + [["test.local/a", "A"]])!
         let expanded = Setting.temporalUpscaler(system + [["test.local/b", "B"], ["test.local/a", "A"]])!
         let many = LauncherModel([expanded], defaults: d)
         many.values[expanded.env] = "test.local/a"
         many.apply()
         unsetenv(one.env)
-        expect(LauncherModel([one], defaults: d).values[one.env] == one.onValue, "a switch retains the saved selection")
-        expect(LauncherModel([expanded], defaults: d).values[one.env] == one.onValue, "a valid saved choice overrides the first entry")
+        expect(LauncherModel([one], defaults: d).values[one.env] == "test.local/a", "a single-model picker retains the saved selection")
+        expect(LauncherModel([expanded], defaults: d).values[one.env] == "test.local/a", "a valid saved choice overrides the first entry")
         let reduced = Setting.temporalUpscaler(system + [["test.local/b", "B"]])!
         expect(LauncherModel([reduced], defaults: d).values[one.env] == "", "a removed model falls back to system MetalFX")
         d.removeObject(forKey: "launcher." + one.env)

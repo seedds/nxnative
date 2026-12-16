@@ -12107,6 +12107,7 @@ static void shmap_read(void) {
     NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
     NvShader *geo_bg_v[5], *geo_bgv_v; uint8_t geo_bg_tried;   // its kernels by input topology (_bg<n>) and its reader (_bgv), looked up once (bit 7: the reader)
     NSMutableDictionary *geo_mesh;   // a vertex shader's mesh entries by lean kernel key (geo_mesh_fn; NSNull: none)
+    int8_t ndsr;   // 0 unknown, -1 translated, else native network index + 1
     uint8_t up_mfx;   // a compute shader that is the game's own upscaler (DM_GAME_UPSCALER_KEYS, from the shader map): 0 not decided, 1 drawn by MetalFX when DM_UPSCALER=metalfx, 2 not one or one its colour keeps (up_mfx_wanted)
     uint8_t up_color;   // such a shader's colour, from its code at load with DM_UPSCALER=metalfx (up_mfx_color; UP_COLOR_UNREAD otherwise)
     int gs_loc, lay_loc; char gs_comp, lay_comp;   // a slice-writing geometry shader (no function: the layer comes from input gs_loc.gs_comp) / a vertex shader with layer entry points writing output lay_loc.lay_comp (dmsh_build.py gs_slice, vs_layer_entry); -1 = none
@@ -29412,6 +29413,18 @@ static int lc_keeps(uint32_t op) {
 
 static void dispatch(const p_dispatch *dp);
 static int up_mfx_wanted(NvShader *cs); static int up_mfx_encode(NvShader *cs); static int g_up_mfx_mode;   // a game's upscaler through MetalFX (see up_mfx_encode)
+__attribute__((weak)) int front_native_canvas(void) { return 0; }  // Mac fullscreen, otherwise no implicit substitution
+enum { NDSR_CHECK = -2, NDSR_AUTO = -3 };
+static int ndsr_mode(void) {
+    static int mode = -1;
+    if (mode == -1) {
+        const char *e = getenv("DM_NDSR_ENGINE");
+        mode = !e ? NDSR_AUTO : !strcmp(e, "check") ? NDSR_CHECK : sw_mode("DM_NDSR_ENGINE", 0);
+    }
+    return mode == NDSR_AUTO ? front_native_canvas() : mode;
+}
+static int ndsr_index(NvShader *cs), ndsr_dispatch(NvShader *cs, const p_dispatch *dp, int i);
+static void ndsr_compare(void);
 static int ndve_dispatch_index(NvShader *cs), ndve_engine_dispatch(NvShader *cs, int i);   // nn::ndve's movie network as the host's kernels (DM_NDVE_ENGINE=1, nvn_ndve.inc)
 // ---------- Compute dispatches moved ahead of the render pass they would split (DM_NVN_CS_HOIST) ----------
 // Metal cannot run a compute dispatch inside a render pass, so a dispatch between two draws of one pass ends it, and on a tile-based GPU every attachment is stored and loaded again:
@@ -30602,6 +30615,7 @@ static void dispatch_(const p_dispatch *dp) {
     if (dp->ind) ind_fly_put(cs->key, dp->ind, io, ib);
     if (passdump()) { uint32_t n[3] = {0, 0, 0}; if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(n, (const void *)(uintptr_t)dp->ind, 12);
         PD("g %llu dispatch %s %ux%ux%u indirect=%#llx (now %u %u %u)", g_stat_pass, cs->key, dp->x, dp->y, dp->z, (unsigned long long)dp->ind, n[0], n[1], n[2]); }
+    int ndsr = cs->builtin || dp->ind || !ndsr_mode() ? -1 : ndsr_index(cs);
     int ndve = cs->builtin ? -1 : ndve_dispatch_index(cs);
     id<MTLComputePipelineState> ps = nil;
     if (ndve < 0 && !(ps = dispatch_pso(cs))) return;
@@ -30639,7 +30653,7 @@ static void dispatch_(const p_dispatch *dp) {
             if (pend) { if (g_cb) lc_push(); else rp_flush(); }
         }
         if (g_nlc) {
-            if (ndve >= 0 || (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode))) lc_land();
+            if (ndve >= 0 || ndsr >= 0 || (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode))) lc_land();
             else lc_resolve_stage(cs, 5);
         }
     } else rp_flush();   // A full clear with no draw after it waits for the next pass on its targets, but it comes before this dispatch, which may read or write them as images: land it first, as copy_t2t does
@@ -30649,6 +30663,11 @@ static void dispatch_(const p_dispatch *dp) {
     if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
     if (!ps && !(ps = dispatch_pso(cs))) return;
     if (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode) && up_mfx_encode(cs)) return;   // the game's upscaler, drawn by MetalFX instead (DM_UPSCALER=metalfx, or ab in its DM_AB phases)
+    int check_ndsr = 0;
+    if (ndsr >= 0 && (ndsr_mode() == NDSR_CHECK || sw_on(ndsr_mode())) && ndsr_dispatch(cs, dp, ndsr)) {
+        if (ndsr_mode() != NDSR_CHECK) return;
+        check_ndsr = 1;
+    }
     // Threadgroup memory past Metal's 32 KB, in a device buffer (dmsh_rewrite.py tg_spill): a slice for every workgroup of the grid. An indirect dispatch's grid is in GPU memory, written earlier
     // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
     uint64_t tg_groups = 0;
@@ -30685,6 +30704,7 @@ static void dispatch_(const p_dispatch *dp) {
         enc_c_dispatch_indirect(ce, ig, MTLSizeMake(tg[0], tg[1], tg[2]));
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
     bufsnap_after(cs, ce);
+    if (check_ndsr) ndsr_compare();
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over
 // (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (a dispatch
@@ -37169,4 +37189,5 @@ void mem_census(const char *why) { @autoreleasepool {
 } }
 #include "nvn_capture.inc"   // DM_NVN_CAPTURE (one frame for dm/gfx/tests/nvn_replay)
 #include "nvn_ndve.inc"      // DM_NDVE_ENGINE (nn::ndve's movie network)
+#include "nvn_ndsr.inc"      // DM_NDSR_ENGINE (agl's in-game upscaler)
 #pragma clang attribute pop

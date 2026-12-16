@@ -23,6 +23,8 @@ mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x1400000
 
+fps_target	60
+
 # The renderer selects near = 0 during startup.
 depth_mode	zero
 shader_groups	/Data/=data /Patch/=patch

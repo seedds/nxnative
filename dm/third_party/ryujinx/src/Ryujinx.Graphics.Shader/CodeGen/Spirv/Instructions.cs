@@ -134,6 +134,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.ShuffleXor,               GenerateShuffleXor);
             Add(Instruction.Sine,                     GenerateSine);
             Add(Instruction.HyperbolicTangent,        GenerateHyperbolicTangent);
+            Add(Instruction.QuadBroadcast,            GenerateQuadBroadcast);
+            Add(Instruction.QuadSwap,                 GenerateQuadSwap);
             Add(Instruction.SquareRoot,               GenerateSquareRoot);
             Add(Instruction.Store,                    GenerateStore);
             Add(Instruction.Subtract,                 GenerateSubtract);
@@ -1293,6 +1295,32 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction index = context.GetU32(operation.GetSource(1));
 
             SpvInstruction result = context.GroupNonUniformShuffleXor(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+            return new OperationResult(AggregateType.FP32, result);
+        }
+
+        // nxnative: quad ops. The lane / direction source is a constant (SPIR-V requires it); the capability is declared only by a
+        // shader that uses one, like Float16 in GenerateHalfFusedMultiplyAdd, so every other shader's SPIR-V is unchanged.
+        private static OperationResult GenerateQuadBroadcast(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.GroupNonUniformQuad);
+
+            SpvInstruction value = context.GetFP32(operation.GetSource(0));
+            SpvInstruction index = context.GetU32(operation.GetSource(1));
+
+            SpvInstruction result = context.GroupNonUniformQuadBroadcast(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+            return new OperationResult(AggregateType.FP32, result);
+        }
+
+        private static OperationResult GenerateQuadSwap(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.GroupNonUniformQuad);
+
+            SpvInstruction value = context.GetFP32(operation.GetSource(0));
+            SpvInstruction direction = context.GetU32(operation.GetSource(1));
+
+            SpvInstruction result = context.GroupNonUniformQuadSwap(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, direction);
 
             return new OperationResult(AggregateType.FP32, result);
         }

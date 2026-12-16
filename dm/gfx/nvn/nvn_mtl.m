@@ -221,7 +221,8 @@ static nvn_link_latch_health g_link_latch_health;   // display-link callback thr
 static double g_present_gpu_s;   // under g_pq_mu: smoothed GPU duration (seconds) of present_now's command buffer (bilinear or MetalFX)
 static double g_link_hold_until; static uint64_t g_link_hold_tick, g_link_held;   // Changed only on the display-link callback thread: the time and counted tick the previous frame must stay on screen until by its present interval (0 = no hold), and the ticks that took no new frame because of it
 static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to the GPU whose completion callback has not arrived yet
-static _Atomic int g_link_presenting;   // Display-link callbacks that have taken a frame but have not finished handing it off
+static int g_classic_busy;  // Under g_pq_mu: present_main has taken a frame and has not finished handing it off (nextDrawable throws while the link owns the layer)
+static _Atomic int g_link_presenting;   // Display-link callbacks that have taken a frame but have not finished handing it off (mutated under g_pq_mu)
 static _Atomic int g_present_suspended;
 static NSMutableArray *g_ext_retire;   // Under g_pq_mu: released external textures (mtl_ext_tex_release) waiting for the presents in flight; retired when g_pq_inflight reaches 0
 static void ext_retire(NSArray *textures);
@@ -35239,6 +35240,12 @@ static void present_drain_inflight(void) {
 // released while presents were in flight retired once none is. fx_kind: whether it went through MetalFX, for present_gpu_note (-1: a command buffer that drew nothing, not noted).
 // on_pq: whether the present ran on g_pq4; on error, raise g_pres_ev so a snapshot slot reuse waiting on g_q4 cannot hang.
 // pin_serial: the NVN/snapshot texture serial pinned for this present (0 for external textures), released once GPU execution finishes and before g_pq_inflight / g_pq_done publish completion.
+static void pq_done_catchup_locked(void) {   // Under g_pq_mu: advance g_pq_done past untaken tickets dropped while an earlier present was in flight, once nothing <= g_pq_read is active or in flight
+    if (!g_pq_inflight && !g_classic_busy && !atomic_load(&g_link_presenting) && g_pq_done < g_pq_read) {
+        g_pq_done = g_pq_read;
+        pthread_cond_broadcast(&g_pq_cv);
+    }
+}
 static void present_completed(uint64_t ticket, int alloc_i, id<MTL4CommitFeedback> f, int fx_kind, uint64_t pq_ev, uint64_t pin_serial) {
     if (f.error) {
         MLOG("[RED] display command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "display");
@@ -35248,7 +35255,7 @@ static void present_completed(uint64_t ticket, int alloc_i, id<MTL4CommitFeedbac
         }
     }
     if (pin_serial) mtl_tex_unpin(pin_serial);
-    pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv);
+    pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pq_done_catchup_locked(); pthread_cond_broadcast(&g_pq_cv);
     NSArray *retire = nil; if (!g_pq_inflight && g_ext_retire.count) { retire = g_ext_retire; g_ext_retire = nil; }   // every present committed before their release has completed
     if (fx_kind >= 0) present_gpu_note(f.GPUEndTime - f.GPUStartTime, fx_kind);
     pthread_mutex_unlock(&g_pq_mu);
@@ -35709,6 +35716,16 @@ static void link_drain_note(double cb, double age, double tick, int dropped, dou
     if (k) atomic_store(&g_link_drain_req, k);
     if (k & LINK_DRAIN_LATCH) g_link_latch_misses = 0;   // its early frames show the presents come in time again: the end of the drain latches whatever the give-up said
 }
+static int link_screen_slow(int rate) { return nvn_screen_too_slow(rate, front_screen_max_fps()); }
+static int period_screen_slow(double period) { return link_screen_slow(period > 0 ? nvn_period_hz(period) : mtl_fps_target()); }
+int mtl_link_screen_slow(int rate) { return link_screen_slow(rate); }
+static void slow_screen_note(int slow, int rate) {
+    static _Atomic int was;
+    if (atomic_exchange(&was, slow) == slow) return;
+    int hz = front_screen_max_fps();
+    if (slow) MLOG("present: screen %d Hz is slower than %d fps: the host paces the game at %d fps and shows the newest frame each refresh", hz, rate, rate);
+    else if (hz > 0) MLOG("present: screen %d Hz keeps up with %d fps again: back to display-paced presentation", hz, rate);
+}
 static struct timespec link_deadline(uint64_t ns);
 @implementation NvMetalDisplayLinkDelegate
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
@@ -35765,8 +35782,11 @@ static struct timespec link_deadline(uint64_t ns);
                 if (!atomic_load(&g_present_suspended) && osrc) present_now(osrc, ow.t.serial, 0, ow.frame, tk, ow.crop, ow.ev_val, ow.flags, update.drawable, update.targetPresentationTimestamp, 0, ow.snap_v, 0, NULL);
             }
             g_fg_owing = 0;
+            pthread_mutex_lock(&g_pq_mu);
             atomic_fetch_sub(&g_link_presenting, 1);
-            if (atomic_load(&g_present_suspended)) { pthread_mutex_lock(&g_pq_mu); pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }
+            pq_done_catchup_locked();
+            if (atomic_load(&g_present_suspended)) pthread_cond_broadcast(&g_pq_cv);
+            pthread_mutex_unlock(&g_pq_mu);
             link_slow_note("a picture after its generated frame", 0, now_ns() - p0, g_present_alloc_wait_ns - a0);
             return;
         }
@@ -35778,7 +35798,7 @@ static struct timespec link_deadline(uint64_t ns);
     // Only into an empty queue: a frame that stands (one that missed the previous tick) goes out first, in order as without the latch, until a drain (link_drain_note) lets
     // the queue run empty again. Taking the latched present over it dropped that frame: about 3 a second on a built-in ProMotion screen, where presents came late more often
     // Only on the 60 Hz link, where it was measured. Not on the 120 Hz link (where plain standing-frame drains run with room 0) and not on the 30 Hz power-saving link
-    const int latch = link_latch_on() && rate == 60 && !mtl_snap_on();
+    const int latch = link_latch_on() && rate == 60 && !mtl_snap_on() && !link_screen_slow(rate);
     const double room = latch ? update.targetTimestamp - cb : 0;   // read only with the latch: the update's targetTimestamp is all it needs it for
     static uint64_t woken_n; if (woke) woken_n++;   // woken callbacks: the probe counts these, whatever ticks the acquire waits
     static uint64_t seen_late_gpu;
@@ -35818,7 +35838,8 @@ static struct timespec link_deadline(uint64_t ns);
     // dropped the one before whenever two frames landed in the same refresh, as frames of a 60 fps game that take 16-17.5 ms do, and the next frame then stayed up 33 ms
     // (Dark Souls Remastered, from PR #31: presents within 14.7-18.7 ms 98.2 -> 99.98 %, about 2 ms more from enqueue to display). DM_PRESENT_FIFO=0 takes the newest, as before
     static int fifo = -1; if (fifo < 0) { const char *e = getenv("DM_PRESENT_FIFO"); fifo = !(e && !strcmp(e, "0")); MLOG("display link: %s", fifo ? "frames in order, at most one behind" : "the newest frame each tick (DM_PRESENT_FIFO=0)"); }
-    if (fifo && ticket > first) ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
+    const int slow_screen = period_screen_slow(g_pq[(ticket - 1) % PQ].period);
+    if (fifo && !slow_screen && ticket > first) ticket = ticket - first >= 2 ? g_pq_in - 1 : first;
     pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL; g_link_it_tin = it.t_in;
     const double pres_gpu = g_present_gpu_s;
     {   // Frame generation pauses while frames drop (FG_STEADY): a late present or one taken over dropped older presents shows its own picture until FG_STEADY consecutive presents arrive on time.
@@ -35843,7 +35864,7 @@ static struct timespec link_deadline(uint64_t ns);
     // ticks between, so the screen neither repeats nor drops a frame (the game loses those ticks of wall time once), the queue runs empty, and the callback that ends the drain
     // latches its own present, as do the woken callbacks after it. A frame that comes late after that stands again: the callback goes back to taking frames in order, and a
     // fallback soon after the drain backs it off (nvn_link_drain_next)
-    {
+    if (!slow_screen) {
         const int k = !latch || hold_ticks >= 2 ? -1 : it.t_in >= wk_cb[0] ? 0 : it.t_in >= wk_cb[1] ? 1 : -1;
         const double gl = k < 0 ? -1 : link_gpu_lead(it.frame, it.t_in, cb, wk_cb[k], pres_gpu, it.ev_val != 0);
         link_drain_note(cb, cb - it.t_in, tick_period, ticket > first, k < 0 || wk_cb[k] < 0 ? -1 : it.t_in - wk_cb[k], gl, k < 0 ? 0 : wk_room[k]);
@@ -35867,29 +35888,28 @@ static struct timespec link_deadline(uint64_t ns);
     g_link_latch_health.prev = submitted && latched_now;
     g_link_hold_until = submitted && hold_ticks >= 2 ? tick_time + hold_ticks * tick_period : 0;
     g_link_hold_tick = g_link_hold_until > 0 ? tick + (uint64_t)hold_ticks : 0;
+    void *drop_src = NULL;
+    pthread_mutex_lock(&g_pq_mu);
     atomic_fetch_sub(&g_link_presenting, 1);
-    link_slow_note(gen ? "a generated frame" : "a present", p0 - s0, now_ns() - p0, g_present_alloc_wait_ns - a0);
     if (gen) {
         if (submitted && !atomic_load(&g_present_suspended)) {
-            pthread_mutex_lock(&g_pq_mu);
             fg_owe_clear_locked();
             g_fg_owe = it; g_fg_owe_tk = ticket; g_fg_owe_at = tick_time + hold_ticks * tick_period / 2.0; g_fg_owe_tick = tick + (uint64_t)ceil(hold_ticks / 2.0); g_fg_owed = 1;
-            pthread_mutex_unlock(&g_pq_mu);
-        } else if (it.src) {
-            CFRelease(it.src); it.src = NULL;
+        } else {
+            drop_src = it.src; it.src = NULL;
         }
     }
-    if (!submitted || atomic_load(&g_present_suspended)) {
-        pthread_mutex_lock(&g_pq_mu);
-        if (!submitted && ticket > g_pq_done) g_pq_done = ticket;
-        pthread_cond_broadcast(&g_pq_cv);
-        pthread_mutex_unlock(&g_pq_mu);
-    }
+    if (!submitted && ticket > g_pq_done) g_pq_done = ticket;
+    pq_done_catchup_locked();
+    if (!submitted || atomic_load(&g_present_suspended)) pthread_cond_broadcast(&g_pq_cv);
+    pthread_mutex_unlock(&g_pq_mu);
+    if (drop_src) CFRelease(drop_src);
+    link_slow_note(gen ? "a generated frame" : "a present", p0 - s0, now_ns() - p0, g_present_alloc_wait_ns - a0);
 }
 @end
 
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
-static int g_link_owns_layer, g_classic_busy;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
+static int g_link_owns_layer;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
 static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && !atomic_load(&g_covered) && !atomic_load(&g_vrr_no_link) && g_link != nil; }
 // Screens whose refresh rate is not a multiple of the link's (144 or 165 Hz against 60 or 30): asked for 60 Hz, the system fires the link on every third refresh of a 165 Hz screen,
 // 55 Hz, and a game paced by the link runs at 55 fps (27.5 at 30). There the link runs at the screen's rate and only the refreshes nearest a steady clock of the wanted rate count as
@@ -36124,8 +36144,19 @@ static void *present_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&g_pq_mu);
         while (g_pq_read == g_pq_in || g_link_owns_layer || atomic_load(&g_present_suspended)) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
-        pq_item *slot = &g_pq[g_pq_read % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL;
-        uint64_t ticket = ++g_pq_read; g_classic_busy = 1;
+        uint64_t first = g_pq_read + 1, ticket = g_pq_in;
+        if (ticket > first && period_screen_slow(g_pq[(ticket - 1) % PQ].period)) {
+            for (uint64_t k = first; k < ticket; k++) {
+                nvn_present_history_put(&g_present_history, k, -1);
+                pq_drop_item(&g_pq[(k - 1) % PQ]);
+            }
+            g_link_dropped += ticket - first;
+            g_pq_read = ticket;
+        } else {
+            ticket = ++g_pq_read;
+        }
+        pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL;
+        g_classic_busy = 1;
         fg_owe_clear_locked();   // frame generation: a picture the display link owed before it fell silent is older than this one
         pthread_mutex_unlock(&g_pq_mu);
         int submitted;
@@ -36140,6 +36171,7 @@ static void *present_main(void *arg) {
         pthread_mutex_lock(&g_pq_mu);
         g_classic_busy = 0;
         if (!submitted && ticket > g_pq_done) g_pq_done = ticket;
+        pq_done_catchup_locked();
         pthread_cond_broadcast(&g_pq_cv);
         pthread_mutex_unlock(&g_pq_mu);
         if (!submitted) pres_seen(ticket, -1);   // never reaches the screen: the screen wait must not wait for it
@@ -36697,8 +36729,16 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         id<MTLTexture> snap_tex = nil;
         if ((ss = snap_take(src, period, crop, &whole, &snap_tex))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; src = snap_tex; }
     }
+    int slow_rate = period > 0 ? nvn_period_hz(period) : mtl_fps_target();
+    int slow_screen = link_screen_slow(slow_rate);
+    slow_screen_note(slow_screen, slow_rate);
     if (t->serial < EXT_SERIAL) mtl_tex_pin(t->serial);   // an external texture is the present path's until mtl_ext_tex_release, which waits for its presents (the unpins find no pin)
     pthread_mutex_lock(&g_pq_mu);
+    if (slow_screen && g_pq_read < g_pq_in) {
+        fg_owe_clear_locked();
+        drop_queued_presents_locked();
+        pq_done_catchup_locked();
+    }
     while (g_pq_in - g_pq_done >= PQ && !atomic_load(&g_present_suspended)) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
     if (atomic_load(&g_present_suspended)) {
         if (ss) {
@@ -36754,7 +36794,7 @@ static void present_screen_init(void) {
 }
 int mtl_present_screen_ready(void) {
     present_screen_init();
-    if (!sw_on(g_sdw_mode) || link_on() || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
+    if (!sw_on(g_sdw_mode) || link_on() || link_screen_slow(mtl_fps_target()) || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
     pthread_mutex_lock(&g_pq_mu);
     if (g_sdw_silent && atomic_load(&g_pres_seen) == g_sdw_silent_seen) { pthread_mutex_unlock(&g_pq_mu); return 1; }
     uint64_t rf = atomic_load(&g_rec_frame), want, have;
@@ -36766,7 +36806,7 @@ int mtl_present_screen_ready(void) {
 int mtl_present_screen_wait_timeout(double period, uint64_t timeout_ns, uint64_t *waited_ns) {
     if (waited_ns) *waited_ns = 0;
     present_screen_init();
-    if (!sw_on(g_sdw_mode) || link_on() || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
+    if (!sw_on(g_sdw_mode) || link_on() || period_screen_slow(period) || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
     if (!(period > 0)) period = 1.0 / 60;
     uint64_t t0 = now_ns(); int waited = 0, to = 0, ok = 1;
     pthread_mutex_lock(&g_pq_mu);
@@ -36927,6 +36967,7 @@ int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     // A frame presented with interval N blocks the game for N vsyncs on the Switch, as the display callback holds it N ticks: games that scale their time step by the interval (BotW's VFR: interval / 2)
     // ran at double speed while they produced interval-2 frames every 60 Hz tick (iPhone log: Link sprinting with B, the interval flapping 1 ↔ 2)
     if (vsyncs < 1) vsyncs = 1;
+    if (link_screen_slow(60 / vsyncs)) return 0;
     return mtl_link_wait_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (g_link_mode == 2 ? 2 : 1), timeout_ns);
 }
 // The display link's rate: 120 Hz (DM_PRESENT_LINK=2), 60, or 30 in power-saving mode
@@ -36952,6 +36993,7 @@ int mtl_link_ready_ticks(int ticks) {
 int mtl_link_ready_tick(int vsyncs) {
     if (!mtl_link_active()) return 1;
     if (vsyncs < 1) vsyncs = 1;
+    if (link_screen_slow(60 / vsyncs)) return 1;
     return mtl_link_ready_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (g_link_mode == 2 ? 2 : 1));
 }
 int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) {
@@ -36996,8 +37038,9 @@ uint64_t mtl_link_drain_take_ns(void) { return atomic_exchange(&g_link_drain_ns,
 // 0 when the link does not run, runs at 30 Hz (power saving: the 60 Hz event cannot come from it) or gives no tick within the timeout; the caller then keeps its own clock
 int nvn_vsync_hz(void);   // hle_nvn.c: 120 while 120 fps holds one tick of 1/120 s, else 60
 int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) {
-    if (!mtl_link_active() || g_link_mode == 3) return 0;
-    const uint64_t step = g_link_mode == 2 && nvn_vsync_hz() != 120 ? 2 : 1;   // a 120 Hz link: every tick at 120 fps, every other one otherwise
+    int hz = nvn_vsync_hz();
+    if (!mtl_link_active() || g_link_mode == 3 || link_screen_slow(hz)) return 0;
+    const uint64_t step = g_link_mode == 2 && hz != 120 ? 2 : 1;   // a 120 Hz link: every tick at 120 fps, every other one otherwise
     pthread_mutex_lock(&g_link_mu);
     if (*seen > g_link_tick_n || g_link_tick_n > *seen + 4 * step) *seen = g_link_tick_n;   // first call, or far behind (a stall): from the current tick on, no burst
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);

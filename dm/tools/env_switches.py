@@ -160,6 +160,9 @@ def player_env_allowed(table_text):
         f = line.split('\t')
         if len(f) != 3 or not f[0].startswith('DM_'): continue
         name, cls = f[0], f[1]
+        # These Mac-only switches select a bundled display overlay and a larger
+        # guest heap. Neither path exists in the iOS player.
+        if name in ('DM_CANVAS_4K', 'DM_HEAP_EXTRA'): continue
         if cls == 'player':
             pass
         elif cls in ('path', 'switch'):

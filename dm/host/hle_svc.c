@@ -33,6 +33,11 @@ __attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(
 // with an 8 GB reservation, builds from developer accounts that cannot sign that entitlement (free accounts) would exit at this step.
 #define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
 static uint8_t *g_as;              // ASLR region base = the whole block
+// A Mac graphics mod may enlarge the game's own render-target heaps. Reserve the
+// same extra room in the address space and charge all mappings against the new
+// total, including the physical pages mapped in the alias region.
+static size_t g_extra_heap;
+#define APP_POOL (DM_GAME_APP_POOL + g_extra_heap)
 static size_t g_reserve;           // its size: RESERVE less the profile's stack and alias regions plus the ones in use (mem_init_once)
 static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
 static size_t g_heap_seen;        // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
@@ -273,12 +278,12 @@ static int guest_file_decide(void) {
     const char *e = getenv("DM_GUEST_FILE"), *d = getenv("DM_GUEST_FILE_DIR"), *mf = getenv("DM_GUEST_FILE_MIN_FREE");
 #if TARGET_OS_IPHONE
     const double G = 1073741824.0;
-    uint64_t room = os_proc_available_memory(), host = guest_host_margin(DM_GAME_APP_POOL);
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, host, room);
-    LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", DM_GAME_APP_POOL / G, host / G,
+    uint64_t room = os_proc_available_memory(), host = guest_host_margin(APP_POOL);
+    int want = guest_file_wanted(e, APP_POOL, host, room);
+    LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", APP_POOL / G, host / G,
         getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
 #else
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, guest_host_margin(DM_GAME_APP_POOL), 0);   // no limit known: only the switch
+    int want = guest_file_wanted(e, APP_POOL, guest_host_margin(APP_POOL), 0);   // no limit known: only the switch
 #endif
     if (want) {
         g_gf_min_free = mf && *mf ? env_size("DM_GUEST_FILE_MIN_FREE", 0, 0x100000) : (uint64_t)2 << 30;
@@ -402,8 +407,8 @@ static void guest_file_init(void) {
     LOG("[mem] guest memory: %d files of %.2f GB in %s (unlinked, sparse, shared), %.2f GB in all, on the %s volume, %.1f GB free on it (%.1f with what the system can purge); holes punched where the game gives memory back: %s",
         n, chunk / G, g_gf_dir, g_reserve / G, fs.f_fstypename, avail / G, imp / G, g_gf_punch ? "on" : "off (DM_GUEST_FILE_PUNCH=0)");
     // The files take up to what the game touches, at most about its memory pool while what it gives back is punched out
-    if (g_gf_min_free && most < DM_GAME_APP_POOL + g_gf_min_free)
-        LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", DM_GAME_APP_POOL / G, most / G, g_gf_min_free / G);
+    if (g_gf_min_free && most < APP_POOL + g_gf_min_free)
+        LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", APP_POOL / G, most / G, g_gf_min_free / G);
     if (strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL)) LOG("[RED] [mem] guest file: not on a local APFS volume, where it may not be sparse, or be slow");
 }
 
@@ -507,7 +512,17 @@ static void mem_init_once(void) {
     // The alias and stack regions are the console's on the Mac (64 GB alias for Switch 1, 128 GB for Switch 2; 2 GB stacks; or the profile's when larger): games lay their regions
     // and live thread stacks out for that much, while unentitled iPhones cap one reservation at ~6 GB. It is address space, not memory: the application pool bounds what is mapped.
     // DM_ALIAS_SIZE=<bytes> and DM_STACK_SIZE=<bytes> set other sizes while keeping the heap as the profile says; the profile's values reproduce an unentitled iPhone's layout on the Mac.
-    size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
+#if !TARGET_OS_IPHONE
+    const char *extra = getenv("DM_HEAP_EXTRA");
+    if (extra && *extra) {
+        char *end;
+        unsigned long mb = strtoul(extra, &end, 10);
+        if (*end || mb > 4096 || (mb & 1)) die("[RED] DM_HEAP_EXTRA must be an even number of MiB from 0 to 4096");
+        g_extra_heap = (size_t)mb << 20;
+        LOG("[mem] DM_HEAP_EXTRA: +%lu MiB, application pool %.2f GiB", mb, APP_POOL / 1073741824.0);
+    }
+#endif
+    size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000 + g_extra_heap;
     size_t stack_offset = 0x10000000 + heap_cap;
     size_t base_stack = dm_stack_size(), stack = base_stack;
     size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
@@ -595,7 +610,6 @@ static void mem_init(void) {
 // and hands the whole block to its own StandardAllocator (main+0x32137a0) -- so heap size = pool − image footprint, it has only as much as the host reports.
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
-#define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap
@@ -1318,9 +1332,9 @@ static void monolith_region(uint64_t *r, int param) {
     if (cap <= MONOLITH_FIRST_ARENA + (256ULL << 20))
         LOG("[RED] [mem] Monolith allocator region: %.2f GB alias room (%d container%s -> %.2f GB each) leaves too little room beyond the 4.00 GB first arena (requires increased-memory-limit on iOS or a larger DM_ALIAS_SIZE)",
             room / 1073741824.0, total, total == 1 ? "" : "s", cap / 1073741824.0);
-    else if (mem_map_limit_on() && cap <= DM_GAME_APP_POOL)
+    else if (mem_map_limit_on() && cap <= APP_POOL)
         LOG("[RED] [mem] Monolith allocator region: %.2f GB does not exceed the %.2f GB application pool (the startup physical-memory probe needs more alias room)",
-            cap / 1073741824.0, DM_GAME_APP_POOL / 1073741824.0);
+            cap / 1073741824.0, APP_POOL / 1073741824.0);
     if (!cap) {
         r[0] = MONOLITH_REGION_ORIG;
         return;

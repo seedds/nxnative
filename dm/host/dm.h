@@ -149,6 +149,7 @@ typedef struct {
     uint64_t fps_state_off;    // frame step state page (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 main); 0 = none
     uint32_t step_max;         // the largest step the frame step stubs give the game (the fixups table's STEP_MAX, patch_nso.py ctx.step_max); 0 = FSTEP_MAX
     uint32_t render_scale_max; // a render-scale stub's largest scale (the fixups table's RENDER_SCALE, patch_nso.py): DM_RENDER_SCALE is held to it; 0 = no such stub
+    int native_canvas;         // frame-step page +0x2c0 capacity, +0x2c8 request, +0x2d0 and +0x2d8 guest state
     int fstep_t120;            // the frame step stub takes its step in ticks of 1/120 s (the FRAME_STEP_120 capability: state +0x38 120, and 40 fps)
     int fstep_variable;        // the rewritten main consumes elapsed-time steps at the 60 fps target
     int movie_native_color_keys; // the movie SDK's MediaData uses the native buffer's colour index directly (MOVIE_NATIVE_COLOR_KEYS)
@@ -313,6 +314,11 @@ int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size);   // 0 ok, -1 ou
 int dm_exl_mod_modules(const char **names, int n, int room);   // adds prepared mod code plugins from DM_ROMFS_OVERLAY before sdk (Mac only); returns new count
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size);
 void dm_exl_sync_all(void);
+#if !TARGET_OS_IPHONE
+int dm_canvas_enabled(void);
+void dm_canvas_start(unsigned widest);
+int dm_canvas_screen(int fullscreen, unsigned w, unsigned h);
+#endif
 void dm_mods_report(void);   // once in main after preload joins (main.c): the mods the run starts with, as "mods:" lines (hle_mods.c), which scripts/bug_report.py reads
 void dm_guest_heap_range(uint64_t *base, size_t *open_len);   // hle_svc.c: the guest heap's base and opened length (guest addresses), 0 / 0 when none
 int dm_guest_heap_read(uint64_t addr, void *out, size_t len);    // hle_svc.c: hole-free guest heap read for the cheat VM (under the memory lock); 0 = ok, 1 = a byte outside the opened span

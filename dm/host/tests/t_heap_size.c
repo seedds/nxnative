@@ -127,7 +127,24 @@ static void used_memory(size_t heap_size) {
     assert(r[0] == 0 && r[1] == heap_size + DM_GAME_MEM_USED);
 }
 int main(void) {
+    // A graphics mod grows the heap reservation and the pool by the same
+    // amount. Test in a child so the original limits are still exercised.
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        setenv("DM_HEAP_EXTRA", "1600", 1);
+        mem_init();
+        const uint64_t extra = 1600ull << 20;
+        assert(g_heap_cap == RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000 + extra);
+        uint64_t r[31] = {0, I_TotalMem};
+        assert(svc_dispatch(0x29, r, 0) == 0 && r[0] == 0 && r[1] == DM_GAME_APP_POOL + extra);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    unsetenv("DM_HEAP_EXTRA");
     mem_init();
+    assert(APP_POOL == DM_GAME_APP_POOL);
     page = (size_t)getpagesize(); g_heap_cap = 4 * page;
     assert(g_heap_cap < APP_POOL);
     // The reservation stays lazy; only four host pages of its heap are used.

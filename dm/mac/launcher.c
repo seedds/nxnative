@@ -327,6 +327,16 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     if (!dm_mac_launcher(window)) return 0;   // Quit: no game
+    // Resolve the switch after saved choices and launch overrides. The overlay
+    // travels with the app. A player-supplied directory remains authoritative.
+    const char *canvas = getenv("DM_CANVAS_4K");
+    if (canvas && !strcmp(canvas, "1")) {
+        snprintf(p, sizeof p, "%s/canvas-4k/.canvas-4k", dm);
+        if (!access(p, R_OK)) {
+            *strrchr(p, '/') = 0;
+            setenv("DM_CANVAS_4K", p, 1);
+        }
+    }
     saved_controls();
     int active_user = account_user();
     dm_prewarm_upload_schedule();

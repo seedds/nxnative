@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include "hle.h"
+#include "native_canvas.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
@@ -578,6 +579,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
+        else if (!strcmp(key, "NATIVE_CANVAS")) m->native_canvas = v != 0;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
@@ -665,18 +667,83 @@ int dm_fps_variable;   // elapsed-time steps selected at startup on a build that
 static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
+static int g_native_canvas;
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
 static void install_fps_state(module_t *m) {
     size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    if (m->native_canvas && need < 0x2e0) need = 0x2e0;
+    if (m->native_canvas && (m->fps_state_off & 7)) die("%s: unaligned canvas state", m->name);
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
+    g_native_canvas = m->native_canvas;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
 }
 static int g_fps_cut_active;
 int dm_fps_cut_active(void) { return g_fps_cut_active; }
+#if !TARGET_OS_IPHONE
+// The Mac thread publishes one packed request. The game's frame thread latches
+// it at the display update before it computes the crop and resizes its views.
+static dm_canvas_policy g_canvas;
+static int g_canvas_ready;
+int dm_canvas_enabled(void) { return g_canvas_ready; }
+
+int dm_canvas_screen(int fullscreen, unsigned w, unsigned h) {
+    if (!g_canvas.capacity) return 0;
+    unsigned width = dm_canvas_target(g_canvas, fullscreen, w, h);
+    uint64_t size = dm_canvas_extent(width);
+    uint64_t *request = (uint64_t *)(dm_fps_state + 0x2c8);
+    if (__atomic_exchange_n(request, size, __ATOMIC_RELEASE) == size) return width != g_canvas.stock;
+    LOG("%s: %s canvas %ux%u (display %ux%u, capacity %u, Render Scale %.3f)", g_fps_mod,
+        !fullscreen ? "window" : width == dm_canvas_fit(w, h) ? "fullscreen" : "stock fallback",
+        width, (unsigned)(size >> 32), w, h, g_canvas.capacity, g_canvas.scale);
+    return width != g_canvas.stock;
+}
+
+void dm_canvas_start(unsigned widest) {
+    if (!g_canvas_ready || !widest) return;
+    const char *dir = getenv("DM_CANVAS_4K");
+    char path[PATH_MAX], build[33];
+    unsigned normal, normal_mb, maximum, maximum_mb;
+    dm_canvas_policy p = {0};
+    if (!dir || !strcmp(dir, "1")) {
+        LOG("[RED] native fullscreen canvas needs the generated resource directory");
+        return;
+    }
+    if (strchr(dir, ':') || snprintf(path, sizeof path, "%s/.canvas-4k", dir) >= (int)sizeof path)
+        die("[RED] DM_CANVAS_4K needs a single overlay directory");
+    FILE *f = fopen(path, "r");
+    if (!f) { LOG("[RED] no fullscreen canvas metadata at %s, keeping the original canvas", path); return; }
+    int n = fscanf(f, "%32[0-9a-f] native-v1 %u %u %u %u %u %u %u", build, &p.stock, &p.scene,
+                   &p.ratio, &normal, &normal_mb, &maximum, &maximum_mb);
+    fclose(f);
+    if (n != 8 || strcmp(build, dm_main_build()) || !p.scene || !p.ratio || p.scene > p.stock ||
+        p.stock > normal || normal > maximum || maximum > 16384 || (p.stock | normal | maximum) % 16 ||
+        normal_mb > 4096 || maximum_mb > 4096 || ((normal_mb | maximum_mb) & 1)) {
+        LOG("[RED] incompatible fullscreen canvas metadata at %s, keeping the original canvas", path);
+        return;
+    }
+    memcpy(&p.scale, dm_fps_state + 0x10, sizeof p.scale);
+    // Reserve for the connected displays once. The game owns the swap chain
+    // for the session. Only the active crop and scene targets change in play.
+    p.capacity = widest <= p.stock ? p.stock : widest <= normal ? normal : maximum;
+    if (p.capacity > p.stock) {
+        const char *mods = getenv("DM_ROMFS_OVERLAY");
+        char extra[16], *list = NULL;
+        snprintf(extra, sizeof extra, "%u", p.capacity == normal ? normal_mb : maximum_mb);
+        if (asprintf(&list, "%s/%u%s%s", dir, p.capacity, mods && *mods ? ":" : "", mods ? mods : "") < 0 ||
+            setenv("DM_ROMFS_OVERLAY", list, 1) || setenv("DM_HEAP_EXTRA", extra, 0))
+            die("[RED] cannot activate the fullscreen canvas overlay");
+        free(list);
+    }
+    uint64_t capacity = dm_canvas_extent(p.capacity);
+    memcpy(dm_fps_state + 0x2c0, &capacity, sizeof capacity);
+    g_canvas = p;
+    dm_canvas_screen(0, 0, 0);
+}
+#endif
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
@@ -729,6 +796,10 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
+#if !TARGET_OS_IPHONE
+    const char *canvas = getenv("DM_CANVAS_4K");
+    g_canvas_ready = g_native_canvas && canvas && *canvas && strcmp(canvas, "0") && !(dyn && sc == 1.0f);
+#endif
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }

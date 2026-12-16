@@ -464,7 +464,7 @@ $(B)/t_input_map: t_input_map.c ../input_map.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_input_map.c
 # Mac presentation layer opacity policy (mirrored fullscreen workaround, issue #1821).
 run: $(B)/t_front_present
-$(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
+$(B)/t_front_present: t_front_present.c ../front_mac_present.h ../native_canvas.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_present.c
 # Apple CAMetalLayer SDR <-> HDR color-space round trip (front_hdr_apple.h).
 run: $(B)/t_front_hdr

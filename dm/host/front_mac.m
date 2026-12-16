@@ -21,6 +21,7 @@
 #include "dm.h"
 #include "front_role.h"
 #include "front_mac_present.h"
+#include "native_canvas.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
 #include "dm_input.h"
@@ -100,6 +101,28 @@ static CGSize screen_native_pixels(NSScreen *screen) {
     if ((screen.frame.size.width < screen.frame.size.height) != (size.width < size.height))
         size = CGSizeMake(size.height, size.width);
     return size;
+}
+
+unsigned front_canvas_width(void) {
+    if (dm_opmode() != 1) return 0;   // only docked mode has the matching scene and canvas sizes
+    @autoreleasepool {
+        if (front_mac_window_top(getenv("DM_WINDOW_TOP")) == FRONT_MAC_TOP_SPACES) return 0;
+        unsigned widest = 0;
+        for (NSScreen *screen in NSScreen.screens) {
+            CGSize px = screen_native_pixels(screen);
+            unsigned w = dm_canvas_fit((unsigned)px.width, (unsigned)px.height);
+            if (w > widest) widest = w;
+        }
+        return widest;
+    }
+}
+
+static _Atomic int g_canvas_native;
+int front_native_canvas(void) { return g_canvas_native; }
+static void canvas_sync(NSScreen *screen, int fullscreen) {
+    if (!dm_canvas_enabled()) return;
+    CGSize px = screen_native_pixels(screen);
+    g_canvas_native = dm_canvas_screen(fullscreen, (unsigned)px.width, (unsigned)px.height);
 }
 
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
@@ -1273,7 +1296,11 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     l.contentsScale = backing;
     NSSize px = [self convertSizeToBacking:self.bounds.size]; if (px.width < 1 || px.height < 1) return;
     int full = win_fullscreen(self.window), hidpi = backing > 1.0;
-    CGSize native = full && hidpi ? screen_native_pixels(self.window.screen) : CGSizeZero;
+    CGSize native = full && (hidpi || g_canvas_native) ? screen_native_pixels(self.window.screen) : CGSizeZero;
+    // A scaled desktop can also be smaller than its panel. When the native
+    // canvas fills the display, avoid shrinking it before compositing.
+    if (g_canvas_native && full && native.width && native.height &&
+        NSEqualSizes(self.bounds.size, self.window.screen.frame.size)) px = native;
     double scale = front_mac_drawable_scale(full, hidpi, px.width, px.height, native.width, native.height);
     if (scale < 1) px = CGSizeMake(fmax(1.0, round(px.width * scale)), fmax(1.0, round(px.height * scale)));
     if (CGSizeEqualToSize(l.drawableSize, px)) return;
@@ -2680,13 +2707,13 @@ void front_run(void (*guest)(void)) {
         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
-        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) { canvas_sync(win.screen, g_fullscreen); [v fitDrawable]; } layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) { canvas_sync(win.screen, g_fullscreen); [v fitDrawable]; } layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
         // Refit even if AppKit kept the view size and backing scale across a fullscreen or screen change.
         [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); canvas_sync(win.screen, 1); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; canvas_sync(win.screen, 0); screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);

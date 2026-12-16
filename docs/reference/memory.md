@@ -92,6 +92,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** the alias region was set to exactly 64 GB (`0x1000000000`), leaving 128 MB for the initial heap. Since GitHub issue #2278 the guesser has no Unreal layout: Unreal games with virtual address memory take the 5 GB block of every such game, whose 4.375 GB alias region leaves the same 128 MB before the heap check measures the game ([Provisional Unreal profiles asked an iPhone for 64 GB](#provisional-unreal-profiles-asked-an-iphone-for-64-gb)). `test_profile_guess.py` checks the partition through the real profile generator.
 - **Found on:** [SHIN MEGAMI TENSEI V: Vengeance](../../dm/games/010069C01AB82000/README.md) 1.0.3, whose C library asks for 6 MB.
 
+### Additional heap for larger render targets on Mac
+
+- **Symptom:** a graphics mod raises a render-target allocator's budget above what fits in the original guest heap.
+- **Cause:** the game divides its root heap among the children in its resource file. The root heap is bounded both by the reserved virtual range and by the application pool shared with physical mappings.
+- **Fix:** `DM_HEAP_EXTRA` requests the same extra MiB for the heap reservation and the pool on a 64-bit Mac guest. It is opt-in, in even MiB up to 4096. The alias and stack capacities stay unchanged. GetInfo, heap growth, file backing and MapPhysicalMemory account against the enlarged pool. The game's own allocator configuration must still reserve enough for its targets.
+- **Check:** `make -C dm/host/tests GAME=0400486024DEC000 heap_size` checks both the pool reported by GetInfo and the heap region with and without extra room.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#native-fullscreen-canvas-on-mac).
+
 ### Heap sized from the application pool less used memory
 
 - **Symptom:** `nnMain` returns right after `nv::InitializeGraphics`, with no error (Hyrule Warriors: Age of Calamity); `[mem] SetHeapSize … + modules … > app pool` (Monster Hunter Rise), `[mem] SetHeapSize … + modules 0x5c00000 > app pool` (Catherine: Full Body), an `nn::diag` abort in `nninitStartup` after `[mem] SetHeapSize 0xc9400000 + modules 0x4400000 > app pool 0xcd500000` (MIO: Memories in Orbit; the host now logs `[mem] SetHeapSize … > app pool … less used memory …`); `SetHeapSize` asks for almost the whole application pool and fails at boot (Metroid Dread: 0xc9400000, larger than the heap region); the memory pool for the game's 96 MB GPU heap has no storage (`MemoryPoolInitialize` red line), then a null read at `main+0x2eb954` (Catherine: Full Body); heap allocations fail late in a busy scene.

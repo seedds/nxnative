@@ -1189,6 +1189,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** in `front_mac.m`, `fitDrawable` fits a scaled HiDPI (`backingScaleFactor > 1`) fullscreen backing size within the display's native pixel dimensions, preserving aspect ratio. `screen_native_pixels` reads modes marked `kDisplayModeNativeFlag` (with `kCGDisplayShowDuplicateLowResolutionModes`) and accounts for rotation. Windows, unscaled 1× modes, smaller backing sizes and screens without a known native mode keep their backing size. Fullscreen and screen changes refit the drawable even when the view size stays the same.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) on an HP M27P.
 
+### Render Scale changes when the output canvas grows
+
+- **Symptom:** moving a game to a larger output canvas raises the scene resolution at the same saved Render Scale. A fixed override in the app's environment then locks the launcher control.
+- **Cause:** some games express their internal resolution as a fraction of the output. The in-game upscaler may also limit how small its input can get. Changing only the window, or only the resource file, can break the relationship between those sizes.
+- **Fix:** reserve the largest needed swapchain size once and use the game's display update to change its active crop and render targets. Mac fullscreen and screen-change notifications publish a packed size at frame-step state +0x2c8. The game latches it at +0x2d0 on its own thread. The view-size update records the canvas it used at +0x2d8 and normalizes the scene before the existing Render Scale multiplier. A zero request leaves the original code in control. The [memory budget](memory.md#additional-heap-for-larger-render-targets-on-mac) follows capacity, independent of the active rectangle.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#native-fullscreen-canvas-on-mac).
+
 ### The present upscales through MetalFX
 
 - **Symptom:** a game that renders below the screen's resolution looks soft on a phone, in a large Mac window or on a 4K screen.

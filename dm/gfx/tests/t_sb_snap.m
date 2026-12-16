@@ -326,6 +326,7 @@ int main(void) { @autoreleasepool {
     P(nvnCommandBufferBindStorageBuffers)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, 2, rgs);
     P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
     NVNcommandHandle h6b = P(nvnCommandBufferEndRecording)(&cmd);
+    uint64_t fence6 = mtl_last_fence();
     nvn_queue_test_hold(1);
     NVNsync s6a, s6b;
     submit_async(h6a, &s6a);
@@ -333,7 +334,21 @@ int main(void) { @autoreleasepool {
     nvn_queue_test_hold(0);
     wait_sync(&s6a);
     wait_sync(&s6b);
-    CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu, "cross-submission in-flight GPU write invalidates RO SSBO snapshot");
+    CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu && mtl_last_fence() >= fence6 + 2,
+          "cross-submission in-flight GPU write invalidates RO SSBO snapshot");
+
+    // 6b. Unfenced back-to-back compute submits without an explicit barrier must not coalesce into one
+    //     unbarriered compute encoder (#4129): h6a commits first so h6b sees its write across a queue barrier.
+    u32_at(RO_IN_OFF)[0] = 0x00002222u;
+    memset(memory + OUT_OFF, 0, 64);
+    uint64_t fence6b = mtl_last_fence();
+    nvn_queue_test_hold(1);
+    P(nvnQueueSubmitCommands)(&queue, 1, &h6a);
+    NVNsync s6c; submit_async(h6b, &s6c);
+    nvn_queue_test_hold(0);
+    wait_sync(&s6c);
+    CHECK(u32_at(OUT_OFF)[0] == 0xCAFEBABEu && mtl_last_fence() >= fence6b + 2,
+          "unfenced back-to-back compute submits commit separately and preserve GPU write-to-read order");
 
     // 7. Same-dispatch writable-slot alias (both sized and size-0) MUST refuse the snapshot.
     //    Warm up prog_alias first.

@@ -6,7 +6,7 @@ void objc_autoreleasePoolPop(void *);
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
-typedef struct nq_receipt { unsigned refs, published; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
+typedef struct nq_receipt { unsigned refs, published, fenced; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
 typedef struct nq_signal { volatile uint32_t *event; unsigned mode; uint32_t value; } nq_signal;
 typedef struct nq_node {
     struct nq_node *next;
@@ -306,21 +306,24 @@ static void *nq_worker(void *unused) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
                     mtl_sbq_set(NULL); mtl_b2tq_set(NULL, NULL); mtl_ubq_set(NULL);
-                    if (cap_on || cur->signal_count) break;
+                    if (cap_on || cur->signal_count || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
                     nq_node *nx = NULL;
                     pthread_mutex_lock(&nq_mu);
+                    int fenced = 0;
                     while (q->first && !q->first->first && !q->first->open) {
                         nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
+                        if (ej->receipt->fenced) fenced = 1;
                         ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
                     }
                     int other_ready = 0;
                     for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
-                    if (!nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
+                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
                         nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
                         nx->next = NULL; b_tail->next = nx; b_tail = nx;
                     }
                     pthread_mutex_unlock(&nq_mu);
                     if (!nx) break;
+                    mtl_sub_coalesce_step();
                     cur = nx;
                 }
                 fence=mtl_sub_commit();
@@ -857,7 +860,7 @@ int nvn_queue_present_gpu_wait_timeout(uint64_t ticket, uint64_t timeout_ns, int
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
-    if(p->tail) nq_set_sync(s,p->tail); else { nq_release_sync_locked(s); s->fenced=1; s->fence=p->physical; }
+    if(p->tail) { p->tail->fenced = 1; nq_set_sync(s,p->tail); } else { nq_release_sync_locked(s); s->fenced=1; s->fence=p->physical; }
     // A new queue fence replaces the previous sync state. Storm 4 finalizes
     // the old state before fencing and exporting the same slot to OpenGL.
     s->magic = MAGIC('S', 'Y', 'N', 'C');

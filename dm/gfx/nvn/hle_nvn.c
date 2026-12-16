@@ -4539,19 +4539,25 @@ void nvn_shadow_writeback(uint64_t a, uint64_t n) {
     pthread_mutex_unlock(&g_vp_mu);
 }
 // Sync CPU writes to physical pages behind shadowed sparse mappings at the start of each submission's replay (mtl_sub_begin)
+static uint64_t g_sh_seen_sw, g_sh_seen_adds, g_sh_seen_dirty;
+int nvn_shadow_pending(void) {
+    if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed)) return 0;
+    if (atomic_load_explicit(&g_sh_untracked, memory_order_acquire))
+        return nvn_dirty_now() != g_sh_seen_dirty;
+    return nvn_dirty_shadow_writes() != g_sh_seen_sw || nvn_dirty_adds() != g_sh_seen_adds;
+}
 void nvn_shadow_sync(void) {
     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed)) return;
-    static uint64_t seen_sw, seen_adds, seen_dirty;
     uint64_t sw = nvn_dirty_shadow_writes(), adds = nvn_dirty_adds();
     int untracked = atomic_load_explicit(&g_sh_untracked, memory_order_acquire) != 0;
-    if (!untracked && sw == seen_sw && adds == seen_adds) return;
+    if (!untracked && sw == g_sh_seen_sw && adds == g_sh_seen_adds) return;
     uint64_t pg = (uint64_t)getpagesize(), copied = 0, now = 0;
     pthread_mutex_lock(&g_vp_mu);
     untracked = atomic_load_explicit(&g_sh_untracked, memory_order_acquire) != 0;
     if (untracked) {
         now = nvn_dirty_now();
-        if (now == seen_dirty) { pthread_mutex_unlock(&g_vp_mu); return; }
-    } else if (sw == seen_sw && adds == seen_adds) {
+        if (now == g_sh_seen_dirty) { pthread_mutex_unlock(&g_vp_mu); return; }
+    } else if (sw == g_sh_seen_sw && adds == g_sh_seen_adds) {
         pthread_mutex_unlock(&g_vp_mu); return;
     }
     for (int i = 0; i < g_nvp; i++) { struct vpool *v = g_vp[i];
@@ -4582,8 +4588,8 @@ void nvn_shadow_sync(void) {
             }
         }
     }
-    seen_sw = sw; seen_adds = adds;
-    if (untracked) seen_dirty = now;
+    g_sh_seen_sw = sw; g_sh_seen_adds = adds;
+    if (untracked) g_sh_seen_dirty = now;
     pthread_mutex_unlock(&g_vp_mu);
     if (copied) { uint64_t n = atomic_fetch_add(&g_sh_sync, 1) + 1; if (n == 1 || !(n & (n - 1))) LOG("[nvn] sparse pool shadow copies: %llu CPU syncs (last %llu KB)", (unsigned long long)n, (unsigned long long)(copied >> 10)); }
 }

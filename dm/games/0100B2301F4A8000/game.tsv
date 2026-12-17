@@ -1,0 +1,28 @@
+# Life is Strange: Double Exposure 1.0.3, Unreal Engine 5, Nintendo SDK 18.3.2.
+title_id	0100B2301F4A8000
+program_id	0100B2301F4A8000
+name	Life is Strange: Double Exposure
+ipa	LifeIsStrangeDoubleExposure.ipa
+app_category	public.app-category.games
+
+build	v196608	1.0.3	main=bbea8745a78937506089cc5157e8b95b	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v196608
+shader_versions	v196608
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Chronos/Content/Paks/pakchunk0-Switch.ucas
+zip_store	.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# The shared Unreal rules handle the engine reservation and FMallocBinned3.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# main.npdm declares 20 MiB of system resources.
+sys_resource	0x1400000
+
+# Match the near-zero depth mode selected at startup.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Life is Strange: Double Exposure shaders

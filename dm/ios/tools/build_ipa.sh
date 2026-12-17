@@ -29,6 +29,10 @@ case ${DM_ENTITLEMENTS-} in
   '' | /*) ;;
   *) DM_ENTITLEMENTS=$PWD/$DM_ENTITLEMENTS ;;
 esac
+case ${DM_MFXSWITCH_PROVIDER-} in
+  '' | /*) ;;
+  *) export DM_MFXSWITCH_PROVIDER=$PWD/$DM_MFXSWITCH_PROVIDER ;;
+esac
 cd "$(dirname "$0")/.." || exit 1
 IOS_SOURCE=$PWD; IOS=$PWD; DM=$(cd .. && pwd)
 t() { echo "[$(date +%T)] $*"; }; die() { t "FAIL: $*"; exit 1; }
@@ -152,7 +156,7 @@ if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (th
   done < <(prog_rows); prog_back
 else J=(); [ -f "$(dirname "$ROMFS")/jit/jit.img" ] && J=(--jit "$(dirname "$ROMFS")/jit/jit.img")
   F=$("${DM_PYTHON:-python3}" tools/gen_embed.py ${J[@]+"${J[@]}"} "$PATCHED" Gen/embed.S $MODS) || die "gen_embed"; fi
-"${DM_PYTHON:-python3}" tools/mfxswitch.py >> Gen/dm.xcconfig || die "MFXSwitch SDK"
+"${DM_PYTHON:-python3}" "$DM/tools/mfxswitch.py" iOS >> Gen/dm.xcconfig || die "MFXSwitch SDK"
 echo "OTHER_LDFLAGS = \$(inherited) \$(DM_FRAMEWORKS) \$(DM_MFX_LIBS) $F" >> Gen/dm.xcconfig
 # One program's tables into TD: the rewriter's, the shader tables and the launcher's settings
 program_tables() {

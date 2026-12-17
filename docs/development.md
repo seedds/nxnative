@@ -668,10 +668,10 @@ Signing: `pack_app.py` signs the inner host first, then the bundle (`codesign --
 
 ## MFXSwitch temporal upscaling
 
-Set `DM_MFXSWITCH=1` at build time for games that use [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx). System MetalFX remains the fallback. Use trusted providers only. NxNative does not verify their signatures.
+For personal builds of [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx) games, set `DM_MFXSWITCH=1`. Set `DM_MFXSWITCH_PROVIDER` to a trusted provider directory containing `manifest.json`, or let the builder try `/Library/Application Support/MFXSwitch/default` and then other registrations. Missing frameworks fall back to system MetalFX. NxNative does not verify signatures.
 
-- **macOS** links the [model-free runtime](../dm/third_party/mfxswitch/README.md) and follows `~/Library/Application Support/MFXSwitch/default` at launch. Choose the model in the provider’s manager.
-- **iOS** bundles the default provider’s runtime and models at build time. Override the provider with `DM_MFXSWITCH_IOS_PROVIDER=<id>`. The launcher’s **Temporal upscaler** defaults to **System MetalFX**.
+- **macOS** links the model-free `macOS/MFXSwitchRuntime.framework`. The runtime follows the system default at launch.
+- **iOS** links `iOS/MFXSwitchRuntime.framework` and copies `MFXSwitch.bundle` into the app. `DM_MFXSWITCH_IOS_PROVIDER` selects a registered ID when no path is given. **Temporal upscaler** defaults to **System MetalFX**.
 
 ## Build and run on a device with Xcode
 

@@ -125,10 +125,12 @@ MFX_INPUTS = echo 0
 MFX_LIB =
 # iOS uses make -n to derive its sources and flags, then links its own runtime.
 ifeq ($(MSL_SDK):$(value DM_MFXSWITCH),macosx:1)
-DM_MFXSWITCH_SDK ?= ../third_party/mfxswitch
-MFX_FLAGS = -DDM_MFXSWITCH=1 -I"$(DM_MFXSWITCH_SDK)/include"
-MFX_LIB = "$(DM_MFXSWITCH_SDK)/lib/libMFXSwitchRuntime.a"
-MFX_INPUTS = shasum -a 256 $(MFX_LIB) "$(DM_MFXSWITCH_SDK)/include/"*.h
+MFX_DIR := $(shell "$(PYTHON)" ../tools/mfxswitch.py macOS '$(subst ','"'"',$(value DM_MFXSWITCH_PROVIDER))')
+ifneq ($(MFX_DIR),)
+MFX_FLAGS = -DDM_MFXSWITCH=1 -F$(MFX_DIR)
+MFX_LIB = -F$(MFX_DIR) -framework MFXSwitchRuntime
+MFX_INPUTS = shasum -a 256 $(MFX_DIR)/MFXSwitchRuntime.framework/MFXSwitchRuntime $(MFX_DIR)/MFXSwitchRuntime.framework/Headers/*.h
+endif
 endif
 $(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += $(MFX_FLAGS)
 $(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(MFX_STAMP)

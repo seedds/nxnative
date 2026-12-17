@@ -38,18 +38,25 @@ def dry_run_generated_headers(target: str, *extra_args: str) -> set[str]:
 
 class HostHeaders(unittest.TestCase):
     def test_mfxswitch_mac_sdk_is_opt_in_and_mac_only(self):
+        tmp = tempfile.TemporaryDirectory(prefix='Host SDK ')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'manifest.json').write_text('{"schemaVersion":2,"id":"test.host","name":"Host","overrides":["temporal-upscaling"]}')
+        for name in ('MFXSwitchRuntime', 'Headers/MFXSwitchRuntime.h', 'Modules/module.modulemap'):
+            file = root / 'macOS/MFXSwitchRuntime.framework' / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text('test')
         for sdk, enabled in [('iphoneos', '1'), ('macosx', '0'), ('macosx', '1')]:
             with self.subTest(sdk=sdk, enabled=enabled):
                 active = sdk == 'macosx' and enabled == '1'
-                root = '/example/Host SDK' if active else ''
                 cmd = ['make', '-s', '-n', '-B', '-C', str(REPO / 'dm/host'), f'GAME={GAME}',
-                       f'MSL_SDK={sdk}', f'DM_MFXSWITCH={enabled}', f'DM_MFXSWITCH_SDK={root}', 'dmhost']
+                       f'MSL_SDK={sdk}', f'DM_MFXSWITCH={enabled}', f'DM_MFXSWITCH_PROVIDER={root}', 'dmhost']
                 lines = subprocess.check_output(cmd, text=True).splitlines()
                 compile_line = next(l for l in lines if '-c ../gfx/nvn/nvn_mtl.m ' in l)
                 link = next(l for l in lines if f' -o gen/{GAME}/dmhost ' in l)
                 self.assertEqual('-DDM_MFXSWITCH=1' in compile_line, active)
-                self.assertEqual('-I"/example/Host SDK/include"' in compile_line, active)
-                self.assertEqual('libMFXSwitchRuntime.a' in link, active)
+                self.assertEqual(str(root.resolve() / "macOS") in compile_line, active)
+                self.assertEqual('-framework MFXSwitchRuntime' in link, active)
 
     def test_host_headers_covers_every_generated_header_of_dmhost(self):
         for sdk in ('macosx', 'iphoneos'):

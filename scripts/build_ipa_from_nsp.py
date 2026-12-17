@@ -52,6 +52,7 @@ import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
 import exefs_patch   # ExeFS code patches of mods (IPS, IPS32, pchtxt) baked into modules before rewriting
 import nso   # the code module loader: nso.Error is a damaged module (its file cut short or not what its header says)
+import mfxswitch
 import tree_tar   # one file in place of a build's folders of many small files
 import shader_lib   # the shader libraries as one file, read in place
 import shader_cache   # the compile cache as one file, read in place
@@ -2520,9 +2521,10 @@ def build_mac_host(repo, out, env, logs, g):
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    # Resolve relative SDK paths before make changes directory to dm/host.
-    if env.get('DM_MFXSWITCH') == '1' and env.get('DM_MFXSWITCH_SDK'):
-        env = dict(env, DM_MFXSWITCH_SDK=str(Path(env['DM_MFXSWITCH_SDK']).expanduser().absolute()))
+    # Pin one registration across the stamp, dry run and actual build.
+    if env.get('DM_MFXSWITCH') == '1':
+        provider = mfxswitch.select('macOS', env)
+        env = dict(env, DM_MFXSWITCH_PROVIDER=str(provider.root)) if provider else dict(env, DM_MFXSWITCH='0')
     stamp = f'gen/{g.id}/obj/mfxswitch.flag'
     run(['make', '-s', f'GAME={g.id}', 'host_headers', stamp, 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / f'gen/{g.id}/dmhost'

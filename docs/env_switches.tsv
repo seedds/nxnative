@@ -145,7 +145,7 @@ DM_METAL_CAPTURE	diagnostic	`=1` makes `build_ipa.sh` produce a build that can w
 DM_METAL_HUD	player	`1` shows Apple's Metal performance HUD over the game (frame rate, frame and GPU time, memory)
 DM_MFXSWITCH	switch	Set to `1` at build time to enable MFXSwitch. Mac hosts discover the default provider at launch. iOS builds link one provider. Unset or `0` disables support
 DM_MFXSWITCH_IOS_PROVIDER	switch	With `DM_MFXSWITCH=1`, select a registered provider ID for the iOS build instead of the registry default. An unavailable selection falls back to system MetalFX
-DM_MFXSWITCH_SDK	path	Optional macOS Runtime SDK directory overriding the vendored copy when building with `DM_MFXSWITCH=1`
+DM_MFXSWITCH_PROVIDER	path	Optional MFXSwitch provider root for macOS and iOS builds. Takes precedence over registered providers
 DM_MIC	player	`1` lets a game use the Mac's microphone through SDK polling input streams or legacy AudioIn, after macOS grants access. Off by default. A packed Mac app asks before launching the host, including with the settings window hidden
 DM_MIC_DEVICE	player	Core Audio input device UID for Mac microphone capture. Unset or `default` follows the system default. If the selected device is absent, capture uses the system default until it returns
 DM_MIC_GAIN	player	Gain on the Mac microphone before the soft limiter, from 1 to 8 (default 1)

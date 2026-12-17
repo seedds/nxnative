@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 IOS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(IOS / 'tools'))
+sys.path.insert(0, str(IOS.parent / 'tools'))
 import mfxswitch
 
 
@@ -28,7 +28,7 @@ class RegistryTests(unittest.TestCase):
         (self.registry / 'providers/test.local').symlink_to(self.root)
         (self.registry / 'default').symlink_to('providers/test.local')
         self.sdk = self.root.parent / 'Shared'
-        env = patch.dict(os.environ, DM_MFXSWITCH='1', DM_MFXSWITCH_IOS_PROVIDER='')
+        env = patch.dict(os.environ, DM_MFXSWITCH='1', DM_MFXSWITCH_IOS_PROVIDER='', DM_MFXSWITCH_PROVIDER='')
         env.start()
         self.addCleanup(env.stop)
         (self.root / 'iOS').symlink_to('../Shared')
@@ -59,19 +59,39 @@ class RegistryTests(unittest.TestCase):
         (root / 'iOS/MFXSwitchRuntime.framework/MFXSwitchRuntime').write_text(marker)
         return root
 
-    def test_offer_and_select(self):
+    def test_compatible_fallback(self):
         self.register(self.registry, 'alt.local', 'alternate')
         other = self.register(self.registry, 'other.local', 'other')
         (other / 'iOS/MFXSwitchRuntime.framework/Headers/MFXSwitchRuntime.h').unlink()
-        self.assertFalse(self.prepare(ios=None))
-        self.assertIn('DM_MFXSWITCH_IOS_PROVIDER=alt.local', self.messages)
-        self.assertNotIn('other.local', self.messages)
-        self.assertFalse(self.gen.exists())
-        os.environ['DM_MFXSWITCH_IOS_PROVIDER'] = 'alt.local'
         self.assertTrue(self.prepare(ios=None))
+        self.assertIn('linking alt.local', self.messages)
         self.assertEqual((self.gen / 'sdk/MFXSwitchRuntime.framework/MFXSwitchRuntime').read_text(), 'alternate')
         self.assertIn('"alt.local"', (self.gen / 'sdk/provider_id.h').read_text())
         self.assertEqual(os.readlink(self.registry / 'default'), 'providers/test.local')
+
+    def test_explicit_root(self):
+        os.environ['DM_MFXSWITCH_PROVIDER'] = str(self.home / 'missing')
+        self.assertFalse(self.prepare())
+        os.environ['DM_MFXSWITCH_PROVIDER'] = str(self.root)
+        self.assertTrue(self.prepare())
+
+    def test_platform_specific_registrations(self):
+        other = self.register(self.registry, 'mac.local', 'host')
+        (other / 'iOS').rename(other / 'macOS')
+        (other / 'manifest.json').write_text(json.dumps(dict(
+            schemaVersion=2, name='Host', id='mac.local', overrides=['temporal-upscaling'])))
+        self.assertTrue(self.prepare())
+        self.assertIn('linking test.local', self.messages)
+        selected = mfxswitch.select('macOS', os.environ, self.registry)
+        self.assertTrue(selected and selected.root == other)
+        os.environ['DM_MFXSWITCH_PROVIDER'] = str(self.root)
+        self.assertIsNone(mfxswitch.select('macOS', os.environ, self.registry))
+
+    def test_named_provider(self):
+        self.register(self.registry, 'alt.local', 'alternate')
+        os.environ['DM_MFXSWITCH_IOS_PROVIDER'] = 'alt.local'
+        self.assertTrue(self.prepare())
+        self.assertIn('linking alt.local', self.messages)
 
     def test_override_requires_opt_in_and_registered_id(self):
         for key in ('../test.local', 'missing.local', str(self.root)):
@@ -144,23 +164,24 @@ class RegistryTests(unittest.TestCase):
         cmd = ['clang', '-I', IOS.parent / 'gfx/nvn', '-x', 'objective-c', '-', '-o', exe]
         subprocess.run(cmd, input=source, check=True, text=True)
         self.assertEqual(subprocess.check_output([exe], stderr=subprocess.STDOUT), b'')
-        (self.home / 'MFXSwitchRuntime.h').write_text("""
-            enum { MFXSwitchSourceProvider = 2 };
-            static int initialized;
-            void MFXSwitchInitialize(void) { ++initialized; }
-            unsigned MFXSwitchGetModelCountEx(int source) {
-                return initialized == 1 && source == MFXSwitchSourceProvider ? 4 : 0;
-            }
+        (self.framework / 'Headers/MFXSwitchRuntime.h').write_text("""
+            #include <stdio.h>
+            void MFXSwitchInitialize(void) { puts("initialized"); }
         """)
-        subprocess.run(cmd + ['-DDM_MFXSWITCH=1', '-I', self.home], input=source, check=True, text=True)
-        output = subprocess.check_output([exe], env=dict(os.environ, DM_MFXSWITCH='0'), stderr=subprocess.STDOUT)
-        self.assertIn(b'MFXSwitch: 4 provider models', output)
-
+        subprocess.run(cmd + ['-DDM_MFXSWITCH=1', '-F', self.sdk], input=source, check=True, text=True)
+        output = subprocess.check_output([exe], env=dict(os.environ, DM_MFXSWITCH='0'))
+        self.assertEqual(output.strip(), b'initialized')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Objective-C launcher')
     def test_adapter(self):
-        shutil.copyfile(IOS.parent / 'third_party/mfxswitch/include/MFXSwitchRuntime.h',
-                        self.framework / 'Headers/MFXSwitchRuntime.h')
+        (self.framework / 'Headers/MFXSwitchRuntime.h').write_text("""
+            #define MFXSWITCH_MODEL_SYSTEM "system"
+            typedef struct { const char *identifier, *name, *derivedFrom; } MFXSwitchModel;
+            void MFXSwitchInitialize(void);
+            uint32_t MFXSwitchGetModelCount(void);
+            const MFXSwitchModel *MFXSwitchGetModel(uint32_t);
+            bool MFXSwitchSelectModel(const char *);
+        """)
         self.assertTrue(self.prepare())
         subprocess.run(['clang', '-fobjc-arc', '-DDM_MFX_IOS=1', '-I', self.gen / 'sdk',
                         '-F', self.gen / 'sdk', '-framework', 'Foundation',

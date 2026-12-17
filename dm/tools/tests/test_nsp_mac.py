@@ -55,7 +55,9 @@ class Base(unittest.TestCase):
                 if target in targets: (d / 'k_b.metallib').write_bytes(b'lib')
                 if target == 'mac': (d / 'k_b.metal').write_text('MSL'); (d / 'k_b.json').write_text('{}'); (d / '_b_cas.txt').write_text(''.join(x + '\n' for x in self.cas_used))
                 (o / f'b-{CHAIN}' / 'inputs.tsv').write_text(f'# stamp\ngame\t0100535012974000\ninputs\t{INPUTS}\n')
-            for n in ('c1_full.tsv', 'cb_extent.tsv'): (self.tmp / n).write_text(f'# chain b-{CHAIN} inputs {INPUTS} 2026-10-23T00:00:00+00:00\n')
+            header = f'# chain b-{CHAIN} inputs {INPUTS} 2026-10-23T00:00:00+00:00\n'
+            (self.tmp / 'c1_full.tsv').write_text(header)
+            (self.tmp / 'cb_extent.tsv').write_text(header + '# cb-guards-v1 test\n')
             log.write_text('shaders 1: ok 1\n')
 
 

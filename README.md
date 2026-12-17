@@ -56,6 +56,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 4](dm/games/0400569027BF4000/README.md)
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
+- [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)

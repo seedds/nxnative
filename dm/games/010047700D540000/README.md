@@ -28,4 +28,6 @@ On an Apple M6 running macOS 27.2.1, the final host restored this save, entered 
 
 ## Update 2.0.1
 
-The supplied update (`v393216`) failed the RomFS table integrity check. The SHA-256 of `7363f4442ac76eedb809af25a4a18c43.nca` starts with `2d825850231c6bb2a0c75cf9ae27d56b`. All four NCAs in the base package matched their names. A clean copy of the update is needed to validate 2.0.1.
+A previous copy of the update (`v393216`) failed RomFS table integrity: the SHA-256 of `7363f4442ac76eedb809af25a4a18c43.nca` started with `2d825850231c6bb2a0c75cf9ae27d56b`. A separate copy passed extraction and integrity checks; the SHA-256 of that RomFS NCA starts with its expected content ID `7363f4442ac76eedb809af25a4a18c43`. The update uses the same profile settings, with update-specific module IDs and shader tables. All 27,795 shaders compiled for macOS on chain `c59c1f994e00`. The base remains the default and its shader coverage is unchanged.
+
+The packaged 2.0.1 app on an Apple M6 was playtested in Dots and Boxes against the CPU and in two-player local play. The logs show two DualSense controllers assigned to separate players. The longer run logged 65,700 frames, with a 16.68 ms median of window medians and a 16.74 ms median of window p95s (300 frames per window). Both recorded launches exited with code 0 and logged no `[RED]` lines. Other games and iOS were not tested on 2.0.1.

@@ -12,18 +12,8 @@ QUIET = $(if $(findstring -fsanitize,$(SAN)),,2>/dev/null)
 GINC = $(if $(strip $(GAME)),-I../gen/$(GAME) -I../../games/$(GAME),$(error GAME is not set: make GAME=<base game title ID>: $(shell python3 ../../games/game.py list | awk -F'\t' '{printf "%s (%s)  ", $$1, $$3}')))
 $(B)/t_fs $(B)/t_fs_case $(B)/t_fs_commit_list $(B)/t_fs_commit_list_tsan: ../romfs_image.h ../programs_tsv.h
 GAME_H = ../gen/$(GAME)/game_profile.h
-run: $(B)/t_hidbus $(B)/t_irsensor $(B)/t_ringcon_mac
-$(B)/t_ringcon_mac: t_ringcon_mac.m ../pad_ringcon_mac.h ../hidbus_device.h ../pad_jc1.h ../pad_pro.h ../dm_input.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -framework Foundation -framework IOKit -o $@ t_ringcon_mac.m
-$(B)/t_irsensor: t_irsensor.c ../hle_irsensor.c ../irsensor_device.h ../hle.h ../dm.h ../hle_bigstack.c $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_irsensor.c ../hle_bigstack.c
-$(B)/t_hidbus: t_hidbus.c ../hle_hidbus.c ../hidbus_device.h ../hle.h ../dm.h ../hle_bigstack.c $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_hidbus.c ../hle_bigstack.c
 run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
 	$(B)/t_language
-	$(B)/t_hidbus
-	$(B)/t_irsensor
-	$(B)/t_ringcon_mac
 	$(B)/t_heap_size
 	$(B)/t_touch
 	$(B)/t_gesture
@@ -101,6 +91,9 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_motion_pro
 	$(B)/t_motion_pro_mac
 	$(B)/t_jc1
+	$(B)/t_hidbus
+	$(B)/t_irsensor
+	$(B)/t_ringcon_mac
 	TMPDIR="$(abspath $(B))" $(B)/t_hid
 	$(B)/t_pad_hid
 	$(B)/t_pad_gip
@@ -433,6 +426,13 @@ run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
 run: $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_pad_hid_mac $(B)/t_kbd_hid_mac $(B)/t_jc1
+run: $(B)/t_hidbus $(B)/t_irsensor $(B)/t_ringcon_mac
+$(B)/t_ringcon_mac: t_ringcon_mac.m ../pad_ringcon_mac.h ../hidbus_device.h ../pad_jc1.h ../pad_pro.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -framework Foundation -framework IOKit -o $@ t_ringcon_mac.m
+$(B)/t_irsensor: t_irsensor.c ../hle_irsensor.c ../irsensor_device.h ../hle.h ../dm.h ../hle_bigstack.c $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_irsensor.c ../hle_bigstack.c
+$(B)/t_hidbus: t_hidbus.c ../hle_hidbus.c ../hidbus_device.h ../hle.h ../dm.h ../hle_bigstack.c $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_hidbus.c ../hle_bigstack.c
 $(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../stick_deadzone.h ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_jc1.c
 $(B)/t_motion_pro: t_motion_pro.c ../motion_pro.h ../motion_fusion.h | $(B)

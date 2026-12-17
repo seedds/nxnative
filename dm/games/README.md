@@ -324,6 +324,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
 | [Lies of P: Complete Edition](0400F0E024D46000/README.md) | `0400F0E024D46000` | 1.13.0 (Switch 2, Mac opening verified) | 20.5.21 (Ounce) | Unreal Engine 4.27, Bink 2, NintendoSDK_movie | NVN2 | — |
 | [Life is Strange 2](0100FD101186C000/README.md) | `0100FD101186C000` | 1.1.0 (Mac opening verified) | 13.3.0 | Unreal Engine 4.26, Wwise, CRIWARE | NVN | [60 fps target](0100FD101186C000/README.md#frame-rate) |
+| [Life is Strange: Before the Storm Remastered](010008501186E000/README.md) | `010008501186E000` | 1.0 (Mac opening verified) | 13.3.5 | Unity 2019.4.36f1 IL2CPP, CRIWARE | NVN | — |
 | [Life is Strange: Double Exposure](0100B2301F4A8000/README.md) | `0100B2301F4A8000` | 1.0.3 (Mac gameplay verified) | 18.3.2 | Unreal Engine 5, Wwise, NintendoSDK_movie | NVN | [60 fps target](0100B2301F4A8000/README.md#frame-rate) |
 | [LIMBO](01009C8009026000/README.md) | `01009C8009026000` | 1.0.3 (Mac opening verified) | 14.3.1 | Playdead's engine, Wwise | OpenGL | — |
 | [Little Nightmares](01002FC00412C000/README.md) | `01002FC00412C000` | 1.0.4 (Mac tested) | 3.5.1 | Unreal Engine 4 | NVN | — |

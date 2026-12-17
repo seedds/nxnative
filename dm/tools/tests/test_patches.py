@@ -4614,6 +4614,157 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_anvil_indirect_count_barrier_locator(self):
+        import types
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rule, = [r for r in m.MATCH_STUBS['main'] if r['name'] == 'Anvil indirect culling count barrier']
+        validate_stub(rule)
+        locate = rule['locate']
+        stub = rule['stub']
+
+        init_fn, ctor_fn, clear_fn, cull_fn, caller_fn, caller2_fn = 0x100, 0x200, 0x300, 0x400, 0x500, 0x600
+        str_layout, str_bar, str_disp = 0x2100, 0x2140, 0x2180
+        g_bar, g_disp = 0x3108, 0x3110
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(*, ctx_reg=19, binder_ctx=19, wrap_reg=21, cmd_off=0x258, cbuf_off=0x18,
+                  drop_layout=False, add_mid_barrier=False, bad_cull_off=False, duplicate=False):
+            # NVN proc-pointer initializer loading bar_str -> g_bar and disp_str -> g_disp.
+            init_w = [
+                nso_asm.ADRP(1, init_fn, str_bar),
+                0x91000021 | ((str_bar & 0xfff) << 10),
+                0xd63f0100,  # blr x8 (GetProcAddress)
+                nso_asm.ADRP(8, init_fn + 12, g_bar),
+                0xf9000100 | (((g_bar & 0xfff) // 8) << 10),  # str x0, [x8, #g_bar_lo]
+                nso_asm.ADRP(1, init_fn + 20, str_disp),
+                0x91000021 | ((str_disp & 0xfff) << 10),
+                0xd63f0100,  # blr x8
+                nso_asm.ADRP(8, init_fn + 32, g_disp),
+                0xf9000100 | (((g_disp & 0xfff) // 8) << 10),  # str x0, [x8, #g_disp_lo]
+                0xd65f03c0,
+            ]
+            # FillBatchInstanceBufferLayout constructor.
+            ctor_w = [
+                nso_asm.ADRP(1, ctor_fn, str_layout),
+                0x91000021 | ((str_layout & 0xfff) << 10),
+                0xd65f03c0,
+            ]
+
+            def make_binder(fn_addr, *, calls_ctor, b_cmd_off):
+                w = [
+                    0xaa0103e0 | binder_ctx,  # mov x<binder_ctx>, x1
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                ]
+                if calls_ctor:
+                    w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, ctor_fn))
+                w.extend([
+                    0xf9400008 | ((b_cmd_off // 8) << 10) | (binder_ctx << 5),   # ldr x8, [x<binder_ctx>, #cmd_off]
+                    0xf9400100 | wrap_reg,                                       # ldr x<wrap>, [x8]
+                    0x3900451f,                                                  # strb wzr, [x8, #0x11]
+                    0x29442408 | (wrap_reg << 5),                                # ldp w8, w9, [x<wrap>, #0x20]
+                    0x2a090101,                                                  # orr w1, w8, w9
+                ])
+                cbnz_i = len(w)
+                w.append(0)  # patched below to cbnz w1, bar_i
+                w.extend([
+                    0xf900101f | (wrap_reg << 5),                                # str xzr, [x<wrap>, #0x20]
+                    nso_asm.ADRP(8, fn_addr + (cbnz_i + 2) * 4, g_disp),
+                    0xf9400000 | ((cbuf_off // 8) << 10) | (wrap_reg << 5),      # ldr x0, [x<wrap>, #cbuf_off]
+                    nso_asm.LDRX(8, 8, (g_disp & 0xfff) // 8),
+                    0x320003e2,                                                  # mov w2, #1
+                    0x320003e3,                                                  # mov w3, #1
+                    0xd63f0100,                                                  # blr x8
+                    0xd65f03c0,
+                ])
+                bar_i = len(w)
+                w[cbnz_i] = 0x35000001 | (((bar_i - cbnz_i) & 0x7ffff) << 5)
+                w.extend([
+                    nso_asm.ADRP(8, fn_addr + bar_i * 4, g_bar),
+                    0xf9400000 | ((cbuf_off // 8) << 10) | (wrap_reg << 5),
+                    nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8),
+                    0xd63f0100,
+                    b_imm26(0x14000000, fn_addr + (bar_i + 4) * 4, fn_addr + (cbnz_i + 1) * 4),
+                ])
+                return w
+
+            def make_caller(fn_addr):
+                w = [
+                    0xaa0003e1 | (ctx_reg << 16),  # mov x1, x<ctx_reg>
+                    0xaa1f03e5,                    # mov x5, xzr
+                    0xaa1f03e6,                    # mov x6, xzr
+                ]
+                clear_off = len(w) * 4
+                w.append(b_imm26(0x94000000, fn_addr + clear_off, clear_fn))
+                w.append(0xf9400281)               # ldr x1, [x20] (clobbers x1, doesn't read x0/x8)
+                if add_mid_barrier:
+                    w.append(nso_asm.ADRP(8, fn_addr + len(w) * 4, g_bar))
+                    w.append(nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8))
+                w.append(0xaa0003e2 | (ctx_reg << 16))  # mov x2, x<ctx_reg>
+                cull_off = len(w) * 4
+                w.append(b_imm26(0x94000000, fn_addr + cull_off, cull_fn))
+                w.append(0xd65f03c0)
+                return w, clear_off, cull_off
+
+            clear_w = make_binder(clear_fn, calls_ctor=True, b_cmd_off=cmd_off)
+            cull_w = make_binder(cull_fn, calls_ctor=False, b_cmd_off=(cmd_off + 8) if bad_cull_off else cmd_off)
+            c1_w, clear_off, cull_off = make_caller(caller_fn)
+            cw = [(init_fn, init_w), (ctor_fn, ctor_w), (clear_fn, clear_w), (cull_fn, cull_w), (caller_fn, c1_w)]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            if duplicate:
+                c2_w, _, _ = make_caller(caller2_fn)
+                cw.append((caller2_fn, c2_w))
+                funcs[caller2_fn] = caller2_fn + len(c2_w) * 4
+            ro = [(str_bar, b'nvnCommandBufferBarrier\x00'), (str_disp, b'nvnCommandBufferDispatchCompute\x00')]
+            if not drop_layout:
+                ro.append((str_layout, b'FillBatchInstanceBufferLayout\x00'))
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro), clear_off, cull_off
+
+        # Positive 1: canonical offsets/registers.
+        mod1, c1_off, u1_off = build()
+        start1, found1, others1 = locate(mod1)
+        self.assertEqual((start1, others1), (caller_fn, {'clear': clear_fn, 'cull': cull_fn}))
+        self.assertEqual(found1, {'clear_call': c1_off, 'cull_call': u1_off, 'ctx_reg': 19,
+                                  'cmd_off': 0x258, 'cbuf_off': 0x18, 'barrier': g_bar - caller_fn})
+
+        # Positive 2: reallocated registers and shifted struct offsets + stub emission check.
+        mod2, c2_off, u2_off = build(ctx_reg=22, binder_ctx=23, wrap_reg=24, cmd_off=0x260, cbuf_off=0x20)
+        start2, found2, others2 = locate(mod2)
+        self.assertEqual(found2['ctx_reg'], 22)
+        self.assertEqual((found2['cmd_off'], found2['cbuf_off']), (0x260, 0x20))
+        emitted, puts = [], []
+        area = [0x10000]
+        def emit(w):
+            emitted.append(w)
+            area[0] += 4
+        ctx = types.SimpleNamespace(
+            here=lambda: area[0], emit=emit, base=start2, others=others2, found=found2,
+            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
+        )
+        stub(ctx)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], start2 + c2_off)
+        self.assertEqual(emitted[2], nso_asm.LDRX(8, 22, 0x260 // 8))
+        self.assertEqual(emitted[4], nso_asm.LDRX(0, 8, 0x20 // 8))
+
+        # Fail-closed cases.
+        for label, bad_mod in (
+            ('missing_layout_str', build(drop_layout=True)[0]),
+            ('existing_mid_barrier', build(add_mid_barrier=True)[0]),
+            ('mismatched_cull_cmd_off', build(bad_cull_off=True)[0]),
+            ('duplicate_pass', build(duplicate=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

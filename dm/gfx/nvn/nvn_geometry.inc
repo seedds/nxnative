@@ -650,6 +650,7 @@ static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     int geo_patch = !g_res_check_on && g_gme.sh == (__bridge const void *)lean && g_gme.gen == g_args_ngen[2] && sblen_ok && lean->ab_buf && (__bridge const void *)lean->ab_buf == g_gme.ab && lean->ab_off == g_gme.off;
     if (!geo_patch) args_dirty(2);
     g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty(2);
+    ad_draw_stage(lean, 2);
     g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0;
     memcpy(g_geo_bind, save, sizeof save);
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
@@ -860,10 +861,11 @@ static void mtk_encode(id<MTLRenderCommandEncoder> en_) {
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy((uint8_t *)b.contents + o, rec, 8); draw_gpu = b.gpuAddress + o; }
     [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
-    if (ts) encode_args(en, ts, 3, 0);
+    if (ts) { encode_args(en, ts, 3, 0); ad_draw_stage(ts, 3); }
     za_check(draw_gpu, "object table slot", DMSH_MESH_DRAW_SLOT);
     if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
     encode_args(en, ms, 4, 1);
+    ad_draw_stage(ms, 4);
     if (mtk_spill(ts)) {   // the task's payload slices: word 0 their count, the slices from word 4 (mesh_tasks_draw drained indirect draws, so g_mtk.count is exact)
         uint64_t slice = ((uint64_t)ts->mesh_payload + 15u) & ~15ull;
         uint32_t cap = g_mtk.count;

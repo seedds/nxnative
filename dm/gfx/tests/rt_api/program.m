@@ -43,7 +43,7 @@ static id<MTLComputePipelineState> cps_new(id<MTLFunction> fn, NSError **error) 
 }
 static void res_add(id<MTLResource> object) { CHECK(object != nil); resident_buffers++; }
 uint64_t nvn_new_serial(void) { return ++next_serial; }
-static void serial_put(uint64_t serial, NvProg *object) { CHECK(serial != 0 && object != nil); publications++; serials[@(serial)] = object; }
+static void prog_serial_put(uint64_t serial, NvProg *object) { CHECK(serial != 0 && object != nil); publications++; serials[@(serial)] = object; }
 static NvProg *serial_get(uint64_t serial) { return serials[@(serial)]; }
 static int mtl_addr_known(uint64_t a, uint64_t n) { (void)a; (void)n; return 1; }
 #define DMSH_CHAIN "synthetic-catalog"

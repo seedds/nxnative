@@ -80,6 +80,8 @@ SWITCH_BINDING = [
      'why': 'the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds'}),
     ('game_args', '-SwitchVirtualAddressSpaceSize=', {'what': "Unreal's engine address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': 'the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout'}),
+    ('game_args', '-nothreadtimeout', {'what': "Unreal's thread watchdog disabled", 'now': 'game', 'goal': 'game', 'purpose': 'runtime',
+     'why': "this game's startup sequence can exceed the heartbeat deadline while loading continues"}),
     ('game_args', '--nn_thread_pool_max_size=', {'what': "W4 Games' Godot thread-pool limit", 'now': 'game', 'goal': 'game', 'purpose': 'memory',
      'why': 'the engine option limits the number of large worker stacks so the game has room in its allocator'}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',

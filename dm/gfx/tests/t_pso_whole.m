@@ -26,7 +26,7 @@ int main(void) {
         // 1. wh_eligible: normal rasterizing key vs !fs, merged, reads_prim_id, and #4148 src1+MRT
         NvShader *fs = [NvShader new];
         pso_key k; memset(&k, 0, sizeof k);
-        k.cfmt[0] = NVN_FORMAT_RGBA8;
+        k.cfmt[0] = MTLPixelFormatRGBA8Unorm;
         EXPECT_EQ("eligible_normal", 1, wh_eligible(&k, fs, 0));
         EXPECT_EQ("eligible_no_fs", 0, wh_eligible(&k, nil, 0));
         EXPECT_EQ("eligible_merged", 0, wh_eligible(&k, fs, 1));
@@ -35,17 +35,19 @@ int main(void) {
         EXPECT_EQ("eligible_prim_id", 0, wh_eligible(&k, fs, 0));
         fs->rf.reads_prim_id = 0;
 
-        // #4148 safety: dual-source blending + MRT (color 0 + color 1 active, SRC1 blend factor, fs writes color 1)
-        k.cfmt[1] = NVN_FORMAT_RGBA8;
+        // #4148 safety: dual-source blending + MRT (color 0 + color 1 active, SRC1 blend factor, fs writes dual + color 1)
+        k.cfmt[1] = MTLPixelFormatRGBA8Unorm;
         k.blend_en = 1;
-        k.blend[0].src_c = NVN_BLEND_FUNC_SRC1_ALPHA;
-        k.blend[0].dst_c = NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA;
-        k.blend[0].eq_c = NVN_BLEND_EQUATION_ADD;
+        k.blend[0].src_rgb = NVN_BLEND_FUNC_SRC1_ALPHA;
+        k.blend[0].dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA;
+        k.blend[0].eq_rgb = NVN_BLEND_EQUATION_ADD;
         k.blend[0].src_a = NVN_BLEND_FUNC_ONE;
         k.blend[0].dst_a = NVN_BLEND_FUNC_ZERO;
         k.blend[0].eq_a = NVN_BLEND_EQUATION_ADD;
         k.chmask = 0xffu;
-        fs->rf.out_mask = 0x3u;
+        fs->rf.color_known = 1;
+        fs->rf.color_mask = 0x3u;
+        fs->u_dual = 1;
         EXPECT_EQ("src1_mrt_detected", 1, pso_key_keeps_src1_mrt(&k, fs));
         EXPECT_EQ("eligible_src1_mrt_skipped", 0, wh_eligible(&k, fs, 0));
 

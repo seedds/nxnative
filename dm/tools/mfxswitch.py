@@ -8,7 +8,7 @@ import re
 import shlex
 import shutil
 import sys
-from typing import NamedTuple
+from typing import Iterator, NamedTuple
 
 
 def inside(root, path):
@@ -64,7 +64,7 @@ def inspect_sdk(entry, platform, key=None):
     return SDK(root, manifest['id'], framework, entries)
 
 
-def tree(boundary, folder, parents=()):
+def tree(boundary: Path, folder: Path, parents: tuple[Path, ...] = ()) -> Iterator[tuple[Path, Path | None]]:
     """Resolve shared files inside the installation before staging any of them."""
     if folder in parents or not folder.is_dir():
         raise ValueError(f'invalid SDK directory {folder}')

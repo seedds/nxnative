@@ -22,6 +22,9 @@ app_pool	0xCD500000
 # main.npdm declares 20 MiB of system resources.
 sys_resource	0x1400000
 
+# The shared Unreal matcher finds rhi.SyncInterval by name.
+fps_target	60
+
 # Match the near-zero depth mode selected at startup.
 depth_mode	zero
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

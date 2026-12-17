@@ -20,9 +20,23 @@ In the host's default offline mode, dismiss the Square Enix Members or network m
 
 ## Frame rate
 
-The profile preserves the game's frame pacing. `BaseSwitchDeviceProfiles.ini` sets `rhi.syncinterval=2` and the game requests interval 2 on the 60 Hz display.
+The profile targets **60 FPS**. The Switch default in `BaseSwitchDeviceProfiles.ini` is `rhi.syncinterval=2`, one frame every two refreshes on a 60 Hz display. The [shared Unreal matcher](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name) finds the variable by its registered name. With `fps_target 60`, the host changed both the game and render thread values from 2 to 1 and the game requested interval 1. Only the target belongs to this profile. Set `DM_FPS_TARGET=0` to restore the game's own pacing.
 
 The Mac development host ran in a 1280×720 swap chain with audio and the Metal HUD on an Apple M6 (16 GB, macOS 27.3, Xcode 27.3). Rates use elapsed host frame times from `DM_NVN_TSV` because on-screen timestamps were unavailable.
+
+### 60 FPS verification
+
+The rebuilt development host used the profile default with `DM_FPS_TARGET` unset. The 60 FPS run reused the pipeline archive and the expanded prewarm list. The table compares the same scenes, with a 20-second stationary sample at each rate for gameplay.
+
+| Scene | Original FPS | New FPS | New median frame time |
+|---|---:|---:|---:|
+| Chapter 1 outfit selection | 29.70 | 60.00 | 16.67 ms |
+| Chapter 1 opening between matching camera cuts | 29.78 | 59.93 | 16.68 ms |
+| Bowling alley entrance, standing still | 30.00 | 59.95 | 16.66 ms |
+
+Between two matching draw-count spikes in the opening, the original run took 84.92 seconds for 2,529 frames and the new run took 84.84 seconds for 5,085 frames. The intermediate cuts also lined up in elapsed time. The cinematic retained its playback speed. At the movement prompt, 1,200 frames took 20.02 seconds with a 95th percentile frame time of 17.56 ms. The run created the chapter and photo saves and exited cleanly with no runtime red diagnostics or reported audio underruns.
+
+### Original 30 FPS measurements
 
 | Scene | Frames | Average FPS | Median frame time |
 |---|---:|---:|---:|

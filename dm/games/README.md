@@ -402,6 +402,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Nintendo Switch Sports](0100D2F00D5C0000/README.md) | `0100D2F00D5C0000` | 1.5.0 | 13.3.4 | sead / agl / gsys, Havok | NVN | [60 fps target](0100D2F00D5C0000/README.md#frame-rate) |
 | [Nintendo Switch Sports Resort](04008E001F098000/README.md) | `04008E001F098000` | v65536 (Switch 2) | 22.2.10 (Ounce) | sead / agl / gsys, Havok | NVN2 | — |
 | [Nintendo World Championships: NES Edition](0100AD10185F8000/README.md) | `0100AD10185F8000` | 1.1.1 | 15.3.4 | NintendoWare Bezel Engine 1.59.0 | NVN | — |
+| [No More Heroes](0100F0400F202000/README.md) | `0100F0400F202000` | 1.2.0 (Mac tested) | 9.6.0 | Grasshopper Manufacture / Engine Software (ARM32) | NVN | — |
 | [No More Heroes 2: Desperate Struggle](010071400F204000/README.md) | `010071400F204000` | 1.2.0 (Mac tested) | 9.6.0 | Grasshopper Manufacture / Engine Software (ARM32) | NVN | — |
 | [No More Heroes 3](01007C600EB42000/README.md) | `01007C600EB42000` | 1.1.1 (Mac opening verified) | 10.4.1 | Unreal Engine 4.26, Wwise | NVN | — |
 | [Oceanhorn: Monster of Uncharted Seas](01007D7001D0E000/README.md) | `01007D7001D0E000` | 1.0.1 | 3.7.0 | Cornfox & Bros.' engine | NVN | — |

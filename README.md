@@ -43,6 +43,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Overcooked! 2 – Nintendo Switch 2 Edition](dm/games/04006FD0080B2001/README.md)
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md)
 - [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md)
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md)

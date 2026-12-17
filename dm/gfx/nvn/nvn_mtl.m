@@ -6047,7 +6047,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[193];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[194];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -20928,6 +20928,112 @@ static int pso_pend_try_a(const pso_key *k, id<MTLRenderPipelineState> *out, int
     return st;
 }
 static int pso_pend_try(const pso_key *k, id<MTLRenderPipelineState> *out) { return pso_pend_try_a(k, out, NULL); }
+// T-224: whole-pipeline promotion (DM_PSO_WHOLE=hot|all|1|ab|0).
+// Hot rasterizing keys are built whole in the background on serial utility queues (never blocking the submit thread),
+// looked up in / captured to the Metal 4 pipeline archive, and stored in g_pso_whole so pso_key stays untouched
+// (keeping DM_AB arm separation and prewarm keys clean). Keys with dual-source blending + MRT (pso_key_keeps_src1_mrt)
+// stay on specialized base pipelines (#4148).
+static int g_wh_all = -1;
+static int wh_all(void) { if (g_wh_all < 0) { const char *e = getenv("DM_PSO_WHOLE"); g_wh_all = e && !strcmp(e, "all"); } return g_wh_all; }
+static int wh_mode(void) {
+    pso4_init();
+    const char *e = getenv("DM_PSO_WHOLE");
+    if (e && (!strcmp(e, "hot") || !strcmp(e, "all"))) {
+        MLOG("DM_PSO_WHOLE=%s: whole pipelines for %s", e, wh_all() ? "every key" : "hot keys");
+        return 1;
+    }
+    return sw_mode("DM_PSO_WHOLE", 0);
+}
+static int wh_hot_n(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_PSO_WHOLE_HOT"); v = e ? atoi(e) : wh_all() ? 0 : 64; if (v < 0) v = 0; } return v; }
+static int wh_hot_f(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_PSO_WHOLE_HOT_F"); v = e ? atoi(e) : 120; if (v < 1) v = 1; } return v; }
+static int wh_arch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_PSO_WHOLE_ARCH"); v = !(e && !strcmp(e, "0")); } return v; }
+static inline int wh_eligible(const pso_key *k, NvShader *fs, int merged) {
+    return fs && !merged && !fs->rf.reads_prim_id && !pso_key_keeps_src1_mrt(k, fs);
+}
+static nvn_hmap g_pso_whole = {.klen = sizeof(pso_key)};
+static nvn_hmap g_wh_bad = {.klen = sizeof(pso_key)};
+typedef struct { uint32_t n; uint64_t f0; } wh_count;
+static nvn_hmap g_wh_hot = {.klen = sizeof(pso_key)};
+static uint64_t g_wh_cold_draws;
+static _Atomic uint64_t g_wh_kicked, g_wh_built, g_wh_ns, g_wh_max_ns, g_wh_fail, g_wh_base_draws, g_wh_taken;
+static _Atomic uint64_t g_wh_arch_hit, g_wh_arch_cap;
+static _Atomic int g_wh_run, g_wh_run_max;
+static int wh_hot(const pso_key *k) {
+    if (!wh_hot_n()) return 1;
+    wh_count *c = nvn_hm_get(&g_wh_hot, k); uint64_t f = atomic_load(&g_cur_frame);
+    if (!c) { c = calloc(1, sizeof *c); if (!c) return 1; c->f0 = f; nvn_hm_put(&g_wh_hot, k, c); }
+    if (f - c->f0 >= (uint64_t)wh_hot_f()) { c->f0 = f; c->n = 0; }
+    if (c->n < UINT32_MAX) c->n++;
+    if (c->n >= (uint32_t)wh_hot_n()) return 1;
+    g_wh_cold_draws++; return 0;
+}
+enum { WH_PEND_MAX = 128 };
+typedef struct { pso_key k; __strong id<MTLRenderPipelineState> ps; uint64_t order; uint32_t gen; int used, done; } WhPend;
+static WhPend g_wh_pp[WH_PEND_MAX];
+static pthread_mutex_t g_wh_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_wh_order;
+static int wh_pend_find(const pso_key *k) {
+    for (int i = 0; i < WH_PEND_MAX; i++) if (g_wh_pp[i].used && !memcmp(&g_wh_pp[i].k, k, sizeof *k)) return i;
+    return -1;
+}
+static int wh_pend_try(const pso_key *k, id<MTLRenderPipelineState> *out) {
+    pthread_mutex_lock(&g_wh_mu);
+    int at = wh_pend_find(k), st = at < 0 ? 0 : g_wh_pp[at].done ? 2 : 1;
+    *out = nil;
+    if (st == 2) { *out = g_wh_pp[at].ps; g_wh_pp[at].ps = nil; g_wh_pp[at].used = 0; }
+    pthread_mutex_unlock(&g_wh_mu);
+    return st;
+}
+static int wh_pend_slot(const pso_key *k, uint32_t *gen) {
+    if (wh_pend_find(k) >= 0) return -1;
+    int slot = -1, reclaim = -1;
+    for (int i = 0; i < WH_PEND_MAX; i++) {
+        if (!g_wh_pp[i].used) { if (slot < 0) slot = i; }
+        else if (g_wh_pp[i].done && (reclaim < 0 || g_wh_pp[i].order < g_wh_pp[reclaim].order)) reclaim = i;
+    }
+    if (slot < 0) slot = reclaim;
+    if (slot < 0) return -1;
+    g_wh_pp[slot].k = *k; g_wh_pp[slot].ps = nil; g_wh_pp[slot].done = 0; g_wh_pp[slot].used = 1;
+    g_wh_pp[slot].order = ++g_wh_order; *gen = ++g_wh_pp[slot].gen;
+    return slot;
+}
+static dispatch_queue_t wh_queue(void) {
+    static dispatch_queue_t q[8]; static int n; static _Atomic unsigned rr; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_PSO_WHOLE_Q"); n = e ? atoi(e) : 2; if (n < 1) n = 1; if (n > 8) n = 8;
+        for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.pso-whole", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, -15));
+        MLOG("DM_PSO_WHOLE: whole pipelines built in the background on %d serial utility queues (relative priority -15), hot ones only (%d draws in %d frames; DM_PSO_WHOLE_HOT=0: all), looked up in and captured to the pipeline archive (%s); the base pipeline draws until each is ready",
+             n, wh_hot_n(), wh_hot_f(), wh_arch_on() ? "DM_PSO_WHOLE_ARCH on" : "off");
+    });
+    return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
+}
+static void pso_whole_kick(const pso_key *k, NvShader *vs, NvShader *fs) {
+    MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0);
+    if (!d || !pso_desc_formats_valid(d, NULL, NULL)) return;
+    d.label = PSO_WHOLE;
+    uint64_t off = pso_off(k, fs, 0);
+    pthread_mutex_lock(&g_wh_mu); uint32_t gen = 0; int slot = wh_pend_slot(k, &gen); pthread_mutex_unlock(&g_wh_mu);
+    if (slot < 0) return;
+    g_wh_kicked++;
+    dispatch_async(wh_queue(), ^{ @autoreleasepool {
+        int r = ++g_wh_run; int m = g_wh_run_max; while (r > m && !atomic_compare_exchange_weak(&g_wh_run_max, &m, r)) {}
+        uint64_t t0 = bp_now(); NSError *e = nil; id<MTLRenderPipelineState> ps = nil;
+        if (wh_arch_on() && g_comp4) {
+            MTL4RenderPipelineDescriptor *w = pso_desc4(d, 0, off);
+            if (w) {
+                int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = d.vertexDescriptor.attributes[i].format != MTLVertexFormatInvalid;
+                ps = arch_lookup_sparse_ex(w, vd, NULL, NULL, NULL);
+                if (ps) g_wh_arch_hit++;
+                else { int cap = 0; ps = arch_capture_sparse(w, &e, vd, &cap); if (cap) { g_wh_arch_cap++; arch_note_new(); } }
+            }
+        }
+        if (!ps) ps = pso_build(d, off, &e);
+        uint64_t dt = bp_now() - t0; g_wh_run--;
+        if (ps) { g_wh_built++; g_wh_ns += dt; uint64_t mx = g_wh_max_ns; while (dt > mx && !atomic_compare_exchange_weak(&g_wh_max_ns, &mx, dt)) {} }
+        else { g_wh_fail++; RED_ONCE(193, "DM_PSO_WHOLE: a whole pipeline failed to build (%s); its draws keep the base pipeline", e.localizedDescription.UTF8String); }
+        pthread_mutex_lock(&g_wh_mu); if (g_wh_pp[slot].used && g_wh_pp[slot].gen == gen) { g_wh_pp[slot].ps = ps; g_wh_pp[slot].done = 1; } pthread_mutex_unlock(&g_wh_mu);
+    } });
+}
 // ---- Hybrid pipelines: a draw never waits for the Metal compiler ----
 // On a pipeline miss the draw first takes its pipeline without compiling (the base made already, or in the pipeline archive: pso_build_ex(..., 0)). Failing that it draws with the
 // pair's pulling pipeline (<key>_bp, dmsh_pull.py: no vertex descriptor; the vertex streams are read through a per-draw layout block, pull_bind), specialized with the draw's colour
@@ -21024,6 +21130,10 @@ void mtl_pso_line(char *o, size_t n) {
     o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, "; draws that waited:");
     for (int i = 0; i < 5; i++) if (g_pw_n[i] > pn[i]) o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, " %s %llu / %.1f ms,", g_pw_why[i], (unsigned long long)(g_pw_n[i] - pn[i]), (g_pw_ns[i] - pns[i]) / 1e6);
     memcpy(pn, g_pw_n, sizeof pn); memcpy(pns, g_pw_ns, sizeof pns);
+    { static uint64_t pk, pb, pt, pd, pf, pt2, pcold, pah, pac; uint64_t vk = g_wh_kicked, vb = g_wh_built, vt = g_wh_ns, vd = g_wh_base_draws, vf = g_wh_fail, vt2 = g_wh_taken;
+      if (vk > pk || vd > pd) o2 += snprintf(o + o2, n > o2 ? n - o2 : 0, " whole (DM_PSO_WHOLE): kicked %llu, built %llu / %.1f ms (max %.1f ms so far, at most %d at once), failed %llu, taken %llu, draws on the base pipeline meanwhile %llu (of them not hot %llu), from the archive %llu, captured %llu;",
+          (unsigned long long)(vk - pk), (unsigned long long)(vb - pb), (vt - pt) / 1e6, g_wh_max_ns / 1e6, (int)g_wh_run_max, (unsigned long long)(vf - pf), (unsigned long long)(vt2 - pt2), (unsigned long long)(vd - pd), (unsigned long long)(g_wh_cold_draws - pcold), (unsigned long long)(g_wh_arch_hit - pah), (unsigned long long)(g_wh_arch_cap - pac));
+      pk = vk; pb = vb; pt = vt; pd = vd; pf = vf; pt2 = vt2; pcold = g_wh_cold_draws; pah = g_wh_arch_hit; pac = g_wh_arch_cap; }
     static uint64_t pca, pcr, pcb, pcl, pcn; uint64_t ca = g_cps_arch, cr = g_cps_run, cb = g_cps_built, cl = g_cps_look_ns, cn = g_cps_build_ns;   // compute pipelines (cps_new)
     if (ca > pca || cr > pcr || cb > pcb)
         snprintf(o + o2, n > o2 ? n - o2 : 0, "; compute pipelines from the archive bundled with the app %llu, from this device's archive %llu, built %llu (%.1f ms looking up, %.1f ms building)",
@@ -21479,6 +21589,17 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
       if (!g_pso_lmap) {
           __unsafe_unretained id<MTLRenderPipelineState> h = pull_conversion(vs, &k) ? pull_pso(&k, vs, fs) : all && hybrid_on() ? hybrid_get(&k, vs, fs) : nil;
           if (h) { g_pso_pull = 1; return (__bridge void *)h; }
+      } }
+    { static int wm = -1; if (wm < 0) wm = wh_mode();
+      if (wm && sw_on(wm) && g_comp4 && wh_eligible(&k, fs, g_pso_lmap != NULL)) {
+          void *wc = nvn_hm_get(&g_pso_whole, &k);
+          if (wc) return wc;
+          id<MTLRenderPipelineState> wp = nil;
+          int st = nvn_hm_get(&g_wh_bad, &k) ? 3 : !wh_hot(&k) ? 4 : wh_pend_try(&k, &wp);
+          if (st == 2 && wp) { g_wh_taken++; hm_put_id(&g_pso_whole, &k, wp); return (__bridge void *)wp; }
+          if (st == 2) hm_put_id(&g_wh_bad, &k, NSNull.null);
+          else if (st == 0) pso_whole_kick(&k, vs, fs);
+          g_wh_base_draws++;
       } }
     void *cached = pso_gen_get(&g_pso, &g_pso_evict, &g_pso_warm, &k);
     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,

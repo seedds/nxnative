@@ -736,6 +736,8 @@ t_ubc_wait: $(OBJ_DIR)/t/t_ubc_wait.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pso_pending: $(OBJ_DIR)/t/t_pso_pending.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_pso_whole: $(OBJ_DIR)/t/t_pso_whole.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pso_look_wait: $(OBJ_DIR)/t/t_pso_look_wait.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_pso_look_wait: RUN_ENV = MTL_DEBUG_LAYER=1

@@ -1,72 +1,24 @@
 #!/usr/bin/env python3
-"""Find Monolith's integer frame interval through reviewed engine functions.
+"""Find Monolith's integer frame interval structurally from engine invariants.
 
-The wait and duration getter read the same interval and context; the setter
-saves the previous interval beside it. The context's period method, three
-vtable slots before the wait, returns 1/60 second. Zero means two periods.
-The game's simulation derives its elapsed-time step from this interval too.
+The 32-byte interval setter saves the previous interval beside the current one
+via GOT relocations. A context vtable places a 1/60-second period method three
+slots before the wait method, and both wait and the duration getter read the
+same interval and context globals (zero interval means two periods). Any float
+margin literal loaded by wait from rodata must equal 0.997.
 
-Whole unwind-function fingerprints retain constants, registers, branches and
-direct callees (nso_match). Addresses come from relative relocations, never a
-build or title ID. A missing or ambiguous part leaves the engine untouched.
-Reviewed: Xenoblade Chronicles DE 1.0.0/1.1.2, Xenoblade Chronicles X DE
-1.0.0/1.0.1, Xenoblade Chronicles 2 2.1.0, and Xenoblade Chronicles 3 2.2.1.
-Their different code generation is explicit.
+No whole-function hashes, build IDs, or title IDs are used; a missing or
+ambiguous invariant leaves the engine untouched.
+Verified across: Xenoblade Chronicles DE 1.0.0/1.1.2, Xenoblade Chronicles 2
+1.0.0/2.1.0, Torna 1.0.0/2.0.1, Xenoblade Chronicles 3 1.0.0/2.2.1, and
+Xenoblade Chronicles X DE 1.0.1.
 """
-from dataclasses import dataclass
 import struct
 
 from loader_census import adrp, got_values, ldr64
 from nso_match import Image, MatchError
 
-
-@dataclass(frozen=True)
-class Signature:
-    size: int
-    fingerprint: str
-
-
-@dataclass(frozen=True)
-class Implementation:
-    name: str
-    wait: Signature
-    duration: Signature
-    setter: Signature
-    margin_literal: tuple[int, int] | None = None
-
-
-REVIEWED = (
-    Implementation('Monolith X',
-        Signature(292, '117445a6c8a8990b03e8a0e8af7a1e52dbee46f8efac38e7f1fb9596981ef86e'),
-        Signature(152, '74a04be38c6f48c37b3ad9a1e3e341e35d0d19f0802f15a46d218517ebef526e'),
-        Signature(32, '5b3276a0309456b63d7a5ebf4477d5b4249b49b769e9033d540beb29823345ce')),
-    Implementation('Monolith 2',
-        Signature(448, '86b7a37806e9cc4aa4840fe5517c9ee620c5becea0839ab48bbe2335bc788536'),
-        Signature(96, 'e4096168156c605e698a4d5cadbb39819fcf1b6bbbc3f1621dbc4f1c25e569aa'),
-        Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac'),
-        (0x70, 0x7c)),
-    Implementation('Monolith 3',
-        Signature(292, '12c6abb0e0a13b604256f1d30b2d32c3f1f54d064e2d26112cf249e363af4a5f'),
-        Signature(100, 'e71a92e3001a7622d9e715d446c065457ebfd2c4b0463b1894a65274c323c2e8'),
-        Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac')),
-    Implementation('Monolith DE',
-        Signature(428, 'e0d37c751d4f997615ee46e7a6644f5485197f3fb1bcf0b4a6446be59709bf29'),
-        Signature(96, 'e2ceb8f33ec4239eb1d9db1bf89e7b2488a80cf6fa64b883b17b8b7fa4f5975b'),
-        Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac'),
-        (0x58, 0x64)),
-)
 RET, PERIOD, MARGIN = 0xd65f03c0, 0x3c888889, 0x3f7f3b64
-
-
-def _matches(module, signature):
-    # Size filtering avoids disassembling unrelated functions in a large main.
-    out = []
-    for start, end in module.functions.items():
-        if end - start != signature.size: continue
-        try:
-            if module.fingerprint(start) == signature.fingerprint: out.append(start)
-        except MatchError: pass
-    return out
 
 
 def _got_refs(module, start, relocations):
@@ -127,17 +79,32 @@ def _setter_fields(module, start, relocations):
     return current, previous
 
 
-def locate_interval_setter(module, *, expected_current=None):
-    """Locate the unique 32-byte Monolith interval setter saving previous beside current."""
-    relocs = None
-    hits = []
-    for s, e in module.functions.items():
+def _raw_setter_candidates(module):
+    """32-byte functions whose instructions match ADRP/LDR setup + ldr w + str w0 + str w + ret."""
+    words = module.text
+    out = []
+    for s, e in sorted(module.functions.items()):
         if e - s != 32:
             continue
-        if struct.unpack_from('<4I', module.image, s + 16) != (0xb940010a, 0xb9000100, 0xb900012a, RET):
-            continue
-        if relocs is None:
-            relocs = got_values(module.image)
+        i = s // 4
+        if (words[i + 7] == RET
+                and (words[i + 4] & 0xffc00000) == 0xb9400000
+                and (words[i + 5] & 0xffc0001f) == 0xb9000000
+                and (words[i + 6] & 0xffc00000) == 0xb9000000):
+            # Confirm the first 4 words are ADRP/LDR64 setup (either sequential or interleaved).
+            adrps = sum(1 for k in range(4) if adrp(words[i + k], (i + k) * 4) is not None)
+            ldrs = sum(1 for k in range(4) if ldr64(words[i + k]) is not None)
+            if adrps == 2 and ldrs == 2:
+                out.append(s)
+    return out
+
+
+def locate_interval_setter(module, *, expected_current=None):
+    """Locate the unique 32-byte Monolith interval setter saving previous beside current."""
+    cands = _raw_setter_candidates(module)
+    relocs = got_values(module.image) if cands else {}
+    hits = []
+    for s in cands:
         try:
             current, _ = _setter_fields(module, s, relocs)
         except MatchError:
@@ -147,6 +114,27 @@ def locate_interval_setter(module, *, expected_current=None):
     if len(hits) != 1:
         raise MatchError(f'expected 1 Monolith interval setter, found {len(hits)}')
     return hits[0]
+
+
+def setter_current_got_offsets(module, setter):
+    """Return (adrp_off, ldr_off) relative to `setter` for its `current` interval GOT load."""
+    pages = {}
+    end = module.functions[setter]
+    for at in range(setter, end, 4):
+        w = struct.unpack_from('<I', module.image, at)[0]
+        p = adrp(w, at)
+        if p:
+            pages[p[0]] = at - setter
+            continue
+        ld = ldr64(w)
+        if ld and ld[1] in pages:
+            # First store in the setter writes w0 to current; identify which register holds current.
+            reg = ld[0]
+            for at2 in range(at + 4, end, 4):
+                w2 = struct.unpack_from('<I', module.image, at2)[0]
+                if (w2 & 0xffc0001f) == 0xb9000000 and ((w2 >> 5) & 31) == reg:
+                    return pages[ld[1]], at - setter
+    raise MatchError(f'Monolith setter {setter:#x}: cannot resolve current GOT adrp/ldr offsets')
 
 
 def _literal(img, page_at, load_at):
@@ -174,45 +162,117 @@ def _period(module, start, ro_off, data_off):
     return False
 
 
+def _wait_rodata_float_literals(module, start, ro_off, data_off):
+    """Return every 32-bit float literal loaded from rodata via ADRP + LDR sD, [xB, #lo] in `start`."""
+    pages, vals = {}, []
+    for ins in module.md.disasm(module.image[start:module.functions[start]], start):
+        w = struct.unpack('<I', ins.bytes)[0]
+        p = adrp(w, ins.address)
+        if (w & 0xffc00000) == 0xbd400000:
+            rn = (w >> 5) & 31
+            if rn in pages:
+                va = pages[rn] + ((w >> 10) & 0xfff) * 4
+                if ro_off <= va <= data_off - 4:
+                    vals.append(struct.unpack_from('<I', module.image, va)[0])
+        for reg in ins.regs_access()[1]:
+            name = ins.reg_name(reg)
+            if name.startswith(('x', 'w')) and name[1:].isdigit(): pages.pop(int(name[1:]), None)
+        if p: pages[p[0]] = p[1]
+        if ins.mnemonic in ('bl', 'blr'):
+            for reg in range(19): pages.pop(reg, None)
+        elif ins.mnemonic in ('b', 'br', 'ret'):
+            pages.clear()
+    return vals
+
+
+def _is_duration_getter(module, start):
+    """Verify `start` computes `context->period() * (interval or 2)` without division."""
+    end = module.functions[start]
+    if not (0x24 <= end - start <= 0x100):
+        return False
+    ws = module.text[start // 4:end // 4]
+    has_blr = any((w & 0xfffffc1f) == 0xd63f0000 for w in ws)
+    has_scvtf = any((w & 0xfffffc00) in (0x1e220000, 0x5e21d800) for w in ws)
+    has_fmul_s0 = any((w & 0xffe0fc1f) == 0x1e200800 for w in ws)
+    has_fdiv_or_ucvtf = any((w & 0xffe0fc00) == 0x1e201800 or (w & 0xfffffc00) == 0x1e230000 for w in ws)
+    has_two = (any(w == 0x1e202800 for w in ws)  # fadd s0, s0, s0
+               or (any((w & 0xffffffe0) == 0x1e201000 for w in ws)  # fmov sR, #2.0
+                   and any((w & 0xffe00c00) == 0x1e200c00 for w in ws)))  # fcsel
+    return has_blr and has_scvtf and has_fmul_s0 and has_two and not has_fdiv_or_ucvtf
+
+
 def find(img, text_end, ro_off, data_off):
     """(interval offset, evidence), or (None, why); a broken match is [RED]."""
     try: module = Image(img, text_end)
     except MatchError: return None, 'no Monolith frame interval (no complete function boundaries)'
-    found, failures, relocations = [], [], None
-    for impl in REVIEWED:
-        waits = _matches(module, impl.wait)
-        if not waits: continue
+    raw_setters = _raw_setter_candidates(module)
+    if not raw_setters:
+        return None, 'no Monolith frame interval'
+    relocations = got_values(img)
+    period_fns = {s for s, e in module.functions.items() if e - s in (12, 16) and _period(module, s, ro_off, data_off)}
+    vtable_waits = sorted({
+        target for slot, target in relocations.items()
+        if slot >= ro_off + 24 and target in module.functions and relocations.get(slot - 24) in period_fns
+    })
+
+    valid_setters, setter_errors = [], []
+    for s in raw_setters:
         try:
-            if len(waits) != 1: raise MatchError(f'{len(waits)} matching waits')
-            duration, setter = _matches(module, impl.duration), _matches(module, impl.setter)
-            if len(duration) != 1 or len(setter) != 1:
-                raise MatchError(f'{len(duration)} duration getters and {len(setter)} setters')
-            wait, duration, setter = waits[0], duration[0], setter[0]
-            if relocations is None: relocations = got_values(img)
-            current, previous = _setter_fields(module, setter, relocations)
-            if current & 3 or not data_off <= current <= len(img) - 8:
-                raise MatchError('interval pair is outside writable module data')
-            if any(struct.unpack_from('<i', img, off)[0] not in (-1, 0, 1, 2, 3, 4) for off in (current, previous)):
-                raise MatchError('interval pair has unexpected initial values')
-            shared = _got_refs(module, wait, relocations) & _got_refs(module, duration, relocations)
-            if current not in shared or len(shared) != 2:
-                raise MatchError('wait and duration getter do not share the interval and context')
-            context, = shared - {current}
-            if context & 7 or not data_off <= context <= len(img) - 8:
-                raise MatchError('context pointer is outside writable module data')
-            tables = [slot for slot, target in relocations.items() if target == wait and slot >= ro_off + 24
-                      and _period(module, relocations.get(slot - 24, -1), ro_off, data_off)]
-            if not tables: raise MatchError('wait has no context vtable with a 1/60 period')
-            if impl.margin_literal is not None:
-                at = _literal(img, wait + impl.margin_literal[0], wait + impl.margin_literal[1])
-                if not ro_off <= at <= data_off - 4 or struct.unpack_from('<I', img, at)[0] != MARGIN:
-                    raise MatchError('wait margin literal is not 0.997')
-            found.append((current, f'{impl.name} frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}'))
-        except (MatchError, KeyError, IndexError, struct.error) as error:
-            failures.append(f'{impl.name}: {error}')
-    if failures: return None, '[RED] Monolith frame interval: ' + '; '.join(failures)
-    if len(found) > 1: return None, f'[RED] Monolith frame interval: {len(found)} complete implementations qualify'
-    return found[0] if found else (None, 'no reviewed Monolith frame interval')
+            valid_setters.append((s, *_setter_fields(module, s, relocations)))
+        except MatchError as error:
+            setter_errors.append(str(error))
+
+    if not valid_setters:
+        if vtable_waits:
+            return None, '[RED] Monolith frame interval: ' + '; '.join(setter_errors)
+        return None, 'no Monolith frame interval'
+
+    try:
+        if len(valid_setters) != 1:
+            raise MatchError(f'{len(valid_setters)} interval setters')
+        setter, current, previous = valid_setters[0]
+        if current & 3 or not data_off <= current <= len(img) - 8:
+            raise MatchError('interval pair is outside writable module data')
+        if any(struct.unpack_from('<i', img, off)[0] not in (-1, 0, 1, 2, 3, 4) for off in (current, previous)):
+            raise MatchError('interval pair has unexpected initial values')
+
+        if not vtable_waits:
+            raise MatchError('wait has no context vtable with a 1/60 period')
+        if len(vtable_waits) != 1:
+            raise MatchError(f'{len(vtable_waits)} matching waits')
+        wait = vtable_waits[0]
+
+        wait_refs = _got_refs(module, wait, relocations)
+        if current not in wait_refs:
+            raise MatchError('wait and duration getter do not share the interval and context')
+        for lit in _wait_rodata_float_literals(module, wait, ro_off, data_off):
+            if lit != MARGIN:
+                raise MatchError('wait margin literal is not 0.997')
+
+        cur_pages = {slot & ~0xfff for slot, target in relocations.items() if target == current}
+        durations = []
+        words = module.text
+        for s, e in sorted(module.functions.items()):
+            if s in (wait, setter) or not (0x24 <= e - s <= 0x100):
+                continue
+            if not any((p := adrp(words[idx], idx * 4)) is not None and p[1] in cur_pages for idx in range(s // 4, e // 4)):
+                continue
+            if not _is_duration_getter(module, s):
+                continue
+            refs = _got_refs(module, s, relocations)
+            if len(refs) != 2 or current not in refs:
+                continue
+            ctx_cand, = refs - {current}
+            if ctx_cand in wait_refs:
+                durations.append((s, ctx_cand))
+        if len(durations) != 1:
+            raise MatchError(f'{len(durations)} duration getters')
+        duration, context = durations[0]
+        if context & 7 or not data_off <= context <= len(img) - 8:
+            raise MatchError('context pointer is outside writable module data')
+        return current, f'Monolith frame interval at {current:#x}: setter {setter:#x}, duration {duration:#x}, wait {wait:#x}, context {context:#x}'
+    except (MatchError, KeyError, IndexError, struct.error) as error:
+        return None, f'[RED] Monolith frame interval: {error}'
 
 
 if __name__ == '__main__':

@@ -1,0 +1,26 @@
+# No More Heroes, Switch 1.2.0, SDK 9.6.0.
+title_id	0100F0400F202000
+program_id	0100F0400F202000
+arch	32
+name	No More Heroes
+ipa	NoMoreHeroes.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+build	v196608	1.2.0	main=0359dc95a1454d05300c56b432cf3225	subsdk0=6cdde7b9073cb4426ae6f3dd1ef64c2d	subsdk1=7cb1a71b32b5aa5431eb30161e94e561	sdk=c823158347d70027a11ef667b309e3a8
+package	v196608
+shader_versions	v196608
+
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	data.vfs
+zip_store	.vfs:.brstm:.mp4:.dds:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+shader_groups	/=root
+shader_note	No More Heroes shaders

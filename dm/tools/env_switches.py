@@ -73,7 +73,6 @@ PLAYER_ENV_BLOCK = frozenset({
     'DM_OODLE_SERVE',
     'DM_PATCH_FRONT',
     'DM_PREWARM_UPLOAD_URL',
-    'DM_PSO_DEFAULT_GPU',
     'DM_PSO_GPUS',
     'DM_PSO_HOST',
     'DM_PSO_IOS_MIN',

@@ -1,7 +1,11 @@
-// InvalidateMappedRange synchronization with pending GPU writes (issue #4049):
-// - nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange wait for overlapping
-//   queued or in-flight GPU writes (sized and size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer)
-//   so CPU readbacks observe them even without an explicit nvnSyncWait;
+// InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146):
+// - by default (invalidate_wait off / DM_NVN_INVALIDATE_WAIT=0), InvalidateMappedRange follows NVN's
+//   non-blocking CPU cache-invalidate semantics: no write ranges are tracked and overlapping queued
+//   GPU writes do not block InvalidateMappedRange;
+// - with invalidate_wait on (or DM_NVN_INVALIDATE_WAIT=1), nvnMemoryPoolInvalidateMappedRange /
+//   nvnBufferInvalidateMappedRange wait for overlapping queued or in-flight GPU writes (sized and
+//   size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer) so unsynchronized CPU readbacks observe
+//   them without an explicit nvnSyncWait;
 // - non-overlapping ranges and learned read-only compute SSBO inputs do not stall on held work;
 // - a queue parked on an unsignaled CPU event does not deadlock InvalidateMappedRange, and once
 //   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write;
@@ -143,6 +147,46 @@ int main(void) { @autoreleasepool {
     P(nvnBufferBuilderSetDevice)(&bb, &device);
     P(nvnBufferBuilderSetStorage)(&bb, &pool, UNBOUND_OFF, 1088);
     require(P(nvnBufferInitialize)(&out_buf, &bb), "buffer initialized");
+
+    if (!nq_invalidate_wait_on()) {
+        // Default non-blocking NVN semantics (#4146): overlapping queued writes neither record
+        // nq_writes entries nor block InvalidateMappedRange.
+        u32_at(RO_OFF)[0] = 0x12345678u;
+        u32_at(OUT_OFF)[0] = 0;
+        u32_at(UNBOUND_OFF)[0] = 0;
+        u32_at(OTHER_OFF)[0] = 0;
+        u32_at(SRC_OFF)[0] = 0xDEAD1234u;
+        nvn_queue_test_hold(1);
+        reset_cmd();
+        P(nvnCommandBufferBeginRecording)(&cmd);
+        P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
+        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, unbound_addr, 0);
+        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+        P(nvnCommandBufferCopyBufferToBuffer)(&cmd, src_addr, base + OTHER_OFF, 64, 0);
+        NVNcommandHandle h0 = P(nvnCommandBufferEndRecording)(&cmd);
+        P(nvnQueueSubmitCommands)(&queue, 1, &h0);
+
+        CHECK(atomic_load_explicit(&nq_writes_n, memory_order_acquire) == 0, "no pending write ranges tracked when invalidate_wait is off");
+        uint64_t t0 = now_ns();
+        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+        P(nvnBufferInvalidateMappedRange)(&out_buf, 0, 1088);
+        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OTHER_OFF, 64);
+        uint64_t dt_off = (now_ns() - t0) / 1000000ull;
+        CHECK(dt_off < 50 && u32_at(OUT_OFF)[0] == 0 && u32_at(UNBOUND_OFF)[0] == 0 && u32_at(OTHER_OFF)[0] == 0,
+              "invalidate returns immediately without waiting on held GPU writes when off");
+
+        nvn_queue_test_hold(0);
+        P(nvnQueueFinish)(&queue);
+        CHECK(u32_at(OUT_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "sized compute SSBO write completes on QueueFinish");
+        CHECK(u32_at(UNBOUND_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "unbounded compute SSBO write completes on QueueFinish");
+        CHECK(u32_at(OTHER_OFF)[0] == 0xDEAD1234u, "CopyBufferToBuffer completes on QueueFinish");
+        CHECK(!mtl_last_commit_error(), "no GPU error");
+        printf("checks: %d, failures: %d\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 
     // 1. Queued sized compute SSBO write observed via InvalidateMappedRange without nvnSyncWait.
     u32_at(RO_OFF)[0] = 0x12345678u;

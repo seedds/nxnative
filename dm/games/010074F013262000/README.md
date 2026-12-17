@@ -161,9 +161,9 @@ its elapsed time. The host continues to use the game's engine clock.
 The game's event player checks completion in two places, both against the
 authored timeline end plus a fixed 1/30 s margin. At the one-vsync step the
 clamped timeline can stop short of that margin and leave an event waiting
-forever. The [matched correction](patches.py) uses 1/60 s in one-vsync mode
-and keeps 1/30 s otherwise. Both complete functions and the engine interval
-setter must match before the rewriter installs either site or enables native
+forever. The [structurally matched correction](patches.py) uses 1/60 s in one-vsync mode
+and keeps 1/30 s otherwise. Both completion checks (`b.mi` and `b.ge` sharing `get_end_time`) and the engine interval
+setter must match structurally before the rewriter installs either site or enables native
 frame targets. Both builds resolve without fixed offsets. The two check
 sequences are absent from Xenoblade Chronicles 2 2.1.0 and Xenoblade Chronicles:
 Definitive Edition 1.1.2, so this correction belongs to XC3's event player.

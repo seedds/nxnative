@@ -356,6 +356,7 @@ int mtl_link_ready_tick(int vsyncs);   // non-blocking readiness check matching 
 int mtl_link_ready_ticks(int ticks);   // the same in the display link's own ticks
 uint64_t mtl_link_drain_take_ns(void);   // nanoseconds those waits spent letting standing frames out of the present queue since the last call (nvn_link_drain.h)
 int mtl_link_rate(void);   // the display link's rate: 120, 60 or 30 Hz
+int mtl_link_screen_slow(int rate);   // 1 when the display's refresh rate is at most half of `rate` (e.g. a 30 Hz AirPlay TV for a 60 fps game): host clock paces, presentation shows the newest frame
 void mtl_link_mode_set(int mode);   // the display link's pacing mode (DM_PRESENT_LINK's values), applied at the next present
 double mtl_presented_time(uint64_t n);
 void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b);

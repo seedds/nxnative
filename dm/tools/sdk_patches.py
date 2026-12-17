@@ -130,6 +130,8 @@ _c32m = (0x52a04000, 0x320703e0)   # 0x2000000
 _c1g = (0x52a80000, 0x320203e0)    # 0x40000000
 _c4m = (0x52a00800, 0x320a03e0)    # 0x400000
 _align_new = 0x52a00400            # 0x200000
+_old_node_new = 0x52a08000         # 0x4000000 (64 MB)
+_old_align_new = 0x52a04000        # 0x2000000 (32 MB)
 
 
 def _le_hex(word):
@@ -142,55 +144,24 @@ def _mov_asm(word, value):
 
 
 def _locate_node_area(module):
-    """Locate AddressRegionManager::AddressRegionManager structurally across SDK 7–22 (Switch 1 & Switch 2)."""
+    """Locate the 0x3fe00000 node area across SDK 5–22 (Switch 1 & Switch 2)."""
     words = memoryview(module.image)[:module.text_end & ~3].cast('I')
-    matches = []
-    for s, e in module.functions.items():
-        if not (160 <= e - s <= 512) or e > module.text_end:
-            continue
-        si, ei = s // 4, e // 4
-        hits = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in (_node_mov, _node_orr)]
-        if len(hits) != 2:
-            continue
-        i0, i1 = hits
-        w0, w1 = words[i0], words[i1]
-        rd0, rd1 = w0 & 31, w1 & 31
-        if rd0 == 31 or rd1 == 31:
-            continue
-        bls = [i for i in range(i0 + 1, i1) if (words[i] & 0xfc000000) == 0x94000000]
-        if not bls:
-            continue
-        first_bl = bls[0]
-        # Limit calculation adds arg1 (x1) + 0x3fe00000, initializes [x0] = (x1, x2), and stores the limit at [x0, #0x28].
-        has_add_base = any(
-            (words[i] & 0xff20fc00) == 0x8b000000 and {((words[i] >> 5) & 31), ((words[i] >> 16) & 31)} == {1, rd0}
-            for i in range(i0 + 1, first_bl)
-        )
-        has_stp_1_2 = any(words[i] == 0xa9000801 for i in range(si, first_bl))
-        has_limit_store = any(
-            ((words[i] & 0xffffffe0) == 0xf9001400) or ((words[i] & 0xffff83e0) == 0xa9028000)
-            for i in range(i0 + 1, first_bl)
-        )
-        # Occupied region stores [node, #0x20] / #0x28 with rd1 after allocating the first node.
-        has_occ_store = any(
-            ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
-            for i in range(bls[-1] + 1, ei)
-        )
-        if not (has_add_base and has_stp_1_2 and has_limit_store and has_occ_store):
-            continue
-        matches.append((s, [
-            (4 * (i0 - si), _le_hex(w0), _le_hex(_node_new | rd0),
-             f'AddressRegionManager constructor: node area limit {_mov_asm(w0, 0x3fe00000)} → mov w{rd0},#0x3e00000'),
-            (4 * (i1 - si), _le_hex(w1), _le_hex(_node_new | rd1),
-             f'AddressRegionManager constructor: length of the node area registered as an occupied region {_mov_asm(w1, 0x3fe00000)} → mov w{rd1},#0x3e00000'),
-        ]))
+    matches = _node_constructors(module, old=False)
     if len(matches) != 1:
         raise MatchError(f'{node_area}: expected 1 match, got {len(matches)}')
-    return matches[0]
+    s, i0, i1 = matches[0]
+    w0, w1 = words[i0], words[i1]
+    rd0, rd1 = w0 & 31, w1 & 31
+    return s, [
+        (4 * i0 - s, _le_hex(w0), _le_hex(_node_new | rd0),
+         f'AddressRegionManager constructor: node area limit {_mov_asm(w0, 0x3fe00000)} → mov w{rd0},#0x3e00000'),
+        (4 * i1 - s, _le_hex(w1), _le_hex(_node_new | rd1),
+         f'AddressRegionManager constructor: length of the node area registered as an occupied region {_mov_asm(w1, 0x3fe00000)} → mov w{rd1},#0x3e00000'),
+    ]
 
 
-def _locate_allocate_alignment(module):
-    """Locate VammManager::AllocateAddressRegion's large-region size classes structurally (fails closed on SDK 20+)."""
+def _find_allocate_alignment(module):
+    """Find VammManager::AllocateAddressRegion's large-region size classes (4 MB, 32 MB, 1 GB) structurally."""
     words = memoryview(module.image)[:module.text_end & ~3].cast('I')
     matches = []
     for s, e in module.functions.items():
@@ -231,20 +202,29 @@ def _locate_allocate_alignment(module):
         )
         if not (has_orr_fff and has_neg):
             continue
-        w32m, w1g, w4m = words[i32m], words[i1g], words[i4m]
-        matches.append((s, [
-            (4 * (i32m - si), _le_hex(w32m), _le_hex(_align_new | r32m),
-             f'AllocateAddressRegion: alignment of regions from 32 MB to 1 GB {_mov_asm(w32m, 0x2000000)} → mov w{r32m},#0x200000 (2 MB, as SDK 20)'),
-            (4 * (i1g - si), _le_hex(w1g), _le_hex(_align_new | r1g),
-             f'AllocateAddressRegion: alignment of regions of 1 GB and more {_mov_asm(w1g, 0x40000000)} → mov w{r1g},#0x200000 (2 MB, as SDK 20)'),
-            (4 * (i4m - si), _le_hex(w4m), _le_hex(_align_new | r4m),
-             f'AllocateAddressRegion: alignment of regions from 4 MB to 32 MB {_mov_asm(w4m, 0x400000)} → mov w{r4m},#0x200000 (2 MB, as SDK 20)'),
-        ]))
+        matches.append((s, i32m, i1g, i4m))
     if len(matches) != 1:
         raise MatchError(f'{alignment}: expected 1 match, got {len(matches)}')
+    return matches[0]
+
+
+def _locate_allocate_alignment(module):
+    """Locate VammManager::AllocateAddressRegion's large-region size classes structurally (fails closed on SDK 20+)."""
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    start, i32m, i1g, i4m = _find_allocate_alignment(module)
+    si = start // 4
+    w32m, w1g, w4m = words[i32m], words[i1g], words[i4m]
+    r32m, r1g, r4m = w32m & 31, w1g & 31, w4m & 31
+    cuts = [
+        (4 * (i32m - si), _le_hex(w32m), _le_hex(_align_new | r32m),
+         f'AllocateAddressRegion: alignment of regions from 32 MB to 1 GB {_mov_asm(w32m, 0x2000000)} → mov w{r32m},#0x200000 (2 MB, as SDK 20)'),
+        (4 * (i1g - si), _le_hex(w1g), _le_hex(_align_new | r1g),
+         f'AllocateAddressRegion: alignment of regions of 1 GB and more {_mov_asm(w1g, 0x40000000)} → mov w{r1g},#0x200000 (2 MB, as SDK 20)'),
+        (4 * (i4m - si), _le_hex(w4m), _le_hex(_align_new | r4m),
+         f'AllocateAddressRegion: alignment of regions from 4 MB to 32 MB {_mov_asm(w4m, 0x400000)} → mov w{r4m},#0x200000 (2 MB, as SDK 20)'),
+    ]
     # Older allocators use the same size-class selection. Their paired rule
     # already changes the 1 GB class to 32 MB along with the node reservation.
-    start, cuts = matches[0]
     sites = {start + off for off, *_ in cuts}
     for rule in MATCH_CUTS['sdk']:
         if rule['name'] != old_vamm:
@@ -255,7 +235,7 @@ def _locate_allocate_alignment(module):
             continue
         if any(off in sites for off, *_ in paired):
             raise MatchError('alignment covered by the older VammManager pair')
-    return matches[0]
+    return start, cuts
 
 
 # AllocateAddressRegion's search for a hole, as SDK 7–11 compiles it (read on New Pokémon Snap's SDK 10.8.2 at sdk+0x346f90, and verified on SDK 8.2.1 / SMT V / AC Rebel Collection,
@@ -325,27 +305,160 @@ def align():
 old_vamm = 'Older VammManager: 64 MB node area and 32 MB large-region alignment'
 
 
-def vamm(node_size, occupied, node_fingerprint, align_fingerprint):
-    """Older VammManager implementations reserve a full 1 GB of nodes. Cut both functions together so Snowdrop's region fits on iPhone after its metadata."""
-    return {'name': old_vamm, 'functions': [
-        {'size': node_size, 'fingerprints': [node_fingerprint], 'cuts': [
-            (0x24, 'e9030232', '0980a052', 'VammManager node area limit: 1 GB to 64 MB'),
-            (occupied, 'ea030232', '0a80a052', 'VammManager occupied node area: 1 GB to 64 MB'),
-        ]},
-        {'size': 328, 'fingerprints': [align_fingerprint], 'cuts': [
-            (0x60, 'ea030232', '0a40a052', 'AllocateAddressRegion: align regions of 1 GB and more to 32 MB'),
-        ]},
-    ]}
+def _direct_callees(words, s, e):
+    """External direct b/bl targets of function [s, e)."""
+    out = set()
+    for i in range(s // 4, e // 4):
+        w = words[i]
+        if (w & 0x7c000000) == 0x14000000:
+            imm = w & 0x3ffffff
+            delta = (imm - (1 << 26) if imm & (1 << 25) else imm) * 4
+            tgt = i * 4 + delta
+            if not (s <= tgt < e):
+                out.add(tgt)
+    return out
+
+
+def _node_constructors(module, *, old):
+    """SDK 5 uses the newer 0x3fe00000 size with the older constructor's saved arguments.
+    Count both register layouts together so an ambiguous match still fails closed."""
+    constants = _c1g if old else (_node_mov, _node_orr)
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    matches = []
+    for s, e in module.functions.items():
+        if not (160 <= e - s <= 512) or e > module.text_end:
+            continue
+        si, ei = s // 4, e // 4
+        hits = [i for i in range(si, ei) if (words[i] & 0xffffffe0) in constants]
+        if len(hits) != 2:
+            continue
+        i0, i1 = hits
+        rd0, rd1 = words[i0] & 31, words[i1] & 31
+        if rd0 == 31 or rd1 == 31:
+            continue
+        bls = [i for i in range(i0 + 1, i1) if (words[i] & 0xfc000000) == 0x94000000]
+        if not bls:
+            continue
+        first_bl = bls[0]
+        if not old:
+            # Limit calculation adds arg1 (x1) + 0x3fe00000, initializes [x0] = (x1, x2), and stores the limit at [x0, #0x28].
+            has_add_base = any(
+                (words[i] & 0xff20fc00) == 0x8b000000 and {((words[i] >> 5) & 31), ((words[i] >> 16) & 31)} == {1, rd0}
+                for i in range(i0 + 1, first_bl)
+            )
+            has_stp_1_2 = any(words[i] == 0xa9000801 for i in range(si, first_bl))
+            has_limit_store = any(
+                ((words[i] & 0xffffffe0) == 0xf9001400) or ((words[i] & 0xffff83e0) == 0xa9028000)
+                for i in range(i0 + 1, first_bl)
+            )
+            # Occupied region stores [node, #0x20] / #0x28 with rd1 after allocating the first node.
+            has_occ_store = any(
+                ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
+                for i in range(bls[-1] + 1, ei)
+            )
+            if has_add_base and has_stp_1_2 and has_limit_store and has_occ_store:
+                matches.append((s, i0, i1))
+                continue
+        if len(bls) < 2:
+            continue
+        # Track aliases of `this` (x0) and `base` (x1) before AllocateMemoryPages.
+        this_regs, base_regs = {0}, {1}
+        for i in range(si, first_bl):
+            w = words[i]
+            if (w & 0xffe0ffe0) == 0xaa0003e0:  # mov xD, xS
+                dst, src = w & 31, (w >> 16) & 31
+                if src in this_regs:
+                    this_regs.add(dst)
+                if src in base_regs:
+                    base_regs.add(dst)
+        has_stp_base_size = any(
+            (words[i] & 0xfffffc00) == 0xa9000800
+            and (words[i] & 31) in base_regs and ((words[i] >> 5) & 31) in this_regs
+            for i in range(si, first_bl)
+        )
+        limit_regs = set()
+        for i in range(i0 + 1, first_bl):
+            w = words[i]
+            if (w & 0xff20fc00) == 0x8b000000:
+                rn, rm = (w >> 5) & 31, (w >> 16) & 31
+                if (rn == rd0 and rm in base_regs) or (rm == rd0 and rn in base_regs):
+                    limit_regs.add(w & 31)
+        # Node area limit stored to [this, #0x28] directly, or via pre-indexed [xP, #0x18]! then [xP, #0x10].
+        pre_18_regs = {
+            (words[i] >> 5) & 31
+            for i in range(si, first_bl)
+            if (words[i] & 0xfffffc00) == 0xf8018c00
+            and (words[i] & 31) in base_regs and ((words[i] >> 5) & 31) in this_regs
+        }
+        has_limit_store = any(
+            ((words[i] & 0xfffffc00) == 0xf9001400 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in this_regs)
+            or ((words[i] & 0xffff8000) == 0xa9028000 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in this_regs)
+            or ((words[i] & 0xfffffc00) == 0xf9000800 and (words[i] & 31) in limit_regs and ((words[i] >> 5) & 31) in pre_18_regs)
+            for i in range(i0 + 1, first_bl)
+        )
+        # UnitHeap::Initialize sets 0x1000-byte page and 0x30-byte node size between AllocateMemoryPages and node insertion.
+        has_page_before = any(words[i] in (0x52820001, 0x321403e1) for i in range(si, first_bl))
+        has_unit_heap = (
+            any(words[i] in (0x52820001, 0x321403e1) for i in range(first_bl + 1, i1))
+            and any(words[i] in (0x52800602, 0x321c07e2) for i in range(first_bl + 1, i1))
+        )
+        # Occupied region stores [node, #0x20/+0x28] with rd1, followed by the empty top sentinel storing xzr at #0x28.
+        has_occ_store = any(
+            ((words[i] & 0xfffffc00) == (0xa9020000 | (rd1 << 10))) or ((words[i] & 0xfffffc1f) == (0xf9001400 | rd1))
+            for i in range(i1 + 1, ei)
+        )
+        has_sentinel = any(
+            ((words[i] & 0xfffffc00) == 0xa9027c00) or ((words[i] & 0xfffffc1f) == 0xf900141f)
+            for i in range(i1 + 1, ei)
+        )
+        if not (has_stp_base_size and limit_regs and has_limit_store and has_page_before and has_unit_heap and has_occ_store and has_sentinel):
+            continue
+        matches.append((s, i0, i1))
+    return matches
+
+
+def _find_old_vamm_node(module):
+    matches = _node_constructors(module, old=True)
+    if len(matches) != 1:
+        raise MatchError(f'{old_vamm}: expected 1 node constructor, got {len(matches)}')
+    return matches[0]
+
+
+def _locate_old_vamm(module):
+    """Locate older SDK 3–4 VammManager constructor (0x40000000 node area) paired with AllocateAddressRegion structurally."""
+    words = memoryview(module.image)[:module.text_end & ~3].cast('I')
+    node_s, i0, i1 = _find_old_vamm_node(module)
+    align_s, _, i1g, _ = _find_allocate_alignment(module)
+    if node_s == align_s:
+        raise MatchError(f'{old_vamm}: node constructor and allocator resolved to the same function')
+    # Both methods belong to the same VammManager tree (sharing node allocator / RB-tree insertion helpers).
+    if not (_direct_callees(words, node_s, module.functions[node_s]) & _direct_callees(words, align_s, module.functions[align_s])):
+        raise MatchError(f'{old_vamm}: constructor and allocator share no common helper callee')
+    node_si, align_si = node_s // 4, align_s // 4
+    w0, w1, w1g = words[i0], words[i1], words[i1g]
+    rd0, rd1, r1g = w0 & 31, w1 & 31, w1g & 31
+    return [
+        (node_s, [
+            (4 * (i0 - node_si), _le_hex(w0), _le_hex(_old_node_new | rd0), 'VammManager node area limit: 1 GB to 64 MB'),
+            (4 * (i1 - node_si), _le_hex(w1), _le_hex(_old_node_new | rd1), 'VammManager occupied node area: 1 GB to 64 MB'),
+        ]),
+        (align_s, [
+            (4 * (i1g - align_si), _le_hex(w1g), _le_hex(_old_align_new | r1g), 'AllocateAddressRegion: align regions of 1 GB and more to 32 MB'),
+        ]),
+    ]
+
+
+def vamm():
+    """Structural Older VammManager rule: 64 MB node area and 32 MB large-region alignment."""
+    return {'name': old_vamm, 'locate': _locate_old_vamm}
 
 
 MATCH_CUTS = {'sdk': [
-    # SDK 3.5.1 (South Park 1.0 / 1.05). Reproduces all three original cut sites and replacement bytes.
-    vamm(288, 0xb8, '1afa13cc6a6b823fde0b57f324da45b2dfbebfacb0d8dd09158a150d3d006609', '3726c7d94ae67a37e2c30df6ccf76e8ca7e9204a83b05cedb7a7631e8b3b5bab'),
-    # SDK 4.4.0 (Kingdom Battle 1.9.589692). Reproduces all three original cut sites and replacement bytes.
-    vamm(284, 0xb4, '4f75a781115b851e83adab390e7280d2b83750be14c5bee8e3936ebdbae14164', '4b4883a77c04ac0837a0d879215e7fdcd52796ed2dad6086adbbdbf5cb5d4dbb'),
-    # SDK 7–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
+    # SDK 3–4 (South Park SDK 3.5.1, Kingdom Battle SDK 4.4.0, and equivalent 0x40000000 VammManager builds): constructor (1 GB → 64 MB node area) paired structurally with AllocateAddressRegion (1 GB → 32 MB alignment)
+    vamm(),
+    # SDK 5–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
     node(),
-    # SDK 7–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
+    # SDK 5–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
     align(),
     # SDK 7–11 (New Pokémon Snap SDK 10.8.2 and builds with the same loop): AllocateAddressRegion's hole search takes the lowest hole that fits with no 4 KB guard between regions; loop and +0xb4 exit verified byte for byte, marked alias_only so 64 GB Mac restores the original instructions
     place(),
@@ -361,6 +474,6 @@ BINDING = [
      'why': 'the SDK places address regions for a 64 GB alias region; a 5 GiB one fragments into holes too small for a large request unless regions are packed from the bottom without guards (alias_only restores the original bytes at 64 GB on Mac)',
      'checked': "New Pokémon Snap 2.0.1's sdk (SDK 10.8.2): loop and +0xb4 exit reviewed in disassembly, 5 GiB play past the first course without the crash; also verified matching 3/21 64-bit sdk builds on drive (5fd4f531, 3ae34e68, ad3fdfbd) and failing closed on SDK 4 and SDK 16–22, 2026-12-15"},
     {'what': old_vamm, 'now': 'sdk', 'goal': 'sdk', 'purpose': 'address space',
-     'why': 'the two older SDK implementations need smaller reservations and alignment to fit the iPhone alias region after the Snowdrop metadata reservation',
-     'checked': 'both function pairs reproduced all three exact cuts on the two original SDK builds, with six more equivalent implementations found in 48 distinct SDK builds'},
+     'why': 'older SDK 3–4 VammManager implementations reserve a full 1 GB node area and need 64 MB node area + 32 MB large-region alignment to fit the iPhone alias region after Snowdrop metadata',
+     'checked': 'structural locator verified byte-identical on South Park 1.05 (SDK 3.5.1) and Kingdom Battle 1.9 (SDK 4.4.0), also matching SDK 3.5.0 / 3.5.1 / 4.5.0 builds (5/5) and failing closed with 0 overlaps across 32 other SDK 1.3–22 builds on drive, 2026-12-17'},
 ]

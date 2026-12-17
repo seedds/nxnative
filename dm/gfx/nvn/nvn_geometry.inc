@@ -495,6 +495,11 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     os_unfair_lock_unlock(&g_pso_mesh_lock);
     if (!ps) {
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
+        if (pso_desc_has_src1_mrt(d)) {
+            MLOG("[RED] geometry mesh pipeline: vertex %s fragment %s: dual-source blending with multiple render targets is unsupported on mesh pipelines", vs->key, fs ? fs->key : "-");
+            os_unfair_lock_lock(&g_pso_mesh_lock); hm_put_id(&g_pso_mesh, &k, NSNull.null); os_unfair_lock_unlock(&g_pso_mesh_lock);
+            return nil;
+        }
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
         uint64_t off = pso_off(&k, fs, 0);
         m.meshFunction = fn_dev_b(fn, off & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(d.fragmentFunction ?: mtk_nop_fragment(), off);
@@ -669,10 +674,10 @@ static void draw_(const p_draw *dw, const p_draw_idx *di);
 static uint64_t g_mtk_n, g_mtk_wait;
 static nvn_hmap g_pso_mtk = {.klen = sizeof(pso_key)};   // only the submit thread uses it: prewarm workers build pipelines (mtk_build) and the submit thread claims them (warm_claim)
 // A mesh pipeline must have a fragment function, where a vertex one need not (validateWithDevice). A task / mesh program with no pixel shader draws depth only (Ocarina of Time's foliage shadows).
-// Noted for Metal 4 (fn4_note) so that such a pipeline goes through the compiler and the archive like the others
+// Noted for Metal 4 (fn4_note) and tagged with lib_tag so depth-only mesh pipelines get a stable archive key (arch_key), enter indexed archives, and do not invalidate warm_keys.bin (#4007)
 static id<MTLFunction> mtk_nop_fragment(void) {
     static id<MTLFunction> fn; static dispatch_once_t once;
-    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = dev_lib(@"fragment void dm_mesh_nop() {}", &e);
+    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = lib_tag(dev_lib(@"fragment void dm_mesh_nop() {}", &e), @"dm_mesh_nop");
         fn = fn4_note([l newFunctionWithName:@"dm_mesh_nop"], l, @"dm_mesh_nop", nil); if (!fn) MLOG("[RED] the empty fragment function did not compile: %s", e.localizedDescription.UTF8String); });
     return fn;
 }
@@ -704,6 +709,10 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
     if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+    if (pso_desc_has_src1_mrt(d)) {
+        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on mesh pipelines"}];
+        return nil;
+    }
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
     uint64_t off = pso_off(k, fs, 0);

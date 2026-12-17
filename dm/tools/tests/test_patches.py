@@ -303,49 +303,217 @@ class Registry(unittest.TestCase):
         ):
             self.assertEqual(locate_stubs(img, te, [rule], lambda _: None, red=False), [], label)
 
-    def test_redengine_va_reserve_check(self):
-        # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
-        import struct
-        from nso_match import MatchError
-        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
-        check = m['check_redengine_va_reserve']
-        rules = [r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
-        self.assertEqual(len(rules), 2)
-        for r in rules:
-            self.assertTrue(r.get('alias_only'))
+    def test_redengine_va_reserve_locator(self):
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate
+        rules = [r for r in m.MATCH_CUTS['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate(rule)
+        self.assertTrue(rule.get('alias_only'))
+        locate = rule['locate']
 
-        def make_module(sym_name, valid_plt=True):
-            img = bytearray(0x6000)
-            # MOD0 at 0x1000 pointing to DT_DYNAMIC at 0x1100
-            struct.pack_into('<I', img, 4, 0x1000)
-            img[0x1000:0x1004] = b'MOD0'
-            struct.pack_into('<i', img, 0x1004, 0x100)
-            # DT_DYNAMIC at 0x1100: DT_STRTAB(5)=0x2000, DT_SYMTAB(6)=0x2200, DT_JMPREL(23)=0x2400, DT_PLTRELSZ(2)=24
-            dyn = [(5, 0x2000), (6, 0x2200), (23, 0x2400), (2, 24), (0, 0)]
-            for i, (t, v) in enumerate(dyn):
-                struct.pack_into('<qQ', img, 0x1100 + i * 16, t, v)
-            raw = sym_name.encode('ascii') + b'\0'
-            img[0x2001:0x2001 + len(raw)] = raw
-            # Sym 1 at 0x2200 + 24: st_name=1
-            struct.pack_into('<I', img, 0x2218, 1)
-            # JMPREL entry at 0x2400: r_offset=got=0x3008, r_info=(1<<32)|1026
-            struct.pack_into('<QQq', img, 0x2400, 0x3008, (1 << 32) | 1026, 0)
-            # Function at 0x200: bl at 0x214 -> plt at 0x400 (imm26 = (0x400-0x214)//4 = 0x7b)
-            struct.pack_into('<I', img, 0x214, 0x94000000 | ((0x400 - 0x214) // 4))
-            # PLT stub at 0x400: adrp x16, #0x3000; ldr x17, [x16, #8]; add x16, x16, #8; br x17
-            # adrp x16 from page 0x0 to page 0x3000: imm=3 -> immlo=3, immhi=0 -> 0xf0000010
-            struct.pack_into('<IIII', img, 0x400,
-                             0xf0000010,
-                             0xf9400611 if valid_plt else 0xd503201f,
-                             0x91002210,
-                             0xd61f0220)
-            return types.SimpleNamespace(image=img, text_end=0x1000)
+        plt_alloc, va1_fn, va2_fn, va2_fn2, helper1, helper2 = 0x100, 0x200, 0x400, 0x600, 0x800, 0x820
+        g_va_base = 0x3008
 
-        check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
-        with self.assertRaises(MatchError):
-            check(make_module('_ZN2nn2os17FreeAddressRegionEm'), 0x200)
-        with self.assertRaises(MatchError):
-            check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(
+            *,
+            sym='_ZN2nn2os21AllocateAddressRegionEPmm',
+            use_movz=True,
+            r8=9,
+            r32=9,
+            pad_va1=0,
+            pad_va2=0,
+            drop_page_size=False,
+            drop_x0_addr=False,
+            drop_flag3=False,
+            swap_8_32=False,
+            drop_mid_bl=False,
+            duplicate_va2=False,
+            wrong_48g=False,
+        ):
+            w48 = (0xd2c00181 if use_movz else 0xb25e07e1) if not wrong_48g else 0xd2c00101
+            w8 = (0xd2c00040 | r8) if use_movz else (0xb25f03e0 | r8)
+            w32 = (0xd2c00100 | r32) if use_movz else (0xb25d03e0 | r32)
+            v1 = [0xd503201f] * pad_va1 + [0xa9bf7bf3, 0xaa0003f3]
+            if not drop_x0_addr:
+                v1.append(nso_asm.ADRP(0, va1_fn + len(v1) * 4, g_va_base))
+                v1.append(0x91000000 | ((g_va_base & 0xfff) << 10))
+            off48 = len(v1) * 4
+            v1.append(w48)
+            v1.append(b_imm26(0x94000000, va1_fn + len(v1) * 4, plt_alloc))
+            if not drop_page_size:
+                v1.append(0x321403e8)  # mov w8, #0x1000
+                v1.append(0xb9000a68)  # str w8, [x19, #8]
+            v1.extend([0xa8c17bf3, 0xd65f03c0])
+
+            def make_va2(fn_addr):
+                v2 = [0xd503201f] * pad_va2 + [0xd10143ff, 0xa9047bf3]
+                if swap_8_32:
+                    o32 = len(v2) * 4
+                    v2.append(w32)
+                    if not drop_mid_bl:
+                        v2.append(b_imm26(0x94000000, fn_addr + len(v2) * 4, helper1))
+                    o8 = len(v2) * 4
+                    v2.append(w8)
+                else:
+                    o8 = len(v2) * 4
+                    v2.append(w8)
+                    if not drop_mid_bl:
+                        v2.append(b_imm26(0x94000000, fn_addr + len(v2) * 4, helper1))
+                    o32 = len(v2) * 4
+                    v2.append(w32)
+                if not drop_flag3:
+                    v2.append(0x320007e8)  # mov w8, #3
+                v2.append(b_imm26(0x94000000, fn_addr + len(v2) * 4, helper2))
+                v2.extend([0xa9447bf3, 0x910143ff, 0xd65f03c0])
+                return v2, o8, o32
+
+            v2, o8, o32 = make_va2(va2_fn)
+            cw = [
+                (helper1, [0xd65f03c0]),
+                (helper2, [0xd65f03c0]),
+                (va1_fn, v1),
+                (va2_fn, v2),
+            ]
+            funcs = {
+                helper1: helper1 + 4,
+                helper2: helper2 + 4,
+                va1_fn: va1_fn + len(v1) * 4,
+                va2_fn: va2_fn + len(v2) * 4,
+            }
+            if duplicate_va2:
+                v2b, _, _ = make_va2(va2_fn2)
+                cw.append((va2_fn2, v2b))
+                funcs[va2_fn2] = va2_fn2 + len(v2b) * 4
+            mod = _synth_module(funcs=funcs, code_writes=cw, imports=[(plt_alloc, sym)])
+            return mod, (off48, w48), (o8, w8), (o32, w32)
+
+        # Positive 1: 4.04b style (movz encodings, x9 for both 8 GiB and 32 GiB).
+        mod404, (off48, _), (o8, _), (o32, _) = build(use_movz=True, r8=9, r32=9)
+        hits404 = locate(mod404)
+        self.assertEqual([h[0] for h in hits404], [va1_fn, va2_fn])
+        self.assertEqual(hits404[0][1][0][:3], (off48, '8101c0d2', '0100b6d2'))
+        self.assertEqual([c[:3] for c in hits404[1][1]], [(o8, '4900c0d2', '0900a3d2'), (o32, '0901c0d2', '0900b2d2')])
+
+        # Positive 2: 3.7/3.2 style (orr bitmask encodings, x9 for 8 GiB, x8 for 32 GiB, shifted prologues).
+        mod37, (off48b, _), (o8b, _), (o32b, _) = build(use_movz=False, r8=9, r32=8, pad_va1=2, pad_va2=4)
+        hits37 = locate(mod37)
+        self.assertEqual([h[0] for h in hits37], [va1_fn, va2_fn])
+        self.assertEqual(hits37[0][1][0][:3], (off48b, 'e1075eb2', '0100b6d2'))
+        self.assertEqual([c[:3] for c in hits37[1][1]], [(o8b, 'e9035fb2', '0900a3d2'), (o32b, 'e8035db2', '0800b2d2')])
+
+        for label, bad_mod in (
+            ('wrong_import', build(sym='_ZN2nn2os17FreeAddressRegionEm')[0]),
+            ('wrong_48g', build(wrong_48g=True)[0]),
+            ('missing_page_size', build(drop_page_size=True)[0]),
+            ('missing_x0_addr', build(drop_x0_addr=True)[0]),
+            ('missing_flag3', build(drop_flag3=True)[0]),
+            ('swapped_8_32', build(swap_8_32=True)[0]),
+            ('missing_mid_bl', build(drop_mid_bl=True)[0]),
+            ('duplicate_va2', build(duplicate_va2=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_redengine_histogram_clear_barrier_3x_locator(self):
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rules = [r for r in m.MATCH_STUBS['main']
+                 if r['name'] == 'REDengine 3 luminance histogram clear barrier' and 'locate' in r]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate_stub(rule)
+        locate = rule['locate']
+
+        fn_addr, helper_addr = 0x1000, 0x800
+        dev_va, bar_va = 0x86c8, 0x8508
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(
+            *,
+            idx_lo=0x3718,
+            cmd_lo=0xf360,
+            extra_pre=(),
+            barrier_mask=0x21,
+            stride=0x22f0,
+            drop_vtable=False,
+            drop_add40=False,
+            small_fn=False,
+        ):
+            # Place fill dispatch around +0x80 inside a >=0x4000 function (unless small_fn).
+            w = [0xd503201f] * 0x20
+            if not drop_vtable:
+                w.extend([0xf9400008, 0xf9403508])  # ldr x8, [x0]; ldr x8, [x8, #0x68]
+            w.extend([0x2a1b03e1, 0x320003e2, 0x320003e3])  # mov w1, w27; mov w2, #1; mov w3, #1
+            w.extend(extra_pre)
+            fill_off = len(w) * 4
+            w.append(0xd63f0100)  # blr x8
+            w.extend([
+                0x910e83e0,  # add x0, sp, #0x3a0
+                0x2a1f03e1,  # mov w1, wzr
+                0xb903a3ff,  # str wzr, [sp, #0x3a0]
+                b_imm26(0x94000000, fn_addr + (len(w) + 3) * 4, helper_addr),
+            ])
+            dev_off = len(w) * 4
+            w.append(nso_asm.ADRP(8, fn_addr + dev_off, dev_va))
+            w.append(nso_asm.LDRX(8, 8, (dev_va & 0xfff) // 8))
+            w.extend([0xd503201f] * 6)
+            lookup_off = len(w) * 4
+            lookup = (
+                0x52800009 | ((idx_lo & 0xffff) << 5),
+                0x72a00029,
+                0x5280000a | ((stride & 0xffff) << 5),
+                0xb8696909,
+                0x51000529,
+                0x9baa2128,
+                0x52800009 | ((cmd_lo & 0xffff) << 5),
+                0x72a00ec9,
+                0xf8696908,
+            )
+            w.extend(lookup)
+            w.append(0x91010100 if not drop_add40 else 0x91010500)  # add x0, x8, #0x40
+            barrier_off = len(w) * 4
+            w.append(nso_asm.ADRP(8, fn_addr + barrier_off, bar_va))
+            w.append(nso_asm.LDRX(8, 8, (bar_va & 0xfff) // 8))
+            w.append(0x52800001 | ((barrier_mask & 0xffff) << 5))  # mov w1, #0x21
+            w.append(0xd63f0100)  # blr x8
+            w.append(0xd65f03c0)
+            fn_end = fn_addr + (len(w) * 4 if small_fn else 0x4200)
+            mod = _synth_module(
+                funcs={helper_addr: helper_addr + 4, fn_addr: fn_end},
+                code_writes=[(helper_addr, [0xd65f03c0]), (fn_addr, w)],
+                text_end=0x6000,
+                img_size=0x10000,
+            )
+            return mod, {'fill_off': fill_off, 'dev_off': dev_off, 'lookup_off': lookup_off, 'barrier_off': barrier_off, 'lookup': lookup}
+
+        # Positive 1: 3.7 layout and offsets.
+        mod37, want37 = build()
+        self.assertEqual(locate(mod37), (fn_addr, want37))
+
+        # Positive 2: 3.2 layout (0x3698 / 0xf2e0 offsets, extra callee-saved instructions before blr x8).
+        mod32, want32 = build(idx_lo=0x3698, cmd_lo=0xf2e0, extra_pre=(0x521f0179, 0xd503201f))
+        self.assertEqual(locate(mod32), (fn_addr, want32))
+
+        for label, bad_mod in (
+            ('wrong_barrier_mask', build(barrier_mask=0x11)[0]),
+            ('wrong_stride', build(stride=0x2200)[0]),
+            ('missing_vtable', build(drop_vtable=True)[0]),
+            ('missing_add40', build(drop_add40=True)[0]),
+            ('too_small_fn', build(small_fn=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
 
     def test_monolith_region_lock_locator(self):
         import struct
@@ -2140,19 +2308,13 @@ class Registry(unittest.TestCase):
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_sdk_wide_rules_change_what_their_names_say(self):
-        # The modern rules locate AddressRegionManager's constructor and AllocateAddressRegion structurally, keeping destination registers;
-        # the older VammManager rules keep exact cuts for SDK 3.5.1 / 4.4.0. Verify both static rules and synthetic positive/fail-closed behavior.
+        # Every SDK-wide rule locates its target structurally (or by reviewed loop bytes for placement), preserving destination registers.
+        # Verify positive matches, non-overlap between old_vamm and align, and fail-closed rejection on broken invariants.
         import nso_asm, nso_match
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
         rules = {r['name']: r for r in m.MATCH_CUTS['sdk']}
         for rule in m.MATCH_CUTS['sdk']:
             with self.subTest(rule=rule['name']):
-                if rule['name'] == m.old_vamm:
-                    self.assertEqual(
-                        [[(old, new) for _, old, new, _ in fn['cuts']] for fn in rule['functions']],
-                        [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
-                    )
-                    continue
                 self.assertTrue(callable(rule.get('locate')))
 
         NOP = 0xd503201f
@@ -2175,8 +2337,56 @@ class Registry(unittest.TestCase):
             ws[49] = 0xd65f03c0
             return ws
 
-        def make_align_fn(*, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True):
+        def make_old_vamm_node_fn(
+            start,
+            *,
+            rd0=9,
+            rd1=10,
+            orr=True,
+            direct_limit_store=False,
+            pad=0,
+            with_stp_base_size=True,
+            with_limit_store=True,
+            with_unit_heap=True,
+            with_occ_store=True,
+            with_sentinel=True,
+            alloc_helper=0x100,
+        ):
+            ws = [NOP] * (56 + pad)
+            p = pad
+            c0 = (0x320203e0 if orr else 0x52a80000) | rd0
+            c1 = (0x320203e0 if orr else 0x52a80000) | rd1
+            ws[p + 1] = 0xaa0003f4                                # mov x20, x0
+            ws[p + 2] = 0xaa0103e8                                # mov x8, x1
+            ws[p + 3] = 0x321403e1 if orr else 0x52820001         # mov w1, #0x1000
+            ws[p + 4] = 0xaa1403f5                                # mov x21, x20
+            ws[p + 5] = c0
+            if with_stp_base_size:
+                ws[p + 6] = 0xa9000a88                            # stp x8, x2, [x20]
+            ws[p + 7] = 0x8b000100 | (rd0 << 16) | rd0            # add x<rd0>, x8, x<rd0>
+            if with_limit_store:
+                if direct_limit_store:
+                    ws[p + 9] = 0xf9001680 | rd0                  # str x<rd0>, [x20, #0x28]
+                else:
+                    ws[p + 8] = 0xf8018ea8                        # str x8, [x21, #0x18]!
+                    ws[p + 9] = 0xf9000aa0 | rd0                  # str x<rd0>, [x21, #0x10]
+            ws[p + 11] = nso_asm.BL(start + (p + 11) * 4, 0x140)  # bl AllocateMemoryPages
+            if with_unit_heap:
+                ws[p + 16] = 0x321403e1 if orr else 0x52820001    # mov w1, #0x1000
+                ws[p + 17] = 0x321c07e2 if orr else 0x52800602    # mov w2, #0x30
+            ws[p + 20] = nso_asm.BL(start + (p + 20) * 4, 0x180)  # bl UnitHeap::Initialize
+            ws[p + 24] = nso_asm.BL(start + (p + 24) * 4, alloc_helper)  # bl alloc_node
+            ws[p + 28] = c1
+            if with_occ_store:
+                ws[p + 30] = 0xa9020109 | (rd1 << 10)             # stp x9, x<rd1>, [x8, #0x20]
+            if with_sentinel:
+                ws[p + 36] = 0xa9027d09                           # stp x9, xzr, [x8, #0x20]
+            ws[p + 55] = 0xd65f03c0
+            return ws, (p + 5) * 4, (p + 28) * 4
+
+        def make_align_fn(start=0x400, *, r32m=11, r1g=10, r4m=8, mid=10, out=10, sz_hi=20, sz_mid=20, orr=False, with_csel=True, with_guard=True, alloc_helper=0x100):
             ws = [NOP] * 60
+            ws[4] = nso_asm.BL(start + 16, alloc_helper)
             ws[10] = 0xd35efc00 | (sz_hi << 5) | 10   # lsr x10, x<sz_hi>, #0x1e
             ws[11] = 0xd359fc00 | (sz_mid << 5) | 9   # lsr x9, x<sz_mid>, #0x19
             ws[12] = (0x320703e0 if orr else 0x52a04000) | r32m
@@ -2191,23 +2401,47 @@ class Registry(unittest.TestCase):
             ws[59] = 0xd65f03c0
             return ws
 
-        node_rule, align_rule = rules[m.node_area], rules[m.alignment]
+        vamm_rule, node_rule, align_rule = rules[m.old_vamm], rules[m.node_area], rules[m.alignment]
         # The old allocator also matches the structural size-class test. Only
-        # a complete constructor + allocator pair owns its 1 GB instruction.
-        ctor = [0x320203e9, 0x320203ea, 0xd65f03c0]
-        img = make_sdk_image({0x100: ctor, 0x400: make_align_fn(orr=True)})
-        legacy = nso_match.Image(img, 0x2000).patch_recipe([
-            (0x100, 'e9030232', '0980a052', 'limit'),
-            (0x104, 'ea030232', '0a80a052', 'occupied'),
-            (0x438, 'ea030232', '0a40a052', 'alignment'),
-        ], m.old_vamm)
-        with mock.patch.dict(m.MATCH_CUTS, sdk=[legacy, node_rule, align_rule]):
-            def resolve_sdk(data):
-                return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
-            self.assertEqual([(c[0], c[2]) for c in resolve_sdk(img)],
-                             [(0x100, '0980a052'), (0x104, '0a80a052'), (0x438, '0a40a052')])
-            self.assertEqual([c[2] for c in resolve_sdk(make_sdk_image({0x400: make_align_fn(orr=True)}))],
-                             ['0b04a052', '0a04a052', '0804a052'])
+        # a complete old constructor + allocator pair owns its 1 GB instruction.
+        old_ctor, c0_off, c1_off = make_old_vamm_node_fn(0x200)
+        img_old = make_sdk_image({
+            0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+            0x200: old_ctor, 0x400: make_align_fn(0x400, orr=True),
+        })
+        def resolve_sdk(data):
+            return nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(img_old)],
+            [(0x200 + c0_off, '0980a052'), (0x200 + c1_off, '0a80a052'), (0x438, '0a40a052')],
+        )
+        # SDK 5 copies x0 and x1 like the older constructor but reserves 0x3fe00000.
+        # It gets the 62 MiB node area and all three 2 MiB alignment cuts together.
+        saved, limit, occupied = make_old_vamm_node_fn(0x200, direct_limit_store=True)
+        saved[limit // 4], saved[occupied // 4] = 0x320b23e9, 0x320b23ea
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(make_sdk_image({
+                0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+                0x200: saved, 0x400: make_align_fn(0x400, orr=True),
+            }))],
+            [(0x200 + limit, '097ca052'), (0x200 + occupied, '0a7ca052'),
+             (0x430, '0b04a052'), (0x438, '0a04a052'), (0x440, '0804a052')],
+        )
+        # Without the 0x40000000 constructor, align() owns all three size classes.
+        self.assertEqual(
+            [c[2] for c in resolve_sdk(make_sdk_image({0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, orr=True)}))],
+            ['0b04a052', '0a04a052', '0804a052'],
+        )
+        # Reallocated registers, shifted prologue, movz encoding, and direct [x20, #0x28] limit store.
+        old_ctor2, c0_off2, c1_off2 = make_old_vamm_node_fn(0x200, rd0=12, rd1=13, orr=False, direct_limit_store=True, pad=4)
+        img_old2 = make_sdk_image({
+            0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+            0x200: old_ctor2, 0x400: make_align_fn(0x400, r32m=15, r1g=14, r4m=13, mid=12, out=11, orr=False),
+        })
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(img_old2)],
+            [(0x200 + c0_off2, '0c80a052'), (0x200 + c1_off2, '0d80a052'), (0x438, '0e40a052')],
+        )
 
         for label, fns, exp_offs, exp_news in [
             ('node_mov_reallocated_regs', {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, rd0=12, rd1=14)},
@@ -2221,23 +2455,33 @@ class Registry(unittest.TestCase):
                 self.assertEqual([c[2] for c in cuts], exp_news)
 
         for label, fns, exp_news in [
-            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(r32m=15, r1g=14, r4m=13, mid=12, out=11)},
+            ('align_mov_reallocated', {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, r32m=15, r1g=14, r4m=13, mid=12, out=11)},
              ['0f04a052', '0e04a052', '0d04a052']),
-            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True)},
+            ('align_orr', {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, orr=True)},
              ['0b04a052', '0a04a052', '0804a052']),
         ]:
             with self.subTest(pos=label):
                 cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [align_rule], lambda _: None, red=False)
                 self.assertEqual([c[2] for c in cuts], exp_news)
 
+        helpers = {0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0], 0x1c0: [0xd65f03c0]}
         for label, rule, fns in [
+            ('old_vamm_missing_stp_base_size', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_stp_base_size=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_limit_store', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_limit_store=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_unit_heap', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_unit_heap=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_occ_store', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_occ_store=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_missing_sentinel', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, with_sentinel=False)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('old_vamm_no_shared_callee', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, alloc_helper=0x100)[0], 0x400: make_align_fn(0x400, orr=True, alloc_helper=0x1c0)}),
+            ('old_vamm_no_align', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0]}),
+            ('old_vamm_ambiguous', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0], 0x600: make_old_vamm_node_fn(0x600)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('node_mixed_ambiguous', node_rule, {**helpers, 0x200: saved, 0x400: make_node_fn(0x400)}),
             ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
             ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),
             ('node_ambiguous', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400), 0x600: make_node_fn(0x600)}),
-            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(sz_hi=20, sz_mid=19)}),
-            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_csel=False)}),
-            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(with_guard=False)}),
-            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(), 0x600: make_align_fn()}),
+            ('align_mismatched_sz_reg', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, sz_hi=20, sz_mid=19)}),
+            ('align_no_csel', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, with_csel=False)}),
+            ('align_no_guard', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, with_guard=False)}),
+            ('align_ambiguous', align_rule, {0x100: [0xd65f03c0], 0x400: make_align_fn(0x400), 0x600: make_align_fn(0x600)}),
         ]:
             with self.subTest(neg=label):
                 self.assertEqual(nso_match.resolve(make_sdk_image(fns), 0x2000, [rule], lambda _: None, red=False), [])
@@ -4078,6 +4322,458 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             ('drop_sync_w1_zero', build(drop_sync_w1_zero=True)[0]),
         ]
         for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_xc3_event_completion_locator(self):
+        import struct
+        from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+        import nso_asm
+        from nso_match import MatchError
+        m = MODS[REPO / 'dm/games/010074F013262000/patches.py']
+        locate = m._locate_event_completion
+        stub = m._event_completion_step
+
+        end_fn, alt_end_fn, base_fn, track_fn, setter_fn = 0x200, 0x240, 0x300, 0x500, 0x700
+        got_cur, got_prev, global_cur = 0x2100, 0x2108, 0x2300
+
+        def b19(op, pc, tgt):
+            return op | ((((tgt - pc) // 4) & 0x7ffff) << 5)
+
+        def mov_const32(reg, val):
+            return [0x52800000 | ((val & 0xffff) << 5) | reg, 0x72a00000 | (((val >> 16) & 0xffff) << 5) | reg]
+
+        def build(
+            *,
+            base_r30=8,
+            base_r001=8,
+            track_r30=21,
+            track_r001=22,
+            pad_base=0,
+            interleaved_setter=False,
+            drop_001=False,
+            mismatch_callee=False,
+            drop_ge=False,
+            live_x8=False,
+            branch_to_site=False,
+            drop_setter=False,
+        ):
+            # Monolith 32-byte interval setter: sequential (ADRP/LDR/ADRP/LDR) or interleaved (ADRP/ADRP/LDR/LDR).
+            s_a0, s_l0 = nso_asm.ADRP(8, setter_fn, got_cur), nso_asm.LDRX(8, 8, (got_cur & 0xfff) // 8)
+            s_a1, s_l1 = nso_asm.ADRP(9, setter_fn + (4 if interleaved_setter else 8), got_prev), nso_asm.LDRX(9, 9, (got_prev & 0xfff) // 8)
+            s_words = ([s_a0, s_a1, s_l0, s_l1] if interleaved_setter else [s_a0, s_l0, s_a1, s_l1]) + [
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+
+            # base_fn (b.mi check): bl get_end_time; mov wR30, 1/30; fmov s1, wR30; mov wR001, 0.001; fmov s2, wR001; fadd s0, s0, s1; ldr s1, [x20, #0x10]; fadd s1, s1, s2; fcmp s1, s0; b.mi
+            b_words = [0xd503201f] * pad_base
+            if branch_to_site:
+                b_words.append(_branch_enc(0x14000000, base_fn + len(b_words) * 4, base_fn + (len(b_words) + 4) * 4))
+            b_words.append(_branch_enc(0x94000000, base_fn + len(b_words) * 4, end_fn))
+            b_words.extend(mov_const32(base_r30, 0x3d088889))
+            base_site = len(b_words) * 4
+            base_fmov = 0x1e270001 | (base_r30 << 5)
+            b_words.append(base_fmov)
+            if not drop_001:
+                b_words.extend(mov_const32(base_r001, 0x3a83126f))
+            b_words.extend([
+                0x1e270002 | (base_r001 << 5),          # fmov s2, wR001
+                0x1e212800,                             # fadd s0, s0, s1
+                0xbd401281,                             # ldr s1, [x20, #0x10]
+                0x1e222821,                             # fadd s1, s1, s2
+                0x1e202020,                             # fcmp s1, s0
+                b19(0x54000004, base_fn + (len(b_words) + 5) * 4, base_fn + (len(b_words) + 7) * 4),  # b.mi
+                0xd65f03c0,
+                0xd65f03c0,
+            ])
+
+            # track_fn (b.ge check): load constants in prologue; bl get_end_time; fmov s1, wR30; fadd s0, s0, s1; ldr s1, [x19, #0x10]; fmov s2, wR001; fadd s1, s1, s2; fcmp s1, s0; b.ge
+            t_words = mov_const32(track_r30, 0x3d088889) + mov_const32(track_r001, 0x3a83126f)
+            t_words.append(_branch_enc(0x94000000, track_fn + len(t_words) * 4, alt_end_fn if mismatch_callee else end_fn))
+            track_site = len(t_words) * 4
+            track_fmov = 0x1e270001 | (track_r30 << 5)
+            t_words.append(track_fmov)
+            if live_x8:
+                t_words.append(0xaa0803e9)  # mov x9, x8 (reads x8 while live!)
+            t_words.extend([
+                0x1e212800,                             # fadd s0, s0, s1
+                0xbd401261,                             # ldr s1, [x19, #0x10]
+                0x1e270002 | (track_r001 << 5),         # fmov s2, wR001
+                0x1e222821,                             # fadd s1, s1, s2
+                0x1e202020,                             # fcmp s1, s0
+                b19(0x54000000 if drop_ge else 0x5400000a, track_fn + (len(t_words) + 5) * 4, track_fn + (len(t_words) + 7) * 4),
+                0xd65f03c0,
+                0xd65f03c0,
+            ])
+
+            cw = [
+                (end_fn, [0xd65f03c0]),
+                (alt_end_fn, [0xd65f03c0]),
+                (base_fn, b_words),
+                (track_fn, t_words),
+            ]
+            funcs = {
+                end_fn: end_fn + 4,
+                alt_end_fn: alt_end_fn + 4,
+                base_fn: base_fn + len(b_words) * 4,
+                track_fn: track_fn + len(t_words) * 4,
+            }
+            if not drop_setter:
+                cw.append((setter_fn, s_words))
+                funcs[setter_fn] = setter_fn + 32
+            relas = [(got_cur, global_cur), (got_prev, global_cur + 4)]
+            mod = _synth_module(funcs=funcs, code_writes=cw, relas=relas)
+            mod.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            mod.md.detail = True
+            return mod, base_site, base_fmov, track_site, track_fmov
+
+        # Positive 1: baseline XC3 registers + sequential setter.
+        mod1, bs1, bf1, ts1, tf1 = build()
+        start1, found1, oth1 = locate(mod1)
+        self.assertEqual(start1, base_fn)
+        self.assertEqual(oth1, {'blocking event tracks': track_fn, 'Monolith interval setter': setter_fn})
+        self.assertEqual(found1, {
+            'base_delta': bs1, 'base_orig': struct.pack('<I', bf1).hex(),
+            'track_delta': ts1, 'track_orig': struct.pack('<I', tf1).hex(),
+            'setter_adrp': 0, 'setter_ldr': 4,
+        })
+        emitted1, puts1 = [], []
+        patch_base = 0x10000
+        ctx1 = types.SimpleNamespace(
+            base=start1, others=oth1, found=found1, fps_ready=False,
+            here=lambda: patch_base + 4 * len(emitted1),
+            emit=lambda w: emitted1.append(w & 0xffffffff),
+            site=lambda off, orig: None,
+            put=lambda off, words, why: puts1.append((off, list(words), why)),
+            address=lambda off, lo_off=None: got_cur,
+        )
+        stub(ctx1)
+        self.assertTrue(ctx1.fps_ready)
+        self.assertEqual([p[0] for p in puts1], [track_fn + ts1, base_fn + bs1])
+
+        # Positive 2: reallocated registers, shifted offset, interleaved setter GOT load.
+        mod2, bs2, bf2, ts2, tf2 = build(
+            base_r30=10, base_r001=11, track_r30=23, track_r001=24, pad_base=5, interleaved_setter=True,
+        )
+        start2, found2, oth2 = locate(mod2)
+        self.assertEqual(start2, base_fn)
+        self.assertEqual(found2['setter_adrp'], 0)
+        self.assertEqual(found2['setter_ldr'], 8)
+        self.assertEqual(found2['base_orig'], struct.pack('<I', bf2).hex())
+        self.assertEqual(found2['track_orig'], struct.pack('<I', tf2).hex())
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('drop_001', build(drop_001=True)[0]),
+            ('mismatch_callee', build(mismatch_callee=True)[0]),
+            ('drop_ge', build(drop_ge=True)[0]),
+            ('live_x8', build(live_x8=True)[0]),
+            ('branch_to_site', build(branch_to_site=True)[0]),
+            ('drop_setter', build(drop_setter=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_snowdrop_unused_slot_pool_locator(self):
+        import struct
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate
+        rule = [r for r in m.MATCH_CUTS['main'] if 'Snowdrop unused 272-byte' in r['name']][0]
+        validate(rule)
+        self.assertTrue(rule.get('alias_only'))
+        locate = rule['locate']
+
+        plt_acq, plt_rel, plt_mem = 0x100, 0x110, 0x120
+        pools_fn, reserve_fn, init_fn, init_fn2, pool_ctor = 0x200, 0x300, 0x400, 0x600, 0x800
+        got_pool = 0x3100
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(
+            *,
+            include_snowdrop_pools=True,
+            use_orr=False,
+            r_pool=19,
+            use_bss_add=False,
+            use_cbz=False,
+            swap_umull=False,
+            pad_init=0,
+            off1=0x48,
+            off2=0x60,
+            slot_size=0x110,
+            drop_umull=False,
+            drop_post_check=False,
+            drop_guard_rel=False,
+            drop_got_load=False,
+            branch_into_setup=False,
+            duplicate=False,
+        ):
+            # Minimal synthetic Snowdrop three-pool allocator accepted by snowdrop_pools.find().
+            # f = 0x98 -> f/8 = 19, (f+0x10)/8 = 21, (f+0x18)/8 = 22, (f+0x28)/8 = 24
+            p_words = [
+                0xaa0003f3,                          # mov x19, x0
+                0xd2c00028,                          # movz x8, #1, lsl #32 (4 GiB)
+                0xa9000000 | (19 << 15) | (8 << 10) | (19 << 5) | 8,   # stp x8, x8, [x19, #0x98]
+                0xf9000000 | (21 << 10) | (19 << 5) | 8,               # str x8, [x19, #0xa8]
+                b_imm26(0x94000000, pools_fn + 16, reserve_fn + 4),    # bl meta_sz
+                b_imm26(0x94000000, pools_fn + 20, reserve_fn),        # bl reserve
+                0xa9000000 | (24 << 15) | (1 << 10) | (19 << 5) | 0,   # stp x0, x1, [x19, #0xc0]
+                0xd2c00076,                          # movz x22, #3, lsl #32 (12 GiB)
+                0xd2c00060,                          # movz x0, #3, lsl #32 (12 GiB)
+                b_imm26(0x94000000, pools_fn + 36, reserve_fn),        # bl reserve
+                0x8b160001,                          # add x1, x0, x22
+                0xa9000000 | (22 << 15) | (1 << 10) | (19 << 5) | 0,   # stp x0, x1, [x19, #0xb0]
+                0x52a00025,                          # movz w5, #0x10000
+                b_imm26(0x94000000, pools_fn + 52, reserve_fn + 8),    # bl large_init
+                0xd65f03c0,                          # ret
+            ]
+
+            def make_init(fn_addr):
+                w = [0xd503201f] * pad_init
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_acq))
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_mem))
+                if not drop_got_load:
+                    w.append(nso_asm.ADRP(r_pool, fn_addr + len(w) * 4, got_pool))
+                    if use_bss_add:
+                        w.append(0x91000000 | ((got_pool & 0xfff) << 10) | (r_pool << 5) | r_pool)
+                    else:
+                        w.append(nso_asm.LDRX(r_pool, r_pool, (got_pool & 0xfff) // 8))
+                if branch_into_setup:
+                    # Branch forward into the middle of the argument setup (right onto mov w1).
+                    w.append(b_imm26(0x14000000, fn_addr + len(w) * 4, fn_addr + (len(w) + 2) * 4))
+                w.append(0x52800002 | ((slot_size & 0xffff) << 5))  # mov w2, #slot_size
+                w1_off = len(w) * 4
+                w_cnt = 0x320a03e1 if use_orr else 0x52a00801       # mov w1, #0x400000
+                w.append(w_cnt)
+                w.append(0x2a1f03e3)                                # mov w3, wzr
+                w.append(0xaa0003e0 | (r_pool << 16))               # mov x0, xP
+                w.append(0x52800004 if use_orr else 0x2a1f03e4)     # mov w4, #0 / wzr
+                w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, pool_ctor))
+                if not drop_post_check:
+                    w.append(0x34000060 if use_cbz else 0x36000060)  # cbz/tbz w0, +12
+                else:
+                    w.append(0xd503201f)
+                w.append(0xf9400000 | ((off1 // 8) << 10) | (r_pool << 5) | 8)  # ldr x8, [xP, #off1]
+                w.append(0xf9000000 | ((off2 // 8) << 10) | (r_pool << 5) | 8)  # str x8, [xP, #off2]
+                if not drop_guard_rel:
+                    w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, plt_rel))
+                w.append(0xd65f03c0)
+                return w, w1_off, w_cnt
+
+            ctor_words = [
+                0xd503201f if drop_umull else (0x9ba27c23 if swap_umull else 0x9ba17c43),
+                0xaa1f03e1,
+                0xaa1f03e2,
+                0xd65f03c0,
+            ]
+            i1_words, w1_off, w_cnt = make_init(init_fn)
+            cw = [
+                (reserve_fn, [0xd65f03c0, 0xd65f03c0, 0xd65f03c0]),
+                (pool_ctor, ctor_words),
+                (init_fn, i1_words),
+            ]
+            funcs = {
+                reserve_fn: reserve_fn + 12,
+                pool_ctor: pool_ctor + len(ctor_words) * 4,
+                init_fn: init_fn + len(i1_words) * 4,
+            }
+            if include_snowdrop_pools:
+                cw.append((pools_fn, p_words))
+                funcs[pools_fn] = pools_fn + len(p_words) * 4
+            if duplicate:
+                i2_words, _, _ = make_init(init_fn2)
+                cw.append((init_fn2, i2_words))
+                funcs[init_fn2] = init_fn2 + len(i2_words) * 4
+            imports = [(plt_acq, '__cxa_guard_acquire'), (plt_rel, '__cxa_guard_release'), (plt_mem, 'memset')]
+            mod = _synth_module(funcs=funcs, code_writes=cw, imports=imports)
+            return mod, w1_off, w_cnt
+
+        # Positive 1: canonical Sparks of Hope encoding.
+        mod1, off1_s, cnt1 = build()
+        hits1 = locate(mod1)
+        self.assertEqual(len(hits1), 1)
+        self.assertEqual(hits1[0][0], init_fn)
+        self.assertEqual(len(hits1[0][1]), 1)
+        self.assertEqual(hits1[0][1][0][:3], (off1_s, struct.pack('<I', cnt1).hex(), '2100a052'))
+
+        # Positive 2: orr bitmask encoding, shifted prologue, reallocated register x20, BSS adrp+add, cbz, swapped umull.
+        mod2, off2_s, cnt2 = build(
+            use_orr=True, r_pool=20, use_bss_add=True, use_cbz=True, swap_umull=True, pad_init=6, off1=0x50, off2=0x70,
+        )
+        hits2 = locate(mod2)
+        self.assertEqual(len(hits2), 1)
+        self.assertEqual(hits2[0][0], init_fn)
+        self.assertEqual(hits2[0][1][0][:3], (off2_s, 'e1030a32', '2100a052'))
+
+        # Fail-closed rejections on every broken invariant.
+        bad_cases = [
+            ('no_snowdrop_pools', build(include_snowdrop_pools=False)[0]),
+            ('wrong_slot_size', build(slot_size=0x100)[0]),
+            ('missing_umull', build(drop_umull=True)[0]),
+            ('missing_post_check', build(drop_post_check=True)[0]),
+            ('same_post_offsets', build(off1=0x48, off2=0x48)[0]),
+            ('missing_guard_rel', build(drop_guard_rel=True)[0]),
+            ('missing_got_load', build(drop_got_load=True)[0]),
+            ('branch_into_setup', build(branch_into_setup=True)[0]),
+            ('duplicate_init', build(duplicate=True)[0]),
+        ]
+        for label, bad_mod in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_anvil_indirect_count_barrier_locator(self):
+        import types
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rule, = [r for r in m.MATCH_STUBS['main'] if r['name'] == 'Anvil indirect culling count barrier']
+        validate_stub(rule)
+        locate = rule['locate']
+        stub = rule['stub']
+
+        init_fn, ctor_fn, clear_fn, cull_fn, caller_fn, caller2_fn = 0x100, 0x200, 0x300, 0x400, 0x500, 0x600
+        str_layout, str_bar, str_disp = 0x2100, 0x2140, 0x2180
+        g_bar, g_disp = 0x3108, 0x3110
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(*, ctx_reg=19, binder_ctx=19, wrap_reg=21, cmd_off=0x258, cbuf_off=0x18,
+                  drop_layout=False, add_mid_barrier=False, bad_cull_off=False, duplicate=False):
+            # NVN proc-pointer initializer loading bar_str -> g_bar and disp_str -> g_disp.
+            init_w = [
+                nso_asm.ADRP(1, init_fn, str_bar),
+                0x91000021 | ((str_bar & 0xfff) << 10),
+                0xd63f0100,  # blr x8 (GetProcAddress)
+                nso_asm.ADRP(8, init_fn + 12, g_bar),
+                0xf9000100 | (((g_bar & 0xfff) // 8) << 10),  # str x0, [x8, #g_bar_lo]
+                nso_asm.ADRP(1, init_fn + 20, str_disp),
+                0x91000021 | ((str_disp & 0xfff) << 10),
+                0xd63f0100,  # blr x8
+                nso_asm.ADRP(8, init_fn + 32, g_disp),
+                0xf9000100 | (((g_disp & 0xfff) // 8) << 10),  # str x0, [x8, #g_disp_lo]
+                0xd65f03c0,
+            ]
+            # FillBatchInstanceBufferLayout constructor.
+            ctor_w = [
+                nso_asm.ADRP(1, ctor_fn, str_layout),
+                0x91000021 | ((str_layout & 0xfff) << 10),
+                0xd65f03c0,
+            ]
+
+            def make_binder(fn_addr, *, calls_ctor, b_cmd_off):
+                w = [
+                    0xaa0103e0 | binder_ctx,  # mov x<binder_ctx>, x1
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                    0xd503201f,
+                ]
+                if calls_ctor:
+                    w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, ctor_fn))
+                w.extend([
+                    0xf9400008 | ((b_cmd_off // 8) << 10) | (binder_ctx << 5),   # ldr x8, [x<binder_ctx>, #cmd_off]
+                    0xf9400100 | wrap_reg,                                       # ldr x<wrap>, [x8]
+                    0x3900451f,                                                  # strb wzr, [x8, #0x11]
+                    0x29442408 | (wrap_reg << 5),                                # ldp w8, w9, [x<wrap>, #0x20]
+                    0x2a090101,                                                  # orr w1, w8, w9
+                ])
+                cbnz_i = len(w)
+                w.append(0)  # patched below to cbnz w1, bar_i
+                w.extend([
+                    0xf900101f | (wrap_reg << 5),                                # str xzr, [x<wrap>, #0x20]
+                    nso_asm.ADRP(8, fn_addr + (cbnz_i + 2) * 4, g_disp),
+                    0xf9400000 | ((cbuf_off // 8) << 10) | (wrap_reg << 5),      # ldr x0, [x<wrap>, #cbuf_off]
+                    nso_asm.LDRX(8, 8, (g_disp & 0xfff) // 8),
+                    0x320003e2,                                                  # mov w2, #1
+                    0x320003e3,                                                  # mov w3, #1
+                    0xd63f0100,                                                  # blr x8
+                    0xd65f03c0,
+                ])
+                bar_i = len(w)
+                w[cbnz_i] = 0x35000001 | (((bar_i - cbnz_i) & 0x7ffff) << 5)
+                w.extend([
+                    nso_asm.ADRP(8, fn_addr + bar_i * 4, g_bar),
+                    0xf9400000 | ((cbuf_off // 8) << 10) | (wrap_reg << 5),
+                    nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8),
+                    0xd63f0100,
+                    b_imm26(0x14000000, fn_addr + (bar_i + 4) * 4, fn_addr + (cbnz_i + 1) * 4),
+                ])
+                return w
+
+            def make_caller(fn_addr):
+                w = [
+                    0xaa0003e1 | (ctx_reg << 16),  # mov x1, x<ctx_reg>
+                    0xaa1f03e5,                    # mov x5, xzr
+                    0xaa1f03e6,                    # mov x6, xzr
+                ]
+                clear_off = len(w) * 4
+                w.append(b_imm26(0x94000000, fn_addr + clear_off, clear_fn))
+                w.append(0xf9400281)               # ldr x1, [x20] (clobbers x1, doesn't read x0/x8)
+                if add_mid_barrier:
+                    w.append(nso_asm.ADRP(8, fn_addr + len(w) * 4, g_bar))
+                    w.append(nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8))
+                w.append(0xaa0003e2 | (ctx_reg << 16))  # mov x2, x<ctx_reg>
+                cull_off = len(w) * 4
+                w.append(b_imm26(0x94000000, fn_addr + cull_off, cull_fn))
+                w.append(0xd65f03c0)
+                return w, clear_off, cull_off
+
+            clear_w = make_binder(clear_fn, calls_ctor=True, b_cmd_off=cmd_off)
+            cull_w = make_binder(cull_fn, calls_ctor=False, b_cmd_off=(cmd_off + 8) if bad_cull_off else cmd_off)
+            c1_w, clear_off, cull_off = make_caller(caller_fn)
+            cw = [(init_fn, init_w), (ctor_fn, ctor_w), (clear_fn, clear_w), (cull_fn, cull_w), (caller_fn, c1_w)]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            if duplicate:
+                c2_w, _, _ = make_caller(caller2_fn)
+                cw.append((caller2_fn, c2_w))
+                funcs[caller2_fn] = caller2_fn + len(c2_w) * 4
+            ro = [(str_bar, b'nvnCommandBufferBarrier\x00'), (str_disp, b'nvnCommandBufferDispatchCompute\x00')]
+            if not drop_layout:
+                ro.append((str_layout, b'FillBatchInstanceBufferLayout\x00'))
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro), clear_off, cull_off
+
+        # Positive 1: canonical offsets/registers.
+        mod1, c1_off, u1_off = build()
+        start1, found1, others1 = locate(mod1)
+        self.assertEqual((start1, others1), (caller_fn, {'clear': clear_fn, 'cull': cull_fn}))
+        self.assertEqual(found1, {'clear_call': c1_off, 'cull_call': u1_off, 'ctx_reg': 19,
+                                  'cmd_off': 0x258, 'cbuf_off': 0x18, 'barrier': g_bar - caller_fn})
+
+        # Positive 2: reallocated registers and shifted struct offsets + stub emission check.
+        mod2, c2_off, u2_off = build(ctx_reg=22, binder_ctx=23, wrap_reg=24, cmd_off=0x260, cbuf_off=0x20)
+        start2, found2, others2 = locate(mod2)
+        self.assertEqual(found2['ctx_reg'], 22)
+        self.assertEqual((found2['cmd_off'], found2['cbuf_off']), (0x260, 0x20))
+        emitted, puts = [], []
+        area = [0x10000]
+        def emit(w):
+            emitted.append(w)
+            area[0] += 4
+        ctx = types.SimpleNamespace(
+            here=lambda: area[0], emit=emit, base=start2, others=others2, found=found2,
+            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
+        )
+        stub(ctx)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], start2 + c2_off)
+        self.assertEqual(emitted[2], nso_asm.LDRX(8, 22, 0x260 // 8))
+        self.assertEqual(emitted[4], nso_asm.LDRX(0, 8, 0x20 // 8))
+
+        # Fail-closed cases.
+        for label, bad_mod in (
+            ('missing_layout_str', build(drop_layout=True)[0]),
+            ('existing_mid_barrier', build(add_mid_barrier=True)[0]),
+            ('mismatched_cull_cmd_off', build(bad_cull_off=True)[0]),
+            ('duplicate_pass', build(duplicate=True)[0]),
+        ):
             with self.subTest(label=label):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)

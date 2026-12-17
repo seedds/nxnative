@@ -510,12 +510,15 @@ static NSString *compile_only_manifest(NSString *dir) {
     k_depth.dfmt = MTLPixelFormatDepth32Float; k_depth.samples = 1;
     NvShader *vs = [NvShader new], *ms = [NvShader new], *fs = [NvShader new];
     strcpy(vs->key, "warm-vs"); strcpy(ms->key, "warm-ms"); ms->stage = 4; strcpy(fs->key, "warm-fs"); fs->stage = 1;
-    pso_skey sk_depth = {0}, sk_ms = {0}; char h_depth[sizeof(pso_skey) * 2 + 1], h_ms[sizeof(pso_skey) * 2 + 1];
+    pso_skey sk_depth = {0}, sk_ms = {0}, sk_ms_depth = {0};
+    char h_depth[sizeof(pso_skey) * 2 + 1], h_ms[sizeof(pso_skey) * 2 + 1], h_ms_depth[sizeof(pso_skey) * 2 + 1];
     pso_skey_from(&k_depth, vs, nil, 0, NULL, &sk_depth); pso_skey_hex(&sk_depth, h_depth);
     pso_key km = {0}; km.cfmt[0] = MTLPixelFormatRGBA8Unorm; km.samples = 1; km.chmask = 15;
     pso_skey_from(&km, ms, fs, 0, NULL, &sk_ms); pso_skey_hex(&sk_ms, h_ms);
+    pso_key km_depth = {0}; km_depth.dfmt = MTLPixelFormatDepth32Float; km_depth.samples = 1;
+    pso_skey_from(&km_depth, ms, nil, 0, NULL, &sk_ms_depth); pso_skey_hex(&sk_ms_depth, h_ms_depth);
     NSString *manifest = [dir stringByAppendingPathComponent:@"compile_only.tsv"];
-    NSString *text = [NSString stringWithFormat:@"%@%@R\t%s\nC\twarm-cs\nM\t-\t%s\n", row(&k0, 0), row(&k1, 0), h_depth, h_ms];
+    NSString *text = [NSString stringWithFormat:@"%@%@R\t%s\nC\twarm-cs\nM\t-\t%s\nM\t-\t%s\n", row(&k0, 0), row(&k1, 0), h_depth, h_ms, h_ms_depth];
     EXPECT("compile-only manifest written", 1, [text writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     return manifest;
 }
@@ -536,14 +539,14 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         warm_start();
         EXPECT("cold compile-only: active", 1, atomic_load(&g_warm_compile_only));
         EXPECT("cold compile-only: ignores DM_PSO_WARM_MAX", 0, atomic_load(&g_warm_capped));
-        EXPECT("cold compile-only: compiles 1 R base + 1 C + 1 M (deduping 2 R color variants)", 3, atomic_load(&g_warm_compiled));
+        EXPECT("cold compile-only: compiles 1 R base + 1 C + 2 M (incl. depth-only mtk_nop_fragment; deduping 2 R color variants)", 4, atomic_load(&g_warm_compiled));
         EXPECT("cold compile-only: 0 initial archive hits", 0, atomic_load(&g_warm_arch_hits));
         EXPECT("cold compile-only: 0 specializations during prepare", 0, g_pb_spec);
         EXPECT("cold compile-only: retains no bases/compute/mesh in RAM", 1, g_pbase.n == 0 && g_cps.n == 0 && g_pso_mtk.n == 0);
         warm_claim();
         EXPECT("cold compile-only: hydrates only the non-archiveable depth-only R row", 1, g_pso.n == 1 && g_warm_claim_rps == 1 && g_warm_claim_cps == 0);
-        EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 3);
-        EXPECT("cold compile-only: writes warm_keys.bin cache", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
+        EXPECT("cold compile-only: adopts newly written files into g_arch_ix before frame 1", 1, g_arch_ix.n >= 4);
+        EXPECT("cold compile-only: writes warm_keys.bin cache (including depth-only M row)", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
         // Same-session draws must hit the adopted archive with 0 recompiles and 0 draws-that-waited.
         uint64_t pb_built0 = g_pb_built, cps_built0 = g_cps_built, mtk_built0 = g_mtk_built;
         uint64_t pw_before = 0; for (int i = 0; i < 5; i++) pw_before += g_pw_n[i];
@@ -561,9 +564,14 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             S.chmask.mask = 15;
             g_mtk.ms = ms;
             id<MTLRenderPipelineState> mp = mtk_pso(pr);
+            g_pass.cfmt[0] = 0; g_pass.dfmt = MTLPixelFormatDepth32Float;
+            pr->sh[1] = nil;
+            id<MTLRenderPipelineState> mp_depth = mtk_pso(pr);
+            pr->sh[1] = fs;
+            g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm; g_pass.dfmt = 0;
             g_mtk.ms = nil;
             uint64_t pw_after = 0; for (int i = 0; i < 5; i++) pw_after += g_pw_n[i];
-            EXPECT("cold compile-only: same-session draws succeed", 1, r0 && r1 && cp && mp);
+            EXPECT("cold compile-only: same-session draws succeed", 1, r0 && r1 && cp && mp && mp_depth);
             EXPECT("cold compile-only: 0 recompiles on same-session R/C/M draws", 1, g_pb_built == pb_built0 && g_cps_built == cps_built0 && g_mtk_built == mtk_built0);
             EXPECT("cold compile-only: archived R draws count 0 waits", pw_before, pw_after);
             if (r0 && r1 && mp) {
@@ -598,7 +606,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         warm_start();
         EXPECT("warm compile-only: active", 1, atomic_load(&g_warm_compile_only));
         EXPECT("warm compile-only: 0 bases compiled", 0, atomic_load(&g_warm_compiled));
-        EXPECT("warm compile-only: all 4 archiveable rows hit g_arch_ix", 4, atomic_load(&g_warm_arch_hits));
+        EXPECT("warm compile-only: all 5 archiveable rows hit g_arch_ix", 5, atomic_load(&g_warm_arch_hits));
         EXPECT("warm compile-only: warm_keys.bin skips loading archiveable shaders (only 1 depth-only vs loaded)", 1, g_warm_shaders == 1);
         EXPECT("warm compile-only: 0 MTL4Archive state instantiations", 0, atomic_load(&g_arch_asks));
         EXPECT("warm compile-only: 0 specializations", 0, g_pb_spec);
@@ -647,7 +655,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
                 [NSFileManager.defaultManager removeItemAtPath:[arch stringByAppendingPathComponent:n] error:nil];
         EXPECT("miss compile-only: warm_keys.bin still present", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
         warm_start();
-        EXPECT("miss compile-only: fell back to full scan and recompiled all 3", 3, atomic_load(&g_warm_compiled));
+        EXPECT("miss compile-only: fell back to full scan and recompiled all 4", 4, atomic_load(&g_warm_compiled));
         EXPECT("miss compile-only: 0 cached hits on missing archives", 0, atomic_load(&g_warm_arch_hits));
     } else if (!strcmp(mode, "--compile-only-busy")) {
         // Under fn_claim contention longer than g_fn_wait_ms, compile-only warm_prepare must defer and capture rather than

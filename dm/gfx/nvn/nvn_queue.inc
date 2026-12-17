@@ -6,7 +6,7 @@ void objc_autoreleasePoolPop(void *);
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
 // An unresolved wait parks its queue, never the submitting CPU or another queue.
-typedef struct nq_receipt { unsigned refs, published; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
+typedef struct nq_receipt { unsigned refs, published, fenced; uint64_t fence, present, copy; } nq_receipt;   // present, copy: a present's display ticket and its snapshot copy (mtl_present)
 typedef struct nq_signal { volatile uint32_t *event; unsigned mode; uint32_t value; } nq_signal;
 typedef struct nq_node {
     struct nq_node *next;
@@ -98,8 +98,20 @@ static void nq_buf_take(nq_node *n) {
 }
 static int nq_test_held;   // nvn_queue_test_hold: replay takes no queued work while set (unit tests only)
 static int nq_parked_cpu;  // 1 only while nq_worker is idle with every non-empty queue waiting on a CPU-signaled event
-// Pending GPU-written guest address ranges [lo, hi) paired with their submitting job's receipt.
-// Pruned lazily as Metal completes fences; lets InvalidateMappedRange wait only for overlapping unfinished GPU writes.
+// Pending GPU-written guest address ranges [lo, hi) paired with their writing node's receipt.
+// Opt-in via profile key invalidate_wait (DM_NVN_INVALIDATE_WAIT overrides): in NVN, InvalidateMappedRange is a
+// non-blocking CPU cache invalidate, so waiting is off by default and enabled only for games whose unsynchronized
+// readbacks race nq_worker translation (Donkey Kong Bananza #4049).
+static int nq_invalidate_wait_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("DM_NVN_INVALIDATE_WAIT");
+        v = (e && *e) ? (atoi(e) != 0) : DM_GAME_INVALIDATE_WAIT;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
+}
 static nq_write *nq_writes;
 static unsigned nq_writes_len, nq_writes_cap;
 static _Atomic unsigned nq_writes_n;
@@ -306,21 +318,24 @@ static void *nq_worker(void *unused) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
                     mtl_sbq_set(NULL); mtl_b2tq_set(NULL, NULL); mtl_ubq_set(NULL);
-                    if (cap_on || cur->signal_count) break;
+                    if (cap_on || cur->signal_count || !mtl_sub_can_coalesce(cur->wreceipt != NULL)) break;
                     nq_node *nx = NULL;
                     pthread_mutex_lock(&nq_mu);
+                    int fenced = 0;
                     while (q->first && !q->first->first && !q->first->open) {
                         nq_job *ej = q->first; q->first = ej->next; if (!q->first) q->last = NULL;
+                        if (ej->receipt->fenced) fenced = 1;
                         ej->next = NULL; if (j_tail) j_tail->next = ej; else j_head = ej; j_tail = ej;
                     }
                     int other_ready = 0;
                     for (nq_queue *oq = nq_queues; oq; oq = oq->next) if (oq != q && oq->first && oq->first->first) { other_ready = 1; break; }
-                    if (!nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
+                    if (!fenced && !nq_test_held && !other_ready && q->first && q->first->first && q->first->first->kind == NQ_COMMANDS && q->first->frame == frame) {
                         nx = q->first->first; q->first->first = nx->next; if (!q->first->first) q->first->last = NULL;
                         nx->next = NULL; b_tail->next = nx; b_tail = nx;
                     }
                     pthread_mutex_unlock(&nq_mu);
                     if (!nx) break;
+                    mtl_sub_coalesce_step();
                     cur = nx;
                 }
                 fence=mtl_sub_commit();
@@ -504,7 +519,7 @@ static void nq_writes_publish_locked(nq_job *j) {
     atomic_store_explicit(&nq_writes_n, nq_writes_len, memory_order_release);
     free(j->writes); j->writes = NULL; j->nwrites = j->cwrites = 0;
 }
-static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr h, int sbq) {
+static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr h, int sbq, int track_w) {
     if (h.op == OP_BIND_SSBO) {
         if (!j->cs || h.size < 8 + sizeof(p_bind_buf)) return;
         p_bind_buf b; memcpy(&b, p + 8, sizeof b);
@@ -518,9 +533,11 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr 
         p_dispatch dp; memcpy(&dp, p + 8, sizeof dp);
         if (!dp.ind && (!dp.x || !dp.y || !dp.z)) return;
         if (!j->cs->ssbo_bound) return;
+        int do_sbq = sbq && !j->waits;
+        if (!do_sbq && !track_w) return;
         uint32_t ro = 0, wr = 0;
         mtl_cs_sb_masks(j->cs->prog, &ro, &wr);
-        if (sbq && !j->waits) {
+        if (do_sbq) {
             for (uint32_t m = ro & j->cs->ssbo_bound; m; m &= m - 1) {
                 const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(m)];
                 if (!b->addr || !b->size) continue;
@@ -528,10 +545,14 @@ static inline void nq_track_rec(nq_job *j, nq_node *n, const uint8_t *p, op_hdr 
                 mtl_sbq_take(n->sbq, b->addr, b->size);
             }
         }
-        for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
-            const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
-            if (b->addr) nq_write_add(j, n, b->addr, b->size);
+        if (track_w) {
+            for (uint32_t wm = (uint32_t)j->cs->ssbo_bound & wr; wm; wm &= wm - 1) {
+                const p_bind_buf *b = &j->cs->ssbo[__builtin_ctz(wm)];
+                if (b->addr) nq_write_add(j, n, b->addr, b->size);
+            }
         }
+    } else if (!track_w) {
+        return;
     } else if (h.op == OP_COPY_B2B) {
         if (h.size < 32) return;
         uint64_t dst, sz; memcpy(&dst, p + 16, 8); memcpy(&sz, p + 24, 8);
@@ -592,7 +613,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
             if(!n->b2tq) n->b2tq=mtl_b2tq_begin();
             if(n->b2tq) mtl_b2tq_take(n->b2tq, copy, h.size, (uint32_t)offset);
         }
-        if(h.op==OP_COPY_T2B && h.size>=8+sizeof(p_copy_b2t)) {
+        if(h.op==OP_COPY_T2B && nq_invalidate_wait_on() && h.size>=8+sizeof(p_copy_b2t)) {
             const p_copy_b2t *c=(const p_copy_b2t *)(n->bytes+offset+8);
             if(c->src) nq_write_add(j, n, c->src, 0);
         }
@@ -605,7 +626,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
 // A piece runs what its command memory holds at submit, as the GPU runs a command set's bytes: the records that fit in it (nvn_piece_record). A game may record over a called
 // recording before the list that calls it is submitted (docs/reference/nvn-objects.md, "A called recording recorded over before its caller is submitted")
 static void nq_flatten(nq_job *j,const uint8_t *list) {
-    const int ubq = mtl_ub_snap_mode() >= 2, sbq = j->cs && mtl_sb_snap_on();
+    const int ubq = mtl_ub_snap_mode() >= 2, sbq = j->cs && mtl_sb_snap_on(), track_w = nq_invalidate_wait_on();
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
         if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
@@ -618,12 +639,12 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                 const uint8_t *run = p;
                 const int snap = ubq && !j->waits;
                 if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
-                else if(nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq);
+                else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
                 p += h.size;
                 have = nvn_piece_record(list,v,p,pe,&h);
                 while(have && nq_is_plain_op(h.op)) {
                     if(snap && (h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_UBO)) nq_ubq_rec(cur, p, h);
-                    else if(nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq);
+                    else if((track_w || sbq) && nq_is_write_op(h.op)) nq_track_rec(j, cur, p, h, sbq, track_w);
                     p += h.size;
                     have = nvn_piece_record(list,v,p,pe,&h);
                 }
@@ -642,11 +663,11 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
                     }
                     uint32_t opc = h.op & 0xff;
                     int want_ubq = snap && (opc == OPC_UBO || (opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_UBO_SMALL));
-                    int want_ssbo = opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;
+                    int want_ssbo = (sbq || track_w) && opc == OPC_BUFS && ((h.op >> 8) & 0x3f) == OP_BIND_SSBO;
                     uint8_t *d0 = dst;
                     dst += rec_expand_h(h, p, dst);
                     if(want_ubq) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; nq_ubq_rec(cur, q, x); q += x.size; }
-                    else if(want_ssbo) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; if(x.op == OP_BIND_SSBO) nq_track_rec(j, cur, q, x, sbq); q += x.size; }
+                    else if(want_ssbo) for(uint8_t *q = d0; q + 8 <= dst; ) { op_hdr x; memcpy(&x, q, 8); if(x.size < 8) break; if(x.op == OP_BIND_SSBO) nq_track_rec(j, cur, q, x, sbq, track_w); q += x.size; }
                     p += h.size;
                     have = nvn_piece_record(list,v,p,pe,&h);
                 } while(have && rec_compact(h.op));
@@ -720,6 +741,7 @@ static void nq_wr_note_max(uint64_t ns) {
 // after InvalidateMappedRange. Waits only on the specific writer receipts (never unrelated later
 // work) and yields immediately if every non-empty queue is parked on an unsignaled CPU event.
 void nvn_queue_wait_range(uint64_t lo, uint64_t hi) {
+    if (!nq_invalidate_wait_on()) return;
     atomic_fetch_add_explicit(&nq_wr_calls, 1, memory_order_relaxed);
     if (hi <= lo || !atomic_load_explicit(&nq_writes_n, memory_order_acquire)) return;
     uint64_t t0 = now_ns();
@@ -857,7 +879,7 @@ int nvn_queue_present_gpu_wait_timeout(uint64_t ticket, uint64_t timeout_ns, int
 }
 void nvn_queue_fence(queue_t *q,sync_t *s) {
     pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q);
-    if(p->tail) nq_set_sync(s,p->tail); else { nq_release_sync_locked(s); s->fenced=1; s->fence=p->physical; }
+    if(p->tail) { p->tail->fenced = 1; nq_set_sync(s,p->tail); } else { nq_release_sync_locked(s); s->fenced=1; s->fence=p->physical; }
     // A new queue fence replaces the previous sync state. Storm 4 finalizes
     // the old state before fencing and exporting the same slot to OpenGL.
     s->magic = MAGIC('S', 'Y', 'N', 'C');

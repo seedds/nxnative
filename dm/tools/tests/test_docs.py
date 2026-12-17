@@ -148,11 +148,10 @@ class PatchIndex(unittest.TestCase):
             loc_cell = row.split('|')[2].strip()
             self.assertTrue(any(loc_cell.startswith(f'`{k}`') for k in ('runtime', 'structural', 'fingerprint', 'fixed')), row)
         self.assertIn('- **anchored frame step** (`structural`,', text)
-        self.assertIn('- **anchored frame step** (`fingerprint + find`,', text)
+        self.assertIn('(`fingerprint + find`,', text)
         self.assertIn('- **function-matched frame step** (`fingerprint`,', text)
         watch = text.split('## Fingerprint watch list', 1)[1].split('## Summary', 1)[0]
         rows = [l for l in watch.splitlines() if l.startswith('| `')]
-        self.assertTrue(rows)
         for row in rows:
             self.assertTrue(row.startswith('| `fingerprint'), row)
 

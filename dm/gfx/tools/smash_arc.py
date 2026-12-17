@@ -14,9 +14,65 @@ def zstd_mod():
     return _zstd_mod(exit_on_missing=True)
 
 
+def v1_files(fs, file_off, archive_size, regions=False, label='data.arc'):
+    """Uncompressed launch-format table: a 0x44-byte header, streams at +0x68, directories, offsets, child hashes, 40-byte file records and 16-byte data records.
+    The directory index is packed with the path length; directories point to offsets, while each file points directly to data (no v2 path/index/InfoToData tables).
+    Layout corroborated against ArcCross's ReadFileSystemV1 and GetFileInformation(_sFileInformationV1)."""
+    if len(fs) < 0x68: raise ValueError(f'{label}: truncated launch file system header')
+    size, ndir, noff, _, ndata, _, nchild, ninfo, noff2, ndata2, a, b = struct.unpack_from('<12I', fs)
+    if size != len(fs) or (a, b) != (0x10, 0x10): raise ValueError(f'{label}: unknown uncompressed file system layout')
+    nregion = fs[0x30]
+    part1, part2, music = struct.unpack_from('<3I', fs, 0x38)
+    dirs = 0x68 + part1 * 20 + part2 * 4 + music * 16 + nregion * 12
+    offsets = dirs + ndir * 0x34
+    infos = offsets + (noff + noff2) * 0x1c + nchild * 8
+    data = infos + ninfo * 40
+    if data + (ndata + ndata2) * 16 > size: raise ValueError(f'{label}: launch file system tables exceed their declared size')
+    # A data record with bit 27 set redirects to the shared data array. Its low 24 bits are that array's index, not a directory-relative offset.
+    # Shared directory offsets describe ranges of those indices; the canonical shared data record supplies the actual offset and sizes.
+    shared_dirs = {}
+    for di in range(noff, noff + noff2):
+        start, count = struct.unpack_from('<II', fs, offsets + di * 0x1c + 16)
+        if start + count > ndata2: raise ValueError(f'{label}: launch shared directory range out of bounds')
+        for index in range(start, start + count):
+            if index in shared_dirs: raise ValueError(f'{label}: overlapping launch shared directory ranges')
+            shared_dirs[index] = di
+    out, seen = [], set()
+    for i in range(ninfo):
+        original = struct.unpack_from('<10I', fs, infos + 40 * i)
+        info, visited = original, {i}
+        while info[9] & 0x00300000 == 0x00300000:
+            if info[8] >= ndata + ndata2: raise ValueError(f'{label}: launch redirect data index out of bounds')
+            target = struct.unpack_from('<I', fs, data + 16 * info[8] + 12)[0] & 0xffffff
+            if target >= ninfo or target in visited: raise ValueError(f'{label}: invalid or cyclic launch file redirect')
+            visited.add(target); info = struct.unpack_from('<10I', fs, infos + 40 * target)
+        di = info[1] >> 8
+        if di >= ndir: raise ValueError(f'{label}: launch directory index out of bounds')
+        oi = struct.unpack_from('<I', fs, dirs + di * 0x34 + 4)[0] >> 8
+        regional = info[3] >> 8
+        if regional and not nregion: raise ValueError(f'{label}: launch regional file with zero regions')
+        for region in range(nregion if regions and regional else 1):
+            doi = oi + 1 + region if regional else oi
+            fdi = regional + region if regional else info[8]
+            if doi >= noff + noff2 or fdi >= ndata + ndata2: raise ValueError(f'{label}: launch file data index out of bounds')
+            off, stored, raw, flags = struct.unpack_from('<4I', fs, data + fdi * 16)
+            if flags & 0x08000000:
+                shared = flags & 0xffffff
+                if shared not in shared_dirs: raise ValueError(f'{label}: launch shared data index out of bounds')
+                doi = shared_dirs[shared]
+                off, stored, raw = struct.unpack_from('<3I', fs, data + (ndata + shared) * 16)
+            at = file_off + struct.unpack_from('<Q', fs, offsets + doi * 0x1c)[0] + 4 * off
+            if at + stored > archive_size: raise ValueError(f'{label}: launch file data exceeds the archive')
+            if at in seen or not stored: continue
+            seen.add(at)
+            out.append((original[0] | (original[1] & 0xff) << 32, at, stored, raw, original[2] | (original[3] & 0xff) << 32))
+    return sorted(out, key=lambda e: e[1])
+
+
 def files(path, regions=False):
     """Super Smash Bros. Ultimate's data.arc (17.6 GB at 13.0.5): u64 magic 0xABCDEF9876543210, then u64 offsets of the music section, the file section, the shared file section,
-    the file system table and its search table. The table is {u32 data start (0x10), u32 size, u32 stored size, u32 section size} and one zstd frame. Inflated: a 0x58-byte header
+    the file system table and its search table. The table is {u32 data start (0x10), u32 size, u32 stored size, u32 section size} and one zstd frame (or, in 1.0.0, an uncompressed
+    table handled by v1_files). Inflated: a 0x58-byte header
     (u32 table size, path count, path-to-info index count, directory count, directory offset count, child hash count, file info count, info-to-data count, file data count,
     second directory offset count, second file data count, 0, 0x10, 0x10, u8 region count, u8 language count, u16, u32 version (0x000d0005 = 13.0.5), extra directory offsets,
     extra files, 0, extra files again, extra info-to-data, extra info-to-data sub count), the regions (12 bytes each), the stream header {quick directory count, stream hash count,
@@ -31,9 +87,16 @@ def files(path, regions=False):
     → [(path Hash40, absolute offset, stored size, size, extension Hash40)] in offset order, one per data, or None for another file"""
     with open(path, 'rb') as f:
         h = f.read(0x38)
-        if h[:8] != MAGIC: return None
+        if len(h) < 0x38 or h[:8] != MAGIC: return None
         file_off, fs_off = struct.unpack_from('<Q', h, 0x10)[0], struct.unpack_from('<Q', h, 0x20)[0]
-        f.seek(fs_off); _, size, stored, _ = struct.unpack('<4I', f.read(16))
+        f.seek(0, 2); archive_size = f.tell()
+        if fs_off + 16 > archive_size: raise ValueError(f'{path}: file system table offset exceeds the archive')
+        f.seek(fs_off); marker, size, stored, _ = struct.unpack('<4I', f.read(16))
+        if marker != 0x10:
+            if marker < 0x68 or fs_off + marker > archive_size: raise ValueError(f'{path}: invalid uncompressed file system size')
+            f.seek(fs_off)
+            return v1_files(f.read(marker), file_off, archive_size, regions, label=path)
+        if fs_off + 16 + stored > archive_size: raise ValueError(f'{path}: compressed file system table exceeds the archive')
         fs = zstd_mod().decompress(f.read(stored))
     if len(fs) != size: sys.exit(f'[RED] {path}: file system table inflates to {len(fs):#x} bytes, its header says {size:#x}')
     (tsize, n_paths, n_idx, n_dirs, n_off1, n_hfold, n_info, n_sub, n_data, n_off2, n_data2, _) = struct.unpack_from('<12I', fs, 0)

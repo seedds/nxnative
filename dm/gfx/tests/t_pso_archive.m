@@ -2081,10 +2081,20 @@ int main(int argc, char **argv) { @autoreleasepool {
         uint64_t k0 = arch_key(b0), k1 = arch_key(b1);
         id<MTL4Archive> a0 = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k0);
         EXPECT("comp-lookup: b0 indexed", 1, a0 != nil);
-        // 1. Adopted file starts verified (state == 1): lookup goes through g_comp4 with lookupArchives.
+        // 1. Adopted file starts verified (state == 1, opened == 0): first runtime lookup avoids convertBinaryArchives
+        // inline (even off the submit thread), serves directly via MTL4Archive, and kicks background warmup; once warmed
+        // (opened == 1), lookups go through g_comp4 with lookupArchives (#4007).
         uint64_t asks0 = atomic_load(&g_arch_asks);
+        uint64_t comp0 = atomic_load(&g_arch_hit_comp_n), unopen0 = atomic_load(&g_arch_hit_unopen_n), dir0 = atomic_load(&g_arch_hit_dir_n);
+        id hit_unopen = arch_lookup(b0, 0, NULL);
+        EXPECT("comp-lookup: unwarmed file off submit thread avoids lookupArchives and serves directly", 1,
+               hit_unopen != nil && atomic_load(&gate->lookup_calls) == 0 && atomic_load(&g_arch_asks) == asks0 + 1 &&
+               atomic_load(&g_arch_hit_unopen_n) == unopen0 + 1 && atomic_load(&g_arch_hit_comp_n) == comp0);
+        arch_warm_drain();
         id hit0 = arch_lookup(b0, 0, NULL);
-        EXPECT("comp-lookup: verified file hits via g_comp4+lookupArchives", 1, hit0 != nil && atomic_load(&gate->lookup_calls) == 1 && atomic_load(&g_arch_asks) == asks0 + 1);
+        EXPECT("comp-lookup: warmed file hits via g_comp4+lookupArchives", 1,
+               hit0 != nil && atomic_load(&gate->lookup_calls) == 1 && atomic_load(&g_arch_asks) == asks0 + 2 &&
+               atomic_load(&g_arch_hit_comp_n) == comp0 + 1);
 
         // 2. Simulate OS update / unverified file (state == 0): first hit probes direct MTL4Archive (no g_comp4 call), promotes to state == 1, second hit uses g_comp4.
         ArchCompat *ac = objc_getAssociatedObject(a0, &g_arch_compat_tag);
@@ -2093,9 +2103,17 @@ int main(int argc, char **argv) { @autoreleasepool {
             atomic_store(&ac->state, 0);
             int lc0 = atomic_load(&gate->lookup_calls);
             id p_probe = arch_lookup(b0, 0, NULL);
-            EXPECT("comp-lookup: unverified file probes direct MTL4Archive once", 1, p_probe != nil && atomic_load(&gate->lookup_calls) == lc0 && atomic_load(&ac->state) == 1);
+            EXPECT("comp-lookup: unverified file probes direct MTL4Archive once", 1,
+                   p_probe != nil && atomic_load(&gate->lookup_calls) == lc0 && atomic_load(&ac->state) == 1 &&
+                   atomic_load(&g_arch_hit_dir_n) == dir0 + 1);
             id p_fast = arch_lookup(b0, 0, NULL);
-            EXPECT("comp-lookup: promoted file uses g_comp4+lookupArchives next", 1, p_fast != nil && atomic_load(&gate->lookup_calls) == lc0 + 1);
+            EXPECT("comp-lookup: promoted file uses g_comp4+lookupArchives next", 1,
+                   p_fast != nil && atomic_load(&gate->lookup_calls) == lc0 + 1 &&
+                   atomic_load(&g_arch_hit_comp_n) == comp0 + 2);
+            char pso_buf[1024]; mtl_pso_line(pso_buf, sizeof pso_buf);
+            EXPECT("comp-lookup: mtl_pso_line logs per-path archive hit breakdown", 1,
+                   strstr(pso_buf, "; archive hits by path: lookupArchives ") != NULL &&
+                   strstr(pso_buf, ", direct unopened ") != NULL && strstr(pso_buf, ", direct ") != NULL);
 
             // 3. Simulate incompatible OS archive: index names a0 for k1 (not inside a0), state == 0 -> probes direct MTL4Archive, returns nil without compiling, marks state == -1.
             nvn_hm_put(&g_arch_ix, &k1, (__bridge void *)a0);
@@ -2130,6 +2148,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (fresh) {
                     nvn_hm_put(&g_arch_ix, &k0, (__bridge void *)fresh);
                     arch_compat_attach(fresh, mpath.lastPathComponent, 1, 1);
+                    arch_warm_one(fresh, objc_getAssociatedObject(fresh, &g_arch_compat_tag));
                     id hit_m = arch_lookup(b0, 0, NULL);
                     int lazy_mapped = 0;
                     os_unfair_lock_lock(&g_test_ns_read_lock);
@@ -2279,6 +2298,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("gone file: four archives", 1, as[0] && as[1] && as[2] && as[3]);
         if (as[0] && as[1] && as[2] && as[3]) {
             NSArray<id<MTL4Archive>> *saved_run = g_arch_run; NSArray<ArchUse *> *saved_use = g_arch_use;
+            arch_warm_one(as[0], objc_getAssociatedObject(as[0], &g_arch_compat_tag));
             EXPECT("gone file: the driver opens file 0 first", 1, arch_lookup(ds[0], 0, NULL) != nil);
             g_arch_run = @[as[0], as[1]]; g_compact_files = @[ps4[0], ps4[1]]; g_compact_state = NULL; g_compacted = 2; g_compact_bad = 0;
             arch_compact_finish();
@@ -2294,15 +2314,21 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("gone file: the sweep took the unused file alone", 1, access(ps4[2].fileSystemRepresentation, F_OK) != 0 && access(ps4[3].fileSystemRepresentation, F_OK) == 0);
             id p2 = nil; @try { p2 = arch_lookup(ds[2], 0, NULL); } @catch (NSException *x) { printf("  swept file: %s\n", x.reason.UTF8String); }
             EXPECT("gone file: swept before its first lookup, found directly", 1, p2 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            arch_warm_one(as[3], objc_getAssociatedObject(as[3], &g_arch_compat_tag));
             EXPECT("gone file: the file kept, by lookupArchives", 1, arch_lookup(ds[3], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 2);
-            // A failed lookupArchives call (before the driver opens the file) must not mark the archive opened.
+            // A failed lookupArchives warmup call (before the driver opens the file) must not mark the archive opened.
             id<MTL4Archive> af = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[3]] error:&err];
             if (af) {
                 uint64_t kf = arch_key(ds[3]); nvn_hm_put(&g_arch_ix, &kf, (__bridge void *)af);
                 arch_compat_attach(af, ps4[3].lastPathComponent, 1, 1);
+                ArchCompat *afc = objc_getAssociatedObject(af, &g_arch_compat_tag);
+                id<MTL4Compiler> saved_warm_comp = g_arch_warm_comp;
+                g_arch_warm_comp = (id<MTL4Compiler>)gate;
                 gate->fail = 1;
-                EXPECT("gone file: failed lookupArchives falls back without marking opened", 1, arch_lookup(ds[3], 0, NULL) != nil);
+                arch_warm_one(af, afc);
+                EXPECT("gone file: failed lookupArchives warmup does not mark opened", 0, atomic_load(&afc->opened));
                 gate->fail = 0;
+                g_arch_warm_comp = saved_warm_comp;
                 int lcf = atomic_load(&gate->lookup_calls);
                 arch_path_gone(af); unlink(ps4[3].fileSystemRepresentation);
                 id pf = nil; @try { pf = arch_lookup(ds[3], 0, NULL); } @catch (NSException *x) { printf("  failed-open file: %s\n", x.reason.UTF8String); }

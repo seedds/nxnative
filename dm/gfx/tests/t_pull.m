@@ -246,6 +246,20 @@ int main(void) { @autoreleasepool {
         uint32_t *got = out.contents;
         for (int c = 0; c < 4; c++) EXPECT("absent attribute default or invalid stream zeros", t == 0 && c == 3 ? 0x3f800000u : 0, got[c]);
     }
+    // RGB10A2UI has no native Metal descriptor. Both fetch paths must preserve integer bits.
+    {
+        uint32_t packed[] = { 0, 0xffffffffu, 1u | (512u << 10) | (1022u << 20) | (2u << 30) };
+        uint32_t want[][4] = { {0}, {1023, 1023, 1023, 3}, {1, 512, 1022, 2} };
+        id<MTLBuffer> vb = [g_dev newBufferWithBytes:packed length:sizeof packed options:MTLResourceStorageModeShared];
+        dm_vlayout_c L = {0}; L.s[0].base = vb.gpuAddress; L.s[0].stride = 4; L.attr[0] = NVN_FORMAT_RGB10A2UI;
+        memcpy(lay.contents, &L, sizeof L);
+        run(pull, vb, -1, lay, out, 0, 3, 1, 0);
+        float conv[12]; vconv_fill(NVN_FORMAT_RGB10A2UI, (uintptr_t)packed, 4, 3, conv);
+        uint32_t cpu[3][4]; memcpy(cpu, conv, sizeof cpu);
+        EXPECT("RGB10A2UI element size", 4, vattr_bytes(NVN_FORMAT_RGB10A2UI));
+        EXPECT("RGB10A2UI pulled words", 0, memcmp(out.contents, want, sizeof want));
+        EXPECT("RGB10A2UI CPU words", 0, memcmp(cpu, want, sizeof want));
+    }
     srand(12345);
     int nfmt = 0, nvd = 0, ncpu = 0;
     for (int f = 1; f < 256; f++) {

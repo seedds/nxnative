@@ -505,6 +505,14 @@
 - **Check:** `dm/tools/tests/test_decomp.py` (`Yaz0Tests`) covers Yaz0 round-trips, native/Python parity, ratio bombs and truncation; `dm/tools/tests/test_nro_collect.py` (`test_yaz0_snro_in_extra_dlc_root_is_collected`) covers `.snro` collection from an `--extra` DLC RomFS image.
 - **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md#found-on-this-game), collecting `.nro/libPorterDll.Nin_Ounce_NVN2.snro` (7,286,784 bytes decoded, SHA-256 `b31cf200…e0a0`) from `aoc/3.img` in under a second.
 
+### Launch-format Smash ARC file system tables
+
+- **Symptom:** `nro_collect.py` stops in `smash_arc.files` with `ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor` on `data.arc`.
+- **Cause:** the launch archive has an uncompressed table whose first word is its size; newer archives start with a `0x10` compression wrapper. The launch table also uses 40-byte file records pointing directly to directory and data records, rather than the newer separate path/index/info-to-data tables. Trying to decompress the launch table's counts is not a damaged zstd frame.
+- **Fix:** `smash_arc.files` distinguishes the wrapper from the raw table before decompression; `v1_files` follows the launch directory/data graph, redirects and regional variants. Data records with bit 27 set refer to the appended shared-data array by their low 24 bits; shared-directory ranges locate their real offsets. Using the original directory instead can read only a prefix of an unrelated zstd frame. The reader bounds tables and file ranges and rejects redirect cycles. The basic structural layout was cross-checked with [ArcCross's launch-format reader](https://github.com/Ploaj/ArcCross/blob/master/ArcCross/ARC.cs); the shared-data references were verified against the archive. No game build addresses select it. Both NRO collection and shader splitting use the same reader.
+- **Check:** `dm/tools/tests/test_smash_arc.py` covers launch regional files, redirect deduplication, shared-data resolution, invalid shared/redirect/bounds/region rejections, compressed current-table parity, and end-to-end `nro_collect.py` collection. On base game 1.0.0 ([PR #4141](https://github.com/seedds/nxnative/pull/4141), M4 Pro, macOS 27.2.1): rewrote `main`, `subsdk0`, `sdk` and 84 NROs, prepared 27,689/27,689 Mac shaders, and completed a 2:30 match on Mac.
+- **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game), base game 1.0.0.
+
 ## Diagnostic reports
 
 ### A large log can retain key material after redaction

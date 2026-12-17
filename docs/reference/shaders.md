@@ -4531,9 +4531,17 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 
 - **Symptom:** after an append to the prewarm list, even the first full batches run through metal-tt again.
 - **Cause:** the exporter groups rows by shader pair. New rows for an early pair move later descriptors across batch boundaries, changing each batch digest.
-- **Fix:** `prewarm_batches` uses complete indexes in the work folder or the published output to restore intact full batches from current descriptors, even after a failed export clears the output. The remaining descriptors form the tail. Only the full compiler input digest permits reuse. Each batch gets the current host keys on both hits and misses, excluding any failed descriptors by their position within each pipeline kind.
+- **Fix:** `prewarm_batches` uses complete indexes in the work folder or the published output to restore intact full batches from current descriptors, even after a failed export clears the output. On a Mac targeting one GPU, [a nearly intact batch](#removing-a-few-pipelines-recompiles-most-prewarm-batches) can also supply its compatible entries. The remaining descriptors form the tail. Each batch gets the current host keys on both hits and misses, excluding any failed descriptors by their position within each pipeline kind.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game).
 - **Check:** `test_pso_offline.py` covers insertions, removals, changed descriptors, recovery after a failed export and changes to host keys with and without compiler omissions.
+
+### Removing a few pipelines recompiles most prewarm batches
+
+- **Symptom:** an update removes a small number of pipeline keys spread over many batches. Even batches with nearly all keys still present go through metal-tt again.
+- **Cause:** restoring an intact batch requires every old key. The original archive can still serve a subset, but host keys alone do not prove that its compilation inputs match.
+- **Fix:** for Mac builds targeting one GPU with a fixed batch size, `prewarm_compile` atomically stores the original batch digest and a per-key compiler-input digest in a checksummed `batch-NN.members` file in the work folder whenever a clean full batch (no omissions and no `dm_sparse_off` fallbacks) is compiled or hits the cache without a matching record. `prewarm_batches` gives intact full groups priority, preserves slot order, and reuses an old clean archive when at least 90% of the original group still matches each member's descriptor, referenced functions, libraries and compiler settings. Publish only the surviving current keys in the `DMPSOIX2` index (the host ignores unindexed entries in a complete prewarm archive) and batch the remaining entries normally. The archive can still hold unindexed pipelines, so it may be up to ~10% larger than a fresh build; later updates always measure the 90% threshold against the original group.
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#found-on-this-game).
+- **Check:** `test_pso_offline.py` covers partial reuse, slot stability, full-hit population, unchanged-repeat fast validation, host-key refreshes, input changes under a stable host key, cancellations, repeated shrinkage past 90%, compiler changes, omissions, `dm_sparse_off` fallbacks and damaged `.members` files.
 
 ### Prebuilt pipeline archives not opened during the first run
 

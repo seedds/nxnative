@@ -26,6 +26,9 @@ app_pool	0xCD500000
 # main.npdm declares 80 MiB of system resource.
 sys_resource	0x5000000
 
+# The Switch device profile sets t.MaxFPS to 30. Use the shared Unreal limiter.
+fps_target	60
+
 # Use the same depth range for pipeline prebuild as the game sets at startup.
 depth_mode	zero
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

@@ -8,7 +8,7 @@ Update 1.9.0 (v1114112) over the base game, SDK 20.5.22. Nintendo EPD's engine (
 |---|---|---|
 | Frame step, `fps_target 60` | [`patches.py`](patches.py) `MATCH_FRAME_STEP`, [`game.tsv`](game.tsv) | 60 fps at normal speed on matching game code. See [Frame rate](#frame-rate). |
 | Interval controller floor 2 → 1 (five cuts) and GPU-time path (two cuts) | `patches.py`, verified with the VFR frame step | The game's own controller at `DM_FPS_TARGET=0` and during a VFR override. See [The game's own interval controller](#the-games-own-interval-controller). |
-| Render scale stubs | `patches.py` `STUBS` for 1.9.0 (`main+0x1266880`, `main+0x126686c`) | `DM_RENDER_SCALE`. See [Render scale](#render-scale). |
+| Render scale stubs | `patches.py` `MATCH_STUBS` (anchored on `uking_dynamic_resolution_ratio`; 1.9.0 `main+0x1266880`, `main+0x126686c`) | `DM_RENDER_SCALE`. See [Render scale](#render-scale). |
 | `pad_layout full` | `game.tsv` | the 3D gamepad layout: the right stick turns the camera |
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | no system resource in the NPDM: the game uses `SetHeapSize`. 13 Sentinels' partition (256 MB in front + 256 MB alias + 256 MB stack + 3.25 GB heap) |
 | Node area cut 1 GB → 62 MB | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `574284b4…` | made for Tears of the Kingdom's issue #70 on the same `sdk` build; the SDK-wide rule gives it |
@@ -34,7 +34,7 @@ No `tex_flush_upload` (a minute's boot saw it flush 32 CPU-filled textures with 
 
 ### Frame step on 1.9.0
 
-The packer finds this game's VFR clock, its interval controller, menu repeat and Havok deactivation sites from the executable. All 14 timing edits must match together. Changing only the 1.9.0 build ID still installs all 14 timing edits. The 2 render-scale sites use 1.9.0 addresses and are enabled only on that build.
+The packer finds this game's VFR clock, its interval controller, menu repeat, Havok deactivation sites, and render-scale apply block structurally from the executable (no whole-function fingerprints or fixed build offsets). All 14 timing edits must match together; the 2 render-scale sites match independently via `MATCH_STUBS`. Changing only the 1.9.0 build ID still installs all 14 timing edits and both render-scale sites.
 
 The 1.0.0 cartridge uses a different clock whose retail setter stores interval 2 when asked for 1. Rewriting 1.0.0 installs zero timing edits and publishes no frame-step setting.
 

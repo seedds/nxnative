@@ -102,6 +102,7 @@ static int wait_for_adv(ldn_ctx *ctx, const void *want, size_t n) {
 static void check_offline_hooks(void) {
     const char *names[] = {
         "_ZN2nn3ldn10InitializeEv",
+        "_ZN2nn3ldn11SetProtocolENS0_8ProtocolE",
         "_ZN2nn3ldn8FinalizeEv",
         "_ZN2nn3ldn8GetStateEv",
         "_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE",
@@ -143,6 +144,7 @@ static void check_offline_hooks(void) {
         ldn_secprm sp = {0};
         ldn_usercfg u = {0};
         CHECK(h_ldn_Init() == RES_FAIL, "Initialize fails outside DM_NETWORK=lan");
+        CHECK(h_ldn_SetProtocol(4) == RES_FAIL, "SetProtocol fails outside DM_NETWORK=lan");
         CHECK(h_ldn_State() == 0, "GetState is 0 outside DM_NETWORK=lan");
         CHECK(h_ldn_OpenAp() == RES_FAIL && h_ldn_OpenSta() == RES_FAIL, "OpenAp/OpenSta fail outside DM_NETWORK=lan");
         CHECK(h_ldn_Scan(&ni, &count, 1, NULL, 0) == RES_FAIL && count == 0, "Scan fails and zeros count outside DM_NETWORK=lan");
@@ -214,7 +216,11 @@ static void check_loopback_room(void) {
     ap.state_ev = g_ev_ap;
 
     CHECK(ldn_set_wireless_controller_restriction(&ap, 0) == LDN_RES_INVALID_STATE, "SetWirelessControllerRestriction rejected in LDN_NONE");
+    CHECK(ldn_set_protocol(&ap, 4) == LDN_RES_INVALID_STATE, "SetProtocol requires initialized LDN");
     CHECK(ldn_init(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "AP Initialize enters LDN_INIT");
+    for (uint32_t protocol = 0; protocol <= 4; ++protocol)
+        CHECK(ldn_set_protocol(&ap, protocol) == RES_OK, "SetProtocol accepts a known protocol");
+    CHECK(ldn_set_protocol(&ap, 5) == LDN_RES_INVALID_ARG, "SetProtocol rejects an invalid selector");
     CHECK(ldn_init(&ap) == LDN_RES_INVALID_STATE, "duplicate Initialize rejected");
     CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == RES_OK && ap.controller_restriction == 1,
           "SetWirelessControllerRestriction accepts 1 in LDN_INIT");
@@ -227,6 +233,7 @@ static void check_loopback_room(void) {
     int ap_sig_before = atomic_load(&g_ap_signals);
     CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP && atomic_load(&g_ap_signals) > ap_sig_before,
           "OpenAccessPoint enters LDN_AP and signals state event");
+    CHECK(ldn_set_protocol(&ap, 4) == LDN_RES_INVALID_STATE, "SetProtocol rejected after opening AP");
     CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == LDN_RES_INVALID_STATE,
           "SetWirelessControllerRestriction rejected in LDN_AP");
 

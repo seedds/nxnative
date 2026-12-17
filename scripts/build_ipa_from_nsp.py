@@ -1727,7 +1727,7 @@ def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP
     return dst
 
 
-def build_sources(repo, game, mods, *, captured_gl=False):
+def build_sources(repo, game, mods, *, captured_gl=False, graphics=''):
     """How an extraction's shaders are got (profile_guess.py build_sources, from its ExeFS and RomFS and the modules the profile loads), kept beside its RomFS image as RomFS.img.sources
     while the image (its size and time, as check_formats takes it), the code modules, the module list, the capture evidence and the readers are the same: it reads the head of every file of the RomFS,
     several times over, which was 19 s of every build of Ocarina of Time (186,583 files), the builds that reuse every stage included. A RomFS in a folder is read each time"""
@@ -1735,13 +1735,13 @@ def build_sources(repo, game, mods, *, captured_gl=False):
     key = None
     if img.is_file():
         st = img.stat()
-        key = fingerprint('sources 1', f'{st.st_size} {st.st_mtime_ns}', ('files', sorted(p for p in exefs.iterdir() if p.is_file())), list(mods), str(captured_gl),
+        key = fingerprint('sources 1', f'{st.st_size} {st.st_mtime_ns}', ('files', sorted(p for p in exefs.iterdir() if p.is_file())), list(mods), str(captured_gl), graphics,
                           ('files', python_tool_files(repo, 'dm/games/profile_guess.py', ('dm/games', 'dm/tools', 'dm/gfx/tools'))))
         try:
             k, _, text = memo.read_text().partition('\n')
             if k == key: return {name: tuple(v) for name, v in json.loads(text).items()}
         except (OSError, ValueError, AttributeError, TypeError): pass
-    src = pg.build_sources(exefs, rfs.source(game), mods, captured_gl=captured_gl)
+    src = pg.build_sources(exefs, rfs.source(game), mods, captured_gl=captured_gl, graphics=graphics)
     try: text = json.dumps(src) if key and json.loads(json.dumps(src)) == {name: list(v) for name, v in src.items()} else None   # only what reads back as it was
     except (TypeError, ValueError): text = None   # a value JSON cannot hold: found again each time
     with contextlib.suppress(OSError):
@@ -4830,7 +4830,10 @@ def _main(args, cleanup):
     if provisional: g = reconcile_provisional_marker(g, rfs.source(game))
     # The packed files and any recorded shader capture identify the renderer and the shaders it makes at run time.
     gl_want, vk_want = capture_wanted(g, 'gl'), capture_wanted(g, 'vk')
-    src = build_sources(repo, game, g.modules_in(game / 'ExeFS'), captured_gl=bool(gl_want and not vk_want))
+    graphics = g.get('graphics', '')
+    if graphics not in ('', 'vulkan', 'nvn', 'gl'):
+        raise BuildError(f'{g.id}: graphics must be vulkan, nvn or gl: {graphics}')
+    src = build_sources(repo, game, g.modules_in(game / 'ExeFS'), captured_gl=bool(gl_want and not vk_want), graphics=graphics)
     gfx = 'none' if g.get('shaderless', 'off') == 'on' and not derived else src['graphics'][0]
     play = getattr(args, 'glslc_play', None) or ()
     if play and gfx != 'nvn': raise BuildError('--glslc-play requires an NVN game')

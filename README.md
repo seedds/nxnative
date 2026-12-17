@@ -40,6 +40,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md)
+- [Mewgenics](dm/games/04009B802881A000/README.md)
 - [Mina the Hollower – Nintendo Switch 2 Edition](dm/games/0400DCD01F306000/README.md) — up to 120 fps
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)

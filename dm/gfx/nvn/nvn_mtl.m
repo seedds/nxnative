@@ -32485,6 +32485,7 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
 typedef struct {
     uint64_t net, used;
     id<MTL4FXTemporalScaler> sc;
+    id<MTLBuffer> cut_buf;      // DM_NVN_DLSS_CUT_DETECT
     id<MTLTexture> inputs[DLSS_TEXTURES];
     id<MTLTexture> mv_in;       // pre-27 fallback: output-size motion vectors drawn down to the input's size (dlss_motion_to_input)
     id<MTLTexture> out_stage;   // pre-27 fallback: ow x oh output texture blitted into a larger or offset output texture
@@ -32499,6 +32500,8 @@ static id<MTL4Compiler> g_dlss_comp;
 static int g_dlss_no_native_out_mv;   // test hook for t_dlss_mfx.m to exercise the pre-27 downscale fallback on macOS 27+
 static int g_dlss_no_native_subout;   // test hook for t_dlss_mfx.m to exercise the pre-27 staged-output fallback on macOS 27+
 static void dlss_scaler_drop(dlss_scaler *e) {
+    if (e->cut_buf) defer_obj_release(e->cut_buf);
+    e->cut_buf = nil;
     if (e->sc) defer_obj_release(e->sc);
     e->sc = nil;
     for (int k = 0; k < DLSS_TEXTURES; k++) {
@@ -32860,6 +32863,56 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
     a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
     return 1;
 }
+static id<MTL4ArgumentTable> g_dlss_cut_at;
+static id<MTLComputePipelineState> dlss_cut_pso(void) {
+    static id<MTLComputePipelineState> ps; static int tried;
+    if (tried) return ps;
+    tried = 1;
+    NSError *e = nil;
+    NSString *msl =
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct CutArgs { uint sx, sy, iw, ih; };\n"
+        @"kernel void dlss_cut_diff(texture2d<float, access::read> col [[texture(0)]],\n"
+        @"                          device float *buf [[buffer(0)]],\n"
+        @"                          constant CutArgs &a [[buffer(1)]],\n"
+        @"                          uint2 tid [[thread_position_in_threadgroup]]) {\n"
+        @"    uint idx = tid.y * 16u + tid.x;\n"
+        @"    uint px = a.sx + ((tid.x * 2u + 1u) * a.iw) / 32u;\n"
+        @"    uint py = a.sy + ((tid.y * 2u + 1u) * a.ih) / 32u;\n"
+        @"    px = min(px, col.get_width() - 1u);\n"
+        @"    py = min(py, col.get_height() - 1u);\n"
+        @"    float3 rgb = max(col.read(uint2(px, py)).rgb, float3(0.0f));\n"
+        @"    float l = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
+        @"    l = l / (1.0f + l);\n"
+        @"    float prev = buf[idx];\n"
+        @"    buf[idx] = l;\n"
+        @"    threadgroup float diffs[256];\n"
+        @"    diffs[idx] = abs(l - prev);\n"
+        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    for (uint s = 128u; s > 0u; s >>= 1u) {\n"
+        @"        if (idx < s) diffs[idx] += diffs[idx + s];\n"
+        @"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    }\n"
+        @"    if (idx == 0u) {\n"
+        @"        float has_prev = buf[257];\n"
+        @"        buf[256] = has_prev > 0.5f ? (diffs[0] / 256.0f) : 0.0f;\n"
+        @"        buf[257] = 1.0f;\n"
+        @"    }\n"
+        @"}\n";
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:msl options:nil error:&e];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dlss_cut_diff"] : nil;
+    ps = fn ? dev_cps(fn, &e) : nil;
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxTextureBindCount = 1; ad.maxBufferBindCount = 2;
+    g_dlss_cut_at = ps ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
+    if (!ps || !g_dlss_cut_at) {
+        MLOG("[RED] DLSS: cannot create cut detector compute pass: %s", e ? e.localizedDescription.UTF8String : "unknown");
+        ps = nil; g_dlss_cut_at = nil;
+    }
+    return ps;
+}
+
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
@@ -32942,7 +32995,15 @@ static void dlss_eval(const p_dlss *c) {
     }
     id<MTL4FXTemporalScaler> sc = e->sc;
     id<MTLTexture> sc_out = stage_out ? e->out_stage : out;
-    MTLTextureUsage col_use = sc.colorTextureUsage | (keep_alpha ? MTLTextureUsageShaderRead : 0);
+    static float cut_thr = -1.0f;
+    if (cut_thr < 0.0f) {
+        const char *ce = getenv("DM_NVN_DLSS_CUT_DETECT");
+        float v = ce ? strtof(ce, NULL) : 0.0f;
+        cut_thr = v <= 0.0f ? 0.0f : (v >= 1.0f ? 0.22f : v);
+        if (cut_thr > 0.0f) MLOG("DM_NVN_DLSS_CUT_DETECT: enabled (threshold %.3f)", cut_thr);
+    }
+    id<MTLComputePipelineState> cut_ps = cut_thr > 0.0f ? dlss_cut_pso() : nil;
+    MTLTextureUsage col_use = sc.colorTextureUsage | ((keep_alpha || cut_ps) ? MTLTextureUsageShaderRead : 0);
     MTLTextureUsage out_use = (stage_out ? 0 : sc.outputTextureUsage) | (keep_alpha ? MTLTextureUsageRenderTarget : 0);
     if ((col.usage & col_use) != col_use) col = tex_upgrade(c->tex[DLSS_COLOR], col, col_use, col.pixelFormat);
     if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) dep = tex_upgrade(c->tex[DLSS_DEPTH], dep, sc.depthTextureUsage, dep.pixelFormat);
@@ -32968,7 +33029,32 @@ static void dlss_eval(const p_dlss *c) {
     if (@available(macOS 27.0, iOS 27.0, *)) {} else if (a.base[DLSS_COLOR][0] || a.base[DLSS_COLOR][1] || a.base[DLSS_DEPTH][0] || a.base[DLSS_DEPTH][1] || a.base[DLSS_MOTION][0] || a.base[DLSS_MOTION][1] || (!stage_out && (a.base[DLSS_OUTPUT][0] || a.base[DLSS_OUTPUT][1])) || (bias && (a.base[DLSS_BIAS][0] || a.base[DLSS_BIAS][1]))) {
         static int once; if (!once++) MLOG("[RED] DLSS: rectangles away from the origin need macOS / iOS 27's MetalFX; taken from the origin");
     }
-    const int reset = c->reset || e->fresh; e->fresh = 0;
+    int cut_reset = 0;
+    id<MTLBuffer> cut_arg_b = nil; size_t cut_arg_o = 0;
+    if (cut_ps) {
+        if (!e->cut_buf) {
+            e->cut_buf = [g_dev newBufferWithLength:260 * sizeof(float) options:MTLResourceStorageModeShared];
+            if (e->cut_buf) {
+                memset(e->cut_buf.contents, 0, 260 * sizeof(float));
+                e->cut_buf.label = @"DLSS cut detector";
+                res_add(e->cut_buf); res_commit();
+            }
+        }
+        if (e->cut_buf) {
+            float *cbuf = (float *)e->cut_buf.contents;
+            if (cbuf[256] >= cut_thr) {
+                cut_reset = 1;
+                cbuf[256] = 0.0f;
+            }
+            cut_arg_o = arena_alloc(16, &cut_arg_b);
+            uint32_t *ca = (uint32_t *)((uint8_t *)cut_arg_b.contents + cut_arg_o);
+            ca[0] = (uint32_t)MAX(0, a.base[DLSS_COLOR][0]);
+            ca[1] = (uint32_t)MAX(0, a.base[DLSS_COLOR][1]);
+            ca[2] = (uint32_t)iw;
+            ca[3] = (uint32_t)ih;
+        }
+    }
+    const int reset = c->reset || e->fresh || cut_reset; e->fresh = 0;
     id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; NSUInteger ow = sc.outputWidth, oh = sc.outputHeight;
     if (keep_alpha) {
         int sx = a.base[DLSS_COLOR][0], sy = a.base[DLSS_COLOR][1], dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];
@@ -33003,6 +33089,17 @@ static void dlss_eval(const p_dlss *c) {
         sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
         sc.preExposure = a.pre_exposure;
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
+        if (cut_ps && e->cut_buf && cut_arg_b) {
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
+            [ce setComputePipelineState:cut_ps];
+            [ce setArgumentTable:g_dlss_cut_at];
+            [g_dlss_cut_at setTexture:col.gpuResourceID atIndex:0];
+            [g_dlss_cut_at setAddress:e->cut_buf.gpuAddress atIndex:0];
+            [g_dlss_cut_at setAddress:cut_arg_b.gpuAddress + cut_arg_o atIndex:1];
+            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce endEncoding];
+        }
         sc.reset = reset;
         [sc encodeToCommandBuffer:cb];
         if (stage_out) {

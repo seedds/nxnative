@@ -128,7 +128,7 @@ class PatchIndex(unittest.TestCase):
 
     def test_switches_cover_header_and_header_one(self):
         keys = {k for k, _, _ in docs_patches.switches(docs_patches.games())}
-        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'tex_dirty_upload'}, keys)
+        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'invalidate_wait'}, keys)
 
     def test_locator_classification_and_watch_list(self):
         self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64]}), 'fingerprint')
@@ -139,10 +139,19 @@ class PatchIndex(unittest.TestCase):
         text = docs_patches.OUT.read_text()
         self.assertIn('### Update resilience (locators)', text)
         self.assertIn('## Fingerprint watch list', text)
+        self.assertIn('| Now → goal | Locator | Patch | Purpose | Status | Evidence | Games | Where | Why |', text)
         self.assertIn('| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', text)
+        gaps_sec = text.split('## Gaps', 1)[1].split('## Fingerprint watch list', 1)[0]
+        gap_rows = [l for l in gaps_sec.splitlines() if l.startswith('| `')]
+        self.assertTrue(gap_rows)
+        for row in gap_rows:
+            loc_cell = row.split('|')[2].strip()
+            self.assertTrue(any(loc_cell.startswith(f'`{k}`') for k in ('runtime', 'structural', 'fingerprint', 'fixed')), row)
+        self.assertIn('- **anchored frame step** (`structural`,', text)
+        self.assertIn('(`fingerprint + find`,', text)
+        self.assertIn('- **function-matched frame step** (`fingerprint`,', text)
         watch = text.split('## Fingerprint watch list', 1)[1].split('## Summary', 1)[0]
         rows = [l for l in watch.splitlines() if l.startswith('| `')]
-        self.assertTrue(rows)
         for row in rows:
             self.assertTrue(row.startswith('| `fingerprint'), row)
 

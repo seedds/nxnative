@@ -558,9 +558,10 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
     }
 }
 
-// DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every guest thread once per stall: priority, core and
-// mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25
-// when it runs guest code), read with the thread suspended for a moment. At most 24 stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
+// DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every non-idle host thread (state and frame-pointer
+// chain, symbolized by dladdr) and every guest thread once per stall: priority, core and mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the
+// frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25 when it runs guest code), read with each thread suspended for a moment. At most 24
+// stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
 _Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
     uint32_t handle, svc; int prio, core, rs, sleeping, host_work, wkind;
@@ -613,20 +614,91 @@ static void hitch_log(const hitch_t *h) {
         kinds[h->wkind], (unsigned long long)h->waddr, (unsigned long long)h->wkey, h->sleeping ? " sleeping" : "", h->host_work ? " host-work" : "", h->rs, h->svc, m ? m->name : "?",
         (unsigned long long)(m ? h->lr - (uint64_t)m->base : h->lr), w);
 }
+// Host threads (queue replay, encode, present, display link, movie, audio, active GCD/UI threads): enumerated with task_threads outside G (so we never hold G across a host
+// thread's suspension) and excluding active guest ports and this thread. Between thread_suspend and thread_resume only Mach calls and vm_read_overwrite run, as in hitch_grab
+typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t pc[56]; } hitch_host_t;
+static int hitch_host_grab(hitch_host_t *hh, int max) {
+    mach_port_t gp[256]; int ng = 0;
+    g_lock(); for (thr_t *t = g_all; t && ng < 256; t = t->all) if (t->mport && !t->exited) gp[ng++] = t->mport; g_unlock();
+    thread_act_array_t ths = NULL; mach_msg_type_number_t nth = 0;
+    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS) return 0;
+    mach_port_t self = mach_thread_self(); int k = 0;
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+        mach_port_t p = ths[i]; int skip = p == self;
+        for (int j = 0; !skip && j < ng; j++) if (gp[j] == p) skip = 1;
+        if (!skip && k < max) {
+            thread_extended_info_data_t ei; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
+            int have_ei = thread_info(p, THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c) == KERN_SUCCESS;
+            hitch_host_t *h = &hh[k]; memset(h, 0, sizeof *h); h->port = p; h->rs = have_ei ? ei.pth_run_state : -1;
+            if (have_ei && ei.pth_name[0]) {
+                size_t nl = strnlen(ei.pth_name, sizeof ei.pth_name);
+                if (nl >= sizeof h->name) nl = sizeof h->name - 1;
+                memcpy(h->name, ei.pth_name, nl); h->name[nl] = 0;
+            }
+            if (thread_suspend(p) == KERN_SUCCESS) {
+                arm_thread_state64_t st; c = ARM_THREAD_STATE64_COUNT;
+                if (thread_get_state(p, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+                    uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st), fp = __darwin_arm_thread_state64_get_fp(st);
+                    h->pc[h->np++] = pc;
+                    int dedup = 0;
+                    if (lr) { h->pc[h->np++] = lr; dedup = 1; }
+                    while (h->np < 56) {
+                        uint64_t fr[2]; vm_size_t got = 0;
+                        if (!fp || vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) || got != 16 || fr[0] <= fp) break;
+                        if (fr[1] && !(dedup && fr[1] == lr)) h->pc[h->np++] = fr[1];
+                        dedup = 0;
+                        fp = fr[0];
+                    }
+                }
+                thread_resume(p); k++;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), p);
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    vm_deallocate(mach_task_self(), (vm_address_t)ths, nth * sizeof *ths);
+    return k;
+}
+static int hitch_host_format(const hitch_host_t *h, char *out, size_t out_n) {
+    if (!out_n) return 0;
+    size_t q = 0;
+    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d at:", h->name, h->rs)
+                         : snprintf(out, out_n, "  host %#x state %d at:", h->port, h->rs);
+    if (hdr > 0) q = (size_t)hdr < out_n ? (size_t)hdr : out_n - 1;
+    for (int k = 0; k < h->np && q + 100 < out_n; k++) {
+        uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di = {0}; int n = 0;
+        if (m) n = snprintf(out + q, out_n - q, " %.32s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base));
+        else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname && strcmp(di.dli_sname, "<redacted>") != 0) {
+            if (k == 0 && !h->name[0] && !strcmp(di.dli_sname, "__workq_kernreturn")) return 0;   // idle unnamed GCD pool worker
+            n = snprintf(out + q, out_n - q, " %.44s", di.dli_sname);
+        } else if (di.dli_fname && *di.dli_fname) {
+            const char *sl = strrchr(di.dli_fname, '/'), *im = sl && sl[1] ? sl + 1 : di.dli_fname;
+            n = snprintf(out + q, out_n - q, " %.44s+%#lx", im, (unsigned long)(a - (uint64_t)di.dli_fbase));
+        } else n = snprintf(out + q, out_n - q, " %#llx", (unsigned long long)a);
+        if (n > 0) q += (size_t)n < out_n - q ? (size_t)n : out_n - q - 1;
+    }
+    return 1;
+}
+static void hitch_host_log(const hitch_host_t *h) {
+    char line[4096];
+    if (hitch_host_format(h, line, sizeof line)) LOG("%s", line);
+}
 static void *hitch_main(void *arg) {
     pthread_setname_np("dm hitch dump");
     const char *e = arg; uint64_t lim = (uint64_t)atoi(e) * 1000000ull, seen = 0, skip = 0; int n = 0;
     if (strchr(e, ':')) skip = (uint64_t)atoi(strchr(e, ':') + 1) * 1000000000ull;
     extern uint64_t g_t0_ns;
     static hitch_t hs[256];
+    static hitch_host_t hh[64];
     while (n < 24) {
         { struct timespec ts = {0, 2000000}; nanosleep(&ts, 0); }
         uint64_t p = atomic_load(&dm_present_ns), now = now_ns();
         if (!p || p == seen || now - p < lim || now - g_t0_ns < skip) continue;
         seen = p; n++;
-        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
-        int nt = 0;
+        int nh = hitch_host_grab(hh, 64), nt = 0;
         g_lock(); for (thr_t *t = g_all; t && nt < 256; t = t->all) if (t->started && !t->exited) hitch_grab(t, &hs[nt++]); g_unlock();
+        LOG("hitch dump %d: no present for %.1f ms", n, (now - p) / 1e6);
+        for (int k = 0; k < nh; k++) hitch_host_log(&hh[k]);
         for (int k = 0; k < nt; k++) hitch_log(&hs[k]);
     }
     return NULL;
@@ -634,7 +706,7 @@ static void *hitch_main(void *arg) {
 static void hitch_init(void) {
     const char *e = getenv("DM_HITCH_DUMP"); if (!e || atoi(e) <= 0) return;
     pthread_t th; pthread_create(&th, NULL, hitch_main, (void *)e); pthread_detach(th);
-    LOG("DM_HITCH_DUMP=%s: the guest threads are logged when no frame is presented for that many ms", e);
+    LOG("DM_HITCH_DUMP=%s: host and guest threads are logged when no frame is presented for that many ms", e);
 }
 static void yield_spin_init(void);
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)

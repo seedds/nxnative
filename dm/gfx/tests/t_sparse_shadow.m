@@ -278,6 +278,28 @@ int main(void) {
     CHECK("remapped run writes back to the new source", p2_mem[0] == 0x75 && p1_mem[pg] == old_source);
     CHECK("unmap the remapped shadows", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap));
 
+    // 6b. Unrelated pool write advances nvn_dirty_now() without advancing nvn_dirty_shadow_writes(),
+    // while a subsequent CPU write to the shadowed physical page still bumps nvn_dirty_shadow_writes() and syncs cleanly.
+    {
+        uint8_t *other_mem = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        NVNmemoryPool other_pool;
+        init_pool(&dev, &other_pool, other_mem, 2 * pg, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        map_req one = { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 };
+        CHECK("map one shadow for unrelated-fault skip check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&one));
+        uint64_t d0 = nvn_dirty_now(), sw0 = nvn_dirty_shadow_writes();
+        nvn_dirty_protect(other_mem, pg);
+        other_mem[0] = 0x7a;   // unrelated pool (never shadowed)
+        CHECK("unrelated pool fault moved nvn_dirty_now without moving shadow_writes", nvn_dirty_now() > d0 && nvn_dirty_shadow_writes() == sw0);
+        nvn_shadow_sync();   // fast-path no-op
+        p1_mem[32] = 0x6c;
+        CHECK("shadowed physical page fault bumped shadow_writes", nvn_dirty_shadow_writes() > sw0);
+        nvn_shadow_sync();
+        CHECK("shadow sync copied updated byte after unrelated-fault skip", vbase[2 * pg + 32] == 0x6c);
+        CHECK("unmap shadow after unrelated-fault skip check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap));
+        h_nvnMemoryPoolFinalize(&other_pool);
+        munmap(other_mem, 2 * pg);
+    }
+
     // 7. bind_handles_ex & BindTexturesDeferred >32 handles (49 handles)
     NVNcommandBuffer cmd; NVNmemoryPool cpool;
     uint8_t *cmem = calloc(1, 64 << 10);

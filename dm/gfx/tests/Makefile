@@ -915,7 +915,8 @@ t_clear_msaa: $(OBJ_DIR)/t/t_clear_msaa.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_clear_msaa: RUN_ENV = MTL_DEBUG_LAYER=1
 check_t_integer_blend: RUN_ENV = MTL_DEBUG_LAYER=1
-check_t_missing_src1: RUN_ENV = MTL_DEBUG_LAYER=1
+check_t_missing_src1: t_missing_src1
+	@set -e; for m in 1 0; do DM_PSO_MTL4=$$m MTL_DEBUG_LAYER=1 ./t_missing_src1; done
 t_omap_mask: $(OBJ_DIR)/t/t_omap_mask.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_omap_mask: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1415,13 +1416,14 @@ check_t_sb_snap: t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 
-# InvalidateMappedRange synchronization with pending GPU writes (issue #4049)
+# InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146)
 t_invalidate_sync: $(OBJ_DIR)/t/t_invalidate_sync.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_invalidate_sync
 check_t_invalidate_sync: t_invalidate_sync
-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

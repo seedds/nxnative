@@ -94,11 +94,9 @@ SEEN_SHADERS = False                    # PLATFORM 'mac' / 'mac-app': build only
 PREBAKE = True                          # PLATFORM 'mac-app', NVN games: also make the prewarm list's pipelines here, on this Mac (the host's prebuild tool, DM_PSO_PREBUILD=tool), and bundle them with the app after the pipeline archive,
                                         #   so the app's first start builds none (Ocarina of Time, 40,000-line list: about 6,400 bases, 450-475 s on an M5 Max); minutes to hours when its inputs changed, about 1.3 GB more app for that game; False = the app builds them on its first start
 PSO_GPUS = ''                           # NVN games: GPU architectures the app gets the shader pairs' pipeline bases for, made on this Mac (metal-tt, comma-separated: 'g18p' = A19 / A19 Pro of the iPhone 17 family;
-                                        #   another device's name is in its log when the app has none for it), so the device does not build them on its first start; each adds about 650 MB to the app (Breath of the Wild) and minutes to a first build; 'none' = no archive;
-                                        #   empty = by the game's profile: its pso_gpu key (whitespace-separated architectures, joined with commas) when it sets pso_mtl4 on (the Metal 4 path, the only one that reads the archive on iOS, is on for it),
-                                        #   else 'g18p' for a game without the key, and 'none' without pso_mtl4 on
+                                        #   another device's name is in its log when the app has none for it), so the device does not build them on its first start; each adds about 650 MB to the app (Breath of the Wild) and minutes to a first build;
+                                        #   empty or 'none' on iOS = no archive (the device builds its bases on its first start);
                                         #   PLATFORM 'mac-app': the Mac app's archive (Resources/pso), empty = this Mac's GPU (e.g. 'g14s' for an M2 Max), 'none' = the app builds its bases on its first start
-PSO_DEFAULT_GPU = ''                    # NVN games (iOS): GPU architectures to use instead of the profile's pso_gpu or g18p only when the profile sets pso_mtl4 on and PSO_GPUS / --gpu is empty (comma-separated, e.g. 'g19p', cannot be 'none')
 SHOW_FPS = True                         # True shows the game's frame rate on the iPhone (frames on screen per second, top left); DM_SHOW_FPS=0 / 1 in the app's Documents/env.txt changes it without a rebuild
 MOTION = True                           # True passes a gyro controller's motion (on iOS also the phone's own) to games that read it; False builds with DM_MOTION=0, for when motion misbehaves (DM_MOTION=1 in the app's Documents/env.txt turns it back on without a rebuild)
 SURVEY_ONLY = False                     # a game with no profile in dm/games: only write the survey, no provisional profile and no IPA
@@ -3533,17 +3531,16 @@ def pack_libraries(sh, chain, pull=None):
     shader_lib.pack(sh / 'ios' / f'b-{chain}', say, leave_out=pull is False, on_progress=report('writing the iOS library image'))
 
 
-def ios_gpus(gpu_option, g, default_gpu=''):
-    """The GPU architectures of the iPhone's pipeline archive, as build_ipa.sh gets them (DM_PSO_GPUS): --gpu / PSO_GPUS, else for pso_mtl4 on --default-gpu / PSO_DEFAULT_GPU, then the profile's pso_gpu
-    (whitespace-separated tokens joined with commas), else g18p, and none without pso_mtl4 on (only the Metal 4 path reads the archive on iOS)"""
+def ios_gpus(gpu_option):
+    """The GPU architectures of the iPhone's pipeline archive, as build_ipa.sh gets them (DM_PSO_GPUS): --gpu / PSO_GPUS, else none (the device builds the bases on its first start)."""
     try:
-        return gamemod.ios_pso_gpus(g, (gpu_option or '').strip() or None, default_gpu, warn=say)
+        return gamemod.ios_pso_gpus((gpu_option or '').strip() or None)
     except ValueError as e:
         raise BuildError(str(e)) from None
 
 
 def ios_wants_pulling(g, gpus, prepare_xcode, env):
-    """Keep the libraries the device's prebuild and hybrid pipelines need, even when pso_mtl4 defaults off: the launcher can enable them at run time.
+    """Keep the libraries the device's prebuild and hybrid pipelines need (Metal 4 pipelines are on by default on iOS).
     IOS_PULL=0 opts out, except for an offline archive or Xcode project, which always takes them (as build_ipa.sh does)."""
     if prepare_xcode or (gpus != 'none' and g.table('shader_pairs.tsv').is_file()): return True
     return (env.get('IOS_PULL') or '1') == '1'
@@ -4357,10 +4354,8 @@ def parse_args(argv):
                     '(default: the BUILD_ROOT setting, else the NSP folder); the survey goes there too, and the IPA or app beside the build folder unless -o names it; --work-dir overrides it')
     ap.add_argument('--env-file', help='environment switches for a diagnostic build (one KEY=VALUE per line)')
     ap.add_argument('--gpu', help='NVN games: GPU architectures the app gets its pipeline archive for, made on this Mac with metal-tt, comma-separated: g18p (A19 / A19 Pro), or the name a device\'s log gives when the app has no archive for its GPU; '
-                    'none = no archive, the device builds the bases on its first start (default: the PSO_GPUS setting; when that is empty, a profile with pso_mtl4 on uses --default-gpu / PSO_DEFAULT_GPU, else its pso_gpu key or g18p, and other profiles use none). '
+                    'none = no archive, the device builds the bases on its first start (default on iOS: the PSO_GPUS setting, else none). '
                     'With --platform mac-app: the Mac app\'s archive, by default for this Mac\'s GPU (none: the app builds the bases on its first start)')
-    ap.add_argument('--default-gpu', help='NVN games (iOS): GPU architectures to use instead of the profile\'s pso_gpu or g18p only when the profile sets pso_mtl4 on and --gpu / PSO_GPUS is empty, comma-separated, e.g. g19p '
-                    '(cannot be none; default: the PSO_DEFAULT_GPU setting)')
     ap.add_argument('--prebake', action=argparse.BooleanOptionalAction, help='--platform mac-app, NVN games: also make the pipelines of the prewarm list (pso_manifest.tsv) here on this Mac with the host\'s prebuild tool, '
                     'and bundle them with the app after the pipeline archive, so its first start builds none (Ocarina of Time: about 6,400 bases, 450-475 s on an M5 Max at the first start); minutes to hours when its inputs changed and '
                     'about 1.3 GB more app for such a list, made again only when its inputs change; needs the pipeline archive for this Mac\'s GPU; the other GPUs --gpu names get theirs from the host\'s pipelines scripts through metal-tt; '
@@ -4618,9 +4613,6 @@ def _main(args, cleanup):
     gpu_opt = (args.gpu or PSO_GPUS).strip()
     if gpu_opt and not gamemod.valid_gpu_list(gpu_opt, allow_none=True):
         raise BuildError(f'--gpu / PSO_GPUS takes GPU architectures such as g18p,g17p, or none: {gpu_opt}')
-    default_gpu_opt = (getattr(args, 'default_gpu', None) or PSO_DEFAULT_GPU).strip()
-    if default_gpu_opt and not gamemod.valid_gpu_list(default_gpu_opt):
-        raise BuildError(f'--default-gpu / PSO_DEFAULT_GPU takes GPU architectures such as g19p or g18p,g19p (not none): {default_gpu_opt}')
     raw_input = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
     nsp_dir = raw_input
     if not nsp_dir.exists(): raise BuildError(f'not a folder: {nsp_dir}')
@@ -4985,7 +4977,7 @@ def _main(args, cleanup):
         pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
-        ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
+        ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt), prepare_xcode, env))
         if nvn_gl:
             mac_out = ios if mac else sh / 'cache'
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
@@ -5089,9 +5081,9 @@ def _main(args, cleanup):
     if env_file: ipa_env['DM_ENV_FILE'] = str(Path(os.path.expanduser(env_file)).resolve())
     show_fps = SHOW_FPS if args.show_fps is None else args.show_fps
     ipa_env['DM_SHOW_FPS'] = '1' if show_fps else '0'
-    gpus = ios_gpus(gpu_opt, g, default_gpu_opt)
+    gpus = ios_gpus(gpu_opt)
     ipa_env['DM_PSO_GPUS'] = gpus
-    if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start if it takes the Metal 4 path (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; --gpu none leaves it out)"}')
+    if gfx == 'nvn': say(f'pipeline archive: {"none, the device builds the bases on its first start (--gpu g18p builds one)" if gpus == "none" else gpus + " (made on this Mac with metal-tt; omit --gpu or pass --gpu none to leave it out)"}')
     if show_fps: say('frame-rate counter: on (DM_SHOW_FPS=0 in the app\'s Documents/env.txt turns it off)')
     if programs:   # one app holding every program of the game (build_ipa.sh PROGRAMS_TSV)
         tsv = work / 'ipa_programs.tsv'; ipa_env['PROGRAMS_TSV'] = str(tsv)

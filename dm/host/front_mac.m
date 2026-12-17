@@ -1258,7 +1258,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
     if (w <= 0 || h <= 0) return;
-    double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
+    double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a sized vi::CreateLayer's shape)
     if (w / h > a) w = h * a; else h = w / a;
     double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
@@ -1311,11 +1311,17 @@ static void quit_reply(void) {
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
     CFRunLoopWakeUp(rl);
 }
+// The final UnlockExit after message 4 ends the guest. Only AppKit's main thread can finish the pending quit.
+// Returning to the game here lets it start a second teardown while AppKit is still closing the window.
+static _Noreturn void quit_after_unlock(void) {
+    quit_reply();
+    for (;;) pause();   // the main thread owns termination, including when the timeout already queued the reply
+}
 @interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
 @implementation DmAppDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
     (void)a;
-    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_reply)) return NSTerminateNow;
+    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_after_unlock)) return NSTerminateNow;
     if (!atomic_exchange(&g_quit_waiting, 1)) {
         if (g_sync_hold) g_sync_hold();   // release focus-pause / minimize hold so the guest can handle message 4
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC),

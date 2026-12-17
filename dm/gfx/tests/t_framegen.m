@@ -117,7 +117,7 @@ static int size_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_FRAMEGEN_SCALE", "0.5", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(W, H); mtl_present_layer(W, H);
+    mtl_present_layer(W, H);
     for (int i = 0; i < 5; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); }
     int k = last_slot(); id<MTLTexture> c = g_snap[k].tex;
     CHECK("size: snapshot at half shown size", c.width == W / 2 && c.height == H / 2);
@@ -186,7 +186,7 @@ static int stab_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
+    mtl_present_layer(g_sw, g_sh);
     const char *e = getenv("STAB_SPEEDS"); int sp[2] = {24, 96}; if (e) sscanf(e, "%d,%d", &sp[0], &sp[1]);
     for (int run = 0; run < 2; run++) {
         float off = 0, prev_off = 0, obj = 0, prev_obj = 0;
@@ -249,7 +249,7 @@ static int bench_case(void) {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(g_sw, g_sh); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(g_sw, g_sh); mtl_present_layer(g_sw, g_sh);
+    mtl_present_layer(g_sw, g_sh);
     tex_t fr[4];
     for (int i = 0; i < 4; i++) { g_sb_obj = i * 32.0f; fr[i] = sb_tex(i * 48.0f, i); }
     double gpus[120]; int ng = 0;
@@ -271,7 +271,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    mtl_present_screen(W, H); mtl_present_layer(W, H);
+    mtl_present_layer(W, H);
     CHECK("frame generation on", fg_on());
     CHECK("snapshots on with a ring of 3", mtl_snap_on() && g_snap_n == 3);
     int ok[6];
@@ -372,6 +372,41 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK("ring slot free once next present is taken, before GPU completes it", q2 && acquired && snapped);
     gate2.signaledValue = 1; if (!acquired) dispatch_semaphore_wait(acq, DISPATCH_TIME_FOREVER);
     copied();
+
+    // Scratch-texture retirement across resizes & g_snap_res telemetry: old fgw_* textures stay resident while in flight on g_q4, then leave g_snap_res once g_snap_ev advances.
+    {
+        for (int i = 0; i < 4; i++) tick();
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 4; i++) { tex_t t = frame(50 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        id<MTLTexture> old_msel = g_fgw_msel, old_mv0 = g_fgw_mv[0];
+        id<MTLSharedEvent> gate_r = [g_dev newSharedEvent];
+        [g_q4 waitForEvent:gate_r value:1];
+        tex_t tr0 = frame(54); present_enqueue(&tr0, 1 / 30.0, NULL, 0, 0, NULL); tick(); tick();
+        g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+        tex_t tr1 = frame(55); present_enqueue(&tr1, 1 / 30.0, NULL, 0, 0, NULL); tick(); tick();
+        int held_in_flight = old_msel && old_mv0 && g_fgw_msel != old_msel &&
+                             [g_snap_res containsAllocation:old_msel] && [g_snap_res containsAllocation:old_mv0] &&
+                             g_fgw_retire_n >= 1;
+        CHECK("resize: old fgw scratch textures stay resident in g_snap_res while previous snapshot is in flight", held_in_flight);
+        gate_r.signaledValue = 1;
+        copied();
+        tex_t tr2 = frame(56); present_enqueue(&tr2, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        CHECK("resize: old fgw scratch textures leave g_snap_res after g_snap_ev completes",
+              ![g_snap_res containsAllocation:old_msel] && ![g_snap_res containsAllocation:old_mv0] &&
+              g_fgw_retire_n == 0 && [g_snap_res containsAllocation:g_fgw_msel]);
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(57 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        NSUInteger steady_count = g_snap_res.allocationCount;
+        g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(63 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        for (int i = 0; i < 6; i++) { tex_t t = frame(69 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick(); }
+        uint64_t snap_alloc = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+        char rbuf[512]; mtl_res_stats(rbuf, sizeof rbuf);
+        CHECK("resize: g_snap_res allocation count stays exact across resizes and telemetry tracks g_snap_res.allocatedSize",
+              g_snap_res.allocationCount <= steady_count + SNAP_MAX && g_fgw_retire_n == 0 &&
+              snap_alloc > 0 && snap_alloc == (uint64_t)g_snap_res.allocatedSize && strstr(rbuf, "snapshots)") != NULL);
+    }
 
     // Smaller screen and crops
     for (int i = 0; i < 4; i++) tick();
@@ -520,7 +555,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     {
         enum { SW = 1024, SH = 576 };
         g_test_layer.drawableSize = CGSizeMake(SW, SH);
-        mtl_present_screen(SW, SH); mtl_present_layer(SW, SH);
+        mtl_present_layer(SW, SH);
         for (int i = 0; i < 4; i++) tick();
         uint8_t *buf = malloc((size_t)SW * SH * 4);
         double (^stair_luma)(int, int, double) = ^double(int x, int y, double ang) {

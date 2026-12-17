@@ -54,7 +54,7 @@
 #   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
 #   · W4 Games' Godot 4 port: Zstandard-wrapped GLSLC outputs in the PCK's .nvn.cache members, see godot_pck_shaders
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
-#       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
+#       Mac host), each a VNVN or 2NVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
 #   · RES v5 (id Tech 6, DOOM): GLSLC in Deflate-compressed .sb members, with the current .pindex pointing into the numbered .patch files; see idtech_res_jobs
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
@@ -927,26 +927,28 @@ def glslc_shaders(d, label, need=True, skip=(), ranges=None, offsets=None):
 
 
 def parc_shaders(data, label):
-    """GSFX4 effects index GLSLC outputs for the stages of one program."""
-    if not data.startswith(b'GSFX4'):
+    """GSFX4 and GSFX5 share the same four offset/size pairs for one program."""
+    import parc
+    if not data.startswith(parc.EFFECT_MAGICS):
         return glslc_shaders(data, label)
+    magic = data[:5].decode('ascii')
     if len(data) < 0x50 or struct.unpack_from('<I', data, 0x0c)[0] != len(data):
-        red(f'{label}: invalid GSFX4 size')
+        red(f'{label}: invalid {magic} size')
     stages = {}
     end = 0x50
     for start, size in struct.iter_unpack('<II', data[0x30:0x50]):
         if not size:
             continue
         if start < end or size > len(data) - start:
-            red(f'{label}: invalid GSFX4 stage bounds')
+            red(f'{label}: invalid {magic} stage bounds')
         end = start + size
         entries = glslc_shaders(data[start:end], f'{label}@{start:#x}')
         if len(entries) != 1 or entries[0][1] in stages:
-            red(f'{label}: invalid GSFX4 program stages')
+            red(f'{label}: invalid {magic} program stages')
         _, stage, ctl, code = entries[0]
         stages[stage] = (f'{label}#GLSLC@0x0#var', stage, ctl, code)
     if not stages:
-        red(f'{label}: empty GSFX4 program')
+        red(f'{label}: empty {magic} program')
     return list(stages.values())
 
 
@@ -4330,7 +4332,7 @@ def frostbite_shaders(path, rel, ents, out):
         for off, stored, size, name in ents:
             label = f'/{rel}#{name}'
             sh = frostbite.nvn_shader(frostbite.read(d, off, stored, size, oodle))
-            if sh is None: print(f'[RED] {label}: a CompiledBytecode resource without a VNVN record; left out', flush=True); continue
+            if sh is None: print(f'[RED] {label}: a CompiledBytecode resource without a VNVN or 2NVN record; left out', flush=True); continue
             code, ctl = sh; st = glslc_stage(ctl, code)
             why = check(label, st, ctl, code) if st else 'no stage in the code area header'
             if why: print(f'[RED] {label}: {why}; left out', flush=True); continue
@@ -5745,16 +5747,23 @@ def vfs2_shaders(d, label):
     if len(d) < start + 12 or (not v3 and d[:4] != VFS2): red(f'{label}: truncated VFS2 header ({len(d)} bytes)')
     with memoryview(d) as mv:
         align = field(mv, '<I', 4, label)[0] if v3 else 1
-        if align not in (1, 16): red(f'{label}: invalid VFS alignment {align}')
+        if align not in (1, 16, 32): red(f'{label}: invalid VFS alignment {align}')
         ndir, = field(mv, '<I', start, f'{label} VFS2 header')
         if ndir > (len(mv) - start - 12) // 20: red(f'{label}: VFS2 directory table ({ndir} entries) lies outside the {len(mv):#x} bytes there are')
         file_count_at = start + 4 + ndir * 20
         nfile, = field(mv, '<I', file_count_at, f'{label} VFS2 file count')
         file_off = file_count_at + 4
         if nfile > (len(mv) - file_off - 4) // 24: red(f'{label}: VFS2 file table ({nfile} entries) lies outside the {len(mv):#x} bytes there are')
-        names_off_at = file_off + nfile * 24
-        names_off, = field(mv, '<I', names_off_at, f'{label} VFS2 name table offset')
-        data_start = (names_off_at + 4 + align - 1) & -align
+        # Both VFS3 layouts use 16-byte alignment. Identify 40-byte records by the
+        # 64-bit pointer after them and the matching count at the name table.
+        wide_at = file_off + nfile * 40
+        wide = False
+        if v3 and wide_at + 8 <= len(mv):
+            ptr, = struct.unpack_from('<Q', mv, wide_at)
+            wide = wide_at + 8 <= ptr <= len(mv) - 4 and struct.unpack_from('<I', mv, ptr)[0] == nfile
+        names_off_at = wide_at if wide else file_off + nfile * 24
+        names_off, = field(mv, '<Q' if wide else '<I', names_off_at, f'{label} VFS name table offset')
+        data_start = (names_off_at + (8 if wide else 4) + align - 1) & -align
         data_end = names_off if names_off else len(mv)
         if names_off and not data_start <= names_off <= len(mv):
             red(f'{label}: VFS2 name table offset {names_off:#x} lies outside [{data_start:#x}, {len(mv):#x}]')
@@ -5792,7 +5801,9 @@ def vfs2_shaders(d, label):
             return res
         found = []
         data_span = data_end - data_start
-        for i, (_, _, flg, dir_idx, off, sz) in enumerate(struct.iter_unpack('<6I', mv[file_off:names_off_at])):
+        for i, record in enumerate(struct.iter_unpack('<QQQ4I' if wide else '<6I', mv[file_off:names_off_at])):
+            if wide: off, sz, raw, _, _, flg, dir_idx = record
+            else: _, _, flg, dir_idx, off, sz = record
             if ndir and dir_idx >= ndir: red(f'{label}: VFS2 entry #{i} names directory {dir_idx} of {ndir}')
             if fnames is not None and dnames is not None:
                 dn = dir_path(dir_idx, dnames) if ndir else ''
@@ -5802,6 +5813,18 @@ def vfs2_shaders(d, label):
             if off > data_span or sz > data_span - off:
                 red(f'{label}: VFS2 entry {where} ({sz:#x} bytes at {off:#x}) lies outside the {data_span:#x}-byte data section')
             at, mode = data_start + off, flg & 7
+            if wide:
+                if not where.lower().endswith(('.vs', '.ps', '.gs', '.cs', '.cache')): continue
+                if not 0 < raw <= 128 << 20: red(f'{label}/{where}: invalid VFS3 decoded length {raw}')
+                if mode == 0 and sz == raw:
+                    body = bytes(mv[at:at + sz])
+                elif mode == 3:
+                    with mv[at:at + sz] as frame:
+                        try: body = zstd_block(frame, raw)
+                        except zstd_mod().ZstdError as e: red(f'{label}/{where}: invalid VFS3 zstd frame ({e})')
+                else: red(f'{label}/{where}: invalid VFS3 encoding {mode} or stored length {sz}')
+                found.extend(glslc_shaders(body, f'{label}/{where}'))
+                continue
             if v3:
                 if not where.endswith('.pac'): continue
                 body = vfs_pack(mv[at:at + sz], mode, f'{label}/{where}')

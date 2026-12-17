@@ -73,12 +73,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // nxnative: PIXLD.MYINDEX is the index of the sample the fragment runs for. GLSLC reads it (RZ, offset 0) for gl_SampleID and to index the driver's sample position
             // table (c0 + 0x620, 438 pixel shaders of Metroid Prime Remastered's MaterialArchive.arc); a fragment function that reads it runs once per sample, in Metal too
-            // ([[sample_id]]). Upstream wrote nothing, so the register read as 0: sample 0. The other modes (coverage, sample offsets) and an address operand are not implemented.
-            if (op.PixMode == PixMode.MyIndex && op.SrcA == RegisterConsts.RegisterZeroIndex && op.Imm8 == 0 &&
+            // ([[sample_id]]). Upstream wrote nothing, so the register read as 0: sample 0. COVMASK reads the input coverage bits, even for single-sample draws. GLSLC tests bit 0
+            // and discards uncovered fragments. SPIR-V stores the mask in an array of 32-bit words, one for all supported sample counts.
+            if (op.SrcA == RegisterConsts.RegisterZeroIndex && op.Imm8 == 0 &&
                 op.DestPred == RegisterConsts.PredicateTrueIndex && context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
             {
-                context.Copy(GetDest(op.Dest), context.Load(StorageKind.Input, IoVariable.SampleId));
-                return;
+                switch (op.PixMode)
+                {
+                    case PixMode.MyIndex:
+                        context.Copy(GetDest(op.Dest), context.Load(StorageKind.Input, IoVariable.SampleId));
+                        return;
+                    case PixMode.Covmask:
+                        context.Copy(GetDest(op.Dest), context.Load(StorageKind.Input, IoVariable.SampleMaskIn, null, Const(0)));
+                        return;
+                }
             }
 
             context.TranslatorContext.GpuAccessor.Log($"Shader instruction Pixld ({op.PixMode}) is not implemented.");

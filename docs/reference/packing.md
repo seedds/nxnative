@@ -449,6 +449,14 @@
 - **Check:** `dm/gfx/tests/t_missing_keys.m` (the real `shader_load` and `prog_get` on an empty library: both red lines, once per key across runs and four threads, the routes, a half line, unset); `dm/tools/tests/test_nsp_mac_app.py` `test_missing_shader_outlives_the_logs` (the packed launcher over three starts, with a stand-in host), `test_keys_from_the_hosts_lists`, `test_prebuild_keeps_no_missing_keys`.
 - **Found on:** reported in [GitHub issue #1519](https://github.com/seedds/nxnative/issues/1519), from two `--seen-shaders` sessions that asked for 2,614 keys their partial library lacked. Shown with the packed launcher, the host's loader and synthetic tests; not run on a game.
 
+### Recording missing shader keys stalled replay
+
+- **Symptom:** in a partial Mac run, a burst of missing shaders near a long frame with nearly all the time in submission, very little submit CPU time and no new pipelines or libraries.
+- **Cause:** shader prefetch and replay can both report a missing key. `want_note` held the key table mutex while appending a line. Even a duplicate on the NVN replay thread waited for a background write to finish.
+- **Fix:** insert the key under the table mutex, then release it before appending. Only new keys take the separate file mutex, which also protects the repair of a torn last line. The initial read still precedes all insertions. A thread recording a new key still writes it synchronously.
+- **Check:** `dm/gfx/tests/t_missing_keys.m` holds the file mutex and verifies that replay can report a known key. It also checks concurrent inserts and recovery of a partial line.
+- **Found on:** [Plants vs. Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md#mac-testing), at the first Sundrop Hills spawn.
+
 ### The free-space check stops a build on a Mac that has the space
 
 - **Symptom:** the NSP script stops with `[RED] less than N GB free on the volume of <build folder>` before extraction (or `less than 5 GB free` before the IPA), while Finder and the Storage settings show far more available. The Mac app step can stop with `the app needs … GB on the volume of …`, and `pso_offline.py` with `GB free on the volume of …, metal-tt needs about …` or `GB free before merging`.
@@ -496,6 +504,14 @@
 - **Fix:** `dm/tools/decomp.py` adds `yaz0_decompress` (using `dm/gfx/tools/yaz0.c` when available, with a bounded Python fallback). `dm/tools/nro_collect.py` accepts repeatable `--extra <RomFS>` roots, scans them alongside the base RomFS, and decompresses `.snro` / `.nro.szs` files. `scripts/build_ipa_from_nsp.py` passes `dlc_roms` to `collect_nros` (and its cache fingerprint) and sets `DM_AOC_DIR` in `capture_nro`.
 - **Check:** `dm/tools/tests/test_decomp.py` (`Yaz0Tests`) covers Yaz0 round-trips, native/Python parity, ratio bombs and truncation; `dm/tools/tests/test_nro_collect.py` (`test_yaz0_snro_in_extra_dlc_root_is_collected`) covers `.snro` collection from an `--extra` DLC RomFS image.
 - **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md#found-on-this-game), collecting `.nro/libPorterDll.Nin_Ounce_NVN2.snro` (7,286,784 bytes decoded, SHA-256 `b31cf200…e0a0`) from `aoc/3.img` in under a second.
+
+### Launch-format Smash ARC file system tables
+
+- **Symptom:** `nro_collect.py` stops in `smash_arc.files` with `ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor` on `data.arc`.
+- **Cause:** the launch archive has an uncompressed table whose first word is its size; newer archives start with a `0x10` compression wrapper. The launch table also uses 40-byte file records pointing directly to directory and data records, rather than the newer separate path/index/info-to-data tables. Trying to decompress the launch table's counts is not a damaged zstd frame.
+- **Fix:** `smash_arc.files` distinguishes the wrapper from the raw table before decompression; `v1_files` follows the launch directory/data graph, redirects and regional variants. Data records with bit 27 set refer to the appended shared-data array by their low 24 bits; shared-directory ranges locate their real offsets. Using the original directory instead can read only a prefix of an unrelated zstd frame. The reader bounds tables and file ranges and rejects redirect cycles. The basic structural layout was cross-checked with [ArcCross's launch-format reader](https://github.com/Ploaj/ArcCross/blob/master/ArcCross/ARC.cs); the shared-data references were verified against the archive. No game build addresses select it. Both NRO collection and shader splitting use the same reader.
+- **Check:** `dm/tools/tests/test_smash_arc.py` covers launch regional files, redirect deduplication, shared-data resolution, invalid shared/redirect/bounds/region rejections, compressed current-table parity, and end-to-end `nro_collect.py` collection. On base game 1.0.0 ([PR #4141](https://github.com/seedds/nxnative/pull/4141), M4 Pro, macOS 27.2.1): rewrote `main`, `subsdk0`, `sdk` and 84 NROs, prepared 27,689/27,689 Mac shaders, and completed a 2:30 match on Mac.
+- **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game), base game 1.0.0.
 
 ## Diagnostic reports
 

@@ -30,13 +30,60 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return node;
             }
 
-            int functionId = context.Hfm.GetOrCreateShuffleFunctionId(functionName, context.GpuAccessor.QueryHostSubgroupSize());
-
             Operand result = operation.GetDest(0);
             Operand valid = operation.GetDest(1);
             Operand value = operation.GetSource(0);
             Operand index = operation.GetSource(1);
             Operand mask = operation.GetSource(2);
+
+            // nxnative: constant-lane quad SHFL lowering. When segmask=0x1C and clamp&3==3,
+            // maxLane = (lane & 0x1C) | 3, so IDX with lane in 0..3 is QuadBroadcast(value, lane)
+            // and BFLY with lane in 1..3 is QuadSwap(value, lane - 1), with valid=true for every lane.
+            // Metal allows quad functions only in fragment and compute kernels (not VTG or task/mesh).
+            if (context.TargetLanguage == TargetLanguage.Spirv &&
+                (context.Stage == ShaderStage.Fragment || context.Stage == ShaderStage.Compute) &&
+                context.GpuAccessor.QueryAmpereStageMemory() == null &&
+                index.Type == OperandType.Constant &&
+                mask.Type == OperandType.Constant)
+            {
+                int c = mask.Value;
+                int lane = index.Value;
+
+                if (((c >> 8) & 0x1f) == 0x1c && (c & 3) == 3)
+                {
+                    Instruction? quadInst = null;
+                    int quadArg = 0;
+
+                    if (operation.Inst == Instruction.Shuffle && lane >= 0 && lane <= 3)
+                    {
+                        quadInst = Instruction.QuadBroadcast;
+                        quadArg = lane;
+                    }
+                    else if (operation.Inst == Instruction.ShuffleXor && lane >= 1 && lane <= 3)
+                    {
+                        quadInst = Instruction.QuadSwap;
+                        quadArg = lane - 1;
+                    }
+
+                    if (quadInst.HasValue)
+                    {
+                        operation.Dest = null;
+
+                        LinkedListNode<INode> quadNode = node.List.AddBefore(node, new Operation(quadInst.Value, result, value, Const(quadArg)));
+
+                        if (valid.UseOps.Count != 0)
+                        {
+                            quadNode = node.List.AddBefore(node, new Operation(Instruction.Copy, valid, Const(IrConsts.True)));
+                        }
+
+                        Utils.DeleteNode(node, operation);
+
+                        return quadNode;
+                    }
+                }
+            }
+
+            int functionId = context.Hfm.GetOrCreateShuffleFunctionId(functionName, context.GpuAccessor.QueryHostSubgroupSize());
 
             operation.Dest = null;
 

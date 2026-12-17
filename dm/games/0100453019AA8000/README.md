@@ -34,9 +34,8 @@ discards `IsVirtualAddressMemoryEnabled`'s return value.
 commits 128 KB for bookkeeping. Shrinking only the outer region makes that
 arena fail, followed by a null `memset`. Six coordinated cuts reserve a 4 GB
 outer region and a 512 MB + 128 KB first arena, adjusting the bump increment,
-subtraction and stored capacity together. Exact cuts are retained for main build
-`3f2425864cf226844511065f77aa3e36`; other builds require the atomic function
-match described below. At the first controllable field, the arena
+subtraction and stored capacity together via the structural `MATCH_CUTS` locator
+described below. At the first controllable field, the arena
 has committed 95 MB (`0x5f00000`) of its `0x20020000`-byte capacity; the outer
 region's bump reaches `0xe95a0000` inside its 4 GB capacity. Later-game
 occupancy remains open.

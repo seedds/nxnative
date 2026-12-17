@@ -33,6 +33,10 @@ app_pool	0x240000000
 # asks GetInfo 0x21, which Switch 1 kernels do not have, for the size to map up front)
 sys_resource	0x0
 
+# ---- Graphics ----
+# readSelectedCells invalidates and reads double-buffered SsboSelectedCells ~2.8 ms after Submit without nvnSyncWait, racing nq_worker's translation of async compute queue q=8 (#4049)
+invalidate_wait	on
+
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shader/=shader /Effect/=effect /UI/=layout
 shader_note	Donkey Kong Bananza shaders

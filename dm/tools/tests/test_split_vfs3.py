@@ -59,6 +59,27 @@ class Vfs3(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'failed to decode'):
             ss.vfs_pack(word(len(body) - 1) + frame, 3, 'short')
 
+    def test_wide_entries_with_shader_cache_and_raw_stage(self):
+        vs, vctl, vcode = glslc_record()
+        ps, pctl, pcode = glslc_record('ps')
+        cache = bytes(16) + vs
+        frame = ss.zstd_mod().compress(cache)
+        folders = struct.pack('<IIiii', 0, 0, -1, 1, -1) + struct.pack('<IIiii', 1, 1, 0, -1, 0)
+        names = word(2) + word(7) + b'a.cache' + word(4) + b'b.ps' + word(2) + word(0) + word(3) + b'gfx'
+        for alignment in (16, 32):
+            index = b'VFS3' + word(alignment) + word(2) + folders + word(2)
+            payload = frame + bytes(-len(frame) % alignment)
+            index += struct.pack('<QQQ4I', 0, len(frame), len(cache), 0, 0, 3, 1)
+            index += struct.pack('<QQQ4I', len(payload), len(ps), len(ps), 0, 1, 0, 1)
+            start = len(index) + 8 + (-(len(index) + 8) % alignment)
+            data = (index + struct.pack('<Q', start + len(payload) + len(ps))).ljust(start, b'\0') + payload + ps + names
+            self.assertEqual(self.scan(data), {
+                ss.skey(vctl, vcode): ('/archive.vfs/gfx/a.cache#GLSLC@0x10', 'vs', vctl, vcode),
+                ss.skey(pctl, pcode): ('/archive.vfs/gfx/b.ps#GLSLC@0x0', 'ps', pctl, pcode),
+            })
+            with self.assertRaisesRegex(SystemExit, 'invalid VFS3 zstd frame'):
+                self.scan(data[:start] + b'!' + data[start + 1:])
+
     def test_reads_stored_asset_and_rebuilds_a_dictionary_frame(self):
         vs, vs_ctl, vs_code = glslc_record('vs')
         ps, ps_ctl, ps_code = glslc_record('ps')

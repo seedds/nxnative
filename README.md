@@ -20,12 +20,14 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [FINAL FANTASY VII REBIRTH](dm/games/04008BE0262BC000/README.md) — opening and Sector 0 tested with the Mac development build
 - [FINAL FANTASY VII REMAKE INTERGRADE](dm/games/040093D0233B0000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
+- [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](dm/games/0400839022642001/README.md)
 - [HITMAN World of Assassination – Signature Edition](dm/games/04006CC0223D2000/README.md)
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
@@ -33,13 +35,16 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md)
+- [Lies of P: Complete Edition](dm/games/0400F0E024D46000/README.md)
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md)
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md)
+- [Mina the Hollower – Nintendo Switch 2 Edition](dm/games/0400DCD01F306000/README.md) — up to 120 fps
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Overcooked! 2 – Nintendo Switch 2 Edition](dm/games/04006FD0080B2001/README.md)
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md)
 - [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md)
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md)
@@ -67,6 +72,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
 - [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](dm/games/040074F013262001/README.md)
 - [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
+- [Yakuza 0 Director's Cut](dm/games/0400BBB020FF0000/README.md)
 - [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 
 ## Community front ends

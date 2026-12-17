@@ -43,6 +43,8 @@ enum {
     GLYPH_OFF     = 0x100000,
     BC1_OFF       = 0x120000,
     CPU_R8_OFF    = 0x140000,
+    BUF_F32_OFF   = 0x160000,
+    BUF_RGBA32F_OFF = 0x180000,
     POOL_IDS      = 384,
 };
 
@@ -144,6 +146,10 @@ int main(void) { @autoreleasepool {
         "    uint i = min(d.ssbo[tid] & 0xfffffu, d.img->n);\n"
         "    uint bias = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(d.img) + d.img->bias)[i];\n"
         "    d.ssbo[2 + tid] = (&d.img->e[0])[i].atomic_fetch_add(bias, 4u).x;\n"
+        "}\n"
+        "struct ArgsBufDirect { texture_buffer<uint, access::read_write> img [[id(0)]]; constant uint* tbias [[id(1)]]; device uint* ssbo [[id(2)]]; };\n"
+        "kernel void atomic_buf_direct(constant ArgsBufDirect& d [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n"
+        "    if (tid == 0) d.ssbo[2] = d.img.atomic_fetch_add(d.tbias[0], 5u).x;\n"
         "}\n"
         "struct PoolR8 { uint n; ulong seen; array<texture2d<float, access::write>, 1> e; };\n"
         "struct ArgsR8 { constant PoolR8* img [[id(0)]]; const device uint* ids [[id(1)]]; };\n"
@@ -437,6 +443,73 @@ int main(void) { @autoreleasepool {
     CHECK(img_pool_gpu(&atomic_pool, 0, &write_table) != atomic_table.gpuAddress, "ordinary and atomic pools with matching type and class use different tables");
     os_unfair_lock_unlock(&g_rmu);
 
+    // 5b. Unaligned R32Float buffer texture (UE4 RecomputeTangents UAV, #4093) accessed atomically as uint:
+    // both via bindless NVN_RB_IMGP (even after warming vc_set through a non-atomic uint pool) and via direct NVN_RB_IMG,
+    // while a 16-byte RGBA32F buffer texture still maps to the atomic sink.
+    NVNtexture texbuf_f32, texbuf_rgba32f;
+    NVNprogram prog_atomic_direct;
+    {
+        NVNtextureBuilder tb = {0};
+        P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
+        P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        P(nvnTextureBuilderSetSize1D)(&tb, 8);
+        P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R32F);
+        P(nvnTextureBuilderSetStorage)(&tb, &pool, BUF_F32_OFF + 4);   // 4-byte unaligned offset -> lead >= 1
+        require(P(nvnTextureInitialize)(&texbuf_f32, &tb), "unaligned R32F buffer texture initializes");
+        P(nvnTexturePoolRegisterTexture)(&textures, 321, &texbuf_f32, NULL);
+
+        P(nvnTextureBuilderSetSize1D)(&tb, 4);
+        P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA32F);
+        P(nvnTextureBuilderSetStorage)(&tb, &pool, BUF_RGBA32F_OFF);
+        require(P(nvnTextureInitialize)(&texbuf_rgba32f, &tb), "RGBA32F buffer texture initializes");
+        P(nvnTexturePoolRegisterImage)(&textures, 322, &texbuf_rgba32f, NULL);
+
+        nvn_refl rf = {0}; rf.nb = 3; rf.tbias_n = 1; rf.tg[0] = rf.tg[1] = rf.tg[2] = 1;
+        rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0, .rw = 1, .atom = 1, .dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT, .aid = 0, .tbx = 1};
+        rf.b[1] = (nvn_rbind){.kind = NVN_RB_TBIAS, .aid = 1};
+        rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .rw = 1, .aid = 2};
+        make_program(&prog_atomic_direct, lib, @"atomic_buf_direct", "imgpbf0000000007", rf);
+    }
+    uint32_t *f32_words = (uint32_t *)(memory + BUF_F32_OFF);
+    uint32_t *rgba32f_words = (uint32_t *)(memory + BUF_RGBA32F_OFF);
+    memset(f32_words, 0, 64);
+    f32_words[1] = 0x12340000u;
+    rgba32f_words[0] = 0x77777777u;
+    P(nvnMemoryPoolFlushMappedRange)(&pool, BUF_F32_OFF, 64);
+    P(nvnMemoryPoolFlushMappedRange)(&pool, BUF_RGBA32F_OFF, 64);
+    // Warm vc_set for tid=321 via a non-atomic uint image pool first to ensure the cached buffer view is atomic-capable.
+    os_unfair_lock_lock(&g_rmu);
+    {
+        nvn_rbind rw_uint_pool = {.kind = NVN_RB_IMGP, .rw = 1, .atom = 0, .dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_UINT};
+        __unsafe_unretained id<MTLBuffer> tmp_tbl = nil;
+        img_pool_gpu(&rw_uint_pool, 0, &tmp_tbl);
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    ssbo_words[0] = 321; ssbo_words[1] = 322; ssbo_words[2] = 0; ssbo_words[3] = 0;
+    P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
+    P(nvnCommandBufferBeginRecording)(&command);
+    P(nvnCommandBufferSetTexturePool)(&command, &textures);
+    P(nvnCommandBufferBindProgram)(&command, &prog_atomic, NVN_SHADER_STAGE_COMPUTE_BIT);
+    P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
+    P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
+    submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
+    CHECK(f32_words[0] == 0 && f32_words[1] == 0x12340004u, "atomic uint image pool increments unaligned R32F buffer texture at offset +4");
+    CHECK(ssbo_words[2] == 0x12340000u, "atomic uint image pool returns prior R32F raw bits");
+    CHECK(rgba32f_words[0] == 0x77777777u, "32-bit atomic image pool maps 16-byte RGBA32F buffer texture to atomic sink");
+
+    uint8_t red93_before = g_red_once[93], red32_direct_before = g_red_once[32];
+    NVNimageHandle ih_f32 = P(nvnDeviceGetImageHandle)(&device, 321);
+    P(nvnCommandBufferBeginRecording)(&command);
+    P(nvnCommandBufferSetTexturePool)(&command, &textures);
+    P(nvnCommandBufferBindProgram)(&command, &prog_atomic_direct, NVN_SHADER_STAGE_COMPUTE_BIT);
+    P(nvnCommandBufferBindImages)(&command, NVN_SHADER_STAGE_COMPUTE, 0, 1, &ih_f32);
+    P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
+    P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
+    submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
+    CHECK(f32_words[0] == 0 && f32_words[1] == 0x12340009u, "direct atomic uint image slot increments unaligned R32F buffer texture at offset +4");
+    CHECK(ssbo_words[2] == 0x12340004u, "direct atomic uint image slot returns prior R32F raw bits");
+    CHECK(g_red_once[93] == red93_before && g_red_once[32] == red32_direct_before, "direct atomic R32F buffer slot logs zero [RED] errors");
+
     // 6. Injected pool_table_take allocation failures in img_pool_gpu (rebuild path, same-submission
     // patch path, and new-submission patch+rebuild fallback with live GPU execution under Metal validation).
     {
@@ -521,9 +594,9 @@ int main(void) { @autoreleasepool {
 
     P(nvnQueueFinish)(&queue);
     P(nvnProgramFinalize)(&prog3d); P(nvnProgramFinalize)(&prog2d); P(nvnProgramFinalize)(&progbuf);
-    P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic);
+    P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic); P(nvnProgramFinalize)(&prog_atomic_direct);
     P(nvnTextureFinalize)(&tex3d); P(nvnTextureFinalize)(&tex2d_unrelated); P(nvnTextureFinalize)(&tex2d_regtex);
-    P(nvnTextureFinalize)(&tex2d_regimg); P(nvnTextureFinalize)(&texbuf);
+    P(nvnTextureFinalize)(&tex2d_regimg); P(nvnTextureFinalize)(&texbuf); P(nvnTextureFinalize)(&texbuf_f32); P(nvnTextureFinalize)(&texbuf_rgba32f);
     P(nvnTextureFinalize)(&glyph); P(nvnTextureFinalize)(&compressed); P(nvnTextureFinalize)(&cpu_r8);
     P(nvnCommandBufferFinalize)(&command); P(nvnTexturePoolFinalize)(&textures);
     P(nvnMemoryPoolFinalize)(&pool); P(nvnQueueFinalize)(&queue); P(nvnDeviceFinalize)(&device);

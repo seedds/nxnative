@@ -26,7 +26,6 @@ zip_store	.bwav:.png:.webm:.zs:.metallib
 # ---- Graphics ----
 # as the Switch 1 profile (0100F2C0115B6000): the game fills ASTC terrain arrays with no flush at all.
 # Not tested without it on this program.
-tex_dirty_upload	on
 
 # ---- Memory ----
 # The NPDM declares 72 MB of system resource (virtual address memory), and nninitStartup asks for a 7.88 GB heap (0x1f8a00000).

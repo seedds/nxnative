@@ -1,7 +1,9 @@
 """Automatic patch classification and consistency-audit tests. No game files needed."""
+import functools
 from pathlib import Path
 import sys
 import types
+from typing import Any
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -93,16 +95,16 @@ class PatchClassification(unittest.TestCase):
         self.assertIn('render_scale=2', r_fs['effects'])
         self.assertIn('step_max=3', r_fs['effects'])
 
-        def aspect_stub(ctx):
-            ctx.capabilities.add('SCREEN_ASPECT')
-            ctx.put(ctx.base + 4, [0xD503201F], "layouts' DrawInfo framebuffer size")
+        def rs_stub(ctx):
+            ctx.render_scale = 1
+            ctx.put(ctx.base + 4, [0xD503201F], "render scale framebuffer size")
 
-        r_aspect = patch_classify.classify_rule_group(
+        r_rs = patch_classify.classify_rule_group(
             'MATCH_FRAME_STEP', 'main',
-            [{'name': 'aspect', 'locate': lambda m: (0x100, None), 'stub': aspect_stub, 'reviewed': [None]}],
+            [{'name': 'render scale', 'locate': lambda m: (0x100, None), 'stub': rs_stub, 'reviewed': [None]}],
             source_kind='game',
         )
-        self.assertEqual(r_aspect['inferred_purposes'], [])
+        self.assertEqual(r_rs['inferred_purposes'], [])
 
         # 5. sdk_patches.py rules classify as now='sdk'.
         r_sdk = patch_classify.classify_rule_group(
@@ -153,6 +155,12 @@ class PatchClassification(unittest.TestCase):
                 STUBS={bid: _make_stub(None)},
                 BINDING=[{**base_b, 'now': 'engine', 'goal': 'engine'}],
             ), 'without a now=build'),
+            # Coexisting CUTS + MATCH_CUTS without build BINDING
+            ('cuts_coexist_missing_build', types.SimpleNamespace(
+                CUTS={bid: [(0x100, '1f2003d5', '1f2003d5', 'c')]},
+                MATCH_CUTS={'main': [{'name': 'c', 'size': 8, 'fingerprints': ['0' * 64], 'cuts': [(0, '1f2003d5', '1f2003d5', 'c')]}]},
+                BINDING=[base_b],
+            ), 'both CUTS and MATCH_CUTS'),
             # Coexisting FRAME_STEP + MATCH_FRAME_STEP without build BINDING
             ('fs_coexist_missing_build', types.SimpleNamespace(
                 FRAME_STEP={bid: _make_stub(0x14000000)},
@@ -180,15 +188,138 @@ class PatchClassification(unittest.TestCase):
                 errs = patch_classify.audit_module(mod, source_kind='game', label=label, engine_exported=())
                 self.assertTrue(any(msg in e for e in errs), errs)
 
+    def test_hidden_fingerprints_in_helpers(self):
+        fp = lambda ch: ch * 64
+        rodata_sig = bytes.fromhex('a' * 64)
+
+        # 1. Pure structural locate with 64-hex rodata bytes.fromhex(...) stays structural + no-FDE.
+        def pure_structural(module):
+            _ = bytes.fromhex('b' * 64), rodata_sig
+            return 0x100, None
+
+        r_struct = patch_classify.classify_rule_group(
+            'MATCH_STUBS', 'main',
+            [{'name': 'rodata', 'locate': pure_structural, 'stub': _make_stub(None), 'reviewed': [None]}],
+            source_kind='game',
+        )
+        self.assertEqual(r_struct['locator'], 'structural')
+        self.assertFalse(r_struct['fde_required'])
+        self.assertEqual(r_struct['fns'], 1)
+
+        # 2. Direct hidden module.locate(size, [fp1, fp2]) downgrades locate -> fingerprint + find, FDE=True, 1 fn x 2 variants.
+        def hidden_two_variants(module):
+            return module.locate(0x40, ['1' * 64, '2' * 64]), None
+
+        r_vars = patch_classify.classify_rule_group(
+            'MATCH_STUBS', 'main',
+            [{'name': 'vars', 'locate': hidden_two_variants, 'stub': _make_stub(None), 'reviewed': [None]}],
+            source_kind='game',
+        )
+        self.assertEqual(r_vars['locator'], 'fingerprint + find')
+        self.assertTrue(r_vars['fde_required'])
+        self.assertEqual(r_vars['fns'], 1)
+        self.assertEqual(r_vars['variants'], 2)
+
+        # 3. Transitive helper with closure/table of 6 fingerprinted functions (TotK _variable_sites shape).
+        table_a = ((0x100, fp('a')), (0x200, fp('b')), (0x300, fp('c')))
+        table_b = (((1, 2), fp('d')), ((3, 4), fp('e')), ((5, 6), fp('f')))
+
+        def helper_check(module):
+            for size, digest in table_a:
+                module.locate(size, [digest])
+            for _, digest in table_b:
+                if module.fingerprint(0x400) != digest:
+                    return None
+            return (0,)
+
+        def outer_find(fn):
+            return helper_check(fn.module), {'other1': 0x100, 'other2': 0x200}
+
+        r_trans = patch_classify.classify_rule_group(
+            'MATCH_FRAME_STEP', 'main',
+            [{
+                'name': 'trans', 'calls': '_ZN2nn2oe10DummyEntryEv', 'others': ('other1', 'other2'),
+                'find': outer_find, 'stub': _make_stub(0x14000000), 'reviewed': [None],
+            }],
+            source_kind='game',
+        )
+        self.assertEqual(r_trans['locator'], 'fingerprint + find')
+        self.assertTrue(r_trans['fde_required'])
+        self.assertEqual(r_trans['fns'], 6)
+        self.assertEqual(r_trans['variants'], 1)
+
+        # 4. Partial-wrapped check callback on a functions rule adds distinct hidden fns without double-counting declared ones.
+        def check_partial(module, _start, *, extra_fp, dup_fp):
+            module.locate(0x80, [extra_fp])
+            module.locate(0x40, [dup_fp])
+
+        r_check = patch_classify.classify_rule_group(
+            'MATCH_CUTS', 'main',
+            [{
+                'name': 'with_check',
+                'functions': [
+                    {'size': 0x40, 'fingerprints': [fp('3')], 'cuts': [(0, '1f2003d5', '1f2003d5', 'c1')]},
+                    {
+                        'size': 0x50, 'fingerprints': [fp('4')],
+                        'check': functools.partial(check_partial, extra_fp=fp('5'), dup_fp=fp('3')),
+                        'cuts': [(0, '1f2003d5', '1f2003d5', 'c2')],
+                    },
+                ],
+            }],
+            source_kind='game',
+        )
+        self.assertEqual(r_check['locator'], 'fingerprint')
+        self.assertEqual(r_check['fns'], 3)
+        self.assertEqual(r_check['variants'], 1)
+
+        # 5. Helper called through a repo module attribute (mod.locate_extra).
+        fake_mod: Any = types.ModuleType('fake_repo_helper')
+        fake_mod.__file__ = __file__
+        fake_mod.rules = {'r1': {'size': 0x60, 'fingerprints': [fp('6'), fp('7'), fp('8')]}}
+        fake_mod.locate_extra = lambda module: module.locate_rule(fake_mod.rules['r1'])
+
+        def via_module(module):
+            return fake_mod.locate_extra(module), [(0, '1f2003d5', '1f2003d5', 'c')]
+
+        r_mod = patch_classify.classify_rule_group(
+            'MATCH_CUTS', 'main',
+            [{'name': 'via_mod', 'locate': via_module}],
+            source_kind='game',
+        )
+        self.assertEqual(r_mod['locator'], 'fingerprint + find')
+        self.assertEqual(r_mod['fns'], 1)
+        self.assertEqual(r_mod['variants'], 3)
+
     def test_repo_inventory_and_audit(self):
         self.assertEqual(patch_classify.audit(), [])
         recs = patch_classify.inventory(include_host_and_switches=True)
         tables = {r['table'] for r in recs}
-        self.assertLessEqual({'MATCH_CUTS', 'MATCH_STUBS', 'MATCH_FRAME_STEP', 'CUTS', 'STUBS', 'FRAME_STEP', 'host_table', 'shader_rule', 'profile_switch'}, tables)
+        self.assertLessEqual({'MATCH_CUTS', 'MATCH_STUBS', 'MATCH_FRAME_STEP', 'CUTS', 'FRAME_STEP', 'host_table', 'shader_rule', 'profile_switch'}, tables)
         # Engine-wide rules from engine_patches.py are classified as now='engine'.
         engine_recs = [r for r in recs if r['source'] == 'dm/tools/engine_patches.py']
         self.assertGreaterEqual(len(engine_recs), 12)
         self.assertTrue(all(r['now'] == 'engine' for r in engine_recs))
+        by_key = {(r['source'], r['name']): r for r in recs}
+        # Hidden fingerprint helpers are surfaced accurately, while rodata hex signatures stay structural.
+        totk = by_key[('dm/games/0100F2C0115B6000/patches.py', '60 fps frame step and render scale')]
+        self.assertEqual(totk['locator'], 'structural')
+        self.assertEqual(totk['fns'], 6)
+        dsr_step = by_key[('dm/games/01004AB00A260000/patches.py', 'frame update step 1/30 → 1/60')]
+        self.assertEqual(dsr_step['locator'], 'fingerprint + find')
+        self.assertEqual(dsr_step['fns'], 1)
+        dsr_lim = by_key[('dm/games/01004AB00A260000/patches.py', 'frame limiter target 30 → 60 fps')]
+        self.assertEqual(dsr_lim['locator'], 'structural')
+        botw = by_key[('dm/games/01007EF00011E000/patches.py', 'VFR frame step')]
+        self.assertEqual(botw['locator'], 'structural')
+        self.assertEqual(botw['fns'], 9)
+        botw_rs = by_key[('dm/games/01007EF00011E000/patches.py', 'render scale')]
+        self.assertEqual(botw_rs['locator'], 'structural')
+        self.assertEqual(botw_rs['fns'], 1)
+        tgaa = by_key[('dm/games/010036E00FB20000/patches.py', 'The Great Ace Attorney Chronicles 60 fps')]
+        self.assertEqual(tgaa['locator'], 'fingerprint')
+        self.assertEqual(tgaa['fns'], 3)
+        crossworlds = [r for r in recs if r['source'] == 'dm/games/01006E001823C000/patches.py' and r['table'].startswith('MATCH_')]
+        self.assertTrue(crossworlds and all(r['locator'] == 'structural' for r in crossworlds))
 
 
 if __name__ == '__main__':

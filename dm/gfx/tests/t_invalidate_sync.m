@@ -1,10 +1,17 @@
-// InvalidateMappedRange synchronization with pending GPU writes (issue #4049):
-// - nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange wait for overlapping
-//   queued or in-flight GPU writes (sized and size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer)
-//   so CPU readbacks observe them even without an explicit nvnSyncWait;
+// InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146):
+// - by default (invalidate_wait off / DM_NVN_INVALIDATE_WAIT=0), InvalidateMappedRange follows NVN's
+//   non-blocking CPU cache-invalidate semantics: no write ranges are tracked and overlapping queued
+//   GPU writes do not block InvalidateMappedRange;
+// - with invalidate_wait on (or DM_NVN_INVALIDATE_WAIT=1), nvnMemoryPoolInvalidateMappedRange /
+//   nvnBufferInvalidateMappedRange wait for overlapping queued or in-flight GPU writes (sized and
+//   size-0 compute SSBOs, CopyBufferToBuffer, ClearBuffer) so unsynchronized CPU readbacks observe
+//   them without an explicit nvnSyncWait;
 // - non-overlapping ranges and learned read-only compute SSBO inputs do not stall on held work;
 // - a queue parked on an unsignaled CPU event does not deadlock InvalidateMappedRange, and once
-//   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write.
+//   the CPU signals the event, a follow-up InvalidateMappedRange waits and observes the write;
+// - a read waits for the command buffer that writes its range, not for the rest of the writer's
+//   submission: a write ahead of a parked wait in the same submission is waited for and observed,
+//   even when a later parked node writes the same range and appears earlier in nq_writes.
 #include "game_profile.h"
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
@@ -52,6 +59,23 @@ static void reset_cmd(void) {
     P(nvnCommandBufferAddControlMemory)(&cmd, memory + CTL_OFF + ctl_cur, 0x2000);
     cmd_cur += 0x4000;
     ctl_cur += 0x2000;
+}
+
+static id<MTLSharedEvent> g_gate;   // holds the Metal queue (cases 5 and 6)
+static void *release_gate_after_ms(void *arg) {
+    useconds_t ms = (useconds_t)(uintptr_t)arg;
+    usleep(ms * 1000u);
+    g_gate.signaledValue = 1;
+    return NULL;
+}
+
+static void *release_hold_then_gate(void *arg) {
+    (void)arg;
+    usleep(20 * 1000u);
+    nvn_queue_test_hold(0);
+    usleep(80 * 1000u);
+    g_gate.signaledValue = 1;
+    return NULL;
 }
 
 static void *release_hold_after_ms(void *arg) {
@@ -123,6 +147,46 @@ int main(void) { @autoreleasepool {
     P(nvnBufferBuilderSetDevice)(&bb, &device);
     P(nvnBufferBuilderSetStorage)(&bb, &pool, UNBOUND_OFF, 1088);
     require(P(nvnBufferInitialize)(&out_buf, &bb), "buffer initialized");
+
+    if (!nq_invalidate_wait_on()) {
+        // Default non-blocking NVN semantics (#4146): overlapping queued writes neither record
+        // nq_writes entries nor block InvalidateMappedRange.
+        u32_at(RO_OFF)[0] = 0x12345678u;
+        u32_at(OUT_OFF)[0] = 0;
+        u32_at(UNBOUND_OFF)[0] = 0;
+        u32_at(OTHER_OFF)[0] = 0;
+        u32_at(SRC_OFF)[0] = 0xDEAD1234u;
+        nvn_queue_test_hold(1);
+        reset_cmd();
+        P(nvnCommandBufferBeginRecording)(&cmd);
+        P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
+        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+        P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, unbound_addr, 0);
+        P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+        P(nvnCommandBufferCopyBufferToBuffer)(&cmd, src_addr, base + OTHER_OFF, 64, 0);
+        NVNcommandHandle h0 = P(nvnCommandBufferEndRecording)(&cmd);
+        P(nvnQueueSubmitCommands)(&queue, 1, &h0);
+
+        CHECK(atomic_load_explicit(&nq_writes_n, memory_order_acquire) == 0, "no pending write ranges tracked when invalidate_wait is off");
+        uint64_t t0 = now_ns();
+        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+        P(nvnBufferInvalidateMappedRange)(&out_buf, 0, 1088);
+        P(nvnMemoryPoolInvalidateMappedRange)(&pool, OTHER_OFF, 64);
+        uint64_t dt_off = (now_ns() - t0) / 1000000ull;
+        CHECK(dt_off < 50 && u32_at(OUT_OFF)[0] == 0 && u32_at(UNBOUND_OFF)[0] == 0 && u32_at(OTHER_OFF)[0] == 0,
+              "invalidate returns immediately without waiting on held GPU writes when off");
+
+        nvn_queue_test_hold(0);
+        P(nvnQueueFinish)(&queue);
+        CHECK(u32_at(OUT_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "sized compute SSBO write completes on QueueFinish");
+        CHECK(u32_at(UNBOUND_OFF)[0] == (0x12345678u ^ 0x5A5A5A5Au), "unbounded compute SSBO write completes on QueueFinish");
+        CHECK(u32_at(OTHER_OFF)[0] == 0xDEAD1234u, "CopyBufferToBuffer completes on QueueFinish");
+        CHECK(!mtl_last_commit_error(), "no GPU error");
+        printf("checks: %d, failures: %d\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 
     // 1. Queued sized compute SSBO write observed via InvalidateMappedRange without nvnSyncWait.
     u32_at(RO_OFF)[0] = 0x12345678u;
@@ -220,6 +284,84 @@ int main(void) { @autoreleasepool {
     P(nvnEventSignal)(&event, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
     P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
     CHECK(u32_at(OUT_OFF)[0] == (0x33445566u ^ 0x5A5A5A5Au), "invalidate observes write after CPU signals event");
+
+    // 5. A write ahead of a wait in the same submission: the read waits for the command buffer that
+    //    writes its range, while the rest of the submission stays parked on an unsignaled CPU event.
+    //    The GPU is held by a shared-event gate, so the read must wait for that command buffer's fence:
+    //    with the submission's receipt (unpublished while parked) it gave up at once and read stale memory.
+    NVNevent later; P(nvnEventBuilderSetStorage)(&eb, &pool, EVENT_OFF + 64);
+    require(P(nvnEventInitialize)(&later, &eb), "second event initialized");
+    u32_at(EVENT_OFF + 64)[0] = 0;
+    u32_at(RO_OFF)[0] = 0x0BADF00Du;
+    u32_at(OUT_OFF)[0] = 0;
+    u32_at(OTHER_OFF)[0] = 0;
+    g_gate = [g_dev newSharedEvent];
+    require(g_gate != nil, "gate event created");
+    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    reset_cmd();
+    P(nvnCommandBufferBeginRecording)(&cmd);
+    P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
+    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
+    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
+    P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+    P(nvnCommandBufferWaitEvent)(&cmd, &later, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+    P(nvnCommandBufferClearBuffer)(&cmd, base + OTHER_OFF, 64, 0x10203040u);
+    h = P(nvnCommandBufferEndRecording)(&cmd);
+    P(nvnQueueSubmitCommands)(&queue, 1, &h);
+    require(pthread_create(&rel, NULL, release_gate_after_ms, (void *)(uintptr_t)100) == 0, "gate release thread spawned");
+    t0 = now_ns();
+    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+    uint64_t dt_head = (now_ns() - t0) / 1000000ull;
+    uint32_t head = u32_at(OUT_OFF)[0];   // read as the invalidate returns, before the gate thread is joined
+    pthread_join(rel, NULL);
+    CHECK(head == (0x0BADF00Du ^ 0x5A5A5A5Au), "a write ahead of a parked wait is observed after invalidate");
+    CHECK(dt_head >= 50 && dt_head < 2000, "the read waited for the held GPU, not for the parked rest of the submission");
+    CHECK(u32_at(OTHER_OFF)[0] == 0, "the rest of the submission is still parked");
+    P(nvnEventSignal)(&later, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OTHER_OFF, 64);
+    CHECK(u32_at(OTHER_OFF)[0] == 0x10203040u, "the rest of the submission runs once its event is signaled");
+
+    // 6. Overlapping write on BOTH sides of a parked CPU event wait, with swap-remove placing the
+    //    parked node's receipt ahead of the earlier node's receipt in nq_writes: aborting on the
+    //    parked receipt must still harvest the earlier node's published fence and wait for the GPU.
+    NVNevent later2; P(nvnEventBuilderSetStorage)(&eb, &pool, EVENT_OFF + 128);
+    require(P(nvnEventInitialize)(&later2, &eb), "third event initialized");
+    u32_at(EVENT_OFF + 128)[0] = 0;
+    // Leave one completed write in nq_writes[0] so pruning swaps the last entry (R2) ahead of R1.
+    P(nvnQueueFinish)(&queue);
+    reset_cmd();
+    P(nvnCommandBufferBeginRecording)(&cmd);
+    P(nvnCommandBufferClearBuffer)(&cmd, base + OTHER_OFF, 64, 0x22334455u);
+    h = P(nvnCommandBufferEndRecording)(&cmd);
+    P(nvnQueueSubmitCommands)(&queue, 1, &h);
+    P(nvnQueueFinish)(&queue);
+    u32_at(RO_OFF)[0] = 0x13572468u;
+    u32_at(OUT_OFF)[0] = 0;
+    g_gate = [g_dev newSharedEvent];
+    require(g_gate != nil, "second gate event created");
+    pthread_mutex_lock(&g_sub_mu); pthread_mutex_lock(&g_res_mu); [g_q4 waitForEvent:g_gate value:1]; pthread_mutex_unlock(&g_res_mu); pthread_mutex_unlock(&g_sub_mu);
+    nvn_queue_test_hold(1);
+    reset_cmd();
+    P(nvnCommandBufferBeginRecording)(&cmd);
+    P(nvnCommandBufferBindProgram)(&cmd, &prog_copy, NVN_SHADER_STAGE_COMPUTE_BIT);
+    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 0, ro_addr, 256);
+    P(nvnCommandBufferBindStorageBuffer)(&cmd, NVN_SHADER_STAGE_COMPUTE, 1, out_addr, 256);
+    P(nvnCommandBufferDispatchCompute)(&cmd, 1, 1, 1);
+    P(nvnCommandBufferWaitEvent)(&cmd, &later2, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+    P(nvnCommandBufferClearBuffer)(&cmd, out_addr, 64, 0x11223344u);
+    h = P(nvnCommandBufferEndRecording)(&cmd);
+    P(nvnQueueSubmitCommands)(&queue, 1, &h);
+    require(pthread_create(&rel, NULL, release_hold_then_gate, NULL) == 0, "hold-then-gate thread spawned");
+    t0 = now_ns();
+    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+    uint64_t dt_overlap = (now_ns() - t0) / 1000000ull;
+    uint32_t head2 = u32_at(OUT_OFF)[0];
+    pthread_join(rel, NULL);
+    CHECK(head2 == (0x13572468u ^ 0x5A5A5A5Au), "abort on parked overlapping write still waits for earlier node's fence");
+    CHECK(dt_overlap >= 50 && dt_overlap < 2000, "overlapping read waited for held GPU before aborting parked tail");
+    P(nvnEventSignal)(&later2, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+    P(nvnMemoryPoolInvalidateMappedRange)(&pool, OUT_OFF, 256);
+    CHECK(u32_at(OUT_OFF)[0] == 0x11223344u, "parked overlapping write runs once its event is signaled");
 
     P(nvnQueueFinish)(&queue);
     CHECK(!mtl_last_commit_error(), "no GPU error");

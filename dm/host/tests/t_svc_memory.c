@@ -1222,6 +1222,21 @@ int main(int argc, char **argv) {
         stack_placement();
         return 0;
     }
+#if !TARGET_OS_IPHONE && DM_GAME_MEM_39BIT
+    // A gap just large enough for the profile must still work when the Mac's 2 GB stack would not fit.
+    if (!getenv("DM_STACK_SIZE") && !getenv("DM_ALIAS_SIZE")) {
+        pid_t p = fork(); assert(p >= 0);
+        if (!p) {
+            mmap_size_limit = DM_GAME_MEM_RESERVE;
+            mem_init();
+            assert(info(I_StackSize) == DM_GAME_MEM_STACK && info(I_AliasSize) == DM_GAME_MEM_ALIAS);
+            layout_order();
+            _exit(0);
+        }
+        int st = 0;
+        assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+#endif
     // SVC 0x07 ExitProcess: the SDK's exit/_exit path ends with it, and it must end the process rather than return into nn::diag::Abort
     // (Portal 2's LAN crash: Plat_ExitProcess → _exit → svcExitProcess fell through to an empty diag abort). A child process checks the exit status.
     { pid_t p = fork(); assert(p >= 0);

@@ -63,6 +63,7 @@ No `pad_layout` key (the iPhone pad starts in the 3D layout).
 
 ## Found on this game
 
+- [Launch-format Smash ARC file system tables](../../../docs/reference/packing.md#launch-format-smash-arc-file-system-tables) on 1.0.0.
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
 
 General host changes first needed here; each applies to every game:
@@ -92,4 +93,4 @@ General host changes first needed here; each applies to every game:
 
 ## Open
 
-- The base game 1.0.0 (v0) packed alone (a derived profile) stops before the address region check: the NRO collection's `data.arc` reader (`dm/gfx/tools/smash_arc.py`) knows only 13.x's file system table, and 1.0.0's is not one zstd frame (`ZstdError: Unknown frame descriptor`); with the NROs skipped, the rewrite of its `main` (`fd471eb4…`) stops at a jump table it cannot resolve (`patch_nso.py`, `jump table f5c9cc`). Its engine region is not measured.
+- Base game 1.0.0 (`v0`, `main` `fd471eb4…`): now packs (`smash_arc.py` reads the launch archive table, `patch_nso.py` resolves `main`'s jump tables, and `patches.py` locates the `nu::` allocator structurally) and completed a full 2:30 Mac match in [PR #4141](https://github.com/seedds/nxnative/pull/4141) (84 NROs, 27,689/27,689 Mac shaders, no `[RED]` diagnostics). Open: the contributor's first Mac run exited cleanly with status 0 at fighter select for an unknown reason, and iOS has not been tested.

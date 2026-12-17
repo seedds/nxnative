@@ -13,7 +13,7 @@ Nintendo ended the online service on March 31, 2021. **35-Player Battle** and **
 
 - On the unmodified 1.0.2 build, choosing 1-1 in **Course Practice** loaded the course archive and returned to the menu. The practice manager entered state 1 at `main+0xf254`. Its `nn::nifm::IsNetworkAvailable` check returned false, and `main+0xf2f0` took the menu-return path. The [rewriter patch](patches.py) selects the existing local gameplay state 4 after the initializer has set up the course. The store still clears the step and the following instruction clears the timer.
 - On a fresh save, the picker showed only 1-1 as open. Its single call at `main+0x56b2c` reads the practice unlock bit at `main+0x9c2f0`. Original unlocks depended on reaching courses in 35-Player Battle. The patch returns true for that picker query and preserves the game's saved progress. The [bros35 practice implementation](https://github.com/gminustwo/bros35/blob/main/runtime/hle/practice.c) corroborates the practice states and course flags.
-- The rewriter requires both functions to match on unregistered builds. Both matched on a copy of 1.0.2 with a different build ID. The base release matched only the picker query, so it receives neither change.
+- The rewriter matches both functions atomically (`MATCH_CUTS`). Both matched on 1.0.2 (including with a forged build ID). The base release matched only the picker query, so it receives neither change.
 
 ## Mac development playtest
 

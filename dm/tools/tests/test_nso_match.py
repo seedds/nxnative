@@ -581,7 +581,7 @@ class Matching(unittest.TestCase):
                 'def renderer(ctx):\n'
                 '    if ctx.state:\n'
                 '        ctx.render_scale = 1\n'
-                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                '        ctx.capabilities.add("DYNAMIC_RESOLUTION")\n'
                 f'STUBS = {{{build_id!r}: renderer}}\n'
             )
             out = root / 'out'; out.mkdir()
@@ -591,7 +591,7 @@ class Matching(unittest.TestCase):
             fixups = (out / 'main.fixups.tsv').read_text()
             self.assertNotIn('FPS_STATE_OFF', fixups)
             self.assertNotIn('RENDER_SCALE', fixups)
-            self.assertNotIn('SCREEN_ASPECT', fixups)
+            self.assertNotIn('DYNAMIC_RESOLUTION', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
     def test_profile_match_stubs_runs_multiple_named_groups(self):

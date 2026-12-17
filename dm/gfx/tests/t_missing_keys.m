@@ -55,6 +55,13 @@ int main(void) { @autoreleasepool {
     // The red line of shader_load, once however many programs ask
     for (int i = 0; i < 3; i++) CHECK(!shader_load([pixel stringByAppendingString:@"_b"], 1, 0), "no library, no shader");
     CHECK(count_of(pixel) == 1, "a shader the library lacks is kept, once");
+    // A slow append by prefetch must leave replay free to report a key already in the table.
+    pthread_mutex_lock(&g_missing_want.append_mu);
+    dispatch_group_t replay = dispatch_group_create();
+    dispatch_group_async(replay, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ shader_missing_note(pixel.UTF8String); });
+    CHECK(!dispatch_group_wait(replay, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), "a duplicate never waits for the writer");
+    pthread_mutex_unlock(&g_missing_want.append_mu);
+    dispatch_group_wait(replay, DISPATCH_TIME_FOREVER);
     // Other libraries of a shader, and a library with no key: the log's pattern takes neither, and a build could not build them from the shader map
     CHECK(!shader_load([route stringByAppendingString:@"_bgv"], 0, 0) && !shader_load([route stringByAppendingString:@"_bg1"], 2, 0) && !shader_load(@"rt_library_b", NVN_RT_RESOURCE_STAGE, 0), "no such libraries");
     CHECK(count_of(route) == 0 && lines().count == 1, "a geometry route's library is not a key of the map");
@@ -67,7 +74,7 @@ int main(void) { @autoreleasepool {
     CHECK(count_of(geometry) == 1, "a stage only prog_get reports missing is kept");
 
     // The next start: what the file holds is not added again, a new key is
-    want_list next = {"DM_NVN_MISSING_KEYS", PTHREAD_MUTEX_INITIALIZER};
+    want_list next = WANT_LIST("DM_NVN_MISSING_KEYS");
     NSUInteger before = lines().count;
     want_note(&next, pixel.UTF8String);
     CHECK(lines().count == before, "a key of an earlier run is not written again");
@@ -76,13 +83,13 @@ int main(void) { @autoreleasepool {
 
     // A last line a stopped host left half written costs neither it nor the next key their lines
     [@"aaaaaaaaaaaaaaa4\n1234" writeToFile:g_list atomically:NO encoding:NSUTF8StringEncoding error:nil];
-    want_list torn = {"DM_NVN_MISSING_KEYS", PTHREAD_MUTEX_INITIALIZER};
+    want_list torn = WANT_LIST("DM_NVN_MISSING_KEYS");
     want_note(&torn, "aaaaaaaaaaaaaaa5"); want_note(&torn, "aaaaaaaaaaaaaaa4"); want_note(&torn, "aaaaaaaaaaaaaaa6");
     CHECK([lines() isEqualToArray:(@[@"aaaaaaaaaaaaaaa4", @"1234", @"aaaaaaaaaaaaaaa5", @"aaaaaaaaaaaaaaa6"])], "a half-written line stays apart from the next key");
 
     // Many keys from several threads (past the table's first sizes): each exactly once
     [NSFileManager.defaultManager removeItemAtPath:g_list error:nil];
-    want_list many = {"DM_NVN_MISSING_KEYS", PTHREAD_MUTEX_INITIALIZER}; enum { THREADS = 4, EACH = 5000 };
+    want_list many = WANT_LIST("DM_NVN_MISSING_KEYS"); enum { THREADS = 4, EACH = 5000 };
     pthread_t th[THREADS]; fill_t f[THREADS];
     for (int i = 0; i < THREADS; i++) { f[i] = (fill_t){&many, 0, EACH * (i + 1)}; pthread_create(&th[i], NULL, fill, &f[i]); }   // overlapping ranges
     for (int i = 0; i < THREADS; i++) pthread_join(th[i], NULL);

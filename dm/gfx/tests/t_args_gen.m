@@ -37,8 +37,11 @@ static void composite_slots(void) {
     for (int k = 0; k < N - 1; k++) { const prog_t *c = bind_stages(&pv[k], 1); if (!k) first = c; S.prog = c; }   // the ring full, the first combination next to be replaced
     S.prog = bind_stages(&pv[0], 1);
     CHECK(S.prog == first, "binding the first combination again finds its slot");
+    uint64_t sg_before = atomic_load(&g_ser_gen), pg_before = atomic_load(&g_prog_ser_gen);
     const prog_t *np = bind_stages(&pv[N - 1], 1);
     CHECK(np != S.prog, "a new combination never takes the bound combination's slot");
+    CHECK(atomic_load(&g_ser_gen) == sg_before && atomic_load(&g_prog_ser_gen) > pg_before,
+          "bind_stages ring churn advances g_prog_ser_gen without bumping texture g_ser_gen");
     CHECK(np && prog_get(np)->sh[0] == keep[N - 1] && prog_get(np)->sh[1] == fs, "the new combination holds its own stages");
     CHECK(prog_get(S.prog)->sh[0] == keep[0], "the bound combination is left as it was");
     memset(S.bst, 0, sizeof S.bst); S.prog = NULL;
@@ -234,6 +237,17 @@ int main(void) { @autoreleasepool {
         state_op(OP_BIND_PROGRAM, &bp1);
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp reused after program switch");
         CHECK(enc_n() == ep0 + 2 && reuse_n() == rp0 + 1, "OP_BIND_PROGRAM switch with unchanged bindings reuses block");
+        {   // Creating a new combined program in bind_stages must not invalidate cached argument blocks via g_ser_gen
+            prog_t pf_mix = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 940004};
+            NvProg *npf = [NvProg new]; npf->sh[1] = vp2; prog_serial_put(pf_mix.serial, npf);
+            p_bind_program bpf = {&pf_mix, 0x2};
+            uint64_t sg_m = atomic_load(&g_ser_gen), e_m = enc_n(), r_m = reuse_n();
+            state_op(OP_BIND_PROGRAM, &bpf);
+            CHECK(atomic_load(&g_ser_gen) == sg_m, "per-stage combined program creation leaves g_ser_gen unchanged");
+            CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp reused after combined program creation");
+            CHECK(enc_n() == e_m && reuse_n() == r_m + 1, "combined program creation does not flush cached argument blocks");
+            prog_serial_del(pf_mix.serial);
+        }
         bind_ubo(u2);
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp patched after UBO change");
         CHECK(enc_n() == ep0 + 2 && patch_n() == pp0 + 1, "bindless pool shader uses patch path when only UBO changes");

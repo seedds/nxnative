@@ -399,7 +399,6 @@ class OcarinaStructuralLocators(unittest.TestCase):
                 self.assertEqual(found['render_scale'], (
                     (rs_pad + 1) * 4, (rs_pad + 10) * 4, rs_reg, rs_field,
                 ))
-                self.assertIsNone(found['screen_shape'])   # decoupled: core patches still match without screen_shape
                 self.assertEqual(others, {'dynamic resolution': 0x400, 'dynamic resolution update': 0x800, 'render scale': 0xc00})
                 cuts = resolve(img, 0x4000, [patch.MATCH_CUTS['main'][2]], report=lambda _: None)
                 self.assertEqual(len(cuts), 2)

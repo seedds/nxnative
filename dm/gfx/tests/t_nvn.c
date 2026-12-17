@@ -399,6 +399,35 @@ int main(void) {
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
+    // Fixed-refresh extended intervals retain a single 120 Hz tick independently of VRR.
+    { win_t w={.interval=4};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      unsetenv("DM_VRR");unsetenv("DM_PRESENT_LINK");g_test_screen_hz=120;g_test_screen_vrr=0;
+      nvn_ext_swap_ticks_set(1);
+      EXPECT("fixed 120: period",8333333,present_period(&w));
+      EXPECT("fixed 120: display link",120,nvn_game_fps());
+      EXPECT("fixed 120: acquire",120,link_target_hz());
+      EXPECT("fixed 120: VI vsync",120,nvn_vsync_hz());
+      EXPECT("fixed 120: NVN readback unchanged",4,window_interval(&w));
+      g_ext_ms_ring[3]=g_ext_ms_ring[4]=1000.0/120;
+      EXPECT("fixed 120: expected interval in us",8333,(int)(pres_expect_ms(4)*1000));
+      g_ext_ms_ring[3]=g_ext_ms_ring[4]=0;
+      g_test_screen_hz=60;
+      EXPECT("moved to 60 Hz screen",16666666,present_period(&w));
+      EXPECT("60 Hz screen: VI vsync",60,nvn_vsync_hz());
+      g_test_screen_hz=120;setenv("DM_PRESENT_LINK","1",1);
+      EXPECT("pinned 60 Hz link",60,nvn_game_fps());
+      unsetenv("DM_PRESENT_LINK");
+      EXPECT("120 Hz available again",120,nvn_game_fps());
+      g_present_cap=30;
+      EXPECT("host cap wins",33333333,present_period(&w));
+      g_present_cap=-1;nvn_ext_swap_ticks_set(2);
+      EXPECT("two ticks stay at 60",16666666,present_period(&w));
+      nvn_ext_swap_ticks_set(4);
+      EXPECT("four ticks stay at 30",33333333,present_period(&w));
+      nvn_ext_swap_ticks_set(0);
+      EXPECT("clear restores NVN interval",66666666,present_period(&w));
+      unsetenv("DM_FPS_TARGET");g_test_screen_hz=0;g_present_cap=-1;nvn_present_config(0,0);
+    }
     // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
     // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
     // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.
@@ -438,9 +467,9 @@ int main(void) {
       w.interval=2;
       nvn_vrr_set(40);
       EXPECT("VRR 40: period ns",25000000,present_period(&w));
-      g_hold_ring[3]=1;g_hold_ring[4]=1;g_vrr_ms_ring[3]=25.0;g_vrr_ms_ring[4]=25.0;
+      g_hold_ring[3]=1;g_hold_ring[4]=1;g_ext_ms_ring[3]=25.0;g_ext_ms_ring[4]=25.0;
       EXPECT("VRR 40: pres_expect_ms is 25 ms",25,(int)(pres_expect_ms(4)+0.5));
-      g_vrr_ms_ring[3]=0;g_vrr_ms_ring[4]=0;
+      g_ext_ms_ring[3]=0;g_ext_ms_ring[4]=0;
       nvn_vrr_set(60);
       EXPECT("VRR 60: period ns",16666666,present_period(&w));
       nvn_vrr_set(500);
@@ -460,9 +489,7 @@ int main(void) {
       dm_fps_state=NULL;setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
       EXPECT("engine 30 cap: no VRR",0,nvn_vrr_available());
       EXPECT("engine 30 cap: 30 fps period, not VRR rate",33333333,present_period(&w));
-      setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;atomic_store(&g_variable_due,1);
-      EXPECT("elapsed-time pacing: no VRR",0,nvn_vrr_available());
-      atomic_store(&g_variable_due,0);nvn_vrr_set(0);
+      nvn_vrr_set(0);
       unsetenv("DM_VRR");unsetenv("DM_FPS_TARGET");unsetenv("DM_PRESENT_LINK");
       g_test_screen_hz=0;g_test_screen_vrr=0;g_present_cap=-1;nvn_present_config(0,0);
     }
@@ -550,46 +577,6 @@ int main(void) {
       EXPECT("fstep settle: event after acquire lands on frame 6", 3, g_fs.stalls);
       dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       atomic_store(&g_test_focus_in, 0); g_fs_start = g_fs_wait = 0;
-    }
-    {
-        _Alignas(8) uint8_t state[FSTEP_LATCHED_OFF + sizeof(float)] = {0};
-        win_t w = {.interval = 2};
-        uint64_t start = now_ns();
-        nvn_fstep_target_put(state, 60);
-        dm_fps_state = state; dm_fps_variable = 1;
-        g_fs_start = start;
-        fstep_tick(&w, 60);
-        EXPECT("variable: first ratio is one nominal frame", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
-        unsigned ticks = 0;
-        for (int i = 1; i <= 40; ++i) {
-            g_fs_start = start + i * 18700000ull;
-            fstep_tick(&w, 60);
-            uint64_t pair = __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE);
-            ticks += (unsigned)(pair >> 32);
-        }
-        EXPECT("variable: packed steps conserve 44.88 vsyncs over 40 frames", 45, ticks);
-        EXPECT("variable: 18.7 ms frames retain their fractional step", 561, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
-        EXPECT("variable: no integer 30 fps hold", 16666666, present_period(&w));
-        uint64_t due = atomic_load(&g_variable_due);
-        EXPECT("variable: deadline uses the frame start", start + 40 * 18700000ull + 16666666ull, due);
-        EXPECT("variable: early acquire poll is not ready", 0, acq_pace_ready(&w, 0));
-        int waited = 0;
-        EXPECT("variable: timeout retains outstanding acquire", 0, acq_pace_do(&w, 0, 0, now_ns(), &waited));
-        EXPECT("variable: polling does not advance the deadline", due, atomic_load(&g_variable_due));
-        g_fs_start = due + 2000000; g_fs_timer_slip = 2000000; fstep_tick(&w, 60);
-        EXPECT("variable: a 2 ms timer overshoot does not shift the following deadline", due + 16666666, atomic_load(&g_variable_due));
-        g_fs_start = due + 36000000; g_fs_timer_slip = 19000000; fstep_tick(&w, 60);
-        EXPECT("variable: missing a period starts a fresh timer", due + 36000000 + 16666666, atomic_load(&g_variable_due));
-        state[0x24] = 2; fstep_tick(&w, 60);
-        EXPECT("variable: game override takes the integer path", 0, atomic_load(&g_variable_due));
-        EXPECT("variable: fixed step clears both published clocks", 0, __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE));
-        state[0x24] = 0; state[4] = 1; fstep_tick(&w, 60);
-        EXPECT("variable: a 60-picture movie keeps its own clock", 0, atomic_load(&g_variable_due));
-        state[4] = 0; fstep_tick(&w, 60);
-        EXPECT("variable: normal play resumes without catch-up", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
-        fstep_tick(&w, 30);
-        EXPECT("variable: a thermal or movie cap keeps integer pacing", 0, atomic_load(&g_variable_due));
-        dm_fps_state = NULL; dm_fps_variable = 0; atomic_store(&g_fs_k, 0);
     }
     crash_install();   // the same SIGSEGV / SIGBUS handling as production (the page-fault hook is dispatched from within it)
     // 1. Bootstrap address lookup: bootstrap gets GetProcAddress, then uses it to get all the names
@@ -885,6 +872,17 @@ int main(void) {
     P(nvnQueueBuilderSetDevice)(&qb, &dev); P(nvnQueueBuilderSetDefaults)(&qb);
     size_t qsz = P(nvnQueueBuilderGetQueueMemorySize)(&qb);
     EXPECT("queue memory = 64K+256K+16K rounded to 4K", 65536 + 262144 + 16384, qsz);
+    NVNboolean (*get_flush)(const NVNqueueBuilder *, int *) = (void *)proc("nvnQueueBuilderGetCommandFlushThreshold");
+    int threshold = -1;
+    EXPECT("flush threshold initially unset", 0, get_flush(&qb, &threshold));
+    EXPECT("unset threshold writes zero", 0, threshold);
+    P(nvnQueueBuilderSetCommandFlushThreshold)(&qb, 32768);
+    EXPECT("explicit flush threshold", 1, get_flush(&qb, &threshold));
+    EXPECT("flush threshold value", 32768, threshold);
+    EXPECT("threshold does not allocate memory", qsz, P(nvnQueueBuilderGetQueueMemorySize)(&qb));
+    P(nvnQueueBuilderSetDefaults)(&qb);
+    EXPECT("defaults clear threshold flag", 0, get_flush(&qb, &threshold));
+    EXPECT("defaults clear threshold value", 0, threshold);
     uint32_t (*get_mem_size)(const NVNqueueBuilder *) = (void *)proc("nvnQueueBuilderGetMemorySize");
     EXPECT("no queue memory supplied", 0, get_mem_size(&qb));
     P(nvnQueueBuilderSetQueueMemory)(&qb, qmem, sizeof qmem);

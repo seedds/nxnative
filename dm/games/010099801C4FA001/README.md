@@ -21,7 +21,7 @@ Tested on the Mac (30.0 fps): handoff from Program 0 and standalone boot through
 ## Frame rate
 
 - NVN already receives present interval 1. The game's `VBlankWait` thread counts the SDK display events, and its main loop waits for the selected count before rendering. On 1.3.0 the selector at `main+0x253398` chooses mode 1 (two VBlanks) for ordinary frames. The timing code uses the same mode to choose the simulation step in 60 Hz ticks.
-- The cut selects native mode 0 (one VBlank and one simulation tick) on that ordinary path. The game still selects its own rates for menus and explicitly paced scenes. Both regional profiles use the same complete-function match. The site moved to `main+0x24ee58` in the base build. The rewriter checked both builds and a copy of 1.3.0 with a synthetic build ID.
+- The cut selects native mode 0 (one VBlank and one simulation tick) on that ordinary path. The game still selects its own rates for menus and explicitly paced scenes. Both regional profiles use the same structural match (anchored on the VBlank mode setter and its caller's `csinc` timing selector). The site moved to `main+0x24ee58` in the base build. The rewriter checked both builds and a copy of 1.3.0 with a synthetic build ID.
 - On an M6 Mac mini at 1280×720, standing in the opening beach tutorial went from 30.0 to 60.0 fps. The accumulated simulation clock advanced by 716 ticks in 11.94 s at stock timing and 722 ticks in 12.02 s at 60 fps. The title and opening text sequence still ran at 30 fps.
 
 ## Render-thread synchronization

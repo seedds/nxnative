@@ -1,6 +1,6 @@
 """CI builds with the recommended (tested) toolchain: the Xcode that .github/workflows/tests.yml names in DEVELOPER_DIR is the recommended Xcode README tells
 players to install and the NSP script names beside dmsh_chain.lock, and every macOS job runs on the GitHub image of that Xcode (xcode-<major>). The build check
-compares the image's Metal compiler strictly with the lock itself (own_compilers.py --check-metal --strict); this test keeps the recommended and minimum names in
+compares the image's Metal compiler against the minimum and recommended lock (own_compilers.py --check-metal); this test keeps the recommended and minimum names in
 step across tests.yml, README.md, own_compilers.py and scripts/build_ipa_from_nsp.py, so raising the toolchain is one change in all of them. No Xcode or network needed."""
 from pathlib import Path
 import re
@@ -27,8 +27,9 @@ class Toolchain(unittest.TestCase):
         image = f'xcode-{self.xcode.split(".")[0]}'
         self.assertEqual(sorted({r for r in runners if r.startswith(('macos-', 'xcode-'))}), [image], f'tests.yml: every macOS job runs on {image} (Xcode {self.xcode})')
 
-    def test_ci_checks_metal_strictly(self):
-        self.assertIn('own_compilers.py --check-metal --strict', self.workflow, 'tests.yml: CI must check the Metal compiler strictly against dmsh_chain.lock')
+    def test_ci_checks_metal_minimum_and_recommended(self):
+        self.assertIn('own_compilers.py --check-metal', self.workflow, 'tests.yml: CI must check the Metal compiler against the minimum and recommended lock')
+        self.assertNotIn('own_compilers.py --check-metal --strict', self.workflow, 'tests.yml: CI uses the same minimum + recommended check as player builds')
 
     def test_readme_names_the_same_xcode(self):
         readme = (REPO / 'README.md').read_text()

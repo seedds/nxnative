@@ -926,18 +926,16 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
-            // VLD4/VST4 (type=0: inc=1; type=1: inc=2)
-            if ((type == 0 || type == 1) && size <= 2) {
-                int inc = (type == 1) ? 2 : 1;
+            // VLD3/VST3 (type 4/5) and VLD4/VST4 (type 0/1).
+            if ((type & ~5u) == 0 && size <= 2) {
+                int inc = 1 + (type & 1), count = type & 4 ? 3 : 4;
+                uint32_t op = count == 3 ? 0x0C004000u : 0x0C000000u;
+                if (vd + (count - 1) * inc >= 32) return 0;
                 emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
-                if (L) {
-                    emit(e, 0x0C400000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // LD4 {v16..v19}
-                    for (int k = 0; k < 4; k++) emit_store_d(e, (vd + k * inc) & 31, 16 + k);
-                } else {
-                    for (int k = 0; k < 4; k++) emit_load_d(e, 16 + k, (vd + k * inc) & 31);
-                    emit(e, 0x0C000000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // ST4 {v16..v19}
-                }
-                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 32, 0));
+                if (!L) for (int k = 0; k < count; k++) emit_load_d(e, 16 + k, vd + k * inc);
+                emit(e, op | ((uint32_t)L << 22) | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u);
+                if (L) for (int k = 0; k < count; k++) emit_store_d(e, vd + k * inc, 16 + k);
+                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 8 * count, 0));
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
@@ -1022,7 +1020,7 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
         } while (0)
 
         // Modified immediate VMOV/VMVN/VORR/VBIC: bit23=1, bit4=1, (w>>19)&7 == 0 (i.e. bits 21:19 == 0)
-        if (bit23 == 1 && bit4 == 1 && ((w >> 19) & 7u) == 0) {
+        if (bit23 == 1 && bit4 == 1 && !N && ((w >> 19) & 7u) == 0) {
             uint32_t cmode = (w >> 8) & 0xFu;
             uint32_t op = (w >> 5) & 1u;
             uint32_t imm8 = ((uint32_t)U << 7) | (((w >> 16) & 7u) << 4) | (w & 0xFu);
@@ -1230,10 +1228,11 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 emit(e, (U ? 0x2F00FC00u : 0x0F00FC00u) | qbit | (imm6 << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
-            // VSHR (op_s == 0): U=0 signed (SSHR), U=1 unsigned (USHR)
-            if (op_s == 0 && immh != 0) {
+            // VSHR / VSRA: A64 SSHR/USHR and SSRA/USRA use the same shift encoding.
+            if (op_s <= 1 && immh != 0) {
                 int b, d = Q ? qd : 18; NEON_PREP_M(b);
-                emit(e, (U ? 0x2F000400u : 0x0F000400u) | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
+                if (op_s && !Q) emit_load_d(e, d, vd);
+                emit(e, (U ? 0x2F000400u : 0x0F000400u) | (op_s << 12) | sqbit | (immh << 19) | (immb << 16) | ((uint32_t)b << 5) | (uint32_t)d);
                 NEON_FINISH(d); return 1;
             }
             // VSHL imm (op_s == 5, U == 0)
@@ -1648,6 +1647,14 @@ static void translate_insn(emit_t *e, uint32_t w) {
         if ((mop1 == 0x11u || mop1 == 0x13u) && mop2 == 0 && rd == 15) {
             int dst = rn, a = rm, b = (int)((w >> 8) & 0xF);
             emit(e, (mop1 == 0x11u) ? a64_sdiv_w(dst, a, b) : a64_udiv_w(dst, a, b));
+            ok = 1;
+        }
+        // UHADD8 averages four unsigned bytes independently, rounding down.
+        else if (mop1 == 7 && (w & 0xff0) == 0xf90 && rn != 15 && rm != 15 && rd != 15) {
+            emit(e, a64_fmov_sw(16, rn));
+            emit(e, a64_fmov_sw(17, rm));
+            emit(e, 0x2E310610u); // UHADD v16.8b, v16.8b, v17.8b
+            emit(e, a64_fmov_ws(rd, 16));
             ok = 1;
         }
         // UBFX / SBFX: (mop1 & 0x1A) == 0x1A (bit 0 is widthm1[4]!), (mop2 & 3) == 2

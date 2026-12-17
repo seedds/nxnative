@@ -1341,6 +1341,13 @@ Games read this count as a position in their own command memory and size their h
 - **Found on:** [FINAL FANTASY X/X-2 HD Remaster](../../dm/games/0100BC300CB48000/README.md), launcher and both games.
 - **Check:** `t_nvn` invokes both setters through the real entry-point lookup and checks initialized sampler state.
 
+### Separate handle returns on ARM32
+
+- **Symptom:** Black movies and menus with `[RED] texture ID 3 not registered` and changing unregistered sampler IDs. The movie decoder supplies frames but the first draw reads a dummy texture.
+- **Cause:** NVN separate texture and sampler handles are eight-byte structs. The ARM32 bridge returned them in registers, leaving the caller's result buffer unchanged and reading the device argument as the ID.
+- **Fix:** Generate the existing AAPCS32 indirect return signature for both structs. Arguments still pass by value. Combined handles remain scalar. The same movie draw at frame 100 then bound the registered 1920×1080 texture at ID 65568.
+- **Found on:** [No More Heroes 2](../../dm/games/010071400F204000/README.md#found-on-this-game).
+
 ### Bound handles are the driver's 32-bit words
 
 - **Symptom:** `[RED] sampler ID 4096 not registered` (or another ID past the sampler pool), once, from the first frames on.

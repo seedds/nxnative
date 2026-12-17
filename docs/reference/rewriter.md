@@ -4,6 +4,13 @@ The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/s
 
 ## ARM32 translation
 
+### ARM32 shift accumulation and interleaved triples
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf2f1e17c` in a mixing loop, then `0xe6750f90` or `0xf442058d` during startup.
+- **Cause:** The translator lacked VSRA, UHADD8 and three-register interleaved stores. It also treated shifts with bit 7 set and bits 21–19 clear as modified immediates.
+- **Fix:** Emit SSRA or USRA with the old destination as the accumulator, including the 64-bit lane form. Use UHADD for independent byte averages. Lower VLD3 and VST3 through consecutive scratch vectors so a two-register stride in the guest still interleaves correctly and writeback advances by 24 bytes.
+- **Found on:** [No More Heroes 2](../../dm/games/010071400F204000/README.md#found-on-this-game).
+
 ### ARM and Thumb interworking
 
 - **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.

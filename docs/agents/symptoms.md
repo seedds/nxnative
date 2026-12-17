@@ -163,6 +163,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Rewriter
 
+- `arm32: unimplemented ARM32 instruction 0xf2f1e17c` in a mixing loop, then `0xe6750f90` or `0xf442058d` during startup. → [ARM32 shift accumulation and interleaved triples](../reference/rewriter.md#arm32-shift-accumulation-and-interleaved-triples)
 - `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game. → [ARM and Thumb interworking](../reference/rewriter.md#arm-and-thumb-interworking)
 - `arm32: unimplemented ARM32 instruction 0xf26228b6` at startup or `0xf3602fa1` after the opening movie. → [ARM32 vector bit tests](../reference/rewriter.md#arm32-vector-bit-tests)
 - `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load. → [Vector audio operations](../reference/rewriter.md#vector-audio-operations)
@@ -1224,6 +1225,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - uploaded compressed or uncompressed textures render distorted, striped or blocky, and Metal readback matches the source bytes shifted backwards by 1–2 bytes; `MTL_DEBUG_LAYER=1` aborts with `sourceOffset (...) must be a multiple of ... bytes` or rejects misaligned row/image strides. → [Unaligned buffer-to-texture and texture-to-buffer copies](../reference/nvn-objects.md#unaligned-buffer-to-texture-and-texture-to-buffer-copies)
 - `[RED] NVN unimplemented function called: nvnSamplerBuilderGetLodBias`, `nvnSamplerBuilderGetCompare`, `nvnSamplerBuilderGetBorderColor`, `nvnSamplerBuilderGetMaxAnisotropy` or `nvnSamplerBuilderGetReductionFilter` during renderer setup. → [Sampler builder queries leave renderer state unread](../reference/nvn-objects.md#sampler-builder-queries-leave-renderer-state-unread)
 - `[RED] NVN unimplemented function called: nvnSamplerBuilderSetBorderColorui` during renderer initialization. → [Integer sampler border colours](../reference/nvn-objects.md#integer-sampler-border-colours)
+- Black movies and menus with `[RED] texture ID 3 not registered` and changing unregistered sampler IDs. The movie decoder supplies frames but the first draw reads a dummy texture. → [Separate handle returns on ARM32](../reference/nvn-objects.md#separate-handle-returns-on-arm32)
 - `[RED] sampler ID 4096 not registered` (or another ID past the sampler pool), once, from the first frames on. → [Bound handles are the driver's 32-bit words](../reference/nvn-objects.md#bound-handles-are-the-drivers-32-bit-words)
 - device / subsystem setup returns quietly and the next stage never starts. → [Version and capability checks that fail quietly](../reference/nvn-objects.md#version-and-capability-checks-that-fail-quietly)
 - a null-pointer crash early in `nnMain`, right after NVN setup should have happened (Super Mario 3D World + Bowser's Fury, `main+0x759e08`: the device singleton `main+0x1a28ea0` is still null). → [The device's API version](../reference/nvn-objects.md#the-devices-api-version)
@@ -1804,6 +1806,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - `[RED] the shader split found no shaders in main or the RomFS` even though a CPK archive and loose RomFS files contain shader stages. → [Level-5 HBH1 shader files](../reference/shaders.md#level-5-hbh1-shader-files)
 - `[RED] shader ... is not in the shader map` on every game shader during boot, and the shader split misses all `.vsb`/`.fsb`/`.gsb`/`.esb`/`.csb` stages inside Level-5 CRI CPK archives. → [Level-5 NNDXDHSC shader files](../reference/shaders.md#level-5-nndxdhsc-shader-files)
 - Loose shaders compile but the host reports missing shaders in the opening frames. → [VFS3 archives with PACK assets](../reference/shaders.md#vfs3-archives-with-pack-assets)
+- `invalid VFS alignment 32` or `VFS2 file name count` mismatches during shader splitting. → [VFS3 archives with 64-bit file offsets](../reference/shaders.md#vfs3-archives-with-64-bit-file-offsets)
 - `[RED] the shader split found no shaders in main or the RomFS` when the RomFS has Level-5's `VFS3` revision 1 archives. → [Level-5 VFS3 shader archives](../reference/shaders.md#level-5-vfs3-shader-archives)
 - the shader split finds no stages or misses embedded shaders and effect pairs in a game with PARC archives. → [SLLZ-compressed shaders in PARC archives and the executable](../reference/shaders.md#sllz-compressed-shaders-in-parc-archives-and-the-executable)
 - the shader split finds only the executable's shaders and the boot captures. The game reports `[RED] shader … is not in the shader map`, and the RomFS contains `IGA\x1a` archives. → [LZMA-compressed shaders in Alchemy IGA archives](../reference/shaders.md#lzma-compressed-shaders-in-alchemy-iga-archives)

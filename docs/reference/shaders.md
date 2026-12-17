@@ -822,6 +822,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** Read the aligned payload and named .pac entries, decode mode 3 with libzstd’s legacy decoder and verify the declared size. Scan the entire pack for validated GLSLC outputs.
 - **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
 
+### VFS3 archives with 64-bit file offsets
+
+- **Symptom:** `invalid VFS alignment 32` or `VFS2 file name count` mismatches during shader splitting.
+- **Cause:** Archives with the same 20-byte directory records can have 40-byte file records. Reading them as 24-byte records puts the name table pointer inside the index.
+- **Fix:** Check the 64-bit pointer after the wide index against the name table's file count. Align the payload after that pointer, validate file ranges and decode only shader stages and caches. Mode 3 stores a standard zstd frame with its decoded length in the index. Mode 0 stores raw bytes.
+- **Found on:** [No More Heroes 2](../../dm/games/010071400F204000/README.md#found-on-this-game).
+
 ### Level-5 VFS3 shader archives
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` when the RomFS has Level-5's `VFS3` revision 1 archives.

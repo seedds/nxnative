@@ -34,6 +34,12 @@ sys_resource	0x8000000
 # The game calls nvnDeviceSetDepthMode with near = 0 at boot.
 depth_mode	zero
 
+# ---- Frame rate ----
+# Picture Quality mode caps t.MaxFPS at 30 while leaving rhi.SyncInterval and the NVN
+# present interval at 1. The shared Unreal engine matchers (ue_cvar.py, ue_fixed_rate.py)
+# locate t.MaxFPS, rhi.SyncInterval, and UEngine::FixedFrameRate structurally across builds.
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Lies of P: Complete Edition shaders

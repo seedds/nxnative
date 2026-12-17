@@ -669,6 +669,165 @@ class Registry(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_unreal_movie_end_marker_locator(self):
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rules = [r for r in m.MATCH_STUBS['main']
+                 if r['name'] == 'Unreal movie end marker timing']
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate_stub(rule)
+        locate = rule['locate']
+
+        fn_addr = 0x1000
+        alloc_addr = 0x800
+        sym_va = 0x6100
+        global_va = 0x7380
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def b_cond(cond, pc, tgt):
+            return 0x54000000 | ((((tgt - pc) // 4) & 0x7ffff) << 5) | cond
+
+        def build(
+            *,
+            include_sym=True,
+            flip_branch=False,
+            idx_sp=0x1c,
+            ts_sp=0x10,
+            flags_sp=0x0c,
+            rem_sp=0x18,
+            scratch=9,
+            global_off=0x380,
+            check_eos_in_video=False,
+            drop_global_load=False,
+            drop_sub=False,
+            drop_dmb=False,
+            drop_eos_cmp=False,
+            drop_loop=False,
+            live_scratch=False,
+        ):
+            g_va = (global_va & ~0xfff) + global_off
+            w = [
+                nso_asm.ADRP(23, fn_addr, g_va),
+            ]
+            loop_off = len(w)
+            w.extend([
+                0xf9400288,  # ldr x8, [x20]
+                0xf9403108,  # ldr x8, [x8, #0x60]
+                0x910003e1 | (idx_sp << 10),
+                0x910003e2 | (ts_sp << 10),
+                0x910003e3 | (flags_sp << 10),
+                0x910003e4 | (rem_sp << 10),
+                0xaa1403e0,  # mov x0, x20
+                0xd63f0100,  # blr x8
+            ])
+            cbnz_i = len(w)
+            w.append(0)  # placeholder cbnz w0, exit
+            w.extend([
+                0xf94026a8,  # ldr x8, [x21, #0x48]
+                0xeb14011f,  # cmp x8, x20
+            ])
+            br_i = len(w)
+            w.append(0)  # placeholder b.eq / b.ne
+
+            site_word = 0x3954daa0 | scratch  # ldrb w<scratch>, [x21, #0x536]
+            raw_ldr = 0xf94003f8 | ((ts_sp // 8) << 10)  # ldr x24, [sp, #ts_sp]
+
+            if not flip_branch:
+                raw_k = len(w)
+                w.extend([raw_ldr, 0])  # b enqueue placeholder
+                video_k = len(w)
+                raw_b_i = raw_k + 1
+            else:
+                video_k = len(w)
+                raw_k = raw_b_i = 0
+
+            w.append(site_word)
+            if check_eos_in_video:
+                w.append(0xb94003e8 | ((flags_sp // 4) << 10))
+            w.append(0xf94003e8 | ((ts_sp // 8) << 10))  # ldr x8, [sp, #ts_sp]
+            if not drop_sub:
+                w.append(0xcb090109)  # sub x9, x8, x9
+            w.append(0xf90002e9 | ((global_off // 8) << 10))  # str x9, [x23, #global_off]
+            if not drop_global_load:
+                w.append(0xf94002e9 | ((global_off // 8) << 10))  # ldr x9, [x23, #global_off]
+            w.extend([0xd503201f] * 12)
+
+            if flip_branch:
+                v_skip_b = len(w)
+                w.append(0)  # b enqueue
+                raw_k = len(w)
+                w.extend([raw_ldr, 0])
+                raw_b_i = raw_k + 1
+            else:
+                v_skip_b = -1
+
+            enq_k = len(w)
+            if live_scratch:
+                w.append(0x0b000000 | (scratch << 16) | 8)  # add w8, w0, w<scratch>
+            w.append(b_imm26(0x94000000, fn_addr + len(w) * 4, alloc_addr))
+            if not drop_dmb:
+                w.append(0xd5033bbf)  # dmb ish
+            w.append(0xb94003e8 | ((flags_sp // 4) << 10))  # ldr w8, [sp, #flags_sp]
+            w.append(0x7100111f if not drop_eos_cmp else 0x7100211f)  # cmp w8, #4
+            w.append(0xb94003e8 | ((rem_sp // 4) << 10))  # ldr w8, [sp, #rem_sp]
+            w.append(0x7100011f)  # cmp w8, #0
+            if not drop_loop:
+                w.append(b_cond(0xc, fn_addr + len(w) * 4, fn_addr + loop_off * 4))  # b.gt loop_top
+            exit_k = len(w)
+            w.extend([0xd503201f] * 4)
+            w.append(0xd65f03c0)
+
+            w[cbnz_i] = 0x35000000 | (((exit_k - cbnz_i) & 0x7ffff) << 5)
+            if not flip_branch:
+                w[br_i] = b_cond(0, fn_addr + br_i * 4, fn_addr + video_k * 4)
+            else:
+                w[br_i] = b_cond(1, fn_addr + br_i * 4, fn_addr + raw_k * 4)
+                w[v_skip_b] = b_imm26(0x14000000, fn_addr + v_skip_b * 4, fn_addr + enq_k * 4)
+            w[raw_b_i] = b_imm26(0x14000000, fn_addr + raw_b_i * 4, fn_addr + enq_k * 4)
+
+            ro_writes = [(sym_va, b'_ZN5movie7DecoderC1Ev\x00')] if include_sym else []
+            mod = _synth_module(
+                funcs={alloc_addr: alloc_addr + 4, fn_addr: fn_addr + len(w) * 4},
+                code_writes=[(alloc_addr, [0xd65f03c0]), (fn_addr, w)],
+                ro_writes=ro_writes,
+                text_end=0x6000,
+                img_size=0x10000,
+            )
+            want = {
+                'site_off': video_k * 4,
+                'raw_off': raw_k * 4,
+                'flags_sp': flags_sp,
+                'scratch_reg': scratch,
+                'site_word': site_word,
+            }
+            return mod, want
+
+        for label, kw in (
+            ('beq_tsa_layout', {}),
+            ('bne_shifted_layout', {'flip_branch': True, 'flags_sp': 0x24, 'ts_sp': 0x28, 'rem_sp': 0x30, 'idx_sp': 0x34, 'scratch': 11, 'global_off': 0xd20}),
+        ):
+            with self.subTest(label=label):
+                mod, want = build(**kw)
+                self.assertEqual(locate(mod), (fn_addr, want))
+
+        for label, bad_mod in (
+            ('missing_movie_decoder_sym', build(include_sym=False)[0]),
+            ('already_eos_guarded', build(check_eos_in_video=True)[0]),
+            ('missing_global_load', build(drop_global_load=True)[0]),
+            ('missing_sub', build(drop_sub=True)[0]),
+            ('missing_dmb', build(drop_dmb=True)[0]),
+            ('missing_eos_cmp', build(drop_eos_cmp=True)[0]),
+            ('missing_loop_back', build(drop_loop=True)[0]),
+            ('live_scratch_at_enqueue', build(live_scratch=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
     def test_monolith_region_lock_locator(self):
         import struct
         from nso_asm import ADDI, ADRP, B, BL, NOP

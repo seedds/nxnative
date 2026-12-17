@@ -217,7 +217,7 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 
 - **Symptom:** a movie following a short clip stays black while subtitles advance. The player acquires every video output but never calls `GetOutputBuffer` for a picture. Holding Plus still skips it.
 - **Cause:** Unreal's Switch player uses the difference between consecutive picture timestamps to join loops. Its output handler also counted the empty end-of-stream marker. Subtracting the last picture's time from the marker's zero wrote a negative interval into a variable shared across movies. The next movie added it to the first timestamp, which wrapped to a large unsigned value. The fetch loop waits for the playback clock to pass that value.
-- **Fix:** the engine rule in [engine_patches.py](../../dm/tools/engine_patches.py) matches the output handler by function fingerprint. It queues end markers via the existing raw timestamp path, leaving the picture clock alone. This works around the engine's bookkeeping bug and preserves the decoder's [separate end marker](#no-picture-carries-the-end-of-stream-flag).
+- **Fix:** the engine rule in [engine_patches.py](../../dm/tools/engine_patches.py) locates the `AcquireOutputBufferIndex` output handler structurally. It queues end markers via the existing raw timestamp path, leaving the picture clock alone. This works around the engine's bookkeeping bug and preserves the decoder's [separate end marker](#no-picture-carries-the-end-of-stream-flag).
 - **Found on:** [Travis Strikes Again: No More Heroes](../../dm/games/010011600C946000/README.md#movies).
 
 ## Output slots

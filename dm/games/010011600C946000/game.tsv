@@ -1,0 +1,27 @@
+# Travis Strikes Again: No More Heroes 1.2.1, Unreal Engine 4.20, Nintendo SDK 5.3.0.
+title_id	010011600C946000
+program_id	010011600C946000
+name	Travis Strikes Again: No More Heroes
+ipa	TravisStrikesAgainNoMoreHeroes.ipa
+app_category	public.app-category.games
+
+build	v393216	1.2.1	main=ef72a4b5bf1973f3f9c30b6aa844251c	subsdk0=6dbbe68dde7a6f62d09368152b83586a	sdk=2871b9db62524ed042cb2018f618c715
+package	v393216
+shader_versions	v393216
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	TsaGame/Content/Paks/TsaGame-Switch.pak
+zip_store	.mp4:.pak:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unreal reserves one engine region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Match the near = 0 depth mode the game sets at startup.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Travis Strikes Again: No More Heroes shaders

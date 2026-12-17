@@ -1130,8 +1130,8 @@ Cuts of Nintendo SDK `sdk` builds ([sdk_patches.py](../../dm/tools/sdk_patches.p
 Applied to the `sdk` of any build without CUTS, located structurally (`vamm`, `node`, `align`) or by reviewed loop bytes (`place`, `alias_only`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):
 
 - Older VammManager: 64 MB node area and 32 MB large-region alignment: SDK 3–4 (South Park SDK 3.5.1, Kingdom Battle SDK 4.4.0, and equivalent 0x40000000 VammManager builds): constructor (1 GB → 64 MB node area) paired structurally with AllocateAddressRegion (1 GB → 32 MB alignment)
-- node area 1 GB → 62 MB: SDK 7–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
-- regions of 4 MB and more aligned to 2 MB, as SDK 20: SDK 7–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
+- node area 1 GB → 62 MB: SDK 5–22 (Switch 1 & Switch 2, incl. PACBTI/return-address-signing builds): AddressRegionManager constructor locating both 0x3fe00000 constants structurally
+- regions of 4 MB and more aligned to 2 MB, as SDK 20: SDK 5–18 (pre-SDK-20): VammManager::AllocateAddressRegion large size classes (4 MB, 32 MB, 1 GB) located structurally from lsr thresholds and csel chain; skips SDK 20+ (64 KB / 2 MB only)
 - the lowest hole that fits, with no guard between regions: SDK 7–11 (New Pokémon Snap SDK 10.8.2 and builds with the same loop): AllocateAddressRegion's hole search takes the lowest hole that fits with no 4 KB guard between regions; loop and +0xb4 exit verified byte for byte, marked alias_only so 64 GB Mac restores the original instructions
 
 ## Engine-wide rules

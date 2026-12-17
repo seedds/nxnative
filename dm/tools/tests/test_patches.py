@@ -2415,7 +2415,19 @@ class Registry(unittest.TestCase):
             [(c[0], c[2]) for c in resolve_sdk(img_old)],
             [(0x200 + c0_off, '0980a052'), (0x200 + c1_off, '0a80a052'), (0x438, '0a40a052')],
         )
-        # Without the 0x40000000 constructor, align() owns all three size classes (SDK 7–18 behavior).
+        # SDK 5 copies x0 and x1 like the older constructor but reserves 0x3fe00000.
+        # It gets the 62 MiB node area and all three 2 MiB alignment cuts together.
+        saved, limit, occupied = make_old_vamm_node_fn(0x200, direct_limit_store=True)
+        saved[limit // 4], saved[occupied // 4] = 0x320b23e9, 0x320b23ea
+        self.assertEqual(
+            [(c[0], c[2]) for c in resolve_sdk(make_sdk_image({
+                0x100: [0xd65f03c0], 0x140: [0xd65f03c0], 0x180: [0xd65f03c0],
+                0x200: saved, 0x400: make_align_fn(0x400, orr=True),
+            }))],
+            [(0x200 + limit, '097ca052'), (0x200 + occupied, '0a7ca052'),
+             (0x430, '0b04a052'), (0x438, '0a04a052'), (0x440, '0804a052')],
+        )
+        # Without the 0x40000000 constructor, align() owns all three size classes.
         self.assertEqual(
             [c[2] for c in resolve_sdk(make_sdk_image({0x100: [0xd65f03c0], 0x400: make_align_fn(0x400, orr=True)}))],
             ['0b04a052', '0a04a052', '0804a052'],
@@ -2462,6 +2474,7 @@ class Registry(unittest.TestCase):
             ('old_vamm_no_shared_callee', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200, alloc_helper=0x100)[0], 0x400: make_align_fn(0x400, orr=True, alloc_helper=0x1c0)}),
             ('old_vamm_no_align', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0]}),
             ('old_vamm_ambiguous', vamm_rule, {**helpers, 0x200: make_old_vamm_node_fn(0x200)[0], 0x600: make_old_vamm_node_fn(0x600)[0], 0x400: make_align_fn(0x400, orr=True)}),
+            ('node_mixed_ambiguous', node_rule, {**helpers, 0x200: saved, 0x400: make_node_fn(0x400)}),
             ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
             ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),
             ('node_ambiguous', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400), 0x600: make_node_fn(0x600)}),

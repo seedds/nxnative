@@ -238,7 +238,7 @@ struct ContentView: View {
             }
         } label: {
             HStack(spacing: 6) {
-                if state.isCheckingHealth || state.isRepairing {
+                if state.isPreparingBundledRepo || state.isCheckingHealth || state.isRepairing {
                     ProgressView().controlSize(.mini)
                     Text(state.isRepairing ? "Repairing…" : "Checking…")
                 } else if state.environmentIssueCount == 0 && !state.healthChecks.isEmpty {
@@ -297,7 +297,7 @@ struct ContentView: View {
                             Label("Recheck", systemImage: "arrow.clockwise")
                         }
                         .controlSize(.small)
-                        .disabled(state.isCheckingHealth)
+                        .disabled(state.isCheckingHealth || (state.isPreparingBundledRepo && state.repoRootURL == nil))
 
                         if state.environmentIssueCount == 0 {
                             Button {
@@ -400,6 +400,7 @@ struct ContentView: View {
     }
 
     private var environmentSubtitle: String {
+        if state.isPreparingBundledRepo { return "Preparing built-in nxnative build files…" }
         if state.isCheckingHealth { return "Checking Xcode, Metal toolchain, Homebrew tools, and Python packages…" }
         if state.isRepairing { return "Installing missing components…" }
         if state.healthChecks.isEmpty { return "Click Recheck to verify your Mac's build environment." }

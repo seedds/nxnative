@@ -8457,7 +8457,7 @@ static int tex_storage_ok(const tex_t *t, int unc) {
     // A sparse layout in an ordinary CPU-visible pool has its backing bytes in place. Borderlands 3 fills these heightmaps before Initialize,
     // so dirty tracking alone cannot distinguish them from an older GPU alias. Use the same ownership check as for other uncompressed textures.
     uint32_t excluded = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
-    if (!unc || !DM_GAME_TEX_DIRTY_UPLOAD) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
+    if (!unc) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
     // IMAGE only matters for an uncompressed texture: shaders cannot write a block-compressed one. Pokopia gives nearly every texture IMAGE (flags 0x4), its icons BC1 / BC7 in a
     // CPU_UNCACHED pool; left to the one-time fill, a new icon over reused storage got the previous icon's picture from the sharing table (xFractals/pokopia-native issue #1)
     return !((t->d.flags & excluded) || ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !fmt_compressed(t->d.format)));
@@ -8499,33 +8499,28 @@ static int tex_cpu_content(const tex_t *t) {
 // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
 // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
 // ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
-static int tex_cpu_rewrite_or_flush(const tex_t *t, int require_flush_ok) {
+static int tex_cpu_rewrite_or_flush(const tex_t *t) {
     int unc = tex_unc(t);
     if (tex_storage_ok(t, unc)) {
         if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
-        if (require_flush_ok && !tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
+        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
         mtl_tex_cpu_written(t);
         if (unc) {
             cpu_unc_take(t);
         }
         return MTL_REWRITE_UPLOADED;
     }
-    if (require_flush_ok) {
-        if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
-            return MTL_REWRITE_GPU;
-        int gpu_owned = mtl_tex_gpu_owned(t->serial);
-        if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
-            return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
-        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
-        mtl_tex_cpu_written(t);
-        return MTL_REWRITE_UPLOADED;
-    }
-    if (mtl_tex_gpu_owned(t->serial)) return MTL_REWRITE_GPU;
+    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
+        return MTL_REWRITE_GPU;
+    int gpu_owned = mtl_tex_gpu_owned(t->serial);
+    if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
+        return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
+    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
     mtl_tex_cpu_written(t);
     return MTL_REWRITE_UPLOADED;
 }
-int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 0); }
-int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 1); }
+int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
 // WriteTexels wrote a linear texture's storage (hle_nvn.c write_texels). One a view on its pool's buffer can take (linear_fit) is that view, which reads the storage itself: made
 // CPU-written, it would become an upload of the whole texture at each write. Any other is taken from its storage, as tex_mtl_ takes one at its first use (linear_storage_ok), and one the
 // GPU may render or store into becomes a GPU texture again at the GPU's next write there (cpu_unc_drop)
@@ -10223,7 +10218,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         }
     }
     id have = (!off && g_pool_walk) ? (__bridge id)own_peek_ref(t->serial) : tex_get(t->serial);
-    if (!packaged && !have && DM_GAME_TEX_DIRTY_UPLOAD && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
+    if (!packaged && !have && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
     if (!packaged && !have && on_sub_thread() && tex_cpu_content(t)) { mtl_tex_cpu_written(t); packaged = 1; }   // storage the CPU wrote before its first use (tex_cpu_content)
     if (!packaged && !have && on_sub_thread() && linear_storage_ok(t)) {   // a linear texture no view on its buffer can take (iOS wants 64-byte rows; Axiom Verge's 8x8 RGBA8 linear textures have 32): uploaded, and again after CPU writes
         uint32_t pf; void *mb; uint64_t mo; size_t row;
@@ -31084,7 +31079,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         for (size_t y = 0; y < hb; y++) linear_copy_row(dst + y * row, t->mem, t->L.size, (y0 + y) * srow + x0, wb);
         return;
     }
-    if (!mr && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    if (!mr && (tex_from_storage(t) || (t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     // A guest thread can live indefinitely without draining its outer pool: release readback temporaries here, after the GPU and CPU copies finish.
     // Finding: docs/reference/memory.md, GPU readback without an autorelease pool.
     @autoreleasepool {

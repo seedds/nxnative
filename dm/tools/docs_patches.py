@@ -69,8 +69,6 @@ SWITCH_BINDING = [
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
     ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game uses only the low 39 bits to identify addresses. A full 64 or 128 GB alias region cannot fit below 2^39 on macOS 27, so affected profiles request the largest region that fits there"}),
-    ('tex_dirty_upload', '', {'what': 'CPU-written textures uploaded without a flush', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
-     'why': 'unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games'}),
     ('invalidate_wait', '', {'what': 'InvalidateMappedRange waits for overlapping queued GPU writes', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',
      'why': 'in NVN InvalidateMappedRange is a non-blocking CPU cache invalidate; waiting globally stalls games that invalidate GPU-written ranges inside graphics submissions (Tears of the Kingdom #4146, Ocarina of Time), so the wait is opt-in for games whose unsynchronized readbacks race nq_worker translation (Donkey Kong Bananza #4049)'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',

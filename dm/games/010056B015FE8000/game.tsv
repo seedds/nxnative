@@ -39,7 +39,6 @@ depth_mode	zero
 present_interval	display
 fps_target	60
 # Some title backgrounds are filled after initialization without an NVN flush.
-tex_dirty_upload	on
 
 # ---- Shader split ----
 shader_groups	/Enlighten/=enlighten /movie/=movie /sound/=sound /movie_logo/=movielogo

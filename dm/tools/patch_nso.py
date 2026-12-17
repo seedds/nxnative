@@ -755,13 +755,40 @@ def emit_ue_malloc_publication():
 # ---- Exclusive windows ----
 EXCL_LD = ('ldxr', 'ldaxr', 'ldxp', 'ldaxp', 'ldxrb', 'ldaxrb', 'ldxrh', 'ldaxrh')
 EXCL_ST = ('stxr', 'stlxr', 'stxp', 'stlxp', 'stxrb', 'stlxrb', 'stxrh', 'stlxrh')
-def split_window(insl, i, by_addr):
-    """An exclusive load that reaches its store-exclusive through an unconditional branch over an unrelated block (Plants vs. Zombies: Battle for Neighborville main+0x4e9064:
-    ldxp x18,x17,[x12]; cmp; b.ne; cmp; b.ne; b 0x4e9094, separated from 0x4e9094: add; stxp; cbnz by a loop-exit block ending in ret). Returns (head, tail) or None."""
-    k = i + 1
+def _excl_kind(m):
+    return m.replace('ldax', 'ldx').replace('stlx', 'stx')[2:]
+def split_window(insl, i, by_addr, out_stores=()):
+    """An exclusive load that reaches a non-adjacent store-exclusive with no fall-through before the tail:
+    1) through an unconditional b over an unrelated block (Plants vs. Zombies: Battle for Neighborville main+0x4e9064:
+       ldxp x18,x17,[x12]; cmp; b.ne; cmp; b.ne; b 0x4e9094, separated from 0x4e9094: add; stxp; cbnz by a loop-exit block ending in ret);
+    2) store-first compare-exchange (Super Mario Party 1.0.0 main+0x36560c: stlxr; cbnz status,load; ...; ldaxr; cmp; b.eq store; b clrex),
+       where the unequal fall-through clears the reservation via clrex or b clrex.
+    Returns (head, head_ft, tail), False when the load is a backward retry of an earlier forward window's store (handled by retry_block), or None."""
+    load = insl[i]
+    k = i + 1; branched = False
     while k < len(insl) and k - i < 16:
         if insl[k].address != insl[k - 1].address + 4: return None
         m = insl[k].mnemonic
+        if m == 'b.eq' and not branched and k - i <= 8:
+            pos = by_addr.get(insl[k].operands[-1].imm)
+            if pos is not None and pos + 1 < i:
+                st, status = insl[pos], insl[pos + 1]
+                if (status.address == st.address + 4 and st.mnemonic in EXCL_ST
+                        and _excl_kind(load.mnemonic) == _excl_kind(st.mnemonic)
+                        and load.operands[-1].mem.base == st.operands[-1].mem.base
+                        and load.reg_name(load.operands[0].reg)[0] == st.reg_name(st.operands[1].reg)[0]
+                        and status.mnemonic == 'cbnz' and status.operands[0].reg == st.operands[0].reg
+                        and status.operands[-1].imm == load.address
+                        and k + 1 < len(insl) and insl[k + 1].address == insl[k].address + 4):
+                    end = insl[k + 1]
+                    if end.mnemonic == 'b':
+                        q = by_addr.get(end.operands[-1].imm)
+                        end = insl[q] if q is not None else None
+                    if end is not None and end.mnemonic == 'clrex':
+                        if st.address in out_stores: return False
+                        if pos > 0 and insl[pos - 1].address + 4 == st.address and insl[pos - 1].mnemonic in ('b', 'ret', 'br', 'udf', 'brk', 'hlt'):
+                            return insl[i:k + 1], insl[k].address + 4, [st, status]
+                        return None
         if m == 'b':
             tgt = insl[k].operands[-1].imm
             pos = by_addr.get(tgt)
@@ -774,21 +801,22 @@ def split_window(insl, i, by_addr):
                 if mj in EXCL_ST:
                     if j + 1 < len(insl) and insl[j + 1].address == insl[j].address + 4 and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
                     seg1, seg2 = insl[i:k + 1], insl[pos:j + 1]
-                    return None if {x.address for x in seg1} & {x.address for x in seg2} else (seg1, seg2)
-                if mj in EXCL_LD or mj in ('b', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+                    return None if {x.address for x in seg1} & {x.address for x in seg2} else (seg1, None, seg2)
+                if mj in EXCL_LD or mj in ('clrex', 'b', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
                 j += 1
             return None
         if m in EXCL_ST or m in EXCL_LD or m in ('clrex', 'ret', 'bl', 'br', 'blr', 'udf', 'brk', 'hlt', 'svc'): return None
+        if m in ('cbz', 'cbnz', 'tbz', 'tbnz') or m.startswith('b.'): branched = True
         k += 1
     return None
 
 def find_windows(insl):
-    out, splits, by_addr = [], [], None
+    out, splits, by_addr, out_stores = [], [], None, set()
     for i, ins in enumerate(insl):
         if ins.mnemonic not in EXCL_LD: continue
         if by_addr is None: by_addr = {x.address: idx for idx, x in enumerate(insl)}
-        if (sp := split_window(insl, i, by_addr)) is not None:
-            if any(has18(x) for seg in sp for x in seg): splits.append(sp)
+        if (sp := split_window(insl, i, by_addr, out_stores)) is not None:
+            if sp is not False and any(has18(x) for seg in (sp[0], sp[2]) for x in seg): splits.append(sp)
             continue
         j = i
         while j < len(insl) and insl[j].mnemonic not in EXCL_ST: j += 1
@@ -796,9 +824,10 @@ def find_windows(insl):
         # Another exclusive load before the store: this one has no store of its own (a retry block, see retry_block); spanning both would merge two sequences
         # (Tears of the Kingdom main+0x5a4674: ldxr w18; cmp; b.eq <stxr of 0x5a427c>; ...; 0x5a469c: ldxr w13; and; stxr; cbnz, a loop other code branches to)
         if any(x.mnemonic in EXCL_LD for x in insl[i + 1:j]): continue
+        st_addr = insl[j].address
         if j + 1 < len(insl) and insl[j + 1].mnemonic in ('cbz', 'cbnz'): j += 1
         seg = insl[i:j + 1]
-        if any(has18(x) for x in seg): out.append(seg)
+        if any(has18(x) for x in seg): out.append(seg); out_stores.add(st_addr)
     return out, splits
 
 def window_adrp(x, S, pc):
@@ -1449,12 +1478,12 @@ for fa, fb in funcs:
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
-    for seg1, seg2 in sps:
+    for seg1, ft1, seg2 in sps:
         both = seg1 + seg2
         assert not any(x.address in done for x in both), f'split window overlaps a window {seg1[0].address:x}'
         ws.append(both)
         split_windows.append((seg1, seg2))
-        retries.append([(seg1, None), (seg2, seg2[-1].address + 4)])
+        retries.append([(seg1, ft1), (seg2, seg2[-1].address + 4)])
         done |= {x.address for x in both}
         split_mid |= {x.address for x in both[1:]}
     for j, ins in enumerate(insl):
@@ -1516,6 +1545,8 @@ if far_into:   # functions analysed in pieces (pieces above): their far b / bl, 
     win_mid = {x.address for wseg in windows for x in wseg[1:]} | split_mid
     for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
     for at, tgt in tabjumps.items(): assert not any(t in win_mid or t in rmid_all for t in tgt), f'jump table target into a window or retry block {at:x}'
+elif split_mid:
+    for at, tgt in tabjumps.items(): assert not any(t in split_mid for t in tgt), f'jump table target into window {at:x}'
 
 # Direct branches from other functions were not part of the per-function entry check above.
 for w in windows:

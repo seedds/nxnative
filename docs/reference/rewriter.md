@@ -428,6 +428,14 @@ To enroll a cut for any game's own module:
 
 ## Exclusive windows
 
+### Store-first compare-exchange loops
+
+- **Symptom:** `AssertionError: branch into window 36560c` while rewriting Super Mario Party 1.0.0 `main`.
+- **Cause:** the compiler placed `stlxr; cbnz status, load` before `ldaxr; cmp; b.eq store; b clrex`. The linear window scan paired that load with a later unrelated store in address order, causing a branch between them to look like an interior window entry; without a later store, rewriting an `x18` instruction between the load and backward store separately would also disturb the exclusive reservation.
+- **Fix:** `split_window` in `patch_nso.py` also recognizes a straight-line exclusive load followed by `b.eq` to a preceding matching `st(l)xr*`/`st(l)xp` + `cbnz status, load` pair whose unequal fall-through clears the reservation via `clrex` or `b clrex`. When the store has no fall-through (preceded by `b`, `ret`, `br`, `udf`, `brk`, or `hlt`), both parts flow through the split-window path (`site_retry_window` under one `x18` stand-in prologue, same-/cross-function and jump-table interior entry checks, and `sites.tsv`/`changed.tsv`/`in_windows` coverage). When the store already belongs to an earlier forward window, `find_windows` skips the linear scan so `retry_block` handles it. `split_window`'s unconditional-branch tail scan also stops at `clrex`. Unrecognized indirect entries are not proven absent.
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md#found-on-this-game), base game 1.0.0.
+- **Check:** `dm/tools/tests/test_exclusive_windows.py` covers store-first copies, `sites.tsv`/`changed.tsv` spans, later unrelated stores (including after `clrex`), forward-window retry blocks with a later unrelated store, non-`x18` loops around an `x18` gap, and rejection of mismatched address/width, missing `clrex`, fall-through into the store, and same-/cross-function entries into the tail.
+
 ### Split exclusive windows across an unconditional branch
 
 - **Symptom:** `AssertionError: branch into window 4e8f54` while rewriting Plants vs. Zombies: Battle for Neighborville `main` (v1.0.2 / v1.0.4).

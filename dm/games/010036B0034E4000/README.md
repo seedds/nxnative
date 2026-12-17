@@ -17,3 +17,7 @@ For a development build, use `scripts/build_ipa_from_nsp.py <NSP folder> -k <pro
 ## Open
 
 - The base NSP alone, boards, minigames, motion controls, and multiplayer remain untested. Final Mac and iOS packages were skipped, and there was no iOS device test (including touch **L**+**R** and lone Joy-Con **SL**+**SR** at the title screen).
+
+## Found on this game
+
+- [Store-first compare-exchange loops](../../../docs/reference/rewriter.md#store-first-compare-exchange-loops) on 1.0.0.

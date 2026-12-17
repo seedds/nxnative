@@ -366,6 +366,24 @@ int main(int argc, char **argv) { @autoreleasepool {
         acquire_ticks(60, 0, 1, 1, "48 Hz screen: 60 fps NVN acquire keeps 1:1 display-link pacing");
         test_screen_hz = 0;
     }
+    // DM_DETCLOCK_PACE scales wall-clock pacing by 60 / fps_step_cap() when capped below 60 fps
+    {
+        uint64_t saved_step = g_det_step;
+        _Alignas(8) float st_det[32] = {0};
+        g_det_step = 16666667ull;
+        dm_fps_state = NULL;
+        CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE uncapped: 1 step");
+        dm_fps_state = (uint8_t *)st_det;
+        st_det[0] = 60; CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE at 60 fps: 1 step");
+        st_det[0] = 30; CHECK(det_pace_ns() == 16666667ull * 2, "DM_DETCLOCK_PACE at 30 fps: 2 steps");
+        st_det[0] = 40;
+        uint32_t unit40 = 120; memcpy((uint8_t *)st_det + FSTEP_UNIT_OFF, &unit40, 4);
+        int dummy_layer40; test_layer = &dummy_layer40; test_screen_hz = 120; test_capable_hz = 0; test_low_power = 0;
+        CHECK(det_pace_ns() == 16666667ull * 60 / 40, "DM_DETCLOCK_PACE at 40 fps: 1.5 steps");
+        test_layer = NULL; test_screen_hz = 0;
+        st_det[0] = 120; CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE at 120 fps: 1 step");
+        dm_fps_state = NULL; g_det_step = saved_step;
+    }
     acquire_lateness();
     deferred_acquire_sync();
     pid_t pid; int st = 1; extern char **environ;   // the snapshot and hold-off cases in processes of their own (mtl_snap_on and fstep_hold are decided once)

@@ -2756,6 +2756,12 @@ static pthread_mutex_t acq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t acq_cv = PTHREAD_COND_INITIALIZER;
 static int g_det_pace = -1;
 static uint64_t g_det_step, g_det_last;
+static int fps_step_cap(void);
+// Under DM_DETCLOCK_PACE, each present paces by one 60 Hz step, scaled by 60 / cap when a frame-step cap below 60 fps holds multiple vsyncs per present.
+static uint64_t det_pace_ns(void) {
+    int c = fps_step_cap();
+    return c > 0 && c < 60 ? g_det_step * 60 / (uint64_t)c : g_det_step;
+}
 static void det_pace_init(void) {
     if (g_det_pace >= 0) return;
     const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK");
@@ -2808,7 +2814,7 @@ static int acq_pace_ready(const win_t *o, uint64_t at) {
         if (!present_unpaced(o) && !mtl_present_screen_ready()) return 0;
     } else {
         det_pace_init();
-        if (g_det_pace && g_det_last && now_ns() < g_det_last + g_det_step) return 0;
+        if (g_det_pace && g_det_last && now_ns() < g_det_last + det_pace_ns()) return 0;
     }
     return mtl_snap_acquire_ready();
 }
@@ -2859,9 +2865,9 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
         det_pace_init();
         if (g_det_pace) {
-            uint64_t t = now_ns();
-            if (g_det_last && t < g_det_last + g_det_step) {
-                uint64_t target = g_det_last + g_det_step;
+            uint64_t t = now_ns(), step = det_pace_ns();
+            if (g_det_last && t < g_det_last + step) {
+                uint64_t target = g_det_last + step;
                 *waited = 1;
                 if (deadline < target) { sleep_until_ns(deadline); return 0; }
                 sleep_until_ns(target);

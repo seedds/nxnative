@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP whose table of contents comes after the data stops at "unsupported NUP header"
+
+- **Symptom:** `pack_nup.py` refuses a NUP before survey or extraction with `unsupported NUP header`.
+- **Cause:** the archive's third-party producer wrote the table of contents after the data instead of at `header_size` (`0x80`, SPEC §2), and stored the file's length and the sum of its files' sizes at superblock offsets `0x38` and `0x40` instead of `blob_offset` and `file_size`. The reader required `toc_offset == header_size`.
+- **Fix:** `Nup._read()` keeps every SPEC v1 check when `toc_offset == header_size`, and when `toc_offset > header_size` requires the TOC to end the file exactly (`toc_offset + toc_size == len(mm)`) to catch truncated or extended copies, bounds file extents and package metadata blocks to `[header_size, toc_offset]` without reading `0x38`/`0x40`, and keeps the TOC and per-file SHA-256 checks unchanged.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md) (`040012F028BC2000`, content version 196608, LZ4B NUP; [PR #4166](https://github.com/seedds/nxnative/pull/4166)). All 5,682 files (79.54 GB) verified by size and SHA-256. `test_nsp_nup.py` (`TrailingToc`) covers reading, cut/extended copies, extents running into the TOC, and a TOC inside the header.
+
 ### A NUP with LZ4B files stops at codec 2
 
 - **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.
@@ -504,6 +511,14 @@
 - **Fix:** `dm/tools/decomp.py` adds `yaz0_decompress` (using `dm/gfx/tools/yaz0.c` when available, with a bounded Python fallback). `dm/tools/nro_collect.py` accepts repeatable `--extra <RomFS>` roots, scans them alongside the base RomFS, and decompresses `.snro` / `.nro.szs` files. `scripts/build_ipa_from_nsp.py` passes `dlc_roms` to `collect_nros` (and its cache fingerprint) and sets `DM_AOC_DIR` in `capture_nro`.
 - **Check:** `dm/tools/tests/test_decomp.py` (`Yaz0Tests`) covers Yaz0 round-trips, native/Python parity, ratio bombs and truncation; `dm/tools/tests/test_nro_collect.py` (`test_yaz0_snro_in_extra_dlc_root_is_collected`) covers `.snro` collection from an `--extra` DLC RomFS image.
 - **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md#found-on-this-game), collecting `.nro/libPorterDll.Nin_Ounce_NVN2.snro` (7,286,784 bytes decoded, SHA-256 `b31cf200…e0a0`) from `aoc/3.img` in under a second.
+
+### Launch-format Smash ARC file system tables
+
+- **Symptom:** `nro_collect.py` stops in `smash_arc.files` with `ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor` on `data.arc`.
+- **Cause:** the launch archive has an uncompressed table whose first word is its size; newer archives start with a `0x10` compression wrapper. The launch table also uses 40-byte file records pointing directly to directory and data records, rather than the newer separate path/index/info-to-data tables. Trying to decompress the launch table's counts is not a damaged zstd frame.
+- **Fix:** `smash_arc.files` distinguishes the wrapper from the raw table before decompression; `v1_files` follows the launch directory/data graph, redirects and regional variants. Data records with bit 27 set refer to the appended shared-data array by their low 24 bits; shared-directory ranges locate their real offsets. Using the original directory instead can read only a prefix of an unrelated zstd frame. The reader bounds tables and file ranges and rejects redirect cycles. The basic structural layout was cross-checked with [ArcCross's launch-format reader](https://github.com/Ploaj/ArcCross/blob/master/ArcCross/ARC.cs); the shared-data references were verified against the archive. No game build addresses select it. Both NRO collection and shader splitting use the same reader.
+- **Check:** `dm/tools/tests/test_smash_arc.py` covers launch regional files, redirect deduplication, shared-data resolution, invalid shared/redirect/bounds/region rejections, compressed current-table parity, and end-to-end `nro_collect.py` collection. On base game 1.0.0 ([PR #4141](https://github.com/seedds/nxnative/pull/4141), M4 Pro, macOS 27.2.1): rewrote `main`, `subsdk0`, `sdk` and 84 NROs, prepared 27,689/27,689 Mac shaders, and completed a 2:30 match on Mac.
+- **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game), base game 1.0.0.
 
 ## Diagnostic reports
 
@@ -1194,3 +1209,11 @@
 - **Fix:** `uepak.py` tries 20-byte hashes first and switches to 8 only if the tables fail to parse with matching counts and consume the whole chunk. The version 2 archive stores each 8-byte hash with 12 zero bytes appended. Version 12 follows version 11's footer rules. For untagged Switch records, `raw_record` looks for a unique control section with matching code lengths and a `0x880`-byte control length. `shader_split.ue_shaders` takes the stage from the archive's frequency for those records.
 - **Check:** `test_uepak_iostore.py` covers both hash widths, a wrong-width parse that reaches the chunk's end, valid and legacy-position version 12 footers, and untagged records with code or control length mismatches or a copy of the control magic inside shader code. The [PR author](https://github.com/seedds/nxnative/pull/3022) built 6,878 Mac shaders for update 131072.
 - **Found on:** Godzilla: Destroy All Monsters Melee Remastered (`0100A00026D70000`).
+
+### Explicit graphics API for multi-backend binaries
+
+- **Symptom:** A game whose `main` imports `nvnBootstrapLoader` alongside Vulkan (`vkGetInstanceProcAddr` + `SDLGPU`) and ships both NVN (`shaders/nvn/*.bnsh`) and SPIR-V (`shaders/spirv/*`) shaders is packed as an NVN game, then fails at runtime with `[vk] [RED] cannot open .../vk/vk_shaders.tsv` because the game selects Vulkan at startup.
+- **Cause:** `profile_guess.py`'s `build_sources()` / `shader_sources()` gives `nvnBootstrapLoader` precedence over dynamic Vulkan and skips scanning SPIR-V files whenever `nvnBootstrapLoader` is imported. When a binary links multiple complete graphics backends and ships both shader directories, static file inspection cannot tell which backend game code requests at runtime.
+- **Fix:** An optional `graphics` key in `game.tsv` (`vulkan`, `nvn`, or `gl`; omitted = auto-detect) is passed through `build_ipa_from_nsp.py` `build_sources()` (included in the `RomFS.img.sources` memo key) into `profile_guess.py` `build_sources()` / `shader_sources()`. When `graphics vulkan` is set, `build_sources()` scans SPIR-V inputs even if `nvnBootstrapLoader` is imported, and `build_ipa_from_nsp.py` runs `vk_shaders.py`.
+- **Check:** `test_explicit_graphics_override` in `dm/tools/tests/test_profile_guess.py`.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game) (`v0` / `1.1.21220`, SDL3 linking both `SDL_GPU NVN2` and `SDL_GPU Vulkan` with both `shaders/nvn` and `shaders/spirv` in RomFS).

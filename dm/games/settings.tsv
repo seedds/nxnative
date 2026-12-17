@@ -31,6 +31,7 @@ DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=bas
 DM_AUDIO_MUTE	toggle	-	0	always	Game	Mute sound
 DM_FULLSCREEN	choice	0=Window,1=Fullscreen	0	platform:mac	Game	Display mode		level=basic
 DM_PAUSE_ON_FOCUS_LOSS	toggle	-	0	platform:mac	Game	Pause when the game window loses focus	Suspends the game, graphics, and audio until its window is active again.
+DM_WINDOW_TOP	toggle	-	0	platform:mac	Game	Keep the game window on top	Stays above other apps' windows. Fullscreen still works.
 DM_VIEWPORT_CUSTOM	toggle	-	0	platform:ios	Game	Custom viewport	Sizes and moves the landscape picture while keeping its shape and the touch controls in place.
 DM_VIEWPORT_SCALE	range	0.60:1.00:0.05	1.00	platform:ios	Game	Picture size	Relative to Fit, in landscape.	needs=DM_VIEWPORT_CUSTOM=1
 DM_VIEWPORT_X	range	-1.00:1.00:0.25	0	platform:ios	Game	Horizontal position	Negative moves left; positive moves right.	needs=DM_VIEWPORT_CUSTOM=1
@@ -53,7 +54,7 @@ DM_NETWORK	toggle	lan/off	0	always	Controls	LAN play	Finds other players on the 
 DM_MIC	toggle	-	0	mac-mic	Controls	Microphone	Lets the game hear your microphone. macOS asks for access when you launch with this enabled.	level=basic
 DM_MIC_GAIN	range	1:8:0.5	1	mac-mic	Controls	Microphone gain		needs=DM_MIC=1
 DM_PRESENT_SNAP	toggle	-	DM_GAME_PRESENT_SNAP	gfxapi:nvn	Performance	Frame buffering	Up to one frame more display latency.
-DM_PSO_MTL4	toggle	-	DM_GAME_PSO_MTL4|1	gfxapi:nvn	Performance	Metal 4 pipelines	Keeps a pipeline archive; uses more memory.
+DM_PSO_MTL4	toggle	-	1	gfxapi:nvn	Performance	Metal 4 pipelines	Keeps a pipeline archive; uses more memory.
 DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first start waits a few minutes for it, once.	needs=DM_PSO_MTL4=1
 DM_PSO_WARM_MAX	choice	0=No limit,3000=3000,6000=6000,12000=12000,20000=20000,30000=30000	0	gfxapi:nvn	Performance	Startup shader limit	Caps how many shaders prepare before the first frame (your device's list warms first and memory limits still stop prewarm early even with No limit). Lower values save startup time and memory, with more shader compilation during play.
 DM_NVN_ENC_THREAD	toggle	-	1	gfxapi:nvn	Performance	Encode thread

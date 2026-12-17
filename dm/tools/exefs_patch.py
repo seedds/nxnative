@@ -163,6 +163,21 @@ def split_dirs(spec: str | None) -> list[str]:
     return [d for d in (spec or '').split(':') if d]
 
 
+def display_name(path: str, dirs: list[str] | None = None) -> str:
+    """Short patch label for <module>.exefs.tsv and mods: logs (no host path prefix).
+
+    Flat files keep their basename ('fast.pchtxt'); files nested under a configured patch root
+    keep their relative POSIX path ('4K/E0F3....ips') so identically named build-ID files remain
+    distinguishable."""
+    p = Path(path).resolve()
+    for d in dirs or ():
+        try:
+            return p.relative_to(Path(d).resolve()).as_posix()
+        except ValueError:
+            continue
+    return os.path.basename(path)
+
+
 def folder_fingerprint_inputs(spec: str | None) -> tuple[list[Path], list[tuple[str, list[str]]]]:
     """Return (patch_files, folder_entries) for build cache keys across DM_EXEFS_PATCHES folders."""
     files: list[Path] = []
@@ -171,52 +186,62 @@ def folder_fingerprint_inputs(spec: str | None) -> tuple[list[Path], list[tuple[
         if not os.path.isdir(d):
             entries.append((d, []))
             continue
-        names = sorted(n for n in os.listdir(d) if not n.startswith('.'))
-        entries.append((d, names))
-        for n in names:
-            if n.lower().endswith(('.pchtxt', '.ips')):
-                p = Path(d) / n
-                if p.is_file():
-                    files.append(p)
+        for cur, subdirs, filenames in os.walk(d):
+            subdirs[:] = sorted(n for n in subdirs if not n.startswith('.'))
+            visible_files = sorted(n for n in filenames if not n.startswith('.'))
+            rel = os.path.relpath(cur, d)
+            key = d if rel == '.' else f'{d}/{Path(rel).as_posix()}'
+            entries.append((key, subdirs + visible_files))
+            for n in visible_files:
+                if n.lower().endswith(('.pchtxt', '.ips')):
+                    p = Path(cur) / n
+                    if p.is_file():
+                        files.append(p)
     return files, entries
 
 
 def files_for(dirs: list[str], module_bid: str) -> list[tuple[str, str, list[tuple[int, bytes]]]]:
     """Return [(path, fnv64, records)] of patch files in dirs matching module_bid, in priority order.
 
-    Raises Error on missing folders, folders holding a module binary, IPS files without a hex build-ID name,
-    or malformed patch files targeting this module."""
+    Walks subdirectories deterministically (skipping hidden entries) so standard Atmosphère
+    exefs_patches/<ModName>/<build ID>.ips trees work directly alongside flat folders.
+    Raises Error on missing folders, folders holding a module binary, IPS files without a hex
+    build-ID name, or malformed patch files targeting this module."""
     found: list[tuple[str, str, list[tuple[int, bytes]]]] = []
     for d in dirs:
         if not os.path.isdir(d):
             raise Error(f'{d}: no such ExeFS patch folder')
-        names = sorted(n for n in os.listdir(d) if not n.startswith('.'))
-        mod = next((n for n in names if is_module_file(n)), None)
-        if mod:
-            raise Error(f'{d}: holds a module ({mod}); ExeFS code patches alongside a module binary cannot be baked safely')
-        for n in names:
-            p = os.path.join(d, n)
-            low = n.lower()
-            if not low.endswith(('.pchtxt', '.ips')) or not os.path.isfile(p):
-                continue
-            with open(p, 'rb') as f:
-                data = f.read()
-            if low.endswith('.pchtxt'):
-                bid, recs = parse_pchtxt(data.decode('utf-8', 'replace'))
-                if not bid_match(bid, module_bid):
+        for cur, subdirs, filenames in os.walk(d):
+            subdirs[:] = sorted(n for n in subdirs if not n.startswith('.'))
+            visible_files = sorted(n for n in filenames if not n.startswith('.'))
+            mod = next((n for n in visible_files if is_module_file(n)), None)
+            if mod:
+                raise Error(f'{cur}: holds a module ({mod}); ExeFS code patches alongside a module binary cannot be baked safely')
+            for n in visible_files:
+                low = n.lower()
+                if not low.endswith(('.pchtxt', '.ips')):
                     continue
-                if recs is None:
-                    raise Error(f'{p}: malformed pchtxt patch file')
-            else:
-                stem = n[:-4]
-                if not HEX_BID_RE.match(stem):
-                    raise Error(f'{p}: IPS filename must be a hex build ID (at least 16 hex digits)')
-                if not bid_match(stem, module_bid):
+                p = os.path.join(cur, n)
+                if not os.path.isfile(p):
                     continue
-                recs = parse_ips(data)
-                if recs is None:
-                    raise Error(f'{p}: malformed IPS/IPS32 patch file')
-            found.append((p, fnv64(data), recs))
+                with open(p, 'rb') as f:
+                    data = f.read()
+                if low.endswith('.pchtxt'):
+                    bid, recs = parse_pchtxt(data.decode('utf-8', 'replace'))
+                    if not bid_match(bid, module_bid):
+                        continue
+                    if recs is None:
+                        raise Error(f'{p}: malformed pchtxt patch file')
+                else:
+                    stem = n[:-4]
+                    if not HEX_BID_RE.match(stem):
+                        raise Error(f'{p}: IPS filename must be a hex build ID (at least 16 hex digits)')
+                    if not bid_match(stem, module_bid):
+                        continue
+                    recs = parse_ips(data)
+                    if recs is None:
+                        raise Error(f'{p}: malformed IPS/IPS32 patch file')
+                found.append((p, fnv64(data), recs))
     return found
 
 

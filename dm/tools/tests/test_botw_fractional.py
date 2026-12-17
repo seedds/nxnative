@@ -16,11 +16,12 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 PROFILE = run_path(str(TOOLS.parent / 'games/01007EF00011E000/patches.py'))
 CLOCK, = PROFILE['MATCH_FRAME_STEP']['main']
+RENDER_SCALE, = PROFILE['MATCH_STUBS']['main']
 # Verified test placement of the functions in 1.9.0. Production obtains their
-# addresses from the unwind functions, the global references and the import.
-UPDATE = 0x151d3d0
-OWNERS = dict(setter=0x11269b8, menu=0xeb0ef0,
-              interval_floor=0x112660c, interval_gpu=0x11267d8,
+# addresses structurally from the unwind functions, vtables, global references and imports.
+INTERVAL_GPU = 0x11267d8
+OWNERS = dict(update=0x151d3d0, setter=0x11269b8, menu=0xeb0ef0,
+              interval_floor=0x112660c,
               world_st=0x0f5be8, world_mt=0x12603c, body_free=0x11edd0, body_constr=0x120080)
 
 
@@ -45,7 +46,7 @@ class FractionalClock(unittest.TestCase):
     def setUp(self):
         self.vm = self.unicorn.Uc(self.unicorn.UC_ARCH_ARM64, self.unicorn.UC_MODE_ARM)
         self.vm.mem_map(0, 0x2130000)
-        self.install(UPDATE, OWNERS, CLOCK['reviewed'][0], 0x1ea0000)
+        self.install(INTERVAL_GPU, OWNERS, CLOCK['reviewed'][0], 0x1ea0000)
         self.put(0x1e93890, 'Q', self.vfr)
         self.put(self.state, 'f', 60)
         self.reg('SP', self.stack + 0x8000)
@@ -120,15 +121,15 @@ class FractionalClock(unittest.TestCase):
     def test_independently_relocated_owners_global_and_import(self):
         # Move functions independently, change the singleton's page offset and
         # poison its old slot. Exercise the users of both relocated operands.
-        base = UPDATE + 0x8010
+        base = INTERVAL_GPU + 0x8010
         owners = {name: addr + 0x1000 * (i + 1) for i, (name, addr) in enumerate(OWNERS.items())}
         singleton, powf = 0x1e8b7b8, 0x1598150
-        self.install(base, owners, {'vfr': singleton - base, 'powf': powf - base}, 0x1ed4000)
+        self.install(base, owners, {**CLOCK['reviewed'][0], 'vfr': singleton - base, 'powf': powf - base}, 0x1ed4000)
         for offset, word in ((0x50, 0x52800058), (0x100, 0x1e204140), (0x104, 0x7100077f),
                              (0x13c, 0x7100091f), (0x188, 0x7100093f)):
             self.assertEqual(self.get(owners['interval_floor'] + offset, 'I'), word)
         for offset in (0x144, 0x19c):
-            self.assertEqual(self.get(owners['interval_gpu'] + offset, 'I'), 0x14000003)
+            self.assertEqual(self.get(base + offset, 'I'), 0x14000003)
         self.put(0x1e93890, 'Q', 0)
         self.put(singleton, 'Q', self.vfr)
         self.put(self.state + 0x20, 'I', 2)
@@ -260,7 +261,7 @@ class FractionalClock(unittest.TestCase):
         return ran, (self.reg('W8') if ran else None)
 
     def test_havok_deactivation_pacing_scaling_and_register_preservation(self):
-        powf_addr = UPDATE + CLOCK['reviewed'][0]['powf']
+        powf_addr = INTERVAL_GPU + CLOCK['reviewed'][0]['powf']
         powf_state = self._hook_powf(powf_addr)
         motion = self.vfr + 0x1000
         try:
@@ -302,7 +303,7 @@ class FractionalClock(unittest.TestCase):
             self.vm.hook_del(powf_state[1])
 
     def test_havok_deactivation_edge_cases_and_multi_world(self):
-        powf_addr = UPDATE + CLOCK['reviewed'][0]['powf']
+        powf_addr = INTERVAL_GPU + CLOCK['reviewed'][0]['powf']
         powf_state = self._hook_powf(powf_addr)
         motion = self.vfr + 0x1000
         try:
@@ -355,6 +356,41 @@ class FractionalClock(unittest.TestCase):
         finally:
             self.vm.hook_del(powf_state[1])
 
+    def test_render_scale_stub_relocated_and_register_general(self):
+        base, cursor = 0x1268000, 0x1ee0000
+        rs_found = {**RENDER_SCALE['reviewed'][0], 'scale_reg': 9}
+        def emit(word):
+            nonlocal cursor
+            self.put(cursor, 'I', word)
+            cursor += 4
+        ctx = SimpleNamespace(
+            here=lambda: cursor, emit=emit, state=self.state, render_scale=0, capabilities=set(),
+            base=base, others={}, found=rs_found,
+            site=lambda a, orig: self.vm.mem_write(a, bytes.fromhex(orig)),
+            put=lambda a, ws, why: self.put(a, f'{len(ws)}I', *ws),
+        )
+        RENDER_SCALE['stub'](ctx)
+        self.assertEqual(ctx.render_scale, 1)
+        apply_site = base + rs_found['apply']
+        skip_site = base + rs_found['skip']
+        skip_target = base + rs_found['skip_target']
+        self.reg('X20', self.vfr)
+        self.put(self.vfr + 0x158, 'Q', 0x12345678)
+        # 1.0 (default) skips apply block and leaves scale_reg untouched.
+        self.put(self.state + 0x10, 'f', 1.0)
+        self.fp('S9', 0.85)
+        self.execute(skip_site, skip_target)
+        self.assertAlmostEqual(self.fp('S9'), 0.85, places=5)
+        self.execute(apply_site, apply_site + 4)
+        self.assertAlmostEqual(self.fp('S9'), 0.85, places=5)
+        self.assertEqual(self.reg('X8'), 0x12345678)
+        # 0.75 enters apply block from skip_site and overrides scale_reg.
+        self.put(self.state + 0x10, 'f', 0.75)
+        self.fp('S9', 0.85)
+        self.execute(skip_site, apply_site + 4)
+        self.assertAlmostEqual(self.fp('S9'), 0.75, places=5)
+        self.assertEqual(self.reg('X8'), 0x12345678)
+
 
 @unittest.skipUnless(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'native Apple silicon execution')
 class NativeHavokDeactivation(unittest.TestCase):
@@ -365,7 +401,7 @@ class NativeHavokDeactivation(unittest.TestCase):
         base, state, vfr_slot = 0x2000, 0x18000, 0x1c000
         powf_plt, cursor = 0x1040, 0x10000
         owners = {
-            'interval_floor': 0x3000, 'interval_gpu': 0x3400, 'setter': 0x3800,
+            'update': 0x3400, 'interval_floor': 0x3000, 'setter': 0x3800,
             'menu': 0x5c00, 'world_st': 0x6000, 'world_mt': 0x6800,
             'body_free': 0x7000, 'body_constr': 0x8000,
         }
@@ -383,7 +419,7 @@ class NativeHavokDeactivation(unittest.TestCase):
         ctx = SimpleNamespace(
             here=lambda: cursor, emit=emit, state=state, capabilities=set(),
             base=base, others=owners,
-            found={'vfr': vfr_slot - base, 'powf': powf_plt - base},
+            found={**CLOCK['reviewed'][0], 'vfr': vfr_slot - base, 'powf': powf_plt - base},
             site=site, put=put,
         )
         CLOCK['stub'](ctx)

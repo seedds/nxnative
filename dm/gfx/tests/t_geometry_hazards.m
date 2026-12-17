@@ -269,7 +269,9 @@ static void gpu_setup_case(int mode) {
     g_geo_gpu_on = mode == GGPU_OFF ? 0 : 1;
     uint64_t w0 = g_mdi_waits;
     state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(200 + mode); mtl_sub_begin(); mtl_exec(cmd);
-    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared]; res_add(rb);
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+    if (!rb) { EXPECT("readback buffer allocated", 1, 0); g_geo_gpu_on = 1; mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd); return; }
+    res_add(rb);
     [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:64 * 4 destinationBytesPerImage:64 * 64 * 4];
     finish();
     const uint8_t *px = rb.contents;
@@ -321,9 +323,23 @@ static void gpu_setup_case(int mode) {
     res_remove(rb);
     mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd);
 }
+static void geo_big_fits_contract(void) {
+    mtl_sub_begin();
+    uint64_t g0 = geo_big_take(40ull << 20);   // allocates one 64 MiB private block
+    EXPECT("geo_big_fits: remaining 24 MiB fits in existing 64 MiB block", 1, geo_big_fits(20ull << 20));
+    EXPECT("geo_big_fits: 40 MiB does not fit alongside 40 MiB (stops hoisting before new allocation)", 0, geo_big_fits(40ull << 20));
+    geo_big_reset();
+    EXPECT("geo_big_fits: after geo_big_reset, 64 MiB fits again in same block", 1, geo_big_fits(64ull << 20));
+    uint64_t g1 = geo_big_take(40ull << 20);
+    EXPECT("geo_big_reset reuses the same private block address", 1, g0 == g1);
+    finish();
+    geo_big_trim(0, NULL);
+    res_commit();
+}
 int main(int argc,char **argv){@autoreleasepool{
     if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
     access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
     for(int m=GGPU_IND_ARRAYS;m<=GGPU_OFF;m++)gpu_setup_case(m);
+    geo_big_fits_contract();
     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

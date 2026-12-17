@@ -1,0 +1,37 @@
+# No More Heroes 3, update 1.1.1, Unreal Engine 4.26, SDK 10.4.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01007C600EB42000
+program_id	01007C600EB42000
+
+# ---- App ----
+name	No More Heroes 3
+ipa	NoMoreHeroes3.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.1.1	main=8f55f6f72c9e9f4e0b6f2872f3d6bc48	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	JACKET/Content/Paks/JACKET-Switch.pak
+zip_store	.mp4:.pak:.metallib
+
+# ---- Memory ----
+# The NPDM requests 80 MiB of system resource. The shared Unreal region and allocator hooks fit the opening in this layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+# The game sets near = 0 with nvnDeviceSetDepthMode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	No More Heroes 3 shaders

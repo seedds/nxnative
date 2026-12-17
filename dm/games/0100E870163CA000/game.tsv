@@ -48,4 +48,3 @@ shader_note	Batman: Arkham Asylum shaders
 # ---- CPU-written textures ----
 # The game writes into texture storage from the CPU without flushing (README.md, What it needs: 234,144 writes against 485 re-uploads, stale HUD sprite with tex_dirty_upload off).
 # Default off; a provisional profile never guesses it.
-tex_dirty_upload	on

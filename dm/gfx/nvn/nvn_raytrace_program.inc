@@ -187,7 +187,7 @@ static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
     rt->library = saved->library; rt->membership = saved->membership; rt->modules = saved->modules;
     rt->asSlot = saved->asSlot; rt->tag = saved->tag;
     NvProg *object = [NvProg new]; object->raytracing = rt;
-    serial_put(serial, object);
+    prog_serial_put(serial, object);
     return object;
 }
 
@@ -246,7 +246,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     recipe->library = rt->library; recipe->membership = rt->membership; recipe->modules = rt->modules;
     recipe->asSlot = rt->asSlot; recipe->tag = rt->tag;
     g_rtp_recipes[@(serial)] = recipe;
-    serial_put(serial, object); program->serial = serial; program->nstage = 0;
+    prog_serial_put(serial, object); program->serial = serial; program->nstage = 0;
     return 1;
     }
 }

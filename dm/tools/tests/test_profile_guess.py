@@ -189,6 +189,25 @@ class GlslSources(unittest.TestCase):
                 src = pg.build_sources(exefs, romfs, ['main'])
             self.assertEqual(src['graphics'][0], 'gl')
 
+    def test_explicit_graphics_override(self):
+        img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0SDLGPU\0'
+        imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            (romfs / 'a.spv').write_bytes(struct.pack('<5I', 0x07230203, 0x00010000, 0, 1, 0))
+            with (mock.patch.object(pg, 'nso', return_value=(img, '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports)):
+                auto = pg.build_sources(exefs, romfs, ['main'])
+                forced = pg.build_sources(exefs, romfs, ['main'], graphics='vulkan')
+            self.assertEqual(auto['graphics'][0], 'nvn')
+            self.assertEqual(forced['graphics'][0], 'vulkan')
+            self.assertFalse(forced['vk_capture'][0])
+            with self.assertRaises(ValueError):
+                pg.shader_sources(set(), 0, [], 0, 0, graphics='metal')
+
     def test_gl_launcher_with_embedded_nvn_shaders(self):
         imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface')]
         names = b'\0glShaderSource\0nvnQueuePresentTexture\0'

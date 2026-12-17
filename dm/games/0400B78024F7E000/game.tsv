@@ -1,0 +1,37 @@
+# Resident Evil Village Gold Edition (Switch 2), Capcom's RE Engine on SDK 20.5.15 and NVN2.
+
+# ---- Identity ----
+title_id	0400B78024F7E000
+program_id	0400B78024F7E000
+
+# ---- App ----
+name	Resident Evil Village Gold Edition
+ipa	ResidentEvilVillageGoldEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.1.0	main=328eee92f6891d596576ac495bb98c51	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The loaded modules and host hooks supply all of main's imports; subsdk0 and subsdk1 are unused.
+modules	main sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# Startup reservations reach 39.06 GiB into the alias region (32.00 GiB at main+0x7779b74 and 6.92 GiB at main+0x8889a9c).
+# Keep 640 MiB outside the 40 GiB alias region for stack and heap (heap check measured 0.12 GiB).
+mem_reserve	0xA28000000
+mem_alias	0xA00000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1400000
+
+# ---- Shader split ----
+shader_groups	re_chunk=sdf
+shader_note	Resident Evil Village Gold Edition shaders
+
+# ---- Graphics ----
+depth_mode	zero

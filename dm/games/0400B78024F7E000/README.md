@@ -1,0 +1,34 @@
+# Resident Evil Village Gold Edition (`0400B78024F7E000`)
+
+Switch 2, display version 1.1.0 from the NUP's `v0` record (with licence-only DLC `0400B78024F7F001`). Capcom's RE Engine with Havok and Wwise on Nintendo SDK 20.5.15 (`Ounce`, the same `sdk` build ID as [Resident Evil 7 Biohazard Gold Edition](../0400101024F7A000/README.md) and [Resident Evil Requiem](../0400A58024718000/README.md)) and NVN2 API 231.30. The [profile](game.tsv) uses the shared host and rewriter with no game-specific cuts or host patches.
+
+## What it needs
+
+| Setting | Why |
+|---|---|
+| `modules main sdk` | These modules and the host's hooks supply all 935 of `main`'s imports; `subsdk0` and `subsdk1` are unused. |
+| `mem_reserve 0xA28000000`, `mem_alias 0xA00000000`, `mem_stack 0x10000000` | Startup reservations reach 39.06 GiB into the alias region: 32.00 GiB at `main+0x7779b74` and 6.92 GiB at `main+0x8889a9c`. The heap request was 0.12 GiB. |
+| `app_pool 0x240000000`, `sys_resource 0x1400000` | The Switch 2 application pool is 9 GiB. The NPDM declares 20 MiB of system resource, enabling virtual address memory. |
+| `romfs_marker re_chunk_000.pak`, `zip_store .pak:.metallib`, `shader_groups re_chunk=sdf` | The two RE Engine PAKs (24.16 GB) contain [SDF shader definitions](../../../docs/reference/shaders.md#sdf-definitions-in-re-engine-paks). |
+| `depth_mode zero` | The boot log shows the game selecting near = 0 at NVN device initialization. |
+
+## Mac validation
+
+Tested on an Apple M6 (16 GB, macOS 27.3, Xcode 27.3) with `DM_ALIAS_SIZE=0xA00000000`, audio enabled, MetalFX temporal scaling (`960×540` / `1280×720` → `1920×1080`, presented at `3840×2160`), and `DM_PSO_PREPARE=0` (background prewarm of the 2,670-row `pso_manifest.tsv.gz`).
+
+From an empty save, the Mac host passed Initial Settings, the typewriter loading screen, and the opening storybook intro directly into controllable first-person gameplay in Ethan's house (`(R) Look`), where right-stick camera look and movement into the dining room rendered cleanly with 0 audio underruns and no crashes or unexpected `[RED]` lines.
+
+- **Frame rate:** **60.0 fps** locked in Ethan's house across steady-state 300-frame windows (frames 12000–14400: **59.8–60.4 fps**, frame time p50 **16.66–16.68 ms**, p95 **16.83–17.63 ms**, NVN submit+present p50 **2.55–2.69 ms**, GPU p50 **7.85–8.80 ms**).
+- **Memory:** stable across >1 minute in Ethan's house (frames 12300–16200: resident **6,317–6,424 MB**, GPU allocated **3,964–3,980 MB**, residency set **3,443 MB** / 1,924 allocations with 0 residency commits per 300 frames).
+
+## Shaders
+
+The split extracted 84,973 shaders (37,910 pixel, 32,466 vertex, 12,637 compute, 1,780 mesh, 94 domain, 46 hull, 40 geometry) and 135,879 variation pairs. All 2,299 unique shader keys in `pso_manifest.tsv.gz` matched `shader_map.tsv`.
+
+On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the focused build compiled all 11,103 paired shaders expanded from the 2,299 manifest keys with 0 failures (1 shader reported an undecoded texture binding `fp_t_cb65560_30410007`, not encountered in the opening). The opening run requested 4 additional tessellation stage keys (`9a3244648b404ba4`, `588d68b6e775f1a6`, `64f7759b5ac81815`, `e0c89a57d4ab36b4`); a follow-up build compiled all 440 shaders expanded from those 4 keys with 0 failures. Background prewarm completed all 2,670 manifest rows (2,411 render, 259 compute; 0 skipped or missing).
+
+## Open
+
+- Full 84,973-shader build, later gameplay beyond Ethan's house, final Mac app / iOS IPA builds, and iOS device validation remain open (the 40 GiB alias reservation requires `com.apple.developer.kernel.extended-virtual-addressing` on iOS).
+- The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow; the opening showed no visible artifact from it.
+- One compiled shader reported an undecoded texture binding (`fp_t_cb65560_30410007`), unencountered in the opening.

@@ -433,6 +433,49 @@ int main(int argc, char **argv) {
         assert(!memcmp(ctx.v + 20 * 8, mask, sizeof mask));
         assert(ctx.v[23 * 8] == 0xcd && ctx.v[23 * 8 + 1] == 0xab && ctx.v[23 * 8 + 2] == 0);
     }
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        int32_t samples[] = { -1, 32768, -65536, INT32_MIN, 1, INT32_MAX, 4, 0 };
+        int32_t sums[] = { 0, INT32_MIN, 2, -65536 };
+        uint64_t pair[] = { 7, UINT64_C(0x80000000ffffffff) };
+        memcpy(ctx.v + 14 * 16, samples, sizeof samples);
+        memcpy(ctx.v, pair, sizeof pair);
+        const uint32_t prog[] = {
+            0xf2f1e17c, // vsra.s32 q15, q14, #15
+            0xf2800191, // vsra.s64 d0, d1, #64
+            0xf3b01111, // vsra.u32 d1, d1, #16
+            0xe12fff1e,
+        };
+        g_last_fb_word = 0;
+        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
+        assert(!g_last_fb_word);
+        assert(!memcmp(ctx.v + 15 * 16, sums, sizeof sums));
+        memcpy(pair, ctx.v, sizeof pair);
+        assert(pair[0] == 6 && pair[1] == UINT64_C(0x800080000000fffe));
+    }
+    {
+        arm32_ctx_t ctx = {0};
+        ctx.r[13] = 0x10080000u;
+        ctx.r[2] = ctx.r[3] = 0x10001000u;
+        ctx.r[5] = 0xff018002u;
+        ctx.r[0] = 0xff0201ffu;
+        uint32_t rows[] = { 1, 2, 3, 4, 5, 6 };
+        uint32_t columns[] = { 1, 4, 2, 5, 3, 6 };
+        for (int i = 0; i < 3; i++) memcpy(ctx.v + (8 + i) * 16, columns + 2 * i, 8);
+        const uint32_t prog[] = {
+            0xe6750f90, // uhadd8 r0, r5, r0
+            0xf442058d, // vst3.32 {d16, d18, d20}, [r2]!
+            0xf423048f, // vld3.32 {d0, d1, d2}, [r3]
+            0xe12fff1e,
+        };
+        g_last_fb_word = 0;
+        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
+        assert(!g_last_fb_word && ctx.r[0] == 0xff014080u);
+        assert(ctx.r[2] == 0x10001018u && ctx.r[3] == 0x10001000u);
+        assert(!memcmp(g_guest32_base + ctx.r[3], rows, sizeof rows));
+        assert(!memcmp(ctx.v, columns, sizeof columns));
+    }
     // Test 8: SMMUL[R] / SMMLA[R] / SMMLS[R] signed arithmetic, rounding boundaries, overflow, aliasing, and reserved encodings
     {
         static const struct { int32_t a, b, ra; } cases[] = {

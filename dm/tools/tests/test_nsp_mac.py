@@ -340,39 +340,30 @@ class Nvn(Base):
             self.build_ios(False); self.assertEqual(self.ran, []); self.assertTrue(nsp.shader_lib.left_out_pulling(ios))   # no longer read: taken out with no build
 
     def test_who_reads_the_iphones_pulling_libraries(self):
-        def g(mtl4='off', pairs=False, gpu=''):
-            return types.SimpleNamespace(get=lambda k, d='': {'pso_mtl4': mtl4, 'pso_gpu': gpu}.get(k, d), table=lambda n: self.tmp / ('c1_full.tsv' if pairs else 'absent'))
+        def g(pairs=False):
+            return types.SimpleNamespace(get=lambda k, d='': d, table=lambda n: self.tmp / ('c1_full.tsv' if pairs else 'absent'))
         want = nsp.ios_wants_pulling
         self.build(True)   # the stand-in writes the file that stands for a game's shader pairs here
-        self.assertTrue(want(g(), 'none', False, {}))   # the player can turn on Metal 4/prebuild on the device
+        self.assertTrue(want(g(), 'none', False, {}))   # Metal 4/prebuild is on by default on iOS
         self.assertTrue(want(g(), 'none', True, {}))   # the Xcode copy phase takes them always
-        self.assertTrue(want(g('on'), 'none', False, {})); self.assertFalse(want(g('on'), 'none', False, {'IOS_PULL': '0'})); self.assertTrue(want(g(), 'none', False, {'IOS_PULL': '1'}))
+        self.assertFalse(want(g(), 'none', False, {'IOS_PULL': '0'}))
+        self.assertTrue(want(g(), 'none', False, {'IOS_PULL': '1'}))
         self.assertTrue(want(g(pairs=True), 'g18p', False, {}))   # the archive is made of them
+        self.assertTrue(want(g(pairs=True), 'g18p', False, {'IOS_PULL': '0'}))   # an offline archive always keeps pulling libraries
         self.assertTrue(want(g(), 'g18p', False, {}))   # no offline archive: runtime lists can still need pulling entries
-        self.assertEqual(nsp.ios_gpus('', g()), 'none'); self.assertEqual(nsp.ios_gpus('', g('on')), 'g18p'); self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p')), 'g18p,g17p'); self.assertEqual(nsp.ios_gpus('g16p', g()), 'g16p')
-        self.assertEqual(nsp.ios_gpus('', g(), 'g19p'), 'none')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'g19p'), 'g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'applegpu_g19p'), 'applegpu_g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on'), 'g18p,g19p'), 'g18p,g19p')
-        self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p'), 'g19p'), 'g19p')
-        self.assertEqual(nsp.ios_gpus('none', g('on'), 'g19p'), 'none')
-        self.assertEqual(nsp.ios_gpus('g17p', g('on'), 'g19p'), 'g17p')
-        for bad in ('none', 'g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+        self.assertEqual(nsp.ios_gpus(''), 'none')
+        self.assertEqual(nsp.ios_gpus('none'), 'none')
+        self.assertEqual(nsp.ios_gpus('g16p'), 'g16p')
+        self.assertEqual(nsp.ios_gpus('applegpu_g19p,g18p'), 'applegpu_g19p,g18p')
+        for bad in ('g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
             with self.assertRaises(nsp.BuildError, msg=bad):
-                nsp.ios_gpus('', g('on'), bad)
-            with self.assertRaises(nsp.BuildError, msg=bad):
-                nsp.ios_gpus('', g(), bad)
-        self.assertEqual(nsp.parse_args(['--default-gpu', 'g19p']).default_gpu, 'g19p')
-        self.assertIsNone(nsp.parse_args([]).default_gpu)
-        # Early validation in main() rejects invalid --default-gpu / --gpu before scanning or extraction (even on --platform mac-app).
+                nsp.ios_gpus(bad)
+        # Early validation in main() rejects invalid --gpu before scanning or extraction.
         dump = self.tmp / 'dump_early_gpu'; (dump / 'exefs').mkdir(parents=True); (dump / 'romfs').mkdir()
-        for argv, msg in (([str(dump), '--platform', 'ios', '--default-gpu', 'none'], '--default-gpu / PSO_DEFAULT_GPU'),
-                          ([str(dump), '--platform', 'mac-app', '--default-gpu', 'bad!'], '--default-gpu / PSO_DEFAULT_GPU'),
-                          ([str(dump), '--platform', 'ios', '--gpu', 'bad!'], '--gpu / PSO_GPUS')):
-            with mock.patch.object(nsp, 'scan_dump', side_effect=AssertionError('went on')), \
-                 mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('went on')), \
-                 self.assertRaisesRegex(nsp.BuildError, re.escape(msg)):
-                nsp.main(nsp.parse_args(argv))
+        with mock.patch.object(nsp, 'scan_dump', side_effect=AssertionError('went on')), \
+             mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('went on')), \
+             self.assertRaisesRegex(nsp.BuildError, re.escape('--gpu / PSO_GPUS')):
+            nsp.main(nsp.parse_args([str(dump), '--platform', 'ios', '--gpu', 'bad!']))
 
     def test_old_chain_images_go_too(self):
         self.build(True)
@@ -554,6 +545,23 @@ class EnvFile(Base):
 
     def test_missing(self):
         with self.assertRaises(nsp.BuildError): nsp.env_file_pairs(self.tmp / 'none.txt')
+
+    def test_mac_run_romfs_overlay_merges_after_env_file(self):
+        work, game, patched = self.tmp / 'work', self.tmp / 'game', self.tmp / 'patched'
+        for d in (work, game / 'RomFS', patched): d.mkdir(parents=True)
+        g = types.SimpleNamespace(table=lambda n: self.tmp / n, get={}.get)
+        parts = {}
+        cmd = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                          parts=parts, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts['env']['DM_ROMFS_OVERLAY'], '/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/mods/a:/mods/b', cmd)
+
+        ef = self.tmp / 'env.txt'; ef.write_text('DM_ROMFS_OVERLAY=/user/first\n')
+        parts2 = {}
+        cmd2 = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                           env_file=str(ef), parts=parts2, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts2['env']['DM_ROMFS_OVERLAY'], '/user/first:/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/user/first:/mods/a:/mods/b', cmd2)
 
 
 if __name__ == '__main__':

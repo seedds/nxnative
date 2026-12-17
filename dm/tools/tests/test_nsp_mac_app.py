@@ -1041,6 +1041,45 @@ class App(unittest.TestCase):
             pack_app.pack(a)
             self.assertEqual((d / "Metadata.app/Contents/Resources/control.nacp").read_bytes(), bytes(0x4000))
 
+    def test_romfs_overlay_packed_signed_reused_and_merged_at_launch(self):
+        m1, m2 = self.tmp / 'overlay_one', self.tmp / 'overlay_two'
+        (m1 / 'sub').mkdir(parents=True); (m1 / 'sub/a.txt').write_text('first')
+        m2.mkdir(); (m2 / 'b.txt').write_text('second')
+        app = self.tmp / 'Modded.app'
+        a = types.SimpleNamespace(**vars(self.args)); a.out = str(app); a.icon = None; a.romfs_overlay = [str(m1), str(m2)]
+        with contextlib.redirect_stdout(io.StringIO()) as out1:
+            pack_app.pack(a)
+        self.assertNotIn('reused (inputs unchanged)', out1.getvalue())
+        mods_root = app / 'Contents/PlugIns/Mods.bundle/Contents/Resources/mods'
+        self.assertEqual((mods_root / '000/sub/a.txt').read_text(), 'first')
+        self.assertEqual((mods_root / '001/b.txt').read_text(), 'second')
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True, capture_output=True)
+
+        # Repeat pack with unchanged overlays reuses the app.
+        with contextlib.redirect_stdout(io.StringIO()) as out2:
+            pack_app.pack(a)
+        self.assertIn('reused (inputs unchanged)', out2.getvalue())
+
+        # Launcher sets DM_ROMFS_OVERLAY to mods/000:mods/001 in priority order.
+        p = self.launch(app=app)
+        p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7)
+        expected_packed = f'{mods_root.resolve()}/000:{mods_root.resolve()}/001'
+        self.assertEqual(self.host_run()['DM_ROMFS_OVERLAY'], expected_packed)
+
+        # Runtime DM_ROMFS_OVERLAY (launch env or env.txt) takes precedence ahead of packed mods.
+        p2 = self.launch(app=app, DM_ROMFS_OVERLAY='/user/override')
+        p2.communicate(timeout=30)
+        self.assertEqual(p2.returncode, 7)
+        self.assertEqual(self.host_run()['DM_ROMFS_OVERLAY'], f'/user/override:{expected_packed}')
+
+        # Editing an overlay file invalidates reuse and updates Mods.bundle.
+        (m1 / 'sub/a.txt').write_text('updated-first')
+        with contextlib.redirect_stdout(io.StringIO()) as out3:
+            pack_app.pack(a)
+        self.assertNotIn('reused (inputs unchanged)', out3.getvalue())
+        self.assertEqual((mods_root / '000/sub/a.txt').read_text(), 'updated-first')
+
     def test_pipeline_pair_tables(self):   # the pipeline prebuild reads them beside DM_NVN_SHMAP: without them it builds nothing, though every shader library is there
         dm = self.app / 'Contents/Resources/dm'
         self.assertEqual((dm / 'shader_pairs.tsv').read_text(), 'vertex-key\tpixel-key\n')
@@ -1686,6 +1725,26 @@ class Script(unittest.TestCase):
         o, tmp = self.pack_cmd('vulkan', aoc=Path('/x/aoc'), sign='Developer ID Application: X (T)')
         self.assertEqual((o['--msl'], o['--aoc'], o['--sign']), (str(tmp / 'shader/vk'), '/x/aoc', 'Developer ID Application: X (T)'))
 
+    def test_pack_command_forwards_romfs_overlays(self):
+        tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, tmp)
+        m1, m2 = tmp / 'mod1', tmp / 'mod2'; m1.mkdir(); m2.mkdir()
+        out = tmp / 'Game.app'
+        ran = []
+        def fake_run(cmd, log, env=None, cwd=None, on_line=None, fatal=True):
+            ran.append([str(c) for c in cmd])
+            if str(cmd[1]).endswith('dm/games/settings.py'):
+                Path(cmd[5]).write_text('{"settings":[]}')
+                return
+            (out / 'Contents/MacOS').mkdir(parents=True, exist_ok=True); (out / 'Contents/MacOS/dmhost').write_bytes(b'x')
+            if on_line: on_line(f'app: {out}')
+        g = types.SimpleNamespace(id=TID, table=lambda n: tmp / 'profile' / n, get={}.get)
+        with mock.patch.object(nsp, 'run', fake_run), mock.patch.object(nsp, 'PROG', mock.Mock()):
+            nsp.mac_app(sys.executable, REPO, out, int(TID, 16), tmp, tmp / 'ex', tmp / 'patched', tmp / 'dmhost', tmp / 'font', tmp / 'shader',
+                        None, 'vulkan', 'en-US', g, 'Game', '1.0.0', f'org.nxnative.{TID.lower()}', None, '', {}, tmp, romfs_overlay=f'{m1}:{m2}')
+        pack = ran[-1]
+        overlays = [pack[i + 1] for i in range(len(pack) - 1) if pack[i] == '--romfs-overlay']
+        self.assertEqual(overlays, [str(m1), str(m2)])
+
     def test_pso_archive(self):   # an NVN game with shader pairs: its pipeline archive for this Mac's GPU, made by pso_offline.py, goes into the app
         tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, tmp)
         (tmp / 'profile').mkdir(); (tmp / 'profile/shader_pairs.tsv').write_text('v\tf\n')
@@ -2025,7 +2084,8 @@ class LastBuildRecordTest(unittest.TestCase):
                     keys=Path('/Users/test/.switch/prod.keys'),
                     build_root_path=Path('/Volumes/Builds'),
                     build_folder=Path('/Volumes/Builds/01002CD00A51C000_build'),
-                    language='ja', seen_shaders=True, prebake=False, motion=False,
+                    language='ja', exefs_patches='/mods/exefs', romfs_overlay='/mods/romfs1:/mods/romfs2',
+                    seen_shaders=True, prebake=False, motion=False,
                 )
                 dest = nsp.last_build_path(tid)
                 self.assertEqual(dest, home / 'Library/Application Support/nxnative/01002CD00A51C000/last_build.json')
@@ -2037,6 +2097,8 @@ class LastBuildRecordTest(unittest.TestCase):
                 self.assertEqual(data['buildRoot'], '/Volumes/Builds')
                 self.assertEqual(data['buildFolder'], '/Volumes/Builds/01002CD00A51C000_build')
                 self.assertEqual(data['language'], 'ja')
+                self.assertEqual(data['exefsPatchesDir'], '/mods/exefs')
+                self.assertEqual(data['romfsOverlayDir'], '/mods/romfs1:/mods/romfs2')
                 self.assertTrue(data['seenShadersOnly'])
                 self.assertFalse(data['prebakePipelines'])
                 self.assertFalse(data['enableMotion'])

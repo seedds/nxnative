@@ -31,6 +31,17 @@ static inline double nvn_link_tick_period(int rate, double vperiod, int screen_h
     return 1.0 / (double)rate;
 }
 
+// Whether a screen running at `screen_hz` (0 = unknown) is too slow to pace or FIFO-present frames targeting `target_hz`
+// (at most half the target rate, e.g. a 30 Hz AirPlay receiver or 30 Hz HDMI display for a 60 fps game).
+// Displays at 47.95 / 48 / 50 Hz keep 1:1 display-link pacing without frame-drop judder, and 30 fps games on a 30 Hz
+// display keep 1:1 30 Hz pacing (30 < 2 * 30).
+static inline int nvn_screen_too_slow(int target_hz, int screen_hz) {
+    return screen_hz > 0 && target_hz >= 2 * screen_hz;
+}
+static inline int nvn_period_hz(double period_s) {
+    return period_s > 0 ? (int)(1.0 / period_s + 0.5) : 0;
+}
+
 // Seconds the callback waits for the woken acquire's present (cb the callback's time, target_ts the update's targetTimestamp, by which the frame's GPU work must finish,
 // both CACurrentMediaTime seconds; period the link's; misses the latches in a row that timed out; woken the callbacks that woke an acquire so far, this one included;
 // drain_end: this callback ends a drain into the latch); 0 = take the queued frame at once.

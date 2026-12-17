@@ -153,6 +153,7 @@ enum Symbols {
         "DM_AUDIO_MUTE": "speaker.slash",
         "DM_FULLSCREEN": "macwindow",
         "DM_PAUSE_ON_FOCUS_LOSS": "pause.circle",
+        "DM_WINDOW_TOP": "pin",
         "DM_VIEWPORT_CUSTOM": "rectangle.inset.filled",
         "DM_VIEWPORT_SCALE": "arrow.down.right.and.arrow.up.left",
         "DM_VIEWPORT_X": "arrow.left.and.right",

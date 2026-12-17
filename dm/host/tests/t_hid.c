@@ -1143,6 +1143,19 @@ static void t_imu_sdk_handles(void) {
     CHECK(six_style_bit(0x20003) == 0 && six_style_bit(0x20004) == 1 && six_style_bit(0x10005) == 2 && six_style_bit(0x6) == 3 && six_style_bit(0x10007) == 4, "handles: style index to style bit");
     CHECK(six_style_bit(0x20005) == 2 && six_style_bit(0x20006) == 3 && six_style_bit(0x20007) == 4, "handles: device 2 is taken for every style (SDKs differ in the device they give)");
     CHECK(six_style_bit(0x0) < 0 && six_style_bit(0x2) < 0 && six_style_bit(0x8) < 0 && six_style_bit(0x30003) < 0, "handles: no style index the host knows, or device 3: none");
+    {   // ConsoleSixAxisSensor is distinct from Npad motion: handle 0x13 is not an Npad handle and its lifecycle leaves Npad motion untouched
+        uint32_t console = 0, npad_h = 0, id0 = 0;
+        SixAxisState cst = { .sampling = 99 }, nst_before = {0}, nst_after = {0};
+        CHECK(h_hid_SixHandles(&npad_h, 1, &id0, STYLE_FULLKEY) == 1 && six_connected(npad_h) && h_hid_SixStates(&nst_before, 1, &npad_h) == 1, "console sensor: Npad six-axis active before");
+        h_hid_ConsoleSensorInit();
+        h_hid_ConsoleSensorHandle(NULL);
+        h_hid_ConsoleSensorHandle(&console);
+        CHECK(console == 0x13 && six_style_bit(console) < 0 && !six_connected(console), "console sensor handle is 0x13 and distinct from Npad handles");
+        CHECK(six_states(&cst, 1, console) == 0 && cst.sampling == 0, "console sensor handle does not read Npad six-axis states");
+        h_hid_ConsoleSensorStart(&console);
+        h_hid_ConsoleSensorStop(&console);
+        CHECK(console == 0x13 && six_connected(npad_h) && h_hid_SixStates(&nst_after, 1, &npad_h) == 1 && nst_after.acc[2] == nst_before.acc[2], "console sensor lifecycle preserves handle and Npad motion state");
+    }
     // The host's own handles (GetSixAxisSensorHandles) are in the same numbering, so either kind reaches the IMU
     uint32_t h[2], id = 0;
     CHECK(h_hid_SixHandles(h, 2, &id, STYLE_FULLKEY) == 1 && h[0] == 0x3, "host handles: full key on No1 is style index 3");

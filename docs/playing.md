@@ -77,7 +77,7 @@ To quit with a controller, hold its Home button (the logo button on an Xbox or P
 
 To take a screenshot, press **Capture** (**Share** on an Xbox or PlayStation controller, including Switch 2 controllers over Bluetooth) or ⌘⇧S (**Window › Take Screenshot**). It saves the next presented frame at the game's cropped picture resolution, before window scaling and properly tone-mapped when HDR output is on, in `~/Pictures/nxnative/<title ID>/` (overridable with `DM_ALBUM_DIR`; **Window › Show Screenshots** opens the folder).
 
-**Window › Keep on Top** keeps the game window above other apps' windows for the current session while still allowing fullscreen (`DM_WINDOW_TOP=1` starts with it on).
+**Window › Keep on Top** keeps the game window above other apps' windows for the current session while still allowing fullscreen ([Keep the game window on top](settings.md#keep-the-game-window-on-top), `DM_WINDOW_TOP=1`).
 
 ### Switch 2 controllers (Mac)
 

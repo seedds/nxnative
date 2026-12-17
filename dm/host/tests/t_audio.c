@@ -154,7 +154,7 @@ static int test_rate_refused(void) {
     if (r != 0x699 || objmap_get(out) || out[0] || out[1]) { printf("FAIL 44.1 kHz open: result %#x, output %p, guest fields %u %u (0x699, none, 0 0 expected)\n", r, objmap_get(out), out[0], out[1]); return 1; }
     for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL 44.1 kHz open: a consumer is registered"); return 1; }
     *(int32_t *)prm = 0;
-    if (h_au_OpenDef0(out, prm) || out[0] != RATE || h_au_Rate(out) != RATE) { puts("FAIL the open with the default rate after the refusal"); return 1; }
+    if (h_au_OpenDef0(out, prm) || out[0] != RATE) { puts("FAIL the open with the default rate after the refusal"); return 1; }
     h_au_Close(out);
     *(int32_t *)prm = RATE;
     if (h_au_OpenDef0(out, prm)) { puts("FAIL a 48 kHz open"); return 1; }
@@ -225,6 +225,7 @@ static int test_inflight_limit(void) {
     for (int i = 0; i < QMAX; i++)
         if (!h_au_Append(out, &b[i])) { printf("FAIL inflight: append %d refused\n", i); h_au_Close(out); return 1; }
     if (h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: 65th pending append accepted"); h_au_Close(out); return 1; }
+    if (!h_au_Contains(out, &b[QMAX - 1]) || h_au_Contains(out, &b[QMAX])) { puts("FAIL pending descriptor membership across wrap"); return 1; }
 
     // Play all 64 frames without reclaiming: pending is 0, released is 64, so a 65th append must still be refused.
     pull(a, (uint8_t *)played, QMAX * sizeof pcm[0]);
@@ -233,6 +234,7 @@ static int test_inflight_limit(void) {
 
     // Reclaim one -> exactly one slot opens; Stop flushes the newly appended buffer into that slot without overflow.
     if (h_au_Released(out) != &b[0]) { puts("FAIL inflight: first reclaim wrong descriptor"); h_au_Close(out); return 1; }
+    if (h_au_Contains(out, &b[0]) || !h_au_Contains(out, &b[1])) { puts("FAIL reclaimed and released descriptor membership"); return 1; }
     if (!h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: append after one reclaim refused"); h_au_Close(out); return 1; }
     if (h_au_Append(out, &b[QMAX + 1])) { puts("FAIL inflight: second append after one reclaim accepted"); h_au_Close(out); return 1; }
     h_au_Stop(out);
@@ -446,10 +448,10 @@ static int test_live_mute(void) {
 int main(void) {
     if (test_dump_per_output()) return 1;
     if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
-    char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
+    uint32_t out[16]; char ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;
-    if (h_au_Ch(out) != 2 || h_au_Rate(out) != 48000 || h_au_State(out) != STATE_STOPPED) { puts("FAIL parameters"); return 1; }
+    if (out[1] != 2 || out[0] != 48000 || h_au_State(out) != STATE_STOPPED) { puts("FAIL parameters"); return 1; }
     for (int i = 0; i < 3; i++) { set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]); if (!h_au_Append(out, &b[i])) return 1; }
     if (h_au_Released(out)) { puts("FAIL buffers released before start"); return 1; }
     uint64_t t0 = now_ns(); h_au_Start(out);

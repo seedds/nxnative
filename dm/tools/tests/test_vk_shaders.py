@@ -663,6 +663,48 @@ class ShaderTable(unittest.TestCase):
         self.assertIn('comp', run.call_args_list[1].args[0])
         self.assertNotIn('--msl', run.call_args_list[2].args[0])
 
+    def test_aliased_bindings_get_distinct_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            spv = Path(td) / 'aliased.spv'
+            spv.write_bytes(spirv_with_bindings([(10, 2, 0), (11, 2, 0), (12, 2, 0), (20, 3, 0)]))
+            reflection = {
+                'entryPoints': [{'name': 'main', 'mode': 'frag'}],
+                'textures': [
+                    {'type': 'sampler2D', 'name': '_10', 'set': 2, 'binding': 0},
+                    {'type': 'sampler2D', 'name': '_11', 'set': 2, 'binding': 0},
+                    {'type': 'sampler2D', 'name': '_12', 'set': 2, 'binding': 0},
+                ],
+                'ubos': [{'type': '_U', 'name': '_20', 'set': 3, 'binding': 0}],
+            }
+            rewritten_bindings = {}
+
+            def cross(args, **kwargs):
+                if '--reflect' in args:
+                    return SimpleNamespace(stdout=json.dumps(reflection), stderr='', returncode=0)
+                in_spv = Path(args[1]).read_bytes()
+                words = list(struct.unpack(f'<{len(in_spv) // 4}I', in_spv))
+                dec = vs.decorations(words)
+                rewritten_bindings.update({vid: d['binding'] for vid, d in dec.items()})
+                name = args[args.index('--rename-entry-point') + 2]
+                output = Path(args[args.index('--output') + 1])
+                output.write_text(
+                    f'fragment void {name}(constant int& u [[buffer(0)]], '
+                    f'texture2d<float> a [[texture({dec[10]["binding"]})]], '
+                    f'texture2d<float> b [[texture({dec[11]["binding"]})]], '
+                    f'texture2d<float> c [[texture({dec[12]["binding"]})]], '
+                    f'sampler sa [[sampler({dec[10]["binding"]})]], '
+                    f'sampler sb [[sampler({dec[11]["binding"]})]], '
+                    f'sampler sc [[sampler({dec[12]["binding"]})]]) {{ }}\n'
+                )
+                return SimpleNamespace(stdout='', stderr='', returncode=0)
+
+            with patch.object(vs.subprocess, 'run', side_effect=cross):
+                row = translate_file(spv, td)
+
+        self.assertEqual(row[1], 'frag')
+        self.assertEqual((rewritten_bindings[10], rewritten_bindings[11], rewritten_bindings[12]), (0, 1, 2))
+        self.assertEqual(row[2], ['c:2.0=0', 'c:2.0=1', 'c:2.0=2', 'u:3.0=0'])
+
 
 if __name__ == '__main__':
     unittest.main()

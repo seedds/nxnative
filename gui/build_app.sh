@@ -20,10 +20,22 @@ for arg in "$@"; do
     fi
 done
 
-echo "Building NxNativeGUI (release, version ${APP_VERSION}, build ${BUILD_NUMBER})..."
-swift build --package-path "$SCRIPT_DIR" -c release ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
+# Xcode 27's default swiftbuild backend links with LC_BUILD_VERSION sdk=15.0 even when
+# compiling against MacOSX27.x.sdk, forcing SwiftUI on macOS 27 into the legacy
+# NSButtonAppearanceBasedVisualProvider compatibility bridge whose _NSWidgetContentStyle
+# re-dirties needsUpdateConstraints during _layoutViewTree (#4167). Stamp the active SDK
+# version explicitly while keeping the macOS 15.0 deployment target.
+SDK_VERSION="$(xcrun --show-sdk-version)"
+SWIFT_BUILD_ARGS=(
+    --package-path "$SCRIPT_DIR"
+    -c release
+    -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VERSION"
+)
 
-BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} --show-bin-path)"
+echo "Building NxNativeGUI (release, version ${APP_VERSION}, build ${BUILD_NUMBER}, sdk ${SDK_VERSION})..."
+swift build "${SWIFT_BUILD_ARGS[@]}" ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
+
+BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} --show-bin-path)"
 EXECUTABLE="$BIN_DIR/NxNativeGUI"
 if [[ ! -x "$EXECUTABLE" ]]; then
     echo "Error: expected executable at $EXECUTABLE" >&2

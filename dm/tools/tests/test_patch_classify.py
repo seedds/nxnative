@@ -294,7 +294,7 @@ class PatchClassification(unittest.TestCase):
         self.assertEqual(patch_classify.audit(), [])
         recs = patch_classify.inventory(include_host_and_switches=True)
         tables = {r['table'] for r in recs}
-        self.assertLessEqual({'MATCH_CUTS', 'MATCH_STUBS', 'MATCH_FRAME_STEP', 'CUTS', 'STUBS', 'FRAME_STEP', 'host_table', 'shader_rule', 'profile_switch'}, tables)
+        self.assertLessEqual({'MATCH_CUTS', 'MATCH_STUBS', 'MATCH_FRAME_STEP', 'CUTS', 'FRAME_STEP', 'host_table', 'shader_rule', 'profile_switch'}, tables)
         # Engine-wide rules from engine_patches.py are classified as now='engine'.
         engine_recs = [r for r in recs if r['source'] == 'dm/tools/engine_patches.py']
         self.assertGreaterEqual(len(engine_recs), 12)
@@ -310,8 +310,11 @@ class PatchClassification(unittest.TestCase):
         dsr_lim = by_key[('dm/games/01004AB00A260000/patches.py', 'frame limiter target 30 → 60 fps')]
         self.assertEqual(dsr_lim['locator'], 'structural')
         botw = by_key[('dm/games/01007EF00011E000/patches.py', 'VFR frame step')]
-        self.assertEqual(botw['locator'], 'fingerprint + find')
-        self.assertEqual(botw['fns'], 12)
+        self.assertEqual(botw['locator'], 'structural')
+        self.assertEqual(botw['fns'], 9)
+        botw_rs = by_key[('dm/games/01007EF00011E000/patches.py', 'render scale')]
+        self.assertEqual(botw_rs['locator'], 'structural')
+        self.assertEqual(botw_rs['fns'], 1)
         tgaa = by_key[('dm/games/010036E00FB20000/patches.py', 'The Great Ace Attorney Chronicles 60 fps')]
         self.assertEqual(tgaa['locator'], 'fingerprint')
         self.assertEqual(tgaa['fns'], 3)

@@ -4,6 +4,13 @@ The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/s
 
 ## ARM32 translation
 
+### ARM32 shift accumulation and interleaved triples
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf2f1e17c` in a mixing loop, then `0xe6750f90` or `0xf442058d` during startup.
+- **Cause:** The translator lacked VSRA, UHADD8 and three-register interleaved stores. It also treated shifts with bit 7 set and bits 21–19 clear as modified immediates.
+- **Fix:** Emit SSRA or USRA with the old destination as the accumulator, including the 64-bit lane form. Use UHADD for independent byte averages. Lower VLD3 and VST3 through consecutive scratch vectors so a two-register stride in the guest still interleaves correctly and writeback advances by 24 bytes.
+- **Found on:** [No More Heroes 2](../../dm/games/010071400F204000/README.md#found-on-this-game).
+
 ### ARM and Thumb interworking
 
 - **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.
@@ -123,7 +130,7 @@ To enroll a cut for any game's own module:
 
 - **Symptom:** community ExeFS code mods (`<build ID>.ips`, IPS32, or IPSwitch `*.pchtxt`) are ignored during packing, or applying them after rewriting leaves `x18` uses (which Apple's kernel may clobber, e.g. truncated glyph rows in Ocarina of Time's Fast Travel menu), system calls, timers, misaligned stack frames, and unordered exclusives unrewritten and fails on iOS's signed code pages.
 - **Cause:** Atmosphère and emulators patch the raw NSO before loading; nxnative rewrites NSOs offline (`patch_nso.py`) and maps executable pages read-execute (signed on iOS). Mod code must enter before relayout and rewriting so Apple-platform instruction rewrites and `.data` page shifts apply to it.
-- **Fix:** `dm/tools/exefs_patch.py` parses IPS, IPS32, and `.pchtxt` files from `DM_EXEFS_PATCHES` (`--exefs-patches` in `scripts/build_ipa_from_nsp.py`, colon-separated priority order). `patch_nso.py` applies matching files to the raw NSO image before `mod_layout.relayout_module()` and before the rewrite scan, failing closed on missing folders, folders holding module binaries (`main`, `main.npdm`, `sdk`, `rtld`, `subsdk<N>`), malformed files, out-of-image writes, conflicting writes between patches, or overlaps with rewriter cuts, observation gates, and stubs. `code_words` classifies patched `.text` words reachable from hook sites and function prologues as code and passes the remaining inline data ranges to both `mod_layout` and `DATA_BLOCKS`. When patches are baked in, `<module>.exefs.tsv` records their FNV-1a 64 hashes and is packed into both Mac apps and IPAs, and the host lists each one at start (a `mods:` line, `hle_mods.c`); unmodded builds write no `.exefs.tsv`. `build_ipa_from_nsp.py` keys the rewrite on `exefs_patch.py`, `DM_EXEFS_PATCHES`, the patch files, and folder listings.
+- **Fix:** `dm/tools/exefs_patch.py` parses IPS, IPS32, and `.pchtxt` files from `DM_EXEFS_PATCHES` (`--exefs-patches` in `scripts/build_ipa_from_nsp.py`, colon-separated priority order, walking subdirectories deterministically so standard Atmosphère `exefs_patches/<ModName>/<build ID>.ips` trees work directly alongside flat folders). `patch_nso.py` applies matching files to the raw NSO image before `mod_layout.relayout_module()` and before the rewrite scan, failing closed on missing folders, folders holding module binaries (`main`, `main.npdm`, `sdk`, `rtld`, `subsdk<N>`), malformed files, out-of-image writes, conflicting writes between patches, or overlaps with rewriter cuts, observation gates, and stubs. `code_words` classifies patched `.text` words reachable from hook sites and function prologues as code and passes the remaining inline data ranges to both `mod_layout` and `DATA_BLOCKS`. When patches are baked in, `<module>.exefs.tsv` records their FNV-1a 64 hashes and short names (relative path inside the patch root for nested files) and is packed into both Mac apps and IPAs, and the host lists each one at start (a `mods:` line, `hle_mods.c`); unmodded builds write no `.exefs.tsv`. `build_ipa_from_nsp.py` keys the rewrite on `exefs_patch.py`, `DM_EXEFS_PATCHES`, the patch files, and recursive folder listings, and emits a `[RED]` warning when `--exefs-patches` matches zero modules across the build.
 - **Check:** `dm/tools/tests/test_exefs_patch.py` tests IPS/IPS32/pchtxt parsing, fail-closed validation, `code_words`, end-to-end `patch_nso.py` rewriting (mod `x18` rewritten, inline data preserved, `.data` writes and `adrp` shifted by `mod_layout`), and `build_ipa_from_nsp.py` option/fingerprint wiring.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #3158, issue #2294).
 
@@ -420,6 +427,14 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_tail_call.py` covers both forms and rejects each broken proof with synthetic AArch64 instructions; no game assets are required by the tests. The function form was measured on real framed tail calls through other registers in Unity mains, whose shapes it must accept.
 
 ## Exclusive windows
+
+### Store-first compare-exchange loops
+
+- **Symptom:** `AssertionError: branch into window 36560c` while rewriting Super Mario Party 1.0.0 `main`.
+- **Cause:** the compiler placed `stlxr; cbnz status, load` before `ldaxr; cmp; b.eq store; b clrex`. The linear window scan paired that load with a later unrelated store in address order, causing a branch between them to look like an interior window entry; without a later store, rewriting an `x18` instruction between the load and backward store separately would also disturb the exclusive reservation.
+- **Fix:** `split_window` in `patch_nso.py` also recognizes a straight-line exclusive load followed by `b.eq` to a preceding matching `st(l)xr*`/`st(l)xp` + `cbnz status, load` pair whose unequal fall-through clears the reservation via `clrex` or `b clrex`. When the store has no fall-through (preceded by `b`, `ret`, `br`, `udf`, `brk`, or `hlt`), both parts flow through the split-window path (`site_retry_window` under one `x18` stand-in prologue, same-/cross-function and jump-table interior entry checks, and `sites.tsv`/`changed.tsv`/`in_windows` coverage). When the store already belongs to an earlier forward window, `find_windows` skips the linear scan so `retry_block` handles it. `split_window`'s unconditional-branch tail scan also stops at `clrex`. Unrecognized indirect entries are not proven absent.
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md#found-on-this-game), base game 1.0.0.
+- **Check:** `dm/tools/tests/test_exclusive_windows.py` covers store-first copies, `sites.tsv`/`changed.tsv` spans, later unrelated stores (including after `clrex`), forward-window retry blocks with a later unrelated store, non-`x18` loops around an `x18` gap, and rejection of mismatched address/width, missing `clrex`, fall-through into the store, and same-/cross-function entries into the tail.
 
 ### Split exclusive windows across an unconditional branch
 

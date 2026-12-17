@@ -164,5 +164,5 @@ int main(void){@autoreleasepool{mtl_init();
     run(NVN_FORMAT_RGBA_ASTC_6x6,9753,uncached,1,NVN_TEXTURE_FLAGS_IMAGE);   // IMAGE on a block-compressed format: shaders cannot write it (Pokemon Pokopia's icons)
     run(NVN_FORMAT_RGBA_ASTC_6x6_SRGB,9754,uncached,2,NVN_TEXTURE_FLAGS_SPARSE);
     run3d(9760,0,1);run3d(9761,NVN_TEXTURE_FLAGS_IMAGE,0);
-    if (DM_GAME_TEX_DIRTY_UPLOAD) sparse_cpu_alias();
+    sparse_cpu_alias();
     printf("t_initial_uncached: %d checks, %d failed\n",checks,failed);return failed!=0;}}

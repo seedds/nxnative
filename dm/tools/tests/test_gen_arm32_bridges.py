@@ -10,6 +10,13 @@ gb = importlib.util.module_from_spec(spec); spec.loader.exec_module(gb)
 
 
 class GenArm32BridgesTest(unittest.TestCase):
+    def test_nvn_separate_handles_are_structs_only_on_return(self):
+        for kind in ('Texture', 'Sampler'):
+            handle = f'NVNseparate{kind}Handle'
+            self.assertEqual(gb.classify_ret(handle), 'R')
+            self.assertEqual(gb.classify_param(handle + ' h', f'nvnCommandBufferBindSeparate{kind}', 3), 'l')
+        self.assertEqual(gb.classify_ret('NVNtextureHandle'), 'l')
+
     def test_mount_system_data_keeps_u64_id_in_j_variant(self):
         m = '_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm'
         params = ['const char *name', 'uint64_t id', 'void *cache', 'size_t sz']

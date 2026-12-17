@@ -1,6 +1,7 @@
-// Alias-scope tracking for relaxed draw passes (ad_pass, ad_note, ad_draw in nvn_mtl.m):
-// checks heap-aliased attachment/resolve detection, pool-relative fragment texture handles (S.tex_base != 0 and slot 0),
-// bindless image pools (NVN_RB_IMGP), read-only storage buffers (sb_ro), task/mesh/lean-geometry storage writers,
+// Alias-scope tracking for relaxed draw passes (ad_pass, ad_note, ad_draw, ad_draw_stage in nvn_mtl.m):
+// checks heap-aliased attachment/resolve detection, pool-relative slot texture handles across vertex,
+// domain, task/mesh, lean-geometry and fragment stages (including S.rast_discard and late g_treg resolution),
+// bindless image/texture reads, read-only storage buffers (sb_ro), task/mesh/lean-geometry storage writers,
 // descriptor release on rp_end, and zero bookkeeping when draw_barriers is full.
 #include "../nvn/nvn_mtl.m"
 uint64_t g_t0_ns;
@@ -218,6 +219,84 @@ int main(void) { @autoreleasepool {
     imgw0 = g_ad_imgw;
     ad_draw(p_raster);
     CHECK("Lean geometry image write under g_geo_mesh.on marks g_ad_all", g_ad_imgw == imgw0 + 1 && g_ad_all == 1);
+    g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
+    rp_end();
+
+    // Pass 9 (relaxed): vertex-stage NVN_RB_TEX reading an aliased texture on a dirty heap must flush mid-pass (also with S.rast_discard = 1).
+    ad_clear(); ad_note(d1);
+    S.tex[0][0] = 5;   // pool-relative handle 5 -> host tid 69 (t2_view on heap)
+    NvProg *p_vs_tex = [NvProg new]; NvShader *vs_tex = [NvShader new]; vs_tex->stage = 0;
+    vs_tex->rf.nb = 1; vs_tex->rf.b[0].kind = NVN_RB_TEX; vs_tex->rf.b[0].reg = 0;
+    p_vs_tex->sh[0] = vs_tex;
+    S.rast_discard = 1;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    mid0 = g_ad_mid;
+    ad_draw(p_vs_tex);
+    CHECK("Vertex-stage slot texture on dirty heap triggers mid-pass flush (rast_discard=1)", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    S.rast_discard = 0;
+    rp_end();
+
+    // Pass 10 (relaxed): vertex-stage bindless read (NVN_RB_TEXU) triggers unnamed mid-pass flush, while fragment-only bindless read is skipped under rast_discard=1.
+    ad_clear(); ad_note(d1);
+    NvProg *p_fs_bl = [NvProg new]; NvShader *fs_bl = [NvShader new]; fs_bl->stage = 1;
+    fs_bl->rf.nb = 1; fs_bl->rf.b[0].kind = NVN_RB_TEXU; fs_bl->rf.b[0].reg = 0;
+    p_fs_bl->sh[1] = fs_bl;
+    S.rast_discard = 1;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    midbl0 = g_ad_mid_bl;
+    ad_draw(p_fs_bl);
+    CHECK("Fragment-only bindless read skipped under rast_discard=1", g_ad_mid_bl == midbl0 && g_ad_flushed == 0);
+    NvProg *p_vs_bl = [NvProg new]; NvShader *vs_bl = [NvShader new]; vs_bl->stage = 0;
+    vs_bl->rf.nb = 1; vs_bl->rf.b[0].kind = NVN_RB_TEXU; vs_bl->rf.b[0].reg = 0;
+    p_vs_bl->sh[0] = vs_bl;
+    ad_draw(p_vs_bl);
+    CHECK("Vertex-stage bindless read triggers unnamed mid-pass flush (rast_discard=1)", g_ad_mid_bl == midbl0 + 1 && g_ad_flushed == 1);
+    S.rast_discard = 0;
+    rp_end();
+
+    // Pass 11 (relaxed): domain shader in pr->sh[0] (stage == 4) reads S.tex[4] and flushes on dirty heap.
+    ad_clear(); ad_note(d1);
+    S.tex[4][1] = 5;
+    NvProg *p_tes_tex = [NvProg new]; NvShader *tes_tex = [NvShader new]; tes_tex->stage = 4;
+    tes_tex->rf.nb = 1; tes_tex->rf.b[0].kind = NVN_RB_TEX; tes_tex->rf.b[0].reg = 1;
+    p_tes_tex->sh[0] = tes_tex;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    mid0 = g_ad_mid;
+    ad_draw(p_tes_tex);
+    CHECK("Domain shader (pr->sh[0], stage 4) slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    rp_end();
+
+    // Pass 12 (relaxed): task shader late-resolved texture (unresolved at ad_draw, resolved before ad_draw_stage) triggers mid-pass flush.
+    ad_clear(); ad_note(d1);
+    S.tex[3][0] = 6;   // host tid 70 (not in g_treg yet)
+    NvShader *ts_tex = [NvShader new]; ts_tex->stage = 3;
+    ts_tex->rf.nb = 1; ts_tex->rf.b[0].kind = NVN_RB_TEX; ts_tex->rf.b[0].reg = 0;
+    g_mtk.on = 1; g_mtk.ts = ts_tex; g_mtk.ms = nil;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    mid0 = g_ad_mid;
+    ad_draw(p_raster);
+    CHECK("Unresolved task slot texture does not poison seen cache before encode_args", g_ad_mid == mid0 && g_ad_flushed == 0);
+    reg_view(64 + 6, t2_view);
+    ad_draw_stage(ts_tex, 3);
+    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw_stage once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    g_mtk.on = 0; g_mtk.ts = nil;
+    rp_end();
+
+    // Pass 13 (relaxed): lean geometry shader slot texture triggers mid-pass flush.
+    ad_clear(); ad_note(d1);
+    S.tex[2][0] = 5;
+    NvShader *gs_tex = [NvShader new]; gs_tex->stage = 2;
+    gs_tex->rf.nb = 1; gs_tex->rf.b[0].kind = NVN_RB_TEX; gs_tex->rf.b[0].reg = 0;
+    g_geo_mesh.on = 1; g_geo_mesh.lean = gs_tex;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    mid0 = g_ad_mid;
+    ad_draw(p_raster);
+    CHECK("Lean geometry slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
     rp_end();
 

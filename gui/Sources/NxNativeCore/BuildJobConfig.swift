@@ -55,6 +55,7 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var program: Int? = nil
     public var language: String = ""
     public var exefsPatchesDir: String = ""
+    public var romfsOverlayDir: String = ""
 
     // iOS options
     public var romfsMode: RomFSMode = .bundle
@@ -197,6 +198,7 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
         }
         appendOption(&args, "--language", language)
         appendOption(&args, "--exefs-patches", exefsPatchesDir)
+        appendOption(&args, "--romfs-overlay", romfsOverlayDir)
 
         if platform == .ios {
             if romfsMode == .separate {

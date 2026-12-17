@@ -47,7 +47,6 @@ sys_resource	0x0
 # its texels into a memory pool with the CPU and the host never uploads them. `packaged textures: first uploads 0` in the
 # log is the tell. The Great Ace Attorney Chronicles had exactly this black screen, and docs/reference/services.md names
 # tex_dirty_upload handles pools written with no flush (host flush upload is always on for flushed storages).
-tex_dirty_upload	on
 
 # ---- Shader split ----
 # The shaders are not in RomFS: 1090 GLSLC compiler outputs (magic 0x19866891) are compiled into main's read-only segment and

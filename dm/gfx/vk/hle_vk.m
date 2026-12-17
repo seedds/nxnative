@@ -905,10 +905,15 @@ VK(vkGetPhysicalDeviceSurfaceFormats2KHR, VkResult, VkPhysicalDevice pd, const V
     if (f) for (uint32_t i = 0; i < *n; i++) f[i].surfaceFormat = formats[i];
     return result;
 }
+static const VkPresentModeKHR surface_present_modes[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+};
 VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkPresentModeKHR *m) {
-    (void)pd; (void)s; if (!m) { *n = 1; return VK_SUCCESS; }
-    if (!*n) return VK_INCOMPLETE;
-    *n = 1; m[0] = VK_PRESENT_MODE_FIFO_KHR; return VK_SUCCESS;
+    (void)pd; (void)s;
+    const uint32_t k = sizeof surface_present_modes / sizeof *surface_present_modes;
+    if (!m) { *n = k; return VK_SUCCESS; }
+    uint32_t c = umin(*n, k); memcpy(m, surface_present_modes, c * sizeof *m); *n = c; return c < k ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 // ---------- Device and queue ----------
@@ -4386,8 +4391,9 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
     int crop[4]; dm_vi_layer_crop(crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         VkSwapchainKHR sc = pi->pSwapchains[i]; uint32_t k = pi->pImageIndices[i];
-        int fit = crop[2] > 0 && crop[3] > 0 && k < sc->n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
-        if (k < sc->n) {
+        uint32_t n = umin(sc->n, (uint32_t)(sizeof sc->img / sizeof *sc->img));
+        int fit = crop[2] > 0 && crop[3] > 0 && k < n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
+        if (k < n) {
             uint64_t tk = mtl_present_ext(sc->img[k]->serial, 1.0 / mtl_fps_target(), (__bridge void *)g_ev, v, fit ? crop : NULL, 0);   // top row first
             pthread_mutex_lock(&sc->mu);
             sc->ticket[k] = tk;

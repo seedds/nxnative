@@ -576,21 +576,28 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             count[pair] = dims[0]   # arrays occupy consecutive slots in a descriptor set
     pcs = refl.get('push_constants', [])
     if len(pcs) > 1: red(f'{path}: {len(pcs)} push constant blocks')
+    # Each decorated SPIR-V variable needs its own Metal slot / argument-buffer ID even when multiple
+    # variables alias the same Vulkan (set, binding) (legal in SPIR-V; Metal rejects duplicate indices).
+    vars_ = []
+    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0), t[0])):
+        if 'binding_at' not in d: continue
+        pair = (d.get('set', 0), d['binding'])
+        kind = by_pair.get(pair)
+        if not kind: continue   # declared but unused: spirv-cross drops it
+        vars_.append((vid, pair, kind, count[pair], d['binding_at']))
     # Keep sets discrete until their combined per-stage bindings exceed Apple's Metal limits; moving a set costs a buffer slot.
     set_counts = {}
-    dynamic_sets = {pair[0] for pair, kind in by_pair.items() if kind in ('u', 'b')}
-    for pair, kind in by_pair.items():
+    dynamic_sets = {pair[0] for _, pair, kind, _, _ in vars_ if kind in ('u', 'b')}
+    for _, pair, kind, n, _ in vars_:
         per_set = set_counts.setdefault(pair[0], {'buffer': 0, 'texture': 0, 'sampler': 0})
-        n = count[pair]
         if kind in ('u', 'b'): per_set['buffer'] += n
         if kind in ('t', 'c'): per_set['texture'] += n
         if kind in ('s', 'c'): per_set['sampler'] += n
     argsets = []
     def binding_totals():
         totals = {'buffer': int(bool(pcs)), 'texture': 0, 'sampler': 0}
-        for pair, kind in by_pair.items():
+        for _, pair, kind, n, _ in vars_:
             if pair[0] in argsets: continue
-            n = count[pair]
             if kind in ('u', 'b'): totals['buffer'] += n
             if kind in ('t', 'c'): totals['texture'] += n
             if kind in ('s', 'c'): totals['sampler'] += n
@@ -612,31 +619,28 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     argsets.sort()
     # Vulkan descriptor arrays consume one binding. In a Metal argument buffer each element needs its own ID.
     arg_ids, next_id = {}, dict.fromkeys(argsets, 0)
-    for pair in sorted(count):
+    for vid, pair, _, n, _ in vars_:
         s, _ = pair
         if s not in next_id: continue
-        arg_ids[pair] = next_id[s]
-        next_id[s] += count[pair]
-    slots, nxt, res = {}, {'buffer': 0, 'texture': 0, 'sampler': 0}, []
-    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0))):
-        if 'binding_at' not in d: continue
-        pair = (d.get('set', 0), d['binding'])
-        kind = by_pair.get(pair)
-        if not kind: continue   # declared but unused: spirv-cross drops it
-        if pair in arg_ids:
-            words[d['binding_at']] = arg_ids[pair]
+        arg_ids[vid] = next_id[s]
+        next_id[s] += n
+    nxt, res = {'buffer': 0, 'texture': 0, 'sampler': 0}, []
+    for vid, pair, kind, k, binding_at in vars_:
+        if vid in arg_ids:
+            words[binding_at] = arg_ids[vid]
             continue
-        if pair in slots: n = slots[pair]
+        if kind == 'c':
+            n = max(nxt['texture'], nxt['sampler'])
+            nxt['texture'] = nxt['sampler'] = n + k
         else:
-            cls, k = SLOT_CLASS[kind], count[pair]; n = nxt[cls]; nxt[cls] += k
-            if kind == 'c': nxt['sampler'] = max(nxt['sampler'], n + k)
-            slots[pair] = n; res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
-        words[d['binding_at']] = n
+            cls = SLOT_CLASS[kind]; n = nxt[cls]; nxt[cls] += k
+        res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
+        words[binding_at] = n
     pc_slot = nxt['buffer'] if pcs else None
     if pcs: nxt['buffer'] += 1
     ab_slot = {}
     for s in argsets: ab_slot[s] = nxt['buffer']; nxt['buffer'] += 1
-    dyn = [p for p in sorted(count) if p[0] in argsets and by_pair[p] in ('u', 'b')]
+    dyn = [(vid, pair) for vid, pair, kind, _, _ in vars_ if pair[0] in argsets and kind in ('u', 'b')]
     dyn_slot = None
     if dyn: dyn_slot = nxt['buffer']; nxt['buffer'] += 1
     if any(nxt[cls] > limit for cls, limit in METAL_BINDING_LIMITS.items()): red(f'{path}: resource slots exceeded {nxt}')
@@ -653,7 +657,7 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         cmd += ['--msl-argument-buffers', '--msl-argument-buffer-tier', '1']
         for s in range(8):
             if s not in argsets: cmd += ['--msl-discrete-descriptor-set', str(s)]
-        for s, b in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[s, b])]
+        for vid, (s, _) in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[vid])]
     if stage in ('vert', 'tese'): cmd.append('--flip-vert-y')
     if stage == 'tesc': cmd.append('--msl-multi-patch-workgroup')
     if stage == 'tese': cmd.append('--msl-raw-buffer-tese-input')
@@ -683,15 +687,17 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         names = {}   # (set, member name) → argument-buffer ID
         for s, body in re.findall(r'struct spvDescriptorSetBuffer(\d+)\s*\{(.*?)\};', src, re.S):
             for name, i in re.findall(r'(\w+)\s+\[\[id\((\d+)\)\]\]', body): names[(int(s), name)] = int(i)
-        by_arg_id = {(s, i): b for (s, b), i in arg_ids.items()}
+        by_arg_id = {(pair[0], arg_ids[vid]): pair[1] for vid, pair, _, _, _ in vars_ if vid in arg_ids}
         for s in argsets:
             if not param(rf'spvDescriptorSet{s}', ab_slot[s]): continue   # the shader uses nothing of the set
             ids = {i for (t, _), i in names.items() if t == s}
-            for p, i in arg_ids.items():
+            for vid, p, kind, k, _ in vars_:
+                if vid not in arg_ids: continue
+                i = arg_ids[vid]
                 if p[0] != s or i not in ids: continue
-                if by_pair[p] == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
-                array = f'*{count[p]}' if count[p] > 1 else ''
-                res.append(f'{by_pair[p].upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
+                if kind == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
+                array = f'*{k}' if k > 1 else ''
+                res.append(f'{kind.upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
         if param(r'spvDynamicOffsets', dyn_slot):
             res.append(f'q:0.0={dyn_slot}')
             for s, name, i in sorted(set(re.findall(r'spvDescriptorSet(\d+)\.(\w+)\s*\+\s*spvDynamicOffsets\[(\d+)\]', src))):

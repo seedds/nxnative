@@ -154,9 +154,15 @@ class Nup:
         magic, hsize, _, toc_off, toc_size, toc_sha, self.blob, fsize, npkg, flags, self.uuid, _ = SUPER.unpack_from(self.mm)
         if magic[:3] != b'NUP': raise Error(f'{self.path}: not a NUP')
         if magic[3] != 1: raise Error(f'{self.path}: NUP format version {magic[3]}; this reads version 1')
-        if hsize < SUPER.size or toc_off != hsize or flags: raise Error(f'{self.path}: unsupported NUP header')
-        if fsize != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, its header says {fsize:,} (copied or downloaded partly?)')
-        if self.blob < toc_off + toc_size or self.blob % 16 or self.blob > fsize: raise Error(f'{self.path}: TOC and data regions overlap')
+        if hsize < SUPER.size or toc_off < hsize or flags: raise Error(f'{self.path}: unsupported NUP header')
+        if toc_off == hsize:   # SPEC §2: the TOC right after the header, then the blob region up to file_size
+            if fsize != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, its header says {fsize:,} (copied or downloaded partly?)')
+            if self.blob < toc_off + toc_size or self.blob % 16 or self.blob > fsize: raise Error(f'{self.path}: TOC and data regions overlap')
+        else:
+            # The TOC written last, after the data: the data then lies between the header and the TOC, and the TOC must end the file, which is what tells a cut copy.
+            # Such a producer's 0x38 and 0x40 are not blob_offset and file_size (The Witcher 3's LZ4B NUP has the file's length and the sum of its files' sizes there), so they are not read.
+            if toc_off + toc_size != len(self.mm): raise Error(f'{self.path}: {len(self.mm):,} bytes, but its table of contents ends at {toc_off + toc_size:,} (copied or downloaded partly?)')
+            self.blob, fsize = hsize, toc_off
         toc = self.mm[toc_off:toc_off + toc_size]
         self.toc_sha = toc_sha
         if hashlib.sha256(toc).digest() != toc_sha: raise Error(f'{self.path}: table of contents does not match its SHA-256 (damaged file)')

@@ -1,0 +1,36 @@
+# Overcooked! 2 – Nintendo Switch 2 Edition, 1.0.19 (Unity 6000.0.46f1 IL2CPP, FMOD, SDK 20.5.14 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	04006FD0080B2001
+program_id	04006FD0080B2001
+
+# ---- App ----
+name	Overcooked! 2 – Nintendo Switch 2 Edition
+ipa	Overcooked2NintendoSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.19	main=973e1bd527ceda02c8c1c432c3904849	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity maps its own regions inside the 9 GiB Switch 2 application pool.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+
+# ---- Graphics ----
+# The game sets NVN2's near depth to zero; the offline pipelines use the same convention.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Overcooked! 2 – Nintendo Switch 2 Edition shaders

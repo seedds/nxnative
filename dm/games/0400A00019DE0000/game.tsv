@@ -1,0 +1,37 @@
+# Hades II – Nintendo Switch 2 Edition (Supergiant Games' engine on NVN2, FMOD), display version 1.0.132876 (NUP labelled v327680, base v0, SDK 20.5.15 Ounce).
+# The 84 unique shaders live in Shaders/NVN2/bin (.vert / .frag; 87 BNSH files). The ExeFS has only main and sdk.
+# main's EOS_* imports (Epic Online Services, from nro/EOSSDK-Switch-Shipping.nro) stay offline: no NRR is loaded into live online services.
+
+# ---- Identity ----
+title_id	0400A00019DE0000
+program_id	0400A00019DE0000
+
+# ---- App ----
+name	Hades II – Nintendo Switch 2 Edition
+ipa	HadesIISwitch2.ipa
+app_category	public.app-category.action-games
+# the right stick aims (ManualAiming weapons, matching the Switch 1 edition)
+pad_layout	full
+
+# ---- Versions ----
+# The supplied NUP is labelled v327680 and stores 1.0.132876 in its base package (v0), plus a licence-only add-on (0100A00019DE1001).
+build	v0	1.0.132876	main=452c63f57a3a8b8f57366ea70531d800	sdk=820cd7d096aac448693f504400cc2375
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Packages/NVN2/Fx.pkg
+zip_store	.bank:.bik:.fsb:.gpk:.nro:.pkg:.xnb:.metallib
+
+# ---- Memory ----
+# The NPDM declares 0 MB of system resource (IsVirtualAddressMemoryEnabled is false). nninitStartup requests an 8.94 GiB heap in the 9 GiB Switch 2 application pool.
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Shaders/=shaders
+shader_note	Hades II – Nintendo Switch 2 Edition shaders (Shaders/NVN2/bin)

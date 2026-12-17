@@ -175,7 +175,7 @@
 // A pool binding points at a buffer the host keeps (nvn_mtl.m pool_gpu): a 32-bit bound n (the highest index the shader may read), then from DMSH_POOL_HEAD one 8-byte resource ID per ID
 #define DMSH_POOL_HEAD 16                // bytes before element 0 of a pool buffer: the bound n, 4 bytes of padding, and the 64-bit GPU address of the read bitmap: bit i in 32-bit word i / 32 is set by a shader that reads texture ID i (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_seen_scan); 0 in a table of a uniform buffer's handles (htab_gpu), whose reads are not marked
 #define DMSH_POOL_BIAS 4                 // BUFFER tables: header word containing the byte offset of n+1 u32 element leads after the n+1 resource IDs; 0 for other tables
-#define DMSH_POOL_ROW_WORDS 3            // a wrapped 1D fetch binding: bound (low 32 bits), GPU addresses of the 2D and sampled BUFFER tables
+#define DMSH_POOL_ROW_WORDS 5            // a wrapped 1D fetch binding: bound (low 32 bits), GPU addresses of the 2D table and the float / uint / sint sampled BUFFER tables
 #define DMSH_POOL_BUFFER_ABSENT 0xffffffff  // sampled BUFFER table: this ID does not name a compatible buffer texture
 #define DMSH_KIND_UNKNOWN "?"            // a binding the build could not place: the host refuses the shader
 

@@ -1819,6 +1819,17 @@ static int vrange_find_max(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uin
     if (out_hi) *out_hi = best_hi;
     return 1;
 }
+// Whether live ranges in t cover every byte of [lo, hi).
+static int vrange_covers(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || !t->n) return 0;
+    uintptr_t cur = lo;
+    while (cur < hi) {
+        uintptr_t rhi = 0;
+        if (!vrange_find_max(t, cur, NULL, &rhi) || rhi <= cur) return 0;
+        cur = rhi;
+    }
+    return 1;
+}
 static size_t vtouch_first(uintptr_t lo) {
     size_t a = 0, b = g_nvtouch;
     while (a < b) { size_t m = a + (b - a) / 2; if (g_vtouch[m].hi <= lo) a = m + 1; else b = m; }
@@ -1828,6 +1839,19 @@ static int vtouch_overlaps(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo || !g_nvtouch) return 0;
     size_t i = vtouch_first(lo);
     return i < g_nvtouch && g_vtouch[i].lo < hi;
+}
+static int big_of(uint64_t addr);
+// Whether live block-linear textures cover p's storage closely enough for gmem_map to skip wiring a duplicate zero-copy buffer.
+// Sparse virtual segments skip when any live block-linear texture overlaps the segment; ordinary non-big pools skip only when live
+// block-linear textures cover the entire pool [p->lo, p->hi) so no sub-allocated raw buffer can live in an uncovered slice.
+static int pool_vtex_covers_locked(const pool_ent *p) {
+    if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return vrange_overlaps(&g_vtex, p->lo, p->hi);
+    return vrange_covers(&g_vtex, p->lo, p->hi);
+}
+static int pool_vtex_skippable_locked(const pool_ent *p) {
+    if (p->reach == REACH_SPAN) return 0;
+    if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (p->reach != REACH_END || big_of((uint64_t)p->lo) >= 0)) return 0;
+    return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && pool_vtex_covers_locked(p);
 }
 static int vtouch_add_locked(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return 0;
@@ -1911,7 +1935,7 @@ static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vte
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->lo >= hi) break;
         if (p->reach == REACH_SPAN || !p->gmem_skip || p->hi <= lo) continue;
-        if (only_if_no_vtex && vrange_overlaps(&g_vtex, p->lo, p->hi)) continue;
+        if (only_if_no_vtex && pool_vtex_covers_locked(p)) continue;
         p->gmem_skip = 0; woke = 1;
     }
     return woke;
@@ -1965,7 +1989,7 @@ void mtl_vtex_drop_pool(const void *pool) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
         int woke = 0;
         for (int i = 0; i < g_npool; i++)
-            if (g_pools[i].gmem_skip && !vrange_overlaps(&g_vtex, g_pools[i].lo, g_pools[i].hi)) { g_pools[i].gmem_skip = 0; woke = 1; }
+            if (g_pools[i].gmem_skip && !pool_vtex_covers_locked(&g_pools[i])) { g_pools[i].gmem_skip = 0; woke = 1; }
         if (woke) atomic_fetch_add(&g_pool_gen, 1);
     }
     pthread_mutex_unlock(&g_mu);
@@ -1986,18 +2010,17 @@ static void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t 
     pthread_mutex_lock(&g_mu);
     if (vrange_put(&g_vtex, serial, pool, lo, hi)) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
-        // Reclaim any base sparse segment that gmem_map already wired before this texture was initialized,
-        // provided no direct lookup, live NVNbuffer, or buffer touch ever used it.
+        // Reclaim any sparse segment or ordinary pool that gmem_map already wired before its block-linear textures were initialized,
+        // provided no direct lookup, texture upload lookup, live NVNbuffer, or buffer touch ever used it.
         if (g_npool) {
             pidx_sort();
             int reclaimed = 0;
             for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
                 pool_ent *p = &g_pools[g_pidx[k]];
                 if (p->lo >= hi) break;
-                if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || p->reach == REACH_SPAN) continue;
                 if (p->hi <= lo) continue;
                 if (!p->res || p->n_other || p->n_tex_reads) continue;
-                if (vrange_overlaps(&g_vbuf, p->lo, p->hi) || vtouch_overlaps(p->lo, p->hi)) continue;
+                if (!pool_vtex_skippable_locked(p)) continue;
                 id<MTLBuffer> b = p->buf;
                 p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; p->gmem_skip = 1; g_pool_res_n--;
                 if (b) {
@@ -2189,7 +2212,7 @@ static int prun_notes_take(uint64_t *seen, uint64_t (*out)[2], const void **bufs
 // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
 static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     as_drop_pool(mem);
-    int bg = -1, noted = 0, removed_virt = 0; uintptr_t rlo = 0, rhi = 0;
+    int bg = -1, noted = 0, removed_virt = 0, removed_ord = 0; uintptr_t rlo = 0, rhi = 0, olo = 0, ohi = 0;
     for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf;
@@ -2197,6 +2220,10 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 if (!removed_virt || g_pools[i].lo < rlo) rlo = g_pools[i].lo;
                 if (!removed_virt || g_pools[i].hi > rhi) rhi = g_pools[i].hi;
                 removed_virt = 1;
+            } else {
+                if (!removed_ord || g_pools[i].lo < olo) olo = g_pools[i].lo;
+                if (!removed_ord || g_pools[i].hi > ohi) ohi = g_pools[i].hi;
+                removed_ord = 1;
             }
             if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
             if (b) {
@@ -2225,9 +2252,18 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
         }
     }
     if (bg >= 0) {
+        if (!removed_ord || g_big[bg].lo < olo) olo = g_big[bg].lo;
+        if (!removed_ord || g_big[bg].hi > ohi) ohi = g_big[bg].hi;
+        removed_ord = 1;
         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
+    }
+    if (removed_ord && ohi > olo) {
+        int still = 0;
+        for (int i = 0; i < g_npool && !still; i++) if (g_pools[i].lo < ohi && g_pools[i].hi > olo) still = 1;
+        for (int k = 0; k < g_nbig && !still; k++) if (g_big[k].lo < ohi && g_big[k].hi > olo) still = 1;
+        if (!still) vtouch_drop_range_locked(olo, ohi);
     }
 }
 // Once out of the table and with g_pool_gen bumped, a buffer is reached only by what a submission already encoded: so with none open it waits for the last committed fence, not the
@@ -5866,7 +5902,7 @@ void mtl_tex_init(const tex_t *t) {
     own_tex_live_put_locked(t);
     if (desc) free(nvn_hm_put(&g_image_desc, &t->serial, desc));
     pthread_mutex_unlock(&g_smu);
-    if (t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->mem && t->L.size) {
+    if (t->pool && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && t->mem && t->L.size) {
         int block_linear = t->d.target != NVN_TEXTURE_TARGET_BUFFER &&
                            !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
         if (block_linear) vtex_add(t->serial, t->pool, (uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size);
@@ -14927,6 +14963,13 @@ static void geo_big_reset(void) {
     g_gb_cur = nil;
     for (NvArena *a in g_gb_sub) { a->used = 0; if (!g_gb_cur || a->len > g_gb_cur->len) g_gb_cur = a; }
 }
+// Whether n bytes fit in a block already owned by this submission without allocating a new private Metal buffer (used by geo_run_walk).
+static int geo_big_fits(uint64_t n) {
+    n = (n + 255) & ~255ull;
+    if (g_gb_cur && g_gb_cur->used + n <= g_gb_cur->len) return 1;
+    for (NvArena *it in g_gb_sub) if (it->used + n <= it->len) return 1;
+    return 0;
+}
 static uint64_t geo_big_take(uint64_t n) {
     n = (n + 255) & ~255ull;
     if (!g_gb_pool) { g_gb_pool = [NSMutableArray array]; g_gb_sub = [NSMutableArray array]; }
@@ -22386,7 +22429,7 @@ static uint64_t dummy_samp_rid(void) { static uint64_t rid; if (!rid) rid = dumm
 // buffer. One buffer per element type and pool base: the bound n (DMSH_POOL_HEAD bytes), then the resource ID of each ID of the pool bound at the draw (base = S.tex_base / S.samp_base,
 // as ubo_tex_id adds), the dummy where an ID holds nothing or a texture of another type, and the dummy at n for IDs past the table. Patched or rebuilt when a registration or a texture's
 // storage changes (g_reg_gen, g_ser_gen); the old buffer goes when the submissions that used it have completed. Every texture is in the residency set already (res_add at creation). Caller holds g_rmu
-#define POOL_SNAPS 16
+#define POOL_SNAPS 24
 // Each table keeps two lists of IDs, so that a change takes again only the IDs it can reach (n -1: more than POOL_IDS_MAX of them, and that change builds the table whole):
 // dead: the IDs a texture table holds the dummy for because their storage did not exist (pool_entry), which a memory pool added later can bring (REG_POOL);
 // trans: the IDs whose entry is a view of a retired registration made in submission sub, which goes at that submission's end (treg_finish_submission), so the next submission
@@ -24052,8 +24095,8 @@ static id<MTLBuffer> gmem_map(void) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
         if (!addr_meets(p->lo, p->hi)) continue;
-        // A sparse virtual segment that holds only live block-linear textures (no direct GPU lookups, no live NVNbuffer, no buffer touch) keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
-        if (p->reach != REACH_SPAN && (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && vrange_overlaps(&g_vtex, p->lo, p->hi)) {
+        // A sparse virtual segment or fully-covered ordinary pool holding only live block-linear textures keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
+        if (pool_vtex_skippable_locked(p)) {
             p->gmem_skip = 1;
             continue;
         }
@@ -24123,16 +24166,16 @@ static void gmem_discover(NvShader *sh, int stage) {
         }
         g_gptr_reads++;
         if (!ptr) continue;
-        uintptr_t lo = 0, hi = 0; int is_virt = 0;
+        uintptr_t lo = 0, hi = 0;
         pthread_mutex_lock(&g_mu);
         int b = big_of(ptr), p = b < 0 ? pool_held_base(ptr, 1) : -1;
         if (b >= 0) { lo = g_big[b].lo; hi = g_big[b].hi; }
-        else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; is_virt = (g_pools[p].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) != 0; }
+        else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; }
         int fresh = hi > lo && !addr_meets(lo, hi);
         pthread_mutex_unlock(&g_mu);
         if (fresh) { g_gptr_added++; g_gptr_bytes += hi - lo; }
         if (hi > lo) {
-            if (is_virt) mtl_vtouch_add((const void *)lo, hi - lo);
+            mtl_vtouch_add((const void *)lo, hi - lo);
             mtl_pool_addressed((const void *)lo, hi - lo);
         }
     }
@@ -25474,15 +25517,22 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             slots[aid] = pb ? pb.gpuAddress : b->kind == NVN_RB_SAMPP ? pool_gpu(1, 0, 0, S.samp_base, &pb) : pool_gpu(0, b->dtt, b->dpf, S.tex_base, &pb);
             USE(pb, MTLResourceUsageRead);
             if (b->f1d) {
-                __unsafe_unretained id<MTLBuffer> buffers = nil;
-                uint64_t buffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, b->dpf, S.tex_base, &buffers);
-                uint32_t rn = *(const uint32_t *)pb.contents, bn = *(const uint32_t *)buffers.contents;
-                uint64_t rows[DMSH_POOL_ROW_WORDS] = {MIN(rn, bn), slots[aid], buffer_address};
+                __unsafe_unretained id<MTLBuffer> buffers = nil, ubuffers = nil, sbuffers = nil;
+                uint64_t buffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, S.tex_base, &buffers);
+                uint64_t ubuffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, S.tex_base, &ubuffers);
+                uint64_t sbuffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_SINT, S.tex_base, &sbuffers);
+                uint32_t rn = *(const uint32_t *)pb.contents;
+                uint32_t bn = *(const uint32_t *)buffers.contents;
+                uint32_t un = *(const uint32_t *)ubuffers.contents;
+                uint32_t sn = *(const uint32_t *)sbuffers.contents;
+                uint64_t rows[DMSH_POOL_ROW_WORDS] = {MIN(MIN(rn, bn), MIN(un, sn)), slots[aid], buffer_address, ubuffer_address, sbuffer_address};
                 __unsafe_unretained id<MTLBuffer> header;
                 arena_at hat = arena_take_u(sizeof rows, &header);
                 memcpy(hat.cpu, rows, sizeof rows);
                 slots[aid] = hat.gpu;
                 USE(buffers, MTLResourceUsageRead);
+                USE(ubuffers, MTLResourceUsageRead);
+                USE(sbuffers, MTLResourceUsageRead);
                 USE(header, MTLResourceUsageRead);
             }
             if (bl) PD("B %llu st%d %s pool base %d", g_stat_pass, nvn_stage, b->kind == NVN_RB_SAMPP ? "sampler" : "texture", b->kind == NVN_RB_SAMPP ? S.samp_base : S.tex_base);

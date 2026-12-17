@@ -337,7 +337,7 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     ft_drop_pool(p);
     o->magic = 0;
     mtl_alias_drop_pool(p);
-    if (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) { mtl_vbuf_drop_pool(p); mtl_vtex_drop_pool(p); }
+    mtl_vbuf_drop_pool(p); mtl_vtex_drop_pool(p);
     if (o->flags & 0x200 && o->vp) vpool_release(o);
     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
         vshadow_drop_phys(o->mem, o->size);
@@ -1173,7 +1173,7 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
             ((pool_t *)o->pool)->asked = 1;
             uint64_t tsz = o->L.size ? o->L.size : 1;
             mtl_pool_addressed(o->pool->mem + o->off, tsz);
-            if (o->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) mtl_vtouch_add(o->pool->mem + o->off, tsz);
+            mtl_vtouch_add(o->pool->mem + o->off, tsz);
         }
     }
     return o->pool ? (NVNtextureAddress)(o->pool->mem + o->off) : 0;
@@ -4216,7 +4216,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
     *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .pool = bb->pool, .off = bb->off, .size = bb->size};
-    if ((bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && bb->size)
+    if (bb->size)
         mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
     pool_mark_addressed(bb->pool);
     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);

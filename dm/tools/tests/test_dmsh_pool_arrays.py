@@ -82,19 +82,26 @@ struct spvDescriptorSetBuffer0
 {
     array<texture2d<float>, 1048576> cp_t2d_cb0_40000000 [[id(0)]];
     array<texture2d<float>, 1048576> cp_t2d_cb0_40000001 [[id(1048576)]];
+    array<texture2d<uint>, 1048576> cp_t2du_cb0_40000001 [[id(2097152)]];
 };
 kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint* out [[buffer(1)]])
 {
     out[0] = as_type<uint>(d.cp_t2d_cb0_40000001[12].read(uint2(3, 1), 0).x);
     out[1] = as_type<uint>(d.cp_t2d_cb0_40000000[15].read(uint2(2, 1), 0).x);
+    out[2] = d.cp_t2du_cb0_40000001[9].read(uint2(1, 0), 0).x;
 }
 '''
         out = dmsh_reflect.pool_arrays(src)
         self.assertIn('dm_pool_read_1d(d.cp_t2d_cb0_40000001, min(uint(12), d.cp_t2d_cb0_40000001->n), uint2(3, 1), 0)', out)
+        self.assertIn('dm_pool_read_1d(d.cp_t2du_cb0_40000001, min(uint(9), d.cp_t2du_cb0_40000001->n), uint2(1, 0), 0)', out)
         self.assertIn('array<texture_buffer<float>, 1> e;', out)
+        self.assertIn('array<texture_buffer<uint>, 1> e;', out)
+        self.assertIn('array<texture_buffer<int>, 1> e;', out)
+        self.assertIn('constant spvPoolUBuffers_cp_t2d_cb0_40000001* ubuffers;', out)
+        self.assertIn('constant spvPoolSBuffers_cp_t2d_cb0_40000001* sbuffers;', out)
         self.assertIn('(&d.cp_t2d_cb0_40000000->e[0])', out)
         bindings = dmsh_reflect.reflect('k', 'cs', out, {'sbufs': [], 'cbufs': []})
-        self.assertEqual([b.get('fetch1d', False) for b in bindings], [False, True])
+        self.assertEqual([b.get('fetch1d', False) for b in bindings], [False, True, True])
         if os.environ.get('DMSH_TEST_GPU') == '1':
             with tempfile.TemporaryDirectory() as temp:
                 result = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-x', 'metal', '-c', '-', '-o', str(Path(temp) / 'k.air')],

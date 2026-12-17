@@ -1176,6 +1176,8 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
         #define GEO_BIG(N, G) do { b0 = (b0 + 255) & ~255ull; (G) = b0; b0 += (N); } while (0)
         GEO_BIG(input_size, j->input); GEO_BIG(output_size, j->output); GEO_BIG(raw_size, j->raw); GEO_BIG(packed_size, j->packed); GEO_BIG(count_size, j->cnt);
         #undef GEO_BIG
+        // Hoisting saves encoder switches on small draws; stop hoisting instead of allocating another large private scratch block (and wiring it in res_commit) for a draw that can reuse the submission's existing block after geo_big_reset.
+        if (!may_wait && !geo_big_fits(b0)) { free(order); free(ids); return 0; }
         uint64_t big = geo_big_take(b0); j->input += big; j->output += big; j->raw += big; j->packed += big; j->cnt += big; }
     total -= input_size + output_size + raw_size + packed_size + count_size;
     id<MTLBuffer> scratch; size_t off = arena_alloc((size_t)total, &scratch);

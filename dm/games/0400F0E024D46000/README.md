@@ -43,6 +43,10 @@ Build the development host and Mac shaders with `scripts/build_ipa_from_nsp.py <
 
 ## Open
 
-- Seven `[RED] [pool-type]` messages were logged during loading and the 1440p mode switch for `format 0x8` `NVN_TEXTURE_TARGET_BUFFER` textures (`16384`-multiple widths) read through a type-2 (2D) texture pool table (left out as dummy; `tex_mis_note = 0`; no visual artifacts were observed during opening play), along with two transient ~120 ms `slow residency commit` warnings on large texture-batch commits.
-- Native ray-tracing execution for the eight stock UE4 global RT modules remains unsupported.
+- Native ray-tracing execution for the eight stock UE4 global RT modules remains unsupported (the game makes zero runtime RT API calls; left skipped in full shader builds as in [Unsupported ray-tracing modules in full shader builds](../../../docs/reference/shaders.md#unsupported-ray-tracing-modules-in-full-shader-builds)).
 - Later chapters, combat beyond the opening, save reload, final Mac `.app` and iOS `.ipa` builds, and iOS device runs remain unverified.
+
+## Found on this game
+
+- [Sub-32-bit integer buffer textures read through wrapped 1D pools](../../../docs/reference/rendering.md#sub-32-bit-integer-buffer-textures-read-through-wrapped-1d-pools) (eliminated the 7 `[RED] [pool-type]` lines on `format 0x8` `NVN_TEXTURE_TARGET_BUFFER` textures and their silent zero reads).
+- [Texture-only ordinary pools in `gmem_map` and unbounded hoisted geometry scratch](../../../docs/reference/memory.md#texture-only-ordinary-pools-in-gmem_map-and-unbounded-hoisted-geometry-scratch) (eliminated both ~120 ms `slow residency commit` sources; title-screen residency set dropped from `2,861 MB` to `2,084 MB`, `gmem_map-only` resident pools from `927 MB` to `126 MB`, and steady geometry scratch from `338.7 MB` to `201.4 MB`).

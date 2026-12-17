@@ -3852,7 +3852,27 @@ def idtech_immediate_tick_scale(ctx):
     ctx.put(site, [fmov_one], 'id Tech: replace 0.96f scale with 1.0f in immediate adaptive tick')
 
 
+def unreal_movie_end_marker(ctx):
+    # UE4's Switch player uses a shared frame interval to join loops. A zero-time end
+    # marker after the last picture makes that interval negative, so the next movie's
+    # first timestamp wraps. Keep the SDK marker and queue it through the existing
+    # raw-timestamp path, without running the video timing code (reference/movies.md).
+    site = ctx.base + 0x78
+    ctx.site(site - 8, 'f80b40f91d000014a9da5439')  # ldr x24,[sp,#16]; b enqueue; ldrb w9,[x21,#0x536]
+    start = ctx.here()
+    ctx.emit(0xb9400fe9)  # ldr w9,[sp,#12] (AcquireOutputBufferIndex flags)
+    ctx.emit(0x37100069)  # tbnz w9,#2,+12 (end of stream)
+    ctx.emit(0x3954daa9)  # displaced ldrb
+    ctx.emit(nso_asm.B(ctx.here(), site + 4))
+    ctx.emit(nso_asm.B(ctx.here(), site - 8))
+    ctx.put(site, [nso_asm.B(site, start)], 'Unreal movie player: exclude end markers from video frame timing')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'Unreal movie end marker timing',
+     'size': 0x154,
+     'fingerprints': ['e1d23726d7c4c231d2f78d24d6bb901ff9ab4d2c4c0de3cb6680f6f40810ea8e'],
+     'stub': unreal_movie_end_marker},
     {'name': 'Saber visibility barrier',
      'anchor': 'Saber visibility pass-6/0/2/3 dispatches and NVN command-buffer barrier GOT',
      'locate': _locate_saber_visibility_barrier,

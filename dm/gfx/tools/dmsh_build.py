@@ -637,6 +637,8 @@ def job_for(key, name, rec, w):
             push = [4 * words for words in rec[ci + 0xa9:ci + 0xb1]]
             extra['nvn2_cs'] = [*rec[ci + 0xb1:ci + 0xb4], struct.unpack_from('<H', rec, ci + 0xba)[0],
                                 push[0], *rec[ci + 0xb4:ci + 0xb6], *push[1:], rec[ci + 0xb6], rec[ci + 0xb7]]
+            if lmem := dmsh_ampere.compute_local_memory(rec[ci:]):
+                extra['lmem'] = lmem
         if stage in ('ts', 'ms'):
             # A task or mesh shader: translated as compute, its SPH taken off and its stage memory in shared memory, then wrapped as the Metal stage function (dmsh_meshstage.py).
             # Graphics stages' c[0] and c[2] tables stay: the translator reads their addresses out of the code as for a vertex shader
@@ -644,6 +646,8 @@ def job_for(key, name, rec, w):
             lay, size = dmsh_meshstage.memory(mesh)
             if dmsh_meshstage.own_shared(code[0x80:]) or size > dmsh_meshstage.METAL_MAX_SHARED: mesh['refused'] = 'shared memory of its own, or stage memory past Metal\'s limit'
             if mesh['kind'] == 'ms' and mesh['task'] and dmsh_meshstage.payload_spill(mesh): extra['stage_input_words'] = dmsh_meshstage.payload_words(mesh)
+            if lmem := dmsh_ampere.sph_local_memory(code):
+                extra['lmem'] = lmem
             extra.update(mesh_stage=mesh, stage_memory=lay, local=[mesh['threads'], 1, 1], shared=size); code = code[0x80:]; stage = 'cs'
     else:
         c1o, c1t = struct.unpack_from('<2I', rec, ci + 0x700)   # control segment +0x700: c1 relative to the start of the instruction area, +0x704: total length of the instruction area (c1 = what lies between the two; lengths across the whole library are 0 / 256 / 512 / 768)

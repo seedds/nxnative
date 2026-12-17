@@ -21,3 +21,4 @@ For a development build, use `scripts/build_ipa_from_nsp.py <NSP folder> -k <pro
 ## Found on this game
 
 - [Store-first compare-exchange loops](../../../docs/reference/rewriter.md#store-first-compare-exchange-loops) on 1.0.0.
+- [Console motion sensor initialization before controller selection](../../../docs/reference/services.md#console-motion-sensor-initialization-before-controller-selection) on the 1.0.0 launch build.

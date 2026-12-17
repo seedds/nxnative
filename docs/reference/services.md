@@ -932,6 +932,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the console six-axis sensor (`hid::*SevenSixAxisSensor*`) reports zero states; more `nfp` calls are hooked: `AttachActivateEvent` / `AttachDeactivateEvent`, the two-argument `Mount`, `Unmount`, `GetCommonInfo`, `GetRegisterInfo`, `GetState`, `Finalize`. The host answers as a console with no amiibo.
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (1.9.0, SDK 20.5.22). [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) 1.2.1 already initialized `nn::nfp` at boot ([A game update imports SDK calls the base game did not](#a-game-update-imports-sdk-calls-the-base-game-did-not)).
 
+### Console motion sensor initialization before controller selection
+
+- **Symptom:** a game initializing `nn::hid::InitializeConsoleSixAxisSensor` or calling `StartSixAxisSensor` / `StopSixAxisSensor` on `ConsoleSixAxisSensorHandle` before controller selection falls through to the SDK's `hid` client, hitting either an uninitialized `IHidServer` proxy or unimplemented `hid` service commands `300`–`302` (`[RED] hid: unimplemented command`, `0xf601`).
+- **Cause:** SDK 4's `ConsoleSixAxisSensor` (`ConsoleSixAxisSensorHandle`) is a separate type and API from Npad `SixAxisSensorHandle` and from `SevenSixAxisSensor`. Because `hle_hid.c` takes over `InitializeNpad` and Npad motion while `hle_hid_sv.c` does not implement commands `300`–`302`, unhooked `ConsoleSixAxisSensor` calls cannot succeed on the host.
+- **Fix:** hook `InitializeConsoleSixAxisSensor`, `GetSixAxisSensorHandle(ConsoleSixAxisSensorHandle*)`, `StartSixAxisSensor(const ConsoleSixAxisSensorHandle&)`, and `StopSixAxisSensor(const ConsoleSixAxisSensorHandle&)` in `dm/host/hle_hid.c` beside `SevenSixAxisSensor`. Return the SDK's 32-bit console handle (`0x13`, distinct from Npad handles) and treat init, start, and stop as no-ops that leave Npad motion unchanged. The host provides no console sensor samples.
+- **Check:** `t_hid` (plain and ThreadSanitizer) verifies handle `0x13`, null-pointer safety, separation from Npad handles (`six_style_bit(0x13) < 0`, `six_connected(0x13) == 0`, zero states), and unchanged Npad motion state across init/start/stop.
+- **Open:** exact pre-fix crash/abort log on Super Mario Party 1.0.0 was not recorded locally (1.0.0 is not on this Mac; verified by PR #4139's author on 1.0.0 alongside `5eb15eaae`).
+- **Found on:** [Super Mario Party](../../dm/games/010036B0034E4000/README.md#found-on-this-game) (1.0.0 launch build, [PR #4139](https://github.com/seedds/nxnative/pull/4139)).
+
 ### Switch 2 hid calls that open the hid service
 
 - **Symptom:** at boot, `game called nn::diag abort: Result 0x58cca` at `sdk+0x6cab6c` (under `hid::GetNpadJoyIconDecorationColor`, once the game draws), or `Result 0xe15` at `sdk+0x6d6948` (under `hid::InitializeSensorFusion`, with `[RED] sf: the game connects to service hid itself`). Later, motion controls that go through the SDK's sensor fusion (`hid::UpdateSensorFusion`) do nothing: the controller's orientation stays still.

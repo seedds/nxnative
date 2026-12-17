@@ -35,6 +35,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md)
+- [Lies of P: Complete Edition](dm/games/0400F0E024D46000/README.md)
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md)
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)

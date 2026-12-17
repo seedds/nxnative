@@ -788,6 +788,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.border |= border_need(ts, 3);
     if (ts && ts->rf.pool && pool_mark_off()) k.pool_mark_off = 1;
     k.sparse |= sbuf_sparse_need_sh(ts, 3);
+    k.sb_fits = sb_fits_ok3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
     id ps = hm_get_id(&g_pso_mtk, &k);
@@ -854,18 +855,25 @@ static void mesh_scratch_bind(id<MTL4RenderCommandEncoder> en) {
     if (over) RED_ONCE(173, "mesh scratch: %u mesh groups found none of the %u slices free and drew nothing (dmsh_abi.h DMSH_MESH_SCRATCH_*: the GPU ran more groups at once than the pool was sized for)", over, head[DMSH_MESH_SCRATCH_MASK] + 1);
     enc_r_vbuf(en, DMSH_MESH_SCRATCH_SLOT, gpu);   // the mesh function's stage array (the table persists; enc_r_vbuf skips an unchanged address)
 }
-static void mtk_encode(id<MTLRenderCommandEncoder> en_) {
+static void mtk_encode(id<MTLRenderCommandEncoder> en_, NvProg *raster) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_; NvShader *ts = g_mtk.ts, *ms = g_mtk.ms;
     enc_r_mesh_table(en);
     if (ms->rf.mesh_spill) mesh_scratch_bind(en);
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy((uint8_t *)b.contents + o, rec, 8); draw_gpu = b.gpuAddress + o; }
     [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
+    g_sb_flip = 0;
     if (ts) { encode_args(en, ts, 3, 0); ad_draw_stage(ts, 3); }
     za_check(draw_gpu, "object table slot", DMSH_MESH_DRAW_SLOT);
     if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
     encode_args(en, ms, 4, 1);
     ad_draw_stage(ms, 4);
+    if (__builtin_expect(g_sb_flip, 0)) {
+        g_sb_flip = 0;
+        id<MTLRenderPipelineState> ps = mtk_pso(raster);
+        if (!ps) { g_mtk.miss = 1; return; }
+        if (g_enc == en && ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
+    }
     if (mtk_spill(ts)) {   // the task's payload slices: word 0 their count, the slices from word 4 (mesh_tasks_draw drained indirect draws, so g_mtk.count is exact)
         uint64_t slice = ((uint64_t)ts->mesh_payload + 15u) & ~15ull;
         uint32_t cap = g_mtk.count;

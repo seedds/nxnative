@@ -12218,6 +12218,7 @@ static void shmap_read(void) {
 @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     int early_read_only;   // the early depth entry can discard and requires a read-only test
+    int sb_live;   // a bounded storage binding was not an SBUFP / UBOP of known size inside the Metal buffer that holds it (sb_note): its pipelines keep the length-table tests from then on
     uint16_t tf_stride[4]; uint32_t cb_ext[16], sb_ro; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, layer_out, viewport_mask; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     NSDictionary *rtMetadata;   // immutable RT runtime/catalog JSON, present only for the universal RT library
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
@@ -12336,8 +12337,8 @@ static id<MTLFunction> mtk_nop_fragment(void);
 // the exact per-pipeline dm_bz_fc word (16 bits in 8..23) and dm_rop_fc word (24 bits in 24..47). When FN_SPEC_BZ / FN_SPEC_ROP are clear (including plain FN_OFF_* masks),
 // dm_bz_fc / dm_rop_fc stay dynamic (DMSH_BLEND_FC_DYNAMIC, reading DMSH_BLEND_BUFFER at run time, matching the offline pair archive).
 enum {
-    FN_OFF_BORDER = 1, FN_OFF_POOL_MARK = 4, FN_OFF_SPARSE = 8,
-    FN_OFF_MASK = FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE,
+    FN_OFF_BORDER = 1, FN_OFF_SB = 2, FN_OFF_POOL_MARK = 4, FN_OFF_SPARSE = 8,
+    FN_OFF_MASK = FN_OFF_BORDER | FN_OFF_SB | FN_OFF_POOL_MARK | FN_OFF_SPARSE,
     FN_SPEC_BZ = 16, FN_SPEC_ROP = 32,
 };
 static inline uint64_t fn_off_blend(uint32_t mask, uint32_t bz, uint32_t rop) {
@@ -12749,6 +12750,7 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
     if (fc[@"dm_rop_fc"]) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
+    if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, NO);
     fc_set_mwa(cv, fc);
     return fn_spec(lib, name, cv, e);
 }
@@ -12813,13 +12815,14 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         MTL4LibraryFunctionDescriptor *ld = [fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? (MTL4LibraryFunctionDescriptor *)fd : nil;
         // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
         NSDictionary *fc = ld ? [ld.library newFunctionWithName:ld.name].functionConstantsDictionary : nil;   // the entry's, not f's: a specialized f lists no constants
-        int border = (off & FN_OFF_BORDER) && fc[@"dm_border_off"], pmark = (off & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (off & FN_OFF_SPARSE) && fc[@"dm_sparse_off"];
+        int border = (off & FN_OFF_BORDER) && fc[@"dm_border_off"], pmark = (off & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (off & FN_OFF_SPARSE) && fc[@"dm_sparse_off"], sbf = (off & FN_OFF_SB) && fc[@"dm_sb_fits"];
         int bz_sp = (off & FN_SPEC_BZ) && fc[@"dm_bz_fc"], rop_sp = (off & FN_SPEC_ROP) && fc[@"dm_rop_fc"];
-        if (!border && !pmark && !sparse && !bz_sp && !rop_sp) { o->none = 1; return nil; }
+        if (!border && !pmark && !sparse && !sbf && !bz_sp && !rop_sp) { o->none = 1; return nil; }
         if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
         if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
         if (pmark) fc_set_bool(cv, DMSH_POOL_MARK_FC, YES);
         if (sparse) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
+        if (sbf) fc_set_bool(cv, DMSH_SB_FITS_FC, YES);
         if (bz_sp) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, fn_off_bz(off));
         if (rop_sp) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, fn_off_rop(off));
         o->cv = cv; o->d4 = fn4_spec_desc(ld, cv);
@@ -18914,7 +18917,7 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
     NSDictionary *fc = [l.library newFunctionWithName:l.name].functionConstantsDictionary;
     if (!fc.count) return 0;
-    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
+    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
     return 1;
 }
 static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError **e) {   // off: without the border corrections (fn_off), the common dispatch's
@@ -19544,7 +19547,7 @@ static int sbuf_sparse_need_sh(NvShader *sh, int nvn_stage) {
 // fits in its direct Metal buffer
 static int pool_mark_off(void);
 static inline uint64_t pso_off(const pso_key *k, NvShader *fs, int merged) {
-    uint32_t mask = (k->border ? 0u : FN_OFF_BORDER) | (k->pool_mark_off ? FN_OFF_POOL_MARK : 0u) | (k->sparse ? 0u : FN_OFF_SPARSE);
+    uint32_t mask = (k->border ? 0u : FN_OFF_BORDER) | (k->pool_mark_off ? FN_OFF_POOL_MARK : 0u) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_fits ? FN_OFF_SB : 0u);
     if (!fs || !fs->has_bz) return mask;
     const uint8_t *lm = merged ? k->lmap : NULL;
     uint32_t bz = bz_word_for(k->cfmt, lm, k->blend_en, k->blend);
@@ -19558,6 +19561,25 @@ static inline uint64_t pso_off(const pso_key *k, NvShader *fs, int merged) {
         bz &= bm; rop &= rm;
     }
     return fn_off_blend(mask, bz, rop);
+}
+// The bounded storage buffers' length-table tests (Ryujinx TranslationFlags.MetalStorageBounds) can only change a result when a binding is not an SBUFP / UBOP of known size
+// inside the Metal buffer that holds it (sblen_put_len): an access inside the NVN binding is then inside the buffer. sb_note marks a shader that has met any other binding
+// (sb_live, for good), and its pipelines keep the tests; the others are built with dm_sb_fits = true (FN_OFF_SB), which compiles them out (dmsh_rewrite.py sb_fits).
+// A read past the NVN size and past the Metal buffer as well then reads unchecked memory instead of 0. DM_NVN_SB_FITS=0 keeps every test; ab alternates with DM_AB
+static int sb_fits_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_SB_FITS", 1); return m; }
+static int g_sb_flip;   // sb_note turned a shader's tests on during this encode_args
+static inline int sb_fits_ok3(NvShader *a, NvShader *b, NvShader *c) {
+    return ((a && a->rf.sblen) || (b && b->rf.sblen) || (c && c->rf.sblen)) &&
+           !(a && a->sb_live) && !(b && b->sb_live) && !(c && c->sb_live) && sw_on(sb_fits_mode());
+}
+static inline int sb_fits_ok(NvShader *vs, NvShader *fs) {
+    return sb_fits_ok3(NULL, vs, fs);
+}
+// The FN_OFF_* mask of a compute pipeline (the g_cps key's off, fn4_of_b's constants, so the archive key): without border corrections unless a bound sampler needs them (border),
+// without pool read marks when pmark (pool_mark_off at a dispatch) and cs reads a pool, without sparse storage fallback unless sparse, and with dm_sb_fits as sb_fits_ok.
+static int pool_mark_skip_mode(void);
+static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
+    return (border ? 0 : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0) | (sparse ? 0 : FN_OFF_SPARSE) | (sb_fits_ok(NULL, cs) ? FN_OFF_SB : 0);
 }
 // Early tests can count a discarded fragment or update its attachments before the discard.
 // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
@@ -19576,6 +19598,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     k->early_read_only = !lmap && dfmt && !k->a2c && !k->atest && !k->logic && pso_early_read_only(fs);
     k->pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && pool_mark_off();
     k->sparse = sbuf_sparse_need_sh(vs, vs ? vs->stage : 0) || sbuf_sparse_need_sh(fs, 1);
+    k->sb_fits = sb_fits_ok(vs, fs);
     k->border = border_need(vs, vs->stage) || border_need(fs, 1);   // as prog_border, which the draw compares
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 32 && a < S.nattr) { if (a < 16) k->attr[a] = S.attr[a]; else k->attr_hi[a - 16] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
@@ -19776,7 +19799,7 @@ static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvS
     if (h) return h;
     MTLRenderPipelineDescriptor *d = vs->has_pull ? pso_desc_pull(k, vs, fs) : nil;
     if (!d) return nil;
-    NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off = true for the common non-sparse path
+    NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_fits ? FN_OFF_SB : 0u);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off = true for the common non-sparse path; dm_sb_fits per pair
     id<MTLRenderPipelineState> ps = pso_build_ex(d, off, &e, 0);
     if (!ps) { hy_base_kick(d, off); g_hy_none++; return nil; }
     g_hy_made++; hm_put_id(&g_pso_hy, k, ps);
@@ -19915,7 +19938,13 @@ static NSDictionary<NSString *, NSString *> *pre_fail_load(NSString *path, NSStr
     if ([head isEqualToString:pre_fail_head(want)]) return pairs;
     *other = 1; return @{};
 }
-static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   // the pair archive's specialization: unused border corrections off, dynamic blend/ROP words so one base serves every blend/ROP state, KK3 per runtime OS (pso_offline.py HOST_CONSTANTS, hybrid_get)
+static int pre_has_sblen(NSDictionary *j) {
+    NSArray *bs = j[@"bindings"];
+    if (![bs isKindOfClass:[NSArray class]]) return 0;
+    for (NSDictionary *b in bs) if ([b isKindOfClass:[NSDictionary class]] && [b[@"kind"] isEqual:@DMSH_KIND_SBLEN]) return 1;
+    return 0;
+}
+static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name, int sb) {   // the pair archive's specialization: unused border corrections off, dynamic blend/ROP words so one base serves every blend/ROP state, KK3 per runtime OS (pso_offline.py HOST_CONSTANTS, hybrid_get)
     id<MTLFunction> f = [lib newFunctionWithName:name]; if (!f) return nil;
     MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
     NSDictionary *fc = f.functionConstantsDictionary;
@@ -19926,6 +19955,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     if (fc[@"dm_rop_fc"]) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, DMSH_BLEND_FC_DYNAMIC);
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
+    if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, sb ? YES : NO);
     fc_set_mwa(cv, fc);
     return fn4_spec_desc(ld, cv);
 }
@@ -19947,7 +19977,8 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
     id<MTLLibrary> vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", msl_dir_at(msl_lib_index(vk)), vk, pull ? @"_bp" : @"_b"], &e);
     if (!vl) return nil;
     id<MTLLibrary> fl = lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", msl_dir_at(msl_lib_index(fk)), fk], &e);
-    MTL4FunctionDescriptor *vf = pre_fn(vl, ventry), *ff = fl ? pre_fn(fl, fentry) : nil;
+    int sb = (pre_has_sblen(vj) || pre_has_sblen(fj)) && sw_on(sb_fits_mode());
+    MTL4FunctionDescriptor *vf = pre_fn(vl, ventry, sb), *ff = fl ? pre_fn(fl, fentry, sb) : nil;
     if (!vf || !ff) return nil;
     MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
     m.vertexFunctionDescriptor = vf; m.fragmentFunctionDescriptor = ff; m.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; m.rasterSampleCount = 1;
@@ -21107,12 +21138,20 @@ static void warm_run_later(WarmLater *wl) {
     @autoreleasepool { warm_compile_capture_ex(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1, wl->count_done); }
 }
 static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
-    offs[0] = FN_OFF_BORDER | FN_OFF_SPARSE;
+    int base = FN_OFF_BORDER | FN_OFF_SPARSE | (sb_fits_ok(NULL, cs) ? FN_OFF_SB : 0);
+    offs[0] = base;
     if (cs && include_pm_off && fn_has_pool_mark(cs->fn)) {
-        offs[1] = FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE;
+        offs[1] = base | FN_OFF_POOL_MARK;
         return 2;
     }
     return 1;
+}
+// The pipeline key a prewarm row stands for, as pso_key_fill makes it for the draw: pso_skey_parse normalized rows written before a field was, and sb_fits is the pair's
+// (sb_fits_ok), not the row's: a manifest written before the field, or on a host with DM_NVN_SB_FITS=0, has 0 there, which no draw asks for (T-269)
+static pso_key warm_pso_key(const pso_skey *sk, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn) {
+    pso_key k = sk->k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = (__bridge void *)fsfn;
+    k.sb_fits = sb_fits_ok(vs, fs);
+    return k;
 }
 static void warm_task(WarmTask *t) {
     @autoreleasepool {
@@ -21169,6 +21208,7 @@ static void warm_task(WarmTask *t) {
                 (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
                 (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
                 NSError *error = nil;
+                sk.k.sb_fits = sb_fits_ok3(ts, vs, fs);   // as mtk_pso (task, mesh, fragment): rows written before it, or on another host, have their own
                 if (pso_key_keeps_src1_mrt(&sk.k, fs)) pso_key_drop_mrt_for_dual(&sk.k);   // native mesh pipelines build whole (validateWithDevice forbids SRC1 + MRT; live draws split to color 0)
                 if (compile_only) {
                     MTLRenderPipelineDescriptor *d = pso_desc(&sk.k, nil, fs, nil, 0);
@@ -21217,7 +21257,7 @@ static void warm_task(WarmTask *t) {
                     if (sk.fz_desc.kind == 1 && fs) { int fx[32]; for (int i = 0; i < 32; i++) fx[i] = sk.fz_desc.fx[i]; fsfn = bf_fn(fs, fx, sk.fz_desc.fbmask, sk.k.lmap); }
                     if (!fsfn) { g_warm_skip_fz++; g_warm_done++; continue; }
                 }
-                pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = (__bridge void *)fsfn;   // pso_skey_parse normalized rows written before the key was
+                pso_key k = warm_pso_key(&sk, vs, fs, fsfn);
                 if (!sk.merged && !sk.fz && (!g_comp4 || (fs && fs->rf.reads_prim_id)) && pso_key_keeps_src1_mrt(&k, fs)) pso_key_drop_mrt_for_dual(&k);   // matches live draws' color-0-only pass split on MTLDevice / PSO_WHOLE
                 int pull = !sk.merged && !sk.fz && pull_conversion(vs, &k);   // the layout's pipeline is its pulling one (pull_pso)
                 MTLRenderPipelineDescriptor *desc = pull ? pso_desc_pull(&k, vs, fs) : nil;
@@ -22045,6 +22085,7 @@ static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
             if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
                 (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
                 (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
+                sk.k.sb_fits = sb_fits_ok3(ts, vs, fs);
                 MTLRenderPipelineDescriptor *d = pso_desc(&sk.k, nil, fs, nil, 0);
                 if (pso_desc_formats_valid(d, NULL, NULL)) {
                     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
@@ -22064,7 +22105,7 @@ static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
                 if (sk.fz_desc.kind == 1 && fs) { int fx[32]; for (int i = 0; i < 32; i++) fx[i] = sk.fz_desc.fx[i]; fsfn = bf_fn(fs, fx, sk.fz_desc.fbmask, sk.k.lmap); }   // NOLINT(bugprone-signed-char-misuse)
                 if (!fsfn) continue;
             }
-            pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = (__bridge void *)fsfn;
+            pso_key k = warm_pso_key(&sk, vs, fs, fsfn);
             int pull = !sk.merged && !sk.fz && pull_conversion(vs, &k);
             MTLRenderPipelineDescriptor *desc = pull ? pso_desc_pull(&k, vs, fs) : nil;
             if (!desc) { pull = 0; desc = pso_desc(&k, vs, fs, fsfn, sk.merged); }
@@ -24960,6 +25001,14 @@ static inline void sblen_put_len(uint32_t *t, const nvn_rbind *b, uint64_t len, 
     if (total > UINT32_MAX) { total = UINT32_MAX; if (before > total) before = total; }   // a binding is far smaller than 16 GB; kept inside the u32 the comparison wraps at
     t[2 * (b->sbx - 1)] = (uint32_t)before; t[2 * (b->sbx - 1) + 1] = (uint32_t)total;
 }
+// A bounded binding that is not an SBUFP / UBOP of known size inside room, the Metal buffer's bytes from its address: sh's pipelines keep the length-table tests from now on (sb_fits_ok)
+static void sb_note(__unsafe_unretained NvShader *sh, const nvn_rbind *b, const p_bind_buf *u, uint64_t room) {
+    if (__builtin_expect(sh->sb_live, 0) || !b->sbx) return;
+    if ((b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) && u && u->addr && u->size && u->size <= room) return;
+    sh->sb_live = 1; g_sb_flip = 1;
+    static int n; if (n++ < 16) MLOG("shader %s: bounded storage binding kind %d reg %d (size %llu, Metal buffer room %llu) keeps its length-table tests", sh->key, b->kind, b->reg,
+                                    u ? (unsigned long long)u->size : 0ull, (unsigned long long)room);
+}
 static void sblen_put(uint32_t *t, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> buf, uint64_t off) {
     sblen_put_len(t, b, buf ? buf.length : 0, off);
 }
@@ -25310,6 +25359,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                         }
                     }
                     uint64_t room = blen > mo ? blen - mo : 0;
+                    sb_note(sh, b, u, ok ? room : 0);
                     if (u->size && sbuf_sparse(sblen, b, u->addr, u->size, room))
                         return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
                     if (ok) {
@@ -25317,7 +25367,7 @@ static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsa
                         if (sblen && b->sbx) sblen_put_len(sblen, b, blen, mo);
                         if (is_rw) sbw_note(u->addr, MIN(wlen, room), SBW_GPU);
                     } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
-                } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); }
+                } else { p[b->aid] = dummy_buf_gpu(); if (sblen && b->sbx) sblen_put_len(sblen, b, 0, 0); sb_note(sh, b, u, 0); }
             }
             else continue;
             if (g_args_mesh && nvn_stage == 2 && b->kind == NVN_RB_GEOMETRY && (b->reg < 3 || b->reg == 4)) continue;   // mesh-local scratch, as args_check_addresses skips it
@@ -25666,6 +25716,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 }
             }
             uint64_t room = hit && blen > mo ? blen - mo : 0;
+            sb_note(sh, b, u, room);
             uint64_t sparse = u && u->size ? sbuf_sparse(sblen, b, u->addr, u->size, room) : 0;
             has_sparse_buf |= sparse != 0;
             if (hit) {
@@ -25686,12 +25737,14 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                        b->rw ? "rw" : "ro", (unsigned long long)room, (unsigned long long)sparse);
         } else if (b->kind == NVN_RB_SBUFU) {   // B: a storage buffer whose GPU address the game keeps in its own uniform buffer (Monster Hunter Rise's compute shaders: c3 + 0x38); read like a bindless handle
             uint64_t addr; ubo_read(nvn_stage, reg, b->off, 8, &addr); addr = ucb_handle_addr(addr);
+            sb_note(sh, b, NULL, 0);   // no size to compare
             void *mb; uint64_t mo, gpu, blen = 0;
             if (addr && mtl_gpu_addr_len_why(addr, MTL_LEN_UNKNOWN, &mb, &mo, &gpu, &blen, "SBUFU")) { slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (b->rw) sbw_note(addr, sbw_len(0, mb, mo), SBW_GPU);
                                                                             sblen_put_len(sblen, b, blen, mo); }   // size not known: bounded by the buffer that holds it
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); sblen_put_len(sblen, b, 0, 0); }
             if (bl) PD("B %llu st%d sbufu reg%d+%#x addr=%#llx %s", g_stat_pass, nvn_stage, reg, b->off, (unsigned long long)addr, b->rw ? "rw" : "ro");
         } else if (b->kind == NVN_RB_SBUFQ) {   // B: a storage buffer whose GPU address the game pushed (c[24] at b->off, both blocks: PRAGMATA's compute buffer entries); resolved like NVN_RB_SBUFU
+            sb_note(sh, b, NULL, 0);   // no size to compare
             uint64_t addr = 0; const uint8_t *pb = S.push[nvn_stage == 5 ? 1 : 0]; if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
             addr = ucb_handle_addr(addr);
             void *mb; uint64_t mo, gpu, blen = 0;
@@ -26302,7 +26355,7 @@ static void pso_predict_rest_(void) {
             if (hm_get_id(&g_pp_looked, &bk)) continue;   // its base is being looked up, or was: found it is made by now, missing its build was admitted or its draw waits
             hm_put_id(&g_pp_looked, &bk, NSNull.null);
             if (i >= na) qb_looked++;
-            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE), i < na ? 2 : 1, budget);
+            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_fits ? FN_OFF_SB : 0u), i < na ? 2 : 1, budget);
             continue;
         }
         if (hy && hybrid_get(qk, qv, qf) != nil) continue;   // a whole pipeline (no base to look up): its stand-in, as before
@@ -26642,7 +26695,7 @@ static void fsp_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         uint32_t cf[8] = {0}; cf[i] = (uint32_t)t.pixelFormat;
         pso_key k; pso_key_fill(&k, vs, fs, cf, 0, 0, 1, 0);
         if (k.logic || k.atest) return;
-        k.fsfn = FSP_MARK;
+        k.fsfn = FSP_MARK; k.sb_fits = 0;   // planned before the draw binds, drawn without draw_'s fetch again after sb_note: keeps the length-table tests
         if (!i && last_n == n && !memcmp(&k, &last, sizeof k)) { for (int q = 0; q < n; q++) g_fsp_ps[q] = last_ps[q]; break; }   // NOLINT(bugprone-suspicious-memory-comparison): pso_key_fill zeroes the whole key first
         if (!i) last = k;
         g_fsp_ps[i] = sm_amp_get(&k, vs, fs); wait |= !g_fsp_ps[i];
@@ -30486,7 +30539,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     int pm_split = pool_rd && !pm_off && pm_depth_late(pr, early_read_only) && pm_split_ok(pr);
     if (pm_split) pm_off = 1;
     int sparse = sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1);
-    uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3));
+    int sb_fits = g_mtk.on ? sb_fits_ok3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : sb_fits_ok(pr->sh[0], pr->sh[1]);   // pso_key.sb_fits of the main fetch below (pso_key_fill / mtk_pso)
+    uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((sb_fits != 0) << 4));
     static uint8_t cur_pso_flags;
     static uint32_t cur_vbuf_bias;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
@@ -30625,6 +30679,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         if (pr->sh[0]) vconv_bind(en, pr->sh[0], S.rast_discard, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di);   // integer inputs fed float-type formats or 8 / 16-bit integers of the other sign (see vconv_ncomp, vconv_int); a lean geometry draw: the vertices its indices name
     }
     g_kd_force = kd_draw(pr, dw, di);
+    g_sb_flip = 0;
     if (pr->sh[0]) encode_args(en, pr->sh[0], pr->sh[0]->stage == 4 ? 4 : 0, 1);
     if (g_enc == en && g_tess_buf) { enc_r_vbuf(en, 14, g_tess_buf); enc_r_vbuf(en, 15, g_tess_info); }   // the hull's outputs for the domain (nvn_tess.inc)
     int ks_w = (__builtin_expect(g_ks_left != 0, 0) && g_enc == en && pr->sh[1] && !S.rast_discard) ? ks_begin_draw(pr->sh[1]) : 0;
@@ -30638,6 +30693,22 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         static int again; if (again) { RED_ONCE(130, "binding a draw's arguments ended its render pass twice; draw skipped"); return; }
         PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
         again = 1; draw(dw, di); again = 0; return;
+    }
+    // sb_note turned a shader's length-table tests on: a pipeline fetched without them (pso_flags bit 4) is fetched again (the next fetch sees sb_live)
+    if (__builtin_expect(g_sb_flip, 0)) {
+        g_sb_flip = 0;
+        if (pso_flags & 16) {
+            if (g_mtk.on) {
+                id<MTLRenderPipelineState> rps = mtk_pso(pr);
+                if (!rps) { g_mtk.miss = 1; return; }
+                cur_ps = ps = rps;
+                if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
+            } else if (cur_pr == pr) {
+                if (ks_w) ks_clear_draw();
+                static int again_sb; if (again_sb) return;   // sb_live is sticky: the second draw cannot flip again
+                PSO_DIRTY(); again_sb = 1; draw(dw, di); again_sb = 0; return;
+            }
+        }
     }
     ad_draw(pr);   // alias writers of this draw, and its alias flush when it reads what the pass's entry did not cover (see g_ad)
     if (__builtin_expect(ks_w, 0)) ks_check_match(pr, dw, di);
@@ -30684,7 +30755,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(!g_pass_late_res, 0)) order_note(pr);
     g_pass_vdraws |= (g_mtk.on || g_geo_mesh.on) ? 2 : 1;
     if (g_fsp_pass) { fsp_encode(en, mp, dw, di); if (g_fsm_na) fsm_run((id<MTL4RenderCommandEncoder>)en); rp_end(); return; }
-    if (g_mtk.on) { mtk_encode(en); return; }
+    if (g_mtk.on) { mtk_encode(en, pr); return; }
     if (g_geo_mesh.on) { geo_mesh_encode(en); return; }
     if (g_wl.on) { wl_encode(en); return; }   // nvn_wline.inc: 6 vertices a segment
     if (g_geo_program) {
@@ -30739,7 +30810,7 @@ static void warm_claim(void) {
         } else {
             NvShader *cs = g_shcache[item->key];
             if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
-            cps_key key = {(__bridge const void *)cs, (uintptr_t)item->off};
+            cps_key key = {(__bridge const void *)cs, (uintptr_t)item->off};   // warm_task's mask (warm_compute_offs), as dispatch_pso looks it up
             if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
         }
     }
@@ -30954,7 +31025,7 @@ static uint64_t loop_state(NvShader *cs) {
 }
 enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
-    int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.tex_pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
+    int off = cps_off(cs, border_need(cs, 5), cs->rf.tex_pool && pool_mark_off(), sbuf_sparse_need_sh(cs, 5));
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
     id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
     if (!ps) {
@@ -31068,7 +31139,9 @@ static void dispatch_(const p_dispatch *dp) {
     // so any upgrade copy lands before the barrier instead of racing the dispatch (#1743).
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_shader(cs, 5);
     if (__builtin_expect(!pr->cs_ro_pub && S.cprog->serial, 0)) cs_ro_publish(S.cprog->serial, pr);
+    g_sb_flip = 0;
     encode_args(nil, cs, 5, 0);
+    if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; if (!cs->builtin && ndve < 0 && !(ps = dispatch_pso(cs))) return; }   // sb_note turned its length-table tests on: the pipeline with them
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc_cs(cs, dp->ind);
     enc_c_pso(ce, ps);
     if (cs->rf.loop_sites) enc_c_args(ce, loop_state(cs), DMSH_LOOP_SLOT);

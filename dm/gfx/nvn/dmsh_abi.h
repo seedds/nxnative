@@ -221,6 +221,9 @@
 // Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
 // and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220
+// The bounded storage buffers' function constant (bool, shaders with a length table, dmsh_rewrite.py sb_fits): true compiles out the length-table tests (DMSH_SBLEN_BANK),
+// for a pipeline whose shaders have only seen SBUFP / UBOP bindings of known size inside the Metal buffer that holds them (nvn_mtl.m sb_note, FN_OFF_SB). False or undefined: every access is tested.
+#define DMSH_SB_FITS_FC 223
 // The logic operation's state (dm/gfx/tools/dmsh_logic.py, the _l entry points of the <key>_bx libraries): uint operation (NVN_LOGIC_OP_*), 12 bytes of padding, a uint4 channel mask per colour target, at this fragment buffer index (nvn_mtl.m lo_bind)
 #define DMSH_LOGIC_BUFFER 29
 // Its function constants: bool, colour target n is attached (the variant reads it only then), at this index + n (nvn_mtl.m lo_fn specializes the entry point per pass's targets)

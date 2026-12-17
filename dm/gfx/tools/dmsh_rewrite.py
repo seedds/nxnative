@@ -291,6 +291,27 @@ def select_guards(msl):
     if left: raise ValueError('a bounded uniform or storage read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
     return msl
 
+# The bounded storage buffers' length-table tests behind one function constant (abi.SB_FITS_FC). Each test of the length table, (uint(i) + before) < total, becomes
+# (dm_sb_fits_on || test). The host specializes dm_sb_fits = true (nvn_mtl.m sb_note, FN_OFF_SB) only for a pipeline whose shaders have had every bounded binding an SBUFP / UBOP
+# of known size inside the Metal buffer that holds it: then every access inside the NVN binding is inside the Metal buffer, so the length-table tests fold away (sparse page-table
+# lookup is guarded separately by DMSH_SPARSE_OFF_FC). Undefined or false, every access is tested as before. What changes with it on is only a read past the NVN binding's size and
+# past the Metal buffer too (a game's out-of-range index), which reads unchecked memory instead of 0 (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit)
+SB_FITS_FC = (f'constant bool dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
+              'constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;\n')
+_SBTEST = re.compile(r'\(uint\([^()\n]+\) \+ %s\) < %s' % (_STABLE, _STABLE))
+
+def sb_fits(msl):
+    """The length-table tests compiled out when dm_sb_fits is true (see SB_FITS_FC); unchanged MSL for a shader without them"""
+    marker = '_c%d)._m0[' % abi.SBLEN_BANK
+    if marker not in msl or 'dm_sb_fits_on' in msl: return msl
+    tests = len(re.findall(r'\) < \(\*spvDescriptorSet0\.[a-z]+' + re.escape(marker), msl))
+    out, n = _SBTEST.subn(lambda m: '(dm_sb_fits_on || %s)' % m.group(0), msl)
+    if n != tests: raise ValueError(f'storage bounds specialization: {tests - n} of {tests} length-table tests not in the form (uint(i) + before) < total')
+    if not n: return msl
+    head = re.search(r'^using namespace metal;\n', out, re.M)
+    if not head: raise ValueError('storage bounds specialization: no "using namespace metal;" to put dm_sb_fits after')
+    return out[:head.end()] + SB_FITS_FC + out[head.end():]
+
 # A game uniform word tested against integer constants, as the translator writes a GLSL switch (Ryujinx's structurizer: one test of the word per case, flags for the fall-throughs,
 # the cases nested in each other): bool _5 = as_type<int>((*spvDescriptorSet0.fp_c5)._m0[16].w) != 102. The Metal front end's SimplifyCFG (at -O1 too) folds a chain of blocks
 # that each hold only such a test of one value into a switch, whose cases jump into the nested blocks past their joins. Apple's GPU compiler then takes a pixel shader with dozens of

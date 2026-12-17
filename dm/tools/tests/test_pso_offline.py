@@ -206,6 +206,37 @@ class Plan(unittest.TestCase):
             {'id_type': 'FunctionConstantIndex', 'id': {'data': 221}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
         ])
 
+    def test_sb_fits_pairs_are_specialized_as_the_host_keys_them(self):   # nvn_mtl.m sb_fits_ok / pso_off: a length table in vs or fs → dm_sb_fits true
+        sbl = {'bindings': [{'name': 'sblen', 'kind': po.abi.KIND_SBLEN}]}
+        fc = ('dm_border_off', 'dm_sb_fits')
+        self.shader('pull', dict(sbl, pull={'entry': 'main0'}, vertex_inputs=[{'location': 0}]), {'_b': [('main0', fc)], '_bp': [('main0', fc)]})
+        self.shader('vb', {}, {'_b': [('main0', fc)]})
+        self.shader('vs', sbl, {'_b': [('main0', fc)]})
+        self.shader('fb', {}, {'_b': [('main0', fc)]})
+        self.shader('fs', sbl, {'_b': [('main0', ('dm_border_off',))]})   # its table, but no constant to specialize
+        self.shader('fn', {}, {'_b': [('main0', ('dm_border_off',))]})
+        pairs = [('vb', 'fb'), ('vs', 'fb'), ('vb', 'fs'), ('vb', 'fn'), ('pull', 'fb')]
+        bases, rest, _ = po.plan(self.d, CHAIN, pairs, False)
+        self.assertEqual(rest, [])
+        self.assertEqual(bases, [('vb_b', 'main0', 'fb_b', 'main0'), ('vs_b', 'main0', 'fb_b', 'main0', po.SB), ('vb_b', 'main0', 'fs_b', 'main0', po.SB),
+                                 ('vb_b', 'main0', 'fn_b', 'main0'),
+                                 ('pull_bp', 'main0', 'fb_b', 'main0'), ('pull_bp', 'main0', 'fb_b', 'main0', po.SB)])
+        j = po.script(self.d, bases)
+        cv = lambda *iv: [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}} for i, v in iv]
+        specs = {s['label']: (s['function_descriptor'], s['constant_values']) for s in j['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual(specs['vb_b.main0.host'], ('fnd:vb_b.main0', cv((po.abi.BORDER_FC, True), (po.abi.SB_FITS_FC, False))))
+        self.assertEqual(specs['vs_b.main0.host.sb'], ('fnd:vs_b.main0', cv((po.abi.BORDER_FC, True), (po.abi.SB_FITS_FC, True))))
+        self.assertEqual(specs['fb_b.main0.host.sb'], ('fnd:fb_b.main0', cv((po.abi.BORDER_FC, True), (po.abi.SB_FITS_FC, True))))
+        self.assertNotIn('fs_b.main0.host.sb', specs)
+        p = [(x['vertex_function_descriptor'], x['fragment_function_descriptor']) for x in j['pipeline_descriptors']['render_pipeline_descriptors']]
+        self.assertEqual(p, [('fnd:vb_b.main0.host', 'fnd:fb_b.main0.host'), ('fnd:vs_b.main0.host.sb', 'fnd:fb_b.main0.host.sb'), ('fnd:vb_b.main0.host.sb', 'fnd:fs_b.main0.host'),
+                             ('fnd:vb_b.main0.host', 'fnd:fn_b.main0.host'), ('fnd:pull_bp.main0.host', 'fnd:fb_b.main0.host'), ('fnd:pull_bp.main0.host.sb', 'fnd:fb_b.main0.host.sb')])
+        self.assertEqual(po.cut_entries(self.d, bases), set())
+        self.assertEqual(po.pair_of(bases[1]), ('vs', 'fb'))
+        keys = po.bundle_keys3(self.d, bases)
+        self.assertEqual(len(keys), len(bases))
+        self.assertNotEqual(keys[4], keys[5])
+
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]
         self.shader('pull', {'entry_z': 'main0_z', 'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': both, '_bp': both})
@@ -361,6 +392,23 @@ class Compute(unittest.TestCase):
         self.assertEqual(po.read_failed(self.d, 'applegpu_g18p'), ([], [('cm_b', 'main0', 'pool_mark_off')]))
         po.write_sparse_fallback(self.d, 'applegpu_g18p', sp_fb)
         self.assertEqual(po.read_sparse_fallback(self.d, 'applegpu_g18p'), sp_fb)
+
+    def test_sb_fits_kernel_is_specialized(self):   # cps_off: sb_fits_ok(NULL, cs) → dm_sb_fits true, as the dispatch and the prewarm look it up
+        fc = ('dm_border_off', 'dm_sb_fits')
+        self.shader('ks', {'stage': 'cs', 'bindings': [{'name': 'sblen', 'kind': po.abi.KIND_SBLEN}]}, {'_b': [('main0', fc)]})
+        self.shader('kn', {'stage': 'cs'}, {'_b': [('main0', fc)]})
+        pipes, _ = po.plan_compute(self.d, CHAIN, ['ks_b', 'kn_b'])
+        self.assertEqual(pipes, [('ks_b', 'main0', po.SB), ('kn_b', 'main0')])
+        j = po.script(self.d, [], pipes)
+        self.assertEqual(j['pipeline_descriptors']['compute_pipeline_descriptors'],
+                         [{'compute_function_descriptor': 'fnd:ks_b.main0.host.sb'}, {'compute_function_descriptor': 'fnd:kn_b.main0.host'}])
+        specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual([c['value']['data'] for c in specs['ks_b.main0.host.sb']], [True, True])
+        self.assertEqual([c['value']['data'] for c in specs['kn_b.main0.host']], [True, False])
+        self.assertEqual(po.cut_entries(self.d, [], pipes), set())
+        keys = po.bundle_keys3(self.d, [], pipes)
+        self.assertEqual(len(keys), 2)
+        self.assertNotEqual(keys[0], keys[1])
 
     def test_groups(self):
         b, c = [('v', f'e{i}', 'f', 'main0') for i in range(3)], [(f'c{i}_b', 'main0') for i in range(3)]

@@ -173,6 +173,30 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("round trip: a Metal 4 descriptor", 1, ma && mb);
         EXPECT("round trip: the colour state left open", MTLPixelFormatUnspecialized, mb.colorAttachments[0].pixelFormat);
     }
+    // sb_fits: a pair with a length table keys sb_fits from the pair for the draw and for the prewarm alike, also from a row written without it (a manifest from before the field):
+    // the prewarm builds the pipeline the draw asks for. After sb_note (sb_live) both key the variant with the tests
+    {
+        vs->rf.sblen = 1;
+        pso_key live = key_at(vs, fs, 8);
+        EXPECT("sb_fits: the draw's key of a pair with a length table", 1, live.sb_fits);
+        pso_key old = live; old.sb_fits = 0;
+        NSString *list = [root stringByAppendingPathComponent:@"sb.tsv"]; put(list, row_of(&old));
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[list], &lines);
+        EXPECT("sb_fits: one task", 1, tasks.count == 1 && tasks[0]->rs.count == 1);
+        if (tasks.count == 1) {
+            pso_skey sk; [tasks[0]->rs[0] getBytes:&sk length:sizeof sk];
+            EXPECT("sb_fits: the row has sb_fits clear", 0, sk.k.sb_fits);
+            pso_key warm = warm_pso_key(&sk, vs, fs, nil);
+            EXPECT("sb_fits: the prewarmed key is the draw's key", 0, memcmp(&warm, &live, sizeof warm));
+            EXPECT("sb_fits: the prewarm builds the variant without the tests", FN_OFF_SB, pso_off(&warm, fs, 0) & FN_OFF_SB);
+            fs->sb_live = 1;
+            pso_key live2 = key_at(vs, fs, 8), warm2 = warm_pso_key(&sk, vs, fs, nil);
+            EXPECT("sb_fits: after sb_note the draw keys the tests", 0, live2.sb_fits);
+            EXPECT("sb_fits: after sb_note the prewarm key is still the draw's", 0, memcmp(&warm2, &live2, sizeof warm2));
+            fs->sb_live = 0;
+        }
+        vs->rf.sblen = 0;
+    }
     // the tool: 5 bases with a period of 2 captures
     NSString *bundle = [root stringByAppendingPathComponent:@"bundle"], *work1 = [root stringByAppendingPathComponent:@"work1"];
     NSString *rows = @"";

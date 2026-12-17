@@ -1,0 +1,27 @@
+# PowerSlave Exhumed, Switch update 1.0.1624.
+title_id	01008E100E416000
+program_id	01008E100E416000
+name	PowerSlave Exhumed
+ipa	PowerSlaveExhumed.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.1624	main=b5f1f98b1822fe7f38433034758bf1a3	subsdk2=ff3407155045cd3aabd068e223862fe4	sdk=357efc198e728cb5d55265aff304f03c
+package	v131072
+shader_versions	v131072
+
+# KEX defaults to Vulkan. Its NVN renderer uses the host's geometry shader path for the level transforms.
+game_args	-setvar r_rhirenderfamily nvn
+modules	main subsdk2 sdk
+romfs_marker	PowerslaveEX.kpf
+zip_store	.kpf:.ogg:.ogv:.metallib
+
+# Leave 3.25 GiB for the 3.14 GiB startup heap. The NPDM reserves 2 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x200000
+
+depth_mode	zero
+shader_groups	/movies/=movies /music/=music
+shader_note	PowerSlave Exhumed shaders

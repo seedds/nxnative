@@ -17143,6 +17143,10 @@ static int arch_is_indexed(id<MTL4Archive> a) { return a && objc_getAssociatedOb
 static NSArray<id<MTL4Archive>> *g_arch_ixf, *g_arch_run;
 static NSMutableSet<NSString *> *g_arch_opened;
 static _Atomic uint64_t g_arch_asks;
+// Per-path archive hit breakdown across render, compute, and mesh lookups (arch_lookup_ex -> mtl_pso_line; #4007):
+// comp = g_comp4+lookupArchives hits; unopen = direct MTL4Archive hits on verified archives not yet warmed (opened == 0);
+// dir = other direct MTL4Archive hits (first compat probe, gone/unindexed archives, or lookupArchives fallback).
+static _Atomic uint64_t g_arch_hit_comp_n, g_arch_hit_comp_ns, g_arch_hit_unopen_n, g_arch_hit_unopen_ns, g_arch_hit_dir_n, g_arch_hit_dir_ns;
 // The device's archive files opened at start, with how many pipelines were taken from each (arch_lookup, all threads): arch_sweep moves out those none was taken from once every
 // pipeline a start can want was asked for. A pipeline's key covers its libraries' bytes, so a chain change, a profile edit or a host change that alters a library or a descriptor
 // leaves the old pipelines where no lookup reaches them, and before this nothing removed them: Ocarina of Time's archive held about 33,700 indexed pipelines against a prewarm of
@@ -17404,20 +17408,40 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
         int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
         if (st < 0) return nil;
-        int fast = ARCH_FAST_NO;
+        int fast = ARCH_FAST_NO, unopened = 0;
         if (st == 1 && g_comp4) {
             // An archive's first lookupArchives call runs AGX::Metal4To3ConversionUtility::convertBinaryArchives
             // (~0.3-0.6 ms/MB; 3.4-3.7 s on Ocarina's 4.4 GB bundled archive even on internal SSD; #4007).
-            // Never stall the submit thread on that one-time conversion: kick it on a background queue and
-            // serve this lookup directly via MTL4Archive until opened == 1.
-            if (on_sub_thread() && !atomic_load_explicit(&c->opened, memory_order_acquire))
+            // Never stall any runtime lookup thread (submit thread or background pso_bg_look / hybrid worker holding
+            // PbaseBuild) on that one-time conversion: kick warmup on a background queue and serve directly via
+            // MTL4Archive until opened == 1. Offline g_pre_tool disables arch_warm_kick and uses lookupArchives directly.
+            if (!g_pre_tool && !atomic_load_explicit(&c->opened, memory_order_acquire)) {
+                unopened = 1;
                 arch_warm_kick(named, c, 1);
-            else
+            } else {
                 fast = arch_fast_begin(c);
+            }
         }
-        id ps = fast != ARCH_FAST_NO ? ask_comp(named) : nil;
-        if (fast != ARCH_FAST_NO) arch_fast_end(c, fast, ps != nil);
-        if (!ps) ps = ask(named);
+        id ps = nil;
+        if (fast != ARCH_FAST_NO) {
+            uint64_t t0 = bp_now();
+            ps = ask_comp(named);
+            uint64_t dt = bp_now() - t0;
+            arch_fast_end(c, fast, ps != nil);
+            if (ps) {
+                atomic_fetch_add_explicit(&g_arch_hit_comp_n, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_arch_hit_comp_ns, dt, memory_order_relaxed);
+            }
+        }
+        if (!ps) {
+            uint64_t t0 = bp_now();
+            ps = ask(named);
+            uint64_t dt = bp_now() - t0;
+            if (ps) {
+                atomic_fetch_add_explicit(unopened ? &g_arch_hit_unopen_n : &g_arch_hit_dir_n, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(unopened ? &g_arch_hit_unopen_ns : &g_arch_hit_dir_ns, dt, memory_order_relaxed);
+            }
+        }
         if (c) {
             if (ps) { if (st == 0) arch_compat_mark_ok(c); }
             else if (st == 0 && prepped > 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
@@ -17429,8 +17453,26 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         return ps;
     }
     uint8_t want_kind = compute ? ARCH_KIND_COMPUTE : ARCH_KIND_RENDER;
-    if (!plain) for (id<MTL4Archive> a in g_arch4p) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_bundle) *from_bundle = arch_is_bundle(a); return ps; } }
-    for (id<MTL4Archive> a in g_arch4) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_run) *from_run = arch_compact_takes(a); return ps; } }
+    if (!plain) for (id<MTL4Archive> a in g_arch4p) {
+        if (!arch_has_kind(a, want_kind)) continue;
+        uint64_t t0 = bp_now(); id ps = ask(a);
+        if (ps) {
+            atomic_fetch_add_explicit(&g_arch_hit_dir_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_arch_hit_dir_ns, bp_now() - t0, memory_order_relaxed);
+            if (from_bundle) *from_bundle = arch_is_bundle(a);
+            return ps;
+        }
+    }
+    for (id<MTL4Archive> a in g_arch4) {
+        if (!arch_has_kind(a, want_kind)) continue;
+        uint64_t t0 = bp_now(); id ps = ask(a);
+        if (ps) {
+            atomic_fetch_add_explicit(&g_arch_hit_dir_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_arch_hit_dir_ns, bp_now() - t0, memory_order_relaxed);
+            if (from_run) *from_run = arch_compact_takes(a);
+            return ps;
+        }
+    }
     return nil;
 }
 static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) { return arch_lookup_ex(d, plain, from_run, NULL); }
@@ -19616,11 +19658,22 @@ void mtl_pso_line(char *o, size_t n) {
     // A background admission may also finish between independent loads: snapshot
     // all three together so in-flight cannot underflow from mixed instants.
     pthread_mutex_lock(&g_pp_mu); uint64_t kicked = g_pp_kicked, done = g_pp_done_n, stolen = g_pp_stolen; pthread_mutex_unlock(&g_pp_mu);
-    static uint64_t p[22]; uint64_t v[22] = {g_bp_pso_ns, g_bp_lib_ns, g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pb_spec, g_pt_spec_ns, g_pb_built, g_pt_comp_ns, g_pt_pred_n, g_pt_pred_ns, g_hy_draws, g_hy_made, kicked, done, stolen, g_hy_none, g_pp_admit, g_bgl_n, g_bgl_found, g_bgl_ns};
-    uint64_t d[22]; for (int i = 0; i < 22; i++) d[i] = v[i] - p[i];
-    snprintf(o, n, "on the submit thread pipelines %.1f ms, shader libraries %.1f ms, predictions %llu / %.1f ms (builds admitted %llu); all threads: archive lookups found %llu / %.1f ms, found none %llu / %.1f ms, "
+    static uint64_t p[28];
+    uint64_t v[28] = {
+        g_bp_pso_ns, g_bp_lib_ns, g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pb_spec, g_pt_spec_ns, g_pb_built, g_pt_comp_ns,
+        g_pt_pred_n, g_pt_pred_ns, g_hy_draws, g_hy_made, kicked, done, stolen, g_hy_none, g_pp_admit, g_bgl_n, g_bgl_found, g_bgl_ns,
+        atomic_load_explicit(&g_arch_hit_comp_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_comp_ns, memory_order_relaxed),
+        atomic_load_explicit(&g_arch_hit_unopen_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_unopen_ns, memory_order_relaxed),
+        atomic_load_explicit(&g_arch_hit_dir_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_dir_ns, memory_order_relaxed),
+    };
+    uint64_t d[28]; for (int i = 0; i < 28; i++) d[i] = v[i] - p[i];
+    char by_path[160] = "";
+    if (d[22] || d[24] || d[26])
+        snprintf(by_path, sizeof by_path, "; archive hits by path: lookupArchives %llu / %.1f ms, direct unopened %llu / %.1f ms, direct %llu / %.1f ms",
+                 (unsigned long long)d[22], d[23] / 1e6, (unsigned long long)d[24], d[25] / 1e6, (unsigned long long)d[26], d[27] / 1e6);
+    snprintf(o, n, "on the submit thread pipelines %.1f ms, shader libraries %.1f ms, predictions %llu / %.1f ms (builds admitted %llu); all threads: archive lookups found %llu / %.1f ms, found none %llu / %.1f ms%s, "
              "specializations %llu / %.1f ms, bases compiled %llu / %.1f ms; draws with a hybrid pipeline %llu (%llu pulling pipelines made, %llu misses with no pulling base ready); background builds kicked %llu, done %llu, made by the draw %llu, in flight %llu; base lookups handed to the background %llu (found %llu, %.1f ms)",
-             d[0] / 1e6, d[1] / 1e6, (unsigned long long)d[10], d[11] / 1e6, (unsigned long long)d[18], (unsigned long long)d[2], d[3] / 1e6, (unsigned long long)d[4], d[5] / 1e6, (unsigned long long)d[6], d[7] / 1e6,
+             d[0] / 1e6, d[1] / 1e6, (unsigned long long)d[10], d[11] / 1e6, (unsigned long long)d[18], (unsigned long long)d[2], d[3] / 1e6, (unsigned long long)d[4], d[5] / 1e6, by_path, (unsigned long long)d[6], d[7] / 1e6,
              (unsigned long long)d[8], d[9] / 1e6, (unsigned long long)d[12], (unsigned long long)d[13], (unsigned long long)d[17], (unsigned long long)d[14], (unsigned long long)d[15], (unsigned long long)d[16], (unsigned long long)(v[14] - v[15] - v[16]),
              (unsigned long long)d[19], (unsigned long long)d[20], d[21] / 1e6);
     memcpy(p, v, sizeof p);

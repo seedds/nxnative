@@ -4022,6 +4022,14 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#files-and-shaders), which records the resource-kill evidence, before/after measurements and complete archive validation. [Issue #1022](https://github.com/seedds/nxnative/issues/1022) requests archive partitioning for another game's resource-heavy build; that workload remains unverified.
 - **Check:** `dm/tools/tests/test_pso_offline.py` covers the default, pilot reuse, compatible full-archive reuse, partial final batches, changed-group invalidation, compile failure and merge failure. `t_pso_bundle` compiles one base per group, opens the merged result, retrieves a base from each group, rejects an absent depth entry and compares the complete coverage stamp with the ordinary build.
 
+### Removing a base can recompile every later batch
+
+- **Symptom:** after a shader update removes a few render bases, `pso_offline.py` sends unchanged bases to `metal-tt` again, sometimes for the rest of the list.
+- **Cause:** filling each batch to its limit shifts the first base of every later batch. Its descriptors change, so the cache key correctly misses even if the old batch could still be used in full.
+- **Fix:** on local storage, use the first render descriptor of each previous batch script as a hint for where to split the current list. Work backwards so an insertion that cancels a removal leaves an aligned tail alone. Keep the order, number of batches and size limit. A missing or unreadable hint uses the normal cut. During failure isolation, write probes to the temporary isolation folder so an interruption leaves the full batch script available for a retry. Reuse still requires the full batch key, including library contents and compiler, and the usual retry checks. Compute batches are independent. A full last batch leaves no room to adjust a cut, and later additions can shift the boundaries again.
+- **Check:** `dm/tools/tests/test_pso_offline.py` covers removal, a changed library, a later insertion, interrupted builds, missing scripts and the per-part indexes.
+- **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md#found-on-this-game).
+
 ### A merged pipeline archive Metal cannot look up
 
 - **Symptom:** the app's log says `pipeline archive bundled with the app: this system does not take its bases (0 of 16 probed bases found …)` although `prebuilt.tsv` matches, and the prepare step builds every pair on the device. A lookup in the archive alone fails with `Internal error during archive lookup`; the file opens without an error.

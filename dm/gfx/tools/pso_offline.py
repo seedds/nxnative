@@ -689,8 +689,13 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
         sp = fallback_items if not extra_sparse else (fallback_items | extra_sparse)
         sb, sc = [x for k, x in sub if k == 'b'], [x for k, x in sub if k == 'c']
         cfg = script(real_dir, sb, sc, cmap, sparse_off_false=sp) if sp else script(real_dir, sb, sc, cmap)
-        write_script(js, cfg)
-        try: compile_archive(js, part, work, arch, platform, osmin, len(sub)); return None
+        # Keep the full batch's first descriptor available if isolation is interrupted.
+        path = js
+        if bases and len(sub) < len(items):
+            iso_dir.mkdir(parents=True, exist_ok=True)
+            path = iso_dir / js.name
+        write_script(path, cfg)
+        try: compile_archive(path, part, work, arch, platform, osmin, len(sub)); return None
         except CompileFailed as e: return str(e)
     def recover(item, why):
         if item in fallback_items or not item_has_sparse(item): return why
@@ -1009,6 +1014,43 @@ def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH):
     return groups
 
 
+def previous_first_base(folder, arch):
+    """A cut hint only. Older batches may have left just the last isolated piece."""
+    if failed_file(folder, arch).exists() or sparse_fallback_file(folder, arch).exists(): return None
+    try:
+        # write_script puts the array on its own line. Read just enough for its
+        # first descriptor. If the format changes or it no longer fits, skip the hint.
+        with (folder / 'bases.mtl4-json').open(encoding='utf-8') as f:
+            for line in f:
+                if '"render_pipeline_descriptors": [' in line:
+                    first, _ = json.JSONDecoder().raw_decode(f.read(8192).lstrip())
+                    return tuple(x for stage in ('vertex', 'fragment')
+                                 for x in first[stage + '_function_descriptor'].removeprefix('fnd:').removesuffix('.host').rsplit('.', 1))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError): pass
+    return None
+
+
+def align_base_groups(groups, bases, size, work, arch):
+    """After removals, start the next group at its old first base when the rest still fits.
+    Only slice the current list, in order, into the same number of bounded batches.
+    The full digest and retry policy in compile_batch still decide every cache hit."""
+    root = work / f'batches.{arch}'
+    if not size or len(bases) <= size or len(bases) % size == 0 or not root.is_dir(): return
+    count = (len(bases) + size - 1) // size
+    positions = {base: i for i, base in enumerate(bases)}
+    # A later insertion can cancel an earlier removal. Start at the tail so
+    # an already aligned suffix never shifts to accommodate an earlier cut.
+    end = len(bases)
+    for i in range(count - 1, 0, -1):
+        start = i * size
+        if end - size < start:
+            prev = positions.get(previous_first_base(root / groups[i][0], arch))
+            if prev is not None and end - size <= prev < start: start = prev
+        groups[i] = (groups[i][0], bases[start:end], [])
+        end = start
+    groups[0] = (groups[0][0], bases[:end], [])
+
+
 def part_name(arch, n, total=1):   # file n (from 1) of an archive in total files: <arch>.mtl4a when total == 1, else <arch>-part-01-of-<total>.mtl4a ... -part-<total>-of-<total>.mtl4a;
     # every part carries the count so any missing file (including part 1 or part 2 of 2) is detected and older hosts never partially open part 1 (nvn_mtl.m arch_plan / pso_bundle_open)
     return f'{arch}.mtl4a' if total == 1 else f'{arch}-part-{n:02d}-of-{total:02d}.mtl4a'
@@ -1125,6 +1167,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     The groups of bases run one after the other, as before; the compute groups, small, jobs at a time, each in its own folder (its TMPDIR).
     """
     groups = groups_of(bases, computes, batch_size, compute_size); total = len(groups); names = {name for name, _, _ in groups}
+    if not (scratch and scratch.slow): align_base_groups(groups, bases, batch_size, work, arch)
     failed = ([], [])   # what the groups left out (compile_isolating), returned
     known_bad, ever_clean, sparse_bad_fns = set(), set(), set()   # cross-batch failure and dm_sparse_off fallback tracking for base batches
     sparse_fb_all, fb_lock = set(), threading.Lock()

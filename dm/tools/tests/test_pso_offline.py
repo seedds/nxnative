@@ -1230,6 +1230,109 @@ class Build(BuildCase):
             self.main('--batch-size','2','--os-min','27.0')
         self.assertEqual(observed, [('compile',['changed','vertex1']),('merge',3)])
 
+    def test_base_boundary_hint_reads_only_the_first_descriptor(self):
+        folder, arch = self.work, 'applegpu_g18p'
+        folder.mkdir()
+        path = folder / 'bases.mtl4-json'
+        bases = [('v_bp', 'main0_z', 'f_b', 'main0'), ('v_bp', 'main0', 'f_b', 'main0')]
+        (self.lib / 'v_bp.metallib').write_bytes(metallib([('main0', False), ('main0_z', ('dm_border_off',))]))
+        cfg = po.script(self.lib, bases)
+        po.write_script(path, cfg)
+        self.assertIn('fnd:v_bp.main0_z.host', path.read_text())
+        self.assertEqual(po.previous_first_base(folder, arch), bases[0])
+        po.write_failed(folder, arch, bases[:1], [])
+        self.assertIsNone(po.previous_first_base(folder, arch))
+        po.write_failed(folder, arch, [], [])
+        po.write_sparse_fallback(folder, arch, {('b', bases[0])})
+        self.assertIsNone(po.previous_first_base(folder, arch))
+        po.write_sparse_fallback(folder, arch, set())
+        # The first descriptor is intact but the rest is not valid JSON.
+        text = path.read_text()
+        path.write_text(text[:text.rindex('"vertex_function_descriptor"')])
+        self.assertEqual(po.previous_first_base(folder, arch), bases[0])
+        path.write_text(text[:text.index('"fragment_function_descriptor"')])
+        self.assertIsNone(po.previous_first_base(folder, arch))
+
+    def test_removed_base_keeps_following_batches_and_their_order(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(11)]
+        runner, observed = self.batched_runner()
+        args = ('--batch-size', '3', '--part-pipelines', '3', '--os-min', '27.0', '--no-compute')
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main(*args)
+            del bases[1]
+            observed.clear()
+            self.main(*args)
+            self.assertEqual(observed, [('compile', ['vertex0', 'vertex2'])] + [('merge', 1)] * 4)
+            indices = [f.read_bytes() for f in sorted(self.out.glob('*.keys'))]
+            self.assertEqual([struct.unpack_from('<I', buf, 12)[0] for buf in indices], [2, 3, 3, 2])
+            self.assertEqual(b''.join(buf[16:] for buf in indices), struct.pack('<10Q', *po.bundle_keys3(self.lib, bases)))
+            observed.clear()
+            self.main(*args)
+            self.assertFalse(observed)
+            self.compiler = 'AIR-TT 2.0'
+            self.main(*args)
+            self.assertEqual(len([x for x in observed if x[0] == 'compile']), 4)
+
+    def test_shifted_base_with_changed_library_recompiles(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b' if i != 7 else 'other_b', 'main0') for i in range(11)]
+        other = self.lib / 'other_b.metallib'
+        other.write_bytes((self.lib / 'f_b.metallib').read_bytes())
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '3', '--no-compute')
+            observed.clear()
+            del bases[1]
+            other.write_bytes(other.read_bytes() + b'changed')
+            self.main('--batch-size', '3', '--no-compute')
+        self.assertEqual(observed, [('compile', ['vertex0', 'vertex2']), ('compile', ['vertex6', 'vertex7', 'vertex8']), ('merge', 4)])
+
+    def test_removed_base_retry_keeps_completed_work(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(12)]
+        runner, observed = self.batched_runner()
+        failing, attempts = self.batched_runner(fail_compile=('vertex8',))
+        def interrupt(cmd, **kwargs):
+            result = failing(cmd, **kwargs)
+            # Cancel while isolating the right half of batch 3.
+            if attempts and attempts[-1] == ('compile', ['vertex8']): raise KeyboardInterrupt
+            return result
+        with mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            with mock.patch.object(self, 'fake_run', runner):
+                self.main('--batch-size', '3', '--no-compute')
+            observed.clear()
+            del bases[7], bases[1]
+            with mock.patch.object(self, 'fake_run', interrupt), self.assertRaises(KeyboardInterrupt):
+                self.main('--batch-size', '3', '--no-compute')
+            self.assertEqual(attempts[0], ('compile', ['vertex0', 'vertex2']))
+            with mock.patch.object(self, 'fake_run', runner):
+                self.main('--batch-size', '3', '--no-compute')
+            self.assertEqual(observed, [('compile', ['vertex6', 'vertex8']), ('merge', 4)])
+
+    def test_unavailable_batch_scripts_still_cover_all_bases(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(11)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '3', '--no-compute')
+            root = self.work / 'batches.applegpu_g18p'
+            (root / '00002/bases.mtl4-json').unlink()
+            (root / '00003/bases.mtl4-json').write_bytes(b'{')
+            del bases[1]
+            observed.clear()
+            self.main('--batch-size', '3', '--no-compute')
+            index = (self.out / 'applegpu_g18p.keys').read_bytes()
+            self.assertEqual(index[16:], struct.pack('<10Q', *po.bundle_keys3(self.lib, bases)))
+            self.assertEqual([len(xs) for op, xs in observed if op == 'compile'], [3, 3, 2])
+
+    def test_removed_then_inserted_base_preserves_realigned_tail(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(11)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '3', '--no-compute')
+            observed.clear()
+            del bases[1]
+            bases.insert(3, ('v_bp', 'new', 'f_b', 'main0'))
+            self.main('--batch-size', '3', '--no-compute')
+        self.assertEqual(observed, [('compile', ['vertex0', 'vertex2', 'vertex3']), ('compile', ['new', 'vertex4', 'vertex5']), ('merge', 4)])
+
     def test_low_disk_space_stops_before_metal_tt(self):   # Cruis'n Blast: a full volume made metal-tt fail with only "applegpu-nt command failed"
         self.work.mkdir(parents=True); (self.work / 'translate-0001').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
         with mock.patch.object(po.vol_space, 'free_bytes', return_value=300 << 20), \

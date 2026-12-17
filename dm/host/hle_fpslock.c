@@ -172,6 +172,29 @@ static void fb_find_reg(const uint32_t *t, uint64_t nw, uint64_t mod_size, uint3
     }
 }
 
+// With the registration in a constructor, the lookup loads x1 through a relocated pointer and still passes the cache in x2. Check the initialized type info
+// against the reflection record and require the readers to agree on the same type and cache. fb_tick also checks the cached instance before writing.
+static void fb_find_indirect_cache(const module_t *m, uint64_t size, uint64_t rec) {
+    const uint32_t *t = (const uint32_t *)m->base;
+    uint64_t base = (uintptr_t)m->base, ti = 0, cache = 0;
+    for (uint64_t i = 5; i + 1 < m->text_end / 4; i++) {
+        if ((t[i] & 0xffc003ffu) != 0xf9400021u || (t[i + 1] & 0xfc000000u) != 0x94000000u) continue;   // ldr x1, [x1, #lo]; bl
+        uint64_t k = i;
+        if ((t[k - 1] & 0xfffffc1fu) == 0xf9400000u) k--;   // optional ldr x0, [xR]
+        int64_t c = fb_pair(t, k - 2, 2);
+        if (!fb_data_slot(m, c, size) || (t[k - 4] & 0x9f00001fu) != 0x90000001u ||
+            (t[k - 3] & 0xffc00000u) != 0xf9400000u || (t[k - 3] & 31) == 1) continue;   // adrp x1; ldr xR; adrp/add x2
+        int64_t slot = fb_adrp_page(t[k - 4], (k - 4) * 4) + ((t[i] >> 10) & 0xfff) * 8;
+        if (!fb_data_slot(m, slot, size)) continue;
+        uint64_t key = *(const uint64_t *)(m->base + slot) - base;
+        if (key >= size || !fb_data_slot(m, key, size) || *(const uint64_t *)(m->base + key) != base + rec) continue;
+        if (ti && (ti != key || cache != (uint64_t)c)) return;
+        ti = key;
+        cache = (uint64_t)c;
+    }
+    if (ti) { fb.ti = ti; fb.cache[0] = cache; fb.ncache = 1; }
+}
+
 // Older Frostbite builds initialize the reflection record in place and inline the registry lookup. Match the type-info value used as the hash key, then walk
 // back through the lock call to the registry load. The initialized type info's first word must point to the reflected SimulationTimeSettings record.
 static void fb_find_inline_registry(const module_t *m, uint64_t size, uint64_t rec) {
@@ -249,6 +272,7 @@ static void fb_find(void) {
             break;
         }
     }
+    if (!fb.ncache) fb_find_indirect_cache(m, size, rec);
     if (!fb.ncache) {
         fb_find_inline_registry(m, size, rec);
         if (!fb.registry) { LOG("[RED] main: Frostbite's %s: no settings lookup found; leaving the simulation rate", cls); return; }

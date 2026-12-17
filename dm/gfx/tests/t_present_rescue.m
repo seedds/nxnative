@@ -418,6 +418,10 @@ static void game_vrr(void) {   // Switch 2 VRR rate (mtl_set_vrr_fps): promotes 
     SilentDisplayLink *link = [SilentDisplayLink new]; g_link = link; g_link_started = 1;
     link_sync();
     CHECK("windowed before VRR rate: 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60 && mtl_link_rate() == 60);
+    test_game_fps = 120; link_sync();
+    CHECK("native 120 fps switches the automatic link and screen to 120 Hz", g_link_mode == 2 && test_match_fps == 120);
+    test_game_fps = 60; link_sync();
+    CHECK("returning to 60 fps restores the automatic link", g_link_mode == 1 && test_match_fps == 60);
     mtl_set_vrr_fps(50); link_sync();
     CHECK("windowed with VRR 50 on 120 Hz screen: 120 Hz link", g_link_mode == 2 && link.preferredFrameRateRange.preferred == 120 && mtl_link_rate() == 120);
     CHECK("windowed VRR leaves g_dm_present_link untouched", g_dm_present_link == 1);

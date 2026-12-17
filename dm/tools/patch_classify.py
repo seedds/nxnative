@@ -14,9 +14,13 @@ Usage:
                     [--purpose PURPOSE] [--no-fde] [--audit] [--json]
 """
 import argparse
+import dis
+import functools
 import importlib.util
+import inspect
 import json
 import pathlib
+import re
 import sys
 import types
 
@@ -37,7 +41,7 @@ BINDINGS = {
 LOCATORS = {
     'runtime': ('host semantics or a profile switch (no binary lookup)', 'every update'),
     'structural': ('an import anchor (`calls` + `find`), an image locator (`locate`), or an engine-discovery pass', 'code movement, callee changes and register reallocation while the verified structure holds'),
-    'fingerprint + find': ('a whole-function SHA-256 fingerprint for the anchor plus a structural `find` check', 'updates only while the anchor function and its direct callees keep the same normalized code'),
+    'fingerprint + find': ('a whole-function SHA-256 fingerprint (for the anchor or inside a `locate`/`find` helper) plus structural checks', 'updates only while every fingerprinted function and its direct callees keep the same normalized code'),
     'fingerprint': ('a whole-function SHA-256 fingerprint (`size` + `fingerprints`, including direct callees)', 'updates only while every fingerprinted function and its direct callees keep the same normalized code'),
     'fixed': ('fixed module offsets keyed by NSO build ID (`CUTS`, `OBS`, `FRAME_STEP`, `STUBS`, or host rows)', 'nothing: redone for every update that rebuilds the module'),
 }
@@ -124,10 +128,237 @@ def payoff(gap):
     return group, -max(1, len(ids)), RANK.get(e['goal'], 0) - RANK[e['now']], e['what'].casefold()
 
 
+_FP_METHODS = frozenset(('locate', 'locate_rule', 'fingerprint'))
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _is_repo_file(filename):
+    if not filename or filename.startswith('<'):
+        return True
+    try:
+        pathlib.Path(filename).resolve().relative_to(REPO)
+        return True
+    except ValueError:
+        return False
+
+
+def _unwrap_fn(obj):
+    extra_vals = []
+    while isinstance(obj, functools.partial):
+        extra_vals.extend(obj.args)
+        if obj.keywords:
+            extra_vals.extend(obj.keywords.values())
+        obj = obj.func
+    if inspect.ismethod(obj):
+        obj = obj.__func__
+    if inspect.isfunction(obj) and _is_repo_file(obj.__code__.co_filename):
+        return obj, extra_vals
+    return None, ()
+
+
+def _iter_code_objects(code):
+    yield code
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            yield from _iter_code_objects(c)
+
+
+def _extract_fp_groups(val, seen=None):
+    """Extract fingerprint groups (each a frozenset of 64-hex SHA-256 hashes for one function) from a Python value."""
+    if isinstance(val, str):
+        return [frozenset((val,))] if _HEX64_RE.match(val) else []
+    if not isinstance(val, (tuple, list, set, frozenset, dict)):
+        return []
+    if seen is None:
+        seen = set()
+    vid = id(val)
+    if vid in seen:
+        return []
+    seen.add(vid)
+    if isinstance(val, dict):
+        if 'fingerprints' in val and isinstance(val['fingerprints'], (list, tuple, set, frozenset)):
+            fps = frozenset(x for x in val['fingerprints'] if isinstance(x, str) and _HEX64_RE.match(x))
+            groups = [fps] if fps else []
+            if isinstance(val.get('called_by'), dict):
+                groups.extend(_extract_fp_groups(val['called_by'], seen))
+            return groups
+        groups = []
+        for item in val.values():
+            groups.extend(_extract_fp_groups(item, seen))
+        return groups
+    if val and all(isinstance(x, str) and _HEX64_RE.match(x) for x in val):
+        return [frozenset(val)]
+    groups = []
+    for item in val:
+        groups.extend(_extract_fp_groups(item, seen))
+    return groups
+
+
+def _code_fp_info(code):
+    """Inspect one code object's bytecode for fingerprint method calls, attribute accesses, and literal fingerprint groups."""
+    insns = list(dis.get_instructions(code))
+    uses_fp = False
+    attrs = set()
+    consumed = set()
+    groups = []
+
+    for i, ins in enumerate(insns):
+        if ins.opname in ('LOAD_ATTR', 'LOAD_METHOD'):
+            attrs.add(ins.argval)
+            if ins.argval in _FP_METHODS:
+                uses_fp = True
+        elif ins.opname in ('BUILD_LIST', 'BUILD_TUPLE', 'BUILD_SET') and isinstance(ins.arg, int) and ins.arg >= 2:
+            start = i - ins.arg
+            if start >= 0 and all(
+                insns[k].opname == 'LOAD_CONST'
+                and isinstance(insns[k].argval, str)
+                and _HEX64_RE.match(insns[k].argval)
+                for k in range(start, i)
+            ):
+                groups.append(frozenset(insns[k].argval for k in range(start, i)))
+                consumed.update(range(start, i))
+
+    for i, ins in enumerate(insns):
+        if i in consumed or ins.opname != 'LOAD_CONST' or isinstance(ins.argval, types.CodeType):
+            continue
+        if i > 0 and insns[i - 1].opname in ('LOAD_ATTR', 'LOAD_METHOD') and insns[i - 1].argval == 'fromhex':
+            continue
+        groups.extend(_extract_fp_groups(ins.argval))
+
+    return uses_fp, attrs, groups
+
+
+def _merge_fp_groups(*group_lists):
+    """Deduplicate fingerprint groups, dropping any group subsumed by a larger multi-variant group."""
+    raw = []
+    for gl in group_lists:
+        for g in gl:
+            if g:
+                raw.append(g)
+    out = []
+    for g in sorted(raw, key=len, reverse=True):
+        if not any(g <= existing for existing in out):
+            out.append(g)
+    return tuple(out)
+
+
+def _rule_callbacks(rule):
+    cbs = [rule[k] for k in ('locate', 'find', 'check') if k in rule]
+    for f in rule.get('functions', ()):
+        if 'check' in f:
+            cbs.append(f['check'])
+    return cbs
+
+
+def _hidden_fp_info(rule):
+    """Detect whole-function fingerprint calls hidden inside a rule's locate/find/check helpers.
+
+    Returns (uses_fp, groups) where uses_fp is True iff any reachable repo helper invokes
+    Image.locate / Image.locate_rule / Image.fingerprint, and groups lists the distinct
+    per-function SHA-256 fingerprint sets referenced by those reachable helpers.
+    """
+    visited = set()
+    queue = []
+    referenced_vals = []
+
+    def enqueue(obj):
+        fn, extra = _unwrap_fn(obj)
+        referenced_vals.extend(extra)
+        if fn is not None and id(fn) not in visited:
+            visited.add(id(fn))
+            queue.append(fn)
+
+    for cb in _rule_callbacks(rule):
+        enqueue(cb)
+
+    uses_fp = False
+    code_groups = []
+
+    while queue:
+        fn = queue.pop(0)
+        globs = fn.__globals__
+        closure = {}
+        if fn.__closure__ and fn.__code__.co_freevars:
+            for name, cell in zip(fn.__code__.co_freevars, fn.__closure__):
+                try:
+                    closure[name] = cell.cell_contents
+                except ValueError:
+                    pass
+        if fn.__defaults__:
+            referenced_vals.extend(fn.__defaults__)
+        if fn.__kwdefaults__:
+            referenced_vals.extend(fn.__kwdefaults__.values())
+
+        for code in _iter_code_objects(fn.__code__):
+            c_fp, c_attrs, c_groups = _code_fp_info(code)
+            if c_fp:
+                uses_fp = True
+            code_groups.extend(c_groups)
+            for name in (*code.co_names, *code.co_freevars):
+                val = closure.get(name, globs.get(name))
+                if val is None:
+                    continue
+                if isinstance(val, types.ModuleType):
+                    if _is_repo_file(getattr(val, '__file__', None)):
+                        for attr in c_attrs:
+                            target = getattr(val, attr, None)
+                            if target is None:
+                                continue
+                            sub, extra = _unwrap_fn(target)
+                            referenced_vals.extend(extra)
+                            if sub is not None and id(sub) not in visited:
+                                visited.add(id(sub))
+                                queue.append(sub)
+                            elif not callable(target):
+                                referenced_vals.append(target)
+                elif callable(val):
+                    enqueue(val)
+                else:
+                    referenced_vals.append(val)
+
+    if not uses_fp:
+        return False, ()
+
+    val_groups = []
+    for val in referenced_vals:
+        val_groups.extend(_extract_fp_groups(val))
+    return True, _merge_fp_groups(code_groups, val_groups)
+
+
+def _declared_fp_groups(rule):
+    groups = []
+    if 'functions' in rule:
+        for f in rule['functions']:
+            fps = frozenset(x for x in f.get('fingerprints', ()) if isinstance(x, str) and _HEX64_RE.match(x))
+            if fps:
+                groups.append(fps)
+            if 'called_by' in f:
+                cb_fps = frozenset(x for x in f['called_by'].get('fingerprints', ()) if isinstance(x, str) and _HEX64_RE.match(x))
+                if cb_fps:
+                    groups.append(cb_fps)
+        return groups
+    fps = frozenset(x for x in rule.get('fingerprints', ()) if isinstance(x, str) and _HEX64_RE.match(x))
+    if fps:
+        groups.append(fps)
+    if 'called_by' in rule:
+        cb_fps = frozenset(x for x in rule['called_by'].get('fingerprints', ()) if isinstance(x, str) and _HEX64_RE.match(x))
+        if cb_fps:
+            groups.append(cb_fps)
+    others = rule.get('others', {})
+    if isinstance(others, dict):
+        for v in others.values():
+            if isinstance(v, dict):
+                o_fps = frozenset(x for x in v.get('fingerprints', ()) if isinstance(x, str) and _HEX64_RE.match(x))
+                if o_fps:
+                    groups.append(o_fps)
+    return groups
+
+
 def rule_locator(rule):
     """Derive update-resilience class from a MATCH_* rule dict."""
+    uses_fp, _ = _hidden_fp_info(rule)
     if 'locate' in rule or 'calls' in rule:
-        return 'structural'
+        return 'fingerprint + find' if uses_fp else 'structural'
     if 'find' in rule:
         return 'fingerprint + find'
     return 'fingerprint'
@@ -135,9 +366,19 @@ def rule_locator(rule):
 
 def rule_fns(rule):
     """Count distinct functions matched or checked by a MATCH_* rule."""
+    uses_fp, hidden_groups = _hidden_fp_info(rule)
+    if 'locate' in rule or 'calls' in rule:
+        if uses_fp:
+            return max(1, len(hidden_groups))
+        return 1 + int('called_by' in rule) + len(rule.get('others', ()))
     if 'functions' in rule:
-        return sum(1 + int('called_by' in f) for f in rule['functions'])
-    return 1 + int('called_by' in rule) + len(rule.get('others', ()))
+        declared = sum(1 + int('called_by' in f) for f in rule['functions'])
+    else:
+        declared = 1 + int('called_by' in rule) + len(rule.get('others', ()))
+    if not uses_fp:
+        return declared
+    merged = _merge_fp_groups(_declared_fp_groups(rule), hidden_groups)
+    return max(declared, len(merged))
 
 
 def rule_fp_variants(rule):
@@ -148,19 +389,22 @@ def rule_fp_variants(rule):
             vals.append(len(f.get('fingerprints', ())))
             if 'called_by' in f:
                 vals.append(len(f['called_by'].get('fingerprints', ())))
-        return max(vals, default=1)
-    others = rule.get('others', {})
-    vals = [len(rule.get('fingerprints', ()))]
-    if 'called_by' in rule:
-        vals.append(len(rule['called_by'].get('fingerprints', ())))
-    if isinstance(others, dict):
-        vals.extend(len(v.get('fingerprints', ())) for v in others.values() if isinstance(v, dict))
+    else:
+        others = rule.get('others', {})
+        vals = [len(rule.get('fingerprints', ()))]
+        if 'called_by' in rule:
+            vals.append(len(rule['called_by'].get('fingerprints', ())))
+        if isinstance(others, dict):
+            vals.extend(len(v.get('fingerprints', ())) for v in others.values() if isinstance(v, dict))
+    uses_fp, hidden_groups = _hidden_fp_info(rule)
+    if uses_fp:
+        vals.extend(len(g) for g in hidden_groups)
     return max(vals, default=1)
 
 
 def rule_fde_required(table, rule):
     """Whether a MATCH_* rule depends on .eh_frame unwind ranges (FDEs)."""
-    if table in ('MATCH_STUBS', 'MATCH_FRAME_STEP') and 'locate' in rule:
+    if table in ('MATCH_STUBS', 'MATCH_FRAME_STEP') and 'locate' in rule and not _hidden_fp_info(rule)[0]:
         return False
     return True
 
@@ -269,12 +513,12 @@ def _inferred_rule_purposes(table, rule, eff):
     if rule.get('fps_60') or rule.get('fps_required'):
         out.add('frame rate')
     if eff is not None:
-        if eff['step_max'] or 'FRAME_STEP_120' in eff['capabilities'] or 'FRAME_STEP_VARIABLE' in eff['capabilities']:
+        if eff['step_max'] or 'FRAME_STEP_120' in eff['capabilities']:
             out.add('frame rate')
     if table == 'MATCH_FRAME_STEP' and not (
             eff and not eff['step_max']
-            and ((eff['render_scale'] and not eff['capabilities']) or set(eff['capabilities']) == {'SCREEN_ASPECT'})):
-        # Pure render-scale / screen-aspect stubs (e.g. Hades II, ACNH) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
+            and eff['render_scale'] and not eff['capabilities']):
+        # Pure render-scale stubs (e.g. Hades II) have purpose='rendering'; frame-ratio/step stubs are 'frame rate'.
         if eff and any('frame' in why.lower() or 'step' in why.lower() or 'interval' in why.lower() for _, why in eff['sites']):
             out.add('frame rate')
     return out
@@ -421,7 +665,7 @@ def classify_fixed_tables(mod):
                 inferred.add('frame rate')
             for cap in eff['capabilities']:
                 effects.add(f'cap:{cap}')
-                if cap in ('FRAME_STEP_120', 'FRAME_STEP_VARIABLE'):
+                if cap == 'FRAME_STEP_120':
                     inferred.add('frame rate')
             mech = mech_name if tbl == 'FRAME_STEP' else ('in-place stub' if eff['emitted'] == 0 else 'trampoline stub')
             out.append({
@@ -481,11 +725,10 @@ def audit_module(mod, *, source_kind, label, engine_exported=()):
     # 4. Build-bound tables without any MATCH_* fallback must have a now='build' BINDING entry.
     if fixed_tables and not match_tables and 'build' not in now_values:
         errors.append(f'{label}: has build-bound tables ({", ".join(sorted(fixed_tables))}) without a now=build BINDING entry')
-    # 5. Coexisting FRAME_STEP + MATCH_FRAME_STEP or STUBS + MATCH_STUBS means an unmatched build remains build-bound.
-    if 'FRAME_STEP' in fixed_tables and 'MATCH_FRAME_STEP' in match_tables and 'build' not in now_values:
-        errors.append(f'{label}: has both FRAME_STEP and MATCH_FRAME_STEP without a now=build BINDING entry')
-    if 'STUBS' in fixed_tables and 'MATCH_STUBS' in match_tables and 'build' not in now_values:
-        errors.append(f'{label}: has both STUBS and MATCH_STUBS without a now=build BINDING entry')
+    # 5. Coexisting fixed + matched tables of the same kind mean a build remains build-bound.
+    for fixed_tbl, match_tbl in (('CUTS', 'MATCH_CUTS'), ('FRAME_STEP', 'MATCH_FRAME_STEP'), ('STUBS', 'MATCH_STUBS')):
+        if fixed_tbl in fixed_tables and match_tbl in match_tables and 'build' not in now_values:
+            errors.append(f'{label}: has both {fixed_tbl} and {match_tbl} without a now=build BINDING entry')
     # 6. Structural purpose constraints must be reflected in BINDING.
     for item in (*rules, *fixed):
         for p in item['inferred_purposes']:

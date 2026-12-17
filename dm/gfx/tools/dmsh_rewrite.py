@@ -1231,8 +1231,13 @@ _CONJ_PAIR = re.compile(r'^(!?_\d+)\s*&&\s*(!?_\d+)$')
 _UNIFY_UNSAFE = re.compile(
     r'\b(?:for|while|do)\b|\.write\s*\(|\batomic_\w+|reinterpret_cast\s*<|'
     r'\._m\d+\[[^\n;]*?(?<![=!<>])=(?!=)|'
-    r'\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier)\w*'
+    r'\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier|simd_is_helper_thread)\w*'
 )
+_CONV_SIMPLE = re.compile(r'\b(?:dfdx|dfdy|fwidth|quad_\w+)\s*\(|\.calculate_(?:clamped|unclamped)_lod\s*\(')
+_SAMPLE_CALL = re.compile(r'\.sample(?:_compare)?\s*\(')
+_EXPLICIT_LOD = re.compile(r'^(?:level|gradient\w*)\s*\(')
+_HELPER_ATTR = re.compile(r'__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)')
+_HELPER_SIG = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 
 
 def _pure_out_rhs(rhs):
@@ -1426,9 +1431,70 @@ def discard_outputs(msl):
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
-def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed_conj_sets):
+def _sample_is_implicit(line, open_paren):
+    """True if a `.sample(` / `.sample_compare(` call starting at `open_paren` uses implicit LOD
+    (i.e. has no top-level `level(...)` or `gradient*(...)` argument). Multi-line calls fail safe as implicit."""
+    depth = 0
+    arg_start = open_paren + 1
+    for i in range(open_paren, len(line)):
+        ch = line[i]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                if _EXPLICIT_LOD.match(line[arg_start:i].strip()):
+                    return False
+                return True
+        elif ch == ',' and depth == 1:
+            if _EXPLICIT_LOD.match(line[arg_start:i].strip()):
+                return False
+            arg_start = i + 1
+    return True
+
+
+def _line_has_convergent_op(line, conv_helpers=()):
+    """True when `line` contains a quad-derivative / implicit-LOD operation whose result becomes undefined
+    if any lane in a 2x2 quad has already returned early."""
+    if _CONV_SIMPLE.search(line):
+        return True
+    if '.sample' in line:
+        for m in _SAMPLE_CALL.finditer(line):
+            if _sample_is_implicit(line, m.end() - 1):
+                return True
+    if conv_helpers:
+        for fn in conv_helpers:
+            if re.search(rf'\b{re.escape(fn)}\s*\(', line):
+                return True
+    return False
+
+
+def _convergent_helpers(full_msl, main_start):
+    """Names of non-`dm_`/non-`spv` helper functions defined before `main0` whose bodies contain a convergent op."""
+    prefix = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), full_msl[:main_start])
+    lines = prefix.splitlines()
+    found = set()
+    i, n = 0, len(lines)
+    while i < n:
+        if lines[i].rstrip() == '{' and i > 0:
+            sig = _HELPER_SIG.search(_HELPER_ATTR.sub(' ', lines[i - 1].rstrip()))
+            j = i + 1
+            while j < n and lines[j].rstrip() != '}':
+                j += 1
+            if sig and j < n:
+                name = sig.group(1)
+                if not name.startswith(('dm_', 'spv')):
+                    if any(_line_has_convergent_op(lines[k]) for k in range(i + 1, j)):
+                        found.add(name)
+            i = j + 1
+        else:
+            i += 1
+    return tuple(sorted(found))
+
+
+def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed_conj_sets, ret_stmt='return out;'):
     """Match a top-level (indent 4) pure discarded early-return block starting at `start`:
-    one or more nested `if (c)\\n{\\n...}` whose body has only dead output writes / `dm_blend0` followed by `return out;`,
+    one or more nested `if (c)\\n{\\n...}` whose body has only dead output writes / `dm_blend0` followed by `ret_stmt`,
     and whose accumulated conjuncts are a superset of an already-recorded discard condition.
     Returns exclusive end line index, or None."""
     n = len(m_lines)
@@ -1446,15 +1512,15 @@ def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed
         ind += '    '
         i += 2
     if not depth or not any(kc <= conjs for kc in killed_conj_sets): return None
-    # Inner body: optional dead output writes / dm_blend0, then `return out;`
+    # Inner body: optional dead output writes / dm_blend0 (only for main0_out), then `ret_stmt`
     while i < n:
         ms = m_lines[i].strip()
         if not ms: return None
-        if ms == 'return out;':
-            if m_lines[i].rstrip() != ind + 'return out;': return None
+        if ms == ret_stmt:
+            if m_lines[i].rstrip() != ind + ret_stmt: return None
             i += 1
             break
-        if m_lines[i][:len(m_lines[i]) - len(m_lines[i].lstrip(' \t'))] != ind: return None
+        if ret_stmt != 'return out;' or m_lines[i][:len(m_lines[i]) - len(m_lines[i].lstrip(' \t'))] != ind: return None
         if '/*' in raw_lines[i] or '*/' in raw_lines[i] or not _is_dead_output_stmt(ms): return None
         i += 1
     else:
@@ -1471,96 +1537,200 @@ def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed
     return i
 
 
-def _discard_unify(body, full_msl):
-    """Unify multiple top-level conditional `discard_fragment();` + discarded early returns in main0 into a single
-    non-short-circuit `bool dm_disc` accumulation and one structured exit branch. Returns (rewritten_body, unified_discards)."""
+def _top_level_stmts(m_lines):
+    """Split main0's masked body lines (first non-empty line `{`, last non-empty line `}`) into
+    top-level statement spans `(start, end)` at brace depth 1. Keeps `if/else` chains and `do/while` loops
+    as single statements so insertions never split them. Returns `(stmts, open_brace, close_brace)` or `(None, -1, -1)`."""
+    n = len(m_lines)
+    open_brace = 0
+    while open_brace < n and not m_lines[open_brace].strip():
+        open_brace += 1
+    if open_brace >= n or m_lines[open_brace].strip() != '{': return None, -1, -1
+    close_brace = n - 1
+    while close_brace > open_brace and not m_lines[close_brace].strip():
+        close_brace -= 1
+    if close_brace <= open_brace or m_lines[close_brace].strip() != '}': return None, -1, -1
+    stmts = []
+    depth = 1
+    i = open_brace + 1
+    while i < close_brace:
+        if not m_lines[i].strip():
+            i += 1
+            continue
+        start = i
+        while i < close_brace:
+            ml = m_lines[i]
+            for ch in ml:
+                if ch == '{': depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth < 1: return None, -1, -1
+            i += 1
+            if depth == 1:
+                ms = ml.strip()
+                if ms.endswith(';'):
+                    break
+                if ms.endswith('}'):
+                    j = i
+                    while j < close_brace and not m_lines[j].strip(): j += 1
+                    if j < close_brace and re.match(r'^    (?:else\b|while\s*\()', m_lines[j]):
+                        continue
+                    break
+        if depth != 1: return None, -1, -1
+        stmts.append((start, i))
+    return stmts, open_brace, close_brace
+
+
+def _discard_unify(body, full_msl, ret_kind='main0_out', main_start=0):
+    """Unify top-level conditional `discard_fragment();` + discarded early returns in main0 into non-short-circuit
+    `bool dm_disc` accumulation and structured exit branch(es), deferring discarded early returns past subsequent
+    implicit-LOD samples and derivatives in each safe top-level segment. Returns (rewritten_body, unified_discards)."""
     masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
     if re.search(r'\bgoto\b|\bdm_disc\b', masked): return body, 0
     raw_lines = body.splitlines(True)
     m_lines = masked.splitlines()
     n = len(m_lines)
-    out_decl = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
-    if out_decl is None: return body, 0
+    stmts, open_brace, close_brace = _top_level_stmts(m_lines)
+    if stmts is None: return body, 0
+    is_void = ret_kind == 'void'
+    ret_stmt = 'return;' if is_void else 'return out;'
+    if is_void:
+        decl_after = open_brace
+    else:
+        decl_after = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
+        if decl_after is None: return body, 0
     immut = _immutable_bools(masked, full_msl)
     defs = _ssa_pure_defs(masked, full_msl)
-    # Scan main0 body tracking brace depth; every `discard_fragment();` must be a top-level (depth 1) 4-line `if (c) { discard_fragment(); }`
-    discards = []       # list of (start, end, cond)
-    disc_returns = []   # list of (start, end)
-    killed_conjs = set()
-    depth = 0
-    i = 0
-    while i < n:
-        ml = m_lines[i]
-        mlr = ml.rstrip()
-        ms = mlr.strip()
-        if depth == 1:
-            dm = _DISCARD_COND.match(mlr)
-            if dm and dm.group(1) == '    ' and i + 3 < n and (
-                m_lines[i + 1].rstrip() == '    {' and
-                m_lines[i + 2].rstrip() == '        discard_fragment();' and
-                m_lines[i + 3].rstrip() == '    }'
+    conv_helpers = _convergent_helpers(full_msl, main_start)
+
+    # Identify final top-level return (and optional preceding dm_blend0) for end-of-function exit placement
+    insert_end_at = None
+    if stmts:
+        last_s, last_e = stmts[-1]
+        if last_e - last_s == 1 and m_lines[last_s].rstrip() == '    ' + ret_stmt:
+            insert_end_at = last_s
+            if not is_void and len(stmts) >= 2:
+                prev_s, prev_e = stmts[-2]
+                if prev_e - prev_s == 1 and m_lines[prev_s].rstrip() == '    dm_blend0(out, dm_blend);':
+                    insert_end_at = prev_s
+        elif is_void:
+            insert_end_at = close_brace
+
+    # Partition top-level statements into barrier-free segments (barriers: unsafe ops, live returns, nested/non-standard discards)
+    segments = []   # list of dicts: {discards, disc_returns, last_conv_end, out_lines, reaches_end}
+    seg = None
+
+    def flush_seg(reaches_end):
+        nonlocal seg
+        if seg is not None:
+            seg['reaches_end'] = reaches_end
+            segments.append(seg)
+            seg = None
+
+    for s_idx, (s, e) in enumerate(stmts):
+        # Stop before the final top-level `return out;` / `return;` (and its preceding `dm_blend0` if any)
+        if insert_end_at is not None and s >= insert_end_at:
+            flush_seg(reaches_end=True)
+            break
+        # Match 4-line top-level `if (c) { discard_fragment(); }` (already guaranteed no trailing `else` by _top_level_stmts)
+        if e - s == 4:
+            dm = _DISCARD_COND.match(m_lines[s].rstrip())
+            if dm and dm.group(1) == '    ' and (
+                m_lines[s + 1].rstrip() == '    {' and
+                m_lines[s + 2].rstrip() == '        discard_fragment();' and
+                m_lines[s + 3].rstrip() == '    }'
             ):
-                # Must not be followed by `else`
-                j = i + 4
-                while j < n and not m_lines[j].strip(): j += 1
-                if j < n and re.match(r'^    else\b', m_lines[j]): return body, 0
                 cond = dm.group(2)
                 cs = _bool_conjuncts(cond, defs, immut)
-                if cs is None: return body, 0
-                discards.append((i, i + 4, cond))
-                killed_conjs.add(cs)
-                i += 4
-                continue
-            if killed_conjs:
-                end = _match_discarded_return_block(m_lines, raw_lines, i, immut, defs, killed_conjs)
-                if end is not None:
-                    disc_returns.append((i, end))
-                    i = end
+                if cs is not None:
+                    if seg is None:
+                        seg = {'discards': [], 'disc_returns': [], 'killed_conjs': set(), 'last_conv_end': None, 'out_lines': []}
+                    seg['discards'].append((s, e, cond))
+                    seg['killed_conjs'].add(cs)
                     continue
-        if 'discard_fragment' in ms: return body, 0   # nested or non-standard discard: fail closed
-        for ch in ml:
-            if ch == '{': depth += 1
-            elif ch == '}':
-                depth -= 1
-                if depth < 0: return body, 0
-        i += 1
-    if depth != 0 or len(discards) < 2 or not disc_returns: return body, 0
-    first_disc = discards[0][0]
-    last_disc_end = discards[-1][1]
-    ret_lines = {idx for a, b in disc_returns for idx in range(a, b)}
-    insert_end_at = None
-    if disc_returns[-1][0] >= last_disc_end:
-        # Case 1: last discard has a matching discarded early-return block; replace it with the single structured exit
-        exit_kind = 'early'
-        check_end = disc_returns[-1][1]
+        # Match a top-level pure discarded early-return block dominated by a discard in the current segment
+        if seg is not None:
+            ret_end = _match_discarded_return_block(m_lines, raw_lines, s, immut, defs, seg['killed_conjs'], ret_stmt)
+            if ret_end == e:
+                seg['disc_returns'].append((s, e))
+                continue
+        # Check whether this top-level statement is a barrier (unsafe op, live return, or nested/non-standard discard)
+        is_barrier = False
+        has_conv = False
+        stmt_out = []
+        for idx in range(s, e):
+            line = m_lines[idx]
+            if 'discard_fragment' in line or _UNIFY_UNSAFE.search(line) or re.search(r'\breturn\b', line):
+                is_barrier = True
+                break
+            if seg is not None:
+                if _line_has_convergent_op(line, conv_helpers):
+                    has_conv = True
+                if not is_void and re.search(r'\bout\.', line):
+                    stmt_out.append(idx)
+        if is_barrier:
+            flush_seg(reaches_end=False)
+            continue
+        if seg is not None:
+            if has_conv:
+                seg['last_conv_end'] = e
+            if stmt_out:
+                seg['out_lines'].extend(stmt_out)
     else:
-        # Case 2: last discard has no early return of its own; place single discard before the final top-level `return out;`
-        exit_kind = 'end'
-        j = n - 1
-        while j >= 0 and m_lines[j].rstrip() != '}': j -= 1
-        j -= 1
-        while j >= 0 and not m_lines[j].strip(): j -= 1
-        if j < last_disc_end or m_lines[j].rstrip() != '    return out;': return body, 0
-        check_end = j
-        insert_end_at = j
-        if j > 0 and m_lines[j - 1].rstrip() == '    dm_blend0(out, dm_blend);':
-            insert_end_at = j - 1
-    # Soundness check across the collapsed region: no loops, no memory writes/atomics/raw pointers/barriers,
-    # no live `return`s, and no `out.` accesses before `last_disc_end` (or anywhere in Case 1) outside matched discarded returns
-    for idx in range(first_disc, check_end):
-        if idx in ret_lines: continue
-        line = m_lines[idx]
-        if _UNIFY_UNSAFE.search(line): return body, 0
-        if re.search(r'\breturn\b', line): return body, 0
-        if (exit_kind == 'early' or idx < last_disc_end) and re.search(r'\bout\.', line): return body, 0
-    # Build rewritten body
-    disc_by_start = {a: (b, cond) for a, b, cond in discards}
-    ret_by_start = {a: b for a, b in disc_returns}
-    last_ret_start = disc_returns[-1][0] if exit_kind == 'early' else -1
+        flush_seg(reaches_end=(insert_end_at is not None))
+
+    # Plan rewrites for each qualifying segment
+    disc_by_start = {}       # line -> (end, cond)
+    ret_by_start = {}        # line -> end
+    replace_ret_at = set()   # discarded-return start lines replaced with `if (dm_disc) { discard_fragment(); return ...; }`
+    insert_early_at = set()  # line indices where `if (dm_disc) { discard_fragment(); return ...; }` is inserted before the line
+    insert_end_flag = False
+    unified = 0
+
+    for seg in segments:
+        discards = seg['discards']
+        disc_returns = seg['disc_returns']
+        if not discards or not disc_returns or discards[0][0] <= decl_after: continue
+        last_conv_end = seg['last_conv_end']
+        need_defer = last_conv_end is not None and any(rs < last_conv_end for rs, _ in disc_returns)
+        need_unify = len(discards) >= 2
+        if not need_defer and not need_unify: continue
+
+        last_disc_end = discards[-1][1]
+        min_exit = max(last_disc_end, last_conv_end or 0)
+        out_lines = seg['out_lines']
+
+        # Case 1: last matched discarded early return is already at/after all discards and convergent ops, with no prior live `out.` write
+        if disc_returns[-1][0] >= min_exit and not any(idx < disc_returns[-1][0] for idx in out_lines):
+            for a, b, cond in discards: disc_by_start[a] = (b, cond)
+            for a, b in disc_returns: ret_by_start[a] = b
+            replace_ret_at.add(disc_returns[-1][0])
+            unified += len(discards)
+        # Case 2: need to defer past a convergent op (and/or a trailing discard before a barrier), inserting a single early exit at `min_exit`
+        elif need_defer and (insert_end_at is None or min_exit < insert_end_at) and not any(idx < min_exit for idx in out_lines):
+            for a, b, cond in discards: disc_by_start[a] = (b, cond)
+            for a, b in disc_returns: ret_by_start[a] = b
+            insert_early_at.add(min_exit)
+            unified += len(discards)
+        # Case 3: segment reaches the end of main0; place `if (dm_disc) { discard_fragment(); }` before final `dm_blend0` / return
+        elif seg['reaches_end'] and insert_end_at is not None and not any(idx < last_disc_end for idx in out_lines):
+            for a, b, cond in discards: disc_by_start[a] = (b, cond)
+            for a, b in disc_returns: ret_by_start[a] = b
+            insert_end_flag = True
+            unified += len(discards)
+
+    if not unified: return body, 0
+
+    early_exit = f'    if (dm_disc)\n    {{\n        discard_fragment();\n        {ret_stmt}\n    }}\n'
+    end_exit = '    if (dm_disc)\n    {\n        discard_fragment();\n    }\n'
     out_parts = []
     i = 0
     while i < n:
-        if i == out_decl:
+        if i in insert_early_at:
+            out_parts.append(early_exit)
+        if insert_end_flag and i == insert_end_at:
+            out_parts.append(end_exit)
+        if i == decl_after:
             out_parts.append(raw_lines[i])
             out_parts.append('    bool dm_disc = false;\n')
             i += 1
@@ -1570,32 +1740,38 @@ def _discard_unify(body, full_msl):
             i = end
         elif i in ret_by_start:
             end = ret_by_start[i]
-            if i == last_ret_start:
-                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n        return out;\n    }\n')
+            if i in replace_ret_at:
+                out_parts.append(early_exit)
             i = end
         else:
-            if i == insert_end_at:
-                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n    }\n')
             out_parts.append(raw_lines[i])
             i += 1
-    return ''.join(out_parts), len(discards)
+    return ''.join(out_parts), unified
 
 
-# Workaround for Apple's Metal 4 GPU compiler defect (MTL4Compiler / AGXMetalG16* on Apple M4 Pro/Max, macOS 27.2–27.2.1, Metal 32023.922, GitHub issue #1723):
-# when optimizing (-O1/-O2, without optnone) a fragment shader with multiple conditional `discard_fragment();` / early-return branches (or a short-circuit `||`
-# multi-predecessor CFG diamond into `discard_fragment(); return out;`), MTL4Compiler miscompiles the execution mask on divergent 2x2 quads, leaking black
-# `out = 0` pixels into the G-buffer and wedging the M4 shader cores (`firmware-detected lockup` / `CDM Kill timeout`), while Metal 3 (MTLDevice) and -O0
-# produce exact results. Accumulating all top-level discard predicates with non-short-circuit bitwise `|=` into `bool dm_disc` and emitting a single
-# structured `if (dm_disc)` exit preserves quad derivatives for intervening implicit-LOD samples and compiles cleanly on both Metal 3 and Metal 4.
+# Unifies top-level conditional `discard_fragment();` + discarded early returns into non-short-circuit `bool dm_disc` accumulation
+# and defers discarded early returns past subsequent implicit-LOD texture samples and derivatives:
+#   1. NVIDIA -> Metal quad-derivative semantics (GitHub issue #4115, Kirby and the Forgotten Land Switch 2 Edition `26de0f5404a32171`
+#      and general across Switch/Switch 2 titles): Maxwell/Ampere shaders emit `KIL` + conditional `EXIT` before implicit-LOD `.sample()`
+#      or `dfdx`/`dfdy`/`fwidth`. In Metal (both Metal 3 and Metal 4), `discard_fragment()` demotes to a helper lane while `return` exits
+#      the lane from control flow, making implicit LOD undefined on 2x2 quads split across the discard edge (black lines along decal edges).
+#      Deferring the exit past the last convergent op in each safe top-level segment keeps helper lanes alive through sampling while
+#      still exiting before post-sample shading, loops, stores, or nested discards.
+#   2. Apple Metal 4 GPU compiler defect (MTL4Compiler / AGXMetalG16* on Apple M4 Pro/Max, macOS 27.2-27.2.1, Metal 32023.922, GitHub #1723):
+#      when optimizing (-O1/-O2) a fragment shader with multiple conditional `discard_fragment();` / early-return branches (or a short-circuit
+#      `||` diamond), MTL4Compiler miscompiles the execution mask on divergent 2x2 quads, leaking black `out = 0` pixels and hanging the GPU.
+#      Accumulating top-level discard predicates with non-short-circuit bitwise `|=` into `bool dm_disc` and emitting one structured exit per
+#      segment compiles cleanly on both Metal 3 and Metal 4.
 def discard_unify(msl):
-    """→ (msl with multiple top-level conditional discards unified into one non-short-circuit branch, number of unified discards).
-    Unchanged (0) when main0 has fewer than 2 `discard_fragment();` calls, has no discarded early returns, does not return `main0_out`,
-    has its body shared already, contains non-top-level discards, loops, writes/atomics or live returns across the collapsed span."""
-    if msl.count('discard_fragment();') < 2 or dmsh_side.body(msl): return msl, 0
+    """→ (msl with top-level conditional discards unified/deferred into non-short-circuit `dm_disc` branches, number of unified discards).
+    Triggers on each barrier-free top-level segment in `main0` (`main0_out` or `void`) that has either a discarded early return before an
+    implicit-LOD sample / derivative (even with a single discard or a later nested discard) or >= 2 top-level discards with a discarded early
+    return. Unchanged (0) when `main0` has no `discard_fragment();`, has its body shared already, uses `goto`, or fails soundness guards."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
     try: e = dmsh_side.entry(msl, 'main0')
     except ValueError: return msl, 0
-    if not e or e['ret'] != 'main0_out': return msl, 0
-    body, k = _discard_unify(msl[e['head']:e['end']], msl)
+    if not e or e['ret'] not in ('main0_out', 'void'): return msl, 0
+    body, k = _discard_unify(msl[e['head']:e['end']], msl, ret_kind=e['ret'], main_start=e['start'])
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 

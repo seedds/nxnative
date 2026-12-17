@@ -1,0 +1,33 @@
+# Mina the Hollower – Nintendo Switch 2 Edition 1.0.5, Nintendo SDK 21.4.3, NVN2.
+
+# ---- Identity ----
+title_id	0400DCD01F306000
+program_id	0400DCD01F306000
+
+# ---- App ----
+name	Mina the Hollower – Nintendo Switch 2 Edition
+ipa	MinaTheHollowerSwitch2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.5	main=a1f34b8b63c8ba319ebba062f847cb8c	sdk=1352b5ec49905e356da6c711ff55d9a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	shaders.pak.yc
+zip_store	.yc:.metallib
+
+# ---- Memory ----
+# StandardAllocator reserves 16 GiB. The engine's pools reach alias +24.32 GiB at boot.
+mem_reserve	0x6a8000000
+mem_alias	0x680000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x2000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/=romfs
+shader_note	Mina the Hollower shaders

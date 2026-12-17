@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../dm.h"
+#include "t_dyld_cache.h"
 
 int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const module_t *m, const Dl_info *di);
 void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp);
@@ -161,8 +162,11 @@ int main(void) { @autoreleasepool {
         const char *sp = strstr(out, " system ");
         if (fp) sscanf(fp, " file %lf", &fgb);
         if (sp) sscanf(sp, " system %lf", &sgb);
+        t_dyld_cache_t dc = t_dyld_cache();   // the cache as the kernel maps it here: its size depends on the OS (t_dyld_cache.h)
         checks++;
-        if (sgb < 10.0) { failed++; fprintf(stderr, "census dyld shared cache classified as system: got %.2f GB\n", sgb); }
+        if (!dc.base_in) { failed++; fprintf(stderr, "dyld shared cache base is not in a submap (submaps %.2f GB)\n", dc.bytes / 1073741824.0); }
+        checks++;   // the census prints two decimals
+        if (sgb < dc.bytes / 1073741824.0 - 0.01) { failed++; fprintf(stderr, "census dyld shared cache classified as system: got %.2f GB, its submaps are %.2f GB\n", sgb, dc.bytes / 1073741824.0); }
         checks++;
         if (fgb < 0.0 || fgb >= 2.0) { failed++; fprintf(stderr, "census file not inflated by dyld shared cache: got %.2f GB\n", fgb); }
     }

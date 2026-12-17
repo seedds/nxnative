@@ -61,6 +61,34 @@ static uint8_t *frostbite(uint8_t *base, uint8_t *inst) {
     return inst;
 }
 
+static void check_frostbite_indirect(uint8_t *base, int which) {
+    uint32_t *t = (uint32_t *)base;
+    uint8_t inst[64] = {0};
+    frostbite(base, inst);
+    memset(t + 100, 0, 5 * sizeof *t);   // the constructor has already registered the type
+    g_mod[0].data_off = 0x40000;
+    *(uintptr_t *)(base + 0x40000) = (uintptr_t)(base + (which == 78 ? 0x3058 : 0x3008));
+    *(uintptr_t *)(base + 0x42018) = (uintptr_t)(base + 0x40000);
+    for (int i = 300; i <= 320; i += 20) {
+        adrp_add(t, i, 1, 0x42018);
+        t[i + 1] = 0xf9400108u;   // ldr x8, [x8]
+        adrp_add(t, i + 2, 2, which == 79 && i == 320 ? 0x41008 : 0x41000);
+        int j = i + 4;
+        if (i == 300) t[j++] = 0xf9400100u;   // ldr x0, [x8]
+        t[j++] = 0xf9400c21u;   // ldr x1, [x1, #0x18]
+        t[j] = 0x94000000u;
+    }
+    if (which == 80) *(uintptr_t *)(inst + 8) = 0;
+    *(float *)(inst + 0x34) = 30;
+    *(int32_t *)(inst + 0x38) = 30;
+    if (which == 77) setenv("DM_FPS_TARGET", "0", 1);
+    assert(dm_fps_lock_engine() == (which != 78 && which != 79));
+    dm_fps_lock_tick(); dm_fps_lock_tick();
+    int want = which == 76 ? 60 : 30;
+    assert(*(float *)(inst + 0x34) == want && *(int32_t *)(inst + 0x38) == want);
+    assert(writes == (which == 76 ? 2 : 0));
+}
+
 static void frostbite_inline_lookup(uint32_t *t, uint32_t i, uint64_t registry) {
     adrp_add(t, i - 7, 8, registry);
     t[i - 5] = 0xb9400016u;   // another load between materializing and reading the registry slot
@@ -131,6 +159,10 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 76) {
+        check_frostbite_indirect(base, which);
+        munmap(base, len); return;
+    }
     if (which >= 74) {
         uint8_t crit_obj[0x200] = {0};
         g_mod[0].ro_off = 0x1000000; g_mod[0].data_off = which == 75 ? 0x1500000 : 0xe00000; g_mod[0].guest_size = len;
@@ -483,7 +515,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 76; i++) {
+    for (int i = 0; i < 81; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

@@ -140,6 +140,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Ram,
         // nxnative: Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
         HyperbolicTangent,
+        // nxnative: SHFL with a constant lane inside a quad segment (ShufflePass), as SPIR-V quad ops. QuadBroadcast(value, lane 0-3);
+        // QuadSwap(value, direction 0 horizontal = xor 1, 1 vertical = xor 2, 2 diagonal = xor 3). Appended so earlier values keep their numbers.
+        QuadBroadcast,
+        QuadSwap,
 
         Count,
 

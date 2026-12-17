@@ -1,0 +1,29 @@
+# Plants vs. Zombies: Battle for Neighborville, Frostbite 2018.2, Nintendo SDK 10.4.0.
+title_id	0100C56010FD8000
+program_id	0100C56010FD8000
+
+name	Plants vs. Zombies: Battle for Neighborville
+ipa	PlantsVsZombiesBattleForNeighborville.ipa
+app_category	public.app-category.games
+
+build	v262144	1.0.4	main=5ad255d6667b6eb5bdcf74b74bcd2602	sdk=204eaef83fe5e5617d0787c8ef01a080
+package	v262144
+shader_versions	v262144
+modules	main sdk
+romfs_marker	Data/Nx/installchunks/fullgame/cas_04.cas
+zip_store	.cas:.sb:.metallib
+
+# Frostbite reserves three 2 GiB arenas. Startup alone passes alias +10 GiB.
+mem_reserve	0x428000000
+mem_alias	0x400000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# The game asks for interval 2. Its ability cooldowns follow elapsed time at both rates.
+fps_target	60
+present_interval	display
+
+depth_mode	zero
+shader_groups	/Data/=data /Patch/=patch
+shader_note	Plants vs. Zombies: Battle for Neighborville shaders

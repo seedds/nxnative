@@ -34,10 +34,13 @@ def parse_params(raw):
     return parts
 
 
+# Separate handles wrap a uint64_t in a struct. AAPCS32 returns them through
+# r0's hidden pointer, but passes them by value like the scalar combined handle.
+NVN_HANDLE_STRUCTS = ('NVNseparateTextureHandle', 'NVNseparateSamplerHandle')
 NVN_U64_TYPES = (
     'NVNtextureHandle', 'NVNimageHandle', 'NVNcommandHandle',
     'NVNbufferAddress', 'NVNtextureAddress',
-    'NVNseparateTextureHandle', 'NVNseparateSamplerHandle',
+    *NVN_HANDLE_STRUCTS,
 )
 
 
@@ -71,6 +74,8 @@ def classify_ret(ret_c, mangled=''):
         if 'char' in t:
             return 'S'
         return 'P'
+    if t in NVN_HANDLE_STRUCTS:
+        return 'R'
     if any(k in t for k in ('int64_t', 'uint64_t', 'long long', 'off_t', *NVN_U64_TYPES)):
         return 'l'
     if t == 'float':

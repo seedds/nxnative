@@ -408,13 +408,26 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_buffer
 
 ROW_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod)
 {
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
     constant auto* b = p->buffers;
     uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
     if (lead != uint(-1)) {
         uint c = xy.x | (xy.y << 14);
-        return (&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1));
+        return as_type<R>((&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
     }
-    constant auto* r = p->rows;
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&ub->e[0])[dm_pool_mark(ub, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&sb->e[0])[dm_pool_mark(sb, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
     return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);
 }
 
@@ -488,8 +501,10 @@ def pool_arrays(src):
             if not element:
                 raise ValueError(f'{nm}: unexpected wrapped 1D texture type {el}')
             structs += f'struct spvPoolRows_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
-            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<{element[1]}>, 1> e;\n}};\n\n'
-            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n}};\n\n'
+            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolUBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<uint>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolSBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<int>, 1> e;\n}};\n\n'
+            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n    constant spvPoolUBuffers_{nm}* ubuffers;\n    constant spvPoolSBuffers_{nm}* sbuffers;\n}};\n\n'
         else:
             bias = '    uint bias;\n' if 'texture_buffer<' in el else ''
             structs += f'struct spvPool_{nm}\n{{\n    uint n;\n{bias}    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'

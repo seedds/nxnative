@@ -15,7 +15,7 @@ Program 1 of [METAL GEAR SOLID: Peace Walker - Master Collection Version, Japane
 | `launch_param hex:…` | [`game.tsv`](game.tsv) | 74-byte ASCII fallback (`-region jp -lan jp -selfregion JP -resolution 0 -upscale 0 -launcherpath 0`) for standalone runs without the Multilingual Pack DLC; overridden by `DM_LAUNCH_PARAM` on Program 0 handoff |
 | 3.5 GB layout (`mem_reserve 0xe0000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0x0`) | [`game.tsv`](game.tsv) | same 0 MB system-resource / 625.8 MB BSS layout as [010099801C4FA001](../010099801C4FA001/README.md#what-it-needs) |
 | `depth_mode zero`, `pad_layout full` | [`game.tsv`](game.tsv) | near = 0 depth mode; third-person right-stick camera |
-| Native 60 Hz timing | [`patches.py`](patches.py) | shares the function-matched timing cut [verified on Western 1.3.0](../010099801C4FA001/README.md#frame-rate) |
+| Native 60 Hz timing | [`patches.py`](patches.py) | shares the structurally matched timing cut [verified on Western 1.3.0](../010099801C4FA001/README.md#frame-rate) |
 | Render-thread synchronization | [`patches.py`](patches.py) | imports the shared `game`-bound `MATCH_STUBS` fix from `dm/tools/engine_patches.py`; see [Western Program 1's analysis](../010099801C4FA001/README.md#render-thread-synchronization) |
 
 ## Found on this game

@@ -267,5 +267,44 @@ int main(void) { @autoreleasepool {
       while (queued()) tick();
       test_screen_hz = 0; g_gap = 1. / 60; }
 
+    // 11. 30 Hz display (e.g. AirPlay TV) with 60 fps presents under default DM_PRESENT_FIFO=1:
+    //     present_enqueue drops superseded untaken frames so 2-slot rings/swapchains never stall,
+    //     the callback shows the newest frame without latching or draining, and g_pq_done never jumps past an in-flight present
+    { g_link_mode = 1; g_link_vperiod = 0; g_link_vhalf = 0; g_link_hold_until = 0;
+      test_screen_hz = 30; g_gap = 1. / 30;
+      g_link_drain = (nvn_link_drain){0}; g_link_latch_health = (nvn_link_latch_health){0};
+      atomic_store(&g_link_drain_req, 0); g_link_latch_misses = 0;
+      while (queued()) tick();
+      pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);
+      uint64_t drop0 = g_link_dropped, latch0 = g_link_latched, drain0 = g_link_drain.drains;
+      uint64_t tk1 = present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);
+      uint64_t tk2 = present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);
+      pthread_mutex_lock(&g_pq_mu);
+      uint64_t rd1 = g_pq_read, dn1 = g_pq_done, in1 = g_pq_in;
+      pthread_mutex_unlock(&g_pq_mu);
+      CHECK("30 Hz screen: second 60 fps enqueue immediately drops the untaken first frame and advances g_pq_done",
+            tk2 == tk1 + 1 && rd1 == tk1 && dn1 == tk1 && in1 == tk2 && g_link_dropped == drop0 + 1 && mtl_presented_time(tk1) == -1);
+      tick();
+      CHECK("30 Hz screen: callback takes the newest frame with no latch or drain",
+            queued() == 0 && g_link_latched == latch0 && g_link_drain.drains == drain0 && !atomic_load(&g_link_drain_req));
+      // In-flight guard: while an earlier present is still in flight, dropping untaken newer frames must not advance g_pq_done past it until it finishes
+      pthread_mutex_lock(&g_pq_mu);
+      while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+      uint64_t done_before = g_pq_done;
+      g_pq_inflight++;
+      pthread_mutex_unlock(&g_pq_mu);
+      uint64_t tk3 = present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);
+      uint64_t tk4 = present_enqueue(&g_tex, 1. / 60, NULL, 0, 0, NULL);
+      pthread_mutex_lock(&g_pq_mu);
+      uint64_t rd_mid = g_pq_read, dn_mid = g_pq_done;
+      g_pq_inflight--;
+      pq_done_catchup_locked();
+      uint64_t dn_after = g_pq_done;
+      pthread_mutex_unlock(&g_pq_mu);
+      CHECK("30 Hz screen: dropping untaken frames holds g_pq_done behind an in-flight present, then catches up once it finishes",
+            tk4 == tk3 + 1 && rd_mid == tk3 && dn_mid == done_before && dn_after == tk3);
+      while (queued()) tick();
+      test_screen_hz = 0; g_gap = 1. / 60; }
+
     printf("t_link_latch_cb: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

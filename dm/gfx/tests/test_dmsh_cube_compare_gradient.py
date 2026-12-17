@@ -11,7 +11,7 @@ import test_dmsh_storage_offset as storage   # noqa: E402
 
 SAM = 0xe370000000000000
 RAM = 0xe380000000000000
-SHUFFLE_CALL = r'\b_\d+\([^;\n]*gl_SubgroupInvocationID\)'
+SHUFFLE_CALL = r'(?:\b_\d+\([^;\n]*gl_SubgroupInvocationID\)|\bspvQuadBroadcast\()'
 
 
 def shuffle(dst, src, lane):

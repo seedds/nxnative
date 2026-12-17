@@ -61,7 +61,9 @@ static void same_as_whole(id<MTLBuffer> patched, const char *label) {
     CHECK(same, label);
 }
 
+void crash_install(void);
 int main(void) { @autoreleasepool {
+    crash_install();
     setenv("DM_NVN_RT_RECYCLE", "0", 1);   // textures with allocations of their own: one placed in a recycled heap is resident through its heap, whatever retires it
     mtl_init();
     uint8_t *ma = pages(), *mb = pages(), *mc = pages();
@@ -382,6 +384,79 @@ int main(void) { @autoreleasepool {
     mtl_tex_release(&t2); h_nvnTextureFinalize(&t1); h_nvnTextureFinalize(&t5); h_nvnTextureFinalize(&t9); h_nvnTextureFinalize(&t10);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&dpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&epool);
     mtl_pool_del(mb); mtl_pool_del(mc);
+
+    // Cell-indexed treg_sampled_pkg_notes: targeted note on CPU write, no spurious note on unrelated pool fault,
+    // large (>16 MB) texture fallback list, and clean teardown from cells on unregister/pool finalize.
+    {
+        size_t big_len = 24u << 20;
+        uint8_t *pm = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *um = pages();
+        CHECK(pm != MAP_FAILED, "sampled_pkg test pool mapped");
+        pool_t ppool = {0}, upool = {0};
+        pool_builder_t ppb = {.mem = pm, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        pool_builder_t upb = {.mem = um, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&ppool, (const NVNmemoryPoolBuilder *)&ppb), "sampled_pkg pool initialized");
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&upool, (const NVNmemoryPoolBuilder *)&upb), "unrelated pool initialized");
+
+        NVNtextureBuilder ptb = {0}; NVNtexture pt1 = {0}, pt2 = {0}, pt_big = {0};
+        h_nvnTextureBuilderSetDefaults(&ptb);
+        h_nvnTextureBuilderSetFormat(&ptb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&ptb, 16); h_nvnTextureBuilderSetHeight(&ptb, 16);
+        h_nvnTextureBuilderSetStorage(&ptb, (NVNmemoryPool *)&ppool, 0);
+        CHECK(h_nvnTextureInitialize(&pt1, &ptb), "sampled_pkg tex 1 initialized");
+        h_nvnTextureBuilderSetStorage(&ptb, (NVNmemoryPool *)&ppool, 512u << 10);
+        CHECK(h_nvnTextureInitialize(&pt2, &ptb), "sampled_pkg tex 2 initialized");
+        // >16 MB texture (2048x2048 RGBA8 = 16 MB + mipmap = >16 MB) exercises g_sampled_pkg_large
+        h_nvnTextureBuilderSetWidth(&ptb, 2048); h_nvnTextureBuilderSetHeight(&ptb, 2048); h_nvnTextureBuilderSetLevels(&ptb, 2);
+        h_nvnTextureBuilderSetStorage(&ptb, (NVNmemoryPool *)&ppool, 1u << 20);
+        CHECK(h_nvnTextureInitialize(&pt_big, &ptb), "large sampled_pkg tex initialized");
+
+        // Mark all three CPU-written via WriteTexels so they enter the packaged path
+        uint8_t px[16 * 16 * 4]; memset(px, 0x11, sizeof px);
+        NVNcopyRegion r16 = {0, 0, 0, 16, 16, 1};
+        h_nvnTextureWriteTexels(&pt1, NULL, &r16, px);
+        h_nvnTextureWriteTexels(&pt2, NULL, &r16, px);
+        h_nvnTextureWriteTexels(&pt_big, NULL, &r16, px);
+        mtl_reg_tex(1, (const tex_t *)&pt1, NULL);
+        mtl_reg_tex(2, (const tex_t *)&pt2, NULL);
+        mtl_reg_tex(3, (const tex_t *)&pt_big, NULL);
+        id<MTLBuffer> sb0 = table();
+        CHECK(g_treg[1].sampled_pkg == 1 && g_treg[2].sampled_pkg == 1 && g_treg[3].sampled_pkg == 3,
+              "small textures indexed in cells (mode 1) and >16 MB texture in large list (mode 3)");
+
+        // Unrelated pool fault moves nvn_dirty_now() but must not note any of our sampled packaged textures
+        nvn_dirty_protect(um, 65536);
+        uint64_t sg0 = atomic_load(&g_ser_gen);
+        um[0] = 0x5a;
+        id<MTLBuffer> sb1 = table();
+        CHECK(atomic_load(&g_ser_gen) == sg0 && sb1 == sb0, "unrelated pool fault does not trigger spurious sampled_pkg notes");
+
+        // Writing pt1's cell notes pt1 and patches its pool entry while keeping pt2 and pt_big unchanged
+        uint64_t patched_before = g_stat_pool_patched;
+        pm[0] = 0x22;
+        id<MTLBuffer> sb2 = table();
+        CHECK(g_stat_pool_patched == patched_before + 1 && entry(sb2, 1) != entry(sb1, 1) &&
+              entry(sb2, 2) == entry(sb1, 2) && entry(sb2, 3) == entry(sb1, 3),
+              "cell-indexed CPU write re-uploads and patches only the dirtied texture");
+
+        // Writing pt_big's storage notes and patches pt_big through g_sampled_pkg_large
+        patched_before = g_stat_pool_patched;
+        pm[(1u << 20) + 64] = 0x33;
+        id<MTLBuffer> sb3 = table();
+        CHECK(g_stat_pool_patched == patched_before + 1 && entry(sb3, 3) != entry(sb2, 3) &&
+              entry(sb3, 1) == entry(sb2, 1) && entry(sb3, 2) == entry(sb2, 2),
+              "large (>16 MB) sampled_pkg texture still updates via g_sampled_pkg_large");
+
+        // Unregistering cleans up cell and large-list tracking completely
+        mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(3, NULL, NULL);
+        CHECK(g_sampled_pkg_n == 0 && g_sampled_pkg_large_n == 0 && g_sampled_pkg_cells.n == 0,
+              "unregistering sampled_pkg textures cleans cells and lists");
+
+        h_nvnTextureFinalize(&pt1); h_nvnTextureFinalize(&pt2); h_nvnTextureFinalize(&pt_big);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ppool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&upool);
+        munmap(pm, big_len); munmap(um, LEN);
+    }
+
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

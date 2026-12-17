@@ -7,15 +7,15 @@
 int front_display_pixels(int *w, int *h);
 int nvn_vrr_available(void);
 void nvn_vrr_set(int fps);
-void nvn_ext_swap_itv_set(int itv);
+void nvn_ext_swap_ticks_set(unsigned ticks);
 #include "../../gfx/hle_vi.c"
 #include <assert.h>
 
 static uint64_t g_count, g_in, g_done, g_gns = 5000000000ull, g_hns = 9000000000ull;
-static int g_vsync_hz = 60, g_ounce = 0, g_opmode = 0, g_disp_w = 0, g_disp_h = 0, g_vrr_avail = 0, g_vrr_rate = -1, g_ext_itv = -1;
+static int g_vsync_hz = 60, g_ounce = 0, g_opmode = 0, g_disp_w = 0, g_disp_h = 0, g_vrr_avail = 0, g_vrr_rate = -1, g_ext_ticks = -1;
 int nvn_vrr_available(void) { return g_vrr_avail; }
 void nvn_vrr_set(int fps) { g_vrr_rate = fps; }
-void nvn_ext_swap_itv_set(int itv) { g_ext_itv = itv; }
+void nvn_ext_swap_ticks_set(unsigned ticks) { g_ext_ticks = ticks; }
 static double g_pt[64];   // presented time per ticket (seconds on the now_ns clock), 0 not yet, -1 dropped
 static int g_gd[64]; static uint64_t g_gde[64];   // mtl_gpu_done per GPU frame: state (-1 no record, 0 running, 1 done) and end time
 uint64_t dm_nvn_frame_count(void) { return g_count; }
@@ -238,17 +238,18 @@ int main(void) {
     assert(h_vi_ExtSwap(NULL, 1, 48) == RES_OK && g_vrr_rate == 48);
     assert(h_vi_SetVrr(display, 1) == RES_OK && g_vrr_rate == 48);    // capability on keeps active rate
     assert(h_vi_SetVrr(display, 0) == RES_OK && g_vrr_rate == 0);     // capability off clears rate
-    assert(h_vi_ExtSwap(NULL, 1, 44) == RES_OK && g_vrr_rate == 44 && g_ext_itv == 0);
-    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 0);   // explicit clear
-    // 120 Hz base clock (FF7R Intergrade): converts to 60 Hz vsyncs even without VRR, and survives SetDisplayVrrCapability(false)
+    assert(h_vi_ExtSwap(NULL, 1, 44) == RES_OK && g_vrr_rate == 44 && g_ext_ticks == 0);
+    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 0);   // explicit clear
+    // Keep the 120 Hz ticks until NVN knows the screen rate, even across SetDisplayVrrCapability(false).
     g_vrr_avail = 0;
-    assert(h_vi_ExtSwap(NULL, 4, 120) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 2); // 120/4 = 30 fps -> 2 vsyncs at 60 Hz
-    assert(h_vi_SetVrr(display, 0) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 2);    // VRR off keeps fixed-refresh extended interval
-    assert(h_vi_ExtSwap(NULL, 2, 120) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 1); // 120/2 = 60 fps -> 1 vsync at 60 Hz
-    assert(h_vi_ExtSwap(NULL, 1, 120) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 1); // 120/1 -> clamped to 1 vsync at 60 Hz
+    assert(h_vi_ExtSwap(NULL, 4, 120) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 4); // 120/4 = 30 fps -> 2 vsyncs at 60 Hz
+    assert(h_vi_SetVrr(display, 0) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 4);    // VRR off keeps fixed-refresh extended interval
+    assert(h_vi_ExtSwap(NULL, 2, 120) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 2); // 120/2 = 60 fps -> 1 vsync at 60 Hz
+    assert(h_vi_ExtSwap(NULL, 1, 120) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 1); // retain the native 120 Hz request
+    assert(h_vi_ExtSwap(NULL, 1, 60) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 0);  // Mina switches back to 60
     g_vrr_avail = 1;
-    assert(h_vi_ExtSwap(NULL, 3, 120) == RES_OK && g_vrr_rate == 40 && g_ext_itv == 2); // 120/3 = 40 fps on VRR, 2 vsyncs on 60 Hz
-    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0 && g_ext_itv == 0);
+    assert(h_vi_ExtSwap(NULL, 3, 120) == RES_OK && g_vrr_rate == 40 && g_ext_ticks == 3); // 120/3 = 40 fps on VRR, 2 vsyncs on 60 Hz
+    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0 && g_ext_ticks == 0);
     g_vrr_avail = 0;
     puts("vi VRR: QueryDisplayVrrSupported, SetDisplayVrrCapability, SetLayerExtendedSwapInterval and ClearLayerExtendedSwapInterval");
     return 0;

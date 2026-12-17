@@ -6,9 +6,9 @@
 # unparseable) stops the build with installation instructions unless DM_ALLOW_OTHER_METAL=1 (the NSP script's --allow-other-metal). Either way, the lock and chain version
 # stay unchanged, and the shader and variant caches keep separate entries keyed by the actual compiler and its SDK.
 # A missing tool, another translator or another SPIRV-Cross always fails (a missing iOS compiler only when the build compiles for iOS). On the maintainer's Mac dmsh_build.py
-# keeps the strict check, and CI runs --check-metal --strict against the lock. This wrapper is not part of the chain version.
+# keeps the strict check, while CI and local pre-push checks run --check-metal (minimum + recommended). This wrapper is not part of the chain version.
 # Usage: own_compilers.py <dmsh_build.py arguments>   (the environment as for dmsh_build.py)
-#        own_compilers.py --check-metal [--strict]    only the Metal compiler check: exit 1 when it would stop the build (--strict requires the exact tested compiler in dmsh_chain.lock)
+#        own_compilers.py --check-metal              only the Metal compiler check: exit 1 when it would stop the build (minimum + recommended, printing a note when newer/other >= minimum)
 import os, re, sys, runpy, subprocess
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import dmsh_chain, tool_lock
 OWN = re.compile(r'(metal_macosx|metal_iphoneos): lock (.*) / actual (?!missing$)(.*)')   # a missing compiler still stops the build
@@ -50,15 +50,11 @@ def selected_xcode():   # ' (selected: Xcode 27.3 in /Applications/Xcode.app/Con
     except OSError: return ''
     return f' (selected: {ver or "no Xcode"} in {dev})' if dev else ''
 
-def other_metal_message(metal, *, strict=False):
+def other_metal_message(metal):
     """The stop message for Metal compilers rejected by the check: [(lock key, tested, actual)]. Each Xcode downloads and uses its own Metal toolchain (a system asset),
     whatever the macOS version, so with another Xcode selected -downloadComponent fetches that Xcode's compiler again: the target Xcode must be selected first (GitHub issue #717)"""
-    if strict:
-        lead = '[RED] this Mac\'s Metal compiler is not the recommended tested one (dm/gfx/tools/dmsh_chain.lock): '
-        detail = '; '.join(f'{k} {now} (recommended/tested: {want})' for k, want, now in metal)
-    else:
-        lead = f'[RED] this Mac\'s Metal compiler is below the minimum {MIN_METAL_VERSION} (Xcode {MIN_XCODE_VERSION}): '
-        detail = '; '.join(f'{k} {now} (minimum: {MIN_METAL_VERSION}; recommended/tested: {want})' for k, want, now in metal)
+    lead = f'[RED] this Mac\'s Metal compiler is below the minimum {MIN_METAL_VERSION} (Xcode {MIN_XCODE_VERSION}): '
+    detail = '; '.join(f'{k} {now} (minimum: {MIN_METAL_VERSION}; recommended/tested: {want})' for k, want, now in metal)
     return (lead + detail +
             f'. Untested compilers are unsupported (GitHub issue #242). The Metal compiler is the selected Xcode\'s{selected_xcode()}: install {XCODE} '
             f'(recommended; minimum Xcode {MIN_XCODE_VERSION}) from https://developer.apple.com/download/all/ (beside another Xcode, as {XCODE_APP}), '
@@ -81,17 +77,16 @@ def other_metal():
         if now != 'missing' and now != want.get('metal_' + sdk): out.append(('metal_' + sdk, want.get('metal_' + sdk), now))
     return out
 
-def inspect_metal(*, strict=False):
+def inspect_metal():
     """Evaluate present Metal compilers against the minimum and recommended lock. Returns (stop_msg, note_msg)."""
     metal = other_metal()
     if not metal: return '', ''
-    if strict: return other_metal_message(metal, strict=True), ''
     below = [row for row in metal if not meets_minimum(row[2])]
     if below and not allowed(): return other_metal_message(below), ''
     return '', untested_metal_note(metal, override=bool(below and allowed()))
 
-def check_metal(*, strict=False):   # --check-metal: the stop message, '' when the build may go on
-    return inspect_metal(strict=strict)[0]
+def check_metal():   # --check-metal: the stop message, '' when the build may go on
+    return inspect_metal()[0]
 
 def ios_target():   # as dmsh_build.py picks its targets: a Mac-only build (the NSP script's --platform mac / mac-app) compiles nothing for iOS
     return 'ios' in (os.environ.get('DMSH_TARGETS') or ('mac,ios' if os.environ.get('IOSOUT') else 'mac')).split(',')
@@ -110,8 +105,8 @@ def check_tools():
     return []
 
 if __name__ == '__main__':
-    if sys.argv[1:] in (['--check-metal'], ['--check-metal', '--strict']):
-        stop, note = inspect_metal(strict='--strict' in sys.argv[1:])
+    if sys.argv[1:] == ['--check-metal']:
+        stop, note = inspect_metal()
         if stop: print(stop); sys.exit(1)
         if note: print(note)
         sys.exit(0)

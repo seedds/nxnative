@@ -173,7 +173,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             (Operand t, Operand sm) = IsSamplerWord(texture) && !IsSamplerWord(sampler) ? (sampler, texture) : (texture, sampler);   // either order, as TryConvertBindless
 
-                            if (t.Type == OperandType.ConstantBuffer && !IsSamplerWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
+                            if (IsHandleTextureWord(t) && (IsSameBankWord(sm, t) || (sm.Type == OperandType.Constant && (sm.Value & 0xfffff) == 0)))
                             {
                                 AddCandidate(found, t, sm);
                             }
@@ -306,9 +306,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return combined;
         }
 
-        private static bool IsTableWord(Operand operand)   // a c[2] word that can name a texture (not one of the separate sampler table: a sampler word alone, on a path the read does not take, is no candidate)
+        private static bool IsTableWord(Operand operand)   // a c[2] word in the texture/image handle tables (not c[2]'s separate sampler table or header words)
         {
-            return operand.Type == OperandType.ConstantBuffer && operand.GetCbufSlot() == NvnTextureBufferIndex && !IsSamplerWord(operand);
+            if (operand.Type != OperandType.ConstantBuffer || operand.GetCbufSlot() != NvnTextureBufferIndex) return false;
+            int offset = operand.GetCbufOffset() * 4;
+            return offset >= NvnCombinedTexBase && offset < NvnSeparateSamplerBase && (offset - NvnCombinedTexBase) % NvnHandleStride == 0;
+        }
+
+        // nxnative: a constant-buffer word that can hold an NVN texture handle (c[2]'s texture tables or game uniform buffers c[3..16]).
+        // Excludes c[0], c[1] literals, and c[24] push constants so non-handle register values on untaken phi paths cannot synthesize unresolvable static bindings.
+        private static bool IsHandleTextureWord(Operand operand)
+        {
+            if (operand.Type != OperandType.ConstantBuffer) return false;
+            int slot = operand.GetCbufSlot();
+            if (slot == NvnTextureBufferIndex) return IsTableWord(operand);
+            return slot >= Constants.NxFirstUniformSlot && slot < Constants.NxFirstUniformSlot + Constants.NxUniformSlots;
         }
 
         private static bool IsSamplerWord(Operand operand)

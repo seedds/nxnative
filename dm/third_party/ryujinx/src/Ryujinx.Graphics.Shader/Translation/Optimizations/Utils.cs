@@ -78,20 +78,68 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        private static Operation FindBranchSource(BasicBlock block)
+        // nxnative: extract the canonical guard (branch block, condition, expected truth value) for a single-predecessor block
+        // entered via a conditional branch, handling both taken (Branch) and fallthrough (Next) edges and unwrapping Copy/LogicalNot.
+        private static bool TryGetBlockCondition(BasicBlock block, out BasicBlock branchBlock, out Operand condition, out bool expectedTrue)
         {
-            foreach (BasicBlock sourceBlock in block.Predecessors)
+            branchBlock = null;
+            condition = null;
+            expectedTrue = false;
+
+            if (block == null || block.Predecessors.Count != 1)
             {
-                if (sourceBlock.Operations.Count > 0)
+                return false;
+            }
+
+            BasicBlock sourceBlock = block.Predecessors[0];
+            if (sourceBlock.Next == sourceBlock.Branch ||
+                sourceBlock.GetLastOp() is not Operation lastOp ||
+                !IsConditionalBranch(lastOp.Inst))
+            {
+                return false;
+            }
+
+            bool isBranchEdge = sourceBlock.Branch == block;
+            if (!isBranchEdge && sourceBlock.Next != block)
+            {
+                return false;
+            }
+
+            branchBlock = sourceBlock;
+            expectedTrue = (lastOp.Inst == Instruction.BranchIfTrue) == isBranchEdge;
+            condition = lastOp.GetSource(0);
+
+            HashSet<INode> visited = null;
+            while (condition.AsgOp is Operation op)
+            {
+                if (op.Inst == Instruction.Copy && op.StorageKind == StorageKind.None)
                 {
-                    if (sourceBlock.GetLastOp() is Operation lastOp && IsConditionalBranch(lastOp.Inst) && sourceBlock.Next == block)
+                    visited ??= new();
+                    if (!visited.Add(op))
                     {
-                        return lastOp;
+                        break;
                     }
+
+                    condition = op.GetSource(0);
+                }
+                else if (op.Inst is Instruction.LogicalNot or Instruction.BitwiseNot)
+                {
+                    visited ??= new();
+                    if (!visited.Add(op))
+                    {
+                        break;
+                    }
+
+                    condition = op.GetSource(0);
+                    expectedTrue = !expectedTrue;
+                }
+                else
+                {
+                    break;
                 }
             }
 
-            return null;
+            return true;
         }
 
         private static bool IsConditionalBranch(Instruction inst)
@@ -112,22 +160,64 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 AreAllSourcesEqual(currentOperation, queryOperation);
         }
 
+        private static bool ConditionsMatch(Operand currentCondition, bool currentExpected, Operand queryCondition, bool queryExpected)
+        {
+            if (currentExpected == queryExpected)
+            {
+                return IsSameCondition(currentCondition, queryCondition);
+            }
+
+            // Exact integer equality/inequality complements (FP comparisons carry FP32/FP64 flags so they are excluded).
+            return currentCondition.AsgOp is Operation currentOp &&
+                queryCondition.AsgOp is Operation queryOp &&
+                ((currentOp.Inst == Instruction.CompareEqual && queryOp.Inst == Instruction.CompareNotEqual) ||
+                 (currentOp.Inst == Instruction.CompareNotEqual && queryOp.Inst == Instruction.CompareEqual)) &&
+                AreAllSourcesEqual(currentOp, queryOp);
+        }
+
+        private static bool StrictlyDominates(BasicBlock candidate, BasicBlock block)
+        {
+            if (candidate == null || block == null || candidate == block)
+            {
+                return false;
+            }
+
+            for (BasicBlock dom = block.ImmediateDominator; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+            {
+                if (dom == candidate)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static bool BlockConditionsMatch(BasicBlock currentBlock, BasicBlock queryBlock)
         {
-            // Check if all the conditions for the query block are satisfied by the current block.
-            // Just checks the top-most conditional for now.
+            // Check if queryBlock's direct guard is implied by a guard dominating currentBlock.
+            // Requiring queryBranchBlock to strictly dominate currentBlock ensures every path reaching
+            // currentBlock already evaluated queryBranchBlock (excluding loop back-edges and sibling branches).
+            if (!TryGetBlockCondition(queryBlock, out BasicBlock queryBranchBlock, out Operand queryCondition, out bool queryExpected))
+            {
+                return false;
+            }
 
-            Operation currentBranch = FindBranchSource(currentBlock);
-            Operation queryBranch = FindBranchSource(queryBlock);
+            if (!StrictlyDominates(queryBranchBlock, currentBlock))
+            {
+                return false;
+            }
 
-            Operand currentCondition = currentBranch?.GetSource(0);
-            Operand queryCondition = queryBranch?.GetSource(0);
+            for (BasicBlock dom = currentBlock; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+            {
+                if (TryGetBlockCondition(dom, out _, out Operand currentCondition, out bool currentExpected) &&
+                    ConditionsMatch(currentCondition, currentExpected, queryCondition, queryExpected))
+                {
+                    return true;
+                }
+            }
 
-            // The condition should be the same operand instance.
-
-            return currentBranch != null && queryBranch != null &&
-                   currentBranch.Inst == queryBranch.Inst &&
-                   IsSameCondition(currentCondition, queryCondition);
+            return false;
         }
 
         public static Operand FindLastOperation(Operand source, BasicBlock block, bool recurse = true)

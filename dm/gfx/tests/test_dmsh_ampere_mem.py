@@ -145,6 +145,51 @@ class GuardedWrites(Translated):
         msl = self.translate(b''.join(inst(*c) for c in code))
         self.assertIn('.gather(', msl)
         self.assertIn('cp_t_cb262147_10068006', msl)
+        self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_bra_not_guard_and_nested_dominator_resolve_statically(self):
+        # Resident Evil Village 72fcce04571d9973: R49 holds a push-constant float c[24][0x1c] on the untaken path; under P6 it loads
+        # c[2][0x1b0] (separate texture slot 137) and ORs constant sampler 0x104, then BRA.!P6 guards the texture read (both directly
+        # and inside a nested P0 guard). Utils.FindLastOperation must match the BitwiseNot branch polarity and walk dominators so
+        # TryConvertBindless resolves the single static binding without synthesizing an unresolvable cb65560 push-constant texture.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        bra_not_p6_3 = (0x000fea0003800000, 0x000000300000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        for label, code in (
+            ('direct_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_2, tld4_pt, use, EXIT)),
+            ('nested_under_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_3, isetp_p0, tld4_p0, use, EXIT)),
+        ):
+            with self.subTest(label=label):
+                msl = self.translate(b''.join(inst(*c) for c in code))
+                self.assertEqual(msl.count('.gather('), 1)
+                self.assertIn('cp_t_cb65538_3041006C', msl)
+                self.assertNotIn('cb65560', msl)
+                self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_try_table_handle_ignores_non_handle_cbuf_banks(self):
+        # When guards genuinely differ so TryTableHandle runs on a phi carrying c[24][0x1c] alongside c[2][0x1b0] | 0x10400000,
+        # TryTableHandle must ignore non-handle banks (c[0], c[1], c[24]) and resolve only the valid c[2] texture handle.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (mov_r49_c24, isetp_p6, isetp_p0, mov_r49_c2_p6, or_r49_samp_p6, tld4_p0, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 1)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertNotIn('cb65560', msl)
+        self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
 
 
 class GatherOffsets(Translated):

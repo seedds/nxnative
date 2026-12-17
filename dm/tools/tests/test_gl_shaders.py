@@ -310,6 +310,52 @@ class Translate(unittest.TestCase):
             self.assertIn('u:lights[1].enabled=48:bool:0:0', rows)
             self.assertFalse(any('unused' in row for row in rows))
 
+    def test_struct_arrays_keep_names_offsets_and_boolean_types(self):
+        src = b'''#version 320 es
+precision highp float;
+struct Light { vec3 color; bool enabled; float weights[2]; };
+struct Scene { Light lights[2]; };
+uniform Scene scene;
+uniform uint enabled;
+out vec4 color;
+void main() { color = vec4(scene.lights[0].color * scene.lights[0].weights[0]
+    + scene.lights[1].color * scene.lights[1].weights[1],
+    float(enabled) + float(scene.lights[0].enabled) + float(scene.lights[1].enabled)); }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '8' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            fields = result[1]
+        for expected in ('u:scene.lights[0].color=0:vec3:0:0', 'u:scene.lights[0].enabled=12:bool:0:0',
+                         'u:scene.lights[0].weights=16:float:2:16', 'u:scene.lights[1].color=48:vec3:0:0',
+                         'u:scene.lights[1].enabled=60:bool:0:0', 'u:scene.lights[1].weights=64:float:2:16',
+                         'u:enabled=96:uint:0:0'):
+            self.assertIn(expected, fields)
+
+    def test_scalar_boolean_mix_and_standard_mix_overloads(self):
+        src = b'''#version 320 es
+precision highp float;
+uniform bool pick;
+uniform float weight;
+out vec4 color;
+void main() {
+    vec2 a = mix(vec2(1.0), vec2(2.0), pick);
+    vec3 b = mix(vec3(1.0), vec3(2.0), pick);
+    vec4 c = mix(vec4(1.0), vec4(2.0), pick);
+    color = vec4(a, b.x, c.x) + mix(vec4(1.0), vec4(2.0), weight)
+        + mix(vec4(1.0), vec4(2.0), vec4(weight))
+        + mix(vec4(1.0), vec4(2.0), bvec4(pick))
+        + mix(1.0, 2.0, weight) + mix(1.0, 2.0, pick);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '9' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            fields = result[1]
+            msl = Path(result[0]).read_text()
+        self.assertIn('u:pick=0:bool:0:0', fields)
+        self.assertIn('select(', msl)  # Boolean selectors must preserve selection semantics.
+
     def test_es300_preprocesses_before_promoting_for_spirv(self):
         src = (b'#version 300 es\n#if __VERSION__ != 300\n#error expected ES 3.00\n#endif\n'
                b'precision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n')

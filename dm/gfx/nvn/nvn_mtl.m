@@ -12274,7 +12274,7 @@ static void ad_draw(NvProg *pr);
 static void ad_draw_stage(NvShader *sh, int st);
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
-@interface WarmItem : NSObject { @public int kind, pull; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
+@interface WarmItem : NSObject { @public int kind, pull, off; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
 @implementation WarmItem @end
 static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
 
@@ -12828,6 +12828,14 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
 }
 // f's Metal 4 descriptor, specialized per host function-constant spec (FN_OFF_* / FN_SPEC_*)
 static MTL4FunctionDescriptor *fn4_of_b(id<MTLFunction> f, uint64_t off) { FnOff *o = fn_off(f, off); return o ? o->d4 : fn4_of(f); }
+static int fn_has_pool_mark(id<MTLFunction> f) {
+    MTL4FunctionDescriptor *fd = fn4_of(f);
+    if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) fd = ((MTL4SpecializedFunctionDescriptor *)fd).functionDescriptor;
+    if (![fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return 0;
+    MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
+    // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): fn4_note refuses a nil name
+    return [ld.library newFunctionWithName:ld.name].functionConstantsDictionary[@"dm_pool_mark_off"] != nil;
+}
 // The function an MTLDevice pipeline is built from (fn_dev), specialized per host spec through its library, once. A failed specialization keeps the defaults
 static id<MTLFunction> fn_dev_b(id<MTLFunction> f, uint64_t off) {
     FnOff *o = fn_off(f, off);
@@ -20721,6 +20729,7 @@ static int warm_hash_dir_msl(CC_SHA256_CTX *ctx, NSString *dir) {
     }
     return has_img || n > 0;
 }
+static int pool_mark_skip_mode(void);
 static int warm_keys_env_hash(uint8_t out[32]) {
 #if TARGET_OS_OSX
     live_configure();
@@ -20728,9 +20737,9 @@ static int warm_keys_env_hash(uint8_t out[32]) {
 #endif
     if (!g_msl_dir.length) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-    const char tag[] = "DMWARMK2:" DMSH_CHAIN;
+    const char tag[] = "DMWARMK3:" DMSH_CHAIN;
     CC_SHA256_Update(&ctx, tag, (CC_LONG)sizeof tag);
-    uint64_t flags[4] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on()};
+    uint64_t flags[5] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0)};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
     NSString *gpu = g_dev.architecture.name ?: @"";
     NSString *osb = arch_os_build() ?: @"";
@@ -21019,7 +21028,7 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
 static void arch_adopt_files(int prebuilt_only);
 // Compile-only prewarm captures whose shader function was under way in another capture (fn_claim): deferred like PreLater so workers
 // keep compiling unrelated pipelines and never fall back to unarchived plain_rps/plain_cps builds whose result would be discarded (#4007).
-@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
+@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
 @implementation WarmLater @end
 static NSMutableArray<WarmLater *> *g_warm_later;
 static _Atomic int g_warm_defer_on;
@@ -21056,14 +21065,14 @@ static WarmLater *warm_later_take(int wait) {
     pthread_mutex_unlock(&g_fn_mu);
     return nil;
 }
-static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
+static void warm_compile_capture_ex(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer, int count_done) {
     uint64_t ct0 = bp_now(); int cap = 0, busy = 0; NSError *e = nil;
     int wait_ms = allow_defer ? 0 : fn_wait_ms();
     id ps = kind == 2 ? (id)arch_capture_cs_sparse_try((MTL4ComputePipelineDescriptor *)d, &e, &cap, wait_ms, allow_defer ? &busy : NULL, NULL)
                       : (id)arch_capture_sparse_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL, NULL);
     if (busy) {
         WarmLater *wl = [WarmLater new];
-        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->desc = d; wl->err_ctx = err_ctx;
+        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->count_done = count_done; wl->desc = d; wl->err_ctx = err_ctx;
         wl->fn = fn_ids(d, wl->fk);
         warm_later_put(wl);
         return;
@@ -21073,7 +21082,7 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
         if (kind == 1) { g_compact_ns += ct1 - ct0; if (cap) { g_compacted++; g_compact_bases++; } else g_compact_bad = 1; }
         else { if (cap) g_compacted++; else g_compact_bad = 1; }
     }
-    g_warm_done++;
+    if (count_done) g_warm_done++;
     if (ps && cap) {
         if (kind == 1) { g_pb_built++; g_pt_comp_ns += ct1 - ct0; g_pb_base_ns += ct1 - ct0; atomic_fetch_add(&g_warm_compiled, 1); g_warm_rps++; }
         else if (kind == 2) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, ct1 - ct0); atomic_fetch_add(&g_warm_compiled, 1); g_warm_cps++; }
@@ -21091,8 +21100,19 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
         else MLOG("[RED] task / mesh pipeline prewarm failed: %s: %s", err_ctx ? err_ctx.UTF8String : "-", e ? e.localizedDescription.UTF8String : "invalid depth/stencil formats");
     }
 }
+static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
+    warm_compile_capture_ex(kind, d, vd, need_compact, err_ctx, allow_defer, 1);
+}
 static void warm_run_later(WarmLater *wl) {
-    @autoreleasepool { warm_compile_capture(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1); }
+    @autoreleasepool { warm_compile_capture_ex(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1, wl->count_done); }
+}
+static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
+    offs[0] = FN_OFF_BORDER | FN_OFF_SPARSE;
+    if (cs && include_pm_off && fn_has_pool_mark(cs->fn)) {
+        offs[1] = FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE;
+        return 2;
+    }
+    return 1;
 }
 static void warm_task(WarmTask *t) {
     @autoreleasepool {
@@ -21102,27 +21122,42 @@ static void warm_task(WarmTask *t) {
         int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
+            int offs[2];
+            int noff = warm_compute_offs(cs, g_pre_tool || pool_mark_skip_mode() != 0, offs);
             if (compile_only) {
-                MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-                if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-                    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-                    int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
-                    int hit = arch_index_has_sparse_ex(d, 1, &need_compact, &ak, &ak3, &fb_used);
-                    warm_rec_note_key(ak, ak3);
-                    if (hit && !need_compact) {
-                        atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; g_warm_done++; return;
+                int done_counted = 0, non_arch = 0;
+                for (int vi = 0; vi < noff; vi++) {
+                    MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, offs[vi]) : nil;
+                    if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                        MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
+                        int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
+                        int hit = arch_index_has_sparse_ex(d, 1, &need_compact, &ak, &ak3, &fb_used);
+                        warm_rec_note_key(ak, ak3);
+                        if (hit && !need_compact) {
+                            atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; continue;
+                        }
+                        if (warm_claim_key(ak ? ak : ak3)) {
+                            int count_done = (vi == noff - 1);
+                            if (count_done) done_counted = 1;
+                            warm_compile_capture_ex(2, fb_used ?: d, 0, need_compact, nil, allow_defer, count_done);
+                            continue;
+                        }
+                        g_warm_cps++;
+                    } else if (cs && !non_arch) {
+                        non_arch = 1;
+                        warm_rec_note_non_arch_line([NSString stringWithFormat:@"C\t%@\n", t->key], 2);
                     }
-                    if (warm_claim_key(ak ? ak : ak3)) { warm_compile_capture(2, fb_used ?: d, 0, need_compact, nil, allow_defer); return; }
-                    g_warm_cps++;
-                } else if (cs) {
-                    warm_rec_note_non_arch_line([NSString stringWithFormat:@"C\t%@\n", t->key], 2);
                 }
-                g_warm_done++; return;
+                if (!done_counted) g_warm_done++;
+                return;
             }
-            id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
-            if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-            if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
-            else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+            for (int vi = 0; vi < noff; vi++) {
+                e = nil;
+                id ps = cs ? cps_new_b(cs->fn, offs[vi], &e) : nil;   // the common pipelines (g_cps): probe/startup and, for pool-marked kernels, steady-frame
+                if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+                if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
+                else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+            }
             g_warm_done++; return;
         }
         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
@@ -21992,10 +22027,14 @@ static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
         NSMutableArray<MTL4PipelineDescriptor *> *out = [NSMutableArray array];
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
-            MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-            if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-                MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = fd;
-                [out addObject:c];
+            int offs[2];
+            int noff = warm_compute_offs(cs, 1, offs);
+            for (int vi = 0; vi < noff; vi++) {
+                MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, offs[vi]) : nil;
+                if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                    MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = fd;
+                    [out addObject:c];
+                }
             }
             return out;
         }
@@ -30700,7 +30739,7 @@ static void warm_claim(void) {
         } else {
             NvShader *cs = g_shcache[item->key];
             if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
-            cps_key key = {(__bridge const void *)cs, FN_OFF_BORDER | FN_OFF_SPARSE};   // warm_task built the common function, without border corrections or sparse storage fallback
+            cps_key key = {(__bridge const void *)cs, (uintptr_t)item->off};
             if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
         }
     }
@@ -30915,7 +30954,7 @@ static uint64_t loop_state(NvShader *cs) {
 }
 enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
-    int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
+    int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.tex_pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
     id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
     if (!ps) {

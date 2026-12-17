@@ -316,6 +316,52 @@ class Compute(unittest.TestCase):
                          [{'compute_function_descriptor': 'fnd:c_b.main0'}, {'compute_function_descriptor': 'fnd:d_b.main0'}])
         self.assertNotIn('compute_pipeline_descriptors', po.script(self.d, [('v_bp', 'main0', 'f_b', 'main0')])['pipeline_descriptors'])   # bases alone: the script as before
 
+    def test_pool_mark_off_manifest_compute_dual_variant(self):
+        # Manifest C shaders declaring dm_pool_mark_off emit both marks-on (probe/startup) and marks-off (steady-frame) variants;
+        # map-only shaders and shaders without dm_pool_mark_off keep a single variant so undispatched kernels are not doubled (#4162).
+        self.shader('cm', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off', 'dm_pool_mark_off', 'dm_sparse_off'))]})
+        self.shader('cu', {'stage': 'cs'}, {'_b': [('main0', ('dm_pool_mark_off',))]})
+        self.shader('cp', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off',))]})
+        m, l = self.d / 'shader_map.tsv', self.d / 'pso_manifest.tsv'
+        m.write_text('package\tindex\tstage\tdm_ctl_sha16\tsource\ncs\t0\tcompute\tcm\tx\ncs\t1\tcompute\tcu\tx\ncs\t2\tcompute\tcp\tx\n')
+        l.write_text('C\tcm_b\nC\tcp_b\n')
+        self.assertEqual(po.read_manifest_computes([l]), {'cm_b', 'cp_b'})
+        shaders = po.read_computes([m], [l])
+        pipes, left = po.plan_compute(self.d, CHAIN, shaders, pool_mark_off_shaders=po.read_manifest_computes([l]))
+        self.assertEqual(pipes, [('cm_b', 'main0'), ('cm_b', 'main0', 'pool_mark_off'), ('cp_b', 'main0'), ('cu_b', 'main0')])
+        self.assertEqual(left, {'reflection': 0, 'library': 0, 'entry': 0, 'constants': 0})
+        j = po.script(self.d, [], pipes, po.host_constants('macos', '27.0'))
+        self.assertEqual(j['pipeline_descriptors']['compute_pipeline_descriptors'], [
+            {'compute_function_descriptor': 'fnd:cm_b.main0.host'},
+            {'compute_function_descriptor': 'fnd:cm_b.main0.host.pm'},
+            {'compute_function_descriptor': 'fnd:cp_b.main0.host'},
+            {'compute_function_descriptor': 'fnd:cu_b.main0.host'},
+        ])
+        specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual(specs['cm_b.main0.host'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 218}, 'value_type': 'ConstantBool', 'value': {'data': False}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 219}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ])
+        self.assertEqual(specs['cm_b.main0.host.pm'], [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 218}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': 219}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ])
+        # Distinct DMPSOIX3 keys, plus sparse_off_false fallback and failed/sparse file round-trips for 3-tuple compute items.
+        keys = po.bundle_keys3(self.d, [], pipes, po.host_constants('macos', '27.0'))
+        self.assertEqual(len(set(keys)), 4)
+        sp_fb = {('c', ('cm_b', 'main0', 'pool_mark_off'))}
+        j_fb = po.script(self.d, [], pipes, po.host_constants('macos', '27.0'), sparse_off_false=sp_fb)
+        self.assertEqual(j_fb['pipeline_descriptors']['compute_pipeline_descriptors'][1], {'compute_function_descriptor': 'fnd:cm_b.main0.host.pm.sp'})
+        keys_fb = po.bundle_keys3(self.d, [], pipes, po.host_constants('macos', '27.0'), sparse_off_false=sp_fb)
+        self.assertNotEqual(keys_fb[1], keys[1])
+        self.assertEqual(keys_fb[0], keys[0])
+        po.write_failed(self.d, 'applegpu_g18p', [], [('cm_b', 'main0', 'pool_mark_off')])
+        self.assertEqual(po.read_failed(self.d, 'applegpu_g18p'), ([], [('cm_b', 'main0', 'pool_mark_off')]))
+        po.write_sparse_fallback(self.d, 'applegpu_g18p', sp_fb)
+        self.assertEqual(po.read_sparse_fallback(self.d, 'applegpu_g18p'), sp_fb)
+
     def test_groups(self):
         b, c = [('v', f'e{i}', 'f', 'main0') for i in range(3)], [(f'c{i}_b', 'main0') for i in range(3)]
         self.assertEqual([(n, len(x), len(y)) for n, x, y in po.groups_of(b, c, 2, 2)], [('00001', 2, 0), ('00002', 1, 0), ('c00001', 0, 2), ('c00002', 0, 1)])

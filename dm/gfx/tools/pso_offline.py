@@ -142,6 +142,22 @@ def read_manifest_text(path):
     return raw.decode('utf-8')
 
 
+def read_manifest_computes(manifests):
+    """The compute shaders named by C rows in the prewarm lists (<key>_b)."""
+    out = set()
+    for path in manifests or ():
+        if not path or not Path(path).is_file(): continue
+        for line in read_manifest_text(path).split('\n'):
+            c = line.rstrip('\r').split('\t')
+            if len(c) >= 2 and c[0] == 'C' and c[1]: out.add(c[1])
+    return out
+
+
+def compute_parts(c):
+    """Unpack a compute pipeline item (lib, entry) or (lib, entry, 'pool_mark_off') -> (lib, entry, pool_mark_off)."""
+    return c[0], c[1], len(c) > 2 and c[2] == 'pool_mark_off'
+
+
 def read_computes(maps, manifests):
     """The compute shaders by the library the host loads each from (<key>_b, as shader_load names it): the prewarm lists' C rows in their order, then the shader maps' rows of stage
     compute (column 3; the key is column 4, as shmap_load reads it), each once. Missing files are skipped"""
@@ -248,9 +264,9 @@ def plan(lib_dir, chain, pairs, zero):
     return bases, rest, left
 
 
-def plan_compute(lib_dir, chain, shaders):
-    """The compute pipelines the archive holds, [(library, entry)]: each of shaders (<key>_b) with its reflection's entry; and counts of
-    the shaders left out as the host would not find their pipeline (reflection, library, entry point, function constants)"""
+def plan_compute(lib_dir, chain, shaders, pool_mark_off_shaders=None):
+    """The compute pipelines the archive holds, [(library, entry)] (plus (library, entry, 'pool_mark_off') for manifest C shaders declaring dm_pool_mark_off): each of shaders (<key>_b)
+    with its reflection's entry; and counts of the shaders left out as the host would not find their pipeline (reflection, library, entry point, function constants)"""
     lib_dir = romfs.Path(lib_dir); pipes, seen = [], set(); left = dict.fromkeys(('reflection', 'library', 'entry', 'constants'), 0)
     for pc in shaders:
         try: j = json.loads((lib_dir / f'{pc}.json').read_bytes())
@@ -262,6 +278,9 @@ def plan_compute(lib_dir, chain, shaders):
         if entry not in fs: left['entry'] += 1; continue
         if any(c not in HOST_CONSTANTS for c in fs[entry]): left['constants'] += 1; continue   # script specializes HOST_CONSTANTS, as cps_new looks the pipeline up
         if (pc, entry) not in seen: seen.add((pc, entry)); pipes.append((pc, entry))
+        if pool_mark_off_shaders and pc in pool_mark_off_shaders and 'dm_pool_mark_off' in fs[entry]:
+            pm_item = (pc, entry, 'pool_mark_off')
+            if pm_item not in seen: seen.add(pm_item); pipes.append(pm_item)
     return pipes, left
 
 
@@ -279,7 +298,7 @@ def cut_name(lib, entry): return f'{lib}@{entry}'
 
 def cut_entries(lib_dir, bases, computes=()):
     """The functions script specializes from a library of their own (needs_cut): {(library, entry)}"""
-    want, found = {(lib, e) for vl, ve, fl, fe in bases for lib, e in ((vl, ve), (fl, fe))} | set(computes), set()
+    want, found = {(lib, e) for vl, ve, fl, fe in bases for lib, e in ((vl, ve), (fl, fe))} | {(c[0], c[1]) for c in computes}, set()
     declared = {}
     for lib, entry in want:
         if lib not in declared:
@@ -289,23 +308,26 @@ def cut_entries(lib_dir, bases, computes=()):
     return found
 
 
-def sparse_off_constants(cmap):
-    """Copy of cmap with dm_sparse_off specialized to False (or cmap unchanged if already False/absent)."""
-    if cmap.get('dm_sparse_off') == (abi.SPARSE_OFF_FC, True):
-        return dict(cmap, dm_sparse_off=(abi.SPARSE_OFF_FC, False))
-    return cmap
+def variant_constants(cmap, *, sparse_false=False, pool_mark_off=False):
+    """Copy of cmap with dm_sparse_off=False and/or dm_pool_mark_off=True when requested."""
+    if not sparse_false and not pool_mark_off: return cmap
+    out = dict(cmap)
+    if sparse_false and out.get('dm_sparse_off') == (abi.SPARSE_OFF_FC, True):
+        out['dm_sparse_off'] = (abi.SPARSE_OFF_FC, False)
+    if pool_mark_off and 'dm_pool_mark_off' in out:
+        out['dm_pool_mark_off'] = (abi.POOL_MARK_FC, True)
+    return out
 
 
 def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=None):
     """A Metal 4 pipelines script (metal4-pipelines-script(5), the .mtl4-json format metal-tt reads) with one render pipeline descriptor per base, and one compute pipeline descriptor per
-    compute pipeline (library, entry) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers).
+    compute pipeline (library, entry[, 'pool_mark_off']) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers).
     A function that declares constants is named through its specialization by constants_map (default HOST_CONSTANTS; a pair with other constants is not among the bases: plan), from a
     library of its own when it is not its library's first function (needs_cut). Items in sparse_off_false (('b', base) or ('c', compute)) specialize dm_sparse_off = False instead."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
-    cmap_sp = sparse_off_constants(cmap)
-    has_sp_toggle = cmap_sp is not cmap
+    has_sp_toggle = cmap.get('dm_sparse_off') == (abi.SPARSE_OFF_FC, True)
     libs, fns, specs, declared, pipes = {}, {}, {}, {}, []
-    def fd(lib, entry, use_sparse_false=False):
+    def fd(lib, entry, use_sparse_false=False, use_pool_mark_off=False):
         if lib not in declared:
             try: declared[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
             except (OSError, ValueError): declared[lib] = {}   # plan read every base's libraries; one it could not read is not among them
@@ -316,9 +338,10 @@ def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=Non
         if label not in fns: fns[label] = {'label': label, 'library': f'lib:{source}', 'name': entry}
         if not cs: return f'fnd:{label}'
         sp = use_sparse_false and has_sp_toggle and 'dm_sparse_off' in cs
-        skey = (label, sp)
-        slabel = f'{label}.host.sp' if sp else f'{label}.host'
-        use_cmap = cmap_sp if sp else cmap
+        pm = use_pool_mark_off and 'dm_pool_mark_off' in cs
+        skey = (label, sp, pm)
+        slabel = f'{label}.host' + ('.pm' if pm else '') + ('.sp' if sp else '')
+        use_cmap = variant_constants(cmap, sparse_false=sp, pool_mark_off=pm)
         if skey not in specs:
             specs[skey] = {'label': slabel, 'function_descriptor': f'fnd:{label}',
                            'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool' if isinstance(v, bool) else 'ConstantUInt', 'value': {'data': v}}
@@ -332,8 +355,8 @@ def script(lib_dir, bases, computes=(), constants_map=None, sparse_off_false=Non
     descriptors = {'render_pipeline_descriptors': pipes}
     if computes:
         descriptors['compute_pipeline_descriptors'] = [
-            {'compute_function_descriptor': fd(lib, entry, bool(sparse_off_false and ('c', (lib, entry)) in sparse_off_false))}
-            for lib, entry in computes]   # none: the script of bases alone, as before
+            {'compute_function_descriptor': fd(lib, entry, bool(sparse_off_false and ('c', c) in sparse_off_false), pm)}
+            for c in computes for lib, entry, pm in (compute_parts(c),)]   # none: the script of bases alone, as before
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
     return {'libraries': list(libs.values()), 'function_descriptors': functions_, 'pipeline_descriptors': descriptors}
@@ -390,15 +413,14 @@ def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, dec
     """Canonical DMPSOIX3 uint64 keys matching nvn_mtl.m arch_key3() for pair bases and compute pipelines (using original <lib>.metallib bytes even when needs_cut compiled a cut copy).
     Items in sparse_off_false (('b', base) or ('c', compute)) are hashed with dm_sparse_off = False to match the archived fallback descriptor."""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
-    cmap_sp = sparse_off_constants(cmap)
     if tags is None:
-        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes])
+        tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes])
     if declared is None: declared = {}
-    def fn_consts(lib, entry, use_sparse_false=False):
+    def fn_consts(lib, entry, use_sparse_false=False, use_pool_mark_off=False):
         if lib not in declared:
             try: declared[lib] = constants(romfs.Path(lib_dir) / f'{lib}.metallib')
             except (OSError, ValueError): declared[lib] = {}
-        use_cmap = cmap_sp if use_sparse_false else cmap
+        use_cmap = variant_constants(cmap, sparse_false=use_sparse_false, pool_mark_off=use_pool_mark_off)
         return sorted(use_cmap[c] for c in declared[lib].get(entry, ()) if c in use_cmap)
     out = []
     for b in bases:
@@ -412,11 +434,11 @@ def bundle_keys3(lib_dir, bases, computes=(), constants_map=None, tags=None, dec
         v = struct.unpack('<Q', h.digest()[:8])[0]
         out.append(v or 1)
     for c in computes:
-        cl, ce = c
+        cl, ce, pm = compute_parts(c)
         sp = bool(sparse_off_false and ('c', c) in sparse_off_false)
         h = hashlib.sha256()
         _akb_u(h, ord('C'))
-        _akb_fn3(h, tags[cl], ce, fn_consts(cl, ce, sp))
+        _akb_fn3(h, tags[cl], ce, fn_consts(cl, ce, sp, pm))
         h.update(_ARCH_C_FIXED)
         v = struct.unpack('<Q', h.digest()[:8])[0]
         out.append(v or 1)
@@ -457,7 +479,8 @@ def run_key(a, archs, text, osmin):
     code = sorted({str(f) for f in loaded if f.is_relative_to(here)} | {str(Path(abi.HEADER).resolve())})
     # Replacement and same-sized writes can preserve mtime. As in romfs._resolve, inode and ctime make those go through the content-based archive_key instead of reusing stale GPU code.
     inputs = {'format': 2, 'image': [os.path.realpath(image), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns], 'pairs': hashlib.sha256(text).hexdigest(),
-              'computes': None if a.no_compute else read_computes(a.shader_map, a.manifest), 'depth': a.depth, 'archs': archs, 'platform': a.platform, 'os_min': osmin, 'toolchain': tv,
+              'computes': None if a.no_compute else read_computes(a.shader_map, a.manifest),
+              'manifest_computes': None if a.no_compute else sorted(read_manifest_computes(a.manifest)), 'depth': a.depth, 'archs': archs, 'platform': a.platform, 'os_min': osmin, 'toolchain': tv,
               'batch': a.batch_size, 'parts': [a.part_pipelines or PART_PIPELINES, PART_BYTES, PART_OBJECT_BYTES], 'code': [[os.path.relpath(f, here), hashlib.sha256(Path(f).read_bytes()).hexdigest()] for f in code]}
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
@@ -488,7 +511,7 @@ def library_digest(lib_dir, bases, computes=()):
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f:
             while chunk := f.read(1 << 20): lib.update(chunk)
         return lib.digest()
-    names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for lib, _ in computes})
+    names = sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes})
     h = hashlib.sha256()
     with concurrent.futures.ThreadPoolExecutor(8) as pool:   # the libraries read and hashed on a few threads, their digests taken in order: the same key
         for name, d in zip(names, pool.map(digest, names)): h.update(name.encode() + b'\0'); h.update(d)
@@ -607,7 +630,7 @@ def read_sparse_fallback(work, arch):
         if not ln or ln.startswith('#'): continue
         row = ln.split('\t')
         if row[0] == 'base' and len(row) == 5: items.add(('b', tuple(row[1:])))
-        elif row[0] == 'compute' and len(row) == 3: items.add(('c', tuple(row[1:])))
+        elif row[0] == 'compute' and len(row) in (3, 4): items.add(('c', tuple(row[1:])))
     return items
 
 
@@ -649,7 +672,7 @@ def pack_pieces(pieces, dst, work, arch, platform):
 
 def _item_fns(item):
     kind, x = item
-    return _base_fns(x) if kind == 'b' else (x,)
+    return _base_fns(x) if kind == 'b' else ((x[0], x[1]),)
 
 
 def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, osmin, known_bad=None, ever_clean=None, sparse_fallbacks=None, sparse_bad_fns=None):
@@ -684,7 +707,7 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
     piece_n = [0]
     def item_desc(item):
         kind, x = item
-        return f'the base of {" + ".join(pair_of(x))} ({x[0]}.{x[1]}, {x[2]}.{x[3]})' if kind == 'b' else f'the compute pipeline of {x[0]}.{x[1]}'
+        return f'the base of {" + ".join(pair_of(x))} ({x[0]}.{x[1]}, {x[2]}.{x[3]})' if kind == 'b' else f'the compute pipeline of {x[0]}.{x[1]}' + (' (dm_pool_mark_off=true)' if len(x) > 2 else '')
     def run(sub, extra_sparse=None):
         sp = fallback_items if not extra_sparse else (fallback_items | extra_sparse)
         sb, sc = [x for k, x in sub if k == 'b'], [x for k, x in sub if k == 'c']
@@ -959,7 +982,7 @@ def real_libraries(lib_dir, bases, work, computes=()):
     slow_lib = folder and vol_space.fs_type(lib_dir) in vol_space.SLOW_SCRATCH_FS
     if folder and not cuts and not slow_lib: return lib_dir
     real = Path(work) / 'libraries'; shutil.rmtree(real, ignore_errors=True); real.mkdir(parents=True)
-    for name in sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {lib for lib, _ in computes}):
+    for name in sorted({lib for vl, _, fl, _ in bases for lib in (vl, fl)} | {c[0] for c in computes}):
         if folder and not slow_lib: (real / f'{name}.metallib').symlink_to(Path(lib_dir).resolve() / f'{name}.metallib'); continue
         with romfs.open(os.path.join(lib_dir, f'{name}.metallib'), 'rb') as f, open(real / f'{name}.metallib', 'wb') as o: shutil.copyfileobj(f, o)
     for lib, entry in sorted(cuts):   # a function specialized from a library of its own (needs_cut)
@@ -1794,7 +1817,8 @@ def build(a, lib_dir, out, work, scratch):
     pairs = read_pairs_files(a.pairs)
     bases, rest, left = plan(lib_dir, chain, pairs, zero)
     shaders = [] if a.no_compute else read_computes(a.shader_map, a.manifest)
-    computes, cleft = plan_compute(lib_dir, chain, shaders)
+    manifest_computes = set() if a.no_compute else read_manifest_computes(a.manifest)
+    computes, cleft = plan_compute(lib_dir, chain, shaders, pool_mark_off_shaders=manifest_computes)
     work.mkdir(parents=True, exist_ok=True); out.mkdir(parents=True, exist_ok=True)
     js = work / 'bases.mtl4-json'   # metal-tt takes the format from the extension: .mtl4-json is Metal 4's (.mtlp-json is the Metal 3 format)
     cmap = host_constants(a.platform, osmin)
@@ -1816,7 +1840,7 @@ def build(a, lib_dir, out, work, scratch):
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
-    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [lib for lib, _ in computes]) if archs else {}
+    lib_tags = _lib_tag_cache(lib_dir, [lib for vl, _, fl, _ in bases for lib in (vl, fl)] + [c[0] for c in computes]) if archs else {}
     declared_cache = {}
     published = {}   # each architecture's archive files
     for arch, key in keys.items():

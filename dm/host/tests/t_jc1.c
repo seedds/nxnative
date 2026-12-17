@@ -279,11 +279,17 @@ int main(void) {
         uint8_t r[49]={0x30};r[1]=1;
         for(int k=0;k<2;k++) { word(r,k,0,4096);word(r,k,3,5); }
         memset(r+37,0xff,12);
-        jc1_unit u;jc1_unit_init(&u);jc1_sample s[3];memset(s,0xa5,sizeof s);
+        jc1_unit u; jc1_unit_init(&u);
+        const jc1_sample guard = { .acc = {11.f, 12.f, 13.f}, .rot = {21.f, 22.f, 23.f}, .ns = UINT64_MAX };
+        jc1_sample s[3] = { [2] = guard };
         assert(jc1_input_count(&u,r,sizeof r,0,100000000,s,2)==2);
         assert(s[0].ns==90000000 && s[1].ns==95000000);
         assert(fabsf(s[0].acc[1]+1.f)<1e-6f && fabsf(s[1].acc[1]+1.f)<1e-6f);
-        unsigned char guard[sizeof s[2]];memset(guard,0xa5,sizeof guard);assert(!memcmp(s+2,guard,sizeof guard));
+        assert(s[2].ns == guard.ns);
+        for (int i = 0; i < 3; i++) {
+            assert(s[2].acc[i] == guard.acc[i]);
+            assert(s[2].rot[i] == guard.rot[i]);
+        }
         r[1]++;
         assert(jc1_input_count(&u,r,sizeof r,0,120000000,s,0)==0);
         assert(jc1_input_count(&u,r,sizeof r,0,120000000,s,4)==0);

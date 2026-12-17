@@ -113,6 +113,14 @@ class Bounds(Solver):
         w = self.base() + [ldr_w(18), cmp_w(18, 4), bcond(HI, 16, 56), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)] + [RET] * 6
         self.assertEqual(self.site(w), t)
 
+    def test_constants_after_the_load_do_not_hide_its_guard(self):
+        # Smash Ultimate 1.0.0 main+0xf5c9cc: unrelated register setup separates the table load from br x18.
+        targets = [84, 88, 92, 96, 100]
+        self.table(targets)
+        words = self.base() + [ldr_w(18), cmp_w(18, 4), bcond(HI, 16, 104),
+                               ldrsw(18, 4, 18), ADDR(18, 18, 4)] + [movz(9, 0)] * 12 + [BR(18)]
+        self.assertEqual(self.site(words + [RET] * 7), targets)
+
     def test_conditional_compare_guard(self):
         # WORLD OF FINAL FANTASY MAXIMA: ccmp w13,#13,#2,ne; b.hi skips the table even when the compare is skipped.
         t = list(range(36, 92, 4)); self.table(t)

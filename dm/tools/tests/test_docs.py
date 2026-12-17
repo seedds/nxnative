@@ -128,7 +128,7 @@ class PatchIndex(unittest.TestCase):
 
     def test_switches_cover_header_and_header_one(self):
         keys = {k for k, _, _ in docs_patches.switches(docs_patches.games())}
-        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'tex_dirty_upload'}, keys)
+        self.assertLessEqual({'programs', 'op_mode', 'fps_target', 'invalidate_wait'}, keys)
 
     def test_locator_classification_and_watch_list(self):
         self.assertEqual(docs_patches.rule_locator({'name': 'a', 'size': 4, 'fingerprints': ['0' * 64]}), 'fingerprint')

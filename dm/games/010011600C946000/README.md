@@ -15,7 +15,7 @@ Run [the NSP script](../../../scripts/build_ipa_from_nsp.py) on the game folder 
 
 After `BlackMovie.mp4`, subtitles advanced over black. Probes at `main+0x27babd0` and `+0x27bac08` showed the zero-time end marker writing −1,034,366 µs to the shared interval at `main+0x6b9d380`. Adding it to 33,333 µs put the next picture beyond the advancing clock in the unsigned comparison at `main+0x27bbce0`. Trying 32 and 64 output slots still left `DD2_GameIn.mp4` black.
 
-The engine rule matches the output handler at `main+0x27bab30` by fingerprint and sends end markers straight to the queue at their original time. With the original 16 slots, the same route went from 16 outputs held in each movie to 366 outputs for `MV_TitleMovie_01.mp4` and 297 for `DD2_GameIn.mp4`. Captures showed the animation with subtitles and the transition into the game.
+The engine rule locates the output handler at `main+0x27bab30` (1.2.1) and `main+0x27826d0` (0.1) structurally and sends end markers straight to the queue at their original time. With the original 16 slots, the same route went from 16 outputs held in each movie to 366 outputs for `MV_TitleMovie_01.mp4` and 297 for `DD2_GameIn.mp4`. Captures showed the animation with subtitles and the transition into the game.
 
 ## Mac verification
 

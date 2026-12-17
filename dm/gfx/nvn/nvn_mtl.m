@@ -8457,7 +8457,7 @@ static int tex_storage_ok(const tex_t *t, int unc) {
     // A sparse layout in an ordinary CPU-visible pool has its backing bytes in place. Borderlands 3 fills these heightmaps before Initialize,
     // so dirty tracking alone cannot distinguish them from an older GPU alias. Use the same ownership check as for other uncompressed textures.
     uint32_t excluded = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
-    if (!unc || !DM_GAME_TEX_DIRTY_UPLOAD) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
+    if (!unc) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
     // IMAGE only matters for an uncompressed texture: shaders cannot write a block-compressed one. Pokopia gives nearly every texture IMAGE (flags 0x4), its icons BC1 / BC7 in a
     // CPU_UNCACHED pool; left to the one-time fill, a new icon over reused storage got the previous icon's picture from the sharing table (xFractals/pokopia-native issue #1)
     return !((t->d.flags & excluded) || ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !fmt_compressed(t->d.format)));
@@ -8499,33 +8499,28 @@ static int tex_cpu_content(const tex_t *t) {
 // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
 // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
 // ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
-static int tex_cpu_rewrite_or_flush(const tex_t *t, int require_flush_ok) {
+static int tex_cpu_rewrite_or_flush(const tex_t *t) {
     int unc = tex_unc(t);
     if (tex_storage_ok(t, unc)) {
         if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
-        if (require_flush_ok && !tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
+        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
         mtl_tex_cpu_written(t);
         if (unc) {
             cpu_unc_take(t);
         }
         return MTL_REWRITE_UPLOADED;
     }
-    if (require_flush_ok) {
-        if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
-            return MTL_REWRITE_GPU;
-        int gpu_owned = mtl_tex_gpu_owned(t->serial);
-        if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
-            return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
-        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
-        mtl_tex_cpu_written(t);
-        return MTL_REWRITE_UPLOADED;
-    }
-    if (mtl_tex_gpu_owned(t->serial)) return MTL_REWRITE_GPU;
+    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
+        return MTL_REWRITE_GPU;
+    int gpu_owned = mtl_tex_gpu_owned(t->serial);
+    if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
+        return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
+    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
     mtl_tex_cpu_written(t);
     return MTL_REWRITE_UPLOADED;
 }
-int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 0); }
-int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 1); }
+int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
 // WriteTexels wrote a linear texture's storage (hle_nvn.c write_texels). One a view on its pool's buffer can take (linear_fit) is that view, which reads the storage itself: made
 // CPU-written, it would become an upload of the whole texture at each write. Any other is taken from its storage, as tex_mtl_ takes one at its first use (linear_storage_ok), and one the
 // GPU may render or store into becomes a GPU texture again at the GPU's next write there (cpu_unc_drop)
@@ -10223,7 +10218,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         }
     }
     id have = (!off && g_pool_walk) ? (__bridge id)own_peek_ref(t->serial) : tex_get(t->serial);
-    if (!packaged && !have && DM_GAME_TEX_DIRTY_UPLOAD && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
+    if (!packaged && !have && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
     if (!packaged && !have && on_sub_thread() && tex_cpu_content(t)) { mtl_tex_cpu_written(t); packaged = 1; }   // storage the CPU wrote before its first use (tex_cpu_content)
     if (!packaged && !have && on_sub_thread() && linear_storage_ok(t)) {   // a linear texture no view on its buffer can take (iOS wants 64-byte rows; Axiom Verge's 8x8 RGBA8 linear textures have 32): uploaded, and again after CPU writes
         uint32_t pf; void *mb; uint64_t mo; size_t row;
@@ -12952,7 +12947,7 @@ static const prog_t *g_pg_lp; static uint64_t g_pg_lser, g_pg_lgen; static NvPro
 #define prog_get(cp) ((__bridge NvProg *)prog_get_ref(cp))
 static void *prog_get_ref(const prog_t *cp);
 // PROG_GET: draw_'s per-draw form, the last result compared inline and prog_get_ref called only on a change
-static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
+static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_prog_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
 static inline void *prog_get_v(const prog_t *p) { void *f = prog_fast(p); return f ? f : prog_get_ref(p); }
 #define PROG_GET(p) ((__bridge NvProg *)prog_get_v(p))   // into an __unsafe_unretained variable: no retain, release or autorelease
 static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
@@ -12974,7 +12969,7 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
 static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thread
     prog_t *p = (prog_t *)cp;
     if (!p) return NULL;   // no program bound: nil, as the callers that test S.prog first get (draw_'s passdump line tests it, the lines after it did not)
-    uint64_t gen = g_ser_gen;
+    uint64_t gen = g_prog_ser_gen;
     if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr) return (__bridge void *)g_pg_lpr;
     __unsafe_unretained NvProg *have = p->serial ? serial_get(p->serial) : nil;
     if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
@@ -13010,7 +13005,7 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
     if (p->serial && o->sh[5]) cs_ro_publish(p->serial, o);
-    if (p->serial) { serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
+    if (p->serial) { prog_serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
     return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
 }
 // Stage mask of a program without loading shader libraries: reads a resolved NvProg (or its sh[] for synthetic test objects) or the shader map alone,
@@ -13019,7 +13014,7 @@ static uint8_t prog_stage_mask(const prog_t *p) {
     if (!p) return 0;
     typedef struct { uint64_t ser, gen; uint8_t mask; } smc_ent;
     static smc_ent smc[256];
-    uint64_t ser = p->serial, gen = g_ser_gen;
+    uint64_t ser = p->serial, gen = g_prog_ser_gen;
     unsigned h = (unsigned)ser & 255u;
     if (ser && smc[h].ser == ser && smc[h].gen == gen) return smc[h].mask;
     __unsafe_unretained NvProg *o = ser ? serial_get(ser) : nil;
@@ -15600,11 +15595,11 @@ static const prog_t *bind_stages(const prog_t *p, int stages) {
     // Never the slot S.prog names: OP_BIND_PROGRAM tells a change by the pointer (np != S.prog), so a new combination returned in the bound slot would keep the last draw's state as
     // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
     if (&cp[i] == S.prog) i = next++ % NCMP;
-    if (cp[i].serial) serial_del(cp[i].serial);
+    if (cp[i].serial) prog_serial_del(cp[i].serial);
     NvProg *o = [NvProg new];
     for (int st = 0; st < 5; st++) { ck[i][st] = S.bst[st]; cs[i][st] = S.bst[st] ? S.bst[st]->serial : 0; if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]); o->sh[st] = src ? src->sh[st] : nil; } }
     prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
-    memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); serial_put(cp[i].serial, o);
+    memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); prog_serial_put(cp[i].serial, o);
     { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
     return &cp[i];
 }
@@ -19553,13 +19548,17 @@ static void demand_record(const pso_key *k, NvShader *vs, NvShader *fs) {
     pso_record("R\t%s\n", shex);
     pso_user_record("R\t%s\n", shex);
 }
-// The build a hybrid draw asked for while it draws with its stand-in: outside the speculative limit, on pp_bg_queue
-static int pso_pend_demand(const pso_key *k, NvShader *vs, NvShader *fs) {
-    if (hm_get_id(&g_pso, k)) return 0;
+// The build a hybrid draw or probe-frame marking draw asked for: outside the speculative limit, on pp_bg_queue
+static int pso_pend_demand_d(const pso_key *k, MTLRenderPipelineDescriptor *d, NvShader *fs) {
+    if (!d) return 0;
     pthread_mutex_lock(&g_pp_mu); uint32_t gen = 0; int slot = pso_pend_slot(k, 0, &gen); pthread_mutex_unlock(&g_pp_mu);
     if (slot < 0) return 0;
-    pso_pend_start(slot, gen, pso_desc(k, vs, fs, nil, 0), pso_off(k, fs, 0), pp_bg_queue());
+    pso_pend_start(slot, gen, d, pso_off(k, fs, 0), pp_bg_queue());
     return 1;
+}
+static int pso_pend_demand(const pso_key *k, NvShader *vs, NvShader *fs) {
+    if (hm_get_id(&g_pso, k)) return 0;
+    return pso_pend_demand_d(k, pso_desc(k, vs, fs, nil, 0), fs);
 }
 // Called by the submit thread: a build in the table is taken (waited for while its worker runs it; made here at once while it is still queued, so a draw that waits waits for its
 // own pipeline alone, not for the builds queued before it: Breath of the Wild's cold start waited 0.5-0.9 s for one pipeline behind a burst); nil when it is not in the table
@@ -29955,15 +29954,17 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
 // Read marks in a probe frame without changing its picture (DM_NVN_POOL_MARK_SPLIT, default 1; docs/reference/shaders.md, "Read marks changed the picture of probe frames").
 // On Apple GPUs a fragment function with a device/texture store and no [[early_fragment_tests]] writes and tests depth as interpolated position.z instead of rasterizer depth (~1% of pixels
 // off by 1+ ULP, breaking EQUAL passes). A probe frame's draw whose marks would hit that path (pm_depth_late) draws with the unmarked steady pipeline, then issues a non-writing marking
-// draw of the same geometry (dm_pool_mark compiled in, zero colour write mask, no blend/a2c/atest/logic, no depth/stencil test or write, no occlusion counting) without mutating S or
-// recording/predicting synthetic marking pipelines.
-static unsigned long long g_pm_split_draws, g_pm_split_skipped;
+// draw of the same geometry (dm_pool_mark compiled in, zero colour write mask, no blend/a2c/atest/logic, no depth/stencil test or write, no occlusion counting) without mutating S.
+// Marking pipelines record their R rows (demand_record / pso_record / pso_user_record) so prewarm covers them and arch_sweep keeps their archive files; cold or unresident bases build
+// off the submit thread on pp_bg_queue while skipping that probe frame's marking draw (#4145).
+static unsigned long long g_pm_split_draws, g_pm_split_skipped, g_pm_split_deferred;
 static id<MTLDepthStencilState> pm_nop_dss(void) {
     static id<MTLDepthStencilState> s; static id<MTLDevice> dev;
     if (!s || dev != g_dev) { dev = g_dev; s = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]]; }
     return s;
 }
-static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t vbuf_bias) {
+static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t vbuf_bias, int *deferred) {
+    if (deferred) *deferred = 0;
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs || !fs) return nil;
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
@@ -29971,31 +29972,78 @@ static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t
     k.chmask = 0; k.blend_en = 0; memset(k.blend, 0, sizeof k.blend);
     k.a2c = 0; k.atest = 0; k.logic = 0; k.early_read_only = 0; k.pool_mark_off = 0;
     pso_key_norm(&k, 0);
-    if (use_pull) {
-        if (!pull_conversion(vs, &k)) return nil;   // a hybrid_get stand-in already ran with dm_pool_mark_off = false
-        __unsafe_unretained id<MTLRenderPipelineState> h = hm_get_id(&g_pso_hy, &k);
-        if (h) return h;
-        if (hm_get_id(&g_pso_pull_fail, &k)) return nil;
-        MTLRenderPipelineDescriptor *d = pso_desc_pull(&k, vs, fs);
-        NSError *e = nil; id<MTLRenderPipelineState> ps = d ? pso_build(d, pso_off(&k, fs, 0), &e) : nil;
-        if (!ps) { hm_put_id(&g_pso_pull_fail, &k, NSNull.null); return nil; }
-        hm_put_id(&g_pso_hy, &k, ps);
-        return hm_get_id(&g_pso_hy, &k);
+    if (use_pull && !pull_conversion(vs, &k)) {   // a hybrid_get stand-in already ran with dm_pool_mark_off = false
+        if (deferred) *deferred = 1;
+        return nil;
     }
-    __unsafe_unretained id<MTLRenderPipelineState> c = hm_get_id(&g_pso, &k);
+    nvn_hmap *cache = use_pull ? &g_pso_hy : &g_pso;
+    nvn_hmap *fail = use_pull ? &g_pso_pull_fail : &g_pso_fail;
+    __unsafe_unretained id<MTLRenderPipelineState> c = hm_get_id(cache, &k);
     if (c) return c;
-    if (hm_get_id(&g_pso_fail, &k)) return nil;
-    NSError *e = nil;
-    id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, fs, nil, 0), pso_off(&k, fs, 0), &e);
-    if (!ps) { hm_put_id(&g_pso_fail, &k, NSNull.null); return nil; }
-    hm_put_id(&g_pso, &k, ps);
-    return hm_get_id(&g_pso, &k);
+    if (hm_get_id(fail, &k)) return nil;
+    uint64_t bt = bp_now();
+    id<MTLRenderPipelineState> ps = nil;
+    int st = pso_pend_try(&k, &ps);
+    if (st == 1) {
+        demand_record(&k, vs, fs);
+        if (deferred) *deferred = 1;
+        g_bp_pso_ns += bp_now() - bt;
+        return nil;
+    }
+    if (st == 2) {
+        if (ps) {
+            g_pp_taken++;
+            hm_put_id(cache, &k, ps);
+            if (use_pull) g_hy_made++;
+            pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, shex);
+            pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);
+        } else {
+            hm_put_id(fail, &k, NSNull.null);
+        }
+        g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+        return ps ? hm_get_id(cache, &k) : nil;
+    }
+    MTLRenderPipelineDescriptor *d = use_pull ? pso_desc_pull(&k, vs, fs) : pso_desc(&k, vs, fs, nil, 0);
+    if (!d) {
+        hm_put_id(fail, &k, NSNull.null);
+        g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+        return nil;
+    }
+    uint64_t off = pso_off(&k, fs, 0);
+    // Specialize immediately only when the Metal 4 base is already resident in g_pbase (shared base or after g_pp slot reclamation),
+    // avoiding archive lookups, archive misses, and compilation on the submit thread.
+    pso4_init();
+    if (g_comp4 && ![d.label isEqualToString:PSO_WHOLE] && pso_desc_formats_valid(d, NULL, NULL)) {
+        pbase_key bk; pbase_key_of(d, off, &bk);
+        os_unfair_lock_lock(&g_pbase_lock);
+        int have_base = hm_get_id(&g_pbase, &bk) != nil;
+        os_unfair_lock_unlock(&g_pbase_lock);
+        if (have_base) {
+            NSError *e = nil;
+            ps = pso_build_ex(d, off, &e, 0);
+            if (ps) {
+                hm_put_id(cache, &k, ps);
+                if (use_pull) g_hy_made++;
+                pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, shex);
+                pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);
+                g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+                return hm_get_id(cache, &k);
+            }
+        }
+    }
+    demand_record(&k, vs, fs);
+    (void)pso_pend_demand_d(&k, d, fs);
+    if (deferred) *deferred = 1;
+    g_pm_split_deferred++;
+    g_bp_pso_ns += bp_now() - bt;
+    return nil;
 }
 static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, uint32_t vbuf_bias, MTLPrimitiveType mp, int prim, const p_draw *dw,
                          const p_draw_idx *di, const trst_ent *tr, uint64_t mdx, __unsafe_unretained id<MTLRenderPipelineState> ps) {
-    __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull, vbuf_bias);
+    int deferred = 0;
+    __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull, vbuf_bias, &deferred);
     if (!mps) {
-        if (!use_pull && !g_pm_split_skipped++)
+        if (!deferred && !g_pm_split_skipped++)
             MLOG("pool read marks: no marking pipeline for vertex %s fragment %s: this draw's reads are not marked in this probe frame",
                  pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
         return;
@@ -31084,7 +31132,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         for (size_t y = 0; y < hb; y++) linear_copy_row(dst + y * row, t->mem, t->L.size, (y0 + y) * srow + x0, wb);
         return;
     }
-    if (!mr && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    if (!mr && (tex_from_storage(t) || (t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     // A guest thread can live indefinitely without draining its outer pool: release readback temporaries here, after the GPU and CPU copies finish.
     // Finding: docs/reference/memory.md, GPU readback without an autorelease pool.
     @autoreleasepool {

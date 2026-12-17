@@ -680,6 +680,29 @@ int main(void) { @autoreleasepool {
         step("own_alias_has_any and own_alias_overlaps");
     }
 
+    {   // Program serial puts/deletes advance g_prog_ser_gen without disturbing texture caches (g_ser_gen)
+        id po1 = [NSObject new], po2 = [NSObject new];
+        uint64_t ps = 98601, sg0 = atomic_load(&g_ser_gen), pg0 = atomic_load(&g_prog_ser_gen);
+        prog_serial_put(ps, po1);
+        CHECK(serial_get(ps) == po1 && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 1,
+              "prog_serial_put publishes the program and advances g_prog_ser_gen without moving g_ser_gen");
+        prog_serial_put(ps, po2);
+        CHECK(serial_get(ps) == po2 && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 2,
+              "prog_serial_put replacement advances g_prog_ser_gen without moving g_ser_gen");
+        prog_t pt = {.serial = ps};
+        mtl_prog_release(&pt);
+        CHECK(!serial_get(ps) && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 3,
+              "mtl_prog_release drops the program and advances g_prog_ser_gen without moving g_ser_gen");
+        // Generic serial_put still advances both generations (legacy/test callers)
+        serial_put(ps, po1);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 1 && atomic_load(&g_prog_ser_gen) == pg0 + 4,
+              "serial_put advances both g_ser_gen and g_prog_ser_gen");
+        serial_del(ps);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 2 && atomic_load(&g_prog_ser_gen) == pg0 + 5,
+              "serial_del advances both g_ser_gen and g_prog_ser_gen");
+        step("prog_serial_put and prog_serial_del");
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

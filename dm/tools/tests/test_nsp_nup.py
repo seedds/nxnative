@@ -445,6 +445,55 @@ class Lz4b(Base):
                     n.read(idx)
 
 
+def trailing_toc(path):
+    """A NUP from write_nup rewritten with its TOC after the data, as The Witcher 3's LZ4B NUP has it: the data stays where it was, the TOC moves to the end
+    (16-aligned), and 0x38 / 0x40 hold the file's length and the sum of its files' sizes instead of blob_offset and file_size. Returns the TOC's new offset."""
+    b = bytearray(Path(path).read_bytes())
+    toc_off, toc_size = struct.unpack_from('<QQ', b, 0x08)
+    toc = bytes(b[toc_off:toc_off + toc_size])
+    b[toc_off:toc_off + toc_size] = bytes(toc_size)
+    new_off = (len(b) + 15) // 16 * 16
+    b += bytes(new_off - len(b)) + toc
+    _, npkg, ndirs, nfiles, _, _, _ = pack_nup.TOC.unpack_from(toc)
+    files_at = pack_nup.TOC.size + npkg * pack_nup.PKG.size + ndirs * pack_nup.DIR.size
+    sizes = sum(struct.unpack_from('<Q', toc, files_at + i * pack_nup.FILE.size + 8)[0] for i in range(nfiles))
+    struct.pack_into('<Q', b, 0x08, new_off)
+    struct.pack_into('<QQ', b, 0x38, len(b), sizes)
+    Path(path).write_bytes(b)
+    return new_off
+
+
+class TrailingToc(Base):   # a TOC written after the data: SPEC v1 puts it at the header's end, the producer of The Witcher 3 (Switch 2) NUP put it last
+    def test_reads_as_the_spec_layout(self):
+        n = self.open(); want = ([(f[0], f[1], f[2]) for f in n.files], [n.read(i) for i, f in enumerate(n.files)]); n.close()
+        trailing_toc(self.path)
+        n = self.open()
+        self.assertEqual(([(f[0], f[1], f[2]) for f in n.files], [n.read(i) for i, f in enumerate(n.files)]), want)
+        app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, base.kind, sorted(vers), sorted(dlc)), (TID, 0, [VER], [TID + 0x1001]))
+        self.assertEqual(pack_nup.verify(n, say=lambda _: None), 0)
+
+    def test_cut_or_extended_copy_refused(self):
+        trailing_toc(self.path); b = self.path.read_bytes()
+        for damaged in (b[:-1], b + b'\0' * 16):
+            self.path.write_bytes(damaged)
+            with self.subTest(size=len(damaged)), self.assertRaisesRegex(pack_nup.Error, 'table of contents ends at'): pack_nup.Nup(self.path)
+
+    def test_extent_into_the_toc_refused(self):
+        toc_off = trailing_toc(self.path)
+        n = self.open(); i = next(i for i, f in enumerate(n.files) if f[1])
+        at = toc_off + pack_nup.TOC.size + len(n.packages) * pack_nup.PKG.size + n.ndirs * pack_nup.DIR.size + i * pack_nup.FILE.size; n.close()
+        b = bytearray(self.path.read_bytes())
+        toc_size = struct.unpack_from('<Q', b, 0x10)[0]
+        struct.pack_into('<Q', b, at + 0x10, toc_off)   # the extent now starts at the TOC
+        b[0x18:0x38] = hashlib.sha256(bytes(b[toc_off:toc_off + toc_size])).digest(); self.path.write_bytes(b)
+        with self.assertRaisesRegex(pack_nup.Error, 'out of bounds'): pack_nup.Nup(self.path)
+
+    def test_toc_inside_the_header_refused(self):
+        b = bytearray(self.path.read_bytes()); struct.pack_into('<Q', b, 0x08, 0x40); self.path.write_bytes(b)
+        with self.assertRaisesRegex(pack_nup.Error, 'unsupported NUP header'): pack_nup.Nup(self.path)
+
+
 NEW = 0x0400000000123000   # a title no profile has
 
 

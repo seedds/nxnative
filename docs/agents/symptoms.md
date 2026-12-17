@@ -4,6 +4,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Packing
 
+- `pack_nup.py` refuses a NUP before survey or extraction with `unsupported NUP header`. → [A NUP whose table of contents comes after the data stops at "unsupported NUP header"](../reference/packing.md#a-nup-whose-table-of-contents-comes-after-the-data-stops-at-unsupported-nup-header)
 - the NUP reader rejects a file with codec 2 before survey or extraction. → [A NUP with LZ4B files stops at codec 2](../reference/packing.md#a-nup-with-lz4b-files-stops-at-codec-2)
 - packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`. → [A whole Switch 2 update in a Switch 1 dump](../reference/packing.md#a-whole-switch-2-update-in-a-switch-1-dump)
 - startup opens `host:/bin/gameconf.cfg`, finds no `host:/bin/commandline.txt`, then waits before the first frame. → [REDengine 3 startup options at the RomFS root](../reference/packing.md#redengine-3-startup-options-at-the-romfs-root)

@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP whose table of contents comes after the data stops at "unsupported NUP header"
+
+- **Symptom:** `pack_nup.py` refuses a NUP before survey or extraction with `unsupported NUP header`.
+- **Cause:** the archive's third-party producer wrote the table of contents after the data instead of at `header_size` (`0x80`, SPEC §2), and stored the file's length and the sum of its files' sizes at superblock offsets `0x38` and `0x40` instead of `blob_offset` and `file_size`. The reader required `toc_offset == header_size`.
+- **Fix:** `Nup._read()` keeps every SPEC v1 check when `toc_offset == header_size`, and when `toc_offset > header_size` requires the TOC to end the file exactly (`toc_offset + toc_size == len(mm)`) to catch truncated or extended copies, bounds file extents and package metadata blocks to `[header_size, toc_offset]` without reading `0x38`/`0x40`, and keeps the TOC and per-file SHA-256 checks unchanged.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md) (`040012F028BC2000`, content version 196608, LZ4B NUP; [PR #4166](https://github.com/seedds/nxnative/pull/4166)). All 5,682 files (79.54 GB) verified by size and SHA-256. `test_nsp_nup.py` (`TrailingToc`) covers reading, cut/extended copies, extents running into the TOC, and a TOC inside the header.
+
 ### A NUP with LZ4B files stops at codec 2
 
 - **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.

@@ -2246,7 +2246,7 @@ def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec: str | None = None
 
 
 def resolve_romfs_overlays(cli_dirs):
-    """The iOS app's packed mod folders (--romfs-overlay), each a RomFS root as DM_ROMFS_OVERLAY names one, in priority order (the first wins).
+    """RomFS mod folders (--romfs-overlay), each a RomFS root as DM_ROMFS_OVERLAY names one, in priority order (the first wins).
 
     Returns a colon-separated string of resolved folder paths, or '' when none are given."""
     resolved = []
@@ -2257,6 +2257,25 @@ def resolve_romfs_overlays(cli_dirs):
                 raise BuildError(f'--romfs-overlay folder does not exist: {p}')
             resolved.append(str(p))
     return ':'.join(resolved)
+
+
+def warn_unmatched_exefs_patches(exefs_spec, patched_dirs, exe_dirs=()):
+    """Emit a [RED] warning when --exefs-patches / DM_EXEFS_PATCHES matched zero modules across the build."""
+    if not exefs_spec:
+        return False
+    if any(any(Path(d).glob('*.exefs.tsv')) for d in patched_dirs if d and Path(d).is_dir()):
+        return False
+    bids = []
+    for ed in exe_dirs:
+        main_nso = Path(ed) / 'main'
+        if main_nso.is_file():
+            try:
+                bids.append(build_id(main_nso)[:16].upper())
+            except OSError:
+                pass
+    bid_note = f' (main build ID: {", ".join(bids)})' if bids else ''
+    say(f'[RED] ExeFS code patches ({exefs_spec}) matched no module in this build{bid_note}: check that the folder holds .ips/.pchtxt files for this game version')
+    return True
 
 
 def collect_nros(py, repo, romfs, dst, env, logs, dlc_roms=()):
@@ -3986,7 +4005,7 @@ def mac_host(py, repo, work, env, logs, g):
     return host, font
 
 
-def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, env_file='', partial=False, parts=None, jit=False, nvn_runtime=None, romfs=None, program_index=None):
+def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, env_file='', partial=False, parts=None, jit=False, nvn_runtime=None, romfs=None, program_index=None, romfs_overlay=''):
     """The command that runs the game in a window with sound after a Mac-only build (PLATFORM 'mac'; docs/development.md, Build by hand (Mac), step 5): its save and temporary storage in
     <id>_build/run (kept from run to run), the extracted RomFS, the Mac shader libraries (msl), the DLC, the profile's shader map (a host outside dm/host does not find it beside itself;
     c1_full.tsv and cb_extent.tsv are read beside it), the game language, and the switches of an environment file (DM_ENV_FILE / --env-file). partial (--seen-shaders): the pipeline bases go into an
@@ -4007,6 +4026,9 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     if prog_idx and (program_index is not None or g.get('program_of', '')): renv['DM_PROGRAM'] = prog_idx   # the host over the application's programs runs this one (main.c dm_game_cur)
     renv.update(DM_LANG=lang, DM_WINDOW=1, DM_AUDIO=1)
     if env_file: renv.update(env_file_pairs(env_file))
+    if romfs_overlay:
+        existing_ov = str(renv.get('DM_ROMFS_OVERLAY', '')).strip(':')
+        renv['DM_ROMFS_OVERLAY'] = f'{existing_ov}:{romfs_overlay}' if existing_ov else romfs_overlay
     if gfx == 'nvn' and g.table('shader_pairs.tsv').is_file():
         if not g.table('pso_pairs.tsv').is_file() and (work / 'shader/pso_pairs.tsv').is_file(): renv['DM_PSO_PAIRS'] = work / 'shader/pso_pairs.tsv'   # split_shaders' copy
         # The pipeline prebuild (docs/development.md, Hybrid pipelines): the pulling base of every shader pair into run/pso_archive, so the first run's draws have stand-ins instead
@@ -4084,7 +4106,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
             sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
-            sub.romfs_overlay = None   # packed once by program 0's iOS build
+            sub.romfs_overlay = None   # packed once by program 0's app build (or passed once in program 0's Mac run command)
             if provisional: sub.profile_out = str(g.dir.parent)   # share program 0's profile root so one DM_GAMES_DIR reaches all provisional profiles
             if auto and info and info.get('in_base') and not info.get('in_update'):
                 sub.package = f'v{base_version}'   # sibling exists only in the base NSP (not patched by the update)
@@ -4221,7 +4243,7 @@ def mac_shader_library(repo, msl, gfx):
     return msl / {'vulkan': 'vk', 'gl': 'gl'}[gfx]
 
 
-def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None):
+def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, romfs_overlay=''):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in, or a Vulkan or GL game's <shader>, whose vk / gl goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS; prebake: --prewarm-host), the launcher settings and an environment file.
@@ -4244,6 +4266,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
                    ('--env-file', Path(os.path.expanduser(env_file)).resolve() if env_file else None), ('--settings', settings), ('--runtime-python', runtime_python),
                    ('--control-nacp', next((p for p in (control, game / 'control.nacp') if p and Path(p).is_file()), None))):
         if v: cmd += [opt, v]
+    for ov in exefs_patch.split_dirs(romfs_overlay): cmd += ['--romfs-overlay', ov]
     for n, r in (programs or {}).items(): cmd += ['--program', f'{n}\t{r["patched"]}\t{r["romfs"]}\t{r["msl"]}\t{r["tables"]}\t{r["html"]}']
     if (game / 'html').is_dir(): cmd += ['--html', game / 'html']
     unchanged = False
@@ -4263,7 +4286,7 @@ def last_build_path(app):
 
 def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_root_path=None, build_folder=None, aoc_dir=None,
                     icon_path=None, fallback_icon_path=None, app_name='', bundle_id='', package_version='', title_id='', language='',
-                    exefs_patches='', seen_shaders=False, prebake=True, motion=True, keep_extracted=False, allow_damaged=False,
+                    exefs_patches='', romfs_overlay='', seen_shaders=False, prebake=True, motion=True, keep_extracted=False, allow_damaged=False,
                     allow_other_metal=False, allow_shader_regressions=False, program=None):
     """Write the last Mac app build's config atomically to Application Support (never inside the .app bundle). Best-effort: never fails a build."""
     payload = {
@@ -4282,6 +4305,7 @@ def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_roo
         'titleID': title_id or '',
         'language': language or '',
         'exefsPatchesDir': exefs_patches or '',
+        'romfsOverlayDir': romfs_overlay or '',
         'seenShadersOnly': bool(seen_shaders),
         'prebakePipelines': bool(prebake),
         'enableMotion': bool(motion),
@@ -4331,7 +4355,7 @@ def parse_args(argv):
                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
-    ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
+    ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) layered over the game\'s RomFS, in priority order: the first wins (repeatable or :-separated; packed into the iPhone or Mac app, or set in the Mac run command)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
@@ -4587,8 +4611,6 @@ def _main(args, cleanup):
         speedfix = speedfix.expanduser().resolve()
         if not speedfix.is_dir(): raise BuildError(f'--acnh-speedfix checkout does not exist: {speedfix}')
     romfs_overlay = getattr(args, 'romfs_overlay', None)
-    if romfs_overlay and mac:
-        raise BuildError(f'--romfs-overlay packs mod folders into the iPhone app: it cannot be combined with --platform {platform} (on the Mac, pass them in DM_ROMFS_OVERLAY when starting the game)')
     seen_shaders = SEEN_SHADERS if args.seen_shaders is None else args.seen_shaders
     if seen_shaders and not mac: raise BuildError('--seen-shaders / SEEN_SHADERS builds a partial library of Mac shaders: it needs --platform mac or mac-app')
     if args.mac_sign and not mac_pack: raise BuildError('--mac-sign signs the Mac app: it needs --platform mac-app')
@@ -4658,7 +4680,7 @@ def _main(args, cleanup):
     else:
         env.pop('DM_EXEFS_PATCHES', None)
     overlay_spec = resolve_romfs_overlays(romfs_overlay)
-    if overlay_spec: say(f'mod folders packed into the app: {overlay_spec}')
+    if overlay_spec: say(f'RomFS overlay folders: {overlay_spec}' if mac and not mac_pack else f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
     expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
@@ -4906,6 +4928,8 @@ def _main(args, cleanup):
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
     nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
     g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional, romfs=game_romfs, aoc=aoc, dlc_roms=dlc_roms)
+    if exefs_spec and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
+        warn_unmatched_exefs_patches(exefs_spec, [patched], [game / 'ExeFS'])
     ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
@@ -5003,13 +5027,15 @@ def _main(args, cleanup):
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
         programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+        if exefs_spec and g.get('programs', ''):
+            warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['patched'] for r in programs.values()], [game / 'ExeFS'])
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
         prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs)
+                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs, romfs_overlay=overlay_spec)
         if (out_ipa / 'Contents/MacOS/dmhost').is_file():
             save_last_build(
                 app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
@@ -5017,7 +5043,7 @@ def _main(args, cleanup):
                 aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=None if kept else spare_icon,
                 app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
                 package_version=args.package or PACKAGE, title_id=want, language=lang_in,
-                exefs_patches=exefs_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
+                exefs_patches=exefs_spec, romfs_overlay=overlay_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
                 keep_extracted=KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted,
                 allow_damaged=ALLOW_DAMAGED, allow_other_metal=ALLOW_OTHER_METAL,
                 allow_shader_regressions=ALLOW_SHADER_REGRESSIONS, program=explicit_program,
@@ -5035,11 +5061,13 @@ def _main(args, cleanup):
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
                     'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders and gfx == 'nvn', 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
         child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+        if exefs_spec and g.get('programs', ''):
+            warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['patched'] for r in child_runs.values()], [game / 'ExeFS'])
         g = finalize_provisional_programs(g, child_runs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in child_runs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
         parts = {'font': font}
-        cmd = mac_run(work, game, patched, host, font, ios, aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders and gfx == 'nvn', parts=parts, jit=jit, nvn_runtime=nvn_runtime, romfs=romfs)
+        cmd = mac_run(work, game, patched, host, font, ios, aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders and gfx == 'nvn', parts=parts, jit=jit, nvn_runtime=nvn_runtime, romfs=romfs, romfs_overlay=overlay_spec)
         rmtree(work / 'tmp')
         child_parts = {}
         for n, r in sorted(child_runs.items()):
@@ -5058,6 +5086,8 @@ def _main(args, cleanup):
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
         rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'row': (PROGRAM_INDEX, g.id, patched, romfs, ios, gfx), 'ex': ex, 'keep': keep}
     programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+    if exefs_spec and g.get('programs', ''):
+        warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['row'][2] for r in programs.values()], [game / 'ExeFS'])
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')

@@ -2271,9 +2271,10 @@ def movie_native_color_keys():
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
     for src_ in (os.path.abspath(__file__), exefs_patch.__file__, mod_layout.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 if EXEFS_BAKED:
+    _ex_dirs = exefs_patch.split_dirs(os.environ.get('DM_EXEFS_PATCHES'))
     with open(P('exefs.tsv'), 'w') as f:
         f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')
-        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{os.path.basename(p_)}\t{p_}\n')
+        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{exefs_patch.display_name(p_, _ex_dirs)}\t{p_}\n')
 elif os.path.exists(P('exefs.tsv')):
     os.unlink(P('exefs.tsv'))
 with open(P('fixups.tsv'), 'w') as f:

@@ -64,6 +64,8 @@ final class BuildEventAndConfigTests: XCTestCase {
         macCfg.keysPath = "/Keys/prod.keys"
         macCfg.platform = .macApp
         macCfg.outputPath = "/Applications/Wonder.app"
+        macCfg.exefsPatchesDir = "/Mods/WonderExeFS"
+        macCfg.romfsOverlayDir = "/Mods/WonderRomFS"
         macCfg.seenShadersOnly = true
         macCfg.prebakePipelines = false
         macCfg.enableMotion = false
@@ -75,6 +77,10 @@ final class BuildEventAndConfigTests: XCTestCase {
         XCTAssertTrue(macArgs.contains("mac-app"))
         XCTAssertTrue(macArgs.contains("--progress"))
         XCTAssertTrue(macArgs.contains("json"))
+        XCTAssertTrue(macArgs.contains("--exefs-patches"))
+        XCTAssertEqual(macArgs[macArgs.firstIndex(of: "--exefs-patches")! + 1], "/Mods/WonderExeFS")
+        XCTAssertTrue(macArgs.contains("--romfs-overlay"))
+        XCTAssertEqual(macArgs[macArgs.firstIndex(of: "--romfs-overlay")! + 1], "/Mods/WonderRomFS")
         XCTAssertTrue(macArgs.contains("--seen-shaders"))
         XCTAssertTrue(macArgs.contains("--no-prebake"))
         XCTAssertTrue(macArgs.contains("--no-motion"))

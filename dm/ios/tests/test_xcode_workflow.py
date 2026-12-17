@@ -146,11 +146,10 @@ class XcodePipelineTests(unittest.TestCase):
             self.assertEqual(build.resolve_romfs_overlays(None), '')
             with self.assertRaises(build.BuildError):
                 build.resolve_romfs_overlays([str(root / 'missing')])
-            for platform in ('mac', 'mac-app'):
+            for platform in ('ios', 'mac', 'mac-app'):
                 with self.subTest(platform=platform):
                     args = build.parse_args([str(root), '--platform', platform, '--romfs-overlay', str(m1)])
-                    with self.assertRaisesRegex(build.BuildError, 'cannot be combined with --platform'):
-                        build.main(args)
+                    self.assertEqual(args.romfs_overlay, [str(m1)])
 
 
 class BuildEnvFileTests(unittest.TestCase):

@@ -507,6 +507,10 @@ def pack(a):
         a = argparse.Namespace(**vars(a))
         for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
+        romfs_overlays = [str(Path(d).resolve()) for d in (getattr(a, 'romfs_overlay', None) or []) if d]
+        for d in romfs_overlays:
+            if not Path(d).is_dir(): raise SystemExit(f'no such RomFS overlay folder: {d}')
+        if romfs_overlays or hasattr(a, 'romfs_overlay'): a.romfs_overlay = romfs_overlays or None
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         gls = supplemental_gl(a.msl, a.tables)
         files += gls
@@ -549,7 +553,7 @@ def pack(a):
         commit = source_commit()   # The reuse key and Info.plist name the same checkout snapshot.
         # where the record is kept (--key) is not an input of the app
         inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
-                  'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
+                  'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *romfs_overlays, *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'runtime_python': inventory(runtime_python) if runtime_python else None,
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
@@ -578,7 +582,11 @@ def pack(a):
     trees, lists = {'romfs': romfs, 'aoc': aoc, 'programs': sib if sib.is_dir() else None}, {'mods': mods, 'msl': msls, 'gl': gls, 'pso': pso}
     clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
     if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
-    need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
+    overlay_dirs = [Path(d) for d in romfs_overlays]
+    overlay_clone = [can_clone(d, res) for d in overlay_dirs]
+    need = (sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k])
+            + sum(tree_bytes(d) for d, cl in zip(overlay_dirs, overlay_clone) if not cl)
+            + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps))
     if need:
         free = vol_space.free_bytes(res)
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
@@ -627,6 +635,12 @@ def pack(a):
     program_lib_keys = [(n, shader_lib.name_of(pmsl), [took[str(p)] for p in pmsls + pgls]) for n, _, pmsl, _, _, pmsls, _, pgls in programs]
     place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
     if aoc: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
+    if overlay_dirs:
+        def fill_mods(d):
+            d.mkdir(parents=True)
+            for idx, (src, cl) in enumerate(zip(overlay_dirs, overlay_clone)):
+                copy([src], d / f'{idx:03d}', cl)
+        place('Mods', 'mods', 'mod folders', [(i, inventory(d)) for i, d in enumerate(overlay_dirs)], fill_mods)
     if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
     rtop = 'romfs.img' if romfs.is_file() else 'romfs'
     place('GameData', rtop, 'game files', romfs_rows, lambda d: copy([romfs], d, clone['romfs']))
@@ -697,6 +711,7 @@ def parse(argv):
     ap.add_argument('--runtime-python', help='bundle the NVN shader compiler with this relocatable Python installation')
     ap.add_argument('--font', required=True, help='the folder of the shared-font stand-ins (nintendo_ext.ttf)')
     ap.add_argument('--aoc', help='the DLC RomFS images or folders by index')
+    ap.add_argument('--romfs-overlay', action='append', help='mod folder(s) of game files (each a RomFS root, first wins), packed into Mods.bundle as mods/000, mods/001, ...')
     ap.add_argument('--pso', help='the pipeline archive made offline for this Mac (pso_offline.py --platform macos output: <arch>.mtl4a, prebuilt.tsv)')
     ap.add_argument('--pso-pairs', help='pso_pairs.tsv for a profile that has none (the shader split\'s copy)')
     ap.add_argument('--html', help='the offline HTML pages (nx_extract --html; Resources/html, handed to the host as DM_HTML)')

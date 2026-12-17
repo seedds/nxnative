@@ -546,6 +546,23 @@ class EnvFile(Base):
     def test_missing(self):
         with self.assertRaises(nsp.BuildError): nsp.env_file_pairs(self.tmp / 'none.txt')
 
+    def test_mac_run_romfs_overlay_merges_after_env_file(self):
+        work, game, patched = self.tmp / 'work', self.tmp / 'game', self.tmp / 'patched'
+        for d in (work, game / 'RomFS', patched): d.mkdir(parents=True)
+        g = types.SimpleNamespace(table=lambda n: self.tmp / n, get={}.get)
+        parts = {}
+        cmd = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                          parts=parts, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts['env']['DM_ROMFS_OVERLAY'], '/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/mods/a:/mods/b', cmd)
+
+        ef = self.tmp / 'env.txt'; ef.write_text('DM_ROMFS_OVERLAY=/user/first\n')
+        parts2 = {}
+        cmd2 = nsp.mac_run(work, game, patched, self.tmp / 'dmhost', self.tmp / 'font', self.tmp / 'msl', None, 'vulkan', 'en-US', {}, self.logs, g,
+                           env_file=str(ef), parts=parts2, romfs_overlay='/mods/a:/mods/b')
+        self.assertEqual(parts2['env']['DM_ROMFS_OVERLAY'], '/user/first:/mods/a:/mods/b')
+        self.assertIn('DM_ROMFS_OVERLAY=/user/first:/mods/a:/mods/b', cmd2)
+
 
 if __name__ == '__main__':
     unittest.main()

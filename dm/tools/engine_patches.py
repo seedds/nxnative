@@ -1765,14 +1765,202 @@ MATCH_CUTS = {'main': [
 #   missing barrier right after the compute clear with zero trampoline overhead.
 # - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
 #   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
+def _locate_redengine_histogram_clear_barrier_404(module):
+    """Locate REDengine 3 4.04's ClearBuffer helper and nvnCommandBufferBarrier(0x21) tail-call wrapper."""
+    img, text_end, ws = module.image, module.text_end, module.text
+    needle = b'nvnCommandBufferBarrier\x00'
+    s_off = img.find(needle, text_end)
+    if s_off < 0 or img.find(needle, s_off + 1) >= 0:
+        raise MatchError('expected unique nvnCommandBufferBarrier string')
+    refs = [i for i in range(len(ws) - 1)
+            if (ws[i] & 0x9f00001f) == 0x90000001 and adrp_add_target(img, i * 4) == s_off]
+    if len(refs) != 1:
+        raise MatchError(f'expected 1 nvnCommandBufferBarrier string reference, found {len(refs)}')
+
+    # Follow the GetProcAddress call after the string load to find where the function pointer is stored.
+    ref_i = refs[0]
+    call_i = None
+    for k in range(ref_i + 2, min(len(ws), ref_i + 14)):
+        w = ws[k]
+        if (w & 0xfffffc1f) == 0xd63f0000 or (w & 0xfc000000) == 0x94000000:
+            call_i = k
+            break
+        if _relative(w) or w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) or (w & 0xfffffc1f) == 0xd61f0000:
+            break
+    if call_i is None:
+        raise MatchError('no GetProcAddress call after nvnCommandBufferBarrier string load')
+
+    bar_slot = None
+    is_got = False
+    adrp_page, got_addr = {}, {}
+    for k in range(call_i + 1, min(len(ws), call_i + 18)):
+        w = ws[k]
+        if _relative(w) or (w & 0xfffffc1f) in (0xd63f0000, 0xd61f0000) or w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+            break
+        if (ad := adrp(w, k * 4)) is not None:
+            r, pg = ad
+            adrp_page[r] = pg
+            got_addr.pop(r, None)
+        elif (ld := ldr64(w)) is not None:
+            rd, rn, off = ld
+            if rn in adrp_page:
+                got_addr[rd] = adrp_page[rn] + off
+            else:
+                got_addr.pop(rd, None)
+            adrp_page.pop(rd, None)
+        elif (w & 0xffc0001f) == 0xf9000000:  # str x0, [xRn, #imm]
+            rn = (w >> 5) & 31
+            off = ((w >> 10) & 0xfff) * 8
+            if off == 0 and rn in got_addr:
+                bar_slot, is_got = got_addr[rn], True
+                break
+            if rn in adrp_page:
+                bar_slot, is_got = adrp_page[rn] + off, False
+                break
+    if bar_slot is None:
+        raise MatchError('cannot locate nvnCommandBufferBarrier proc-pointer slot')
+
+    # Locate Barrier0x21: sole 0-arg void 1-bl tail-call wrapper invoking nvnCommandBufferBarrier(cmd, 0x21).
+    barriers = []
+    for fn, end in sorted(module.functions.items()):
+        if not (0x18 <= end - fn <= 0x50):
+            continue
+        fws = ws[fn // 4:end // 4]
+        if (fws[-1] & 0xfffffc1f) != 0xd61f0000:  # tail br xT
+            continue
+        tail_reg = (fws[-1] >> 5) & 31
+        if tail_reg == 31 or 0x52800421 not in fws:  # mov w1, #0x21
+            continue
+        if not any((w & 0xfffffc1f) == 0x91010000 and ((w >> 5) & 31) != 31 for w in fws[:-1]):  # add x0, xR, #0x40
+            continue
+        bl_count = 0
+        bad = False
+        b_adrp, b_got, b_fn = {}, set(), set()
+        for k, w in enumerate(fws[:-1]):
+            if (w & 0xfc000000) == 0x94000000:
+                bl_count += 1
+                for r in range(19):
+                    b_adrp.pop(r, None)
+                    b_got.discard(r)
+                    b_fn.discard(r)
+                continue
+            if _relative(w) or (w & 0xfffffc1f) in (0xd63f0000, 0xd61f0000) or w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                bad = True
+                break
+            if (ad := adrp(w, fn + k * 4)) is not None:
+                r, pg = ad
+                b_adrp[r] = pg
+                b_got.discard(r)
+                b_fn.discard(r)
+            elif (ld := ldr64(w)) is not None:
+                rd, rn, off = ld
+                if is_got:
+                    if off == 0 and rn in b_got:
+                        b_fn.add(rd)
+                        b_got.discard(rd)
+                    elif rn in b_adrp and b_adrp[rn] + off == bar_slot:
+                        b_got.add(rd)
+                        b_fn.discard(rd)
+                    else:
+                        b_got.discard(rd)
+                        b_fn.discard(rd)
+                else:
+                    if rn in b_adrp and b_adrp[rn] + off == bar_slot:
+                        b_fn.add(rd)
+                    else:
+                        b_fn.discard(rd)
+                b_adrp.pop(rd, None)
+        if not bad and bl_count == 1 and tail_reg in b_fn:
+            barriers.append(fn)
+    if len(barriers) != 1:
+        raise MatchError(f'expected 1 REDengine 3 4.04 Barrier0x21 wrapper, found {len(barriers)}')
+    barrier_fn = barriers[0]
+
+    def has_vtable68_dispatch_1d(seq):
+        if not any(w in (0x52800022, 0x320003e2) for w in seq):  # mov w2, #1
+            return False
+        if not any(w in (0x52800023, 0x320003e3) for w in seq):  # mov w3, #1
+            return False
+        for k in range(len(seq) - 2):
+            w0, w1, w2 = seq[k], seq[k + 1], seq[k + 2]
+            if (w0 & 0xffffffe0) == 0xf9400000:  # ldr xD, [x0]
+                d = w0 & 31
+                if d != 31 and w1 == (0xf9403400 | (d << 5) | d) and w2 == (0xd63f0000 | (d << 5)):
+                    return True
+        return False
+
+    def is_clear_buffer(fn):
+        end = module.functions.get(fn)
+        if end is None or not (0x40 <= end - fn <= 0x200):
+            return False
+        fws = ws[fn // 4:end // 4]
+        if fws[-1] != 0xd65f03c0:  # single final ret
+            return False
+        for k, w in enumerate(fws[:-1]):
+            if w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) or (w & 0xfffffc1f) == 0xd61f0000:
+                return False
+            if (w & 0xfc000000) == 0x94000000:
+                continue
+            rel = _relative(w)
+            if rel and not (fn <= fn + k * 4 + rel[1] < end):
+                return False
+        if not has_vtable68_dispatch_1d(fws):
+            return False
+        # Verify 64-thread 1D uint32-word workgroup calculation: ((bytes >> 2) + 0x3f) >> 6 -> w1.
+        for i, w in enumerate(fws):
+            if (w & 0xfffffc00) != 0x53027c00:  # lsr wA, wB, #2
+                continue
+            ra = w & 31
+            for j in range(i + 1, min(len(fws), i + 6)):
+                wj = fws[j]
+                if (wj & 0xfffffc00) == 0x1100fc00 and ((wj >> 5) & 31) == ra:  # add wC, wA, #0x3f
+                    rc = wj & 31
+                    for m in range(j + 1, min(len(fws), j + 6)):
+                        wm = fws[m]
+                        if (wm & 0xfffffc1f) == 0x53067c01 and ((wm >> 5) & 31) == rc:  # lsr w1, wC, #6
+                            return True
+        return False
+
+    # Find ClearBuffer as the callee called before Barrier0x21 (with a 1D compute fill dispatch between them).
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    bar_calls = []
+    for i, w in enumerate(ws):
+        if (w & 0xfc000000) == 0x94000000 and i * 4 + _signed(w & 0x3ffffff, 26) * 4 == barrier_fn:
+            cfn = fn_of(i * 4)
+            if cfn is not None:
+                bar_calls.append((cfn, i * 4))
+
+    clear_hits = set()
+    for cfn, bar_at in bar_calls:
+        for i in range(cfn // 4, bar_at // 4):
+            w = ws[i]
+            if (w & 0xfc000000) != 0x94000000:
+                continue
+            callee = i * 4 + _signed(w & 0x3ffffff, 26) * 4
+            if is_clear_buffer(callee) and has_vtable68_dispatch_1d(ws[i + 1:bar_at // 4]):
+                clear_hits.add(callee)
+    if len(clear_hits) != 1:
+        raise MatchError(f'expected 1 REDengine 3 4.04 ClearBuffer helper, found {len(clear_hits)}')
+    clear_fn = next(iter(clear_hits))
+    ret_off = (module.functions[clear_fn] - 4) - clear_fn
+    if abs(barrier_fn - (clear_fn + ret_off)) >= 0x8000000:
+        raise MatchError('REDengine 3 4.04 Barrier0x21 out of direct branch range from ClearBuffer')
+    return clear_fn, {'ret_off': ret_off}, {'barrier': barrier_fn}
+
+
 def redengine_histogram_clear_barrier_404(ctx):
     barrier = ctx.others.get('barrier')
     if barrier is None:
         return
-    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
-    ctx.site(barrier + 0x0c, '2104805200010191')
-    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
-    ret_off = ctx.base + 0xb8
+    ret_off = ctx.base + ctx.found['ret_off']
+    ctx.site(ret_off, 'c0035fd6')
     ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
             'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
 
@@ -3944,12 +4132,13 @@ MATCH_STUBS = {'main': [
          {'clear_call': 0x4c, 'cull_call': 0x7c, 'ctx_reg': 19, 'cmd_off': 0x258, 'cbuf_off': 0x18, 'barrier': 0x8c53978},  # Immortals Fenyx Rising 1.3.4
      ]},
     {'name': 'REDengine 3 luminance histogram clear barrier',
-     'size': 0xbc,
-     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'anchor': 'REDengine 3 4.04 ClearBuffer helper and nvnCommandBufferBarrier(0x21) tail-call wrapper',
+     'locate': _locate_redengine_histogram_clear_barrier_404,
      'stub': redengine_histogram_clear_barrier_404,
-     'others': {
-         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
-     }},
+     'others': ('barrier',),
+     'reviewed': [
+         {'ret_off': 0xb8},  # The Witcher 3: Wild Hunt 4.04b (0100E67012924000 v262144)
+     ]},
     {'name': 'REDengine 3 luminance histogram clear barrier',
      'anchor': 'REDengine 3.x inlined histogram fill dispatch and post-fill nvnCommandBufferBarrier(0x21)',
      'locate': _locate_redengine_histogram_clear_barrier_3x,

@@ -426,7 +426,8 @@ class Registry(unittest.TestCase):
         import nso_asm
         from nso_match import MatchError, validate_stub
         rules = [r for r in m.MATCH_STUBS['main']
-                 if r['name'] == 'REDengine 3 luminance histogram clear barrier' and 'locate' in r]
+                 if r['name'] == 'REDengine 3 luminance histogram clear barrier'
+                 and r['stub'] is m.redengine_histogram_clear_barrier_37]
         self.assertEqual(len(rules), 1)
         rule = rules[0]
         validate_stub(rule)
@@ -510,6 +511,159 @@ class Registry(unittest.TestCase):
             ('missing_vtable', build(drop_vtable=True)[0]),
             ('missing_add40', build(drop_add40=True)[0]),
             ('too_small_fn', build(small_fn=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_redengine_histogram_clear_barrier_404_locator(self):
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rules = [r for r in m.MATCH_STUBS['main']
+                 if r['name'] == 'REDengine 3 luminance histogram clear barrier'
+                 and r['stub'] is m.redengine_histogram_clear_barrier_404]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate_stub(rule)
+        locate = rule['locate']
+
+        helper_addr = 0x800
+        loader_addr = 0x1000
+        bar_addr = 0x1200
+        clear_addr = 0x1400
+        eye_addr = 0x1800
+        str_va = 0x6200
+        bar_slot_va = 0x7660
+
+        def b_imm26(op, pc, tgt):
+            return op | (((tgt - pc) // 4) & 0x3ffffff)
+
+        def build(
+            *,
+            got_indirect=True,
+            include_string=True,
+            barrier_mask=0x21,
+            extra_bar_bl=False,
+            drop_add40=False,
+            drop_wg_calc=False,
+            early_ret=False,
+            drop_fill_dispatch=False,
+        ):
+            # Loader: adrp/add x1, "nvnCommandBufferBarrier"; blr x19; store x0 into GOT/global slot.
+            lw = [
+                nso_asm.ADRP(1, loader_addr, str_va),
+                nso_asm.ADDI(1, 1, str_va & 0xfff),
+                0xd63f0260,  # blr x19
+                nso_asm.ADRP(8, loader_addr + 12, bar_slot_va),
+            ]
+            if got_indirect:
+                lw.extend([
+                    nso_asm.LDRX(8, 8, (bar_slot_va & 0xfff) // 8),
+                    0xf9000100,  # str x0, [x8]
+                ])
+            else:
+                lw.append(0xf9000100 | (((bar_slot_va & 0xfff) // 8) << 10))  # str x0, [x8, #off]
+            lw.append(0xd65f03c0)
+
+            # Barrier0x21: 0-arg 1-bl tail-call wrapper invoking nvnCommandBufferBarrier(cmd, 0x21).
+            bw = [0xf81f0ffe]  # str x30, [sp, #-0x10]!
+            if extra_bar_bl:
+                bw.append(b_imm26(0x94000000, bar_addr + len(bw) * 4, helper_addr))
+            bw.append(b_imm26(0x94000000, bar_addr + len(bw) * 4, helper_addr))
+            bw.extend([
+                0xf9412808,  # ldr x8, [x0, #0x250]
+                0x52800001 | ((barrier_mask & 0xffff) << 5),
+                0x91010100 if not drop_add40 else 0x91010500,  # add x0, x8, #0x40
+                nso_asm.ADRP(8, bar_addr + (len(bw) + 3) * 4, bar_slot_va),
+            ])
+            if got_indirect:
+                bw.extend([
+                    nso_asm.LDRX(8, 8, (bar_slot_va & 0xfff) // 8),
+                    0xf9400102,  # ldr x2, [x8]
+                ])
+            else:
+                bw.append(nso_asm.LDRX(2, 8, (bar_slot_va & 0xfff) // 8))
+            bw.extend([
+                0xf84107fe,  # ldr x30, [sp], #0x10
+                0xd61f0040,  # br x2
+            ])
+
+            # ClearBuffer: computes ((bytes >> 2) + 0x3f) >> 6, dispatches (w1, 1, 1) via vtable +0x68, ends with ret.
+            cw = [0xd503201f] * 6
+            if early_ret:
+                cw.append(0xd65f03c0)
+            cw.extend([
+                0x52800022,  # mov w2, #1
+                0x52800023,  # mov w3, #1
+            ])
+            if not drop_wg_calc:
+                cw.extend([
+                    0x53027d08,  # lsr w8, w8, #2
+                    0x1100fd08,  # add w8, w8, #0x3f
+                    0x53067d01,  # lsr w1, w8, #6
+                ])
+            cw.extend([
+                0xf9400008,  # ldr x8, [x0]
+                0xf9403508,  # ldr x8, [x8, #0x68]
+                0xd63f0100,  # blr x8
+            ])
+            cw.extend([0xd503201f] * 6)
+            ret_off = len(cw) * 4
+            cw.append(0xd65f03c0)
+
+            # Eye adaptation caller: bl ClearBuffer; ... fill dispatch ...; bl Barrier0x21; ret.
+            ew = [
+                0xd503201f,
+                b_imm26(0x94000000, eye_addr + 4, clear_addr),
+                0xd503201f,
+            ]
+            if not drop_fill_dispatch:
+                ew.extend([
+                    0x52800022,  # mov w2, #1
+                    0x52800023,  # mov w3, #1
+                    0xf9400008,  # ldr x8, [x0]
+                    0xf9403508,  # ldr x8, [x8, #0x68]
+                    0xd63f0100,  # blr x8
+                ])
+            ew.append(b_imm26(0x94000000, eye_addr + len(ew) * 4, bar_addr))
+            ew.append(0xd65f03c0)
+
+            ro_writes = [(str_va, b'nvnCommandBufferBarrier\x00')] if include_string else []
+            mod = _synth_module(
+                funcs={
+                    helper_addr: helper_addr + 4,
+                    loader_addr: loader_addr + len(lw) * 4,
+                    bar_addr: bar_addr + len(bw) * 4,
+                    clear_addr: clear_addr + len(cw) * 4,
+                    eye_addr: eye_addr + len(ew) * 4,
+                },
+                code_writes=[
+                    (helper_addr, [0xd65f03c0]),
+                    (loader_addr, lw),
+                    (bar_addr, bw),
+                    (clear_addr, cw),
+                    (eye_addr, ew),
+                ],
+                ro_writes=ro_writes,
+                text_end=0x6000,
+                img_size=0x10000,
+            )
+            return mod, ret_off
+
+        for label, got_indirect in (('got_indirect', True), ('direct_global', False)):
+            with self.subTest(label=label):
+                mod, ret_off = build(got_indirect=got_indirect)
+                self.assertEqual(locate(mod), (clear_addr, {'ret_off': ret_off}, {'barrier': bar_addr}))
+
+        for label, bad_mod in (
+            ('missing_string', build(include_string=False)[0]),
+            ('wrong_barrier_mask', build(barrier_mask=0x12)[0]),
+            ('extra_bar_bl', build(extra_bar_bl=True)[0]),
+            ('missing_add40', build(drop_add40=True)[0]),
+            ('missing_wg_calc', build(drop_wg_calc=True)[0]),
+            ('early_ret', build(early_ret=True)[0]),
+            ('missing_fill_dispatch', build(drop_fill_dispatch=True)[0]),
         ):
             with self.subTest(label=label):
                 with self.assertRaises(MatchError):

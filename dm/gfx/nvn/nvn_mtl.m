@@ -150,10 +150,13 @@ static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionCon
 static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
     plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
 }
-// The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present: dm/gfx/msl), compiled when the host is built and loaded by
-// name (host_msl_lib), so none is compiled at run time. The diagnostic overrides (DM_NVN_HILITE, DM_NVN_TEXDUMP) still compile theirs from source
+// The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, bias clamp, the present: dm/gfx/msl), compiled when the host is built and loaded by
+// name (host_msl_lib), so none is compiled at run time. Tagged via lib_tag_host so any archived pipeline referencing a host shader (e.g. bias_clamp) gets a stable content-hashed arch_key (#4007).
+// The diagnostic overrides (DM_NVN_HILITE, DM_NVN_TEXDUMP) still compile theirs from source
+static id<MTLLibrary> lib_tag_host(id<MTLLibrary> lib, const char *name);
 static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name, NSError **out) {
-    plain_compile_begin(); NSError *e = nil; id lib = host_msl_lib(g_dev, compiler, name, &e); return compile_done(lib, e, out);
+    plain_compile_begin(); NSError *e = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, compiler, name, &e);
+    return compile_done(lib_tag_host(lib, name), e, out);
 }
 static id<MTLLibrary> host_lib(const char *name, NSError **e) { return host_lib_from(nil, name, e); }
 static int g_nvn_deswz_gpu;
@@ -12475,6 +12478,12 @@ static NSString *lib_digest(const void *p, size_t n) {
     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     return @(hex);
 }
+static id<MTLLibrary> lib_tag_host(id<MTLLibrary> lib, const char *name) {
+    if (!lib || !name || objc_getAssociatedObject(lib, &g_lib_tag)) return lib;
+    size_t n = 0; const void *p = host_msl_bytes(name, &n);
+    return lib_tag(lib, p && n ? [NSString stringWithFormat:@"host_msl:%s:%@", name, lib_digest(p, n)]
+                               : [NSString stringWithFormat:@"host_msl:%s", name]);
+}
 static id<MTLLibrary> lib_tag_bytes(id<MTLLibrary> lib, const void *p, size_t n) {
     if (!lib) return nil;
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(p, (CC_LONG)n, h);
@@ -16911,7 +16920,7 @@ static id<MTLFunction> bc_fs_fn(uint8_t mode) {
     if (!init) {
         init = 1;
         NSError *e = nil;
-        id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "bias_clamp", &e);
+        id<MTLLibrary> lib = host_lib("bias_clamp", &e);
         if (lib) {
             fns[1] = fn_load(lib, @"bc_fs_greater", &e);
             fns[2] = fn_load(lib, @"bc_fs_less", &e);
@@ -17450,7 +17459,11 @@ static int arch_retire(NSString *p) {
 // archive itself needs no path once it is open. So before a file an open archive was made from leaves its path (arch_compact_finish, arch_sweep), arch_path_gone marks it: from there
 // its pipelines come from the MTL4Archive directly, unless the driver has already opened the file (opened). path: held shared over the first such use, exclusively to mark it gone, so
 // the file is never removed between the check and the driver's open; a lookup never waits for it (arch_fast_begin: the direct way serves it meanwhile)
-@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state, opened, warming; int gone; pthread_rwlock_t path; pthread_mutex_t probe; } @end
+// Archives >= 4 GiB set no_fast: Apple's Metal 3 MTLBinaryArchive used by convertBinaryArchives under lookupArchives
+// opens > 4 GiB files without error but silently misses AIR_METALLIB records at file offset >= 4 GiB (macOS 27.3 / Metal 32023.928;
+// #4007), causing g_comp4 to fall back to a full MTLCompilerService XPC compile, whereas direct MTL4Archive reads 64-bit offsets cleanly.
+enum { ARCH_FAST_MAX_BYTES_SHIFT = 32 };
+@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state, opened, warming; int gone, no_fast; pthread_rwlock_t path; pthread_mutex_t probe; } @end
 @implementation ArchCompat
 - (instancetype)init { if ((self = [super init])) { pthread_rwlock_init(&path, NULL); pthread_mutex_init(&probe, NULL); } return self; }
 - (void)dealloc { pthread_mutex_destroy(&probe); pthread_rwlock_destroy(&path); }
@@ -17458,6 +17471,7 @@ static int arch_retire(NSString *p) {
 static char g_arch_compat_tag;
 enum { ARCH_FAST_NO, ARCH_FAST_OPENED, ARCH_FAST_LOCKED };   // arch_fast_begin: lookupArchives may not be used, may be, may be with c->path held until arch_fast_end
 static int arch_fast_begin(ArchCompat *c) {
+    if (c->no_fast) return ARCH_FAST_NO;
     if (atomic_load_explicit(&c->opened, memory_order_acquire)) return ARCH_FAST_OPENED;
     if (pthread_rwlock_tryrdlock(&c->path)) return ARCH_FAST_NO;
     if (!c->gone) return ARCH_FAST_LOCKED;
@@ -17512,7 +17526,8 @@ static void arch_compat_attach(id<MTL4Archive> a, NSString *name, uint64_t size,
         else ok = [g_arch_compat_set containsObject:k];
     }
     os_unfair_lock_unlock(&g_arch_compat_lock);
-    ArchCompat *c = [ArchCompat new]; c->key = k; atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
+    ArchCompat *c = [ArchCompat new]; c->key = k; c->no_fast = size >= (1ULL << ARCH_FAST_MAX_BYTES_SHIFT);
+    atomic_store_explicit(&c->state, ok ? 1 : 0, memory_order_release);
     objc_setAssociatedObject(a, &g_arch_compat_tag, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void arch_compat_mark_ok(ArchCompat *c) {
@@ -17669,7 +17684,7 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
         if (st < 0) return nil;
         int fast = ARCH_FAST_NO, unopened = 0;
-        if (st == 1 && g_comp4) {
+        if (st == 1 && g_comp4 && !c->no_fast) {
             // An archive's first lookupArchives call runs AGX::Metal4To3ConversionUtility::convertBinaryArchives
             // (~0.3-0.6 ms/MB; 3.4-3.7 s on Ocarina's 4.4 GB bundled archive even on internal SSD; #4007).
             // Never stall any runtime lookup thread (submit thread or background pso_bg_look / hybrid worker holding
@@ -18798,7 +18813,7 @@ static void arch_warm_queues_init(void) {
 }
 static void arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
     id<MTL4Compiler> comp = g_arch_warm_comp ?: g_comp4;
-    if (!a || !c || !comp || atomic_load(&g_warm_stop)) return;
+    if (!a || !c || !comp || c->no_fast || atomic_load(&g_warm_stop)) return;
     if (atomic_load_explicit(&c->opened, memory_order_acquire)) return;
     if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) return;
     int how = arch_fast_begin(c);
@@ -18813,7 +18828,7 @@ static void arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
     arch_fast_end(c, how, ps != nil);
 }
 static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi) {
-    if (!a || !c || g_pre_tool || atomic_load(&g_warm_stop)) return;
+    if (!a || !c || c->no_fast || g_pre_tool || atomic_load(&g_warm_stop)) return;
     if (!(g_arch_warm_comp ?: g_comp4)) return;
     if (atomic_load_explicit(&c->opened, memory_order_acquire)) return;
     if (atomic_load_explicit(&c->state, memory_order_acquire) != 1) return;
@@ -20891,8 +20906,12 @@ static int warm_keys_env_hash(uint8_t out[32]) {
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
     const char tag[] = "DMWARMK3:" DMSH_CHAIN;
     CC_SHA256_Update(&ctx, tag, (CC_LONG)sizeof tag);
-    uint64_t flags[5] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0)};
+    uint64_t flags[6] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0), (uint64_t)bc_sw_mode()};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
+    size_t bclen = 0; const void *bcb = host_msl_bytes("bias_clamp", &bclen);
+    uint64_t bcl = (uint64_t)bclen;
+    CC_SHA256_Update(&ctx, &bcl, sizeof bcl);
+    if (bcb && bclen) CC_SHA256_Update(&ctx, bcb, (CC_LONG)bclen);
     NSString *gpu = g_dev.architecture.name ?: @"";
     NSString *osb = arch_os_build() ?: @"";
     const char *gu = gpu.UTF8String, *ou = osb.UTF8String;

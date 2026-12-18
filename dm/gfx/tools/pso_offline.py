@@ -87,14 +87,18 @@ MAX_FAILED = 8   # minimum per-group failure cap before a run counts as failed (
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
 JOBS = max(1, (os.cpu_count() or 2) // 2)
 # The most one archive file holds (parts_of). A metal-tt / metal-pack archive is a 64-bit Mach-O whose __AIR_DATA comes first, then __TEXT (__reflection, __vertex, __fragment / __compute,
-# __descriptor, and __metallib last). AIR_OBJECT records (36 bytes each) store 32-bit file offsets to __reflection and the shader code sections, and Mach-O section_64.offset is uint32_t
-# (max 4 GiB): once everything before __metallib crosses 4 GiB, those offsets wrap modulo 4 GiB and Metal fails lookups ("Internal error during archive lookup"). Metroid Prime 4 Beyond's
-# 131 groups (129,972 bases, 20.5 GB of pieces, 16.7 GB file) found 0 of 216 probed bases; 100 groups (13.1 GB) found only group 1's (162 of first 200 pairs); 66 groups (66,000 bases,
-# 8.8 GB file) and 33 found every base probed (M1 Pro, macOS 27.2.1, AIR-PACK 32023.922). Each part stays well below all three ceilings: 3 GiB of pre-__metallib bytes (over 1 GiB below
-# the 4 GiB 32-bit limit regardless of shader/library ratio), 7 GiB of total batch pieces (under the 8.8 GB verified ceiling even with zero deduplication), and 64,000 pipelines. An archive
-# within those limits stays a single <arch>.mtl4a file.
+# __descriptor, and __metallib last). Two 4 GiB limits apply:
+# 1. AIR_OBJECT records (36 bytes each) store 32-bit file offsets to __reflection and the shader code sections, and Mach-O section_64.offset is uint32_t (max 4 GiB): once everything
+#    before __metallib crosses 4 GiB, those offsets wrap modulo 4 GiB and Metal fails lookups ("Internal error during archive lookup").
+# 2. Apple's Metal 3 MTLBinaryArchive used by MTL4CompilerTaskOptions.lookupArchives (AGX::Metal4To3ConversionUtility::convertBinaryArchives) opens files >= 4 GiB without error,
+#    but silently misses any AIR_METALLIB record at file offset >= 4 GiB (macOS 27.3, Metal 32023.928, #4007), causing g_comp4 to fall back to a full MTLCompilerService XPC compile
+#    (reproduced locally on M4 Pro: 0.30 ms hit at 3.94 GiB vs 44.5 ms XPC miss at 4.06 GiB; direct MTL4Archive hits at 6.7 ms). Compute batches pack after render batches, so any
+#    single-part archive >= 4 GiB (e.g. Ocarina of Time's 4.27 GiB file) places its compute AIR_METALLIB entries past 4 GiB.
+# Each part stays well below all ceilings: 3 GiB of pre-__metallib bytes, 3.5 GiB of total batch pieces (leaving 512 MiB headroom below the hard 4 GiB limit checked by macho_offsets_ok),
+# and 64,000 pipelines. An archive within those limits stays a single <arch>.mtl4a file.
 PART_OBJECT_BYTES = 3 << 30
-PART_BYTES = 7 << 30
+PART_BYTES = 7 << 29
+ARCHIVE_MAX_BYTES = 1 << 32
 PART_PIPELINES = 64000
 COLOUR = ('pixel_format', 'write_mask', 'blending_state', 'alpha_blend_operation', 'rgb_blend_operation', 'destination_alpha_blend_factor', 'destination_rgb_blend_factor',
           'source_alpha_blend_factor', 'source_rgb_blend_factor')
@@ -1069,9 +1073,11 @@ def pre_metallib_bytes(path):
 
 
 def macho_offsets_ok(path):
-    """Whether every __TEXT section's 32-bit section_64.offset matches its 64-bit file offset (detects a 4 GiB uint32_t wrap in metal-pack output); True for non-Mach-O inputs."""
+    """Whether total file size is under 4 GiB (ARCHIVE_MAX_BYTES, required for MTLBinaryArchive / lookupArchives AIR_METALLIB offsets) and every __TEXT section's 32-bit section_64.offset
+    matches its 64-bit file offset (detects a 4 GiB uint32_t wrap in metal-pack output); size is checked even on non-Mach-O inputs."""
     try:
         size = path.stat().st_size
+        if size >= ARCHIVE_MAX_BYTES: return False
         with path.open('rb') as f:
             hdr = f.read(32)
             if len(hdr) < 32: return True
@@ -1195,7 +1201,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
     for p in outs: p.unlink(missing_ok=True)
     need, free = max(2 << 30, sum(p.stat().st_size for p in pieces)), vol_space.free_bytes(work)
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free before merging; need at least {need / 2**30:.1f} GB')
-    print(f'pso_offline: {arch}: merging {total} batches' + (f' into {len(chunks)} files, at most {PART_OBJECT_BYTES >> 30} GiB code/data, {PART_BYTES >> 30} GiB total, and {part_pipelines or PART_PIPELINES} pipelines each'
+    print(f'pso_offline: {arch}: merging {total} batches' + (f' into {len(chunks)} files, at most {PART_OBJECT_BYTES / 2**30:g} GiB code/data, {PART_BYTES / 2**30:g} GiB total, and {part_pipelines or PART_PIPELINES} pipelines each'
                                                          if len(chunks) > 1 else ''), flush=True)
     log_path = work / f'metal-pack.{arch}.log'; log_path.unlink(missing_ok=True)
     try:
@@ -1220,7 +1226,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
                     sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
                 if not macho_offsets_ok(out_path):
                     sz = out_path.stat().st_size
-                    sys.exit(f'[RED] pso_offline: metal-pack output for {arch} overflowed a 32-bit Mach-O section offset ({sz / 2**30:.2f} GiB)')
+                    sys.exit(f'[RED] pso_offline: metal-pack output for {arch} exceeded 32-bit archive offset limits ({sz / 2**30:.2f} GiB)')
                 if staged is not None: shutil.rmtree(staged, ignore_errors=True)
                 if mdir is not None: shutil.copyfile(out_path, dst)
             finally:
@@ -1852,7 +1858,7 @@ def main(argv=None):
     ap.add_argument('--os-min', help='minimum OS of the archives (default: iOS, the SDK\'s major version; macOS, this Mac\'s)')
     ap.add_argument('--script-only', action='store_true', help='write the script and the stamp, run no metal-tt')
     ap.add_argument('--batch-size', type=int, default=BATCH, help=f'compile sequential groups of at most N bases and merge with metal-pack, when there are more (default {BATCH}; 0: one compiler invocation)')
-    ap.add_argument('--part-pipelines', type=int, default=0, help=f'at most N pipelines in one archive file, the groups past it in more files (default {PART_PIPELINES}; and {PART_OBJECT_BYTES >> 30} GiB code/data, {PART_BYTES >> 30} GiB total)')
+    ap.add_argument('--part-pipelines', type=int, default=0, help=f'at most N pipelines in one archive file, the groups past it in more files (default {PART_PIPELINES}; and {PART_OBJECT_BYTES / 2**30:g} GiB code/data, {PART_BYTES / 2**30:g} GiB total)')
     ap.add_argument('--shader-map', action='append', help='shader_map.tsv: its compute shaders get pipelines (default: the profile\'s)')
     ap.add_argument('--manifest', action='append', help='pso_manifest.tsv: its C rows first (default: the profile\'s)')
     ap.add_argument('--no-compute', action='store_true', help='no compute pipelines, the bases alone')

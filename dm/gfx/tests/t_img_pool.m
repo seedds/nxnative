@@ -590,6 +590,29 @@ int main(void) { @autoreleasepool {
         P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
         submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
         CHECK(buf_words[1] == before_word1 + 8u, "atomic image pool recovers cleanly after allocation failure and updates both registered IDs");
+
+        // 6d. Ghost-evicted retired texture (r->evicted == 1) must be skipped by img_pool_elem instead of re-uploaded.
+        NVNtexture ev_tex = {0};
+        {
+            NVNtextureBuilder tb = {0};
+            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
+            P(nvnTextureBuilderSetFlags)(&tb, NVN_TEXTURE_FLAGS_IMAGE);
+            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
+            P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
+            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+            P(nvnTextureBuilderSetStorage)(&tb, &pool, TEX2D_B_OFF + 0x2000);
+            require(P(nvnTextureInitialize)(&ev_tex, &tb), "evicted image-pool test texture initializes");
+            P(nvnTexturePoolRegisterImage)(&textures, 345, &ev_tex, NULL);
+            P(nvnTextureFinalize)(&ev_tex);
+        }
+        os_unfair_lock_lock(&g_rmu);
+        treg_drop_views(&g_treg[345]);
+        g_treg[345].evicted = 1;
+        uint64_t ev_rid = 0; int ev_flags = 0, ev_dead = 0;
+        int ev_found = img_pool_elem(345, &float_pool, &ev_rid, NULL, &ev_flags, &ev_dead);
+        CHECK(!ev_found && !g_treg[345].view, "img_pool_elem skips ghost-evicted retired texture instead of re-uploading it");
+        os_unfair_lock_unlock(&g_rmu);
+        P(nvnTexturePoolRegisterTexture)(&textures, 345, NULL, NULL);
     }
 
     P(nvnQueueFinish)(&queue);

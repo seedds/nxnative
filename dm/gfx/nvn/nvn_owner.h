@@ -84,6 +84,9 @@ void prog_serial_del(uint64_t k);         // a live program serial's entry goes:
 id own_ext_take(uint64_t k);         // an external texture's live entry (2^62 and up) goes and its object comes back to the caller, unretired (nil: none)
 void tex_put(uint64_t k, id o);      // a texture serial's object: live table for a live texture object or an external texture, else the ghost table (its use stamped)
 void own_ghost_trim(void);           // a submission's commit: idle ghost entries past NGHOST go, GHOST_TRIM at most
+int own_ghost_any(void);             // lock-free hint: whether g_ghost currently holds any entries
+int own_ghost_over_cap(void);        // lock-free hint: whether g_ghost currently exceeds NGHOST
+void own_ghost_touch_batch(const uint64_t *serials, size_t n);   // refresh ghost LRU use for any of serials[0..n) present in g_ghost (takes g_smu once)
 
 // The sharing table. A key's padding is zero (it is hashed): build one with memset or a zeroed initializer, and change a copy's fields
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } alias_key;
@@ -97,6 +100,7 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // regis
                                                                         // → what serial resolves to now: o, or the texture another thread registered under k first (o is then the caller's to retire)
 id own_alias_take_retired(const alias_key *k);                          // k's shared texture, marked looked up without a g_ghost entry (retired buffer textures live in g_alias alone)
 id own_alias_publish_retired(const alias_key *k, id o);                 // same as own_alias_publish without a g_ghost entry (retired buffer textures live in g_alias alone)
+uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi);   // evict idle unheld shared textures in pool overlapping [lo, hi) (e.g. overwritten by an NvPkg CPU upload)
 void own_treg_hold(const void *obj, int delta);                         // refcount of active g_treg buffer-texture roots (leaf lock, safe under g_rmu)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
 int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture
@@ -113,6 +117,7 @@ void own_drop_object(id obj);   // drops every live/ghost serial entry naming ob
 typedef struct {
     uint32_t use, wr;   // its last use (a read or a write) and its last write by the GPU
     const void *shared_storage;   // identity of a leased allocation shared by several texture descriptions, or NULL
+    uint8_t unheld_only;          // 1: evict only when unheld by live/ghost serials or treg roots (non-COMPRESSIBLE / sparse_gpu_make); 0: may evict held (COMPRESSIBLE)
 } own_use;
 typedef int (*own_use_fn)(id o, own_use *u);    // o's stamps: 1; 0 for a texture the release does not cover (it is never released, and its writes count for nothing)
 typedef struct { uint32_t n, serials, pinned; uint64_t bytes; } own_dead_stats;   // released, serial entries (live and ghost) they took with them, candidates a pin kept
@@ -131,10 +136,13 @@ void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_k
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o));
 typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at
 own_alias_stats own_alias_stats_locked(void);
-// The entries only the sharing table keeps: no live or finalized serial, view or pin holds their texture (entry_holds, tex_object_pinned). Bytes count each texture once
-// (allocatedSize, several keys can name one); writable_bytes is the part made to be drawn into or written by shaders, whose content the pool may not have; oldest_idle is the
-// longest any of them has gone without a lookup, in submissions (issue #2629: how much of a long session's memory growth they are). A walk: the memory report
-typedef struct { uint32_t entries; uint64_t bytes, writable_bytes, oldest_idle; } own_alias_unheld;
+// The entries only the sharing table keeps: no live or finalized serial, view or pin holds their texture (entry_holds, tex_object_pinned). Bytes count each backing once
+// (buffer-backed views take 0 extra bytes, heap-placed textures count each unique MTLHeap once, standalone/sparse textures count allocatedSize once); writable_bytes is the part
+// made to be drawn into or written by shaders, whose content the pool may not have; oldest_idle is the longest any of them has gone without a lookup, in submissions (issue #2629).
+typedef struct {
+    uint32_t entries, heaps, heap_entries, sparse_entries, plain_entries, buf_entries;
+    uint64_t bytes, writable_bytes, heap_bytes, sparse_bytes, plain_bytes, oldest_idle;
+} own_alias_unheld;
 own_alias_unheld own_alias_unheld_locked(void);
 
 // Retirement eligibility (see above). Caller holds g_smu
@@ -158,13 +166,14 @@ void own_prog_pin(uint64_t serial);
 
 // The change generations. g_ser_gen counts texture-serial changes (and generic serial_put/del); g_prog_ser_gen counts program-serial changes (prog_serial_put/del and generic serial_put/del).
 // Both are read directly (atomic loads on the hot paths); only the owner's functions change them
-enum { SER_LOG = 4096 };   // notes kept by generation: a cache further behind rebuilds whole
+enum { SER_LOG = 4096, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
 extern _Atomic uint64_t g_prog_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1
 void own_epoch(void);                                            // a change no one serial names (an upload lost); +1
 int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial noted at generation gen (0 for a change that touches no one serial's texture, a takeover): 1; 0 when that
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole
+int own_note_info_at(uint64_t gen, uint64_t *serial, uint8_t *flags);   // own_note_at plus note flags (OWN_NOTE_GHOST_EVICT when ghost_trim evicted an idle ghost entry)
 
 // The tables' sizes, and every object they hold (live entries first, then ghost ones). Caller holds g_smu
 typedef struct { uint32_t live, live_cap, ghost, retire_wait; uint64_t ghost_puts; } own_stats;

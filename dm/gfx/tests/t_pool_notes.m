@@ -447,6 +447,16 @@ int main(void) { @autoreleasepool {
               entry(sb3, 1) == entry(sb2, 1) && entry(sb3, 2) == entry(sb2, 2),
               "large (>16 MB) sampled_pkg texture still updates via g_sampled_pkg_large");
 
+        // Registering an unrelated new memory pool must not trigger spurious notes on existing sampled_pkg textures
+        uint8_t *nm = pages(); pool_t npool = {0};
+        pool_builder_t npb = {.mem = nm, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        uint64_t sg_add = atomic_load(&g_ser_gen);
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&npool, (const NVNmemoryPoolBuilder *)&npb), "new unrelated pool initialized");
+        id<MTLBuffer> sb_add = table();
+        CHECK(atomic_load(&g_ser_gen) == sg_add && sb_add == sb3, "registering an unrelated pool does not trigger spurious sampled_pkg notes");
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&npool);
+        munmap(nm, LEN);
+
         // Unregistering cleans up cell and large-list tracking completely
         mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(3, NULL, NULL);
         CHECK(g_sampled_pkg_n == 0 && g_sampled_pkg_large_n == 0 && g_sampled_pkg_cells.n == 0,
@@ -455,6 +465,67 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&pt1); h_nvnTextureFinalize(&pt2); h_nvnTextureFinalize(&pt_big);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ppool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&upool);
         munmap(pm, big_len); munmap(um, LEN);
+    }
+
+    // Bug 1: ghost-table eviction of retired bindless packaged textures must mark r->evicted + clear pool_seen so pool_walk
+    // defers idle evicted textures instead of re-uploading them in a loop, while active bindless reads keep ghost LRU fresh.
+    {
+        enum { N = NGHOST + 4, ID_BASE = 200 };
+        size_t glen = (size_t)N * 4096;
+        uint8_t *gm = mmap(NULL, glen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(gm != MAP_FAILED, "ghost eviction pool mapped");
+        memset(gm, 0x33, glen);
+        pool_t gpool = {0};
+        pool_builder_t gpb = {.mem = gm, .size = glen, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&gpool, (const NVNmemoryPoolBuilder *)&gpb), "ghost pool initialized");
+        NVNtextureBuilder gtb = {0}; h_nvnTextureBuilderSetDefaults(&gtb);
+        h_nvnTextureBuilderSetFormat(&gtb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&gtb, 4); h_nvnTextureBuilderSetHeight(&gtb, 4);
+        NVNtexture *gts = calloc(N, sizeof *gts);
+        uint64_t *gsers = calloc(N, sizeof *gsers);
+        CHECK(gts && gsers, "ghost test texture arrays allocated");
+        uint8_t px[64]; memset(px, 0x77, sizeof px);
+        NVNcopyRegion r4 = {0, 0, 0, 4, 4, 1};
+        for (int i = 0; i < N; i++) {
+            h_nvnTextureBuilderSetStorage(&gtb, (NVNmemoryPool *)&gpool, (ptrdiff_t)i * 4096);
+            h_nvnTextureInitialize(&gts[i], &gtb);
+            h_nvnTextureWriteTexels(&gts[i], NULL, &r4, px);
+            gsers[i] = ((const tex_t *)&gts[i])->serial;
+            mtl_reg_tex(ID_BASE + i, (const tex_t *)&gts[i], NULL);
+            h_nvnTextureFinalize(&gts[i]);
+        }
+        (void)pool_seen_gpu();
+        // Resolve all N retired textures into g_ghost (also mark ID_BASE and ID_BASE+1 as previously seen in g_seen_buf)
+        ((uint32_t *)g_seen_buf.contents)[ID_BASE / 32] |= 1u << (ID_BASE % 32);
+        ((uint32_t *)g_seen_buf.contents)[(ID_BASE + 1) / 32] |= 1u << ((ID_BASE + 1) % 32);
+        table();
+        // Clear folded marks as tu_pass does; then advance GHOST_IDLE frames while keeping ONLY ID_BASE active in g_seen_buf
+        os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+        atomic_fetch_add(&g_cur_frame, GHOST_IDLE);
+        ((uint32_t *)g_seen_buf.contents)[ID_BASE / 32] |= 1u << (ID_BASE % 32);
+        // One submission runs pool_seen_scan (touching ID_BASE in g_ghost) and mtl_sub_commit -> own_ghost_trim (evicting idle ID_BASE+1..ID_BASE+4)
+        table();
+        CHECK(own_peek_ref(gsers[0]) != NULL && !g_treg[ID_BASE].evicted,
+              "actively sampled retired bindless texture refreshes ghost LRU and survives own_ghost_trim");
+        int evicted_idle = -1;
+        for (int i = 1; i < N; i++) if (g_treg[ID_BASE + i].evicted) { evicted_idle = i; break; }
+        CHECK(evicted_idle >= 0 && own_peek_ref(gsers[evicted_idle]) == NULL && !pool_seen(ID_BASE + evicted_idle),
+              "ghost-trimmed idle retired texture is marked evicted and cleared from pool_seen");
+        // Next pool walks must NOT re-upload the ghost-evicted texture
+        uint64_t ups0 = g_pkg_uploads;
+        table();
+        table();
+        CHECK(g_pkg_uploads == ups0 && own_peek_ref(gsers[evicted_idle]) == NULL && g_treg[ID_BASE + evicted_idle].evicted,
+              "subsequent pool walks defer ghost-evicted retired textures instead of re-uploading them in a loop");
+        // When a shader reads the evicted retired ID again, pool_seen_scan re-uploads it once and clears evicted
+        int eid = ID_BASE + evicted_idle;
+        ((uint32_t *)g_seen_buf.contents)[eid / 32] |= 1u << (eid % 32);
+        table();
+        CHECK(g_pkg_uploads == ups0 + 1 && own_peek_ref(gsers[evicted_idle]) != NULL && !g_treg[eid].evicted,
+              "a real shader read re-uploads the ghost-evicted retired texture once and clears evicted");
+        for (int i = 0; i < N; i++) mtl_reg_tex(ID_BASE + i, NULL, NULL);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gpool);
+        free(gts); free(gsers); munmap(gm, glen);
     }
 
     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);

@@ -703,6 +703,90 @@ int main(void) { @autoreleasepool {
         step("prog_serial_put and prog_serial_del");
     }
 
+    {   // Ghost eviction note flag (OWN_NOTE_GHOST_EVICT), lock-free ghost size hints, and own_ghost_touch_batch
+        enum { BASE = 987000 };
+        idle(); trim_all();
+        uint64_t s0 = BASE, s1 = BASE + 1;
+        for (int i = 0; i <= NGHOST; i++) tex_put(BASE + (uint64_t)i, [NSObject new]);
+        CHECK(own_ghost_any() && own_ghost_over_cap(), "ghost hints report entries past NGHOST");
+        idle();
+        uint64_t touch_list[1] = {s0};
+        own_ghost_touch_batch(touch_list, 1);
+        uint64_t g_before = atomic_load(&g_ser_gen);
+        own_ghost_trim();
+        uint64_t g_after = atomic_load(&g_ser_gen);
+        CHECK(ghost(s0) && !ghost(s1), "own_ghost_touch_batch refreshes LRU so s0 stays while idle s1 is evicted");
+        int saw_evict_s1 = 0;
+        for (uint64_t g = g_before + 1; g <= g_after; g++) {
+            uint64_t ser = 0; uint8_t fl = 0;
+            if (own_note_info_at(g, &ser, &fl) && ser == s1 && (fl & OWN_NOTE_GHOST_EVICT)) saw_evict_s1 = 1;
+        }
+        CHECK(saw_evict_s1, "ghost_trim emits OWN_NOTE_GHOST_EVICT for evicted serials");
+        step("ghost touch batch and evict note");
+    }
+
+    {   // alias_take_over evicts > 16 overlapping idle entries, own_alias_take_over_range evicts idle unheld entries while sparing recent/held ones,
+        // and own_alias_unheld_locked deduplicates shared MTLHeaps and counts buffer-backed textures as 0 bytes
+        enum { P = 0xb000 };
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        CHECK(dev != nil, "Metal device available for heap/buffer unheld accounting");
+        if (dev) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = sa.size; hd.storageMode = MTLStorageModePrivate; hd.type = MTLHeapTypePlacement;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+            id<MTLTexture> ht1 = [heap newTextureWithDescriptor:td offset:0];
+            id<MTLTexture> ht2 = [heap newTextureWithDescriptor:td offset:0];
+            id<MTLBuffer> buf = [dev newBufferWithLength:256u << 10 options:MTLResourceStorageModeShared];
+            MTLTextureDescriptor *bd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+            id<MTLTexture> bt = [buf newTextureWithDescriptor:bd offset:0 bytesPerRow:256];
+            CHECK(heap && ht1 && ht2 && bt && bt.buffer == buf, "heap-placed siblings and buffer-backed texture created");
+            if (heap && ht1 && ht2 && bt) {
+                alias_key k1 = akey(P, 0, NVN_FORMAT_RGBA8), k2 = akey(P, 0, NVN_FORMAT_R32F), kb = akey(P, 0x100000, NVN_FORMAT_RGBA8);
+                kb.d.target = NVN_TEXTURE_TARGET_BUFFER; kb.d.width = 64; kb.d.height = 1;
+                pthread_mutex_lock(&g_smu);
+                own_alias_put_locked(&k1, ht1, g_sub);
+                own_alias_put_locked(&k2, ht2, g_sub);
+                own_alias_put_locked(&kb, bt, g_sub);
+                own_alias_unheld au = own_alias_unheld_locked();
+                uint64_t hbytes = heap.allocatedSize ? heap.allocatedSize : heap.size;
+                own_pool_finalize_locked((const void *)(uintptr_t)P, NULL);
+                pthread_mutex_unlock(&g_smu);
+                CHECK(au.heaps >= 1 && au.heap_entries >= 2 && au.buf_entries >= 1, "unheld accounting classifies heap siblings and buffer-backed textures");
+                CHECK(au.heap_bytes == hbytes && au.bytes == au.heap_bytes + au.sparse_bytes + au.plain_bytes,
+                      "unheld accounting counts a shared MTLHeap once and excludes buffer-backed allocatedSize");
+            }
+        }
+        // > 16 overlapping idle entries in one takeover + range takeover
+        enum { NOVER = 24 };
+        for (int i = 0; i < NOVER; i++) {
+            alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
+            pthread_mutex_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], g_sub); pthread_mutex_unlock(&g_smu);
+        }
+        g_frame += ALIAS_IDLE;
+        alias_key big = akey(P + 0x100, 0, NVN_FORMAT_R32F); big.d.width = 64; big.d.height = 64;
+        id big_obj = [NSObject new];
+        tex_t sbig = texture(98801); tex_live(&sbig);
+        own_alias_publish(sbig.serial, &big, big_obj);
+        int left = 0;
+        for (int i = 0; i < NOVER; i++) {
+            alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
+            if (has(&k)) left++;
+        }
+        CHECK(left == 0, "alias_take_over evicts more than 16 overlapping idle entries in one pass");
+        tex_end(&sbig);
+        // own_alias_take_over_range spares recent, then evicts once idle
+        CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 0 && has(&big),
+              "own_alias_take_over_range spares recently used shared textures");
+        g_frame += ALIAS_IDLE;
+        CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 1 && !has(&big),
+              "own_alias_take_over_range evicts idle unheld shared textures in the overwritten range");
+        step("alias takeover > 16 and range takeover");
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

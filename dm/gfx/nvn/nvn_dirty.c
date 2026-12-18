@@ -203,6 +203,31 @@ static void dlog_record(uintptr_t page) {
 }
 uint64_t nvn_dirty_log_now(void) { return atomic_load_explicit(&g_dlog_head, memory_order_acquire); }
 uint64_t nvn_dirty_adds(void) { return atomic_load_explicit(&g_adds_total, memory_order_acquire); }
+enum { ADDLOG_N = 64, ADDLOG_MASK = ADDLOG_N - 1 };
+static uintptr_t g_add_log[ADDLOG_N][2];   // under g_slot_mu: [base, end) of each nvn_dirty_add_range
+static _Atomic uint64_t g_add_log_head;
+int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_ranges) {
+    uint64_t cur = *cursor;
+    uint64_t head = atomic_load_explicit(&g_add_log_head, memory_order_acquire);
+    if (head == cur) return 0;
+    pthread_mutex_lock(&g_slot_mu);
+    head = atomic_load_explicit(&g_add_log_head, memory_order_acquire);
+    if (head == cur) { pthread_mutex_unlock(&g_slot_mu); return 0; }
+    if (head - cur > ADDLOG_N || head - cur > max_ranges) {
+        *cursor = head;
+        pthread_mutex_unlock(&g_slot_mu);
+        return -1;
+    }
+    size_t n = 0;
+    for (uint64_t s = cur; s < head; s++) {
+        ranges[n][0] = g_add_log[s & ADDLOG_MASK][0];
+        ranges[n][1] = g_add_log[s & ADDLOG_MASK][1];
+        n++;
+    }
+    *cursor = head;
+    pthread_mutex_unlock(&g_slot_mu);
+    return (int)n;
+}
 int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     uint64_t cur = *cursor;
     uint64_t head = atomic_load_explicit(&g_dlog_head, memory_order_acquire);
@@ -403,6 +428,10 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
+    uint64_t as = atomic_load_explicit(&g_add_log_head, memory_order_relaxed);
+    g_add_log[as & ADDLOG_MASK][0] = base;
+    g_add_log[as & ADDLOG_MASK][1] = end;
+    atomic_store_explicit(&g_add_log_head, as + 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
 }
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
@@ -563,7 +592,12 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
         if (took && !open) { run = i; open = 1; }
-        if (!took && open) { mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
+        if (!took && open) {
+            mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ);
+            if (watch) mark_watch_locked(r, run, i - 1, watch);
+            for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
+            open = 0;
+        }
         if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
     }
     atomic_fetch_add(&g_prot_done, 1);
@@ -580,9 +614,10 @@ static void prot_add(range_t *r, uintptr_t p) {
     }
     g_prot[g_nprot++] = (prot_pg){r, p};
 }
-static void prot_flush(uintptr_t run_lo, uintptr_t run_len) {
+static void prot_flush(uintptr_t run_lo, uintptr_t run_len, uint8_t watch) {
     if (!g_nprot) return;
     if (run_len) mp(run_lo, run_len, PROT_READ);
+    if (watch) for (size_t i = 0; i < g_nprot; i++) mark_watch_locked(g_prot[i].r, g_prot[i].p, g_prot[i].p, watch);
     for (size_t i = 0; i < g_nprot; i++) atomic_store(&g_prot[i].r->state[g_prot[i].p], PG_PROT);
     g_nprot = 0;
 }
@@ -676,20 +711,21 @@ static void protect_span(const void *addr, size_t len, uint8_t watch) {
             if (!run_len) { run_lo = pg; run_len = g_pg; }
             else run_len += g_pg;
         } else if (run_len) {
-            prot_flush(run_lo, run_len);
+            prot_flush(run_lo, run_len, watch);
             run_len = 0;
         }
         if (pg == last_pg) break;
     }
-    if (run_len) prot_flush(run_lo, run_len);
+    if (run_len) prot_flush(run_lo, run_len, watch);
     atomic_fetch_add(&g_prot_done, 1);
     pthread_mutex_unlock(&g_slot_mu);
 }
 void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0); }
-// As nvn_dirty_protect, for the pages behind a placement sparse tile: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
+// As nvn_dirty_protect, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
+void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
 // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
 void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }
 uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }

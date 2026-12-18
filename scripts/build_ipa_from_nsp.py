@@ -23,7 +23,7 @@
 #   An existing build folder (holding extract/v*/ExeFS and RomFS.img, with no package, NUP or dump beside them) is an input too: it needs no prod.keys, is also the work folder (--work-dir must be omitted or match it), keeps extract/ untouched in place, and reuses existing aoc/*.img files. The repository's profile is still preferred when one exists; a build-local provisional profile is reused only when the repository has none.
 #   The newest version in the folder is packed. A version the profile registers (when its shader tables cover it and every version in shader_versions is in the folder) is built from the profile as it is; any other
 #   version (the base game alone, another update, a registered update with its own shaders) from a profile derived from it in <build folder>/profile: the same settings, and the version's own shaders (derive_profile).
-# Every intermediate file is under the build folder, <id>_build/ in the NSP folder unless --work-dir / WORK_DIR names another: nsp/ (NSZ / XCZ files converted to NSP / XCI with nsz -D, kept for the next build; pip install nsz, or an nsz 5.0 or later executable on PATH), extract/ (the extracted game files, kept for the next build unless KEEP_EXTRACTED / --no-keep-extracted), aoc/ (one RomFS image per DLC index), tools/ (the Mac host for a run-time shader capture), patched_*/, shader/ (shader package and caches, kept so the next build is fast), logs/ (each step's full output), tmp/, ipa/. The finished IPA also goes beside the build folder by default (the NSP folder, without --work-dir).
+# Every intermediate file is under the build folder, <id>_build/ in the NSP folder unless --work-dir / WORK_DIR names another: extract/ (the extracted game files, kept for the next build unless KEEP_EXTRACTED / --no-keep-extracted), aoc/ (one RomFS image per DLC index), tools/ (the Mac host for a run-time shader capture), patched_*/, shader/ (shader package and caches, kept so the next build is fast), logs/ (each step's full output), tmp/, ipa/. NSZ / XCZ inputs are decompressed on demand with nsz -D into a temporary folder under the build folder (pip install nsz, or an nsz 5.0 or later executable on PATH) and deleted once extraction finishes; extract/, html/ and aoc/ key on the compressed source packages so warm rebuilds skip decompression. The finished IPA also goes beside the build folder by default (the NSP folder, without --work-dir).
 # The DLC, the rewrite, the shader split and the iOS (or Vulkan) shaders are reused when all their inputs are as at their last successful run (the game files, the tools, the profile, Xcode and the in-repo spirv-cross: fingerprint() keys beside their output);
 #   the iOS shaders' inputs are the shader package's content and the chain's own tools, so a split that runs again and writes the same package leaves them reused.
 #   The chain version header dm/gfx/nvn/dmsh_chain.h (one version for every game) is written again when a chain change was committed without it (chain_header: it follows from the source alone),
@@ -633,15 +633,31 @@ def list_nsp_programs(nx, keys, base, upd, app, log, env):
     return parse_program_list(log.read_text(errors='replace'), app)
 
 
-def discover_sibling_programs(fam, app, base, upd, nx, keys, log, env):
-    """Sibling programs (index > 0) of multi-program application app in fam: {index: {'tid', 'in_base', 'in_update'}}. Empty for single-program packages, dumps, existing builds, and Switch 2 Edition NUPs."""
+def discover_sibling_programs(fam, app, base, upd, nx, keys, log, env, *, repo=None, cache_dir=None, nsz=None):
+    """Sibling programs (index > 0) of multi-program application app in fam: {index: {'tid', 'in_base', 'in_update'}}. Empty for single-program packages, dumps, existing builds, and Switch 2 Edition NUPs.
+    When repo and cache_dir are given, the result is kept in cache_dir/programs.key while nx_extract and the source packages are unchanged, so warm rebuilds of provisional NSZ builds never decompress."""
     if fam.get('dump') or fam.get('extracted'): return {}
     if fam.get('nup'):
         n = fam['nup']
         if not getattr(n, 'multi_program', False): return {}
         return {idx: {'tid': pid, 'in_base': sbase is not None, 'in_update': bool(svers)}
                 for idx, (pid, sbase, svers) in sorted(n.siblings.items()) if idx > 0}
-    return list_nsp_programs(nx, keys, base, upd, app, log, env)
+    memo, key = None, None
+    if repo is not None and cache_dir is not None:
+        memo = Path(cache_dir) / 'programs.key'
+        try: key = extraction_key(repo, 'programs', (base, upd), f'{app:016x}')
+        except OSError: key = None
+        if key is not None:
+            try:
+                k, _, text = memo.read_text().partition('\n')
+                if k == key: return {int(i): v for i, v in json.loads(text).items()}
+            except (OSError, ValueError, TypeError, AttributeError): pass
+    b, u = nsz.ensure(base, upd, logs=Path(log).parent) if nsz is not None else (base, upd)
+    out = list_nsp_programs(nx, keys, b, u, app, log, env)
+    if memo is not None and key is not None:
+        with contextlib.suppress(OSError):
+            atomic_text(memo, key + '\n' + json.dumps(out) + '\n')
+    return out
 
 
 def scan_nsps(nsp_dir, contents_of, want=None):
@@ -649,7 +665,7 @@ def scan_nsps(nsp_dir, contents_of, want=None):
     versions are those of its content metas, contents_of(paths) -> {path: [(type, title ID, version)] or why it has none} (package_reader), never its file name: a [v<N>] tag that says otherwise is
     reported and ignored (GitHub issue #1629). A merged package (several content metas: base game + update + DLC in one NSP, a cartridge dump with its update) counts as each of
     them: nx_extract takes the base game's, the update's or a DLC's NCAs from it by content meta type and title ID (--app). An NSZ / XCZ is listed as it is (its meta NCAs are not
-    compressed) and converted afterwards (decompress_nsz). want: the game to pack when the folder holds several (--title-id / TITLE_ID: a cartridge dump with two games,
+    compressed) and converted on demand (NszDecompressor). want: the game to pack when the folder holds several (--title-id / TITLE_ID: a cartridge dump with two games,
     Super Mario Galaxy + Super Mario Galaxy 2)"""
     fams = {}
     def add(p, tid, version):
@@ -728,38 +744,107 @@ def nsz_source(p, tmp):
     return lower.resolve()
 
 
-def decompress_nsz(nsp_dir, app, fam, keys, env, work=None):
-    """NSZ / XCZ files of fam converted once with nsz -D into <build folder>/nsp/ (work, the --work-dir folder, else <title ID>_build in the NSP folder); returns fam with the converted files in their place. nsz writes into an empty temporary folder
-    and the file is moved into nsp/ only when nsz exits 0, so a partial one is never taken for a whole one; a conversion is reused while its source has the same name, size and
-    modification time. nsz -D prints an NCA hash mismatch but goes on and exits 0: nx_extract's hash check catches a damaged file (ALLOW_DAMAGED)"""
-    paths = [fam['base']] + [p for _, p in fam['updates']] + [p for _, _, p in fam['dlc']]
-    todo = list(dict.fromkeys(p for p in paths if p.suffix.lower() in COMPRESSED))   # a merged package is the base game, the update and DLC: converted once
-    if not todo: return fam
-    nsz, keys_opt = nsz_command(env), []
-    if nsz[0] != sys.executable: keys_opt = ['--keys', keys.resolve()]   # a standalone nsz looks for keys beside itself, not in cwd: it takes them by --keys (nsz_command)
-    out = (work or nsp_dir.absolute() / f'{app:016X}_build') / 'nsp'; logs, tmp = out.parent / 'logs', out / 'partial'
-    PROG.plan(1); PROG.stage('decompress NSZ', done=0, total=len(todo))
-    conv, made = {}, 0
-    for i, p in enumerate(todo):
-        dst = out / (p.stem + COMPRESSED[p.suffix.lower()]); keyfile = dst.with_name(dst.name + '.key')
-        st = p.stat(); key = fingerprint(p.name, st.st_size, st.st_mtime_ns)
-        if not (dst.is_file() and reused(keyfile, key) is not None):
-            PROG.set(done=i, step=p.name)
-            rmtree(tmp); tmp.mkdir(parents=True); keyfile.unlink(missing_ok=True)   # the stale output stays until the new one replaces it (swap_in)
-            log = logs / f'nsz_{p.stem}.log'
-            try:
-                # nsz 4.6.1 loads keys.txt beside argv[0] at import time; with argv[0] = 'nsz' that is cwd. That release has no --keys option.
-                try: (tmp / 'keys.txt').symlink_to(keys.resolve())
-                except OSError: shutil.copyfile(keys, tmp / 'keys.txt')   # Windows without Developer Mode or filesystems without symlinks: a copy in the scratch folder, removed with it
-                run([*nsz, *keys_opt, '-D', '-o', tmp, nsz_source(p, tmp)], log, env=env, cwd=tmp)
-                if not (tmp / dst.name).is_file(): raise BuildError(f'nsz made no {dst.name} (full output: {log})')
-                swap_in(tmp / dst.name, dst)
-            finally: rmtree(tmp)
-            keyfile.write_text(key + '\n'); made += 1
-        conv[p] = dst
-    PROG.end(f'{made} converted, {len(todo) - made} reused ({out})')
-    c = lambda p: conv.get(p, p)
-    return {'base': c(fam['base']), 'base_version': fam['base_version'], 'updates': [(v, c(p)) for v, p in fam['updates']], 'dlc': [(t, v, c(p)) for t, v, p in fam['dlc']]}
+def is_compressed_package(p):
+    return p is not None and Path(p).suffix.lower() in COMPRESSED
+
+
+class NszDecompressor:
+    """On-demand NSZ / XCZ decompressor for one build run.
+    Converts each compressed package at most once with nsz -D into a temporary folder under the build folder (<work>/nsp.partial/), reuses converted files across extraction stages
+    and sibling programs in the same run, and deletes the temporary folder on close() (after extraction, or on error/exit). Output caches (extract.key, html.key, aoc.key) are keyed
+    on the compressed source packages, so warm rebuilds never run nsz. nsz -D prints an NCA hash mismatch but goes on and exits 0: nx_extract's hash check catches a damaged file (ALLOW_DAMAGED)."""
+
+    def __init__(self, work, keys, env):
+        self.work = Path(work).absolute()
+        self.keys = Path(keys)
+        self.env = env
+        self.conv = {}
+        self._nsz = None
+        self._keys_opt = []
+        self._out = None
+        self._created_parent = False
+
+    def set_work(self, work):
+        """Point at the resolved build folder before any conversion has run (e.g. after alias lookup selects g.id)."""
+        if self._out is None:
+            self.work = Path(work).absolute()
+
+    def _convert(self, p, logs=None):
+        src = Path(p)
+        k = src.resolve()
+        if k in self.conv and self.conv[k].is_file():
+            return self.conv[k]
+        if self._nsz is None:
+            self._nsz = nsz_command(self.env)
+            self._keys_opt = ['--keys', self.keys.resolve()] if self._nsz[0] != sys.executable else []   # a standalone nsz looks for keys beside itself, not in cwd: it takes them by --keys (nsz_command)
+        if self._out is None:
+            self._created_parent = not self.work.exists()
+            self._out = self.work / 'nsp.partial'
+            rmtree(self._out)
+            self._out.mkdir(parents=True)
+        dst = self._out / (src.stem + COMPRESSED[src.suffix.lower()])
+        tmp = self._out / 'working'
+        log = (Path(logs) if logs is not None else self.work / 'logs') / f'nsz_{src.stem}.log'
+        rmtree(tmp); tmp.mkdir(parents=True)
+        try:
+            # nsz 4.6.1 loads keys.txt beside argv[0] at import time; with argv[0] = 'nsz' that is cwd. That release has no --keys option.
+            try: (tmp / 'keys.txt').symlink_to(self.keys.resolve())
+            except OSError: shutil.copyfile(self.keys, tmp / 'keys.txt')   # Windows without Developer Mode or filesystems without symlinks: a copy in the scratch folder, removed with it
+            run([*self._nsz, *self._keys_opt, '-D', '-o', tmp, nsz_source(src, tmp)], log, env=self.env, cwd=tmp)
+            if not (tmp / dst.name).is_file(): raise BuildError(f'nsz made no {dst.name} (full output: {log})')
+            swap_in(tmp / dst.name, dst)
+        finally:
+            rmtree(tmp)
+        self.conv[k] = dst
+        return dst
+
+    def ensure(self, *paths, logs=None):
+        """Return each path in paths with any compressed NSZ / XCZ converted on demand (at most once per source file per run)."""
+        todo = list(dict.fromkeys(
+            Path(p) for p in paths
+            if is_compressed_package(p) and not (Path(p).resolve() in self.conv and self.conv[Path(p).resolve()].is_file())
+        ))
+        if todo:
+            own_stage = not isinstance(getattr(PROG, 'cur', None), types.SimpleNamespace)
+            if own_stage:
+                PROG.add(1); PROG.stage('decompress NSZ', done=0, total=len(todo))
+            for i, p in enumerate(todo):
+                if own_stage: PROG.set(done=i, step=p.name)
+                else: PROG.set(step=f'decompressing {p.name}')
+                self._convert(p, logs=logs)
+            if own_stage:
+                PROG.end(f'{len(todo)} converted')
+        return tuple(self.conv[Path(p).resolve()] if is_compressed_package(p) else p for p in paths)
+
+    def resolve(self, p, logs=None):
+        return self.ensure(p, logs=logs)[0]
+
+    def close(self):
+        self.conv.clear()
+        if self._out is not None:
+            rmtree(self._out)
+            if self._created_parent:
+                with contextlib.suppress(OSError):
+                    self.work.rmdir()
+            self._out = None
+            self._created_parent = False
+
+
+def clean_legacy_nsp_dir(work, *, remove_partial=True):
+    """Remove stale nsp.partial and any legacy <work>/nsp/ conversions kept by older builds (only files paired with a .key stamp and partial dirs)."""
+    if remove_partial:
+        rmtree(work / 'nsp.partial')
+    legacy = work / 'nsp'
+    if legacy.is_symlink() or not legacy.is_dir(): return
+    for entry in list(legacy.iterdir()):
+        if entry.name == 'partial' or entry.name.endswith('.old.partial'):
+            rmtree(entry)
+        elif entry.name.endswith(('.nsp.key', '.xci.key')) and entry.is_file():
+            paired = entry.with_name(entry.name.removesuffix('.key'))
+            if paired.is_file(): paired.unlink(missing_ok=True)
+            entry.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        legacy.rmdir()
 
 
 def vnum(ver):   # 'v655360' → 655360
@@ -789,9 +874,12 @@ def pick_nsps(fam, have, versions):
 
 def extract_bytes(picks, clones):
     """What the extraction writes, estimated from the NSPs' sizes. Later versions clone the base game's RomFS when the base is extracted alone and the volume supports clones:
-    then each NSP counts once (by path: two NSPs can have the same size). Otherwise every version is a full copy of the base game with its update"""
-    if clones and any(u is None for _, u in picks.values()): return sum(p.stat().st_size for p in {p for b, u in picks.values() for p in (b, u) if p})
-    return sum(b.stat().st_size + (u.stat().st_size if u and u != b else 0) for b, u in picks.values())   # a merged package is both: counted once
+    then each NSP counts once (by path: two NSPs can have the same size). Otherwise every version is a full copy of the base game with its update.
+    Compressed packages (NSZ / XCZ) also need temporary space for their decompressed copy during extraction."""
+    uniq = {p for b, u in picks.values() for p in (b, u) if p}
+    tmp = sum(p.stat().st_size for p in uniq if is_compressed_package(p))
+    if clones and any(u is None for _, u in picks.values()): return sum(p.stat().st_size for p in uniq) + tmp
+    return sum(b.stat().st_size + (u.stat().st_size if u and u != b else 0) for b, u in picks.values()) + tmp   # a merged package is both: counted once
 
 
 def can_clone(d):   # whether this volume supports APFS clones (nx_extract uses them to save space; without them it writes full copies)
@@ -804,7 +892,7 @@ def can_clone(d):   # whether this volume supports APFS clones (nx_extract uses 
 
 
 # ---- Survey of a new game (when no game profile matches) ----
-def same_build(nsp_dir, app, fam, keys, repo, env, skip=(), home=None):
+def same_build(nsp_dir, app, fam, keys, repo, env, skip=(), home=None, nsz=None):
     """A title ID no profile has may be a known build under another title ID (a regional release: Advance Wars 1+2: Re-Boot Camp's main 320a1774… under 0100300012FFF000 as well as
     0100300012F2A000, GitHub issue #114): main's build ID of the base game with its newest update, then of the base game alone, against every profile's build rows (game.py by_build).
     Only the code modules are extracted (a RomFS manifest, no game files written). skip: profile folders left out (own_profile_folders). Returns (profile, version, main build ID) or None"""
@@ -825,7 +913,8 @@ def same_build(nsp_dir, app, fam, keys, repo, env, skip=(), home=None):
             if files: code_modules(fam, upd or fam['base'], tmp / 'ExeFS')
             else:
                 try:
-                    run([nx, keys, fam['base'], upd or '-', tmp, '--manifest'] + extract_flags(app), logs / 'exefs.log',
+                    b, u = nsz.ensure(fam['base'], upd, logs=logs) if nsz is not None else (fam['base'], upd)
+                    run([nx, keys, b, u or '-', tmp, '--manifest'] + extract_flags(app), logs / 'exefs.log',
                         ok=(4,) if upd is None else ())   # 4: the base alone has no readable main (sparse or the requested program ships only in an update)
                 except BuildError:
                     # The base game alone is only a second guess: a base ExeFS that fails its hash check (Pokémon Violet Rev 4) is not used when an update supplies the code
@@ -948,7 +1037,7 @@ def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of 
                       f'; game profile {g.id} registers {", ".join(other)}: pack {"that version" if len(other) == 1 else "one of those versions"} (-p / PACKAGE) with its update in the folder' if other else '')
 
 
-def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
+def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     nup, dump, existing = fam.get('nup'), fam.get('dump'), fam.get('extracted')
     work = (nsp_dir.parent if existing else (home or nsp_dir)) / f'{app:016X}_survey'; logs, ex = work / 'logs', work / 'extract'
     say(f'no game profile for {app:016X}: surveying first')
@@ -968,7 +1057,9 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
              survey_extracted(upd or fam['base'], tmp) if existing else
              survey_dump(upd or fam['base'], tmp, under=fam.get('under'), siblings=fam.get('sibling_romfs')))
         say(f'  {n:,} RomFS files listed')
-    else: run([nx, keys, fam['base'], upd or '-', tmp, '--manifest'] + extract_flags(app), logs / 'extract.log')
+    else:
+        b, u = nsz.ensure(fam['base'], upd, logs=logs) if nsz is not None else (fam['base'], upd)
+        run([nx, keys, b, u or '-', tmp, '--manifest'] + extract_flags(app), logs / 'extract.log')
     swap_in(tmp, ex)
     PROG.stage('survey: code modules', step='reading')
     dv = nacp.display_version(ex / 'control.nacp')
@@ -1586,9 +1677,9 @@ def extracted(log):   # (files, bytes) from the summary lines nx_extract wrote t
     return (sum(int(n) for n, _ in rows), int(sum(float(mb) for _, mb in rows) * 2**20)) if rows else None
 
 
-def extract(nx, keys, ex, name, base, upd, logs, app, repo):
+def extract(nx, keys, ex, name, base, upd, logs, app, repo, nsz=None):
     """One version of the packages (base, and upd when it has an update) → <ex>/<name>/: ExeFS/ and RomFS.img. The build IDs are checked by the caller (build_mismatch); app: the application
-    read from the packages (--app). Reused while its key (<name>/extract.key, extraction_key: nx_extract, the packages, the options) is that of the extraction that made it; a folder with no
+    read from the packages (--app). Reused while its key (<name>/extract.key, extraction_key: nx_extract, the source packages, the options) is that of the extraction that made it; a folder with no
     key, from a build before the key, a NUP or a dump folder, is extracted again once. The image must be a valid one (its index checked), not hold the profile's RomFS marker: the
     key names what made it, and that marker is the registered profile's, read before a derived profile can take one from another edition's files (Persona 5 Royal's Asian title has
     CPK/ALL_ASIA.CPK, not the registered CPK/ALL_USEU.CPK: every build extracted its whole package again)"""
@@ -1601,28 +1692,30 @@ def extract(nx, keys, ex, name, base, upd, logs, app, repo):
         say(f'reusing the extracted {name}: {dst}')
         PROG.end(f'{note}, reused (inputs unchanged)' if note else 'reused')
         return dst
+    b, u = nsz.ensure(base, upd, logs=logs) if nsz is not None else (base, upd)
     tmp = ex / (name + '.partial'); rmtree(tmp)
     last = extracted(log)   # the last extraction of this version (its log is about to be overwritten) has the exact size; without one, the NSPs' size is the estimate
     def poll():
-        n, b = tree_size(tmp); return {'done': b, 'note': f'{n:,} files'}
-    PROG.stage(f'extract {name}', poll=poll, unit='B', total=last[1] if last else base.stat().st_size + (upd.stat().st_size if upd and upd != base else 0), est=not last)
-    run([nx, keys, base, upd or '-', tmp, '--romfs-image'] + extract_flags(app), log)
+        n, b_sz = tree_size(tmp); return {'done': b_sz, 'note': f'{n:,} files'}
+    PROG.stage(f'extract {name}', poll=poll, unit='B', total=last[1] if last else b.stat().st_size + (u.stat().st_size if u and u != b else 0), est=not last)
+    run([nx, keys, b, u or '-', tmp, '--romfs-image'] + extract_flags(app), log)
     swap_in(tmp, dst)   # the old folder goes whole, its key and offline pages with it
-    n, b = extracted(log) or (0, 0)
-    kf.write_text(f'{key}\n{n:,} files, {amount(b, "B")}\n')
-    PROG.end(f'{n:,} files, {amount(b, "B")}')
+    n, b_sz = extracted(log) or (0, 0)
+    kf.write_text(f'{key}\n{n:,} files, {amount(b_sz, "B")}\n')
+    PROG.end(f'{n:,} files, {amount(b_sz, "B")}')
     return dst
 
 
-def extract_html(nx, keys, dst, base, upd, logs, app, repo):
+def extract_html(nx, keys, dst, base, upd, logs, app, repo, nsz=None):
     """The offline HTML pages of the packed program (its HtmlDocument NCAs, which the web applet shows: the pause menu of Super Mario 3D All-Stars' games) → <dst>/html/html<n>/, beside the
     RomFS, where the host looks for them (hle_web.c). A program without any has an empty folder. Reused while its key (html.key beside it, extraction_key) is that of the extraction
     that made the folder; a folder with no key, from a build before the key, is read again once (Super Smash Bros. Ultimate 13.0.5: 4.5 s)"""
     out, tmp, kf = dst / 'html', dst / 'html.partial', dst / 'html.key'
     key = extraction_key(repo, 'html pages', (base, upd), extract_flags(app))
     if out.is_dir() and reused(kf, key) is not None: return
+    b, u = nsz.ensure(base, upd, logs=logs) if nsz is not None else (base, upd)
     rmtree(kf); rmtree(tmp); tmp.mkdir(parents=True)
-    run([nx, keys, base, upd or '-', tmp, '--html'] + extract_flags(app), logs / f'extract_html_{dst.name}.log')
+    run([nx, keys, b, u or '-', tmp, '--html'] + extract_flags(app), logs / f'extract_html_{dst.name}.log')
     swap_in(tmp, out)
     kf.write_text(f'{key}\n')
 
@@ -2139,7 +2232,7 @@ def stage_external_dlc(work, source):
     return out if images else None
 
 
-def extract_aoc(nx, keys, repo, work, app, fam, logs):
+def extract_aoc(nx, keys, repo, work, app, fam, logs, nsz=None):
     """DLC NSPs in the folder → <id>_build/aoc/<index>.img (the RomFS of each one's data NCA; index = title ID − base − 0x1000, base the application's title ID even for one of its programs,
     app + N, whose DLC are the application's). The host reports these indices as owned and mounts them (DM_AOC_DIR).
     Returns None without DLC. Reused when the DLC NSPs (names, sizes and times) and nx_extract are as at the last extraction (extraction_key) (Monster Hunter Rise: 250 DLC, 30 s),
@@ -2187,9 +2280,10 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
     rmtree(kf)
     for i, (tid, (_, p)) in enumerate(sorted(best.items())):
         idx = tid - base - 0x1000
+        src = nsz.resolve(p, logs=logs) if nsz is not None else p
         PROG.set(step='extracting', done=i, total=len(best), unit='DLC')
         say(f'DLC index {idx}: {p.name}')
-        run([nx, keys, '--aoc', p, tmp / f'{idx}.img', '--romfs-image', f'{tid:016x}'], logs / f'aoc_{idx}.log')   # the DLC by its content meta's title ID: a merged package holds several
+        run([nx, keys, '--aoc', src, tmp / f'{idx}.img', '--romfs-image', f'{tid:016x}'], logs / f'aoc_{idx}.log')   # the DLC by its content meta's title ID: a merged package holds several
     swap_in(tmp, dst)
     kf.write_text(f'{fingerprint(key, ("stat", dst))}\n{len(best)} DLC\n')
     PROG.end(f'{len(best)} DLC')
@@ -4075,7 +4169,7 @@ def _sibling_present(idx, pid, fam, nsp_dir):
     return False
 
 
-def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None, fam=None, nsp_dir=None):
+def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None, fam=None, nsp_dir=None, nsz=None):
     """A game of several programs (the profile's key programs, Super Mario 3D All-Stars, or sibling programs discovered for a provisional profile) is one package: its first program's
     build packs each of the others, each from its own profile into its own build folder (main with in_programs: it stops where the package would be made, and returns what the package takes).
     A Switch 2 sibling (0400...) listed in a Switch 1 profile's programs key (a Switch 2 Edition whose game starts in program 0) is packed only when the input actually carries it, so standalone
@@ -4103,7 +4197,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub = types.SimpleNamespace(**vars(args))
             sub.program = n
             sub.expect_title_id = None
-            sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
+            sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id, **({'nsz': nsz} if nsz is not None else {}))
             sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
             sub.romfs_overlay = None   # packed once by program 0's app build (or passed once in program 0's Mac run command)
@@ -4690,6 +4784,7 @@ def _main(args, cleanup):
         raise BuildError(f'--program / PROGRAM_INDEX picks a program from a multi-program application\'s NSPs or NUP; {"an existing build folder" if existing else "a dump folder"} is read as one program\'s files')
     in_progs = getattr(args, 'in_programs', None)
     packed_with = in_progs.get('program_of') if isinstance(in_progs, dict) else None
+    nsz, parent_nsz = None, None
     if nup:
         app, fam = scan_nup(nup, int(want, 16) if want else None, explicit_program, packed_with)
         if expect_tid is not None and app != expect_tid:
@@ -4730,11 +4825,17 @@ def _main(args, cleanup):
             app += PROGRAM_INDEX; say(f'program {PROGRAM_INDEX} of the application: title ID {app:016X}')
         if expect_tid is not None and app != expect_tid:
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
-        fam = decompress_nsz(nsp_dir, app, fam, keys, env, work_dir(args) or (root / f'{app:016X}_build' if root else None))
+        parent_nsz = in_progs.get('nsz') if isinstance(in_progs, dict) else None
+        if parent_nsz is not None:
+            nsz = parent_nsz
+        else:
+            nsz_work = work_dir(args) or (root / f'{app:016X}_build' if root else nsp_dir.absolute() / f'{app:016X}_build')
+            nsz = NszDecompressor(nsz_work, keys, env)
+            cleanup.callback(nsz.close)
     force =args.provisional or PROVISIONAL   # a provisional profile even when dm/games has one (testing the guesses)
     own = own_profile_folders(args, nsp_dir, app)   # this script's own provisional and derived profiles: never taken as registered ones, wherever DM_GAMES_DIR puts them
     g, provisional, shadowed = None if force else gamemod.by_title(app, own), False, False
-    alias = None if force or g else same_build(nsp_dir, app, fam, keys, repo, env, own, **({'home': root} if root else {}))   # a known build under another title ID: packed from a profile derived from that build's
+    alias = None if force or g else same_build(nsp_dir, app, fam, keys, repo, env, own, **({'home': root} if root else {}), **({'nsz': nsz} if nsz is not None else {}))   # a known build under another title ID: packed from a profile derived from that build's
     if alias:
         g = alias[0]; say(f'no game profile for {app:016X}, but its main build {alias[2]} is game profile {g.id}\'s {alias[1]} ({g.get("name", "")}) under another title ID')
     if g is None:   # no game profile: survey, then (unless --survey-only) a provisional profile outside the repository and a best-effort IPA
@@ -4746,7 +4847,7 @@ def _main(args, cleanup):
         if (pdir / f'{app:016X}' / 'game.tsv').exists() and not (args.survey_only or SURVEY_ONLY):
             say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
         else:
-            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **({'home': root} if root else {}))
+            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **({'home': root} if root else {}), **({'nsz': nsz} if nsz is not None else {}))
             if args.survey_only or SURVEY_ONLY: return
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
@@ -4775,6 +4876,7 @@ def _main(args, cleanup):
     has_committed_map = g.table('shader_map.tsv').is_file()
     versions = [pkg_ver] if (derived or not has_committed_map) else need + ([pkg_ver] if pkg_ver not in need else [])
     work = build_folder(args, nsp_dir, g.id); BUILD_FOLDERS.add(work)
+    if nsz is not None and parent_nsz is None: nsz.set_work(work)
     out_home = out_dir or work.parent   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir or --build-root moved it)
     out_ipa = out_file or out_home / g.get('ipa')
     if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
@@ -4829,8 +4931,8 @@ def _main(args, cleanup):
         b, u = picks[ver]
         dirs[ver] = ((u or b) if existing else extract_nup(ex, ver, u or b, b, app, fam['nup'], total=romfs_sizes[ver]) if nup else
                      extract_dump(ex, ver, u or b, app, total=romfs_sizes[ver], **dump_extra) if dump else
-                     extract(nx, keys, ex, ver, b, u, logs, app, repo))
-        if not nup and not dump and not existing: extract_html(nx, keys, dirs[ver], b, u, logs, app, repo)
+                     extract(nx, keys, ex, ver, b, u, logs, app, repo, **({'nsz': nsz} if nsz is not None else {})))
+        if not nup and not dump and not existing: extract_html(nx, keys, dirs[ver], b, u, logs, app, repo, **({'nsz': nsz} if nsz is not None else {}))
     check_formats(dirs)
     check_versions_aarch64(dirs, logs, g, nacp.name(dirs[versions[0]] / 'control.nacp') or f'{app:016X}')   # before build_mismatch, derive_profile and build_sources read the modules
     bad = [] if derived else [f'{v}: {x}' for v in versions for x in build_mismatch(dirs[v], v, g)]   # every module's build ID must be the one the profile registers for its version
@@ -4877,7 +4979,16 @@ def _main(args, cleanup):
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
-    aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs)
+    aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs, **({'nsz': nsz} if nsz is not None else {}))
+    def finish_nsz():
+        if nsz is not None and parent_nsz is None:
+            nsz.close()
+        if not dump and not existing:
+            clean_legacy_nsp_dir(work, remove_partial=(parent_nsz is None))
+    if parent_nsz is not None:
+        if not dump and not existing: clean_legacy_nsp_dir(work, remove_partial=False)
+    elif not provisional and not g.get('programs', ''):
+        finish_nsz()
     dlc_roms = sorted(p for p in aoc.iterdir() if not p.name.startswith('._') and (p.is_dir() or p.suffix.lower() == '.img')) if aoc else []
     upgrade_stub, keep_base_shaders = stage_upgrade_split(game, app, dlc_roms)
     game_romfs = upgrade_stub or rfs.source(game)
@@ -5020,13 +5131,15 @@ def _main(args, cleanup):
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
         b, u = picks[pkg_ver]
-        discovered = discover_sibling_programs(fam, app, b, u, nx, keys, logs / f'programs_list_{pkg_ver}.log', env)
+        discovered = discover_sibling_programs(fam, app, b, u, nx, keys, logs / f'programs_list_{pkg_ver}.log', env,
+                                               **({'repo': repo, 'cache_dir': game, 'nsz': nsz} if nsz is not None else {}))
         if discovered:
             say('multi-program application: discovered sibling program(s) ' + ', '.join(f'{i} ({d["tid"]:016X})' for i, d in discovered.items()))
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
-        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir, nsz=nsz)
+        finish_nsz()
         if exefs_spec and g.get('programs', ''):
             warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['patched'] for r in programs.values()], [game / 'ExeFS'])
         g = finalize_provisional_programs(g, programs, provisional)
@@ -5060,7 +5173,8 @@ def _main(args, cleanup):
             rmtree(work / 'tmp')
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
                     'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders and gfx == 'nvn', 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
-        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir, nsz=nsz)
+        finish_nsz()
         if exefs_spec and g.get('programs', ''):
             warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['patched'] for r in child_runs.values()], [game / 'ExeFS'])
         g = finalize_provisional_programs(g, child_runs, provisional)
@@ -5085,7 +5199,8 @@ def _main(args, cleanup):
 
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
         rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'row': (PROGRAM_INDEX, g.id, patched, romfs, ios, gfx), 'ex': ex, 'keep': keep}
-    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir)
+    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs, fam=fam, nsp_dir=nsp_dir, nsz=nsz)
+    finish_nsz()
     if exefs_spec and g.get('programs', ''):
         warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['row'][2] for r in programs.values()], [game / 'ExeFS'])
     g = finalize_provisional_programs(g, programs, provisional)

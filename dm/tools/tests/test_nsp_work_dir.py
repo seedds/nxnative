@@ -39,18 +39,18 @@ class WorkDir(unittest.TestCase):
 
     def plan(self, *opts, setting='', root=''):
         """What main decides before it extracts anything: DM_ROOT (the build folder) and the IPA path the console reports; self.nsz_work is the build folder
-        the NSZ conversions were given (None: the default); self.seen holds the env handed to check_prereqs"""
+        NszDecompressor was given; self.seen holds the env handed to check_prereqs"""
         fam = {'base': self.nsps / 'base.nsp', 'updates': [], 'dlc': []}
         args = nsp.parse_args([str(self.nsps), '-k', str(self.tmp / 'prod.keys'), *opts])
         said, seen = [], {}
         def stop(env, *a): seen.update(env); raise Stop()
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
              mock.patch.object(nsp, 'package_reader'), \
-             mock.patch.object(nsp, 'decompress_nsz', return_value=fam) as nsz, mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
+             mock.patch.object(nsp, 'NszDecompressor', wraps=nsp.NszDecompressor) as nsz, mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
              mock.patch.object(nsp, 'WORK_DIR', setting), mock.patch.object(nsp, 'BUILD_ROOT', root), mock.patch.object(nsp, 'check_prereqs', side_effect=stop), \
              mock.patch.object(nsp, 'say', side_effect=said.append):
             with self.assertRaises(Stop): nsp.main(args)
-        self.nsz_work = nsz.call_args.args[5]
+        self.nsz_work = nsz.call_args.args[0]
         self.seen = seen
         self.said = said
         ipa = next(m.split(': ', 1)[1] for m in said if m.startswith('output IPA: '))
@@ -59,7 +59,7 @@ class WorkDir(unittest.TestCase):
     def test_default(self):
         ipa = profile_ipa()
         self.assertEqual(self.plan(), (self.nsps / f'{TID:016X}_build', self.nsps / ipa))
-        self.assertIsNone(self.nsz_work)
+        self.assertEqual(self.nsz_work, self.nsps / f'{TID:016X}_build')
 
     def test_option_moves_the_build_folder_and_the_default_ipa(self):
         ipa = profile_ipa()
@@ -179,7 +179,7 @@ class ScratchWork(unittest.TestCase):
         said = []
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
              mock.patch.object(nsp, 'package_reader'), \
-             mock.patch.object(nsp, 'decompress_nsz', return_value=fam), mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
+             mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
              mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'check_prereqs', side_effect=on_prereqs), \
              mock.patch.object(nsp, 'say', side_effect=said.append):
             with self.assertRaises(Stop): nsp.main(args)

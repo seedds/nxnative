@@ -32941,6 +32941,16 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         static int once; if (!once++) MLOG("depth plane copy: %dx%d Metal format %lu → %lu through a staging buffer", c->sr.width, c->sr.height, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat);
         return d;
     }
+    // Equal-size bit-preserving copy between distinct formats of the same texel size (e.g. Star Wars Outlaws copies 64x64 R16Uint → R16Unorm without ENGINE_2D):
+    // reinterpret the source via a pixel-format view so the GPU blit copies raw texel bits directly.
+    if (c->sr.width == c->dr.width && c->sr.height == c->dr.height && (c->sr.depth ? c->sr.depth : 1) == (c->dr.depth ? c->dr.depth : 1)
+        && !(c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && s.pixelFormat != d.pixelFormat
+        && s.sampleCount == d.sampleCount && !mtl_fmt_block(s.pixelFormat) && !mtl_fmt_block(d.pixelFormat)
+        && mtl_pf_bytes(s.pixelFormat) && mtl_pf_bytes(s.pixelFormat) == mtl_pf_bytes(d.pixelFormat)) {
+        if (!(s.usage & MTLTextureUsagePixelFormatView)) s = tex_upgrade_pfv(c->src, s, d.pixelFormat);
+        id<MTLTexture> sv = (s.usage & MTLTextureUsagePixelFormatView) ? [s newTextureViewWithPixelFormat:d.pixelFormat] : nil;
+        if (sv) { s = sv; defer_obj_unref(sv); }
+    }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
         || s.pixelFormat != d.pixelFormat) {
         RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth,
@@ -33646,6 +33656,7 @@ static void clear_tex(const p_clear_tex *c) {
         if (tex_need_pfv(t.pixelFormat, (MTLPixelFormat)vpf)) {
             id<MTLTexture> v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)vpf];
             if (!v) { RED_ONCE(43, "texture clear: cannot create the view: format %lu → %u", (unsigned long)t.pixelFormat, vpf); return; }
+            defer_obj_unref(v);   // Metal 4 render encoders do not retain attachments; keep the temporary view alive until this submission completes
             t = v;
         }
     }

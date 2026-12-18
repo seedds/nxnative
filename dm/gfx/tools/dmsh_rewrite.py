@@ -328,6 +328,12 @@ _UTEST_READ = r'(u?int)>\((\(\*spvDescriptorSet0\.[a-z]+_c(?:[3-9]|\d\d)\)\._m0\
 _UTEST = re.compile(r'as_type<(?:(?<![\w.]as_type<)%s(?= [!=]= -?\d+u?(?![\w.]))|(?<=[!=]= as_type<)%s)' %
                    (_UTEST_READ, _UTEST_READ.replace('(u?int)', '(?P<t2>u?int)').replace(r'(\(\*', r'(?P<r2>\(\*').replace('([xyzw])', '(?P<c2>[xyzw])')))
 _UTEST_LEFT = re.compile(r'(?<![\w.])-?\d+u? [!=]= $')
+# Apple's Metal -O1/-O2 front end folds a 4-bit bit-reversal idiom ((x & 5) << 1 | (x & 10) >> 1) on a uniform word into
+# trunc i32 -> i4 + @llvm.bitreverse.i4(i4); AGX's constant-program backend then hoists the uniform load as <32 x s4>,
+# which GlobalISel fails to legalize (fatal_error in agc.main.constant_program, killing MTLCompilerService: Star Wars Outlaws
+# compute shaders 1d280fb0aa379a96 and a097d89e9da3b6ef). Reading both masked operands through dm_uword keeps the load 32-bit.
+_UBITREV = re.compile(r'as_type<(?P<t>u?int)>\((?P<r>\(\*spvDescriptorSet0\.[a-z]+_c(?:[3-9]|\d\d)\)\._m0\[\d+\])\.(?P<c>[xyzw])\)(?= & (?P<k>5|10)u?(?![\w.]))|'
+                      r'(?<![\w.])(?P<k2>5|10)u? & as_type<(?P<t2>u?int)>\((?P<r2>\(\*spvDescriptorSet0\.[a-z]+_c(?:[3-9]|\d\d)\)\._m0\[\d+\])\.(?P<c2>[xyzw])\)')
 UWORD = ('#ifndef DM_UWORD\n#define DM_UWORD\ntemplate<typename T, int N> static inline __attribute__((always_inline)) T dm_uword(const constant vec<T, N>& v, int i) '
          '{ return ((const volatile constant T*)&v)[i]; }\n#endif\n')
 def uniform_tests(msl):
@@ -336,15 +342,33 @@ def uniform_tests(msl):
         if m.group(1): return m.group(1), m.group(2), m.group(3)
         if not _UTEST_LEFT.search(msl, max(0, m.start() - 16), m.start()): return None   # [!=]= after something other than a constant
         return m.group('t2'), m.group('r2'), m.group('c2')
-    found = [(m, p) for m in _UTEST.finditer(msl) for p in [parts(m)] if p]
-    tested = collections.Counter(r + c for _, (_, r, c) in found)
+    found = [(m.start(), m.end(), p) for m in _UTEST.finditer(msl) for p in [parts(m)] if p]
+    tested = collections.Counter(r + c for _, _, (_, r, c) in found)
     chains = {w for w, n in tested.items() if n > 1}
-    if not chains: return msl
+    reps = [(s, e, p) for s, e, p in found if p[1] + p[2] in chains]
+    if ' & 5' in msl or '5 & ' in msl:
+        bmasks = collections.defaultdict(set)
+        bfound = []
+        for m in _UBITREV.finditer(msl):
+            if m.group('t'):
+                s, e, t, r, c, k = m.start(), m.end(), m.group('t'), m.group('r'), m.group('c'), m.group('k')
+            else:
+                lead = m.group(0)
+                s = m.start() + lead.index('as_type<')
+                e, t, r, c, k = m.end(), m.group('t2'), m.group('r2'), m.group('c2'), m.group('k2')
+            bmasks[r + c].add(k)
+            bfound.append((s, e, (t, r, c)))
+        bwords = {w for w, ks in bmasks.items() if '5' in ks and '10' in ks}
+        if bwords:
+            seen = {(s, e) for s, e, _ in reps}
+            reps += [(s, e, p) for s, e, p in bfound if p[1] + p[2] in bwords and (s, e) not in seen]
+    if not reps: return msl
+    reps.sort(key=lambda x: x[0])
     out, at = [], 0
-    for m, (t, r, c) in found:
-        if r + c not in chains: continue
-        out += [msl[at:m.start()], 'as_type<%s>(dm_uword(%s, %d))' % (t, r, 'xyzw'.index(c))]; at = m.end()
+    for s, e, (t, r, c) in reps:
+        out += [msl[at:s], 'as_type<%s>(dm_uword(%s, %d))' % (t, r, 'xyzw'.index(c))]; at = e
     body = ''.join(out) + msl[at:]
+    if 'DM_UWORD' in body: return body
     head = re.search(r'^using namespace metal;\n', body, re.M)
     if not head: raise ValueError('uniform tests: no "using namespace metal;" to put dm_uword after')
     return body[:head.end()] + UWORD + body[head.end():]

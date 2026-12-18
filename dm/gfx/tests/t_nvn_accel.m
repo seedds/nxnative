@@ -26,7 +26,7 @@ static uint8_t *memory;
 static const size_t memory_size = 32u << 20;
 static size_t memory_used = 65536;
 static pool_t pool;
-static NVNbuffer buffers[64];
+static NVNbuffer buffers[96];
 static unsigned buffer_count;
 static NVNcommandBuffer commands;
 static void (*calculate)(const NVNdevice *,const nvn_as_build *,uint64_t *,uint64_t *,uint64_t *);
@@ -44,7 +44,7 @@ static void *as_proc(const char *name) {
 static uint64_t guest_buffer(size_t n) {
     n = (n + 255) & ~(size_t)255;
     if (!n) n = 256;
-    if (memory_used + n > memory_size || buffer_count == 64) { fprintf(stderr,"test storage exhausted\n"); exit(2); }
+    if (memory_used + n > memory_size || buffer_count == 96) { fprintf(stderr,"test storage exhausted\n"); exit(2); }
     NVNbufferBuilder b = {0};
     h_nvnBufferBuilderSetDefaults(&b);
     h_nvnBufferBuilderSetStorage(&b,(NVNmemoryPool *)&pool,(ptrdiff_t)memory_used,n);
@@ -453,6 +453,81 @@ static int run(void) { @autoreleasepool {
     expect_two(8,12,0,8,5);
     mtl_sub_begin(); expect_two(8,11,0,7,4);
     h_nvnBufferFinalize(&child_buffer); h_nvnMemoryPoolFinalize(&child_pool); free(child_memory);
+
+    // NVN2 triangle transform matrix (row-major 3x4), extended build flags (0x22),
+    // RGB10A2 vertex format, postbuild report without ALLOW_COMPACTION, empty TLAS,
+    // and shrinking guestSize on reuse so an adjacent BLAS does not evict it.
+    {
+        // 1. Triangle transform + flags 0x22: shift z=0 triangle by (+2, 0, +3).
+        float xpts[] = {-1,-1,0, 1,-1,0, 0,1,0};
+        uint64_t xverts = guest_buffer(sizeof xpts);
+        memcpy((void *)(uintptr_t)xverts, xpts, sizeof xpts);
+        float xform_rows[12] = {1,0,0,2, 0,1,0,0, 0,0,1,3};
+        uint64_t xform_buf = guest_buffer(48);
+        memcpy((void *)(uintptr_t)xform_buf, xform_rows, sizeof xform_rows);
+        nvn_as_geometry xtri = {.type=1,.triangles={.vertices=xverts,.vertex_count=3,.vertex_format=NVN_FORMAT_RGB32F,
+            .vertex_stride=12,.indices=indices,.index_count=3,.index_type=2,.flags=1,.transform=xform_buf}};
+        nvn_as_build xblas = storage(&xtri, 0x22);
+        uint64_t xinst_buf = guest_buffer(64);
+        packed_instance xinst = instance(0, 0, 41, 1, xblas.destination);
+        memcpy((void *)(uintptr_t)xinst_buf, &xinst, sizeof xinst);
+        nvn_as_geometry xtop_g = {.type=3,.instances={.address=xinst_buf,.count=1}};
+        nvn_as_build xtop = storage(&xtop_g, 0);
+        begin();
+        record_build(&xblas, NULL); record_build(&xtop, NULL); bind_as(8, 13, xtop.destination);
+        replay(end());
+        ray_input xrays[] = {ray_at(2, 1), ray_at(0, 1)};
+        ray_output xhits[] = {{.distance=7,.hit=1,.instance=0,.user=41}, {0}};
+        query(8, 13, xrays, xhits, 2);
+
+        // 2. RGB10A2 unorm vertex format (0x3d) builds and intersects cleanly.
+        uint32_t v10[] = {0u, 1023u, 1023u << 10}; // (0,0,0), (1,0,0), (0,1,0)
+        uint64_t v10_buf = guest_buffer(12);
+        memcpy((void *)(uintptr_t)v10_buf, v10, sizeof v10);
+        nvn_as_geometry tri10 = {.type=1,.triangles={.vertices=v10_buf,.vertex_count=3,.vertex_format=NVN_FORMAT_RGB10A2,
+            .vertex_stride=4,.flags=1}};
+        nvn_as_build blas10 = storage(&tri10, 0);
+        begin(); record_build(&blas10, NULL); replay(end()); finish();
+
+        // 3. Empty TLAS (count == 0) with postbuild report type 0 and no ALLOW_COMPACTION flag (flags = 8).
+        nvn_as_geometry empty_g = {.type=3,.instances={.address=0,.count=0}};
+        nvn_as_build empty_top = storage(&empty_g, 8);
+        uint64_t empty_rep = guest_buffer(8);
+        *(uint64_t *)(uintptr_t)empty_rep = UINT64_MAX;
+        nvn_as_post empty_post = {.type=0,.address=empty_rep};
+        begin(); record_build(&empty_top, &empty_post); replay(end()); finish();
+        uint64_t empty_csz = *(uint64_t *)(uintptr_t)empty_rep;
+        CHECK(empty_csz && empty_csz != UINT64_MAX, "postbuild type 0 writes compacted size even without ALLOW_COMPACTION and on empty TLAS");
+
+        // 4. Reusing a larger BLAS slot for a smaller compacted BLAS shrinks guestSize so an adjacent BLAS does not evict it.
+        // Build a large 20-triangle BLAS first to establish a large backing Metal AS at reuse_addr.
+        float big_pts[60 * 3];
+        for (int k = 0; k < 20; k++) {
+            float ox = (float)k * 2.0f;
+            big_pts[k*9+0]=ox-0.5f; big_pts[k*9+1]=-0.5f; big_pts[k*9+2]=0;
+            big_pts[k*9+3]=ox+0.5f; big_pts[k*9+4]=-0.5f; big_pts[k*9+5]=0;
+            big_pts[k*9+6]=ox;      big_pts[k*9+7]= 0.5f; big_pts[k*9+8]=0;
+        }
+        uint64_t big_v = guest_buffer(sizeof big_pts);
+        memcpy((void *)(uintptr_t)big_v, big_pts, sizeof big_pts);
+        nvn_as_geometry big_g = {.type=1,.triangles={.vertices=big_v,.vertex_count=60,.vertex_format=NVN_FORMAT_RGB32F,.vertex_stride=12,.flags=1}};
+        nvn_as_build big_b = storage(&big_g, 0);
+        // Reserve a contiguous pool slice large enough for big_b plus a second BLAS.
+        uint64_t slice = guest_buffer(big_b.destination_size + 4096);
+        big_b.destination = slice;
+        // Also build a tiny compactable BLAS and read its compacted size.
+        nvn_as_geometry small_g = {.type=1,.triangles={.vertices=vertices,.vertex_count=3,.vertex_format=NVN_FORMAT_RGB32F,.vertex_stride=12,.flags=1}};
+        nvn_as_build small_b = storage(&small_g, NVN_AS_ALLOW_COMPACTION);
+        uint64_t small_rep = guest_buffer(8);
+        nvn_as_post small_post = {.type=0,.address=small_rep};
+        begin(); record_build(&big_b, NULL); record_build(&small_b, &small_post); replay(end()); finish();
+        uint64_t small_csz = *(uint64_t *)(uintptr_t)small_rep;
+        uint64_t next_addr = slice + ((small_csz + 255) & ~(uint64_t)255);
+        CHECK(next_addr < slice + big_b.destination_size, "compacted small BLAS leaves room inside the previous large BLAS range");
+        // Compact small_b into slice (reusing big_b's larger Metal AS), then compact small_b into next_addr right beside it.
+        begin(); compact_as(&commands, small_b.destination, slice); compact_as(&commands, small_b.destination, next_addr); replay(end()); finish();
+        CHECK(as_find(slice) != nil && as_find(next_addr) != nil, "adjacent BLAS right after a shrunk reused slot does not evict the first BLAS");
+    }
 
     begin(); bind_as(5,2,0); bind_as(8,3,0); replay(end()); finish();
     CHECK(!mtl_as_bound_address(5,2) && !mtl_as_bound_address(8,3),"AS bindings can be explicitly cleared");

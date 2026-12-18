@@ -990,7 +990,9 @@ def bl_shader_archive(data, image, label):
         return glslc_shaders(raw, f'{label}#{member.filename}')
     return []
 
-SNOWDROP_RECORD = rb'[\xc5\xc6]\x00\xcd\xab'
+SNOWDROP_RECORD = rb'(?:[\xc5\xc6]\x00\xcd\xab|\xef\x02\xbc\xda)'
+SNOWDROP_NVN2 = b'\xef\x02\xbc\xda'
+SNOWDROP_TOC = b'WEST'
 def snowdrop_wrapped(d, label):
     """Shader cache records can themselves be SDF zstd chunks. Peek at the decoded header of each frame, and finish only frames starting with a cache record, not other assets.
     Incremental input keeps false frame magics and a large enclosing slice from causing an unbounded copy of all trailing bytes."""
@@ -1015,10 +1017,17 @@ def snowdrop_wrapped(d, label):
 
 
 def snowdrop_objects(raw, where):
-    """The shader objects of one decoded Snowdrop cache record: each GLSLC control section sits immediately before its code area; control +0x20 and +0x704 give their lengths"""
+    """The shader objects of one decoded Snowdrop cache record: each GLSLC / NVN2 control section sits immediately before its code area."""
     out = []
     for cm in re.finditer(re.escape(CTL_MAGIC), raw):
         c = cm.start()
+        if c + NVN2_KEY_CTL <= len(raw) and nvn2_ctl(raw[c:c + NVN2_KEY_CTL]):
+            nc, nk = struct.unpack_from('<I', raw, c + 0x30)[0], struct.unpack_from('<I', raw, c + 0x44)[0]
+            if nc < NVN2_KEY_CTL or nc & 3 or not nk or c + nc + nk > len(raw): continue
+            ctl, code = raw[c:c + nc], raw[c + nc:c + nc + nk]
+            st = nvn2_stage(ctl, code)
+            if st and not check(where, st, ctl, code): out.append((f'{where}:{c:#x}', st, ctl, code))
+            continue
         if c + 0x708 > len(raw): continue
         nc, nk = struct.unpack_from('<I', raw, c + 0x20)[0], struct.unpack_from('<I', raw, c + 0x704)[0]
         if nc < 0x760 or nc & 3 or nk < 0x34 or c + nc + nk > len(raw): continue
@@ -1026,6 +1035,122 @@ def snowdrop_objects(raw, where):
         st = glslc_stage(ctl, code)
         if st and not check(where, st, ctl, code): out.append((f'{where}:{c:#x}', st, ctl, code))
     return out
+
+
+def snowdrop_sdf_toc(path, label):
+    """Parse a Snowdrop v43+ WEST .sdftoc radix tree and return the .mcache entries grouped by package ID."""
+    with open(path, 'rb') as f: toc = f.read()
+    if len(toc) < 0x60 or toc[:4] != SNOWDROP_TOC: return {}
+    ver, raw_sz, comp_sz = struct.unpack_from('<3I', toc, 4)
+    if ver < 0x2b: return {}
+    start = len(toc) - comp_sz - 0x30
+    if start < 0x60 or toc[-0x30:-0x28] != b'massive\0' or toc[-8:] != b'ubisoft\0':
+        red(f'{label}: unexpected Snowdrop WEST v{ver} TOC layout')
+    try: data = zlib.decompress(toc[start:start + comp_sz])
+    except zlib.error as e: red(f'{label}: corrupt Snowdrop WEST TOC stream: {e}')
+    if len(data) != raw_sz: red(f'{label}: Snowdrop WEST TOC length {len(data)} != {raw_sz}')
+    by_pkg = {}
+    stack = [(0, '')]
+    while stack:
+        pos, prefix = stack.pop()
+        if pos >= len(data): continue
+        b = data[pos]
+        if b == 0: continue
+        if 1 <= b <= 0x1f:
+            stack.append((pos + 1 + b, prefix + data[pos + 1:pos + 1 + b].decode('latin1')))
+        elif 0x41 <= b <= 0x5a:
+            v = b - 0x41; has_sfx = v > 10; nparts = (v - 11) if has_sfx else v; p = pos + 1; parts = []
+            if nparts > 0:
+                p += 4; dlen = data[p] & 3; p += 1
+                if dlen: p += dlen + 8
+                for _ in range(nparts):
+                    fl = data[p]; p += 1
+                    rlen = (fl & 3) + 1
+                    rsize = int.from_bytes(data[p:p + rlen], 'little'); p += rlen
+                    if fl & 0x20:
+                        ctype = data[p]; sb_ = data[p + 1]; p += 2
+                        cl1, cl2 = sb_ & 0xf, sb_ >> 4
+                        csize = int.from_bytes(data[p:p + cl1], 'little') if cl1 else 0; p += cl1 + cl2
+                    else:
+                        ctype, csize = 0, rsize
+                    streamed = (fl >> 6) & 1; olen = (fl >> 2) & 7
+                    off = int.from_bytes(data[p:p + olen], 'little') if olen else 0; p += olen
+                    pkg = struct.unpack_from('<H', data, p)[0]; p += 2
+                    blks = ()
+                    if ctype != 0 and not streamed and rsize > 0x10000:
+                        nb = (rsize + 0xffff) >> 16
+                        if nb > 1: blks = struct.unpack_from(f'<{nb}H', data, p); p += nb * 2
+                    parts.append((pkg, off, rsize, csize, ctype, blks))
+            name = prefix
+            if has_sfx:
+                sn = data[p]; p += 1
+                name = prefix + data[p:p + sn].decode('latin1'); p += sn
+            if name.endswith('.mcache'):
+                for pkg, off, rsize, csize, ctype, blks in parts:
+                    by_pkg.setdefault(pkg, []).append((off, rsize, csize, ctype, blks, name))
+        else:
+            right = struct.unpack_from('<I', data, pos + 1)[0]
+            stack.append((right, prefix))
+            stack.append((pos + 5, prefix))
+    return by_pkg
+
+
+def snowdrop_sdf_jobs(files, heads):
+    """Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws): read only indexed .mcache shader entries from sibling BERG .sdfdata slices."""
+    jobs, taken = [], set()
+    by_dir = {}
+    for p, r in files: by_dir.setdefault(os.path.dirname(p), []).append((p, r))
+    for p, r in files:
+        h = heads[p]
+        if not p.endswith('.sdftoc') or len(h) < 8 or h[:4] != SNOWDROP_TOC or struct.unpack_from('<I', h, 4)[0] < 0x2b:
+            continue
+        by_pkg = snowdrop_sdf_toc(p, '/' + r)
+        if not by_pkg: continue
+        taken.add(p)
+        pkg_files = {}
+        for sp, sr in by_dir.get(os.path.dirname(p), ()):
+            if sp.endswith('.sdfdata') and heads[sp][:4] == b'BERG':
+                taken.add(sp)
+                m = re.match(r'^sdf-[^-]+-(\d+)', os.path.basename(sp))
+                if m: pkg_files[int(m.group(1))] = (sp, sr)
+        for pkg, items in sorted(by_pkg.items()):
+            if pkg not in pkg_files: red(f'/{r}: missing Snowdrop SDF package {pkg} for .mcache shaders')
+            sp, sr = pkg_files[pkg]
+            items.sort()
+            jobs.append((sp, sr, (SNOWDROP_TOC, items)))
+    return jobs, taken
+
+
+def snowdrop_sdf_shaders(path, rel, items, found):
+    """Extract NVN2 shader objects from indexed Snowdrop v43 .mcache entries (stored or Oodle-compressed)."""
+    with open(path, 'rb') as f:
+        for off, rsize, csize, ctype, blks, name in items:
+            where = f'/{rel}#SNOWDROP@{name}'
+            f.seek(off)
+            if ctype == 0:
+                raw = f.read(rsize)
+            elif ctype == 2:
+                if blks:
+                    parts, done = [], 0
+                    for bsz in blks:
+                        want = min(0x10000, rsize - done)
+                        parts.append(f.read(want) if bsz == 0 else oodle(f.read(bsz), want))
+                        done += want
+                    raw = b''.join(parts)
+                else:
+                    raw = oodle(f.read(csize), rsize)
+            else:
+                red(f'{where}: unsupported Snowdrop SDF compression type {ctype}')
+            if len(raw) != rsize: red(f'{where}: decoded {len(raw)} bytes, expected {rsize}')
+            if raw[:4] == SNOWDROP_NVN2:
+                if len(raw) < 20: red(f'{where}: truncated Snowdrop cache header')
+                nraw, nstored = struct.unpack_from('<II', raw, 12)
+                if not nstored or 20 + nstored > len(raw): red(f'{where}: stored bytes out of bounds')
+                body = zlib.decompress(raw[20:20 + nstored])
+                if len(body) != nraw: red(f'{where}: expected {nraw} raw bytes, got {len(body)}')
+                found.extend(snowdrop_objects(body, where))
+            else:
+                found.extend(snowdrop_shaders(raw, where, wrapped=False))
 
 
 SNOWDROP_CACHE = b'\xd4\x00\xcd\xab'   # 0xabcd00d4: the decoded head of a bare cache record (.mcache), then its kind, 0 and twice the length of what follows its 20-byte header
@@ -7215,6 +7340,9 @@ def scan_file_in(args):
             except ValueError as err: red(str(err))
             scan_blob(d, f'/{rel}#{e[0]}', found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == SNOWDROP_TOC:
+        snowdrop_sdf_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == b'ARH':
         arh_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -7748,9 +7876,10 @@ def plan_jobs(files, heads, romfs_v, main_v):
     kt_jobs, kits = kit_jobs(files)   # Unravel TWO's KIT shards: chained LZ4 resources and Phyre effects
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
+    sd_jobs, sdfs = snowdrop_sdf_jobs(files, heads)   # Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records (stored or Oodle)
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
+    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas]
     return big, files
 
 

@@ -180,5 +180,62 @@ class SnowdropTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'did not finish at .* raw bytes'):
             split.snowdrop_shaders(archive(zlib_blocks(data)), '/oversize')
 
+    def test_west_v43_sdftoc_and_nvn2_mcache(self):
+        def nvn2_shader(stage):
+            ctl, code = bytearray(0x80), bytearray(0x100)
+            ctl[:4] = split.CTL_MAGIC
+            struct.pack_into('<I', ctl, 0x04, 0xc9)
+            struct.pack_into('<I', ctl, 0x30, len(ctl))
+            struct.pack_into('<I', ctl, 0x44, len(code))
+            if stage == 'cs':
+                ctl[0x56] = 5
+            else:
+                struct.pack_into('<I', code, 0x00, (split.STAGES.index(stage) + 1) << 10 | 1)
+                if stage == 'ps':
+                    struct.pack_into('<I', code, 0x18, 1)   # reads generic location 0
+            return bytes(ctl), bytes(code)
+
+        def nvn2_mcache(stage):
+            body = b'meta' + b''.join(nvn2_shader(stage))
+            packed = zlib.compress(body)
+            return split.SNOWDROP_NVN2 + struct.pack('<4I', 0, 0, len(body), len(packed)) + packed
+
+        vs_raw, ps_raw = nvn2_mcache('vs'), nvn2_mcache('ps')
+        sdfdata = b'BERG' + struct.pack('<I', 43) + bytes(56) + vs_raw + ps_raw
+        off_vs, off_ps = 64, 64 + len(vs_raw)
+
+        # Build a minimal Snowdrop v43 WEST radix tree with two stored .mcache leaves.
+        def leaf(pkg, off, rsize, sfx):
+            fl = 1 | (1 << 2)   # 2-byte rsize, 1-byte offset, uncompressed
+            out = bytearray([0x41 + 11 + 1]) + bytes(4) + bytes([0])
+            out += bytes([fl]) + struct.pack('<H', rsize) + bytes([off]) + struct.pack('<H', pkg)
+            out += bytes([len(sfx)]) + sfx.encode('latin1')
+            return bytes(out)
+
+        prefix = b'helix/shadercache/nvn2/'
+        left = leaf(1, off_vs, len(vs_raw), 'a.mcache')
+        right = leaf(1, off_ps, len(ps_raw), 'b.mcache')
+        # Root: prefix node -> branch node (byte 0x80 + u32 right_off) -> left leaf, then right leaf
+        branch_off = 1 + len(prefix)
+        right_off = branch_off + 5 + len(left)
+        tree = bytes([len(prefix)]) + prefix + bytes([0x80]) + struct.pack('<I', right_off) + left + right
+        z_tree = zlib.compress(tree)
+        toc = split.SNOWDROP_TOC + struct.pack('<3I', 43, len(tree), len(z_tree)) + bytes(0x50) + z_tree + b'massive\0' + bytes(0x20) + b'ubisoft\0'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toc_p = root / 'sdf.sdftoc'; toc_p.write_bytes(toc)
+            dat_p = root / 'sdf-A-0001.sdfdata'; dat_p.write_bytes(sdfdata)
+            files = [(str(toc_p), 'helix/sdf.sdftoc'), (str(dat_p), 'helix/sdf-A-0001.sdfdata')]
+            heads = {p: Path(p).read_bytes()[:64] for p, _ in files}
+            jobs, taken = split.snowdrop_sdf_jobs(files, heads)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(taken, {str(toc_p), str(dat_p)})
+            found = []
+            split.snowdrop_sdf_shaders(jobs[0][0], jobs[0][1], jobs[0][2][1], found)
+            self.assertEqual([s for _, s, _, _ in found], ['vs', 'ps'])
+            self.assertTrue(all('#SNOWDROP@' in w for w, *_ in found))
+            self.assertEqual(len(split.separable_pairs(split.uniq_keys(found))[0]), 1)
+
 if __name__ == '__main__':
     unittest.main()

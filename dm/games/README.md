@@ -566,6 +566,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [STAR OCEAN First Departure R](0100EBF00E702000/README.md) | `0100EBF00E702000` | 1.0.0 (Mac, opening) | 8.2.1 | Its own engine, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps update and present modes](0100EBF00E702000/README.md#frame-rate) |
 | [Star Ocean: The Second Story R](010065301A2E0000/README.md) | `010065301A2E0000` | 1.1.0 | 15.3.2 | Unity 2021.3.22f1 IL2CPP, CRIWARE, FMOD | NVN | [60 fps target](010065301A2E0000/README.md#frame-rate) |
 | [STAR WARS: Battlefront Classic Collection](010040701B948000/README.md) | `010040701B948000` | 1.0.4 (Mac, first-run screens) | 16.2.0 | REI renderer | Vulkan | — |
+| [Star Wars Outlaws](0400FED0215A4000/README.md) | `0400FED0215A4000` | 1.0.6 (Switch 2, Mac opening) | 20.5.15 (Ounce) | Ubisoft Massive Snowdrop, Havok, Wwise, Oodle | NVN2 | — |
 | [Stardew Valley](0100E65002BB8000/README.md) | `0100E65002BB8000` | 1.6.15.13 | 20.5.27 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Starlink: Battle for Atlas](01002CC003FE6000/README.md) | `01002CC003FE6000` | 1.0.6 (Mac, flight tutorial) | 6.4.0 | Ubisoft Snowdrop, Havok, Wwise | NVN | [60 fps target](01002CC003FE6000/README.md#frame-rate) |
 | [StarVaders](0100F57028F40000/README.md) | `0100F57028F40000` | 1.0.3 (Mac, opening tutorial) | 21.4.0 | Unity 6000.0.74f1 IL2CPP, FMOD | NVN | [60 fps target](0100F57028F40000/README.md#frame-rate) |

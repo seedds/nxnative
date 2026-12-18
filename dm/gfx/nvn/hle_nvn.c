@@ -5181,6 +5181,13 @@ NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float v) { (void)
 // SDK 20.5.29's sdk+0x5d9db0 registers the low 8 bits in the device's six-entry fast-clear cache and returns whether a slot was available. As for color/depth,
 // this is a hardware compression hint: Metal manages its clear representation, and the stencil contents come from the recorded clear commands, so every value is accepted.
 NVN(nvnDeviceRegisterFastClearStencil, NVNboolean, NVNdevice *d, int v) { (void)d; (void)v; return 1; }
+// NVN2 index-returning siblings of nvnDeviceRegisterFastClear* (SDK 20.5.15 sdk+0x5d5730..0x5d57e0): return a non-negative cache slot index (or -1 if full).
+// Star Wars Outlaws (main+0x118b064..0x118b0c4) shifts (1 << idx) into a bitmask of registered depth/stencil clears; returning slot 0 satisfies the hint without limiting registrations.
+NVN_NOPROTO(nvnDeviceRegisterFastClearColorIndex, int, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 0; }
+NVN_NOPROTO(nvnDeviceRegisterFastClearColoriIndex, int, NVNdevice *d, const int *c, NVNformat f) { (void)d; (void)c; (void)f; return 0; }
+NVN_NOPROTO(nvnDeviceRegisterFastClearColoruiIndex, int, NVNdevice *d, const uint32_t *c, NVNformat f) { (void)d; (void)c; (void)f; return 0; }
+NVN_NOPROTO(nvnDeviceRegisterFastClearDepthIndex, int, NVNdevice *d, float v) { (void)d; (void)v; return 0; }
+NVN_NOPROTO(nvnDeviceRegisterFastClearStencilIndex, int, NVNdevice *d, int v, NVNformat f) { (void)d; (void)v; (void)f; return 0; }
 // The size of the driver's cache for shaders it compiles from intermediate code (The Great Ace Attorney Chronicles sets 10 at startup); the host compiles nothing at run time
 NVN(nvnDeviceSetIntermediateShaderCache, void, NVNdevice *d, int n) { (void)d; (void)n; }
 
@@ -5352,7 +5359,7 @@ typedef struct { const NVNtexture *tex[DLSS_TEXTURES]; int32_t iw, ih, base[DLSS
 static inline int dlss_ceil_div(int v, int d) { return (v + d - 1) / d; }
 // The output is this many times the input, by the builder's method (read from the game's choice at main+0x1913c24: output / input of 2 and under is 0, 3 is 1, 1 is 2)
 static int dlss_factor(int method) { return method == 1 ? 3 : method == 2 ? 1 : 2; }
-NVN_NOPROTO(nvnDlssNetworkBuilderSetDefaults, void, dlss_builder_t *b) { memset(b, 0, sizeof *b); }
+NVN_NOPROTO(nvnDlssNetworkBuilderSetDefaults, void, dlss_builder_t *b) { memset(b, 0, sizeof *b); b->max_entries = 1; }
 NVN_NOPROTO(nvnDlssNetworkBuilderSetDevice, void, dlss_builder_t *b, NVNdevice *d) { (void)b; (void)d; }
 // Skyrim reads both dimensions and the preset before deciding whether to rebuild an existing network.
 NVN_NOPROTO(nvnDlssNetworkBuilderSetOutputResolution, void, dlss_builder_t *b, int w, int h) { b->w = w; b->h = h; }
@@ -5364,7 +5371,8 @@ NVN_NOPROTO(nvnDlssNetworkBuilderSetMethod, void, dlss_builder_t *b, int m) { b-
 NVN_NOPROTO(nvnDlssNetworkBuilderSetPreset, void, dlss_builder_t *b, int p) { b->preset = p; }
 NVN_NOPROTO(nvnDlssNetworkBuilderGetPreset, int, const dlss_builder_t *b) { return b->preset; }
 NVN_NOPROTO(nvnDlssNetworkBuilderSetFlags, void, dlss_builder_t *b, uint32_t f) { b->flags = f; }
-NVN_NOPROTO(nvnDlssNetworkBuilderSetMaxEvaluationEntries, void, dlss_builder_t *b, int n) { (void)b; (void)n; }
+NVN_NOPROTO(nvnDlssNetworkBuilderSetMaxEvaluationEntries, void, dlss_builder_t *b, int n) { b->max_entries = n; }
+NVN_NOPROTO(nvnDlssNetworkBuilderGetMaxEvaluationEntries, int, const dlss_builder_t *b) { return b->max_entries; }
 NVN_NOPROTO(nvnDlssNetworkBuilderSetTextureIDs, void, dlss_builder_t *b, const void *pool, const int *ids, int n) { (void)b; (void)pool; (void)ids; (void)n; }
 NVN_NOPROTO(nvnDlssNetworkBuilderSetStorage, void, dlss_builder_t *b, void *mem, size_t n) { (void)b; (void)mem; (void)n; }
 NVN_NOPROTO(nvnDlssNetworkBuilderGetStorageSize, size_t, const dlss_builder_t *b) { (void)b; return 0x1000; }   // the scaler keeps its memory on the Mac's side; a page, for a game that allocates what it is told
@@ -5882,6 +5890,104 @@ NVN(nvnCommandBufferReportValue, void, NVNcommandBuffer *c, uint32_t v, NVNbuffe
 }
 // Clear a buffer to a 32-bit value: one OP_CLEAR_BUF record, filled in order within the submission at replay (fillBuffer when all bytes match, otherwise copied from a pattern buffer)
 NVN(nvnCommandBufferClearBuffer, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n, uint32_t v) { *REC(c, OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){a, n, v, 0}; }
+
+// ---------- NVN2's DirtyTileMap ----------
+// Hardware fast-clear tile compression query (SDK 20.5.15 sdk+0x5d3a30..0x5d4130): inspects NVN2 fast-clear metadata
+// to mark which tile_w x tile_h tiles of a region were modified since clear. Metal exposes no hardware fast-clear
+// metadata, so report every tile in the region as conservatively dirty (all 1-bits when bit-packed, 0x01 per tile
+// otherwise) and write the dirty tile count to the optional stats buffer — matching NVN2's own fallback for
+// uncompressed textures. Star Wars Outlaws' HC_UIDirtyTileMap reads stats[0] != 0 and the 1-bit-per-tile mask.
+typedef struct {
+    const NVNtexture *tex;
+    NVNtextureHandle handle;
+    NVNcopyRegion region;
+    uint32_t clear_mask;
+    uint32_t const_table_size;
+    NVNbufferAddress dst_addr;
+    uint32_t row_stride;
+    uint32_t slice_stride;
+    NVNbufferAddress stats_addr;
+    NVNbufferAddress const_table_addr;
+    NVNbufferAddress const_table_extra;
+    uint32_t const_table_count;
+    uint32_t tile_w;
+    uint32_t tile_h;
+    uint32_t input_flags;
+    uint32_t depth_mask;
+    uint32_t stencil_mask;
+    uint8_t expand[4];
+} dirty_tile_params_t;
+_Static_assert(sizeof(dirty_tile_params_t) <= 128, "dirty_tile_params_t exceeds NVNdirtyTileMapParameters storage");
+
+NVN_NOPROTO(nvnDirtyTileMapParametersSetDefaults, void, dirty_tile_params_t *p) {
+    memset(p, 0, sizeof *p);
+    p->const_table_count = 1;
+    p->tile_w = 16;
+    p->tile_h = 16;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetTexture, void, dirty_tile_params_t *p, const NVNtexture *t, NVNtextureHandle h, const NVNcopyRegion *r) {
+    p->tex = t; p->handle = h; if (r) p->region = *r;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetTexture, void, const dirty_tile_params_t *p, const NVNtexture **t, NVNtextureHandle *h, NVNcopyRegion *r) {
+    if (t) *t = p->tex; if (h) *h = p->handle; if (r) *r = p->region;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetInputs, void, dirty_tile_params_t *p, uint32_t flags, uint32_t clear_mask, uint32_t tw, uint32_t th) {
+    p->input_flags = flags; p->clear_mask = clear_mask; p->tile_w = tw; p->tile_h = th;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetInputs, void, const dirty_tile_params_t *p, uint32_t *flags, uint32_t *clear_mask, uint32_t *tw, uint32_t *th) {
+    if (flags) *flags = p->input_flags; if (clear_mask) *clear_mask = p->clear_mask; if (tw) *tw = p->tile_w; if (th) *th = p->tile_h;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetOutputs, void, dirty_tile_params_t *p, NVNbufferAddress dst, uint32_t row_stride, uint32_t slice_stride, NVNbufferAddress stats) {
+    p->dst_addr = dst; p->row_stride = row_stride; p->slice_stride = slice_stride; p->stats_addr = stats;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetOutputs, void, const dirty_tile_params_t *p, NVNbufferAddress *dst, uint32_t *row_stride, uint32_t *slice_stride, NVNbufferAddress *stats) {
+    if (dst) *dst = p->dst_addr; if (row_stride) *row_stride = p->row_stride; if (slice_stride) *slice_stride = p->slice_stride; if (stats) *stats = p->stats_addr;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetDepthStencilMask, void, dirty_tile_params_t *p, uint32_t dmask, uint32_t smask) {
+    p->depth_mask = dmask; p->stencil_mask = smask;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetDepthStencilMask, void, const dirty_tile_params_t *p, uint32_t *dmask, uint32_t *smask) {
+    if (dmask) *dmask = p->depth_mask; if (smask) *smask = p->stencil_mask;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetExpandFootprint, void, dirty_tile_params_t *p, uint8_t l, uint8_t r, uint8_t t, uint8_t b) {
+    p->expand[0] = l; p->expand[1] = r; p->expand[2] = t; p->expand[3] = b;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetExpandFootprint, void, const dirty_tile_params_t *p, uint8_t *l, uint8_t *r, uint8_t *t, uint8_t *b) {
+    if (l) *l = p->expand[0]; if (r) *r = p->expand[1]; if (t) *t = p->expand[2]; if (b) *b = p->expand[3];
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersSetConstantColorTable, void, dirty_tile_params_t *p, NVNbufferAddress addr, uint32_t sz, uint32_t cnt, NVNbufferAddress extra) {
+    p->const_table_addr = addr; p->const_table_size = sz; p->const_table_count = cnt; p->const_table_extra = extra;
+}
+NVN_NOPROTO(nvnDirtyTileMapParametersGetConstantColorTable, void, const dirty_tile_params_t *p, NVNbufferAddress *addr, uint32_t *sz, uint32_t *cnt, NVNbufferAddress *extra) {
+    if (addr) *addr = p->const_table_addr; if (sz) *sz = p->const_table_size; if (cnt) *cnt = p->const_table_count; if (extra) *extra = p->const_table_extra;
+}
+NVN_NOPROTO(nvnCommandBufferComputeDirtyTileMapEx, void, NVNcommandBuffer *c, const dirty_tile_params_t *p) {
+    if (!c || !p) return;
+    uint32_t tw = p->tile_w ? p->tile_w : 16, th = p->tile_h ? p->tile_h : 16;
+    uint32_t w = p->region.width > 0 ? (uint32_t)p->region.width : 0;
+    uint32_t h = p->region.height > 0 ? (uint32_t)p->region.height : 0;
+    uint32_t d = p->region.depth > 1 ? (uint32_t)p->region.depth : 1;
+    uint32_t tx = w ? (w + tw - 1) / tw : 0, ty = h ? (h + th - 1) / th : 0;
+    int bit_packed = (p->input_flags & 1u) != 0;
+    uint32_t row_stride = p->row_stride ? p->row_stride : (bit_packed ? (tx + 7) / 8 : tx);
+    uint64_t total_bytes = d > 1 ? (uint64_t)(p->slice_stride ? p->slice_stride : row_stride * ty) * d : (uint64_t)row_stride * ty;
+    if (p->dst_addr && total_bytes)
+        *REC(c, OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){p->dst_addr, total_bytes, bit_packed ? 0xffffffffu : 0x01010101u, 0};
+    if (p->stats_addr) {
+        uint32_t count = tx * ty * d;
+        *REC(c, OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){p->stats_addr, 4, count, 0};
+        *REC(c, OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){p->stats_addr + 4, 28, 0, 0};
+    }
+}
+NVN_NOPROTO(nvnCommandBufferComputeDirtyTileMap, void, NVNcommandBuffer *c, const NVNtexture *t, NVNtextureHandle h, const NVNcopyRegion *r, uint32_t clear_mask, NVNbufferAddress dst, uint32_t row_stride, uint32_t slice_stride) {
+    dirty_tile_params_t p;
+    h_nvnDirtyTileMapParametersSetDefaults(&p);
+    h_nvnDirtyTileMapParametersSetTexture(&p, t, h, r);
+    p.clear_mask = clear_mask;
+    p.input_flags = 0x80000001u;
+    h_nvnDirtyTileMapParametersSetOutputs(&p, dst, row_stride, slice_stride, 0);
+    h_nvnCommandBufferComputeDirtyTileMapEx(c, &p);
+}
 
 // Render enable: recorded and evaluated at replay, as the GPU does (OP_RENDER_COND in nvn_mtl.m)
 NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t en) { *REC(c, OP_RENDER_COND, p_render_cond) = (p_render_cond){(en & 0xff) ? 2 : 3, 0, 0}; }

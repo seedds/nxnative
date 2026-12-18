@@ -17,6 +17,7 @@
 @property NvAsSbt *sbt;
 @property id<MTLBuffer> compactSize;
 @property uint64_t compactFence;
+@property uint64_t guestSize;
 @property const void *pool;
 @property uint32_t flags;
 @property BOOL instances;
@@ -89,15 +90,24 @@ static void as_storage(uint64_t address, uint64_t length) {
 }
 static void as_validate(const nvn_as_build *b) {
     if (!b || (b->count && !b->geometries) || b->operation > 1) MDIE("[RED] invalid NVN2 acceleration-structure build descriptor");
-    if (b->flags & ~15u) MDIE("[RED] acceleration-structure build flags %#x are not implemented", b->flags);
+    if (b->flags & ~0x3fu) MDIE("[RED] acceleration-structure build flags %#x are not implemented", b->flags);
 }
 static MTLAttributeFormat as_format(unsigned f, unsigned *bytes) {
     switch (f) {
         case NVN_FORMAT_RG32F: *bytes=8; return MTLAttributeFormatFloat2;
         case NVN_FORMAT_RGB32F: *bytes=12; return MTLAttributeFormatFloat3;
-        case NVN_FORMAT_RGBX32F: *bytes=16; return MTLAttributeFormatFloat3;
+        case NVN_FORMAT_RGBX32F: case NVN_FORMAT_RGBA32F: *bytes=16; return MTLAttributeFormatFloat3;
         case NVN_FORMAT_RG16F: *bytes=4; return MTLAttributeFormatHalf2;
         case NVN_FORMAT_RGB16F: *bytes=6; return MTLAttributeFormatHalf3;
+        case NVN_FORMAT_RGBA16F: *bytes=8; return MTLAttributeFormatHalf3;
+        case NVN_FORMAT_RG16: *bytes=4; return MTLAttributeFormatUShort2Normalized;
+        case NVN_FORMAT_RGB16: *bytes=6; return MTLAttributeFormatUShort3Normalized;
+        case NVN_FORMAT_RGBA16: *bytes=8; return MTLAttributeFormatUShort3Normalized;
+        case NVN_FORMAT_RG16SN: *bytes=4; return MTLAttributeFormatShort2Normalized;
+        case NVN_FORMAT_RGB16SN: *bytes=6; return MTLAttributeFormatShort3Normalized;
+        case NVN_FORMAT_RGBA16SN: *bytes=8; return MTLAttributeFormatShort3Normalized;
+        case NVN_FORMAT_RGB10A2: *bytes=4; return MTLAttributeFormatUInt1010102Normalized;
+        case NVN_FORMAT_RGB10A2SN: *bytes=4; return MTLAttributeFormatInt1010102Normalized;
         default: MDIE("[RED] acceleration-structure vertex format %#x is not implemented", f);
     }
 }
@@ -143,6 +153,7 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
             snapshot.buffer=[g_dev newBufferWithLength:count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
             if(!snapshot.buffer)MDIE("[RED] AS SBT snapshot allocation failed");
             res_add(snapshot.buffer);*sbt=snapshot;
+            as_buf src=as_buf_range(g->instances.address,count*64);
             id<MTLBuffer> params,status; oo=arena_alloc(count*stride,&out); size_t po=arena_alloc(8,&params),so=arena_alloc(16,&status);
             memset((uint8_t *)status.contents+so,0,16);
             [g_commit_blocks addObject:^{
@@ -152,11 +163,11 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
             }];
             uint32_t n[2]={(uint32_t)count,(uint32_t)keys.count};memcpy((uint8_t *)params.contents+po,n,8);
             id<MTL4ComputeCommandEncoder> e=dispatch_enc();
-            as_buf src=as_buf_range(g->instances.address,count*64);
             enc_c_pso(e,as_kernel(1));enc_c_args(e,src.gpu,0);enc_c_args(e,out.gpuAddress+oo,1);enc_c_args(e,map.gpuAddress+mo,2);enc_c_args(e,params.gpuAddress+po,3);enc_c_args(e,status.gpuAddress+so,4);enc_c_args(e,snapshot.buffer.gpuAddress,5);
             enc_c_dispatch(e,MTLSizeMake((count+63)/64,1,1),MTLSizeMake(64,1,1));
             blit_barrier();
         }
+        if(execute && !out) oo=arena_alloc(stride,&out);   // Metal 3/4 validation rejects a nil or zero-length instanceDescriptorBuffer even when instanceCount == 0
         if(mtl3) {
             MTLInstanceAccelerationStructureDescriptor *d=[MTLInstanceAccelerationStructureDescriptor descriptor];
             d.usage=usage; d.instanceCount=count; d.instanceDescriptorType=MTLAccelerationStructureInstanceDescriptorTypeIndirect;
@@ -167,7 +178,7 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
         MTL4InstanceAccelerationStructureDescriptor *d=[MTL4InstanceAccelerationStructureDescriptor new];
         d.usage=usage; d.instanceCount=count; d.instanceDescriptorStride=stride;
         d.instanceTransformationMatrixLayout=MTLMatrixLayoutRowMajor;
-        d.instanceDescriptorBuffer=(MTL4BufferRange){out?out.gpuAddress+oo:0,count*stride};
+        d.instanceDescriptorBuffer=(MTL4BufferRange){out?out.gpuAddress+oo:0,out?MAX(count,(NSUInteger)1)*stride:0};
         return d;
     }
     NSMutableArray *geometries=[NSMutableArray array];
@@ -175,7 +186,8 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
         const nvn_as_geometry *g=&b->geometries[i];
         if(g->type==1) {
             const typeof(g->triangles) *t=&g->triangles;
-            if(t->primitive_offset || t->transform) MDIE("[RED] nonzero NVN2 triangle extra fields are not implemented (offset %#x, address %#llx)",t->primitive_offset,(unsigned long long)t->transform);
+            if(t->primitive_offset) MDIE("[RED] nonzero NVN2 triangle primitive offset is not implemented (offset %#x)",t->primitive_offset);
+            if(t->transform & 3) MDIE("[RED] AS triangle transform address %#llx is not 4-byte aligned",(unsigned long long)t->transform);
             if(t->flags & ~3u) MDIE("[RED] triangle flags %#x are not implemented",t->flags);
             unsigned bytes; MTLAttributeFormat vfmt=as_format(t->vertex_format,&bytes);
             NSUInteger vstride=t->vertex_stride?t->vertex_stride:bytes;
@@ -186,6 +198,7 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
             BOOL opaque=!!(t->flags&1), allowDup=!(t->flags&2);
             uint64_t vbytes=(uint64_t)t->vertex_count*vstride;
             as_buf vr={nil,0,0,vbytes}; if(execute && vbytes) vr=as_buf_range(t->vertices,vbytes);
+            as_buf tr={nil,0,0,t->transform?48:0}; if(execute && t->transform) tr=as_buf_range(t->transform,48);
             as_buf ir={nil,0,0,0}; MTLIndexType itype=MTLIndexTypeUInt16;
             if(t->index_count) {
                 if(t->index_type>2) MDIE("[RED] invalid AS index type %u",t->index_type);
@@ -204,12 +217,14 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
                 MTLAccelerationStructureTriangleGeometryDescriptor *d=[MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
                 d.vertexFormat=vfmt; d.vertexStride=vstride; d.triangleCount=tris; d.opaque=opaque; d.allowDuplicateIntersectionFunctionInvocation=allowDup;
                 if(vr.buffer) { d.vertexBuffer=vr.buffer; d.vertexBufferOffset=vr.offset; }
+                if(tr.buffer) { d.transformationMatrixBuffer=tr.buffer; d.transformationMatrixBufferOffset=tr.offset; d.transformationMatrixLayout=MTLMatrixLayoutRowMajor; }
                 if(t->index_count) { d.indexType=itype; if(ir.buffer) { d.indexBuffer=ir.buffer; d.indexBufferOffset=ir.offset; } }
                 [geometries addObject:d];
             } else {
                 MTL4AccelerationStructureTriangleGeometryDescriptor *d=[MTL4AccelerationStructureTriangleGeometryDescriptor new];
                 d.vertexFormat=vfmt; d.vertexStride=vstride; d.triangleCount=tris; d.opaque=opaque; d.allowDuplicateIntersectionFunctionInvocation=allowDup;
                 d.vertexBuffer=(MTL4BufferRange){vr.gpu,vr.length};
+                if(tr.gpu) { d.transformationMatrixBuffer=(MTL4BufferRange){tr.gpu,tr.length}; d.transformationMatrixLayout=MTLMatrixLayoutRowMajor; }
                 if(t->index_count) { d.indexType=itype; d.indexBuffer=(MTL4BufferRange){ir.gpu,ir.length}; }
                 [geometries addObject:d];
             }
@@ -241,31 +256,42 @@ void mtl_as_sizes(const nvn_as_build *b,uint64_t *storage,uint64_t *scratch,uint
     MTLAccelerationStructureSizes s=[g_dev accelerationStructureSizesWithDescriptor:as_descriptor(b,0,NULL,NULL)];
     if(storage)*storage=s.accelerationStructureSize;if(scratch)*scratch=s.buildScratchBufferSize;if(update)*update=s.refitScratchBufferSize;
 } }
-static NvAccel *as_new(uint64_t address,uint64_t size) {
-    (void)as_storage(address,size);
+static void as_evict_locked(uint64_t address, uint64_t guest_size, NvAccel *keep, NSMutableArray *gone) {
+    for(NSNumber *key in g_as.allKeys) {
+        uint64_t old=key.unsignedLongLongValue;NvAccel *v=g_as[key];
+        if(v==keep) continue;
+        if(old<address+guest_size && address<old+v.guestSize) { [gone addObject:v];[g_as removeObjectForKey:key]; }
+    }
+}
+static void as_set_guest_size(uint64_t address, NvAccel *a, uint64_t guest_size) {
+    NSMutableArray *gone=[NSMutableArray array];
+    pthread_mutex_lock(&g_as_mu);
+    a.guestSize=guest_size;
+    as_evict_locked(address, guest_size, a, gone);
+    pthread_mutex_unlock(&g_as_mu);
+}
+static NvAccel *as_new(uint64_t address,uint64_t metal_size,uint64_t guest_size) {
+    (void)as_storage(address,guest_size);
     NvAccel *a=[NvAccel new];NSMutableArray *gone=[NSMutableArray array];
     // The owner lookup, allocation and registry reservation form one transaction
     // with pool_take_out. There is no later republish that can resurrect a pool
     // finalized (or replaced at the same address) while this build is encoded.
-    pthread_mutex_lock(&g_mu);int i=pool_find(address,size);
+    pthread_mutex_lock(&g_mu);int i=pool_find(address,guest_size);
     if(i<0)MDIE("[RED] acceleration-structure storage was retired before allocation");
-    a.pool=g_pools[i].key;a.object=[g_dev newAccelerationStructureWithSize:size];
-    if(!a.object)MDIE("[RED] Metal AS allocation of %llu bytes failed",(unsigned long long)size);
+    a.pool=g_pools[i].key;a.guestSize=guest_size;a.object=[g_dev newAccelerationStructureWithSize:metal_size];
+    if(!a.object)MDIE("[RED] Metal AS allocation of %llu bytes failed",(unsigned long long)metal_size);
     res_add(a.object);
     pthread_mutex_lock(&g_as_mu);if(!g_as)g_as=[NSMutableDictionary dictionary];
-    for(NSNumber *key in g_as.allKeys) {
-        uint64_t old=key.unsignedLongLongValue;NvAccel *v=g_as[key];
-        if(old<address+a.object.size && address<old+v.object.size) { [gone addObject:v];[g_as removeObjectForKey:key]; }
-    }
+    as_evict_locked(address, guest_size, nil, gone);
     g_as[@(address)]=a;pthread_mutex_unlock(&g_as_mu);pthread_mutex_unlock(&g_mu);return a;
 }
-static void as_compact_buf(NvAccel *a) {
-    if(!(a.flags&NVN_AS_ALLOW_COMPACTION))return;
+static void as_compact_buf(NvAccel *a, int force) {
+    if(!force && !(a.flags&NVN_AS_ALLOW_COMPACTION))return;
     if(!a.compactSize) {a.compactSize=[g_dev newBufferWithLength:8 options:MTLResourceStorageModeShared];res_add(a.compactSize);}
 }
-static void as_measure(NvAccel *a,id<MTL4ComputeCommandEncoder> e) {
-    if(!(a.flags&NVN_AS_ALLOW_COMPACTION))return;
-    as_compact_buf(a);
+static void as_measure(NvAccel *a,id<MTL4ComputeCommandEncoder> e,int force) {
+    if(!force && !(a.flags&NVN_AS_ALLOW_COMPACTION))return;
+    as_compact_buf(a,force);
     [e writeCompactedAccelerationStructureSize:a.object toBuffer:(MTL4BufferRange){a.compactSize.gpuAddress,8}];a.compactFence=g_fence+1;as_barrier();
 }
 static void as_mtl3_exec(void (^encode)(id<MTLAccelerationStructureCommandEncoder> enc)) {
@@ -327,21 +353,30 @@ static void as_exec_build(const p_as_build *p) {
         if(b->operation && (!source || !(source.flags&NVN_AS_ALLOW_UPDATE)))MDIE("[RED] AS refit source was not built for updates");
         // A compacted AS remains refittable. Metal requires its actual compacted
         // capacity for the refit destination, not the original build-size query.
-        uint64_t capacity=b->operation?source.object.size:s.accelerationStructureSize;
-        if(b->destination_size<capacity)MDIE("[RED] AS destination has %llu bytes, needs %llu",(unsigned long long)b->destination_size,(unsigned long long)capacity);
+        uint64_t guest_size=b->operation?source.guestSize:s.accelerationStructureSize;
+        uint64_t metal_size=b->operation?source.object.size:s.accelerationStructureSize;
+        if(b->destination_size<guest_size)MDIE("[RED] AS destination has %llu bytes, needs %llu",(unsigned long long)b->destination_size,(unsigned long long)guest_size);
         (void)as_storage(b->destination,b->destination_size);
         NvAccel *previous=as_find(b->destination);BOOL instances=b->count && b->geometries[0].type==3;
         if(source && source.instances!=instances)MDIE("[RED] AS refit changes the acceleration-structure type");
         // Rebuilding storage in place must preserve its Metal resource ID: a
-        // previously built TLAS may still reference this child address.
+        // previously built TLAS may still reference this child address. Track the
+        // guest footprint separately from the backing Metal AS capacity so reusing
+        // a larger allocation for a smaller AS does not falsely evict adjacent ASes.
         NvAccel *a=source && (!b->source || b->source==b->destination)?source:
-            previous && previous.instances==instances && previous.object.size>=capacity && previous.object.size<=b->destination_size?previous:as_new(b->destination,b->destination_size);
+            previous && previous.instances==instances && previous.object.size>=metal_size?previous:as_new(b->destination,metal_size,guest_size);
+        if(a==previous || a==source) as_set_guest_size(b->destination,a,guest_size);
         a.flags=b->flags;a.instances=instances;a.children=children;a.sbt=sbt;
+        int want_compact=!!(a.flags&NVN_AS_ALLOW_COMPACTION);
+        for(uint64_t j=0;j<p->post_count;j++) {
+            if(p->post[j].type!=0)MDIE("[RED] AS postbuild report type %u is not implemented",p->post[j].type);
+            want_compact=1;
+        }
         as_buf scratch=need?as_buf_range(b->scratch,need):(as_buf){nil,0,0,0};
         if(as_use_mtl3()) {
-            as_compact_buf(a);
+            as_compact_buf(a,want_compact);
             id<MTLAccelerationStructure> dst=a.object, src=source.object;
-            id<MTLBuffer> compact=(a.flags&NVN_AS_ALLOW_COMPACTION)?a.compactSize:nil;
+            id<MTLBuffer> compact=want_compact?a.compactSize:nil;
             unsigned op=b->operation;
             as_mtl3_exec(^(id<MTLAccelerationStructureCommandEncoder> e) {
                 if(op)[e refitAccelerationStructure:src descriptor:d destination:dst scratchBuffer:scratch.buffer scratchBufferOffset:scratch.offset];
@@ -355,12 +390,11 @@ static void as_exec_build(const p_as_build *p) {
             if(b->operation)[e refitAccelerationStructure:source.object descriptor:(MTL4AccelerationStructureDescriptor *)d destination:a.object scratchBuffer:scratch4];
             else [e buildAccelerationStructure:a.object descriptor:(MTL4AccelerationStructureDescriptor *)d scratchBuffer:scratch4];
             as_barrier();
-            as_measure(a,e);
+            as_measure(a,e,want_compact);
         }
         if(p->post_count) {
             id<MTL4ComputeCommandEncoder> e=dispatch_enc();
             for(uint64_t j=0;j<p->post_count;j++) {
-                if(p->post[j].type!=0 || !a.compactSize)MDIE("[RED] AS postbuild report type %u or missing compaction permission is not implemented",p->post[j].type);
                 if(p->post[j].address>UINT64_MAX-i*8)MDIE("[RED] AS postbuild destination address overflows");
                 (void)as_buf_range(p->post[j].address+i*8,8);void *buffer;uint64_t off;if(!mtl_addr(p->post[j].address+i*8,8,&buffer,&off))MDIE("[RED] AS postbuild destination is unavailable");
                 [e copyFromBuffer:a.compactSize sourceOffset:0 toBuffer:(__bridge id<MTLBuffer>)buffer destinationOffset:off size:8];
@@ -371,22 +405,24 @@ static void as_exec_build(const p_as_build *p) {
 }
 static void as_exec_copy(const p_as_copy *p) {
     NvAccel *source=as_find(p->source);if(!source)MDIE("[RED] AS copy source %#llx was not built",(unsigned long long)p->source);
-    uint64_t size=source.object.size;
+    uint64_t guest_size=source.guestSize, metal_size=source.object.size;
     if(p->mode) {
-        if(p->mode!=1 || !source.compactSize)MDIE("[RED] AS compaction source has no measured compacted size");
+        if(p->mode!=1 || !(source.flags&NVN_AS_ALLOW_COMPACTION) || !source.compactSize)MDIE("[RED] AS compaction source has no measured compacted size");
         // Metal AS allocation is CPU-only. An immediate compact must complete the
         // real GPU size query first; a later-submit compact usually has it already.
         if(atomic_load(&g_done)<source.compactFence) {mtl_sub_commit();mtl_finish();mtl_sub_begin();}
-        memcpy(&size,source.compactSize.contents,8);if(!size || size>source.object.size)MDIE("[RED] Metal returned invalid compacted AS size %llu",(unsigned long long)size);
+        memcpy(&guest_size,source.compactSize.contents,8);if(!guest_size || guest_size>source.object.size)MDIE("[RED] Metal returned invalid compacted AS size %llu",(unsigned long long)guest_size);
+        metal_size=guest_size;
     }
-    (void)as_storage(p->destination,size);
-    if(p->destination<p->source+source.object.size && p->source<p->destination+size)MDIE("[RED] AS copy source and destination storage overlap");
+    (void)as_storage(p->destination,guest_size);
+    if(p->destination<p->source+source.guestSize && p->source<p->destination+guest_size)MDIE("[RED] AS copy source and destination storage overlap");
     NvAccel *previous=as_find(p->destination);
-    NvAccel *a=previous && previous.instances==source.instances && previous.object.size>=size?previous:as_new(p->destination,size);
+    NvAccel *a=previous && previous.instances==source.instances && previous.object.size>=metal_size?previous:as_new(p->destination,metal_size,guest_size);
+    if(a==previous) as_set_guest_size(p->destination,a,guest_size);
     a.flags=source.flags;a.instances=source.instances;a.children=source.children;a.sbt=source.sbt;
     if(as_use_mtl3()) {
         blit_raw();
-        as_compact_buf(a);
+        as_compact_buf(a,0);
         id<MTLAccelerationStructure> src=source.object, dst=a.object;
         id<MTLBuffer> compact=(a.flags&NVN_AS_ALLOW_COMPACTION)?a.compactSize:nil;
         unsigned mode=p->mode;
@@ -400,7 +436,7 @@ static void as_exec_copy(const p_as_copy *p) {
         id<MTL4ComputeCommandEncoder> e=blit();
         as_barrier();
         if(p->mode)[e copyAndCompactAccelerationStructure:source.object toAccelerationStructure:a.object];else[e copyAccelerationStructure:source.object toAccelerationStructure:a.object];
-        as_barrier();as_measure(a,e);
+        as_barrier();as_measure(a,e,0);
     }
 }
 static void as_exec_bind(const p_bind_as *p) {

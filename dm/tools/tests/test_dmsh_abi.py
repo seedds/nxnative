@@ -91,7 +91,8 @@ class Header(unittest.TestCase):
         self.assertLessEqual(a.C0_BASE_INSTANCE + 4, a.C0_SSBO_TS)
         self.assertEqual(a.C0_SSBO_TS + a.C0_ROW * a.C0_SSBO_SLOTS, a.C0_SSBO_MS)
         self.assertLessEqual(a.C0_SSBO_MS + a.C0_ROW * a.C0_SSBO_SLOTS, a.C0_MESH_DIM)
-        self.assertLessEqual(a.C0_MESH_DIM + 12, a.DRV_SIZE)
+        self.assertLessEqual(a.C0_MESH_DIM + 12, a.C0_AS)
+        self.assertLessEqual(a.C0_AS + 8 * a.C0_AS_SLOTS, a.DRV_SIZE)
 
 
 class Build(unittest.TestCase):

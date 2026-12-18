@@ -162,7 +162,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             {
                 return AggregateType.FP32;
             }
-            else if (inst is Instruction.Call or Instruction.Load or Instruction.Store or Instruction.RayQueryTrace || inst.IsAtomic())
+            else if (inst is Instruction.Call or Instruction.Load or Instruction.Store or Instruction.RayQueryTrace or Instruction.TtuStep || inst.IsAtomic())
             {
                 return AggregateType.S32;
             }

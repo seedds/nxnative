@@ -595,6 +595,8 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, bank=n)
         elif sb := re.fullmatch(r'[a-z]+_s(\d+)', nm):
             e.update(kind=abi.KIND_SBUF, index=int(sb.group(1)))
+        elif acc := re.fullmatch(r'[a-z]+_as_(\d+)', nm):
+            e.update(kind=abi.KIND_AS, reg=int(acc.group(1)))
         elif not ty.startswith('array<') and (sep := decode_ubo_samp_id(nm.removesuffix('Smplr'))) and (ty == 'sampler' or sep[0] is not None):
             texture, sampler = sep
             if ty == 'sampler':

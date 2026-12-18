@@ -137,6 +137,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 }
             }
             else if ([k isEqualToString:@DMSH_KIND_RT_SCENE]) r->kind = NVN_RB_RT_SCENE;
+            else if ([k isEqualToString:@DMSH_KIND_AS]) { if (reg < 0 || reg >= DMSH_C0_AS_SLOTS) FAIL("B binding %s: acceleration structure slot %d out of range", nm.UTF8String, reg); r->kind = NVN_RB_AS; o->has_as = 1; }
             else if ([k isEqualToString:@DMSH_KIND_RT_PARAMETERS]) r->kind = NVN_RB_RT_PARAMETERS;
             else if ([k isEqualToString:@DMSH_KIND_RT_ERRORS]) r->kind = NVN_RB_RT_ERRORS;
             else if ([k isEqualToString:@DMSH_KIND_RT_INSTANCE_SBT]) r->kind = NVN_RB_RT_INSTANCE_SBT;

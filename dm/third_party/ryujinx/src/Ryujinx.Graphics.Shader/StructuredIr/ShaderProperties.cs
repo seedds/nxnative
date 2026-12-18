@@ -26,6 +26,15 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         // Only continuation kernels opt in; ordinary shaders keep their ABI.
         public SetBindingPair? RayQueryBinding { get; set; }
 
+        // nxnative: stage acceleration structure bindings used by Ampere TTU inline RayQuery (keyed by NVN2 stage AS slot 0..31).
+        private readonly SortedDictionary<int, (SetBindingPair Binding, string Name)> _accelerationStructures = new();
+        public IReadOnlyDictionary<int, (SetBindingPair Binding, string Name)> AccelerationStructures => _accelerationStructures;
+
+        public void AddOrUpdateAccelerationStructure(int slot, SetBindingPair binding, string name)
+        {
+            _accelerationStructures[slot] = (binding, name);
+        }
+
         // nxnative: uniform bounds (TranslationFlags.MetalUniformBounds). The binding of each game uniform slot's buffer, whose reads past the bound size give 0, with its
         // index in the size table; the words of each slot the shader reads at fixed offsets (the end of the highest one), which the host makes readable; and the binding of
         // the size table (Constants.NxUniformSizesBank) that reads at computed offsets compare with, -1 when the shader has none

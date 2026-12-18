@@ -25267,6 +25267,9 @@ typedef struct {
     uint64_t scene, parameters, errors, instance_sbt, bank0, bank3;
     uint8_t image_class[DMSH_RT_IMAGE_SLOTS]; // float0, signed1, unsigned2, unbound/unsupported3.
 } rt_argument_values;
+static int g_as_dirty;
+static void as_barrier(void);
+
 static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt);
 static int encode_args_(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     return encode_args_full(en, sh, nvn_stage, metal_vertex, NULL);
@@ -25535,6 +25538,12 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                 case NVN_RB_RT_BANK0: slots[aid]=rt->bank0; break;
                 case NVN_RB_RT_BANK3: slots[aid]=rt->bank3; break;
             }
+            continue;
+        }
+        if (b->kind == NVN_RB_AS) {
+            uint64_t addr = mtl_as_bound_address((unsigned)nvn_stage, (unsigned)reg);
+            nvn_as_binding asb;
+            slots[aid] = (addr && mtl_as_acquire(addr, &asb)) ? asb.resource_id : 0;
             continue;
         }
         if (b->kind == NVN_RB_GEOMETRY) { slots[aid] = g_geo_bind[reg]; continue; }
@@ -25940,6 +25949,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                     // (Link's Awakening's c0[0x280]). NVN2's graphics stages read their entries from the push blocks' banks (InstEmitAmpere.cs APushBlock).
                     int ounce = dm_sdk_ounce();
                     if (nvn_stage == 5) for (int r = 0; r < DMSH_C0_CS_UBO_SLOTS; r++) { uint64_t a = S.ubo[nvn_stage][r].addr; uint32_t n = (uint32_t)S.ubo[nvn_stage][r].size; if (ounce) a = ucb_handle(a, n); memcpy(d + DMSH_C0_CS_UBO + DMSH_C0_ROW * r, &a, 8); memcpy(d + DMSH_C0_CS_UBO + DMSH_C0_ROW * r + 8, &n, 4); }
+                    if (ounce) for (int r = 0; r < DMSH_C0_AS_SLOTS; r++) { uint64_t a = S.acceleration[nvn_stage][r]; memcpy(d + DMSH_C0_AS + 8 * r, &a, 8); }
                 } else {
                     // A shader with proven c2-only dynamic slot arrays (TEXD / SAMPD, DMSH_KIND_TEX_C2D) picks a table slot at run time and ORs a texture word with a sampler word into a handle,
                     // whose texture / sampler IDs index the arrays. For it the tables hold slot indices instead of handles (combined slot r → r | r << 20, separate texture slot r → r,
@@ -31292,6 +31302,7 @@ static void dispatch_(const p_dispatch *dp) {
     encode_args(nil, cs, 5, 0);
     if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; if (!cs->builtin && !(ps = dispatch_pso(cs))) return; }   // sb_note turned its length-table tests on: refetch the checked pipeline
     id<MTL4ComputeCommandEncoder> ce = dispatch_enc_cs(cs, dp->ind);
+    if (__builtin_expect(cs->rf.has_as && g_as_dirty, 0)) { as_barrier(); g_as_dirty = 0; }
     enc_c_pso(ce, ps);
     if (cs->rf.loop_sites) enc_c_args(ce, loop_state(cs), DMSH_LOOP_SLOT);
     if (tg_groups) {

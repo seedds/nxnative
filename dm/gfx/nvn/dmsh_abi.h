@@ -58,6 +58,8 @@
 #define DMSH_C0_DISPATCH 0x200           // compute: the dispatch's workgroup counts x, y, z (32 bits each; Link's Awakening's light culling)
 #define DMSH_C0_DISPATCH_NVN2 4          // NVN2 compute keeps them here, below its per-shader layout at 0x10 (x and y read by Fire Emblem Fortune's Weave's light culling; z by their order)
 #define DMSH_C0_MESH_DIM 0x8e0           // NVN2 mesh stage: draw grid dimensions x, y, z (32 bits each; FINAL FANTASY VII REBIRTH's mesh shaders compute linear_id % c0[0x8e0] for gl_WorkGroupID.x)
+#define DMSH_C0_AS 0x900                 // NVN2 acceleration structure address table in c0: slot r at 0x900 + 8 r (32 slots, 0x100 bytes; Ampere TTU inline RayQuery)
+#define DMSH_C0_AS_SLOTS 32              // acceleration structure slots per stage (nvnCommandBufferBindAccelerationStructure)
 #define DMSH_C0_CS_UBO 0x210             // compute: uniform slot r's address and size at 0x210 + 0x10 r, read through global memory (the build's ubo_ptr bindings); it ends where the storage buffer table starts
 #define DMSH_C0_CS_UBO_SLOTS 16          // uniform slots of that table
 
@@ -137,6 +139,7 @@
 #define DMSH_KIND_BORDER "border"        // the shader's border colour block (dmsh_rewrite.py border_emu): a mask of the samplers to correct, then each one's factors
 
 #define DMSH_KIND_GMEM_MAP "gmem_map"    // the memory pool table for global memory the translator traced to no storage buffer (an address the shader loaded from memory): the host binds its table (nvn_mtl.m gmem_map)
+#define DMSH_KIND_AS "as_slot"           // stage acceleration structure slot reg (nvnCommandBufferBindAccelerationStructure): NVN_RB_AS
 
 // Native RT kernels use their own descriptor arena and scheduler resources;
 // these are not ordinary game UBO slots. Handles remain opaque16-byte tokens.

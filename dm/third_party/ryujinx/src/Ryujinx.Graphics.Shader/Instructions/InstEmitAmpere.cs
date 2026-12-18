@@ -67,7 +67,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             X(AmpereOpcodes.Call, InstName.Cal, InstEmit.ACall, B, writesRd: false);
             // ERRBAR 0x9ab, which follows a MEMBAR, only orders error reporting. YIELD 0x946 (CuAssembler's sm_86 records: 0x...7946 is "YIELD ;") only lets the scheduler
             // run another of the warp's paths: Resident Evil 4's 21 compute shaders with it have it after MEMBAR; ERRBAR, before a branch.
-            foreach (int op in new[] { 0x918, 0x91a, 0x945, 0x941, 0x942, 0x946, 0x948, 0x9ab })
+            foreach (int op in new[] { 0x348, 0x918, 0x91a, 0x945, 0x941, 0x942, 0x946, 0x948, 0x9ab })
             {
                 X(op, InstName.Nop, InstEmit.ANop, InstProps.None, writesRd: false);
             }
@@ -87,6 +87,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             InstEmit.RegisterAmpereTensor(X);
             InstEmit.RegisterAmpereHalfCompare(Alu);
             InstEmit.RegisterAmpereGeometry(Alu, X);
+            InstEmit.RegisterAmpereTtu(X);
         }
 
         private static void X(int opcode, InstName name, InstEmitter emitter, InstProps props, bool uniform = false, bool writesRd = true)
@@ -342,9 +343,25 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return (2, 0x568 + (offset - sepSamplers));
             }
 
-            if (offset >= ib && offset < size)
+            int asBase = layout.Length > 14 ? ib + 8 * layout[14] : size;
+
+            if (offset >= ib && offset < asBase)
             {
                 return (2, 0x120 + (offset - ib));
+            }
+
+            if (offset >= asBase && offset < size)
+            {
+                int asOff = offset - asBase;
+
+                if (asOff >= 32 * 8)
+                {
+                    throw AFail(context, $"compute acceleration structure slot {asOff >> 3}, past the host's 32");
+                }
+
+                context.ResourceManager.EnsureAccelerationStructureBinding(asOff >> 3);
+
+                return (0, 0x900 + asOff);
             }
 
             return (bank, offset);

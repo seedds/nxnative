@@ -25,6 +25,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         private uint _sbSlotWritten;
         private uint _sbSlotBounded;   // nxnative: TranslationFlags.MetalStorageBounds
         private int _textureQueryBinding = -1;
+        private int _ttuStateMemoryId = -1;
 
         private readonly Dictionary<int, int> _sbSlots;
         private readonly Dictionary<int, int> _sbSlotsReverse;
@@ -464,6 +465,29 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             return _textureQueryBinding;
+        }
+
+        // nxnative: private state array for Ampere TTU inline RayQuery (48 u32 words: inputs, flags, candidate tracking, outputs).
+        public int GetTtuStateMemoryId()
+        {
+            if (_ttuStateMemoryId < 0)
+            {
+                _ttuStateMemoryId = Properties.AddLocalMemory(new MemoryDefinition("ttu_state", AggregateType.Array | AggregateType.U32, 48, zeroInit: true));
+            }
+
+            return _ttuStateMemoryId;
+        }
+
+        // nxnative: register an NVN2 stage acceleration structure binding (0..31) read from c[0][0x900 + 8*slot].
+        public void EnsureAccelerationStructureBinding(int slot)
+        {
+            if (slot < 0 || slot >= 32 || Properties.AccelerationStructures.ContainsKey(slot))
+            {
+                return;
+            }
+
+            SetBindingPair binding = _gpuAccessor.CreateAccelerationStructureBinding(slot);
+            Properties.AddOrUpdateAccelerationStructure(slot, binding, $"{_stagePrefix}_as_{slot.ToString(CultureInfo.InvariantCulture)}");
         }
 
         public bool TryGetStorageBufferBinding(int sbCbSlot, int sbCbOffset, bool write, out int binding)

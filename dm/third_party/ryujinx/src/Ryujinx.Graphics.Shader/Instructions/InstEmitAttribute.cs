@@ -197,9 +197,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
                 else if (imm10 is AttributeConsts.PositionX or AttributeConsts.PositionY)
                 {
-                    // FragCoord X/Y must be divided by the render target scale, if resolution scaling is active,
-                    // because the shader code is not expecting scaled values.
-                    res = context.FPDivide(res, context.Load(StorageKind.ConstantBuffer, SupportBuffer.Binding, Const((int)SupportBufferField.RenderScale), Const(0)));
+                    // nxnative: the host's static support_buffer sets render_scale[0] = 1.0f immutably (nvn_mtl.m),
+                    // so dividing FragCoord.xy by render_scale[0] is a bit-exact no-op (x / 1.0f == x).
 
                     if (imm10 == AttributeConsts.PositionY && context.TranslatorContext.Options.TargetApi != TargetApi.OpenGL)
                     {

@@ -246,9 +246,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 if (wrap1D)
                 {
-                    Operand x = sourcesList[^1];
-                    sourcesList[^1] = context.BitwiseAnd(x, Const(0x3FFF));
-                    sourcesList.Add(context.ShiftRightU32(x, Const(14)));
+                    sourcesList.Add(Const(0));
                     flags |= TextureFlags.RowWrap;
                     context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(imm);
                 }
@@ -516,9 +514,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                                 // nxnative: Maxwell fetches a 1D texture and a texture buffer with the same instruction, and the descriptor decides. With no type answer the read is
                                 // 2D at (x & 0x3FFF, x >> 14): a 1D texture (a one-row 2D texture at most 16384 wide on the host) reads (x, 0) as before, and the host binds a texture
                                 // buffer in such a slot as a linear 2D texture of 16384-texel rows over the same memory (nvn_mtl.m tbuf_as_2d)
-                                Operand x = sourcesList[^1];
-                                sourcesList[^1] = context.BitwiseAnd(x, Const(0x3FFF));
-                                sourcesList.Add(context.ShiftRightU32(x, Const(14)));
+                                sourcesList.Add(Const(0));
                                 flags |= TextureFlags.RowWrap;
                                 context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(tldsOp.TidB);
 

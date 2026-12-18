@@ -310,7 +310,7 @@ struct LauncherView: View {
         VStack(spacing: 12) {
             Box {
                 ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
-                if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }
+                if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow(m: m) }
                 AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
@@ -372,15 +372,19 @@ private struct WindowDrag: NSViewRepresentable {
     func updateNSView(_ strip: Strip, context: Context) {}
 }
 
-/// The microphone's input device, a row of the basic box while Microphone is on. Kept in this app's preferences as launcher.DM_MIC_DEVICE (a Core Audio UID, or
-/// "default" for the system's input), which launcher.c puts into DM_MIC_DEVICE; a DM_MIC_DEVICE set at launch or by an env file wins, and is shown here
+/// The microphone's input device, a row of the basic box while Microphone is on. Held in LauncherModel so DM_SAVED_CHOICES=0 and Quit leave launcher.DM_MIC_DEVICE
+/// intact while Play exports DM_MIC_DEVICE for the run; a DM_MIC_DEVICE set at launch or by an env file wins, and is shown here.
 private struct MicrophoneDeviceRow: View {
-    @AppStorage("launcher.DM_MIC_DEVICE") private var savedDevice = "default"
+    @ObservedObject var m: LauncherModel
     @State private var devices = MicrophoneInputDevices.list()
-    private let fixed = getenv("DM_MIC_DEVICE").map { String(cString: $0) }
+
+    private var locked: Bool { m.micDeviceFixed }
+    private var fixedBy: String? {
+        locked ? (m.fromLaunch.contains("DM_MIC_DEVICE") ? "Set at launch" : "Set by an env file") : nil
+    }
 
     private var options: [[String]] {
-        let value = fixed ?? savedDevice
+        let value = m.micDevice
         return [["default", "System Default"]]
             + (value != "default" && !devices.contains { $0.uid == value } ? [[value, "Selected device unavailable"]] : [])
             + devices.map { [$0.uid, $0.name] }
@@ -389,12 +393,12 @@ private struct MicrophoneDeviceRow: View {
     var body: some View {
         HStack(spacing: 12) {
             RowLabel(icon: "waveform.badge.mic") {
-                Text("Microphone input").opacity(fixed == nil ? 1 : 0.5)
-                if fixed != nil { Text("Set at launch or by an env file").font(.footnote).foregroundStyle(.secondary) }
+                Text("Microphone input").opacity(locked ? 0.5 : 1)
+                if let fixedBy { Text(fixedBy).font(.footnote).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 8)
-            MenuChoice(title: "Microphone input", options: options, value: fixed ?? savedDevice, set: { savedDevice = $0 })
-                .disabled(fixed != nil)
+            MenuChoice(title: "Microphone input", options: options, value: m.micDevice, set: { m.micDevice = $0 })
+                .disabled(locked)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             devices = MicrophoneInputDevices.list()
@@ -789,6 +793,7 @@ public func dmMacRecordLaunchKeys() {
     let settings = launcherSettings() ?? []
     var keys = settings.map(\.env).filter { getenv($0) != nil }
     if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
+    if getenv("DM_MIC_DEVICE") != nil && !keys.contains("DM_MIC_DEVICE") { keys.append("DM_MIC_DEVICE") }
     if getenv("DM_USER") != nil && !keys.contains("DM_USER") { keys.append("DM_USER") }
     if getenv("DM_KEYMAP") != nil && !keys.contains("DM_KEYMAP") { keys.append("DM_KEYMAP") }
     if getenv("DM_PAD_MAP") != nil && !keys.contains("DM_PAD_MAP") { keys.append("DM_PAD_MAP") }

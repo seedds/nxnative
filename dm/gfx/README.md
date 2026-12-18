@@ -9,7 +9,7 @@ For the build steps of the whole project see [README.md](../../README.md) and [d
 ### Taking over the NVN interface
 
 - The game's main program imports only one NVN symbol, `nvnBootstrapLoader`; all other NVN functions are obtained through it by name. The host forcibly takes over this import (`nvn/hle_nvn.c`), and not a single instruction of the original graphics driver is executed.
-- The game fetches the addresses of 523 names in total (`nvn/names.txt`). Each name has a thunk (`nvn/nvn_thunks.S`, a generated file): it first increments that function's call count and then jumps to the implementation.
+- The game fetches the addresses of 743 names in total (`nvn/names.txt`, `NVN_NFUNC` in `nvn/nvn_count.h`). Each name has two generated thunks (`nvn/nvn_thunks.S`): an uncounted trampoline (`nvn_thunk_fast`), handed out by default, and a counting trampoline (`nvn_thunk`), selected when call counts are requested (`DM_NVN_COUNT=1`, or `DM_NVN_TSV` without `DM_NVN_TSV_CALLS=0`).
 - The functions games call have implementations, according to NVN semantics or empty (`g_nops` in `hle_nvn.c`); the rest are connected to a red-reporting stub that, when called, prints `[RED] NVN unimplemented function called: <name>` in the log.
 - Every implementation gets a compile-time signature check against `nvn/nvn_protos.h` (a generated file). The calling conventions of Apple arm64 and the Switch differ for integer parameters narrower than 32 bits, so on the host side `NVNboolean` parameters are always received as `uint32_t` and only the low 8 bits are examined.
 

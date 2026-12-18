@@ -252,6 +252,39 @@ private func gzipTest(_ text: String) -> Data {
         hm.apply()
         expect(d.object(forKey: "launcher.DM_HDR") == nil && String(cString: getenv("DM_HDR")) == "0", "Play forgets a saved value the game does not list and runs the default")
         d.removeObject(forKey: "launcher.DM_HDR"); unsetenv("DM_HDR")
+        // Mac microphone device picker: held in LauncherModel so DM_SAVED_CHOICES=0 and Quit keep launcher.DM_MIC_DEVICE intact while Play exports the chosen UID
+        let micToggle = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_MIC","kind":"toggle","label":"Microphone","note":"","default":"0","on":"1","off":"0"}"#.utf8))
+        unsetenv("DM_MIC"); unsetenv("DM_MIC_DEVICE"); unsetenv("DM_SAVED_CHOICES")
+        setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1)
+        d.set("saved-mic-uid", forKey: "launcher.DM_MIC_DEVICE")
+        setenv("DM_SAVED_CHOICES", "0", 1)
+        let micIgnored = LauncherModel([micToggle], defaults: d)
+        expect(micIgnored.micDevice == "default" && !micIgnored.micDeviceFixed && !micIgnored.changed, "DM_SAVED_CHOICES=0 starts microphone input at System Default without mutating saved preference")
+        micIgnored.values["DM_MIC"] = "1"
+        micIgnored.micDevice = "temp-usb-uid"
+        expect(d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "picking a microphone under DM_SAVED_CHOICES=0 keeps saved launcher.DM_MIC_DEVICE intact")
+        micIgnored.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "temp-usb-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "DM_SAVED_CHOICES=0 Play exports temporary DM_MIC_DEVICE and leaves saved preference intact")
+        unsetenv("DM_SAVED_CHOICES"); unsetenv("DM_MIC_DEVICE"); unsetenv("DM_MIC")
+        let micNormal = LauncherModel([micToggle], defaults: d)
+        expect(micNormal.micDevice == "saved-mic-uid" && micNormal.changed, "normal launch loads saved launcher.DM_MIC_DEVICE")
+        micNormal.micDevice = "quit-unsaved-uid"
+        expect(d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "changing microphone without Play leaves launcher.DM_MIC_DEVICE unchanged")
+        micNormal.values["DM_MIC"] = "1"
+        micNormal.micDevice = "chosen-usb-uid"
+        micNormal.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "chosen-usb-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "chosen-usb-uid", "normal Play persists and exports chosen DM_MIC_DEVICE")
+        micNormal.reset()
+        expect(micNormal.micDevice == "default" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "chosen-usb-uid", "Reset resets microphone to default without writing until Play")
+        micNormal.apply(persist: true)
+        expect(d.object(forKey: "launcher.DM_MIC_DEVICE") == nil, "Play after Reset removes launcher.DM_MIC_DEVICE")
+        d.set("saved-mic-uid", forKey: "launcher.DM_MIC_DEVICE")
+        setenv("DM_ENV_LAUNCH_KEYS", "DM_MIC_DEVICE", 1); setenv("DM_MIC_DEVICE", "fixed-env-uid", 1)
+        let micFixed = LauncherModel([micToggle], defaults: d)
+        expect(micFixed.micDeviceFixed && micFixed.micDevice == "fixed-env-uid", "explicit DM_MIC_DEVICE is locked")
+        micFixed.values["DM_MIC"] = "1"; micFixed.reset(); micFixed.apply(persist: true)
+        expect(String(cString: getenv("DM_MIC_DEVICE")) == "fixed-env-uid" && d.string(forKey: "launcher.DM_MIC_DEVICE") == "saved-mic-uid", "Play never overrides explicit DM_MIC_DEVICE or mutates saved preference")
+        unsetenv("DM_MIC"); unsetenv("DM_MIC_DEVICE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_MIC_DEVICE")
         // Sync-off effective-folder resolution bypasses save_sync_report in the launchers
         expect(!SaveSyncReport.syncEnabled(nil) && !SaveSyncReport.syncEnabled("") && !SaveSyncReport.syncEnabled("0"), "nil, empty and 0 disable sync")
         expect(SaveSyncReport.syncEnabled("/tmp/cloud") && SaveSyncReport.syncEnabled("icloud"), "a folder path or icloud enables sync")

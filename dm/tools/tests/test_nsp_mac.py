@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         self.sh, self.logs, self.ran = self.tmp / 'shader', self.tmp / 'logs', []
-        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial, self.layer_failed = b'lib', set(), set(), False, 0
+        self.lib_bytes, self.nvn_inputs, self.omit_targets, self.omit_tables, self.fail_partial, self.layer_failed = b'lib', INPUTS, set(), set(), False, 0
         self.cas_used = [LIVE]   # the cache entries a full dmsh_build.py run lists as used
         self.logs.mkdir()
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_run)):
@@ -52,11 +52,12 @@ class Base(unittest.TestCase):
             for o in outs:
                 d = o / f'b-{CHAIN}'; shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
                 target = 'mac' if o == self.sh / 'cache' else 'ios'
-                if target in targets: (d / 'k_b.metallib').write_bytes(b'lib')
+                if target in targets: (d / 'k_b.metallib').write_bytes(self.lib_bytes)
                 if target == 'mac': (d / 'k_b.metal').write_text('MSL'); (d / 'k_b.json').write_text('{}'); (d / '_b_cas.txt').write_text(''.join(x + '\n' for x in self.cas_used))
-                (o / f'b-{CHAIN}' / 'inputs.tsv').write_text(f'# stamp\ngame\t0100535012974000\ninputs\t{INPUTS}\n')
-            for n in ('c1_full.tsv', 'cb_extent.tsv'): (self.tmp / n).write_text(f'# chain b-{CHAIN} inputs {INPUTS} 2026-10-23T00:00:00+00:00\n')
+                (o / f'b-{CHAIN}' / 'inputs.tsv').write_text(f'# stamp\ngame\t0100535012974000\ninputs\t{self.nvn_inputs}\n')
+            for n in ('c1_full.tsv', 'cb_extent.tsv'): (self.tmp / n).write_text(f'# chain b-{CHAIN} inputs {self.nvn_inputs} 2026-10-23T00:00:00+00:00\n')
             log.write_text('shaders 1: ok 1\n')
+            if self.fail_partial: raise nsp.BuildError('simulated NVN failure after partial write')
 
 
 class Layer(Base):
@@ -208,11 +209,15 @@ class Nvn(Base):
     def setUp(self):
         super().setUp()
         self.g = types.SimpleNamespace(table=lambda n: self.tmp / n, dir=self.tmp)
-        for cm in (mock.patch.object(nsp, 'fingerprint', lambda *a, **k: 'K'), mock.patch.object(nsp, 'chain_of', lambda repo: CHAIN)):   # one chain version for every game
+        self.nvn_key = 'K'
+        for cm in (mock.patch.object(nsp, 'fingerprint', lambda *a, **k: self.nvn_key), mock.patch.object(nsp, 'chain_of', lambda repo: CHAIN)):   # one chain version for every game
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def build(self, mac):
+    def build(self, mac, key='K', inputs=INPUTS, payload=b'lib'):
         self.ran.clear()
+        self.nvn_key = key
+        self.nvn_inputs = inputs
+        self.lib_bytes = payload
         return nsp.build_shaders(sys.executable, REPO, self.sh, REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate', {'WORK': str(self.tmp), 'IOSOUT': '/elsewhere'}, self.logs, self.g, pkg_key='P', mac=mac)
 
     def test_mac_only(self):   # no IOSOUT (not even the caller's), the Mac key beside the cache folder, not in it
@@ -247,6 +252,91 @@ class Nvn(Base):
         self.build(True)
         (self.sh / 'cache' / f'b-{CHAIN}.img').rename(self.sh / 'cache' / 'b-ba9876543210.img')
         self.build(False); self.assertEqual(self.ran[0][1]['DMSH_TARGETS'], 'ios')
+
+    def _lib_bytes(self, root):
+        return (nsp.shader_lib.view(root / f'b-{CHAIN}') / 'k_b.metallib').read_bytes()
+
+    def _table_heads(self):
+        return tuple((self.tmp / n).read_text().splitlines()[0] for n in ('c1_full.tsv', 'cb_extent.tsv'))
+
+    def test_ios_a_mac_b_mac_a_rebuilds_with_a_outputs(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        self.assertFalse((self.sh / 'ios' / f'b-{CHAIN}.key').exists())
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-B')
+        self.assertTrue(all(f'inputs {in_b}' in h for h in self._table_heads()))
+
+        # Requesting Mac A must not hit any stale iOS key or serve B's library/tables.
+        self.assertEqual(self.build(True, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'cache')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+    def test_ios_a_mac_b_ios_a_rebuilds_with_a_tables_and_libs(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+
+        # Requesting iOS A must rebuild so iOS libraries and reflection tables both match A.
+        self.assertEqual(self.build(False, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'ios')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self.ran[0][1]['DMSH_TARGETS'], 'mac,ios')
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A')
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+    def test_preexisting_inconsistent_folder_never_falsely_reuses(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        kf = self.sh / 'ios' / f'b-{CHAIN}.key'
+
+        # Case 1: inputs.tsv stamps diverge between ios/b-<chain> (A) and cache/b-<chain> (B), with stale kf=A.
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(True, key='A', inputs=in_a, payload=b'lib-A-mac')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'cache'), b'lib-A-mac')
+
+        self.build(True, key='B', inputs=in_b, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-ios')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-ios')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
+
+        # Case 2: same inputs.tsv stamp (e.g. pkg_key changed) while kmac=B and stale kf=A.
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='B', inputs=in_a, payload=b'lib-B')
+        kf.write_text('A\n1 of 1 shaders ready\n')
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-fresh')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-fresh')
+
+    def test_ios_a_mac_a_ios_a_keeps_same_input_reuse(self):
+        in_a = 'aaaaaaaaaaaa'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.build(True, key='A', inputs=in_a, payload=b'lib-A')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self.build(False, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'ios')
+        self.assertEqual(self.ran, [])
+        self.assertEqual(self.build(True, key='A', inputs=in_a, payload=b'lib-A'), self.sh / 'cache')
+        self.assertEqual(self.ran, [])
+
+    def test_failed_mac_b_invalidates_incompatible_ios_a_key(self):
+        in_a, in_b = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A')
+        self.fail_partial = True
+        try:
+            with self.assertRaises(nsp.BuildError):
+                self.build(True, key='B', inputs=in_b, payload=b'partial-B')
+        finally:
+            self.fail_partial = False
+        self.assertFalse((self.sh / 'ios' / f'b-{CHAIN}.key').exists())
+        self.build(False, key='A', inputs=in_a, payload=b'lib-A-rebuilt')
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(self._lib_bytes(self.sh / 'ios'), b'lib-A-rebuilt')
+        self.assertTrue(all(f'inputs {in_a}' in h for h in self._table_heads()))
 
     def stale(self):   # two older chain versions' libraries and keys, in both library folders
         for old in ('157e1b96c8da', 'a78f966a7b38'):

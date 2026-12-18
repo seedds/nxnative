@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import NxNativeCore
@@ -342,5 +343,186 @@ final class SaveAndLogInspectorTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: backupRoot.appendingPathComponent("save_user4/legacy.sav")), orphanData)
         XCTAssertEqual(try String(contentsOf: backupRoot.appendingPathComponent("save_user4.size"), encoding: .utf8), orphanSize)
+    }
+
+    func testBackupRejectsConcurrentDirectorySwapAndDiscardsOnlyAttempt() throws {
+        let saveBase = root.appendingPathComponent("concurrent/save", isDirectory: true)
+        let v2Dir = root.appendingPathComponent("concurrent/save.new", isDirectory: true)
+        try write(Data("v1-a".utf8), to: saveBase.appendingPathComponent("a.bin"))
+        try write(Data("v1-b".utf8), to: saveBase.appendingPathComponent("b.bin"))
+        try write(Data("v2-a".utf8), to: v2Dir.appendingPathComponent("a.bin"))
+        try write(Data("v2-b".utf8), to: v2Dir.appendingPathComponent("b.bin"))
+        try writeText("536870912 33554432\n", to: URL(fileURLWithPath: saveBase.path + ".size"))
+
+        let backupsDir = root.appendingPathComponent("backups", isDirectory: true)
+        let existing = backupsDir.appendingPathComponent("010015100B514000-save-2026-01-01T00-00-00Z", isDirectory: true)
+        try writeText("keep-me", to: existing.appendingPathComponent("marker.txt"))
+
+        var swapped = false
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-00Z",
+            copyItem: { src, dst in
+                try FileManager.default.copyItem(at: src, to: dst)
+                if !swapped && src.lastPathComponent == "save" {
+                    swapped = true
+                    XCTAssertEqual(renamex_np(v2Dir.path, saveBase.path, UInt32(RENAME_SWAP)), 0)
+                }
+            }
+        )) { error in
+            XCTAssertEqual(error as? SaveBackupError, .saveChangedDuringBackup)
+        }
+
+        // Only the pre-existing folder survives; the failed attempt directory was removed.
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: backupsDir.path)
+        XCTAssertEqual(remaining, [existing.lastPathComponent])
+        XCTAssertEqual(try String(contentsOf: existing.appendingPathComponent("marker.txt"), encoding: .utf8), "keep-me")
+    }
+
+    func testBackupRejectsSidecarReplacementAndNewSaveAppearanceDuringCopy() throws {
+        let saveBase = root.appendingPathComponent("sidecar/save", isDirectory: true)
+        let usersURL = URL(fileURLWithPath: saveBase.path + ".users")
+        try write(Data("slot1".utf8), to: saveBase.appendingPathComponent("main.sav"))
+        try writeText("nxnative-users-1 01\n", to: usersURL)
+
+        let backupsDir = root.appendingPathComponent("sidecar_backups", isDirectory: true)
+
+        // 1. Atomic rename of .users during copy is rejected and cleaned up.
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-01Z",
+            copyItem: { src, dst in
+                try FileManager.default.copyItem(at: src, to: dst)
+                if src.lastPathComponent == "save" {
+                    let tmp = URL(fileURLWithPath: usersURL.path + ".tmp")
+                    try self.writeText("nxnative-users-1 03\n", to: tmp)
+                    XCTAssertEqual(rename(tmp.path, usersURL.path), 0)
+                }
+            }
+        )) { error in
+            XCTAssertEqual(error as? SaveBackupError, .saveChangedDuringBackup)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: backupsDir.path), [])
+
+        // 2. A previously absent committed directory (_device) appearing mid-copy is rejected and cleaned up.
+        let deviceDir = URL(fileURLWithPath: saveBase.path + "_device", isDirectory: true)
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-02Z",
+            copyItem: { src, dst in
+                try FileManager.default.copyItem(at: src, to: dst)
+                if src.lastPathComponent == "save" {
+                    try self.write(Data("dev".utf8), to: deviceDir.appendingPathComponent("common.dat"))
+                }
+            }
+        )) { error in
+            XCTAssertEqual(error as? SaveBackupError, .saveChangedDuringBackup)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: backupsDir.path), [])
+    }
+
+    func testBackupCleansUpAttemptOnMidCopyErrorAndPreservesSameSecondPreexistingFolder() throws {
+        let saveBase = root.appendingPathComponent("cleanup/save", isDirectory: true)
+        try write(Data("ok".utf8), to: saveBase.appendingPathComponent("main.sav"))
+        try writeText("536870912 33554432\n", to: URL(fileURLWithPath: saveBase.path + ".size"))
+
+        let backupsDir = root.appendingPathComponent("cleanup_backups", isDirectory: true)
+        let first = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-03Z",
+            copyItem: { src, dst in try FileManager.default.copyItem(at: src, to: dst) }
+        )
+        let second = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-03Z",
+            copyItem: { src, dst in try FileManager.default.copyItem(at: src, to: dst) }
+        )
+        XCTAssertNotEqual(first.lastPathComponent, second.lastPathComponent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.appendingPathComponent("save/main.sav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.appendingPathComponent("save/main.sav").path))
+
+        enum SyntheticError: Error { case boom }
+        XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: backupsDir,
+            stamp: "2026-01-01T00-00-03Z",
+            copyItem: { src, dst in
+                if src.lastPathComponent.hasSuffix(".size") { throw SyntheticError.boom }
+                try FileManager.default.copyItem(at: src, to: dst)
+            }
+        ))
+        let remaining = Set(try FileManager.default.contentsOfDirectory(atPath: backupsDir.path))
+        XCTAssertEqual(remaining, [first.lastPathComponent, second.lastPathComponent])
+    }
+
+    func testBackupRejectsDestinationInsideCommittedSaveIncludingSymlinksAndAllowsSiblings() throws {
+        let sup = root.appendingPathComponent("dest_check", isDirectory: true)
+        let saveBase = sup.appendingPathComponent("save", isDirectory: true)
+        let saveChild = saveBase.appendingPathComponent("slot1", isDirectory: true)
+        let deviceDir = URL(fileURLWithPath: saveBase.path + "_device", isDirectory: true)
+        let user2Dir = URL(fileURLWithPath: saveBase.path + "_user2", isDirectory: true)
+
+        try write(Data("s1".utf8), to: saveChild.appendingPathComponent("main.sav"))
+        try write(Data("dev".utf8), to: deviceDir.appendingPathComponent("common.dat"))
+        try write(Data("u2".utf8), to: user2Dir.appendingPathComponent("main.sav"))
+
+        let symlinkToSave = root.appendingPathComponent("save_link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkToSave, withDestinationURL: saveBase)
+
+        let forbiddenDestinations: [(URL, String)] = [
+            (saveBase, "save"),
+            (saveChild, "save"),
+            (saveChild.appendingPathComponent("nested/new_dir", isDirectory: true), "save"),
+            (deviceDir, "save_device"),
+            (user2Dir.appendingPathComponent("sub", isDirectory: true), "save_user2"),
+            (symlinkToSave, "save"),
+            (symlinkToSave.appendingPathComponent("via_link_child", isDirectory: true), "save")
+        ]
+
+        for (dest, expectedSourceName) in forbiddenDestinations {
+            XCTAssertThrowsError(try SaveAndLogInspector.backupSaves(
+                titleID: "010015100B514000",
+                saveURL: saveBase,
+                to: dest
+            ), "Expected rejection for destination \(dest.path)") { error in
+                guard case .destinationInsideSave(_, let source)? = error as? SaveBackupError else {
+                    return XCTFail("Unexpected error for \(dest.path): \(error)")
+                }
+                XCTAssertEqual(source.lastPathComponent, expectedSourceName)
+            }
+        }
+
+        // No stray directories were created inside any committed save tree.
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: saveBase.path), ["slot1"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: saveChild.path), ["main.sav"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: deviceDir.path), ["common.dat"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: user2Dir.path), ["main.sav"])
+
+        // Valid siblings (including prefix-similar `save_backups` and the parent directory) still succeed.
+        let siblingPrefix = sup.appendingPathComponent("save_backups", isDirectory: true)
+        let siblingBackup = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: siblingPrefix
+        )
+        XCTAssertEqual(try Data(contentsOf: siblingBackup.appendingPathComponent("save/slot1/main.sav")), Data("s1".utf8))
+
+        let parentBackup = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: sup
+        )
+        XCTAssertEqual(try Data(contentsOf: parentBackup.appendingPathComponent("save_device/common.dat")), Data("dev".utf8))
     }
 }

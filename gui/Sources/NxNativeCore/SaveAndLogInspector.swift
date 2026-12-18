@@ -1,4 +1,19 @@
+import Darwin
 import Foundation
+
+public enum SaveBackupError: LocalizedError, Equatable, Sendable {
+    case destinationInsideSave(destination: URL, source: URL)
+    case saveChangedDuringBackup
+
+    public var errorDescription: String? {
+        switch self {
+        case .destinationInsideSave(_, let source):
+            return "Backup destination cannot be inside save directory \"\(source.lastPathComponent)\"."
+        case .saveChangedDuringBackup:
+            return "Save data changed while the backup was being copied. Wait for the game to finish saving and try again."
+        }
+    }
+}
 
 /// Reads local users (`<DM_SAVE>.users`), inspects save data, creates safe backups, and reads game logs.
 public struct LocalUserProfile: Identifiable, Hashable, Sendable {
@@ -295,16 +310,30 @@ public enum SaveAndLogInspector {
         )
     }
 
-    public static func backupSaves(titleID: String, saveURL: URL, to destinationFolder: URL) throws -> URL {
-        let saveURL = saveURL.standardizedFileURL
-        let fm = FileManager.default
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
-        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let backupRoot = destinationFolder.appendingPathComponent("\(titleID)-save-\(stamp)", isDirectory: true)
-        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+    private struct PathIdentity: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let mode: mode_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
 
-        var itemsToCopy: [URL] = [
+    private static func committedSaveDirectories(for saveURL: URL) -> [URL] {
+        var dirs: [URL] = [
+            saveURL,
+            URL(fileURLWithPath: saveURL.path + "_device", isDirectory: true)
+        ]
+        for slot in 2...8 {
+            dirs.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+        }
+        return dirs
+    }
+
+    private static func committedSaveItems(for saveURL: URL) -> [URL] {
+        var items: [URL] = [
             saveURL,
             URL(fileURLWithPath: saveURL.path + ".size"),
             URL(fileURLWithPath: saveURL.path + ".users"),
@@ -312,15 +341,130 @@ public enum SaveAndLogInspector {
             URL(fileURLWithPath: saveURL.path + "_device.size")
         ]
         for slot in 2...8 {
-            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
-            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot).size"))
+            items.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+            items.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot).size"))
+        }
+        return items
+    }
+
+    private static func canonicalPath(for url: URL) -> String {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var tail: [String] = []
+        while current.path != "/" && !fm.fileExists(atPath: current.path) {
+            tail.append(current.lastPathComponent)
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in tail.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        let path = resolved.standardizedFileURL.path
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    private static func isEqualOrInside(_ candidatePath: String, of directoryPath: String) -> Bool {
+        if candidatePath == directoryPath { return true }
+        let prefix = directoryPath == "/" ? "/" : directoryPath + "/"
+        return candidatePath.hasPrefix(prefix)
+    }
+
+    private static func pathIdentity(at url: URL) throws -> PathIdentity? {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            return PathIdentity(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                mode: st.st_mode,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec
+            )
+        }
+        if errno == ENOENT {
+            return nil
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+
+    private static func createUniqueBackupDirectory(in destinationFolder: URL, baseName: String) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
+        for suffix in 0..<1000 {
+            let name = suffix == 0 ? baseName : "\(baseName)-\(suffix)"
+            let candidate = destinationFolder.appendingPathComponent(name, isDirectory: true)
+            if mkdir(candidate.path, 0o755) == 0 {
+                return candidate
+            }
+            if errno != EEXIST {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(EEXIST))
+    }
+
+    public static func backupSaves(titleID: String, saveURL: URL, to destinationFolder: URL) throws -> URL {
+        try backupSaves(
+            titleID: titleID,
+            saveURL: saveURL,
+            to: destinationFolder,
+            copyItem: { src, dst in try FileManager.default.copyItem(at: src, to: dst) }
+        )
+    }
+
+    static func backupSaves(
+        titleID: String,
+        saveURL: URL,
+        to destinationFolder: URL,
+        stamp: String? = nil,
+        copyItem: (URL, URL) throws -> Void
+    ) throws -> URL {
+        let saveURL = saveURL.standardizedFileURL
+        let destinationFolder = destinationFolder.standardizedFileURL
+        let fm = FileManager.default
+
+        let resolvedDest = canonicalPath(for: destinationFolder)
+        for sourceDir in committedSaveDirectories(for: saveURL) {
+            let resolvedSource = canonicalPath(for: sourceDir)
+            if isEqualOrInside(resolvedDest, of: resolvedSource) {
+                throw SaveBackupError.destinationInsideSave(destination: destinationFolder, source: sourceDir)
+            }
         }
 
-        for item in itemsToCopy where fm.fileExists(atPath: item.path) {
-            let dest = backupRoot.appendingPathComponent(item.lastPathComponent)
-            try fm.copyItem(at: item, to: dest)
+        let itemsToCopy = committedSaveItems(for: saveURL)
+        let before = try itemsToCopy.map { try pathIdentity(at: $0) }
+
+        let effectiveStamp: String
+        if let stamp {
+            effectiveStamp = stamp
+        } else {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
+            effectiveStamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
         }
-        return backupRoot
+
+        let backupRoot = try createUniqueBackupDirectory(
+            in: destinationFolder,
+            baseName: "\(titleID)-save-\(effectiveStamp)"
+        )
+        do {
+            for (item, identity) in zip(itemsToCopy, before) where identity != nil {
+                let dest = backupRoot.appendingPathComponent(item.lastPathComponent)
+                try copyItem(item, dest)
+            }
+            let after = try itemsToCopy.map { try pathIdentity(at: $0) }
+            guard before == after else {
+                throw SaveBackupError.saveChangedDuringBackup
+            }
+            return backupRoot
+        } catch {
+            try? fm.removeItem(at: backupRoot)
+            throw error
+        }
     }
 
     /// Reads the tail of a game log file (default up to 512 KiB so large logs stay responsive in SwiftUI).

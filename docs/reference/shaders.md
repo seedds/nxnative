@@ -4647,6 +4647,14 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Check:** `dm/tools/tests/test_uepak_v9.py` (`test_unscheduled_ue_containers_are_skipped_without_reading_whole` and `test_inline_iostore_without_a_global_cache_name`).
 - **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`: 8.83 GB and 6.95 GB `.ucas` files and a 3.10 GB `.pak`; split completes in ~40 s with all 61,403 shaders).
 
+### A split worker that died left every file counted and none named
+
+- **Symptom:** `shader_split.py`'s log reaches `progress: <n>/<n>`, then the split stops with `concurrent.futures.process.BrokenProcessPool` ("A process in the process pool was terminated abruptly"), and neither the log nor the traceback names a file, including with `J=1`.
+- **Cause:** a worker of the split's pool was killed, most often by macOS for running the Mac out of memory (as in [Non-inline Unreal .ucas and .pak files scanned whole in shader_split.py](#non-inline-unreal-ucas-and-pak-files-scanned-whole-in-shader_splitpy), the likely cause on this game, fixed since). The pool then fails every batch not finished with `BrokenProcessPool`, and `pooled` counted those batches as done, so the count showed every file scanned; the exception carries no job, so nothing said which file the worker held.
+- **Fix:** `pooled` counts only batches that completed without error, catches `BrokenExecutor` if the pool breaks mid-submission, and prints a `[RED] a worker of the split pool ended abruptly while scanning …` line naming the unique files from the first unfinished batches in submission order (those running or next in line), largest first with their sizes, before re-raising. Console's crash or jetsam report for the Python process tells whether macOS killed it.
+- **Check:** `dm/gfx/tests/test_shader_split_progress.py` (`test_a_dead_worker_names_its_files_and_counts_no_lost_job`, `test_worker_death_during_submission_still_reports_lost_files`, `test_lost_files_formatting_and_deduplication`).
+- **Found on:** Mortal Kombat 1 (`01006560184E6000`, packed from a provisional profile; it has no game note) on a 16 GB MacBook Air (M5): [issue #3946](https://github.com/seedds/nxnative/issues/3946).
+
 ### Float self-comparison NaN guards miscompiled under Metal relaxed math
 
 - **Symptom:** pitch-black holes surrounded by blinding white bloom halos on dark or glowing surfaces in combat (and `qNaN` pixels `0xfc3f07e0` in `RG11B10Float` HDR scene targets, reproducing on both Metal 3 and Metal 4), even though the Switch shader explicitly checks for `NaN` and zeroes its output before writing.

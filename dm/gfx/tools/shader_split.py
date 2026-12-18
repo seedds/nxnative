@@ -7796,15 +7796,44 @@ def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
 
 def pooled(ex, jobs, total, start=0, chunk=1):
     """scan_file over jobs in the pool, the results in job order, with a 'progress: <done>/<total>' line at most twice a second (the NSP script shows it as
-    the stage's count). The count is of the jobs finished in any order: counted in order it would stall behind one slow archive range while the others finish"""
+    the stage's count). The count is of the jobs finished in any order: counted in order it would stall behind one slow archive range while the others finish.
+    A batch that failed is not counted. A worker that dies (macOS kills a process that runs the Mac out of memory) fails every batch not finished with
+    BrokenProcessPool: counted, they showed every job done ('progress: 535/535') and the traceback named no file (GitHub issue #3946). The batches that were
+    running or next in line are the first unfinished ones in submission order, as the pool hands them out: a red line names their unique files, largest first"""
     batches = [jobs[i:i + chunk] for i in range(0, len(jobs), chunk)]
-    futures = {ex.submit(scan_batch, b): len(b) for b in batches}
+    futures, broken = {}, None
+    for b in batches:
+        try: futures[ex.submit(scan_batch, b)] = b
+        except cf.BrokenExecutor as e: broken = e; break
     done, pending, shown = start, set(futures), 0.0
     while pending:
         finished, pending = cf.wait(pending, timeout=0.5)
-        done += sum(futures[f] for f in finished)
+        done += sum(len(futures[f]) for f in finished if not f.cancelled() and f.exception() is None)
         if not pending or time.monotonic() - shown >= 0.5: print(f'progress: {done}/{total}', flush=True); shown = time.monotonic()
-    return [r for f in futures for r in f.result()]
+    lost = [b for f, b in futures.items() if not f.cancelled() and isinstance(f.exception(), cf.BrokenExecutor)]
+    if lost: print(f'[RED] {lost_files(lost[:getattr(ex, "_max_workers", 1) + 1])}', flush=True)
+    res = [r for f in futures for r in f.result()]
+    if broken is not None: raise broken
+    return res
+
+
+def lost_files(batches, most=8):
+    """The red line for a pool that broke: the unique files of the batches a dead worker could have held, largest first with their sizes (a job is (path, relative path, …))"""
+    by_rel = {}
+    for b in batches:
+        for job in b:
+            path, rel = (job[0], job[1]) if isinstance(job, tuple) and len(job) > 1 else (None, str(job))
+            if rel in by_rel: continue
+            try: size = os.path.getsize(path) if isinstance(path, str) else -1
+            except OSError: size = -1
+            by_rel[rel] = size
+    sized = sorted(by_rel.items(), key=lambda x: -x[1])
+    names = ', '.join(f'{rel} ({size / 2**20:.1f} MB)' if size >= 0 else rel for rel, size in sized[:most])
+    more = f' and {len(sized) - most} more' if len(sized) > most else ''
+    subject = names if len(sized) == 1 else f'one of these {len(sized)} files: {names}{more}'
+    tail = '' if len(sized) == 1 else ', and the largest file here is the likeliest one'
+    return (f'a worker of the split pool ended abruptly while scanning {subject}. macOS kills a process that runs the Mac '
+            f"out of memory (Console's crash or jetsam report for the Python process says so){tail}")
 
 
 def file_heads(paths):   # the five archive finders share one read per path

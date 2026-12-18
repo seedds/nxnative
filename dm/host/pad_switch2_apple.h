@@ -21,7 +21,8 @@
 #include "input_map.h"
 #include "hle_haptics.h"
 
-typedef struct s2_pad { s2_pad_state st; char name[48]; struct s2_pad *next; } s2_pad;
+typedef struct s2_pad { s2_pad_state st; int alone; char name[48];   // alone: a Joy-Con the player split off (SL + SR held): no other one joins it by connecting
+    struct s2_pad *next; } s2_pad;
 
 // The front end's side. All calls come on the main queue.
 typedef struct {

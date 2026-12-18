@@ -64,6 +64,7 @@ static void s2_rumble_limit(s2_haptic *v) { float lo = v->lf_amp / 1023.f, hi = 
 
 static NSMutableDictionary<NSUUID *, S2Session *> *g_sessions;
 static CBCentralManager *g_central;
+static NSMutableSet<NSString *> *g_alone;   // serial numbers of the Joy-Cons that play alone by the player's choice (leavePair, until joinPadOf): one that reconnects does so alone again
 static void s2_session_closed(S2Session *s);
 static void s2_rumble_timer(void);
 
@@ -71,20 +72,28 @@ static const char *s2_kind(uint16_t pid) { return pid == S2_PID_PRO ? "Pro Contr
 static s2_dev *s2_dev_of(s2_pad *p, uint16_t pid) { return pid == S2_PID_PRO ? &p->st.pro : pid == S2_PID_JOYCON_L ? &p->st.left : &p->st.right; }
 static int s2_pad_empty(const s2_pad *p) { return !p->st.pro.have && !p->st.left.have && !p->st.right.have; }
 static int s2_player(s2_pad *p) { return p && g_front.player ? g_front.player(p) : -1; }
+// The player lights' number (from 0): the npad the game has the pad on, which it can swap (hle_hid.c npad_swap); the lights are written every second, so they follow
+static int s2_shown(s2_pad *p, uint16_t pid) {
+    int pl = s2_player(p); uint32_t id = pl < 0 ? 0 : pid == S2_PID_PRO ? dm_player_npad(pl) : dm_joy_npad(pl, pid == S2_PID_JOYCON_R);
+    return id < 8 ? (int)id : 0;
+}
 static int s2_blocked(void) { return !g_active || (g_front.blocked && g_front.blocked()); }
 // Which Joy-Cons a pad holds, to the npad layer (dm_joy_attach): a Pro Controller 2 is 0
 static void s2_sync_sides(s2_pad *p) {
     int pl = g_joy ? s2_player(p) : -1; if (pl < 0) return;
-    dm_joy_attach(pl, p->st.pro.have ? 0 : (uint32_t)((p->st.left.have ? 1 : 0) | (p->st.right.have ? 2 : 0) | DM_JOY_2));
+    dm_joy_attach(pl, p->st.pro.have ? 0 : (uint32_t)((p->st.left.have ? 1 : 0) | (p->st.right.have ? 2 : 0) | DM_JOY_2 | (p->alone ? DM_JOY_ALONE : 0)));
 }
 static void s2_joy_release(int pl, int side) { if (g_joy && pl >= 0) { dm_joy_set(pl, side, 0, 0, 0); dm_motion_clear_joy(pl, side); } }
 static void s2_pad_unlink(s2_pad *p) { s2_pad **link = &g_pads; while (*link && *link != p) link = &(*link)->next; if (*link) *link = p->next; }
-static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has the other one alone; anything else starts a pad
-    if (pid != S2_PID_PRO)
+// A single Joy-Con's pad is named for its side, so that its player slot is kept for it (pad_slots.h goes by the name) when both of a split pair reconnect
+static void s2_name_alone(s2_pad *p, uint16_t pid) { p->alone = 1; snprintf(p->name, sizeof p->name, "%s", s2_kind(pid)); }
+static s2_pad *s2_pad_for(uint16_t pid, int alone) {   // a Joy-Con joins a pad that has the other one, neither split off by the player; anything else starts a pad
+    if (pid != S2_PID_PRO && !alone)
         for (s2_pad *p = g_pads; p; p = p->next)
-            if (!p->st.pro.have && ((pid == S2_PID_JOYCON_L && p->st.right.have && !p->st.left.have) || (pid == S2_PID_JOYCON_R && p->st.left.have && !p->st.right.have))) return p;
+            if (!p->alone && !p->st.pro.have && ((pid == S2_PID_JOYCON_L && p->st.right.have && !p->st.left.have) || (pid == S2_PID_JOYCON_R && p->st.left.have && !p->st.right.have))) return p;
     s2_pad *p = calloc(1, sizeof *p); if (!p) return NULL;
     snprintf(p->name, sizeof p->name, "%s", pid == S2_PID_PRO ? "Pro Controller 2" : "Joy-Con 2");
+    if (alone) s2_name_alone(p, pid);
     p->next = g_pads; g_pads = p;
     return p;
 }
@@ -189,7 +198,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     }];
 }
 - (void)setLEDs:(void (^)(void))done {
-    int p = s2_player(_pad); uint8_t pl[4] = {s2_led_pattern[p >= 0 && p < 8 ? p : 0], 0, 0, 0};
+    int p = s2_shown(_pad, _pid); uint8_t pl[4] = {s2_led_pattern[p], 0, 0, 0};
     [self send:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:pl len:4 done:^(NSData *r) { (void)r; if (done) done(); }];
 }
 // After the front end's read(): it may have given the pad a player at its first button press (DM_PAD_PRESS_TO_JOIN), and the pad's Joy-Con styles and player lights follow
@@ -347,7 +356,8 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     }];
 }
 - (void)attachPad {
-    s2_pad *p = s2_pad_for(_pid);
+    int alone = _pid != S2_PID_PRO && _serial[0] && [g_alone containsObject:@(_serial)];
+    s2_pad *p = s2_pad_for(_pid, alone);
     if (!p) { [self fail:@"out of memory"]; return; }
     BOOL fresh = s2_pad_empty(p);
     s2_dev *d = s2_dev_of(p, _pid); memset(d, 0, sizeof *d);
@@ -367,7 +377,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     if (_tick) dispatch_source_cancel(_tick);
     _tick = s2_every(1.0, 0.1, ^{
         S2Session *s = w; if (!s) return;
-        int pl = s2_player(s->_pad); uint8_t l[4] = {s2_led_pattern[pl >= 0 && pl < 8 ? pl : 0], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
+        uint8_t l[4] = {s2_led_pattern[s2_shown(s->_pad, s->_pid)], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
         CBCharacteristic *ch = s->_viaVc ? s->_vc : s->_wr;
         size_t n = [s frameCmd:f cap:sizeof f cmd:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:l len:4];
         if (ch && n) [s->_peripheral writeValue:[NSData dataWithBytes:f length:n] forCharacteristic:ch type:CBCharacteristicWriteWithoutResponse];
@@ -467,14 +477,15 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 - (void)leavePair {
     s2_pad *old = _pad; int was = s2_player(old), side = _pid == S2_PID_JOYCON_R;
     s2_pad *p = calloc(1, sizeof *p); if (!p) return;
-    snprintf(p->name, sizeof p->name, "%s", "Joy-Con 2");
+    s2_name_alone(p, _pid); old->alone = 1;
     s2_dev *d = s2_dev_of(old, _pid), *nd = s2_dev_of(p, _pid); *nd = *d; memset(d, 0, sizeof *d);
     s2_joy_release(was, side); s2_sync_sides(old); if (g_front.read) g_front.read(old);
     p->next = g_pads; g_pads = p; _pad = p;
     if (!g_front.attach || !g_front.attach(p)) {   // no free player: back into the pair
         LOG("[sw2] %s: no free player to play alone, it stays in the pair", s2_kind(_pid));
-        s2_pad_unlink(p); *d = *nd; _pad = old; free(p); s2_sync_sides(old); return;
+        s2_pad_unlink(p); *d = *nd; _pad = old; old->alone = 0; free(p); s2_sync_sides(old); return;
     }
+    for (S2Session *o in g_sessions.allValues) if ((o == self || o->_pad == old) && o->_serial[0]) [g_alone addObject:@(o->_serial)];   // both play alone, also after a reconnect
     s2_sync_sides(p); _player = s2_player(p);
     if (g_front.read) g_front.read(p);
     [self playerSync];   // waiting for a press, the held SL + SR are that press: read() made it a player just now
@@ -488,9 +499,19 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     s2_joy_release(was, side);
     if (was >= 0) { dm_motion_clear_hid(was); if (g_joy) dm_joy_attach(was, 0); }
     s2_pad_unlink(old); if (g_front.detach) g_front.detach(old); free(old);
+    into->alone = 0; [g_alone removeObject:@(_serial)]; [g_alone removeObject:@(stay->_serial)];
     _pad = into; s2_sync_sides(into); if (g_front.read) g_front.read(into);
     LOG("[sw2] %s and %s play as one pair now: player %d (L + R held)", s2_kind(stay->_pid), s2_kind(_pid), s2_player(into) + 1);
     [self setLEDs:nil];
+}
+// The game joins two lone Joy-Cons (dm_joy_join): as holding L + R on them does
++ (void)joinPlayer:(int)from into:(int)into {
+    S2Session *mover = nil, *stay = nil;
+    for (S2Session *s in g_sessions.allValues) {
+        if (!s->_live || !s->_pad || s->_pid == S2_PID_PRO || s->_pad->st.left.have == s->_pad->st.right.have) continue;
+        int pl = s2_player(s->_pad); if (pl == from) mover = s; else if (pl == into) stay = s;
+    }
+    if (mover && stay && mover->_pid != stay->_pid) [mover joinPadOf:stay];
 }
 // ---- CBPeripheralDelegate ----
 - (void)peripheral:(CBPeripheral *)p didDiscoverServices:(NSError *)e {
@@ -613,6 +634,9 @@ void dm_switch2_active(int on) {
 }
 
 static S2Central *g_delegate;
+static void s2_join_players(int into, int from) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [S2Session joinPlayer:from into:into]; });
+}
 static void s2_central_start(void) { g_central = [[CBCentralManager alloc] initWithDelegate:g_delegate queue:nil options:nil]; }
 // The rumble tick runs while a controller is connected (attachPad starts it, s2_session_closed stops it with the last one), not for the whole game
 static void s2_rumble_timer(void) {
@@ -647,6 +671,8 @@ int dm_switch2_start(const dm_switch2_front *front) {
     e = getenv("DM_SW2_MAP"); if (e && !(g_map_set = s2_map_parse(e, g_map))) LOG("[sw2] DM_SW2_MAP is not six numbers of 1..6 (signs allowed), like -1,-2,-3,4,5,6: using the built-in maps");
     e = getenv("DM_SW2_GYRO_DPS"); if (e && atof(e) > 0) g_gyro = (float)atof(e) * 3.14159265358979323846f / 180.f;
     g_sessions = [NSMutableDictionary new];
+    g_alone = [NSMutableSet new];
+    if (g_joy) atomic_store(&dm_joy_join, s2_join_players);
     g_delegate = [S2Central new];
     unsigned v[6]; char sep; e = getenv("DM_SW2_HOST");
     if (e && sscanf(e, "%x%c%x%c%x%c%x%c%x%c%x", &v[0], &sep, &v[1], &sep, &v[2], &sep, &v[3], &sep, &v[4], &sep, &v[5]) == 11) { for (int i = 0; i < 6; i++) g_host[i] = (uint8_t)v[5 - i]; g_host_known = 1; }

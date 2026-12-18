@@ -432,7 +432,7 @@ class Registry(unittest.TestCase):
         locate = rule['locate']
 
         plt_alloc, plt_pages, plt_qmi = 0x100, 0x110, 0x120
-        va_init, mid_fn, thunk, caller_fn, qmi_fn, qmi_fn2 = 0x200, 0x400, 0x4fc, 0x600, 0x800, 0xa00
+        va_init, mid_fn, thunk, caller_fn, qmi_pre, qmi_fn, qmi_fn2 = 0x200, 0x400, 0x4fc, 0x600, 0x780, 0x800, 0xa00
 
         def b_imm26(op, pc, tgt):
             return op | (((tgt - pc) // 4) & 0x3ffffff)
@@ -450,6 +450,8 @@ class Registry(unittest.TestCase):
             wrong_32g=False,
             dup_caller=False,
             wrong_16g=False,
+            drop_qmi_pre=False,
+            drop_256m=False,
             qmi_no_ret=False,
             dup_qmi=False,
         ):
@@ -512,6 +514,29 @@ class Registry(unittest.TestCase):
             if wrong_16g:
                 w16 = 0xd2c00100 | r_cap  # 32 GiB instead of 16 GiB
 
+            # Startup precomputed GPU budget (QMI fn 1): stores aligned 16 GiB-capped budget beside mov w11, #0x10000000.
+            off16_pre = 8
+            if not drop_qmi_pre:
+                r_pre_cap = 10 if not two_hop else r_cap
+                w16_pre = (0xd2c00080 | r_pre_cap) if use_movz else (0xb25e03e0 | r_pre_cap)
+                if wrong_16g:
+                    w16_pre = 0xd2c00100 | r_pre_cap
+                qp = [
+                    0xd503237f,
+                    b_imm26(0x94000000, qmi_pre + 4, plt_qmi),
+                    w16_pre,
+                    0xd503201f,  # nop (scheduled work between mov and cmp)
+                    0xd503201f,
+                    0x52a2000b if not drop_256m else 0x52a1000b,  # mov w11, #0x10000000
+                    0xeb00001f | (r_val << 5) | (r_pre_cap << 16),
+                    0x9a803000 | (r_pre_cap << 16) | (r_val << 5) | r_val,
+                    0x926a3000 | (r_val << 5) | r_val,
+                    (0xa9002920 | r_val) if two_hop else (0xf9000120 | r_val),  # stp / str x{r_val}, [x9]
+                    0xd65f0fff,
+                ]
+                cw.append((qmi_pre, qp))
+                funcs[qmi_pre] = qmi_pre + len(qp) * 4
+
             def make_qmi(base):
                 q = [
                     0xd503237f,
@@ -545,21 +570,23 @@ class Registry(unittest.TestCase):
                     (plt_qmi, '_ZN2nn2os15QueryMemoryInfoEPNS0_10MemoryInfoE'),
                 ],
             )
-            return mod, (caller_fn, off32), (qmi_fn, off16)
+            return mod, (caller_fn, off32), (qmi_pre, off16_pre), (qmi_fn, off16)
 
-        # Positive 1: RE Village / RE Requiem form (direct caller, x4 = 32 GiB, movz encodings).
-        mod1, (cf1, off32_1), (qf1, off16_1) = build(two_hop=False, use_movz=True, r_val=8, r_cap=9)
+        # Positive 1: RE Village / RE Requiem form (direct caller, x4 = 32 GiB, movz encodings, str in QMI fn 1).
+        mod1, (cf1, off32_1), (qp1, off16p_1), (qf1, off16_1) = build(two_hop=False, use_movz=True, r_val=8, r_cap=9)
         hits1 = locate(mod1)
-        self.assertEqual([h[0] for h in hits1], [cf1, qf1])
+        self.assertEqual([h[0] for h in hits1], [cf1, qp1, qf1])
         self.assertEqual(hits1[0][1][0][:3], (off32_1, '0401c0d2', '0400aad2'))
-        self.assertEqual(hits1[1][1][0][:3], (off16_1, '8900c0d2', '0900b6d2'))
+        self.assertEqual(hits1[1][1][0][:3], (off16p_1, '8a00c0d2', '0a00b6d2'))
+        self.assertEqual(hits1[2][1][0][:3], (off16_1, '8900c0d2', '0900b6d2'))
 
-        # Positive 2: PRAGMATA / MH Stories 3 form (2-hop caller through non-FDE thunk, x3 = 32 GiB, orr encodings, x10/x11).
-        mod2, (cf2, off32_2), (qf2, off16_2) = build(two_hop=True, use_movz=False, r_val=10, r_cap=11)
+        # Positive 2: PRAGMATA / MH Stories 3 form (2-hop caller through non-FDE thunk, x3 = 32 GiB, orr encodings, stp in QMI fn 1).
+        mod2, (cf2, off32_2), (qp2, off16p_2), (qf2, off16_2) = build(two_hop=True, use_movz=False, r_val=10, r_cap=11)
         hits2 = locate(mod2)
-        self.assertEqual([h[0] for h in hits2], [cf2, qf2])
+        self.assertEqual([h[0] for h in hits2], [cf2, qp2, qf2])
         self.assertEqual(hits2[0][1][0][:3], (off32_2, 'e3035db2', '0300aad2'))
-        self.assertEqual(hits2[1][1][0][:3], (off16_2, 'eb035eb2', '0b00b6d2'))
+        self.assertEqual(hits2[1][1][0][:3], (off16p_2, 'eb035eb2', '0b00b6d2'))
+        self.assertEqual(hits2[2][1][0][:3], (off16_2, 'eb035eb2', '0b00b6d2'))
 
         for label, bad_mod in (
             ('wrong_alloc_import', build(alloc_sym='_ZN2nn2os17FreeAddressRegionEm')[0]),
@@ -569,6 +596,8 @@ class Registry(unittest.TestCase):
             ('wrong_32g', build(wrong_32g=True)[0]),
             ('dup_caller', build(dup_caller=True)[0]),
             ('wrong_16g', build(wrong_16g=True)[0]),
+            ('missing_qmi_pre', build(drop_qmi_pre=True)[0]),
+            ('missing_256m', build(drop_256m=True)[0]),
             ('qmi_no_ret_x0', build(qmi_no_ret=True)[0]),
             ('dup_qmi', build(dup_qmi=True)[0]),
         ):

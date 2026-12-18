@@ -239,18 +239,19 @@ def _locate_re_engine_va_reserve(module):
     if va_cut is None:
         raise MatchError('RE Engine 32 GiB virtual-allocator caller not found within 4 hops')
 
-    # 2. Unique QueryMemoryInfo GPU pool sizer returning min(avail, 16 GiB) & 0x7ffc00000 in x0.
-    qmi_hits = []
+    # 2. Both QueryMemoryInfo GPU pool budget functions clamping min(avail, 16 GiB) & 0x7ffc00000:
+    #    - startup precomputed budget (QMI fn 1): stores the aligned result beside mov wK, #0x10000000 (256 MiB);
+    #    - on-demand pool sizer (QMI fn 2): returns the aligned result directly in x0 followed by ret/retab.
+    #    RE Requiem takes QMI fn 1's cached value via QMI fn 2's early-return flag; RE Village and PRAGMATA take QMI fn 2.
+    qmi_pre_hits, qmi_ret_hits = [], []
     for fn in module.callers('_ZN2nn2os15QueryMemoryInfoEPNS0_10MemoryInfoE'):
         end = module.functions[fn]
         fws = ws[fn // 4:end // 4]
         for k, w in enumerate(fws):
-            if (w & 0xfffffc1f) != 0x926a3000:  # and x0, xA, #0x7ffc00000
+            if (w & 0xfffffc00) != 0x926a3000:  # and x{r_dst}, x{r_val}, #0x7ffc00000
                 continue
-            if not any(fws[j] in (0xd65f03c0, 0xd65f0fff) for j in range(k + 1, min(len(fws), k + 4))):
-                continue
-            r_val = (w >> 5) & 31
-            # Expect: mov xR, #0x400000000; ... cmp x{r_val}, xR; ... csel x{r_val}, x{r_val}, xR, lo
+            r_dst, r_val = w & 31, (w >> 5) & 31
+            # Expect: mov x{r_cap}, #0x400000000; ... cmp x{r_val}, x{r_cap}; ... csel x{r_val}, x{r_val}, x{r_cap}, lo
             csel_hits = [j for j in range(max(0, k - 4), k)
                          if (fws[j] & 0xffe0fc1f) == (0x9a803000 | r_val) and ((fws[j] >> 5) & 31) == r_val]
             if not csel_hits:
@@ -262,23 +263,42 @@ def _locate_re_engine_va_reserve(module):
             if not cmp_hits:
                 continue
             j_cmp = cmp_hits[-1]
-            mov16 = [j for j in range(max(0, j_cmp - 4), j_cmp)
-                     if (fws[j] & ~0x1f) in (0xd2c00080, 0xb25e03e0) and (fws[j] & 31) == r_cap]
-            if len(mov16) != 1:
+            # Walk back across straight-line instructions (up to 16 insns: QMI fn 1 schedules adrp/str between mov and cmp).
+            k16 = None
+            for j in range(j_cmp - 1, max(-1, j_cmp - 17), -1):
+                u = fws[j]
+                if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                    break
+                if (u & ~0x1f) in (0xd2c00080, 0xb25e03e0) and (u & 31) == r_cap:
+                    k16 = j
+                    break
+            if k16 is None:
                 continue
-            k16 = mov16[0]
-            qmi_hits.append((
-                fn,
-                [(
-                    k16 * 4,
-                    struct.pack('<I', fws[k16]).hex(),
-                    struct.pack('<I', 0xd2b60000 | r_cap).hex(),
-                    f'RE Engine GPU pool sizer cap: mov x{r_cap},#0x400000000 (16 GiB) → #0xb0000000 (2.75 GiB)',
-                )],
-            ))
-    if len(qmi_hits) != 1:
-        raise MatchError(f'expected 1 RE Engine 16 GiB GPU pool sizer, found {len(qmi_hits)}')
-    return [va_cut, qmi_hits[0]]
+            if r_dst == 0 and any(fws[j] in (0xd65f03c0, 0xd65f0fff) for j in range(k + 1, min(len(fws), k + 4))):
+                qmi_ret_hits.append((
+                    fn,
+                    [(
+                        k16 * 4,
+                        struct.pack('<I', fws[k16]).hex(),
+                        struct.pack('<I', 0xd2b60000 | r_cap).hex(),
+                        f'RE Engine GPU pool sizer cap: mov x{r_cap},#0x400000000 (16 GiB) → #0xb0000000 (2.75 GiB)',
+                    )],
+                ))
+            elif (any((fws[j] & 0xffc0001f) == (0xf9000000 | r_dst) or (fws[j] & 0xffc0001f) == (0xa9000000 | r_dst)
+                      for j in range(k + 1, min(len(fws), k + 3)))
+                  and any((fws[j] & ~0x1f) == 0x52a20000 for j in range(max(0, k - 10), min(len(fws), k + 6)))):
+                qmi_pre_hits.append((
+                    fn,
+                    [(
+                        k16 * 4,
+                        struct.pack('<I', fws[k16]).hex(),
+                        struct.pack('<I', 0xd2b60000 | r_cap).hex(),
+                        f'RE Engine startup GPU budget cap: mov x{r_cap},#0x400000000 (16 GiB) → #0xb0000000 (2.75 GiB)',
+                    )],
+                ))
+    if len(qmi_pre_hits) != 1 or len(qmi_ret_hits) != 1:
+        raise MatchError(f'expected 1 RE Engine startup GPU budget and 1 GPU pool sizer, found {len(qmi_pre_hits)} and {len(qmi_ret_hits)}')
+    return [va_cut, qmi_pre_hits[0], qmi_ret_hits[0]]
 
 
 def check_lets_go_period_table(module, start):

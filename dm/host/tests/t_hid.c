@@ -134,6 +134,11 @@ static void t_npads(void) {
     dm_pad_players(0x3);
     CHECK(g_signals == 1 && g_signalled == ev1, "No2's style event signalled when player 2's controller connects");
     CHECK(h_hid_GetStyle(&(uint32_t){1}) == STYLE_FULLKEY, "player 2 is a full-key controller on No2");
+    dm_pad_set_player(1, DM_BTN_B, 0, 0, 0, 0);
+    dm_pad_set_player(1, DM_BTN_RSL, -STICK_THRESH - 1, STICK_THRESH, 0, 0);
+    dm_pad_set(DM_BTN_Y, 100, 0, 0, STICK_THRESH + 1);
+    CHECK(dm_cheats_keys() == (DM_BTN_Y | (1u << 16) | (1u << 21)), "cheats merge stick directions and omit rail buttons and released presses");
+    CHECK(buttons_of(1, STYLE_FULLKEY) == DM_BTN_B, "the cheat read leaves player 2's latched press for the game");
     dm_pad_set_player(1, DM_BTN_B, 300, 0, 0, 0); dm_pad_set(DM_BTN_Y, 0, 0, 0, 0);
     CHECK(buttons_of(1, STYLE_FULLKEY) == DM_BTN_B && lx_of(1) == 300, "player 2 reads its own controller");
     CHECK(buttons_of(0, STYLE_FULLKEY) == DM_BTN_Y && lx_of(0) == 0, "player 1 does not see player 2");

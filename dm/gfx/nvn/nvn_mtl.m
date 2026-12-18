@@ -30865,10 +30865,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
         again++; draw_(dw, di); again--; return;
     }
-    // sb_note turned a shader's length-table tests on: a pipeline fetched without them (pso_flags bit 4 clear) is fetched again (the next fetch sees sb_live)
+    // sb_note turned a shader's length-table tests on: a pipeline fetched without them (pso_flags bit 6 clear) is fetched again (the next fetch sees sb_live)
     if (__builtin_expect(g_sb_flip, 0)) {
         g_sb_flip = 0;
-        if (!(pso_flags & 16)) {
+        if (!(pso_flags & 64)) {
             if (g_mtk.on) {
                 id<MTLRenderPipelineState> rps = mtk_pso(pr);
                 if (!rps) { g_mtk.miss = 1; return; }

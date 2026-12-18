@@ -377,6 +377,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [MLB The Show 26](0100AA7024094000/README.md) | `0100AA7024094000` | 1.0.20 (Mac Exhibition checked) | 19.3.11 | San Diego Studio | NVN | — |
 | [Monster Boy and the Cursed Kingdom](01006F7001D10000/README.md) | `01006F7001D10000` | 1.0.5 | 8.3.1 | Game Atelier's engine, NintendoSDK_movie | NVN | — |
 | [Monster Hunter Rise](0100B04011742000/README.md) | `0100B04011742000` | 16.0.2 | 11.4.3 | Capcom's RE Engine | NVN | [60 fps target](0100B04011742000/README.md#frame-rate) |
+| [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](0400D1E0237CC000/README.md) | `0400D1E0237CC000` | 1.1.10 (Switch 2, Mac Broadleaf Basin tested) | 20.5.15 (Ounce) | Capcom's RE Engine, Havok, Wwise | NVN2 | — |
 | [Monster Train 2](010051701FB46000/README.md) | `010051701FB46000` | 1.1.1 | 18.3.5 | Unity 2022.3.54f1 IL2CPP | NVN | <!-- frame-rate-note --> [60 fps mode](010051701FB46000/README.md#frame-rate) |
 | [Monument Valley](0100A0D02127E000/README.md) | `0100A0D02127E000` | 1.0.643 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, FMOD | NVN | — |
 | [Monument Valley 2](010078C021280000/README.md) | `010078C021280000` | 1.0.385 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, Wwise | NVN | — |

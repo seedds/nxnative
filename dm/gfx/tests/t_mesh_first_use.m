@@ -147,6 +147,70 @@ int main(void) { @autoreleasepool {
         }
         P(nvnQueueFinish)(&queue); mtl_drain(); mtl_tex_release(&bc); mtl_tex_release(&bd); P(nvnMemoryPoolFinalize)(&rp); free(rec);
     }
+    // A task / mesh shader sampling a format view whose texture needs tex_upgrade (which closes the render pass and opens a Metal 4 blit compute encoder)
+    // must re-encode the draw in a fresh render pass instead of issuing drawMeshThreadgroupsWithIndirectBuffer onto the blit compute encoder.
+    {
+        id<MTLLibrary> ulib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct V { float4 position [[position]]; }; struct Block { uint first; };\n"
+            "struct Args { texture2d<uint> t [[id(0)]]; };\n"
+            "using Mesh = metal::mesh<V, void, 3, 1, metal::topology::triangle>;\n"
+            "[[object]] void ob(object_data Block& b [[payload]], mesh_grid_properties grid, uint otg [[threadgroup_position_in_grid]], constant uint* draw [[buffer(29)]]) {\n"
+            "  b.first = draw[1] + otg; grid.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+            "[[mesh]] void mu(Mesh m, const object_data Block& b [[payload]], constant Args& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {\n"
+            "  if (tid) return; uint v = a.t.read(uint2(0, 0)).x; float z = (v == 0x3c003800u) ? 0.25f : 0.75f;\n"
+            "  m.set_vertex(0, V{float4(-1,-1,z,1)}); m.set_vertex(1, V{float4(3,-1,z,1)}); m.set_vertex(2, V{float4(-1,3,z,1)});\n"
+            "  m.set_index(0,0); m.set_index(1,1); m.set_index(2,2); m.set_primitive_count(1); }\n"
+            "fragment float4 fc() { return float4(0,1,0,1); }\n"
+            options:nil error:&error];
+        require(ulib != nil, "mesh texture-upgrade shader compiles");
+        NvShader *ums = shader(ulib, @"mu", 4), *ufs = shader(ulib, @"fc", 1);
+        ums->mesh_kind = 2; ums->mesh_notask = 1; ums->mesh_threads = 32;
+        ums->mesh_obj = [ulib newFunctionWithName:@"ob"]; require(ums->mesh_obj != nil, "upgrade mesh object fn exists");
+        ums->ae = [ums->fn newArgumentEncoderWithBufferIndex:0]; ums->arg_len = ums->ae.encodedLength;
+        ums->rf.nb = 1; ums->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_UINT, .reg = 0, .aid = 0};
+        ufs->rf.color_mask = 1;
+        prog_t up = {.magic = MAGIC('P','R','O','G'), .serial = nvn_new_serial()};
+        NvProg *up_o = [NvProg new]; up_o->sh[4] = ums; up_o->sh[1] = ufs; serial_put(up.serial, up_o);
+        tex_t src = {.magic = MAGIC('T','E','X',0), .serial = nvn_new_serial()};
+        src.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RG16F, .width = 4, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        MTLTextureDescriptor *sd = tex_desc(&src, 0);
+        require(!(sd.usage & MTLTextureUsagePixelFormatView), "RG16F texture starts without PixelFormatView");
+        id<MTLTexture> stex = [g_dev newTextureWithDescriptor:sd]; res_add(stex); serial_put(src.serial, stex);
+        uint32_t word[4] = {0x3c003800u, 0, 0, 0};
+        id<MTLBuffer> sbuf = [g_dev newBufferWithBytes:word length:sizeof word options:MTLResourceStorageModeShared]; res_add(sbuf);
+        mtl_sub_begin();
+        enc_b_copy_buffer_texture(blit(), sbuf, 0, 16, 16, MTLSizeMake(4, 1, 1), stex, 0, 0, MTLOriginMake(0, 0, 0));
+        require(mtl_wait(mtl_sub_commit(), 5000000000ull), "seed texture upload completes");
+        view_t sv = {0}; sv.set_format = 1; sv.format = NVN_FORMAT_R32UI;
+        int tid = 42; mtl_reg_tex(tid, &src, &sv);
+        uint32_t *rec = NULL; require(!posix_memalign((void **)&rec, getpagesize(), 65536), "upgrade indirect record allocated");
+        memset(rec, 0, 65536); rec[0] = 1; rec[1] = 0;
+        NVNmemoryPool rp; NVNmemoryPoolBuilder rb = {0}; P(nvnMemoryPoolBuilderSetDefaults)(&rb); P(nvnMemoryPoolBuilderSetDevice)(&rb, &device);
+        P(nvnMemoryPoolBuilderSetStorage)(&rb, rec, 65536); P(nvnMemoryPoolBuilderSetFlags)(&rb, 0x24);
+        require(P(nvnMemoryPoolInitialize)(&rp, &rb), "upgrade record pool initialized");
+        typedef void (*DrawMeshTasksIndirect)(NVNcommandBuffer *, NVNbufferAddress);
+        DrawMeshTasksIndirect drawi = (DrawMeshTasksIndirect)nvn_lookup("nvnCommandBufferDrawMeshTasksIndirect");
+        uint64_t up_before = g_pfv_upgrades;
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, colors, NULL, (const NVNtexture *)&depth, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, viewport); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferSetDepthRange)(&command, 0, 1); P(nvnCommandBufferBindDepthStencilState)(&command, &ds);
+        P(nvnCommandBufferClearDepthStencil)(&command, 1, 1, 0, 0); P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, (const NVNprogram *)&up, 0xc3);
+        NVNtextureHandle h = (NVNtextureHandle)tid;
+        P(nvnCommandBufferBindTexture)(&command, NVN_SHADER_STAGE_TESS_EVALUATION, 0, h);
+        drawi(&command, P(nvnMemoryPoolGetBufferAddress)(&rp));
+        NVNcommandHandle handle = P(nvnCommandBufferEndRecording)(&command);
+        P(nvnQueueSubmitCommands)(&queue, 1, &handle); P(nvnQueueFinish)(&queue);
+        CHECK(g_pfv_upgrades > up_before, "mesh shader texture view triggered tex_upgrade mid-pass");
+        id<MTLBuffer> pixels = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared]; res_add(pixels);
+        mtl_sub_begin();
+        enc_b_copy_texture_buffer(blit(), tex_mtl(&depth), 0, 0, MTLOriginMake(0,0,0), MTLSizeMake(W,H,1), pixels, 0, W * 4, W * H * 4);
+        require(mtl_wait(mtl_sub_commit(), 5000000000ull), "upgrade readback finishes"); CHECK(!mtl_last_commit_error(), "no Metal error after mid-pass mesh tex_upgrade");
+        const float *z = pixels.contents; int ok = 1; for (int i = 0; i < W * H; i++) ok &= z[i] == 0.25f;
+        CHECK(ok, "indirect mesh draw re-encoded cleanly and read upgraded R32UI texture");
+        res_remove(pixels); res_remove(sbuf); mtl_tex_release(&src); P(nvnMemoryPoolFinalize)(&rp); free(rec);
+    }
     P(nvnQueueFinish)(&queue); mtl_drain();
     P(nvnCommandBufferFinalize)(&command); mtl_tex_release(&color); mtl_tex_release(&depth);
     P(nvnMemoryPoolFinalize)(&pool); free(memory); P(nvnQueueFinalize)(&queue); P(nvnDeviceFinalize)(&device);

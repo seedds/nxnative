@@ -269,7 +269,7 @@ int main(void) { @autoreleasepool {
     CHECK("Domain shader (pr->sh[0], stage 4) slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     rp_end();
 
-    // Pass 12 (relaxed): task shader late-resolved texture (unresolved at ad_draw, resolved before ad_draw_stage) triggers mid-pass flush.
+    // Pass 12 (relaxed): unresolved task shader slot texture does not poison g_ad_seen; once resolved, ad_draw flushes.
     ad_clear(); ad_note(d1);
     S.tex[3][0] = 6;   // host tid 70 (not in g_treg yet)
     NvShader *ts_tex = [NvShader new]; ts_tex->stage = 3;
@@ -279,10 +279,10 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_raster);
-    CHECK("Unresolved task slot texture does not poison seen cache before encode_args", g_ad_mid == mid0 && g_ad_flushed == 0);
+    CHECK("Unresolved task slot texture does not poison seen cache", g_ad_mid == mid0 && g_ad_flushed == 0);
     reg_view(64 + 6, t2_view);
-    ad_draw_stage(ts_tex, 3);
-    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw_stage once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    ad_draw(p_raster);
+    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     g_mtk.on = 0; g_mtk.ts = nil;
     rp_end();
 

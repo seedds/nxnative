@@ -415,7 +415,7 @@ static void reset_env(void) {
     g_players_mask = 0;
     g_press_to_join = g_merge = 0;
     g_cp_polls = g_reads = g_attaches = g_detaches = 0;
-    g_gip_port = NULL; g_gip_iter = 0; g_xusb_iter = 0;
+    g_gip_port = NULL; g_gip_iter = 0; g_gip_ff_iter = 0; g_xusb_iter = 0;
     unsetenv("DM_XUSB"); unsetenv("DM_GIP_PADS"); unsetenv("DM_XUSB_LOG"); unsetenv("DM_GIP_LOG");
 }
 
@@ -538,6 +538,39 @@ int main(void) {
     reset_env();
     setenv("DM_GIP_PADS", "0", 1);
     [g_registry addObjectsFromArray:@[xnode, gnode]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);
+
+    // 7. Vendor-specific (0xFF/0xFF/0xFF) Xbox One GIP pad (e.g. PowerA 24c6:541a) with 0xFF/0x47/0xD0 interface
+    reset_env();
+    TestUSBNode *pa_node = make_usb_node("Xbox ONE Pro Ex mini", 0x24c6, 0x541a, 0xff, 0xff, 0xff, gcfg, goff, 0xff, 0x47, 0xd0, YES);
+    TestUSBNode *xnode_co = make_usb_node("PDP Xbox 360", 0x0e6f, 0x0301, 0xff, 0xff, 0xff, xcfg, xoff, 0xff, 0x5d, 0x01, YES);
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 2 && g_players_mask == 0x3);
+    gip_pad *xpad_co = g_gippads, *pa_pad = g_gippads ? g_gippads->next : NULL;
+    CHECK(pa_pad && xpad_co && pa_pad->xusb == 0 && xpad_co->xusb == 1);
+    if (pa_pad) {
+        CHECK(pa_pad->vid == 0x24c6 && pa_pad->pid == 0x541a);
+        CHECK(pad_out_pipe(pa_pad) != nil && pad_out_pipe(pa_pad).pendingHandlers.count == 3);   // power-on + PowerA rumble start & stop
+        uint8_t gr[18] = {GIP_CMD_INPUT, 0, 1, 14, 0x20};   // Xbox B -> Switch A
+        [pad_in_pipe(pa_pad) completeNext:kIOReturnSuccess bytes:gr length:sizeof gr];
+        CHECK(g_reads == 1 && g_player_btn[0] == DM_BTN_A);
+    }
+
+    // DM_XUSB=0 still matches ff/ff/ff GIP pad; DM_GIP_PADS=0 skips it while keeping XUSB active
+    reset_env();
+    setenv("DM_XUSB", "0", 1);
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 1 && g_gippads && !g_gippads->xusb && g_gippads->vid == 0x24c6 && !g_gippads->next);
+
+    reset_env();
+    setenv("DM_GIP_PADS", "0", 1);
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
     gippad_start();
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
     CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);

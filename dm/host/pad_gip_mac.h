@@ -2,7 +2,7 @@
 // alongside front_mac.m's GameController players.
 // front_mac.m defines the slot side (gippad_attach / gippad_detach / gippad_read): a pad is a player from its connection, as a GameController controller is; an Xbox One pad's
 // Xbox button is Home (XUSB Guide, rumble and player lights are not read yet).
-// Matched: a USB device of GIP's class (0xFF / 0x47 / 0xD0) or XUSB's class (0xFF / 0xFF / 0xFF with an 0xFF / 0x5D / 0x01 interface) that no driver has GIPPAD_WAIT seconds
+// Matched: a USB device of GIP's class (0xFF / 0x47 / 0xD0) or vendor-specific class (0xFF / 0xFF / 0xFF with an 0xFF / 0x47 / 0xD0 GIP or 0xFF / 0x5D / 0x01 XUSB interface) that no driver has GIPPAD_WAIT seconds
 // after it appeared (gip_claimed), so a pad macOS's Xbox driver takes (Microsoft's) stays with GameController and is never read twice. The device is configured without matching
 // drivers to its interfaces (only when not configured yet and its configuration descriptor holds a controller interface), its controller interface opened, init packets sent for
 // GIP (pad_gip_init), and its interrupt IN pipe read into a reusable DMA buffer; a GIP pad announcing itself again (a reset) clears its state and gets the init packets again.
@@ -24,7 +24,7 @@ typedef struct gip_pad {
 } gip_pad;
 static gip_pad *g_gippads;
 static IONotificationPortRef g_gip_port;
-static io_iterator_t g_gip_iter, g_xusb_iter;
+static io_iterator_t g_gip_iter, g_gip_ff_iter, g_xusb_iter;
 static int g_gip_log, g_xusb_log;
 #define GIPPAD_WAIT 1.5
 static void gippad_attach(gip_pad *d);
@@ -191,7 +191,7 @@ static void gip_open(uint64_t entry, int xusb, int tries, int configured) {
     if (!in_cap) {
         if (any_if) {
             if (err) LOG("[RED] %s pad '%s': cannot open its interface (%s)", kind, d->name, err.localizedDescription.UTF8String);
-            else if (!xusb || g_xusb_log) LOG("controller '%s' (%04x:%04x): no usable %s interface, not read", d->name, d->vid, d->pid, kind);
+            else if (xusb ? g_xusb_log : g_gip_log) LOG("controller '%s' (%04x:%04x): no usable %s interface, not read", d->name, d->vid, d->pid, kind);
         }
         gip_close(d); free(d);
         if (!any_if) {   // the interface is registered a moment after the configuration
@@ -236,6 +236,7 @@ static void gippad_start(void) {
     if (gip_on) {
         if (gip_watch(0, GIP_IF_CLASS, GIP_IF_SUBCLASS, GIP_IF_PROTOCOL, &g_gip_iter)) ok = 1;
         else LOG("[RED] Xbox One pads: cannot watch USB devices; only GameController controllers are read");
+        if (gip_watch(0, XUSB_DEV_CLASS, XUSB_DEV_SUBCLASS, XUSB_DEV_PROTOCOL, &g_gip_ff_iter)) ok = 1;
     }
     if (xusb_on) {
         if (gip_watch(1, XUSB_DEV_CLASS, XUSB_DEV_SUBCLASS, XUSB_DEV_PROTOCOL, &g_xusb_iter)) ok = 1;

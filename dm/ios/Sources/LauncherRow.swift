@@ -161,6 +161,7 @@ enum Symbols {
         "DM_ROTATION": "rotate.right",
         "DM_SHOW_FPS": "gauge.with.dots.needle.67percent",
         "DM_TOUCH_HAPTICS": "hand.tap",
+        "DM_TOUCH_STICK": "hand.point.up.left",
         "DM_MENU_BUTTON": "gearshape",
         "DM_RUMBLE": "water.waves",
         "DM_RUMBLE_GAIN": "dial.medium",

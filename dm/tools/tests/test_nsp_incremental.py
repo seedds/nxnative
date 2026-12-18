@@ -1309,6 +1309,40 @@ class UeShaderDecodeStamp(Base):
         self._decode(d)
         self.assertIn(raw3, next(iter(self._outputs(d).values())))
 
+    def test_dlc_pak_shader_archives_decode_reuse_invalidate_and_clean(self):
+        import romfs_image
+        d = self.tmp / 'dlc_base'; (d / 'ExeFS').mkdir(parents=True); (d / 'ExeFS/main').write_bytes(b'main-v1')
+        self._make_pak(d, b'LSLG-base-0000')
+        dlc_src = self.tmp / 'dlc_src'; dlc_src.mkdir()
+        dlc_img = self.tmp / '12.img'
+        def pack_dlc(shader_bytes):
+            arch = self.v8_fix.v1_archive([(b'\x02' * 20, shader_bytes, len(shader_bytes), 3)])
+            self.v8_fix.pak(dlc_src / 'pakchunk2161-Switch.pak', [('ShaderArchive-Chunk2161-SF_GLSL_SWITCH.ushaderbytecode', arch, False)])
+            romfs_image.pack(dlc_src, dlc_img)
+        pack_dlc(b'LSLG-dlc--1111')
+        self.assertTrue(nsp._dlc_has_ue_archives([dlc_img], d / 'ExeFS/main', REPO))
+        with mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        aoc_file = self.work / 'aoc_ue_shaders/12/ShaderArchive-Chunk2161-SF_GLSL_SWITCH.ushaderbytecode'
+        self.assertTrue(aoc_file.is_file())
+        self.assertIn(b'LSLG-dlc--1111', aoc_file.read_bytes())
+        # Unchanged rerun reuses both base and DLC archives without calling uepak.job
+        with mock.patch.object(self.uepak, 'job', side_effect=AssertionError('should reuse unchanged base and DLC UE shaders')), \
+             mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        # Updating the DLC image invalidates and re-decodes only the DLC archive
+        pack_dlc(b'LSLG-dlc--2222')
+        with mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), \
+             mock.patch.object(self.uepak, 'job', wraps=self.uepak.job) as job_spy, \
+             mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        self.assertEqual(job_spy.call_count, 1)
+        self.assertIn(b'LSLG-dlc--2222', aoc_file.read_bytes())
+        # Building without DLC removes stale aoc_ue_shaders
+        with mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[])
+        self.assertFalse((self.work / 'aoc_ue_shaders').exists())
+
 
 class RewriteWorkers(Base):
     def test_explicit_workers_override_the_automatic_module_budget(self):

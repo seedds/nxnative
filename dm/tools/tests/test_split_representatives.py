@@ -52,12 +52,17 @@ class Representatives(unittest.TestCase):
         return dict(os.environ, DM_GAME='01007BB017812000', J=str(workers), DM_SPLIT_REGISTERED_MAP='',
                     DM_UE_SHADERS=str(self.root / 'ue_shaders'), DM_GLSLC_CAPTURE=str(self.root / 'glslc_capture'))
 
-    def split(self, workers=1, versions=()):
+    def split(self, workers=1, versions=(), dlc_roms=(), extra_env=None):
         out = [self.root / name for name in ('pkg', 'map.tsv', 'facts.tsv', 'pairs.tsv', 'pso.tsv')]
         roms = ','.join(str(r) for r, _ in [(self.rom, self.main), *versions])
         mains = ','.join(str(m) for _, m in [(self.rom, self.main), *versions])
-        result = subprocess.run([sys.executable, REPO / 'dm/gfx/tools/shader_split.py', roms, mains, *out],
-                                capture_output=True, text=True, env=self.split_env(workers))
+        cmd = [sys.executable, REPO / 'dm/gfx/tools/shader_split.py', roms, mains, *out]
+        if dlc_roms:
+            cmd.append(','.join(str(r) for r in dlc_roms))
+        env = self.split_env(workers)
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('[RED]', result.stdout + result.stderr)
         rows = [line.split('\t') for line in out[1].read_text().splitlines()
@@ -167,6 +172,21 @@ class Representatives(unittest.TestCase):
             ss.skey(*a): ('vs_other.bin', 1, 'vertex', prefix + '1', *a),
         })
         self.assertEqual(self.split(workers=2)[1], before)
+
+    def test_dlc_ue_shader_archives_split_with_base_precedence(self):
+        ctl, _ = nvn2_stage(0)
+        shared = ctl, struct.pack('<I', 0x461) + bytes(28)
+        dlc_only = ctl, shared[1][:-1] + b'\x02'
+        ue = self.root / 'ue_shaders'; ue.mkdir()
+        (ue / 'ShaderArchive-Base.ushaderbytecode').write_bytes(archive([shared]))
+        dlc_rom = self.root / '12'; dlc_rom.mkdir()
+        aoc_ue = self.root / 'aoc_ue_shaders' / '12'; aoc_ue.mkdir(parents=True)
+        (aoc_ue / 'ShaderArchive-DLC.ushaderbytecode').write_bytes(archive([shared, dlc_only]))
+        rows, _ = self.split(dlc_roms=[dlc_rom], extra_env={'DM_AOC_UE_SHADERS': str(self.root / 'aoc_ue_shaders')})
+        by_key = {r[3]: r for r in rows}
+        self.assertEqual(set(by_key), {ss.skey(*shared), ss.skey(*dlc_only)})
+        self.assertEqual(by_key[ss.skey(*shared)][4], '/ue_shaders/ShaderArchive-Base.ushaderbytecode#UE0')
+        self.assertEqual(by_key[ss.skey(*dlc_only)][4], '/aoc/12/ue_shaders/ShaderArchive-DLC.ushaderbytecode#UE1')
 
     def test_packing_keeps_registered_representatives_and_package_indices(self):
         for location in ('main', 'unreal'):

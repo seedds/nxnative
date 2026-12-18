@@ -8069,10 +8069,23 @@ def main():
         if TARGET_NVN2 is not None:
             found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
         results.append(('main', uniq_keys(found, registered), var_pairs(found), {}))
+    aoc_ued = os.environ.get('DM_AOC_UE_SHADERS')
     for romfs in dlc_v:
         name = os.path.basename(os.path.normpath(romfs))
-        tag = 'aoc/' + (name.removesuffix('.img') if is_image(romfs) else name)
-        files += source_files(romfs, tag)
+        dlc_id = name.removesuffix('.img') if is_image(romfs) else name
+        tag = 'aoc/' + dlc_id
+        dlc_files = source_files(romfs, tag)
+        files += dlc_files
+        dlc_dir = os.path.join(aoc_ued, dlc_id) if aoc_ued else ''
+        names = sorted(f for f in os.listdir(dlc_dir) if f.endswith('.ushaderbytecode') and not f.startswith('._')) if dlc_dir and os.path.isdir(dlc_dir) else []
+        if not names and any(p.endswith(('.pak', '.utoc')) for p, _ in dlc_files) and (uepak.unreal_paks(romfs, inline=False, mains=main_v) or uepak.io_shader_tocs(romfs)):
+            red(f'{tag}: the DLC has Unreal shader code archives, but none were decoded into {dlc_dir or "DM_AOC_UE_SHADERS"} (the NSP script writes them)')
+        if names:
+            found = []
+            for nm in names: found += ue_shaders(open(os.path.join(dlc_dir, nm), 'rb').read(), f'/{tag}/ue_shaders/{nm}')
+            if TARGET_NVN2 is not None:
+                found = [x for x in found if bool(nvn2_ctl(x[2])) == TARGET_NVN2]
+            results.append((f'{tag}/ue_shaders', uniq_keys(found, registered), var_pairs(found), {}))
     sib_roms = sibling_v if TARGET_NVN2 else []
     for romfs in sib_roms:
         name = os.path.basename(os.path.normpath(romfs))

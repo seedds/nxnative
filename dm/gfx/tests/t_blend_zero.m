@@ -163,15 +163,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     // pso_off must read k->cfmt (not global g_pass.cfmt) and specialize exact (dm_bz_fc, dm_rop_fc) masked by color_mask
     {   memset(g_pass.cfmt, 0, sizeof g_pass.cfmt); g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm;
         pso_key k = {.cfmt = {MTLPixelFormatRGBA32Float}, .blend_en = 0, .chmask = 0xf};
-        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, 0));
+        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB, 0, 0));
         // Unwritten MRT slots must be masked out when color_known is set
         ps->rf.color_known = 1; ps->rf.color_mask = 1;
         k.cfmt[1] = MTLPixelFormatRGBA8Unorm;
-        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, 0, 0));
+        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB, 0, 0));
         k.cfmt[1] = 0; ps->rf.color_known = 0; ps->rf.color_mask = 0;
         memset(g_pass.cfmt, 0, sizeof g_pass.cfmt);
         k.cfmt[0] = MTLPixelFormatRGBA16Float; k.blend_en = 1; k.blend[0] = state(1);
-        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE, on ? 1u : 0u, 0));
+        CHECK(pso_off(&k, ps, 0) == fn_off_blend(FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB, on ? 1u : 0u, 0));
         // Force bz=0, rop=0 on the mist state with runtime bz_word = 1 bound: dm_blend0 is compiled out, so Apple's blender stores NaN at alpha 0
         MTLRenderPipelineDescriptor *d = pso_desc(&k, pr->sh[0], ps, nil, 0);
         NSError *be = nil; id<MTLRenderPipelineState> off_ps = pso_build(d, fn_off_blend(FN_OFF_BORDER, 0, 0), &be);

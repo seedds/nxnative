@@ -313,15 +313,16 @@ int main(void) { @autoreleasepool {
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
     pad_bad = pad_ok; pad_bad.k.bias_clamp = 4;
-    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
-    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
+    pso_skey pad_bad_sb = pad_ok; pad_bad_sb.k.sb_checked = 2;
+    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_bad_sb[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
+    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad); pso_skey_hex(&pad_bad_sb, h_bad_sb);
     pso_skey msk_bad = msk; msk_bad.k.bias_clamp = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
-        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
+        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_bad_sb, h_mbad]);
     cap_lines = cap_skipped = 0;
     cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
-    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
+    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects invalid bias_clamp/sb_checked R and M rows", 1, cap_lines);
 
     // Pair-grouping boundaries (#3561): live launches reset same-pair R bucketing at file boundaries and every WARM_PAIR_WINDOW
     // accepted rows so late community-manifest state variants cannot hoist ahead of pso_user.tsv or early-game shaders.

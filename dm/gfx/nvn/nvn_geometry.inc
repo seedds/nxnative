@@ -792,6 +792,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.border |= border_need(ts, 3);
     if (ts && ts->rf.pool && pool_mark_off()) k.pool_mark_off = 1;
     k.sparse |= sbuf_sparse_need_sh(ts, 3);
+    k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
     id ps = hm_get_id(&g_pso_mtk, &k);

@@ -173,6 +173,41 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("round trip: a Metal 4 descriptor", 1, ma && mb);
         EXPECT("round trip: the colour state left open", MTLPixelFormatUnspecialized, mb.colorAttachments[0].pixelFormat);
     }
+    // sb_checked: eligible c[0] storage shaders default to sb_checked = 0 (fast path, FN_OFF_SB set, matching existing manifests directly).
+    // Once sb_live latches, live draws key sb_checked = 1 (omitting FN_OFF_SB), and a manifest row recorded with sb_checked = 1 stays sb_checked = 1 on prewarm.
+    // Ineligible shaders (rf.sblen && !rf.sblen_fits, e.g. SBUFU / SBUFQ) keep sb_checked = 0 and sb_note never flips them.
+    {
+        vs->rf.sblen = 1; vs->rf.sblen_fits = 1;
+        pso_key live = key_at(vs, fs, 8);
+        EXPECT("sb_checked: eligible pair keys fast path (0)", 0, live.sb_checked);
+        EXPECT("sb_checked: fast path sets FN_OFF_SB", FN_OFF_SB, pso_off(&live, fs, 0) & FN_OFF_SB);
+        vs->sb_live = 1;
+        pso_key checked = key_at(vs, fs, 8);
+        EXPECT("sb_checked: after sb_live draw keys checked (1)", 1, checked.sb_checked);
+        EXPECT("sb_checked: checked omits FN_OFF_SB", 0, pso_off(&checked, fs, 0) & FN_OFF_SB);
+        NSString *list = [root stringByAppendingPathComponent:@"sb.tsv"]; put(list, row_of(&checked));
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[list], &lines);
+        EXPECT("sb_checked: one task", 1, tasks.count == 1 && tasks[0]->rs.count == 1);
+        if (tasks.count == 1) {
+            pso_skey sk; [tasks[0]->rs[0] getBytes:&sk length:sizeof sk];
+            EXPECT("sb_checked: manifest row preserves sb_checked = 1", 1, sk.k.sb_checked);
+            pso_key warm = sk.k; warm.vs = (__bridge void *)vs; warm.fs = (__bridge void *)fs;
+            EXPECT("sb_checked: prewarm key matches checked live key", 0, memcmp(&warm, &checked, sizeof warm));
+            EXPECT("sb_checked: prewarm omits FN_OFF_SB for checked row", 0, pso_off(&warm, fs, 0) & FN_OFF_SB);
+        }
+        vs->sb_live = 0;
+        // sb_note: eligible fitting binding keeps sb_live = 0; size == 0 or unaligned or room < size latches sb_live = 1; ineligible SBUFU/SBUFQ ignores sb_note.
+        nvn_rbind rb = {.kind = NVN_RB_SBUFP, .reg = 0, .sbx = 1};
+        p_bind_buf fit = {.addr = 0x1000, .size = 64}, unaligned = {.addr = 0x1002, .size = 64};
+        g_sb_flip = 0; sb_note(vs, &rb, &fit, 64);
+        EXPECT("sb_note: fitting aligned SBUFP stays fast", 0, vs->sb_live | g_sb_flip);
+        sb_note(vs, &rb, &unaligned, 64);
+        EXPECT("sb_note: unaligned SBUFP latches sb_live", 1, vs->sb_live && g_sb_flip);
+        vs->sb_live = 0; vs->rf.sblen_fits = 0; g_sb_flip = 0;
+        sb_note(vs, &rb, NULL, 0);
+        EXPECT("sb_note: ineligible SBUFU/SBUFQ shader never flips", 0, vs->sb_live | g_sb_flip);
+        vs->rf.sblen = 0;
+    }
     // the tool: 5 bases with a period of 2 captures
     NSString *bundle = [root stringByAppendingPathComponent:@"bundle"], *work1 = [root stringByAppendingPathComponent:@"work1"];
     NSString *rows = @"";

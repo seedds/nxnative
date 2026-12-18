@@ -530,7 +530,7 @@ class ImportSeeds(unittest.TestCase):
         self.assertTrue(bad_capture.is_file())
 
     def test_rejects_nonzero_padding_and_deduplicates_dirty_blend_pad(self):
-        # pso_key starts at offset 88 in pso_skey: sparse is at byte 510, bias_clamp (0..3 for R, 0 for M) at byte 511, skey alignment pad at 86..87.
+        # pso_key starts at offset 88 in pso_skey: sb_checked is at byte 505, pso_pad at 506..507, sparse at 510, bias_clamp (0..3 for R, 0 for M) at 511, skey alignment pad at 86..87.
         # blend_en is at k+60 (offset 148), blend[0] is at k+72 (offset 160..167, upper 17 bits 47..63 are pad).
         def mutate(hex_key, offset, data):
             raw = bytearray.fromhex(hex_key)
@@ -543,7 +543,7 @@ class ImportSeeds(unittest.TestCase):
         dirty_blend_r = mutate(clean_r, 160, (0x48d2800486021828).to_bytes(8, 'little'))
         bad_pad_r = mutate(clean_r, 511, b'\x04')
         bad_gap_r = mutate(clean_r, 86, b'\x01')
-        bad_pad_m = mutate(key(MESH, 4, cfmt0=80), 511, b'\x01')
+        bad_pad_m = mutate(key(MESH, 4, cfmt0=80), 511, b'\x02')
 
         capture = self.upload(
             f'R\t{clean_r}',

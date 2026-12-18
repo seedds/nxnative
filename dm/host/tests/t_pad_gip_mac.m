@@ -11,7 +11,13 @@
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
-__attribute__((format(printf, 1, 2))) static void test_log(const char *fmt, ...) { (void)fmt; }
+static NSMutableArray<NSString *> *g_logs;
+__attribute__((format(printf, 1, 2))) static void test_log(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:@(fmt) arguments:ap];
+    va_end(ap);
+    [g_logs addObject:s];
+}
 #define LOG(...) test_log(__VA_ARGS__)
 
 static dispatch_time_t test_dispatch_time(dispatch_time_t when, int64_t delta);
@@ -26,6 +32,9 @@ static void test_dispatch_async(dispatch_queue_t q, dispatch_block_t b);
 @property NSMutableArray<TestUSBNode *> *children;
 @property NSData *configDesc;
 @property (weak) id hostDevice;
+@property int openCount;
+@property int configureCount;
+@property (nonatomic, copy) void (^onConfigure)(TestUSBNode *node);
 @end
 @implementation TestUSBNode
 - (instancetype)init {
@@ -161,6 +170,7 @@ static void io_release_handle(io_object_t h) {
     (void)opt; (void)q; (void)err;
     if ((self = [super init])) {
         _node = io_lookup(svc);
+        _node.openCount++;
         _interestHandler = [ih copy];
         _node.hostDevice = self;
     }
@@ -175,6 +185,8 @@ static void io_release_handle(io_object_t h) {
     (void)m; (void)err;
     _configured = YES;
     _configuredValue = val;
+    _node.configureCount++;
+    if (_node.onConfigure) _node.onConfigure(_node);
     if (_onConfigure) _onConfigure(self);
     return YES;
 }
@@ -408,6 +420,7 @@ static void reset_env(void) {
     flush_async();
     [g_registry removeAllObjects];
     [g_watches removeAllObjects];
+    [g_logs removeAllObjects];
     ntimers = 0;
     memset(&g_slots, 0, sizeof g_slots);
     memset(g_player_btn, 0, sizeof g_player_btn);
@@ -415,7 +428,7 @@ static void reset_env(void) {
     g_players_mask = 0;
     g_press_to_join = g_merge = 0;
     g_cp_polls = g_reads = g_attaches = g_detaches = 0;
-    g_gip_port = NULL; g_gip_iter = 0; g_xusb_iter = 0;
+    g_gip_port = NULL; g_gip_iter = 0; g_ff_iter = 0;
     unsetenv("DM_XUSB"); unsetenv("DM_GIP_PADS"); unsetenv("DM_XUSB_LOG"); unsetenv("DM_GIP_LOG");
 }
 
@@ -441,6 +454,7 @@ static TestUSBDevice *pad_dev(gip_pad *d) { return (__bridge TestUSBDevice *)d->
 int main(void) {
     g_registry = [NSMutableArray new];
     g_watches = [NSMutableArray new];
+    g_logs = [NSMutableArray new];
 
     // 1. XUSB + GIP attached together; claimed Microsoft pad & ff/5d/81 wireless receiver skipped
     reset_env();
@@ -462,6 +476,7 @@ int main(void) {
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
 
     CHECK(g_attaches == 2 && g_players_mask == 0x3);
+    CHECK(g_watches.count == 2 && xnode.openCount == 1 && wrecv.openCount == 1 && wrecv_unconf.openCount == 1 && wrecv_unconf.configureCount == 0);
     CHECK(!ms360.hostDevice && !wrecv.hostDevice && !wrecv_unconf.hostDevice);   // claimed & non-pad receivers skipped
     // g_gippads is prepended: GIP watched first, then XUSB watched second, so XUSB is at head and GIP is next
     gip_pad *xpad = g_gippads, *gpad = g_gippads ? g_gippads->next : NULL;
@@ -541,6 +556,76 @@ int main(void) {
     gippad_start();
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
     CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);
+
+    // 7. Vendor-specific (0xFF/0xFF/0xFF) Xbox One GIP pad (e.g. PowerA 24c6:541a) alongside an XUSB pad: single watcher, single open each
+    reset_env();
+    TestUSBNode *pa_node = make_usb_node("Xbox ONE Pro Ex mini", 0x24c6, 0x541a, 0xff, 0xff, 0xff, gcfg, goff, 0xff, 0x47, 0xd0, YES);
+    TestUSBNode *xnode_co = make_usb_node("PDP Xbox 360", 0x0e6f, 0x0301, 0xff, 0xff, 0xff, xcfg, xoff, 0xff, 0x5d, 0x01, YES);
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 2 && g_players_mask == 0x3 && g_watches.count == 2);
+    CHECK(pa_node.openCount == 1 && xnode_co.openCount == 1);
+    gip_pad *xpad_co = g_gippads, *pa_pad = g_gippads ? g_gippads->next : NULL;
+    CHECK(pa_pad && xpad_co && pa_pad->xusb == 0 && xpad_co->xusb == 1);
+    if (pa_pad) {
+        CHECK(pa_pad->vid == 0x24c6 && pa_pad->pid == 0x541a);
+        CHECK(pad_out_pipe(pa_pad) != nil && pad_out_pipe(pa_pad).pendingHandlers.count == 3);   // power-on + PowerA rumble start & stop
+        uint8_t gr[18] = {GIP_CMD_INPUT, 0, 1, 14, 0x20};   // Xbox B -> Switch A
+        [pad_in_pipe(pa_pad) completeNext:kIOReturnSuccess bytes:gr length:sizeof gr];
+        CHECK(g_reads == 1 && g_player_btn[0] == DM_BTN_A);
+    }
+
+    // DM_XUSB=0 still matches ff/ff/ff GIP pad; DM_GIP_PADS=0 skips it while keeping XUSB active
+    reset_env();
+    setenv("DM_XUSB", "0", 1);
+    pa_node.openCount = xnode_co.openCount = 0;
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 1 && g_gippads && !g_gippads->xusb && g_gippads->vid == 0x24c6 && !g_gippads->next);
+    CHECK(pa_node.openCount == 1 && xnode_co.openCount == 1);
+
+    reset_env();
+    setenv("DM_GIP_PADS", "0", 1);
+    pa_node.openCount = xnode_co.openCount = 0;
+    [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);
+    CHECK(g_watches.count == 1 && pa_node.openCount == 1 && xnode_co.openCount == 1);
+
+    // 8. Unconfigured ff/ff/ff GIP pad (interface registers asynchronously after configureWithValue:), unreadable-config ff/ff/ff skip, and interface log gating
+    reset_env();
+    TestUSBNode *pa_unconf = make_usb_node("Xbox ONE Pro Ex mini", 0x24c6, 0x541a, 0xff, 0xff, 0xff, gcfg, goff, 0xff, 0x47, 0xd0, NO);
+    pa_unconf.onConfigure = ^(TestUSBNode *n) {
+        test_dispatch_after(test_dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{
+            TestUSBNode *ifc = [TestUSBNode new];
+            ifc.entry = g_next_entry++;
+            ifc.serviceClass = @"IOUSBHostInterface";
+            ifc.configDesc = gcfg;
+            ifc.props[@"_ifaceOffset"] = @(goff);
+            ifc.props[@"bInterfaceClass"] = @(0xff);
+            ifc.props[@"bInterfaceSubClass"] = @(0x47);
+            ifc.props[@"bInterfaceProtocol"] = @(0xd0);
+            [n.children addObject:ifc];
+        });
+    };
+    TestUSBNode *nil_cfg = make_usb_node("Mystery Vendor USB", 0x1234, 0x5678, 0xff, 0xff, 0xff, nil, 0, 0, 0, 0, NO);
+    TestUSBNode *bad_gip = make_usb_node("Broken GIP", 0x1234, 0x5679, 0xff, 0x47, 0xd0, rcfg, roff, 0xff, 0x5d, 0x81, YES);
+    TestUSBNode *quiet_ff = make_usb_node("Quiet Receiver", 0x045e, 0x0719, 0xff, 0xff, 0xff, rcfg, roff, 0xff, 0x5d, 0x81, YES);
+    [g_registry addObjectsFromArray:@[pa_unconf, nil_cfg, bad_gip, quiet_ff]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + NSEC_PER_SEC / 2);
+    CHECK(g_attaches == 1 && g_gippads && !g_gippads->xusb && g_gippads->vid == 0x24c6);
+    CHECK(pa_unconf.configureCount == 1 && pad_out_pipe(g_gippads).pendingHandlers.count == 3);
+    CHECK(nil_cfg.openCount == 1 && nil_cfg.configureCount == 0);   // ff/ff/ff with no config descriptor is not blindly configured
+    BOOL saw_bad_gip_log = NO, saw_quiet_ff_log = NO;
+    for (NSString *line in g_logs) {
+        if ([line containsString:@"Broken GIP"] && [line containsString:@"no usable Xbox One interface"]) saw_bad_gip_log = YES;
+        if ([line containsString:@"Quiet Receiver"] && [line containsString:@"no usable"]) saw_quiet_ff_log = YES;
+    }
+    CHECK(saw_bad_gip_log && !saw_quiet_ff_log);   // ff/47/d0 keeps diagnostic; ff/ff/ff stays quiet unless DM_GIP_LOG / DM_XUSB_LOG is set
 
     reset_env();
     printf("t_pad_gip_mac: %d checks, %d failures\n", checks, fails);

@@ -1535,7 +1535,7 @@ def ipk_shaders(path, rel, out):
     with open(path, 'rb') as f:
         h = f.read(0x30)
         if len(h) < 0x30: red(f'{label}: {len(h)} bytes, shorter than a UbiArt IPK header (0x30)')
-        ver, _plat, base, n = struct.unpack_from('>IIII', h, 4)
+        ver, plat, base, n = struct.unpack_from('>IIII', h, 4)
         if ver not in (5, 7): red(f'{label}: UbiArt IPK version {ver} (only versions 5 and 7 are read)')
         hdr_len = 0x30 if ver == 5 else 0x38
         if hdr_len > 0x30:
@@ -1543,7 +1543,9 @@ def ipk_shaders(path, rel, out):
             if len(h) < hdr_len: red(f'{label}: {len(h)} bytes, shorter than a UbiArt IPK header ({hdr_len:#x})')
         t = f.read(max(base - hdr_len, 0))
         if base < hdr_len or len(t) != base - hdr_len: red(f'{label}: the IPK header puts its data at {base:#x}, outside the file')
-        p = 0
+        # Version 7 on platform 12 (Valiant Hearts) repeats the file count at +0x38
+        # instead of +0x34. Check the platform too: a single entry's offset count can also be 1.
+        p = 4 if ver == 7 and plat == 12 and h[0x34:] == bytes(4) and t[:4] == h[0x10:0x14] else 0
         for i in range(n):
             try:
                 noff, size, csize = struct.unpack_from('>III', t, p); p += 20

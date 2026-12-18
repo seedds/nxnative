@@ -17,8 +17,8 @@ ss = fz.ss
 PROGRAM = fz.glslc([fz.VS, fz.PS])
 
 
-def ipk(entries, version=7):
-    """A version 7 (0x38-byte header, directory then name) or version 5 (0x30-byte header, name then directory) IPK: magic, version, platform, base offset, file count, then per entry
+def ipk(entries, version=7, extended=False):
+    """A version 7 (0x38 or 0x3c-byte header, directory then name) or version 5 (0x30-byte header, name then directory) IPK: magic, version, platform, base offset, file count, then per entry
     u32 offset count, size, compressed size (0: stored), u64 time, u64 offset from the base, two u32+string fields, u32 CRC, u32 flags; the data from the base. entries: (directory, name, data, compress)"""
     table, data = b'', b''
     for d, n, body, comp in entries:
@@ -27,10 +27,11 @@ def ipk(entries, version=7):
         s1, s2 = (n, d) if version == 5 else (d, n)
         table += struct.pack('>I', len(s1)) + s1.encode() + struct.pack('>I', len(s2)) + s2.encode() + struct.pack('>II', 0, 0)
         data += packed
-    hdr_len = 0x30 if version == 5 else 0x38
+    hdr_len = 0x30 if version == 5 else 0x3c if extended else 0x38
     base = hdr_len + len(table)
-    head = ss.UBIART_IPK + struct.pack('>IIII', version, 0x10, base, len(entries))
-    return head + bytes(hdr_len - len(head)) + table + data
+    head = ss.UBIART_IPK + struct.pack('>IIII', version, 12 if extended else 0x10, base, len(entries))
+    tail = struct.pack('>I', len(entries)) if extended else b''
+    return head.ljust(hdr_len - len(tail), b'\0') + tail + table + data
 
 
 FXB = 'enginedata/shaders/compiled/nx/'
@@ -52,6 +53,12 @@ class Ipk(unittest.TestCase):
                         self.assertEqual(log, ''); self.assertEqual(rel, 'bundle_nn.ipk')
                         self.assertEqual(sorted(v[1] for v in keys.values()), ['ps', 'vs'])
                         self.assertEqual({v[0] for v in keys.values()}, {'/bundle_nn.ipk/' + FXB + 'renderpct.fx.fxb#GLSLC@0x0#var'}); self.assertEqual(len(pairs), 1)
+
+    def test_extended_v7_header(self):
+        entries = [('world/', 'level.isc.ckd', b'data', False), (FXB, 'font.fx.fxb', PROGRAM, True)]
+        (_, keys, _, _), log = self.scan(ipk(entries, extended=True))
+        self.assertEqual(log, '')
+        self.assertEqual(sorted(v[1] for v in keys.values()), ['ps', 'vs'])
 
     def test_other_entries_are_left_out(self):
         for version in (7, 5):

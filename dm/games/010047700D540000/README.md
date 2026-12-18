@@ -1,6 +1,6 @@
 # Clubhouse Games: 51 Worldwide Classics (`010047700D540000`)
 
-Switch base version 1.0.0 (`v0`) uses NintendoWare Bezel Engine 1.44.0, Nintendo SDK 9.3.1 and NVN. The host loads `main`, `subsdk0` (GLSLC), `subsdk1` (NintendoSDK_movie) and `sdk`. One NRR registers the 55 NROs in `nro/NX_Release`, which the standard loader and rewriter handle. [NRO loading](../../../docs/reference/services.md#nnro-and-its-port)
+The [game profile](game.tsv) registers Switch base 1.0.0 (`v0`, Nintendo SDK 9.3.1) and update 2.0.1 (`v393216`, Nintendo SDK 20.5.3). Both use NintendoWare Bezel Engine 1.44.0 and NVN, and neither needs a game-specific patch. The host loads `main`, `subsdk0` (GLSLC), `subsdk1` (NintendoSDK_movie) and `sdk`. One NRR registers the 55 NROs in `nro/NX_Release`, which the standard loader and rewriter handle. [NRO loading](../../../docs/reference/services.md#nnro-and-its-port)
 
 ## What it needs
 
@@ -28,4 +28,8 @@ On an Apple M6 running macOS 27.2.1, the final host restored this save, entered 
 
 ## Update 2.0.1
 
-The supplied update (`v393216`) failed the RomFS table integrity check. The SHA-256 of `7363f4442ac76eedb809af25a4a18c43.nca` starts with `2d825850231c6bb2a0c75cf9ae27d56b`. All four NCAs in the base package matched their names. A clean copy of the update is needed to validate 2.0.1.
+Update 2.0.1 (`v393216`) rebuilds all four modules on Nintendo SDK 20.5.3 (`nnSdk`, `NVN`, `gfx` and `NintendoSDK_movie`) while keeping NintendoWare Bezel Engine 1.44.0, `sys_resource 0`, `depth_mode zero`, `op_mode handheld` and the 55 registered NROs. The shared SDK-wide `AddressRegionManager` node-area patch applies automatically to `sdk`.
+
+The shader split found 27,795 shaders (10,821 vertex, 16,952 pixel and 22 compute). All 27,795 compiled for macOS with chain `450272bea827` (zero unresolved bindings and zero lost branches). The Mac pipeline prebuild built all 48,898 of 48,898 pairs with zero failures, and 1,558 of the 3,520 entries in the existing prewarm list matched (`1,554` render and `4` compute, zero failed).
+
+On an Apple M6 running macOS 27.3 (Xcode 27.3), the 2.0.1 Mac development host booted cleanly to `Ver. 2.0.1`, completed first-run setup with touch and controller input, invited Halim to write `TblSaveData`, opened Dots and Boxes (`nro/NX_Release/gam034.nro`), and completed a player move and CPU turn. Steady gameplay ran at 60.0 fps (frame time p50 16.67 ms, p95 16.70–16.75 ms; GPU p50 2.60–3.37 ms) with zero `[RED]` lines. Final Mac app, iOS IPA, save reload, device and multiplayer checks remain open.

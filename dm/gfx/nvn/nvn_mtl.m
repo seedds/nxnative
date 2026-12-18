@@ -15916,7 +15916,7 @@ enum { VIN_SHADOW = 1, VIN_NATIVE_I2F = 2 };   // shared descriptor / draw routi
 // The component type input v takes its attribute as: the class of the attribute's format when a shadow of that class exists (on), else the declared type
 static int vin_ct(const nvn_refl *rf, int v, int f, int on) {
     int ct = rf->v[v].ct, ib, is;
-    if (!(on & VIN_SHADOW) || ct == NVN_CT_FLOAT) return ct;
+    if (!(on & VIN_SHADOW)) return ct;
     int want = vconv_ncomp(f) || (vconv_i2f(f, &ib, &is) && ib < 32) ? NVN_CT_FLOAT : vconv_int(f, &ib, &is) ? (is ? NVN_CT_INT : NVN_CT_UINT) : ct;
     return want != ct && rf->v[v].sh[want] != 0xff ? want : ct;
 }
@@ -15937,7 +15937,7 @@ static int vconv_wanted(const nvn_refl *rf, int v, const pso_key *k, int on) {  
     int f = vin_fmt(k, a);
     if (f == NVN_FORMAT_RGB10A2UI) return 1;   // no native Metal fetch: pull or unpack on the CPU for special entries
     if (vconv_i2f(f, &ib, &is)) return ib == 32 || !(on & VIN_NATIVE_I2F) || vin_ct(rf, v, f, on) != NVN_CT_FLOAT;
-    if (ct == NVN_CT_FLOAT) return vconv_int(f, &ib, &is) > 0;
+    if (ct == NVN_CT_FLOAT) return vconv_int(f, &ib, &is) > 0 && vin_ct(rf, v, f, on) == ct;
     if (ct != NVN_CT_UINT && ct != NVN_CT_INT) return 0;
     if (vin_ct(rf, v, f, on) != ct) return 0;   // a shadow input takes it
     return vconv_ncomp(f) || (vconv_int(f, &ib, &is) && is != (ct == NVN_CT_INT));

@@ -102,6 +102,35 @@ class ShadowInputs(unittest.TestCase):
         self.assertIn('in.m_7_2 = dm_in.m_7_2 | as_type<uint4>(dm_in.m_7_2_vf) | as_type<uint4>(dm_in.m_7_2_vo);', v)
         self.compiles(v)
 
+    def test_float_input_with_astype_gets_int_shadows(self):
+        # Direct as_type<uint>(in.m_1.x) and local-hop float _163 = in.m_3.x; as_type<int>(_163) (UE5 BLENDINDICES); plain float4 m_0 gets no shadow
+        src = ('#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n'
+               'struct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\n'
+               'struct main0_in\n{\n'
+               '    float4 m_0 [[attribute(0)]];\n'
+               '    float4 m_1 [[attribute(1)]];\n'
+               '    float4 m_3 [[attribute(3)]];\n'
+               '};\n\n'
+               'vertex main0_out main0(main0_in in [[stage_in]], constant float4& u [[buffer(0)]])\n{\n'
+               '    main0_out out = {};\n'
+               '    float _163 = in.m_3.x;\n'
+               '    uint b = as_type<uint>(in.m_1.x) + uint(as_type<int>(_163));\n'
+               '    out.gl_Position = u + in.m_0 + float4(float(b));\n'
+               '    return out;\n}\n')
+        v, sh = dmsh_vin.variant(src)
+        self.assertEqual(sh, [{'location': 1, 'uint': 16, 'sint': 18}, {'location': 3, 'uint': 17, 'sint': 19}])
+        self.assertIn('    uint4 m_3_vu [[attribute(17)]];', v)
+        self.assertIn('    int4 m_3_vs [[attribute(19)]];', v)
+        self.assertIn('    in.m_0 = dm_in.m_0;', v)
+        self.assertIn('    in.m_3 = as_type<float4>(as_type<uint4>(dm_in.m_3) | dm_in.m_3_vu | as_type<uint4>(dm_in.m_3_vs));', v)
+        self.compiles(v)
+
+        # Mixed uint4 + as_type-referenced float4: integer input keeps priority slots 16/17, float4 gets 18/19
+        src2 = src.replace('    float4 m_1 [[attribute(1)]];', '    uint4 m_1 [[attribute(1)]];').replace('as_type<uint>(in.m_1.x)', 'in.m_1.x')
+        v2, sh2 = dmsh_vin.variant(src2)
+        self.assertEqual(sh2, [{'location': 1, 'float': 16, 'sint': 17}, {'location': 3, 'uint': 18, 'sint': 19}])
+        self.compiles(v2)
+
     def test_refusals(self):
         self.assertEqual(dmsh_vin.variant(shader(['float4']))[1], 'no integer input')
         no_input = re.sub(r'\nstruct main0_in\n\{\n.*?\n\};\n', '\n', shader(['uint4']), flags=re.S).replace('main0_in in [[stage_in]], ', '')

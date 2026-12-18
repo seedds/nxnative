@@ -1123,9 +1123,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         if (plainFetch)
                         {
-                            Operand fetchX = sources[^1];
-                            sources[^1] = context.BitwiseAnd(fetchX, Const(0x3FFF));
-                            sources.Add(context.ShiftRightU32(fetchX, Const(14)));
+                            sources.Add(Const(0));
                             flags |= TextureFlags.RowWrap;
                             context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(handle);
                         }

@@ -1199,6 +1199,95 @@ static void monolith_region_gate(void) {
     atomic_store(&g_monolith_reserved, saved_res);
     g_nrgn = saved_nrgn;
 }
+static void re_engine_region_gate(void) {
+    // Exercise OBS_RE_ENGINE_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB probed alias
+    // with QMI fn 1 before VA and QMI fn 2 after VA), intermediate 8 GB alias, unentitled iOS (4.375 GB),
+    // and DM_KEEP_ALIAS_CUTS=1 (region_check).
+    size_t saved_cap = g_alias_cap;
+    uint64_t saved_va = atomic_load(&g_re_va_size);
+    uint64_t saved_gpu = atomic_load(&g_re_gpu_cap);
+    int saved_nrgn = g_nrgn;
+    region_t *saved_rgn = g_rgn; int saved_rgn_cap = g_rgn_cap;
+    const char *prev_keep = getenv("DM_KEEP_ALIAS_CUTS");
+    char saved_keep[64]; int had_keep = prev_keep != NULL;
+    if (had_keep) snprintf(saved_keep, sizeof saved_keep, "%s", prev_keep);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    uint64_t regs[31];
+    const int p_va = 3;                // x3, is_gpu = 0
+    const int p_gpu_pre = 10 | (1 << 5); // x10, is_gpu = 1
+    const int p_gpu_ret = 9 | (1 << 5);  // x9, is_gpu = 1
+
+    // 1. Mac 128 GB alias: QMI fn 1 -> VA -> (VA reserved in g_rgn) -> QMI fn 2 all keep native 32 GB / 16 GB.
+    g_alias_cap = SWITCH2_ALIAS;
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    assert(regs[10] == RE_ENGINE_GPU_ORIG && regs[3] == RE_ENGINE_VA_ORIG);
+    region_t r_va = {.off = 0x4410000, .size = regs[3]};
+    g_rgn = &r_va; g_nrgn = 1; g_rgn_cap = 1;
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[9] == RE_ENGINE_GPU_ORIG);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 2. Entitled iOS 16 GB probed alias: QMI fn 1 and QMI fn 2 agree across VA reservation, and VA + GPU + headroom fit 16 GB.
+    g_alias_cap = IOS_PROBE_ALIAS;
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    uint64_t va16 = regs[3], gpu16 = regs[10];
+    uint64_t pool_bound = (uint64_t)DM_GAME_APP_POOL;
+    if (!pool_bound || pool_bound > RE_ENGINE_GPU_ORIG) pool_bound = RE_ENGINE_GPU_ORIG;
+    if (pool_bound == UINT64_C(0x240000000)) {
+        // Switch 2 9 GB app_pool: 8.34375 GB VA (0x216000000) + 7.3203125 GB GPU cap (0x1d4800000).
+        assert(va16 == UINT64_C(0x216000000) && gpu16 == UINT64_C(0x1d4800000));
+    } else {
+        assert(va16 > RE_ENGINE_VA_COMPACT && gpu16 >= RE_ENGINE_GPU_COMPACT);
+    }
+    uint64_t gpu_used16 = gpu16 < pool_bound ? gpu16 : pool_bound;
+    assert(0x3e00000 + va16 + gpu_used16 + STDALLOC_LATER <= g_alias_cap);
+    r_va.size = va16; g_rgn = &r_va; g_nrgn = 1; g_rgn_cap = 1;
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[9] == gpu16);   // post-VA QMI fn 2 gets the exact same cap as pre-VA QMI fn 1
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 3. Intermediate 8 GB alias: scales proportionally and fits inside 8 GB.
+    g_alias_cap = UINT64_C(0x200000000);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_ret);
+    uint64_t gpu_used8 = regs[9] < pool_bound ? regs[9] : pool_bound;
+    assert(regs[3] >= RE_ENGINE_VA_COMPACT && regs[9] >= RE_ENGINE_GPU_COMPACT);
+    assert(0x3e00000 + regs[3] + gpu_used8 + STDALLOC_LATER <= g_alias_cap);
+
+    // 4. Unentitled iOS 4.375 GB alias: exact compact 1.25 GB VA + 2.75 GB GPU cap.
+    g_alias_cap = UINT64_C(0x118000000);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_gpu_pre);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_ret);
+    assert(regs[3] == RE_ENGINE_VA_COMPACT && regs[10] == RE_ENGINE_GPU_COMPACT && regs[9] == RE_ENGINE_GPU_COMPACT);
+
+    // 5. DM_KEEP_ALIAS_CUTS=1 on 128 GB Mac (region_check): forces compact 1.25 GB VA + 2.75 GB GPU cap.
+    g_alias_cap = SWITCH2_ALIAS;
+    setenv("DM_KEEP_ALIAS_CUTS", "1", 1);
+    atomic_store(&g_re_va_size, 0); atomic_store(&g_re_gpu_cap, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    re_engine_region(regs, p_va);
+    re_engine_region(regs, p_gpu_pre);
+    assert(regs[3] == RE_ENGINE_VA_COMPACT && regs[10] == RE_ENGINE_GPU_COMPACT);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    g_alias_cap = saved_cap;
+    atomic_store(&g_re_va_size, saved_va);
+    atomic_store(&g_re_gpu_cap, saved_gpu);
+    g_rgn = saved_rgn; g_nrgn = saved_nrgn; g_rgn_cap = saved_rgn_cap;
+    if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
         mem_init();
@@ -1290,6 +1379,7 @@ int main(int argc, char **argv) {
     g_nmod = 0;
     snowdrop_pools_gate();
     monolith_region_gate();
+    re_engine_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     ios_va_expansion();
 #if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)

@@ -1338,11 +1338,84 @@ static void monolith_region(uint64_t *r, int param) {
     LOG("[mem] Monolith allocator region: 60.00 GB asked -> %.2f GB of address space (container %d/%d, %.2f GB alias room)",
         cap / 1073741824.0, idx + 1, total, room / 1073741824.0);
 }
+// ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget cap (16 GB) ----
+// Switch 2 RE Engine titles (Resident Evil Village, Resident Evil Requiem, PRAGMATA, Resident Evil 7, Devil May Cry 5, Monster Hunter Stories 3)
+// reserve a 32 GB virtual-allocator region and a ~6.3-6.9 GB GPU pool computed by two QueryMemoryInfo functions clamping min(avail, 16 GB) to 4 MB
+// (startup precomputed QMI fn 1 runs before the VA reservation; on-demand QMI fn 2 runs after). OBS_RE_ENGINE_REGION replaces all three mov loads
+// without replaying them (param = reg | (is_gpu_cap << 5)) and decides both limits once from the initial alias_room():
+//   - Mac / large alias (room >= 32 GB + app_pool, unless DM_KEEP_ALIAS_CUTS=1): untouched 32 GB VA and 16 GB GPU cap.
+//   - Compact / unentitled iOS (4.375 GB alias or DM_KEEP_ALIAS_CUTS=1): 1.25 GB VA and 2.75 GB GPU cap (+4.14 GB reach).
+//   - Entitled iOS / intermediate alias (e.g. 16 GB probed alias, room ~15.69 GB): split alias_room() (~7/15 to GPU cap aligned to 4 MB, clamped
+//     to [2.75 GB, app_pool] and restored to 16 GB once it reaches app_pool; remainder to VA aligned to 32 MB, clamped to [1.25 GB, 32 GB]).
+//     Inside 16 GB entitled iOS with 9 GB app_pool this gives 8.34 GB VA and a 7.32 GB GPU cap (above every title's native 6.27-6.92 GB).
+#define RE_ENGINE_VA_ORIG      UINT64_C(0x800000000)   // 32 GB
+#define RE_ENGINE_GPU_ORIG     UINT64_C(0x400000000)   // 16 GB
+#define RE_ENGINE_VA_COMPACT   UINT64_C(0x50000000)    // 1.25 GB
+#define RE_ENGINE_GPU_COMPACT  UINT64_C(0xb0000000)    // 2.75 GB
+#define RE_ENGINE_COMPACT_ROOM UINT64_C(0x108000000)   // 4.125 GB (covers 4.375 GB alias room = 4.0625 GB)
+static _Atomic uint64_t g_re_va_size;
+static _Atomic uint64_t g_re_gpu_cap;
+static void re_engine_region(uint64_t *r, int param) {
+    unsigned reg = (unsigned)param & 31u;
+    int is_gpu = ((unsigned)param >> 5) & 1;
+    if (reg > 28 || reg == 18) die("OBS_RE_ENGINE_REGION bad register x%u", reg);
+    uint64_t va = atomic_load_explicit(&g_re_va_size, memory_order_acquire);
+    uint64_t gpu = atomic_load_explicit(&g_re_gpu_cap, memory_order_acquire);
+    if (!va) {
+        const char *keep = getenv("DM_KEEP_ALIAS_CUTS");
+        int force_compact = keep && *keep && strcmp(keep, "0") != 0;
+        uint64_t room = alias_room();
+        uint64_t pool_bound = (uint64_t)DM_GAME_APP_POOL;
+        if (!pool_bound || pool_bound > RE_ENGINE_GPU_ORIG) pool_bound = RE_ENGINE_GPU_ORIG;
+        if (!force_compact && room >= RE_ENGINE_VA_ORIG + pool_bound) {
+            va = RE_ENGINE_VA_ORIG;
+            gpu = RE_ENGINE_GPU_ORIG;
+        } else if (force_compact || room <= RE_ENGINE_COMPACT_ROOM) {
+            va = RE_ENGINE_VA_COMPACT;
+            gpu = RE_ENGINE_GPU_COMPACT;
+        } else {
+            uint64_t gpu_share = ((room * 7) / 15) & ~UINT64_C(0x3fffff);
+            if (gpu_share < RE_ENGINE_GPU_COMPACT) gpu_share = RE_ENGINE_GPU_COMPACT;
+            if (gpu_share >= pool_bound) {
+                gpu = RE_ENGINE_GPU_ORIG;
+                gpu_share = pool_bound;
+            } else {
+                gpu = gpu_share;
+            }
+            va = room > gpu_share ? ((room - gpu_share) & ~UINT64_C(0x1ffffff)) : RE_ENGINE_VA_COMPACT;
+            if (va < RE_ENGINE_VA_COMPACT) va = RE_ENGINE_VA_COMPACT;
+            if (va > RE_ENGINE_VA_ORIG) va = RE_ENGINE_VA_ORIG;
+        }
+        uint64_t expect = 0;
+        // Publish gpu before va with release ordering so concurrent readers seeing va != 0 always read the decided gpu.
+        pthread_mutex_lock(&g_rgn_lock);
+        if (!atomic_load_explicit(&g_re_va_size, memory_order_relaxed)) {
+            atomic_store_explicit(&g_re_gpu_cap, gpu, memory_order_relaxed);
+            atomic_store_explicit(&g_re_va_size, va, memory_order_release);
+            expect = 1;
+        } else {
+            va = atomic_load_explicit(&g_re_va_size, memory_order_acquire);
+            gpu = atomic_load_explicit(&g_re_gpu_cap, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&g_rgn_lock);
+        if (expect) {
+            if (va == RE_ENGINE_VA_ORIG && gpu == RE_ENGINE_GPU_ORIG)
+                LOG("[mem] RE Engine Switch 2 allocator: keeping native 32.00 GB VA and 16.00 GB GPU cap (%.2f GB alias room)",
+                    room / 1073741824.0);
+            else
+                LOG("[mem] RE Engine Switch 2 allocator: %.2f GB VA and %.2f GB GPU cap (%.2f GB alias room%s)",
+                    va / 1073741824.0, gpu / 1073741824.0, room / 1073741824.0,
+                    force_compact ? ", DM_KEEP_ALIAS_CUTS" : "");
+        }
+    }
+    r[reg] = is_gpu ? gpu : va;
+}
 __attribute__((constructor)) static void regions_attach(void) {
     gate_obs_set(OBS_REGION_ASK, region_ask); gate_obs_set(OBS_REGION_GOT, region_got); gate_obs_set(OBS_REGION_FREE, region_free);
     gate_obs_set(OBS_STDALLOC_INIT, stdalloc_init); gate_obs_set(OBS_UE_REGION, ue_region);
     gate_obs_set(OBS_SNOWDROP_POOLS, snowdrop_pools); gate_obs_set(OBS_SNOWDROP_PAGES, snowdrop_pages);
     gate_obs_set(OBS_MONOLITH_REGION, monolith_region);
+    gate_obs_set(OBS_RE_ENGINE_REGION, re_engine_region);
 }
 // Pages set in a bitmap's bits [lo, hi), a word at a time: a 62 GB region is 16 million pages, counted under g_map_lock, which every MapPhysicalMemory takes
 static uint64_t bits_set(_Atomic uint64_t *b, uint64_t lo, uint64_t hi) {

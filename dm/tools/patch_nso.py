@@ -380,6 +380,14 @@ MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.fi
 if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
 elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
 
+# ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (main: dm/tools/re_engine_region.py) ----
+# Observation gate OBS_RE_ENGINE_REGION replaces all three immediate loads without replaying them: the host keeps native 32 GB / 16 GB on Mac (128 GB),
+# scales to alias_room() on entitled iOS (16 GB probed alias -> ~8.34 GB VA + ~7.32 GB GPU cap), and uses 1.25 GB / 2.75 GB on unentitled 4.375 GB iOS or DM_KEEP_ALIAS_CUTS=1
+import re_engine_region
+RE_ENGINE_SITES, re_engine_why = re_engine_region.find(_match_image(), TEXT_END) if NAME == 'main' else (None, '')
+if RE_ENGINE_SITES is not None: print(f'{NAME}: {re_engine_why}')
+elif re_engine_why.startswith('[RED] '): print(f'[RED] {NAME}: {re_engine_why[6:]}: its 32 GB / 16 GB reservations stay and fail on iOS')
+
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
 # (dm/host/hle_svc.c "Unreal's engine region"), where the engine would ask for 62 GB (16 GB in Unreal Engine 4.18)
@@ -1649,7 +1657,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1714,10 +1722,22 @@ if MONOLITH_REGION is not None:
     check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
     assert MONOLITH_REGION not in kinds and not in_windows(MONOLITH_REGION), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
     region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
+# Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (above): gates replace all three mov loads without replaying them; param = reg | (is_gpu_cap << 5)
+if RE_ENGINE_SITES is not None:
+    for key, is_gpu, label in (
+        ('va', 0, 'RE Engine Switch 2 virtual allocator size (32 GiB)'),
+        ('qmi_pre', 1, 'RE Engine Switch 2 startup GPU budget cap (16 GiB)'),
+        ('qmi_ret', 1, 'RE Engine Switch 2 GPU pool sizer cap (16 GiB)'),
+    ):
+        off, reg = RE_ENGINE_SITES[key]
+        why = f'{label}: x{reg} (hle_svc.c)'
+        check_exefs_conflict(off, 4, f'RE Engine allocator gate ({why})')
+        assert off not in kinds and not in_windows(off), f'RE Engine allocator gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, OBS_RE_ENGINE_REGION | ((reg | (is_gpu << 5)) << 8), f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION): replay = lambda: None   # callbacks write x0/xB, w5, x0, or xR directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs

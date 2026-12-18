@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 80 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 79 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -137,7 +137,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` | `fingerprint` (2 variants) |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
-| [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` | `fingerprint` (3 fns, 2 variants) |
 | [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` | `structural` |
 | [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (3 fns) |
@@ -915,14 +914,6 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`game`**, runtime, at goal, checked: 1.0.9: both null dereferences traced to the two calls in the same function; caller and callees fingerprinted: character selection without EOS lobby updates. The game's own character-select path asks for an EOS lobby even after EOS initialization fails
 
 - **function-matched** (`fingerprint`, `main` of builds without CUTS): character selection without EOS lobby updates: 1 function, 2 cuts
-
-### Tetris® Effect: Connected
-
-[Tetris® Effect: Connected](../../dm/games/0100DE501433A000/README.md), `0100DE501433A000`, [patches.py](../../dm/games/0100DE501433A000/patches.py).
-
-- **`game`**, runtime, at goal, checked: 1.0.0 startup with and without the stub, disassembly of the subsystem lookup and epilogue, and structural rewrite parity offline: guard delegate registration when RedpointEOS is absent. The game dereferences the null RedpointEOS subsystem during offline startup
-
-- **anchored stub** (`structural`, `main` of builds without STUBS): guard delegate registration when RedpointEOS is absent: unwound-less RedpointEOS GetOnlineSubsystem lookup + delegate epilogue, on the reviewed builds `+0x0` in it
 
 ### The Elder Scrolls V: Skyrim
 

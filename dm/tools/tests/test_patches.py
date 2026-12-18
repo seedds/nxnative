@@ -1825,58 +1825,6 @@ class Registry(unittest.TestCase):
         w1 = 0x91000000 | ((target & 0xfff) << 10) | (reg << 5) | reg
         return w0, w1
 
-    def test_tetris_effect_eos_delegate_guard_locator(self):
-        import struct
-        from nso_asm import B, MOVX, NOP
-        from nso_match import locate_stubs
-
-        m = MODS[REPO / 'dm/games/0100DE501433A000/patches.py']
-        rule, = m.MATCH_STUBS['main']
-        self.assertTrue(callable(rule.get('locate')))
-
-        def make_img(sites=(0x440,), *, reg=22, eos=True, bad_epilogue=False):
-            out = self._make_fde_image({})
-            if eos:
-                s = 'RedpointEOS\0'.encode('utf-16-le')
-                out[0x2100:0x2100 + len(s)] = s
-            for base in sites:
-                ws = [NOP] * 32
-                ws[0], ws[1] = self._adrp_add_insns(base - 0x20, 0x2100, 1)
-                ws[8], ws[9] = 0xf9402d08, 0xd63f0100            # ldr x8, [x8, #0x58]; blr x8
-                ws[10] = 0xaa0003e0 | reg                        # mov x<reg>, x0
-                ws[11], ws[12], ws[13] = 0xaa1f03e0, 0x52800601, 0x2a1f03e2
-                ws[16] = 0xf9400008 | (reg << 5)
-                ws[17] = 0xf940bd08
-                ws[18] = 0xaa0003e0 | (reg << 16)
-                ws[19] = 0xd63f0100
-                ws[24] = 0xa9427bfd                              # ldp x29, x30, [sp, #0x20]
-                ws[25] = 0xb9000008 if bad_epilogue else 0x9100c3ff
-                ws[26] = 0xd65f03c0                              # ret
-                struct.pack_into(f'<{len(ws)}I', out, base - 0x20, *ws)
-            return out
-
-        img = make_img()
-        logs = []
-        matched = locate_stubs(img, 0x2000, [rule], logs.append)
-        self.assertEqual(len(matched), 1, logs)
-        _, base, others, found = matched[0]
-        self.assertEqual((base, found['reg'], found['leave_delta']), (0x448, 22, 0x38))
-        emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
-        self.assertEqual(len(sites), 2)
-        self.assertEqual(emitted, [0xb5000040, B(0x1804, 0x480), MOVX(22, 0), B(0x180c, 0x44c)])
-        self.assertEqual(puts[0][0], 0x448)
-
-        for label, bad_img in (
-            ('missing_string', make_img(eos=False)),
-            ('caller_saved_reg', make_img(reg=9)),
-            ('bad_epilogue', make_img(bad_epilogue=True)),
-            ('ambiguous', make_img(sites=(0x440, 0x840))),
-        ):
-            with self.subTest(bad=label):
-                bad_logs = []
-                self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], bad_logs.append), [])
-                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
-
     def test_crossworlds_single_player_rate_locator(self):
         import struct
         from nso_match import locate_stubs

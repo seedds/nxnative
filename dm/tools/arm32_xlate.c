@@ -64,7 +64,6 @@ static inline uint32_t a64_movz_w(int rd, uint16_t imm, int hw) { return 0x52800
 static inline uint32_t a64_movk_w(int rd, uint16_t imm, int hw) { return 0x72800000u | ((uint32_t)hw << 21) | ((uint32_t)imm << 5) | (uint32_t)rd; }
 static inline uint32_t a64_movn_w(int rd, uint16_t imm, int hw) { return 0x12800000u | ((uint32_t)hw << 21) | ((uint32_t)imm << 5) | (uint32_t)rd; }
 static inline uint32_t a64_mov_w(int rd, int rm) { return 0x2A0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
-static inline uint32_t a64_mov_x(int rd, int rm) { return 0xAA0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
 static inline uint32_t a64_mvn_w(int rd, int rm) { return 0x2A2003E0u | ((uint32_t)rm << 16) | (uint32_t)rd; }
 
 static void emit_mov_imm32(emit_t *e, int rd, uint32_t imm) {
@@ -149,12 +148,6 @@ static inline uint32_t a64_ldr_uimm(int sz, int rt, int rn, uint32_t uimm) {
 static inline uint32_t a64_str_uimm(int sz, int rt, int rn, uint32_t uimm) {
     return ((uint32_t)sz << 30) | 0x39000000u | (((uimm >> sz) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
 }
-static inline uint32_t a64_ldrsb_uimm(int rt, int rn, uint32_t uimm) {
-    return 0x39C00000u | ((uimm & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
-}
-static inline uint32_t a64_ldrsh_uimm(int rt, int rn, uint32_t uimm) {
-    return 0x79C00000u | (((uimm >> 1) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
-}
 // Memory access: [Xn, Wm, uxtw]
 static inline uint32_t a64_ldr_uxtw(int sz, int rt, int rn, int rm) {
     return ((uint32_t)sz << 30) | 0x38604800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt;
@@ -173,8 +166,6 @@ static inline uint32_t a64_ldr_s(int rt, int rn, uint32_t uimm) { return 0xBD400
 static inline uint32_t a64_str_s(int rt, int rn, uint32_t uimm) { return 0xBD000000u | (((uimm >> 2) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_ldr_d(int rt, int rn, uint32_t uimm) { return 0xFD400000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 static inline uint32_t a64_str_d(int rt, int rn, uint32_t uimm) { return 0xFD000000u | (((uimm >> 3) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
-static inline uint32_t a64_ldr_q(int rt, int rn, uint32_t uimm) { return 0x3DC00000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
-static inline uint32_t a64_str_q(int rt, int rn, uint32_t uimm) { return 0x3D800000u | (((uimm >> 4) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt; }
 
 // Exclusives / acquire-release / barriers / system
 static inline uint32_t a64_ldxr(int sz, int acq, int rt, int rn) {
@@ -209,7 +200,6 @@ static inline uint32_t a64_ins_x(int vd, int idx, int rn) { return 0x4E081C00u |
 static inline uint32_t a64_umov_x(int rd, int vn, int idx) { return 0x4E083C00u | ((uint32_t)idx << 20) | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_ws(int rd, int vn) { return 0x1E260000u | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_sw(int vd, int rn) { return 0x1E270000u | ((uint32_t)rn << 5) | (uint32_t)vd; }
-static inline uint32_t a64_fmov_xd(int rd, int vn) { return 0x9E660000u | ((uint32_t)vn << 5) | (uint32_t)rd; }
 static inline uint32_t a64_fmov_dx(int vd, int rn) { return 0x9E670000u | ((uint32_t)rn << 5) | (uint32_t)vd; }
 static inline uint32_t a64_mov_v(int vd, int vn)   { return 0x4EA01C00u | ((uint32_t)vn << 16) | ((uint32_t)vn << 5) | (uint32_t)vd; } // ORR Vd.16B, Vn.16B, Vn.16B
 

@@ -6,10 +6,7 @@ and descriptor signatures ("ret:args") for hle_arm32.c's generic marshaller.
 """
 import pathlib, re, sys
 
-HANDLE_BY_VAL = (
-    'FileHandle', 'DirectoryHandle', 'CacheStorageListHandle', 'AudioRendererHandle', 'AudioOutHandle', 'AudioInHandle',
-)
-HANDLE_OUT_PTR = (
+HANDLE_TYPES = (
     'FileHandle', 'DirectoryHandle', 'CacheStorageListHandle', 'AudioRendererHandle', 'AudioOutHandle', 'AudioInHandle',
 )
 
@@ -85,19 +82,6 @@ def classify_ret(ret_c, mangled=''):
     return 'i'
 
 
-def is_pointer_to_ptr_or_handle(param_c, mangled):
-    t = ' '.join(param_c.replace('*', ' * ').split())
-    if t.count('*') >= 2:
-        return True
-    # Out-parameter for opaque pointer-sized handle structs (FileHandle*, AudioRendererHandle*, Display**, Layer**)
-    if '*' in t and 'const' not in t and any(h in mangled for h in HANDLE_OUT_PTR):
-        if any(k in t for k in ('uint64_t *', 'void * *', 'handle', 'out')):
-            # Only for the handle parameter, not an int64_t* file size in GetFileSize(int64_t *out, FileHandle h)
-            if 'int64_t' not in t and 'size_t' not in t:
-                return True
-    return False
-
-
 def classify_param(param_c, mangled, idx):
     t = ' '.join(param_c.replace('*', ' * ').split())
     if '...' in t:
@@ -112,7 +96,7 @@ def classify_param(param_c, mangled, idx):
         if 'size_t *' in t and 'const' not in t:
             return 'Z'
         # OpenFile(uint64_t *out, ...), OpenDirectory(uint64_t *out, ...), OpenAudioRenderer(void **h, ...)
-        if idx == 0 and 'const' not in t and any(f'EPNS0_{len(h)}{h}E' in mangled or f'EPNS_{len(h)}{h}E' in mangled for h in HANDLE_OUT_PTR):
+        if idx == 0 and 'const' not in t and any(f'EPNS0_{len(h)}{h}E' in mangled or f'EPNS_{len(h)}{h}E' in mangled for h in HANDLE_TYPES):
             return 'Q'
         return 'P'
     if t.startswith('float'):
@@ -123,7 +107,7 @@ def classify_param(param_c, mangled, idx):
         return 'i'
     if any(k in t for k in ('int64_t', 'uint64_t', 'long long', *NVN_U64_TYPES)):
         # Check if this uint64_t is actually a 4-byte ARM32 handle struct passed by value!
-        if any(f'NS0_{len(h)}{h}E' in mangled or f'NS_{len(h)}{h}E' in mangled for h in HANDLE_BY_VAL):
+        if any(f'NS0_{len(h)}{h}E' in mangled or f'NS_{len(h)}{h}E' in mangled for h in HANDLE_TYPES):
             # In ReadFile/WriteFile/GetFileSize/SetFileSize, off is int64_t (l) while handle is uint64_t (H/X)!
             if 'uint64_t' in t:
                 return 'X' if ('CloseFile' in mangled or 'CloseDirectory' in mangled or 'CloseCacheStorageList' in mangled) else 'H'
@@ -365,34 +349,22 @@ def main():
             if 'tests' in f.parts or f.name == 'hle_arm32.c':
                 continue
             txt = f.read_text(errors='replace')
-            for m in pat_force.finditer(txt):
-                mangled, ret_c, params_c = m.group(1), m.group(2), m.group(3)
-                if mangled in SKIP_FORCE:
-                    continue
-                params = parse_params(params_c)
-                if len(params) > 12:
-                    continue
-                ret_ch = classify_ret(ret_c, mangled)
-                arg_chs = [classify_param(p, mangled, i) for i, p in enumerate(params)]
-                if any(a is None for a in arg_chs):
-                    continue
-                sig = f'{ret_ch}:{"".join(arg_chs)}'
-                add_entry(mangled, mangled, sig, 1)
-                for v, vchs in arm32_mangled_variants(mangled, params, arg_chs):
-                    add_entry(v, mangled, f'{ret_ch}:{"".join(vchs)}', 1)
-            for m in pat_hle.finditer(txt):
-                mangled, ret_c, params_c = m.group(1), m.group(2), m.group(3)
-                params = parse_params(params_c)
-                if len(params) > 12:
-                    continue
-                ret_ch = classify_ret(ret_c, mangled)
-                arg_chs = [classify_param(p, mangled, i) for i, p in enumerate(params)]
-                if any(a is None for a in arg_chs):
-                    continue
-                sig = f'{ret_ch}:{"".join(arg_chs)}'
-                add_entry(mangled, mangled, sig, 0)
-                for v, vchs in arm32_mangled_variants(mangled, params, arg_chs):
-                    add_entry(v, mangled, f'{ret_ch}:{"".join(vchs)}', 0)
+            # add_entry keeps the first definition, so handle forced hooks first in each file.
+            for pattern, force in ((pat_force, 1), (pat_hle, 0)):
+                for m in pattern.finditer(txt):
+                    mangled, ret_c, params_c = m.groups()
+                    if force and mangled in SKIP_FORCE:
+                        continue
+                    params = parse_params(params_c)
+                    if len(params) > 12:
+                        continue
+                    ret_ch = classify_ret(ret_c, mangled)
+                    arg_chs = [classify_param(p, mangled, i) for i, p in enumerate(params)]
+                    if any(a is None for a in arg_chs):
+                        continue
+                    add_entry(mangled, mangled, f'{ret_ch}:{"".join(arg_chs)}', force)
+                    for v, vchs in arm32_mangled_variants(mangled, params, arg_chs):
+                        add_entry(v, mangled, f'{ret_ch}:{"".join(vchs)}', force)
             for m in pat_nvn.finditer(txt):
                 nm, ret_c, params_c = m.group(1), m.group(2), m.group(3)
                 params = parse_params(params_c)

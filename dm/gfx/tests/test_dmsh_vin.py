@@ -1,5 +1,5 @@
 """Shadow vertex inputs (dm/gfx/tools/dmsh_vin.py): small vertex shaders in the translator's MSL shape, no game needed. The variant must give each integer input a float4 shadow and
-then other-sign shadows while attribute indices 16-30 last, OR them into the input in both entry points, leave the transform feedback entry out, and compile with the Metal compiler
+then other-sign shadows across unused attribute indices 0-30 (preferring 16-30, then 0-15), OR them into the input in both entry points, leave the transform feedback entry out, and compile with the Metal compiler
 for macOS and iOS (temporary files only in a temporary folder)."""
 import os
 from pathlib import Path
@@ -44,18 +44,47 @@ class ShadowInputs(unittest.TestCase):
         self.assertIn('in.m_0 = dm_in.m_0 | as_type<int4>(dm_in.m_0_vf) | as_type<int4>(dm_in.m_0_vo);', v)
         self.compiles(v)
 
-    def test_eight_inputs_fill_every_index(self):
+    def test_eight_inputs_spill_into_low_slots(self):
         v, sh = dmsh_vin.variant(shader(['uint4'] * 8))
         self.assertEqual([s['float'] for s in sh], list(range(16, 24)))
-        self.assertEqual([s.get('sint') for s in sh], list(range(24, 31)) + [None])   # 15 indices: the last input has only its float shadow
-        self.assertIn('in.m_7 = dm_in.m_7 | as_type<uint4>(dm_in.m_7_vf);', v)
+        self.assertEqual([s.get('sint') for s in sh], list(range(24, 31)) + [8])   # 15 high slots + fallback to unused low slot 8
+        self.assertIn('in.m_7 = dm_in.m_7 | as_type<uint4>(dm_in.m_7_vf) | as_type<uint4>(dm_in.m_7_vo);', v)
         self.compiles(v)
 
     def test_more_inputs_than_indices(self):
         v, sh = dmsh_vin.variant(shader(['uint4'] * 16))
-        self.assertEqual(len(sh), 15)   # the 16th integer input gets no shadow: its formats keep the CPU conversion
+        self.assertEqual(len(sh), 15)   # 0..15 occupied: 15 high slots left, so the 16th integer input gets no shadow
         self.assertIn('    in.m_15 = dm_in.m_15;', v)
         self.compiles(v)
+
+    def test_attr16_and_low_slot_fallback(self):
+        # High base input at attr 16 with low inputs 0, 1 (uint4), 16 (uint4) -> high shadows start at 17, skipping 16
+        ins = [('float4', 0), ('uint4', 1), ('uint4', 16)]
+        src = ('#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n'
+               'struct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\n'
+               'struct main0_in\n{\n' +
+               '\n'.join(f'    {t} m_{l} [[attribute({l})]];' for t, l in ins) +
+               '\n};\n\nvertex main0_out main0(main0_in in [[stage_in]], constant float4& u [[buffer(0)]])\n{\n'
+               '    main0_out out = {};\n    out.gl_Position = u + in.m_0 + as_type<float4>(in.m_1) + as_type<float4>(in.m_16);\n    return out;\n}\n')
+        v, sh = dmsh_vin.variant(src)
+        self.assertEqual(sh, [{'location': 1, 'float': 17, 'sint': 19}, {'location': 16, 'float': 18, 'sint': 20}])
+        self.compiles(v)
+
+        # High slots 16..29 occupied (only 30 free) plus low slots 1, 2 occupied (0 free) -> allocates 30 first, then unused low slots 0, 3, 4
+        ins2 = [('float4', 1), ('uint4', 2)] + [('float4', l) for l in range(16, 29)] + [('uint4', 29)]
+        src2 = ('#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n'
+                'struct main0_out\n{\n    float4 gl_Position [[position]];\n};\n\n'
+                'struct main0_in\n{\n' +
+                '\n'.join(f'    {t} m_{l} [[attribute({l})]];' for t, l in ins2) +
+                '\n};\n\nvertex main0_out main0(main0_in in [[stage_in]], constant float4& u [[buffer(0)]])\n{\n'
+                '    main0_out out = {};\n    out.gl_Position = u + in.m_1 + as_type<float4>(in.m_2) + as_type<float4>(in.m_29);\n    return out;\n}\n')
+        v2, sh2 = dmsh_vin.variant(src2)
+        self.assertEqual(sh2, [{'location': 2, 'float': 30, 'sint': 3}, {'location': 29, 'float': 0, 'sint': 4}])
+        used_base = {l for _, l in ins2}
+        alloc = [s[k] for s in sh2 for k in ('float', 'sint', 'uint') if k in s]
+        self.assertEqual(len(alloc), len(set(alloc)))
+        self.assertTrue(used_base.isdisjoint(alloc))
+        self.compiles(v2)
 
     def test_transform_feedback_entry_left_out(self):
         v, sh = dmsh_vin.variant(shader(['uint4'], tf=True))
@@ -74,7 +103,8 @@ class ShadowInputs(unittest.TestCase):
         self.assertEqual(dmsh_vin.variant(shader(['float4']))[1], 'no integer input')
         no_input = re.sub(r'\nstruct main0_in\n\{\n.*?\n\};\n', '\n', shader(['uint4']), flags=re.S).replace('main0_in in [[stage_in]], ', '')
         self.assertEqual(dmsh_vin.variant(no_input), (None, 'no integer input'))   # no stage input at all: nothing to shadow, not a refusal
-        self.assertIsNone(dmsh_vin.variant(shader(['uint4']).replace('[[attribute(0)]]', '[[attribute(16)]]'))[0])
+        self.assertIsNone(dmsh_vin.variant(shader(['uint4']).replace('[[attribute(0)]]', '[[attribute(31)]]'))[0])
+        self.assertIsNone(dmsh_vin.variant(shader(['float4'] * 30 + ['uint4']))[0])   # 0..30 all occupied: no free slots left
         self.assertIsNone(dmsh_vin.variant(shader(['uint4']).replace('uint4 m_0', 'uint2 m_0'))[0])
 
 if __name__ == '__main__':

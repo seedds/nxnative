@@ -2,13 +2,13 @@
 # a format of another class: a float-type format (half, unorm / snorm, 10:10:10:2, 11:11:10), whose converted float32 bits Maxwell's fetch puts in the register, or an 8 / 16-bit
 # integer of the other signedness, which Maxwell widens by the format's own sign. Metal's fetch reads a format only into an input of its own class, so the host converted those
 # attributes on the CPU every draw (nvn_mtl.m vconv_bind; about a quarter of Age of Calamity's replay thread in battle). This variant declares every integer input also as a float4
-# and as the integer of the other sign, at Metal attribute indices 16-30 (NVN attributes are 0-15), and ORs the three into the input the body reads before it runs. The host sends each
+# and as the integer of the other sign, at unused Metal attribute indices in 0-30 (preferring 16-30 first, then unused 0-15), and ORs the three into the input the body reads before it runs. The host sends each
 # attribute to the index of its format's class and the zero buffer to the others (nvn_mtl.m vin_ct), so the shader sees Maxwell's register bits, whatever mix of formats a pipeline has.
 # Built offline into a library of its own beside <key>_b, with the same argument buffer; entry points main0 / main0_z (the transform feedback entry is left out: those draws keep
 # the CPU conversion). Usage: variant(msl) → (new MSL, [{'location', 'float', 'sint' | 'uint'}]) or (None, reason)
 import re
 
-SLOT0, SLOT_END = 16, 31   # Metal vertex attribute indices 16..30
+SLOT0, SLOT_END = 16, 31   # Metal vertex attribute indices 0..30 (prefer 16..30, then unused 0..15)
 
 def variant(msl):
     m = re.search(r'\nstruct main0_in\n\{\n(.*?)\n\};', msl, re.S)
@@ -20,15 +20,20 @@ def variant(msl):
         members.append((mm.group(1), mm.group(2), int(mm.group(3))))
     ints = [x for x in members if x[0] != 'float4']
     if not ints: return None, 'no integer input'
-    if any(l >= SLOT0 for _, _, l in members): return None, 'an input at attribute 16 or above'
-    slot, shadows, extra = SLOT0, [], []
+    if any(l >= SLOT_END for _, _, l in members): return None, 'an input at attribute 31 or above'
+    used = {l for _, _, l in members}
+    free = iter([s for s in range(SLOT0, SLOT_END) if s not in used] + [s for s in range(SLOT0) if s not in used])
+    shadows, extra = [], []
     for t, n, l in ints:   # a float4 shadow for every integer input first (half and normalized formats are the common case) ...
-        if slot >= SLOT_END: break
-        extra.append(f'    float4 {n}_vf [[attribute({slot})]];'); shadows.append({'location': l, 'float': slot}); slot += 1
+        slot = next(free, None)
+        if slot is None: break
+        extra.append(f'    float4 {n}_vf [[attribute({slot})]];'); shadows.append({'location': l, 'float': slot})
+    if not shadows: return None, 'no free attribute slots for shadow inputs'
     for e, (t, n, l) in zip(shadows, ints):   # ... then the other signedness while indices last
-        if slot >= SLOT_END: break
+        slot = next(free, None)
+        if slot is None: break
         o = 'int4' if t == 'uint4' else 'uint4'
-        extra.append(f'    {o} {n}_vo [[attribute({slot})]];'); e['sint' if o == 'int4' else 'uint'] = slot; slot += 1
+        extra.append(f'    {o} {n}_vo [[attribute({slot})]];'); e['sint' if o == 'int4' else 'uint'] = slot
     covered = {e['location']: e for e in shadows}
     head = msl[:m.end()] + '\n\nstruct main0_in_v\n{\n' + m.group(1) + '\n' + '\n'.join(extra) + '\n};'
     body = msl[m.end():]

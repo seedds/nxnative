@@ -216,17 +216,18 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         }
         NSDictionary *vin = j[@"vin"];   // shadow inputs of the <key>_bv library (dmsh_vin.py): per input, the Metal attribute index of its float / other-sign declaration
         if ([vin isKindOfClass:[NSDictionary class]]) {
-            uint32_t used = 0;
+            uint32_t used = 0, sh_used = 0;
+            for (int i = 0; i < o->nv; i++) if (o->v[i].loc < 31) used |= 1u << o->v[i].loc;
             for (NSDictionary *e in vin[@"shadow"]) {
                 int loc = [e[@"location"] intValue], v = 0;
                 while (v < o->nv && o->v[v].loc != loc) v++;
-                if (v == o->nv || o->v[v].ct == NVN_CT_FLOAT) FAIL("shadow input for location %d, which is not an integer input", loc);
+                if (v == o->nv || loc >= 31 || o->v[v].ct == NVN_CT_FLOAT) FAIL("shadow input for location %d, which is not a 0-30 integer input", loc);
                 const struct { NSString *k; int ct; } T[3] = { { @"float", NVN_CT_FLOAT }, { @"sint", NVN_CT_INT }, { @"uint", NVN_CT_UINT } };
                 for (int q = 0; q < 3; q++) { id x = e[T[q].k]; if (!x) continue; int idx = [x intValue];
-                    if (idx < 16 || idx > 30 || used >> idx & 1 || T[q].ct == o->v[v].ct) FAIL("shadow input %s of location %d at attribute %d: out of 16-30, used twice or of the input's own type", T[q].k.UTF8String, loc, idx);
-                    used |= 1u << idx; o->v[v].sh[T[q].ct] = (uint8_t)idx; }
+                    if (idx < 0 || idx > 30 || used >> idx & 1 || T[q].ct == o->v[v].ct) FAIL("shadow input %s of location %d at attribute %d: out of 0-30, collides or of the input's own type", T[q].k.UTF8String, loc, idx);
+                    used |= 1u << idx; sh_used |= 1u << idx; o->v[v].sh[T[q].ct] = (uint8_t)idx; }
             }
-            o->has_vin = used != 0;
+            o->has_vin = sh_used != 0;
         }
         NSDictionary *ra = j[@"raster"];
         o->pos_attr = -1; o->may_discard = 1; o->writes_smask = 1;

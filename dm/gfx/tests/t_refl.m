@@ -318,6 +318,37 @@ int main(void) { @autoreleasepool {
         check("samp_pool + writes_depth: early_z 0", 0, r.early_z); check("samp_pool + writes_depth: writes_depth 1", 1, r.writes_depth);
         printf("%-60s %s\n", "B tex_pool / samp_pool and raster early_z / writes_depth", fail == f1 ? "✓" : "✗");
     }
+    {   int f1 = fail;   // shadow inputs (vin): base input at attr 16 + shadow slots in 16..30 and unused 0..15 (including slot 0), plus collision, loc 31 & empty-shadow checks
+        NSDictionary *ok = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @1, @"msl_type": @"float4"}, @{@"location": @2, @"msl_type": @"uint4"}, @{@"location": @16, @"msl_type": @"int4"}],
+            @"vin": @{@"shadow": @[@{@"location": @2, @"float": @17, @"sint": @0}, @{@"location": @16, @"float": @18, @"uint": @3}]}};
+        check("B vin attr16 + low shadow slots (incl. 0): succeeds", 0, nvn_refl_from_json(ok, &r, err, sizeof err));
+        check("B vin attr16 + low shadow slots: has_vin", 1, r.has_vin);
+        check("B vin loc 2 float shadow", 17, r.v[1].sh[NVN_CT_FLOAT]); check("B vin loc 2 sint shadow at 0", 0, r.v[1].sh[NVN_CT_INT]);
+        check("B vin loc 16 float shadow", 18, r.v[2].sh[NVN_CT_FLOAT]); check("B vin loc 16 uint shadow", 3, r.v[2].sh[NVN_CT_UINT]);
+        NSDictionary *col_base = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"float4"}, @{@"location": @16, @"msl_type": @"uint4"}],
+            @"vin": @{@"shadow": @[@{@"location": @16, @"float": @0}]}};
+        NSDictionary *col_hi = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"uint4"}, @{@"location": @16, @"msl_type": @"float4"}],
+            @"vin": @{@"shadow": @[@{@"location": @0, @"float": @16}]}};
+        NSDictionary *oob = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"uint4"}],
+            @"vin": @{@"shadow": @[@{@"location": @0, @"float": @31}]}};
+        NSDictionary *loc31 = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @31, @"msl_type": @"uint4"}],
+            @"vin": @{@"shadow": @[@{@"location": @31, @"float": @0}]}};
+        NSDictionary *empty = @{@"route": @"B", @"bindings": @[],
+            @"vertex_inputs": @[@{@"location": @0, @"msl_type": @"uint4"}],
+            @"vin": @{@"shadow": @[]}};
+        check("B vin shadow colliding with low base input fails", 1, nvn_refl_from_json(col_base, &r, err, sizeof err) != 0);
+        check("B vin shadow colliding with attr 16 base input fails", 1, nvn_refl_from_json(col_hi, &r, err, sizeof err) != 0);
+        check("B vin shadow at attribute 31 fails", 1, nvn_refl_from_json(oob, &r, err, sizeof err) != 0);
+        check("B vin shadow for base location 31 fails", 1, nvn_refl_from_json(loc31, &r, err, sizeof err) != 0);
+        check("B vin empty shadow array succeeds", 0, nvn_refl_from_json(empty, &r, err, sizeof err));
+        check("B vin empty shadow array leaves has_vin 0", 0, r.has_vin);
+        printf("%-60s %s\n", "B vin shadow inputs (attr 16, low fallback, collision checks)", fail == f1 ? "✓" : "✗");
+    }
     {   int f1 = fail;
         NSDictionary *b1 = @{@"route": @"B", @"bindings": @[@{@"kind": @"foo", @"arg_id": @0, @"msl_name": @"x", @"msl_type": @"constant _16*"}]};
         NSDictionary *b2 = @{@"route": @"B", @"bindings": @[@{@"kind": @"tex", @"reg": [NSNull null], @"arg_id": @0, @"msl_name": @"fp_t_x", @"msl_type": @"texture2d<float>"}]};

@@ -47,6 +47,135 @@ static void composite_slots(void) {
     memset(S.bst, 0, sizeof S.bst); S.prog = NULL;
 }
 
+static void bindless_patch_tests(uint8_t *data) {
+    // 1. args_bindless_patchable allow/reject matrix
+    {
+        // Plain CBUF-only (no bindless binding): rejected by args_bindless_patchable
+        NvShader *s = [NvShader new]; s->rf.nb = 1;
+        s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        CHECK(args_bindless_patchable(s) == 0, "bindless_patchable rejects plain CBUF-only");
+    }
+    {
+        // Allowed bindless kinds + GMEM + SAMPU/DMSH_SREG_C2 (must not mask or range-check b->reg)
+        NvShader *s = [NvShader new]; s->rf.nb = 7;
+        s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        s->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GMEM, .aid = 1};
+        s->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .soff = 1, .sreg = 2, .aid = 2};
+        s->rf.b[3] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 20, .soff = 1, .sreg = DMSH_SREG_C2, .aid = 3};
+        s->rf.b[4] = (nvn_rbind){.kind = NVN_RB_TBUFU, .reg = 4, .aid = 4};
+        s->rf.b[5] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 0, .reg = 5, .aid = 5};
+        s->rf.b[6] = (nvn_rbind){.kind = NVN_RB_IMGU, .rw = 0, .atom = 0, .reg = 6, .aid = 6};
+        CHECK(args_bindless_patchable(s) == 1, "bindless_patchable allows TEXU/SAMPU(C2)/TBUFU/RO-SBUFU/RO-IMGU/GMEM");
+        uint16_t want = (uint16_t)((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+        CHECK(s->ab_hu_mask == want, "bindless_patchable computes exact ab_hu_mask without SAMPU/C2 b->reg");
+    }
+    {
+        // SAMPU/C2-only with CBUF: allowed with ab_hu_mask == 0
+        NvShader *s = [NvShader new]; s->rf.nb = 2;
+        s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        s->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 19, .soff = 1, .sreg = DMSH_SREG_C2, .aid = 1};
+        CHECK(args_bindless_patchable(s) == 1 && s->ab_hu_mask == 0, "bindless_patchable allows SAMPU/C2 with empty hu_mask");
+    }
+    {
+        // Rejected kinds/flags: RW SBUFU, RW IMGU, atomic IMGU, IMGQ, reg>=16, sreg>=16, GMEM aid>=255, duplicate GMEM
+        const nvn_rbind bad[] = {
+            {.kind = NVN_RB_SBUFU, .rw = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGU, .rw = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGU, .atom = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGQ, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_TEXU, .reg = 16, .aid = 1},
+            {.kind = NVN_RB_TEXU, .reg = 1, .soff = 1, .sreg = 16, .aid = 1},
+            {.kind = NVN_RB_GMEM, .aid = 255},
+        };
+        for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+            NvShader *s = [NvShader new]; s->rf.nb = 2;
+            s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .aid = 0};
+            s->rf.b[1] = bad[k];
+            if (bad[k].kind != NVN_RB_GMEM) s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            CHECK(args_bindless_patchable(s) == 0, "bindless_patchable rejects disallowed binding");
+        }
+        NvShader *s2 = [NvShader new]; s2->rf.nb = 3;
+        s2->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 0, .aid = 0};
+        s2->rf.b[1] = (nvn_rbind){.kind = NVN_RB_GMEM, .aid = 1};
+        s2->rf.b[2] = (nvn_rbind){.kind = NVN_RB_GMEM, .aid = 2};
+        CHECK(args_bindless_patchable(s2) == 0, "bindless_patchable rejects duplicate GMEM");
+    }
+
+    // 2. args_bindless_hu_clean invalidation (including P0-1 pool_gen_cur())
+    {
+        NvShader *s = [NvShader new];
+        s->ab_hu_mask = (uint16_t)(1u << 2);
+        s->ab_ugen = 100;
+        s->ab_fgen = fbc_gen_load();
+        s->ab_fb_n = g_fb_n;
+        s->ab_bp_ep = ubo_clean_epoch_cur(pool_gen_cur());
+        s->ab_arena_epoch = g_arena_epoch;
+        uint64_t saved_r2 = g_ubo_sgen[1][2], saved_r3 = g_ubo_sgen[1][3];
+        g_ubo_sgen[1][2] = 50;
+        g_ubo_sgen[1][3] = 200;   // dirty reg outside ab_hu_mask
+        CHECK(args_bindless_hu_clean(s, 1) == 1, "hu_clean ignores dirty UBO reg outside ab_hu_mask");
+        g_ubo_sgen[1][2] = 101;
+        CHECK(args_bindless_hu_clean(s, 1) == 0, "hu_clean rejects dirty UBO reg inside ab_hu_mask");
+        g_ubo_sgen[1][2] = 50;
+        // Real pool_gen_cur() bump via mtl_pool_add / mtl_pool_del (P0-1)
+        uint8_t *tmp_pool = NULL;
+        if (posix_memalign((void **)&tmp_pool, getpagesize(), 4096) == 0) {
+            mtl_pool_add(tmp_pool, 4096);
+            CHECK(args_bindless_hu_clean(s, 1) == 0, "hu_clean rejects after pool_gen_cur() bump (P0-1)");
+            mtl_pool_del(tmp_pool);
+            free(tmp_pool);
+        }
+        s->ab_bp_ep = ubo_clean_epoch_cur(pool_gen_cur());
+        CHECK(args_bindless_hu_clean(s, 1) == 1, "hu_clean recovers once epoch refreshed");
+        s->ab_bp_ep.ubd_ver ^= 1;
+        CHECK(args_bindless_hu_clean(s, 1) == 0, "hu_clean rejects ubd_ver mismatch");
+        s->ab_bp_ep = ubo_clean_epoch_cur(pool_gen_cur());
+        s->ab_bp_ep.sbw_gen ^= 1;
+        CHECK(args_bindless_hu_clean(s, 1) == 0, "hu_clean rejects sbw_gen mismatch");
+        s->ab_bp_ep = ubo_clean_epoch_cur(pool_gen_cur());
+        s->ab_fgen ^= 1;
+        CHECK(args_bindless_hu_clean(s, 1) == 0, "hu_clean rejects fbc_gen mismatch");
+        g_ubo_sgen[1][2] = saved_r2; g_ubo_sgen[1][3] = saved_r3;
+    }
+
+    // 3. g_ubo_rc wraparound guard (P0-2) and pool_gen_cur() invalidation
+    {
+        uint32_t *u_mem = (uint32_t *)(data + 20480);
+        u_mem[0] = 0x12345678u;
+        p_bind_buf saved = S.ubo[1][0];
+        memset(&g_ubo_rc[1][0], 0, sizeof g_ubo_rc[1][0]);
+
+        // Wrapping size: u->addr + u->size wraps past UINT64_MAX
+        S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)u_mem, .size = (UINT64_MAX - (uint64_t)(uintptr_t)u_mem) + 16ull};
+        uint64_t fb0 = g_bp_uc_fb;
+        uint32_t v = 0;
+        CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 0x12345678u, "ubo_read reads wrapping UBO via slow path");
+        CHECK(g_ubo_rc[1][0].base == NULL, "g_ubo_rc refuses to cache wrapping u->addr + u->size (P0-2)");
+        if (args_bindless_patch_on()) CHECK(g_bp_uc_fb == fb0 + 1, "wrapping UBO increments g_bp_uc_fb when enabled");
+
+        // Valid UBO: cache miss -> hit -> pool_gen_cur() invalidation
+        S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)u_mem, .size = 64};
+        uint64_t hit0 = g_bp_uc_hit, miss0 = g_bp_uc_miss;
+        v = 0;
+        CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 0x12345678u, "ubo_read valid miss");
+        v = 0;
+        CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 0x12345678u, "ubo_read valid hit");
+        if (args_bindless_patch_on()) {
+            CHECK(g_bp_uc_miss == miss0 + 1 && g_bp_uc_hit == hit0 + 1, "g_ubo_rc caches valid UBO and hits on second read");
+            uint8_t *tmp_pool = NULL;
+            if (posix_memalign((void **)&tmp_pool, getpagesize(), 4096) == 0) {
+                mtl_pool_add(tmp_pool, 4096);
+                v = 0;
+                CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 0x12345678u, "ubo_read after pool_gen bump");
+                CHECK(g_bp_uc_miss == miss0 + 2 && g_bp_uc_hit == hit0 + 1, "g_ubo_rc invalidates on pool_gen_cur() bump");
+                mtl_pool_del(tmp_pool);
+                free(tmp_pool);
+            }
+        }
+        S.ubo[1][0] = saved;
+    }
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     NSError *error = nil;
@@ -259,5 +388,6 @@ int main(void) { @autoreleasepool {
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless pool patch submission completed"); mtl_drain();
         serial_del(p1.serial); serial_del(p2.serial); serial_del(pc.serial);
     }
+    bindless_patch_tests(data);
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

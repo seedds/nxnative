@@ -642,6 +642,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [The Room](010079400BEE0000/README.md) | `010079400BEE0000` | 1.1 (Mac tutorial verified) | 4.4.1 | Unity 2017.2.1p3 IL2CPP, FMOD | NVN | — |
 | [The Room 2](0100665017A3A000/README.md) | `0100665017A3A000` | 1.0.0 (base, Mac tutorial verified) | 14.3.0 | Unity 2020.3.34f1 IL2CPP, FMOD | NVN | — |
 | [The Room Three](010048B026AE8000/README.md) | `010048B026AE8000` | 1.00 (base, Mac tutorial verified) | 20.5.27 | Unity 6000.3.5f2 IL2CPP, FMOD | NVN | — |
+| [The Room 4: Old Sins](0100016028148000/README.md) | `0100016028148000` | 1.00 (base, Mac opening verified) | 20.5.27 | Unity 6000.3.5f2 IL2CPP, FMOD | NVN | — |
 | [The Sokoban](01003B4015BE4000/README.md) | `01003B4015BE4000` | 1.0.0 (base, Mac tested) | 11.4.3 | Unity 2019.4.28f1 IL2CPP, FMOD | NVN | — |
 | [The Stanley Parable: Ultra Deluxe](010029300E5C4000/README.md) | `010029300E5C4000` | 1.10 (Mac opening) | 13.3.2 | Unity 2019.4.33f1 IL2CPP, FMOD | NVN | — |
 | [The Talos Principle](010092A00D43C000/README.md) | `010092A00D43C000` | 1.0.2 (Mac opening verified) | 6.5.0 | Croteam's Serious Engine | Vulkan | <!-- frame-rate-note --> [60 fps menu cap](010092A00D43C000/README.md#frame-rate) |

@@ -1,0 +1,32 @@
+# The Room 4: Old Sins 1.00 (v0), Unity 6000.3.5f2 IL2CPP, FMOD, Nintendo SDK 20.5.27, NVN 55.15.
+title_id	0100016028148000
+program_id	0100016028148000
+
+name	The Room 4: Old Sins
+ipa	TheRoom4OldSins.ipa
+app_category	public.app-category.games
+# Docked TV mode requires a single Joy-Con gyro pointer; handheld mode plays directly by touch (mouse on Mac, touchscreen on iPhone).
+op_mode	handheld
+# Start the iPhone virtual gamepad in Tap layout so every touch goes to the game's touchscreen.
+pad_layout	touch
+
+build	v0	1.00	main=f0f542de0b1b10926ca25f696d9e19dd	subsdk0=6f60c52c0088abef05adc16d71cc1103	sdk=c3c9bfaa757a1a23dc892ea38ab032b5
+package	v0
+shader_versions	v0
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resources. Unity uses SDK address regions and leaves the conventional heap unset.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	The Room 4: Old Sins shaders

@@ -52,6 +52,7 @@ import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
 import exefs_patch   # ExeFS code patches of mods (IPS, IPS32, pchtxt) baked into modules before rewriting
 import nso   # the code module loader: nso.Error is a damaged module (its file cut short or not what its header says)
+import mfxswitch
 import tree_tar   # one file in place of a build's folders of many small files
 import shader_lib   # the shader libraries as one file, read in place
 import shader_cache   # the compile cache as one file, read in place
@@ -2634,14 +2635,19 @@ def build_mac_host(repo, out, env, logs, g):
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    run(['make', '-s', f'GAME={g.id}', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a'], logs / 'mac_host_make.log', env=env, cwd=host)
+    # Pin one registration across the stamp, dry run and actual build.
+    if env.get('DM_MFXSWITCH') == '1':
+        provider = mfxswitch.select('macOS', env)
+        env = dict(env, DM_MFXSWITCH_PROVIDER=str(provider.root)) if provider else dict(env, DM_MFXSWITCH='0')
+    stamp = f'gen/{g.id}/obj/mfxswitch.flag'
+    run(['make', '-s', f'GAME={g.id}', 'host_headers', stamp, 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / f'gen/{g.id}/dmhost'
     dry = subprocess.run(['make', '-n', '-B', f'GAME={g.id}', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
     cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and f' -o gen/{g.id}/' in l]   # the host's compiles and its link, not the libraries'
     if not any(f' -o gen/{g.id}/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
     srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
+    common = fingerprint(cmd, ('files', [host / stamp, host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
                          ('tree', tp / 'vulkan-headers/include'), ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('tree', tp / 'opus/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
@@ -4002,6 +4008,7 @@ class IpaWatch:
         s = re.sub(r'^\[[\d:]+\] ', '', line)
         with self.lock:   # a poll sees a step change whole
             if s.startswith('generate Gen/'): self.state = 'gen'; PROG.set(step='generating sources')
+            elif s.startswith('MFXSwitch:'): say(s)
             elif s.startswith('[RED] pipeline archive:'): say(s)   # the build goes on without one, and only this says so
             elif s.startswith('pipeline archive for'): PROG.set(step='pipeline archive (metal-tt)')
             elif self.pso(s): pass
@@ -5237,7 +5244,8 @@ def _main(args, cleanup):
     if prepare_xcode:
         PROG.stage('prepare Xcode')
         ipa_env['DM_RESOURCE_AOC_CHECKSUM'] = 'YES' if aoc_dir is not None else 'NO'
-        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], logs / 'prepare_xcode.log', env=ipa_env)
+        run(['bash', repo / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], logs / 'prepare_xcode.log', env=ipa_env,
+            on_line=lambda line: say(line) if line.startswith('MFXSwitch:') else None)
         try: xcode_projects.register_project(workspace, project, app_name, workspace.with_name(workspace.stem + '-derived-data'))
         except ValueError as e: raise BuildError(str(e)) from e
         PROG.end()

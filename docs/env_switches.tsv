@@ -143,6 +143,9 @@ DM_MEM_CAP_GB	switch	`=<GB>`: the memory watchdog exits when resident memory exc
 DM_MENU_BUTTON	player	iPhone and iPad in-game menu button (startup-only): `dim` (default) dims the draggable gear to 25% after three idle seconds and brightens when touched; `fade` fades it to 0% until any touch reveals it without opening the menu; `off` hides it completely
 DM_METAL_CAPTURE	diagnostic	`=1` makes `build_ipa.sh` produce a build that can write GPU frame captures (`MetalCaptureEnabled` in `Info.plist`), for `DM_GPU_CAPTURE`
 DM_METAL_HUD	player	`1` shows Apple's Metal performance HUD over the game (frame rate, frame and GPU time, memory)
+DM_MFXSWITCH	switch	Set to `1` at build time to enable MFXSwitch. Mac hosts discover the default provider at launch. iOS builds link one provider. Unset or `0` disables support
+DM_MFXSWITCH_IOS_PROVIDER	switch	With `DM_MFXSWITCH=1`, select a registered provider ID for the iOS build instead of the registry default. An unavailable selection falls back to system MetalFX
+DM_MFXSWITCH_PROVIDER	path	Optional MFXSwitch provider root for macOS and iOS builds. Takes precedence over registered providers
 DM_MIC	player	`1` lets a game use the Mac's microphone through SDK polling input streams or legacy AudioIn, after macOS grants access. Off by default. A packed Mac app asks before launching the host, including with the settings window hidden
 DM_MIC_DEVICE	player	Core Audio input device UID for Mac microphone capture. Unset or `default` follows the system default. If the selected device is absent, capture uses the system default until it returns
 DM_MIC_GAIN	player	Gain on the Mac microphone before the soft limiter, from 1 to 8 (default 1)
@@ -456,6 +459,7 @@ DM_SYSTEM_DIR	path	The player's own console files, for every game: `sysdata/<16 
 DM_TBUF_ALIGN	diagnostic	`=<bytes>` uses that value as the linear-texture alignment when it is larger than the device's `minimumLinearTextureAlignmentForPixelFormat`, for buffer textures and for linear textures on a pool's buffer: a Mac can then reproduce a phone's larger alignment (a 64-byte one fails the buffers and linear textures a device with 64 bytes cannot view), to check `tbuf_as_2d`'s aligned-row copy and the upload of unaligned linear textures (`linear_fit`)
 DM_TEAM_ID	switch	Apple team ID for the per-game Xcode project, used when `--team-id` / `TEAM_ID` is not given; `build_ipa.sh` uses the placeholder `0000000000` (unsigned) when unset
 DM_TEMP	path	Temporary storage folder (default `$DM_ROOT/run/platform/temp`); stand-in system data goes in `<DM_TEMP>_sysdata`; the Mac launcher, the iOS app and the NSP script set it
+DM_TEMPORAL_MODEL	player	iOS temporal upscaler. Use `<provider-id>/<model-id>` for a catalog model or leave empty for system MetalFX (default)
 DM_TEST_ARCHIVE_CONSTANTS	test	Use optional function constants in the synthetic pipeline archive restart fixture
 DM_TEST_ARCHIVE_MIXED	test	Mix a newly compiled shader function with compacted bases in the archive restart fixture
 DM_TEST_BORDER	test	Path to the native t_border executable that test_dmsh_border.py runs a rewritten shader through on the GPU (`make check_t_border` sets it)

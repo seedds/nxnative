@@ -44,12 +44,43 @@ private func gzipTest(_ text: String) -> Data {
 }
 @main struct Check {
     static func main() {
+        let system = [["", "System MetalFX"]]
+        precondition(Setting.temporalUpscaler(system) == nil)
+        let twoOptions = system + [["test.local/a", "A"]]
+        let one = Setting.temporalUpscaler(twoOptions)!
+        precondition(one.kind == "choice" && one.options == twoOptions && one.label == "Temporal upscaler")
+        precondition(one.def == "" && one.accepts("test.local/a") && one.accepts("") && !one.accepts("other.local"))
+        let picker = Setting.temporalUpscaler(system + [["test.local/a", "A"], ["test.local/b", "B"]])!
+        precondition(picker.kind == "choice" && picker.accepts("test.local/a") && !picker.accepts("test.local"))
         var failed = 0
         func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
         let file = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
         let suite = "nxnative.launcher-test." + UUID().uuidString
         let d = UserDefaults(suiteName: suite)!
         defer { d.removePersistentDomain(forName: suite) }
+        let firstLaunch = LauncherModel([picker], defaults: d)
+        expect(firstLaunch.values[picker.env] == "", "first launch uses system MetalFX")
+        expect(!picker.accepts("test.local/"), "a provider default is not a model")
+        firstLaunch.values[picker.env] = "test.local/b"
+        firstLaunch.apply()
+        unsetenv(picker.env)
+        let saved = LauncherModel([picker], defaults: d)
+        expect(saved.values[picker.env] == "test.local/b", "explicit model survives relaunch")
+        saved.reset()
+        expect(saved.values[picker.env] == "", "reset restores system MetalFX")
+        saved.apply()
+        unsetenv(picker.env)
+        expect(d.object(forKey: "launcher." + picker.env) == nil, "reset clears the saved override")
+        let expanded = Setting.temporalUpscaler(system + [["test.local/b", "B"], ["test.local/a", "A"]])!
+        let many = LauncherModel([expanded], defaults: d)
+        many.values[expanded.env] = "test.local/a"
+        many.apply()
+        unsetenv(one.env)
+        expect(LauncherModel([one], defaults: d).values[one.env] == "test.local/a", "a single-model picker retains the saved selection")
+        expect(LauncherModel([expanded], defaults: d).values[one.env] == "test.local/a", "a valid saved choice overrides the first entry")
+        let reduced = Setting.temporalUpscaler(system + [["test.local/b", "B"]])!
+        expect(LauncherModel([reduced], defaults: d).values[one.env] == "", "a removed model falls back to system MetalFX")
+        d.removeObject(forKey: "launcher." + one.env)
         d.set("1", forKey: "launcher.DM_PRESENT_SNAP")   // stored by the old launcher, equal to the default
         d.set("30", forKey: "launcher.DM_FPS_TARGET")    // a changed game setting
         d.set("0", forKey: "launcher.DM_PSO_MTL4")       // a changed performance setting

@@ -12,6 +12,13 @@ struct Setting: Decodable, Identifiable {
     let options: [[String]]?   // choice: [value, label]
     let min, max, step: Double?   // range
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
+    static func temporalUpscaler(_ choices: [[String]]) -> Setting? {
+        guard choices.count > 1 else { return nil }   // System MetalFX alone needs no picker.
+        return Setting(env: "DM_TEMPORAL_MODEL", kind: "choice", label: "Temporal upscaler",
+                       note: "For games that use temporal upscaling.",
+                       def: "", section: "Graphics", needs: nil, level: "basic", base: nil,
+                       options: choices, min: nil, max: nil, step: nil, on: nil, off: nil)
+    }
     var id: String { env }
     var sectionTitle: String { section ?? "Game" }
     var basic: Bool { level == "basic" }

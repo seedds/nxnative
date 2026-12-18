@@ -118,6 +118,26 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
+# The NSP builder also fingerprints this stamp before deciding to reuse dmhost.
+MFX_STAMP = $(OBJ_DIR)/mfxswitch.flag
+MFX_FLAGS = -DDM_MFXSWITCH=0
+MFX_INPUTS = echo 0
+MFX_LIB =
+# iOS uses make -n to derive its sources and flags, then links its own runtime.
+ifeq ($(MSL_SDK):$(value DM_MFXSWITCH),macosx:1)
+MFX_DIR := $(shell "$(PYTHON)" ../tools/mfxswitch.py macOS '$(subst ','"'"',$(value DM_MFXSWITCH_PROVIDER))')
+ifneq ($(MFX_DIR),)
+MFX_FLAGS = -DDM_MFXSWITCH=1 -F$(MFX_DIR)
+MFX_LIB = -F$(MFX_DIR) -framework MFXSwitchRuntime
+MFX_INPUTS = shasum -a 256 $(MFX_DIR)/MFXSwitchRuntime.framework/MFXSwitchRuntime $(MFX_DIR)/MFXSwitchRuntime.framework/Headers/*.h
+endif
+endif
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: HOST_CFLAGS += $(MFX_FLAGS)
+$(OBJ_DIR)/gfx/nvn/nvn_mtl.m.o: $(MFX_STAMP)
+$(MFX_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@$(MFX_INPUTS) > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(HOST_GEN_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
@@ -129,7 +149,7 @@ $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
 $(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) -lc++ $(HOST_FRAMEWORKS)
+	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) $(MFX_LIB) -lc++ $(HOST_FRAMEWORKS)
 	./$@ --check-tables || { rm -f $@; exit 1; }
 	dsymutil $@
 ifneq ($(strip $(GAME)),)

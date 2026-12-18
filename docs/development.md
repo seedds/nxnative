@@ -666,6 +666,13 @@ Why the host is a child process: macOS privacy checks (TCC) cover files on remov
 
 Signing: `pack_app.py` signs the inner host first, then the bundle (`codesign --force --sign <identity>`). It signs ad-hoc by default; `--mac-sign "<identity>"` (`MAC_SIGN` in Spyder) names a Developer ID or another identity. It never uses the hardened runtime: `--options runtime` refuses the executable memory the host maps for the game's code. Notarization needs the hardened runtime, so the app is not notarized. Gatekeeper blocks it on a Mac it was downloaded to until it is allowed in System Settings › Privacy & Security. The first launch of a large app can take minutes, and later launches start at once: Persona 5 Royal's 34 GB app on an external volume sat about four minutes in `_dyld_start`, at tens of KB of memory, before the game started (macOS presumably checking the new bundle; not traced further). `dm/tools/tests/test_nsp_mac_app.py` tests the packer and the launcher with a stand-in host, without game files.
 
+## MFXSwitch temporal upscaling
+
+For personal builds of [NVN2 DLSS](reference/rendering.md#nvn2s-dlss-on-metalfx) games, set `DM_MFXSWITCH=1`. Set `DM_MFXSWITCH_PROVIDER` to a trusted provider directory containing `manifest.json`, or let the builder try `/Library/Application Support/MFXSwitch/default` and then other registrations. Missing frameworks fall back to system MetalFX. NxNative does not verify signatures.
+
+- **macOS** links the model-free `macOS/MFXSwitchRuntime.framework`. The runtime follows the system default at launch.
+- **iOS** links `iOS/MFXSwitchRuntime.framework` and copies `MFXSwitch.bundle` into the app. `DM_MFXSWITCH_IOS_PROVIDER` selects a registered ID when no path is given. **Temporal upscaler** defaults to **System MetalFX**.
+
 ## Build and run on a device with Xcode
 
 With an Apple developer account, Xcode can sign and install the app itself:

@@ -2,13 +2,23 @@
 # Xcode target phase: copy the active game's resources into the app before CodeSign.
 # Paths come from build_ipa.sh, not from a per-game rule or a phone-visible Mac path.
 set -eu
-[ "${DM_COPY_GAME_RESOURCES:-YES}" != NO ] || exit 0
 die() { echo "[RED] $*" >&2; exit 1; }
+APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
+case "$APP" in /*.app) ;; *) die "Unexpected app resource destination: $APP";; esac
+# The IPA packer skips game data here but still packages the built app.
+# Replace a previous SDK snapshot even when rebuilding with support disabled.
+bundle="${SRCROOT:?}/Gen/sdk/MFXSwitchRuntime.framework/MFXSwitch.bundle"
+# DerivedData may still contain the pre-framework resource directory.
+if [ -d "$APP/MFXSwitch" ]; then rm -rf "$APP/MFXSwitch"; fi
+if [ -d "$bundle" ]; then
+    /usr/bin/rsync -a --checksum --delete -- "$bundle/" "$APP/MFXSwitch.bundle/"
+elif [ -d "$APP/MFXSwitch.bundle" ]; then
+    rm -rf "$APP/MFXSwitch.bundle"
+fi
+[ "${DM_COPY_GAME_RESOURCES:-YES}" != NO ] || exit 0
 [ "${PLATFORM_NAME:-}" = iphoneos ] || die 'This game needs a physical iPhone or iPad; choose a device, not a simulator.'
 [ -f "${SRCROOT:?}/Gen/resources.env" ] || die 'Missing game resource paths; run build_ipa_from_nsp.py --prepare-xcode first.'
 source "$SRCROOT/Gen/resources.env"
-APP="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
-case "$APP" in /*.app) ;; *) die "Unexpected app resource destination: $APP";; esac
 # Validate every source before copying or removing anything (the external drive may be disconnected).
 resource_dm=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parents[2])' "$0")
 check_program() {   # RomFS, marker, shader libraries, shader folder

@@ -21,6 +21,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #if TARGET_OS_OSX
 #include <IOKit/IOKitLib.h>   // the GPU's core count (nvn_geometry.inc mesh_scratch)
 #include <notify.h>
+#include "mfxswitch_mac.h"
 #include <libkern/OSThermalNotification.h>   // the thermal pressure level (the GPU clock keeper's gk_pressure)
 #endif
 #include <os/os_sync_wait_on_address.h>   // the uniform copy hand-off (nvn_rec.h ubc_wait)
@@ -1386,6 +1387,9 @@ static int present_queue_ensure(void) {   // mtl_init_once (for 1/ab) or present
 }
 static void pool_fallback_init(void);
 static void mtl_init_once(void) {
+#if TARGET_OS_OSX
+    mfxswitch_load();
+#endif
     const char *link = getenv("DM_PRESENT_LINK");
     g_dm_present_link = link ? atoi(link) : 1; if (g_dm_present_link < 0 || g_dm_present_link > 2) g_dm_present_link = 1; g_present_link_env = link != NULL;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
     const char *latency = getenv("DM_PRESENT_LATENCY");

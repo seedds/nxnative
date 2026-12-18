@@ -290,7 +290,7 @@ static void handles(tex_t *t) {
     CHECK(draw_samples_rt(pr),"uniform handle to another serial with overlapping storage splits");
     *(uint32_t *)mem=699;
     CHECK(draw_samples_rt(pr),"unregistered uniform texture handle splits");
-    int unknown[]={NVN_RB_TEXA,NVN_RB_TEXH,NVN_RB_TEXP,NVN_RB_IMGU,NVN_RB_TBUFU,NVN_RB_TEXD};
+    int unknown[]={NVN_RB_TEXA,NVN_RB_TEXH,NVN_RB_TEXP,NVN_RB_IMGU,NVN_RB_IMGQ,NVN_RB_TBUFU,NVN_RB_TEXD};
     for (unsigned i=0;i<sizeof unknown/sizeof *unknown;i++) { fs->rf.b[0].kind=unknown[i]; CHECK(draw_samples_rt(pr),"unsupported handle/table binding stays conservative"); }
     fs->rf.b[0].kind=NVN_RB_TEXU; fs->rf.pool=1; CHECK(draw_samples_rt(pr),"pool reflection stays conservative"); fs->rf.pool=0;
     fs->rf.dyn=1; CHECK(draw_samples_rt(pr),"dynamic reflection stays conservative"); fs->rf.dyn=0;

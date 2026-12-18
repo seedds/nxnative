@@ -163,6 +163,13 @@ def decode_ubo_img(name):
     m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
     return (int(m.group(1)) - 3, int(m.group(2), 16) * 4) if m and 3 <= int(m.group(1)) <= 16 else None
 
+def decode_push_img(name):
+    """An image whose handle the game pushed into NVN2 push constants (<stage>_i_cb24_<word>_<format>: Capcom RE Engine Switch 2 compute shaders). Returns byte offset in c[24]"""
+    m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
+    if not m or int(m.group(1)) != abi.PUSH_BANK: return None
+    off = int(m.group(2), 16) * 4
+    return off if off + 4 <= abi.PUSH_BLOCKS * abi.PUSH_SIZE else None
+
 def buffer_image_bias(name, res):
     """A buffer image's or buffer texture's index in the offset table (dmsh_abi.h DMSH_TBIAS_BANK), which the translator gives it as "tbx" (TranslationFlags.MetalBufferImageBias),
     found by the constant buffer slot and the handle its name carries (<stage>_i_cb<slots>_<handle>_<format> for an image, <stage>_t_cb<slots>_<handle> for a texture, <stage>_tb_...
@@ -608,6 +615,10 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_TEX_UBO, reg=ut[0], off=ut[1], **({'soff': us[1], 'sreg': us[0]} if other else {}))
         elif decode_ubo_img(nm):
             e.update(kind=abi.KIND_IMG_UBO, reg=decode_ubo_img(nm)[0], off=decode_ubo_img(nm)[1])   # pyright: ignore[reportOptionalSubscript]  (not None: tested above)
+            if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
+            if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif (po := decode_push_img(nm)) is not None:
+            e.update(kind=abi.KIND_IMG_PUSH, off=po)
             if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
             if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
         elif c2d := c2_slot_array(nm, ty, res):   # proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)

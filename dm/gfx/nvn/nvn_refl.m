@@ -109,6 +109,12 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_IMG_UBO]) { r->kind = NVN_RB_IMGU; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
                 r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
+            else if ([k isEqualToString:@DMSH_KIND_IMG_PUSH]) {
+                int off = [b[@"off"] intValue];
+                if (off < 0 || off + 4 > DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE) FAIL("B binding %s: push constant image offset %#x out of range", nm.UTF8String, off);
+                r->kind = NVN_RB_IMGQ; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf); r->off = (uint16_t)off; o->bindless = 1;
+                r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
+                r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }
             else if ([k isEqualToString:@DMSH_KIND_TBUF_UBO]) { r->kind = NVN_RB_TBUFU; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; } }
             else if ([k isEqualToString:@DMSH_KIND_SBUF]) { r->kind = NVN_RB_SBUFP; r->rw = sbuf_rw(b); }
@@ -149,7 +155,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             id tx = b[@"tbx"];   // a buffer image's or buffer texture's index; rows also take a logical-width group after their leads
             if (tx) { int x = [tx intValue], arr = r->kind == NVN_RB_TEXA || r->kind == NVN_RB_TEXD, rows = r->f1d && r->dtt == MTLTextureType2D;
                 int count = (r->n ? r->n : 1) * (rows ? 2 : 1);
-                if (x < 0 || x + count > DMSH_TBIAS_SLOTS || (r->kind != NVN_RB_IMG && r->kind != NVN_RB_IMGU && r->kind != NVN_RB_TBUF && r->kind != NVN_RB_TBUFU &&
+                if (x < 0 || x + count > DMSH_TBIAS_SLOTS || (r->kind != NVN_RB_IMG && r->kind != NVN_RB_IMGU && r->kind != NVN_RB_IMGQ && r->kind != NVN_RB_TBUF && r->kind != NVN_RB_TBUFU &&
                                                                             !(arr && r->dtt == (uint8_t)MTLTextureTypeTextureBuffer) && !rows))
                     FAIL("B binding %s: offset table index %d of a binding that is not an image or buffer texture, nor buffer rows", nm.UTF8String, x);
                 r->tbx = (uint16_t)(x + 1); }

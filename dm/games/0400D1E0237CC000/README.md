@@ -28,16 +28,16 @@ From an empty save, the Mac host passed Initial Setup, System Save Data creation
 
 The split extracted 45,863 shaders (26,557 pixel, 9,667 vertex, 8,621 compute, 870 mesh, 77 domain, 41 hull, 30 geometry) and 49,533 variation pairs. All 673 unique shader keys in `pso_manifest.tsv.gz` (678 rows: 209 compute, 441 render, 28 mesh) matched `shader_map.tsv`.
 
-On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the focused opening-route build compiled all 8,566 paired shaders with 0 failures (1 compute shader `14f10e5a2095db3d` reported an undecoded binding `img cp_i_cb24_44_`).
+On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the focused opening-route build compiled all 8,566 paired shaders with 0 failures (1 compute shader `14f10e5a2095db3d` reported an undecoded binding `img cp_i_cb24_44_`, resolved on chain `bb98d64bede3` via `img_push` / `NVN_RB_IMGQ`).
 
 ## Found on this game
 
 - [Indirect vertex streams bound over sparse virtual pools with unmapped tails](../../../docs/reference/rendering.md#indirect-vertex-streams-bound-over-sparse-virtual-pools-with-unmapped-tails): `Edit Ranger` hair meshes drew via `DrawElementsIndirect` from an 8 MiB sparse virtual pool with only 384 KiB mapped.
 - [Task, mesh, or geometry-mesh shader triggering `tex_upgrade` mid-pass](../../../docs/reference/rendering.md#task-mesh-or-geometry-mesh-shader-triggering-tex_upgrade-mid-pass): transitioning past the opening cinematic upgraded a texture while binding an indirect task/mesh draw.
+- [Images with their handle in NVN2 push constants (`c[24]`)](../../../docs/reference/shaders.md#images-with-their-handle-in-nvn2-push-constants-c24): compute shader `14f10e5a2095db3d` (`cs_sdf.bin#1466`, 6-mip RGB + log2-luma SPD downsample) passes its log-luma output image handle at `c[24] + 0x110` (`cp_i_cb24_44_`); resolved on chain `bb98d64bede3` (`img_push` / `NVN_RB_IMGQ`), verified loading and dispatching cleanly through startup with zero `[RED]` errors.
 
 ## Open
 
 - Full 45,863-shader build (the focused Broadleaf Basin run requested ~330 additional scene shaders outside the 8,566-shader partial library), later gameplay beyond Broadleaf Basin, final Mac app / iOS IPA builds, and iOS device validation remain open (the 40 GiB alias reservation requires `com.apple.developer.kernel.extended-virtual-addressing` on iOS).
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow; the opening and Broadleaf Basin showed no visible artifact from it.
-- Compute shader `14f10e5a2095db3d` (`cs_sdf.bin#1466`) reports an undecoded image binding `cp_i_cb24_44_` (NVN2 constant bank 24) and fails reflection conversion at runtime; no visible artifact was seen in the opening or Broadleaf Basin.
 - Note for scripted automation (`DM_KBD`): `Enter your character's name.` dispatches `nn::swkbd::ShowKeyboard` on `AppletThread` before `GameThread` attaches its `OnClosed` delegate, so an instant-return `DM_KBD` completes before the delegate is registered and leaves the name dialog waiting; interactive native text input (`front_text_input`) is unaffected.

@@ -15,10 +15,10 @@ static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 enum { KINDS = NVN_RB_END - 1 };   // the last kind of nvn_refl.h's enum
 // NVN_RB_TEXQUERY reads descriptor metadata only, so neither resource walk includes it.
-_Static_assert(NVN_RB_END == 44, "a binding kind was added to nvn_refl.h: decide below whether the per-draw walks act on it, then raise this");
+_Static_assert(NVN_RB_END == 45, "a binding kind was added to nvn_refl.h: decide below whether the per-draw walks act on it, then raise this");
 // The kinds the walks act on, written out from their code: ubd_conflict_textures' switch (fb_depth_rule and fb_prepare take TEX, IMG and TEXU of them)
 static int is_tex(int k) {
-    return k == NVN_RB_TEX || k == NVN_RB_TBUF || k == NVN_RB_TEXU || k == NVN_RB_TBUFU || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_TEXD || k == NVN_RB_TEXA
+    return k == NVN_RB_TEX || k == NVN_RB_TBUF || k == NVN_RB_TEXU || k == NVN_RB_TBUFU || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGQ || k == NVN_RB_TEXD || k == NVN_RB_TEXA
         || k == NVN_RB_TEXP || k == NVN_RB_TEXH || k == NVN_RB_IMGP;
 }
 // and ubd_conflict_sh's loop after the textures
@@ -36,7 +36,7 @@ static void check_lists(NvShader *sh, const char *what) {
     snprintf(label, sizeof label, "%s: the buffer list holds every buffer binding and no other, in rf.b's order (%d of %d)", what, nb, wb); CHECK(label, ok_b && nb == wb);
 }
 int main(void) { @autoreleasepool {
-    { int nt = 0, nb = 0; for (int k = 1; k <= KINDS; k++) { nt += is_tex(k); nb += is_buf(k); } CHECK("eleven texture kinds and ten buffer kinds", nt == 11 && nb == 10); }
+    { int nt = 0, nb = 0; for (int k = 1; k <= KINDS; k++) { nt += is_tex(k); nb += is_buf(k); } CHECK("twelve texture kinds and ten buffer kinds", nt == 12 && nb == 10); }
     // Every kind once, then every kind again backwards: 2 * KINDS bindings, each list twice its kinds
     NvShader *all = [NvShader new]; all->stage = 1;
     for (int k = 1; k <= KINDS; k++) { all->rf.b[k - 1].kind = (uint8_t)k; all->rf.b[2 * KINDS - k].kind = (uint8_t)k; }
@@ -44,8 +44,8 @@ int main(void) { @autoreleasepool {
     CHECK("the lists are not made before they are asked for", all->lists_nb == 0);
     check_lists(all, "every kind twice");
     const uint8_t *l; int nt = sh_tex_list(all, &l);
-    CHECK("22 texture bindings", nt == 22 && all->tex_n == 22 && all->buf_n == 20 && all->lists_nb == all->rf.nb + 1);
-    CHECK("the first is rf.b's first texture binding and the last its last", nt == 22 && all->rf.b[l[0]].kind == NVN_RB_TEX && l[0] == NVN_RB_TEX - 1 && l[nt - 1] == 2 * KINDS - NVN_RB_TEX);
+    CHECK("24 texture bindings", nt == 24 && all->tex_n == 24 && all->buf_n == 20 && all->lists_nb == all->rf.nb + 1);
+    CHECK("the first is rf.b's first texture binding and the last its last", nt == 24 && all->rf.b[l[0]].kind == NVN_RB_TEX && l[0] == NVN_RB_TEX - 1 && l[nt - 1] == 2 * KINDS - NVN_RB_TEX);
     { int up = 1; for (int i = 1; i < nt; i++) up &= l[i] > l[i - 1]; CHECK("in rising order", up); }
     // Asked again, the lists are the ones made (a list is made once a shader)
     all->tex_idx[0] = 0xee; sh_tex_list(all, &l);
@@ -53,7 +53,7 @@ int main(void) { @autoreleasepool {
     // rf.nb changes (the tests build reflections by hand; a shader's own never changes): the lists are made for the bindings there are
     all->rf.nb = KINDS;
     check_lists(all, "every kind once");
-    CHECK("half the bindings give half the lists", sh_tex_list(all, &l) == 11 && sh_buf_list(all, &l) == 10 && all->lists_nb == KINDS + 1);
+    CHECK("half the bindings give half the lists", sh_tex_list(all, &l) == 12 && sh_buf_list(all, &l) == 10 && all->lists_nb == KINDS + 1);
     all->rf.nb = NVN_RB_SAMP;   // CBUF and SAMP
     check_lists(all, "a uniform buffer and a sampler");
     CHECK("no texture binding gives an empty texture list", sh_tex_list(all, &l) == 0);

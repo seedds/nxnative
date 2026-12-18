@@ -274,6 +274,21 @@ int main(void) { @autoreleasepool {
         check("B uniform handles: other word at byte 0 of slot 2", 1, r.b[2].soff); check("B uniform handles: its slot", 2, r.b[2].sreg); check("B uniform handles: one word has no other", 0, r.b[3].soff);
         printf("%-60s %s\n", "B images, buffer textures and two-word handles in uniform slots", fail == f1 ? "✓" : "✗");
     }
+    {   int f1 = fail;   // NVN2 push-constant image handles (c[24] at byte off): no reg, rw/img_rd/atomic/tbx and bounds check
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @"tbias", @"n": @4, @"arg_id": @0, @"msl_name": @"cp_c26", @"msl_type": @"constant _17*"},
+            @{@"kind": @"img_push", @"off": @0x110, @"arg_id": @1, @"msl_name": @"cp_i_cb24_44_", @"msl_type": @"texture2d<float, access::write>"},
+            @{@"kind": @"img_push", @"off": @0x120, @"arg_id": @2, @"msl_name": @"cp_i_cb24_48_r32ui", @"msl_type": @"texture_buffer<uint, access::read_write>", @"atomic": @YES, @"tbx": @2}]};
+        check("B push image: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("B push image[1]: kind", NVN_RB_IMGQ, r.b[1].kind); check("B push image[1]: offset", 0x110, r.b[1].off);
+        check("B push image[1]: 2D", MTLTextureType2D, r.b[1].dtt); check("B push image[1]: rw", 1, r.b[1].rw); check("B push image[1]: img_rd 0", 0, r.b[1].img_rd); check("B push image[1]: bindless", 1, r.bindless);
+        check("B push image[2]: kind", NVN_RB_IMGQ, r.b[2].kind); check("B push image[2]: offset", 0x120, r.b[2].off);
+        check("B push image[2]: img_rd", 1, r.b[2].img_rd); check("B push image[2]: atomic", 1, r.b[2].atom); check("B push image[2]: tbx", 3, r.b[2].tbx);
+        NSDictionary *oob = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @"img_push", @"off": @(DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE), @"arg_id": @0, @"msl_name": @"cp_i_cb24_200_", @"msl_type": @"texture2d<float, access::write>"}]};
+        check("B push image past push blocks fails", 1, nvn_refl_from_json(oob, &r, err, sizeof err) != 0);
+        printf("%-60s %s\n", "B push-constant image handles (img_push / NVN_RB_IMGQ)", fail == f1 ? "✓" : "✗");
+    }
     {   int f1 = fail;   // image pools (NVN_RB_IMGP): 3D read_write, 2D read-only, buffer writes and native atomics
         NSDictionary *j = @{@"route": @"B", @"bindings": @[
             @{@"kind": @"img_pool", @"arg_id": @0, @"msl_name": @"cp_i3d_cb0_40000000_", @"msl_type": @"constant spvPool_cp_i3d_cb0_40000000_*", @"elem": @"texture3d<float, access::read_write>"},

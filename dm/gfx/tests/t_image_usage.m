@@ -79,8 +79,70 @@ static void image_case(int explicit_image) { @autoreleasepool {
     read_level(tex_mtl(&alias), 1, pixels, 16); same = 1; for (int i = 0; i < 16; i++) same &= pixels[i] == (i == 5 ? 0x3400 : 0x3a00);
     CHECK(same, "sampled alias sees the image write and untouched pixels");
 } }
+static void push_image_case(void) { @autoreleasepool {
+    // NVN2 push-constant image handle (NVN_RB_IMGQ, c[24] + 0x110): image_prepare upgrades a compressible target,
+    // dispatch encodes the handle from S.push[1], and a second OP_PUSH_CONST redirects writes to another image.
+    tex_t t0 = {.magic=MAGIC('T','E','X',0), .serial=99601, .off=2ull << 20};
+    t0.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_R16F, .flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    nvn_tex_layout(&t0.d, &t0.L); mtl_tex_init(&t0);
+    tex_t t1 = t0; t1.serial = 99602; t1.off = 3ull << 20; mtl_tex_init(&t1);
+    id<MTLTexture> old0 = tex_mtl(&t0), old1 = tex_mtl(&t1);
+    CHECK(old0 && !(old0.usage & MTLTextureUsageShaderWrite), "push image target 0 starts read-only");
+    mtl_reg_image(701, &t0, NULL); mtl_reg_image(702, &t1, NULL);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct Args { texture2d<float, access::write> img [[id(0)]]; };\n"
+         "kernel void put_push(constant Args& a [[buffer(0)]]) { a.img.write(float4(0.5), uint2(2, 1)); }\n" options:nil error:&error];
+    CHECK(lib != nil, "push image kernel compiled");
+    NvShader *cs = [NvShader new]; cs->stage = 5; strcpy(cs->key, "imgq_test");
+    cs->fn = [lib newFunctionWithName:@"put_push"];
+    cs->ae = [cs->fn newArgumentEncoderWithBufferIndex:0];
+    cs->rf.tg[0] = 1; cs->rf.tg[1] = 1; cs->rf.tg[2] = 1;
+    cs->rf.nb = 1; cs->rf.bindless = 1;
+    cs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_IMGQ, .dtt=MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .off=0x110, .rw=1, .aid=0};
+    prog_t pg = {.serial = 99610};
+    NvProg *pr = [NvProg new]; pr->sh[5] = cs; serial_put(pg.serial, pr);
+    mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+    S.cprog = &pg;
+    _Alignas(p_push_const) uint8_t pc_raw[sizeof(p_push_const) + 8];
+    p_push_const *pc = (p_push_const *)pc_raw;
+    *pc = (p_push_const){.compute = 1, .offset = 0x110, .size = 8};
+    uint64_t h = 701ull; memcpy(pc->data, &h, 8);
+    state_op(OP_PUSH_CONST, pc);
+    p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    dispatch(&dp);
+    CHECK(tex_mtl(&t0) != old0 && (tex_mtl(&t0).usage & MTLTextureUsageShaderWrite), "NVN_RB_IMGQ dispatch upgraded target 0");
+    CHECK(tex_mtl(&t1) == old1, "untouched target 1 stayed read-only");
+    h = 702ull; memcpy(pc->data, &h, 8); state_op(OP_PUSH_CONST, pc);
+    dispatch(&dp);
+    CHECK(tex_mtl(&t1) != old1 && (tex_mtl(&t1).usage & MTLTextureUsageShaderWrite), "second OP_PUSH_CONST upgraded target 1");
+    mtl_sub_commit(); mtl_drain();
+    uint16_t pixels[16];
+    read_level(tex_mtl(&t0), 0, pixels, 16);
+    CHECK(pixels[1 * 4 + 2] == 0x3800 && pixels[0] == 0, "first NVN_RB_IMGQ dispatch wrote target 0");
+    read_level(tex_mtl(&t1), 0, pixels, 16);
+    CHECK(pixels[1 * 4 + 2] == 0x3800 && pixels[0] == 0, "second NVN_RB_IMGQ dispatch wrote target 1");
+    // Buffer image in NVN_RB_IMGQ must trigger ubd_conflict_textures when its pool overlaps a deferred OP_UPDATE_UB.
+    void *bmem = NULL; posix_memalign(&bmem, 16384, 65536); memset(bmem, 0, 65536);
+    mtl_pool_add(bmem, 65536);
+    tex_t bt = {.magic=MAGIC('T','E','X',0), .serial=99603, .mem=bmem, .off=0};
+    bt.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_BUFFER, .format=NVN_FORMAT_R32UI, .width=64, .height=1, .depth=1, .levels=1, .samples=1};
+    nvn_tex_layout(&bt.d, &bt.L); mtl_tex_init(&bt);
+    mtl_reg_image(703, &bt, NULL);
+    mtl_sub_begin(); uint32_t patch_word = 0x12345678u;
+    mtl_sub_update(&patch_word, (uint64_t)(uintptr_t)bmem, sizeof patch_word);
+    CHECK(g_nubd > 0, "deferred buffer update queued for NVN_RB_IMGQ check");
+    h = 702ull; memcpy(pc->data, &h, 8); state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_textures(cs, 5) == 0, "2D NVN_RB_IMGQ does not conflict with deferred buffer update");
+    h = 703ull; memcpy(pc->data, &h, 8); state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_textures(cs, 5) == 1, "buffer image in NVN_RB_IMGQ conflicts with overlapping deferred update");
+    mtl_sub_commit(); mtl_drain();
+    mtl_reg_tex(701, NULL, NULL); mtl_reg_tex(702, NULL, NULL); mtl_reg_tex(703, NULL, NULL);
+    mtl_tex_release(&bt); mtl_pool_del(bmem); free(bmem);
+} }
 int main(void) { @autoreleasepool {
-    mtl_init(); image_case(0); image_case(1);
+    mtl_init(); image_case(0); image_case(1); push_image_case();
     printf("explicit image usage: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

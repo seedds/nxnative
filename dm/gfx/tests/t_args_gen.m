@@ -214,7 +214,7 @@ int main(void) { @autoreleasepool {
             s->rf.b[1] = (nvn_rbind){.kind = ok_kinds[k], .aid = 1};
             CHECK(args_cbuf_only(s) == 1, "bindless pool/query kind allows CBUF-only patching");
         }
-        static const uint8_t no_kinds[] = {NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_TEXU, NVN_RB_IMGU};
+        static const uint8_t no_kinds[] = {NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_TEXU, NVN_RB_IMGU, NVN_RB_IMGQ};
         for (size_t k = 0; k < sizeof no_kinds / sizeof no_kinds[0]; k++) {
             NvShader *s = [NvShader new]; s->rf.nb = 2;
             s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};

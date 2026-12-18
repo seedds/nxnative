@@ -33,5 +33,5 @@ The split found 43,590 shaders and 81,173 variation pairs. On chain `14a172aebde
 ## Open
 
 - Later gameplay and on-device free-signed iPhone validation remain open.
-- Eight compute shaders report unresolved image handles in push constants (`c[24]`). They are FSR3's luma pyramid, local exposure, four depth downsamplers and two inpainting passes. The opening run reported no such binding error, and their behavior in later scenes or other graphics modes is unverified.
+- Eight compute shaders (FSR3's luma pyramid, local exposure, four depth downsamplers and two inpainting passes) use [push-constant image handles (`c[24]`)](../../../docs/reference/shaders.md#images-with-their-handle-in-nvn2-push-constants-c24); decoded by `img_push` / `NVN_RB_IMGQ` on chain `bb98d64bede3`, pending rebuild/retest in later scenes or non-DLSS graphics modes.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow. The opening showed no visible artifact from it.

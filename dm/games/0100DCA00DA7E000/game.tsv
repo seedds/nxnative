@@ -1,0 +1,34 @@
+# Contra Anniversary Collection 1.1.1 (v131072), SDK 6.5.0.
+
+# ---- Identity ----
+title_id	0100DCA00DA7E000
+program_id	0100DCA00DA7E000
+
+# ---- App ----
+name	Contra Anniversary Collection
+ipa	ContraAnniversaryCollection.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.1	main=0ed0926ad931ab55c0025317f5862495	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	alldata.bin
+zip_store	.bin:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Contra Anniversary Collection shaders

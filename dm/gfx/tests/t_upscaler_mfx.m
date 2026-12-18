@@ -83,6 +83,32 @@ static int matches_u8(id<MTLTexture> t, const float inside[4], MTLRegion region,
     }
     return 1;
 }
+// Compare MetalFX output against a Metal 3 spatial scaler made for exactly r[2]xr[3] on that rectangle alone (px holds a TW x TH RGBA16F pattern)
+static int matches_mfx_ref(id<MTLTexture> actual, const __fp16 *px, int tw, const uint32_t r[4], NSUInteger ow, NSUInteger oh) {
+    MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+    d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatRGBA16Float; d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
+    d.inputWidth = r[2]; d.inputHeight = r[3]; d.outputWidth = ow; d.outputHeight = oh;
+    id<MTLFXSpatialScaler> ref = [d newSpatialScalerWithDevice:g_dev];
+    if (!ref) return 0;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:r[2] height:r[3] mipmapped:NO];
+    td.storageMode = MTLStorageModeShared; td.usage = ref.colorTextureUsage; id<MTLTexture> rin = [g_dev newTextureWithDescriptor:td];
+    [rin replaceRegion:MTLRegionMake2D(0, 0, r[2], r[3]) mipmapLevel:0 withBytes:px + ((size_t)r[1] * tw + r[0]) * 4 bytesPerRow:(NSUInteger)tw * 8];
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:ow height:oh mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = ref.outputTextureUsage; id<MTLTexture> rout = [g_dev newTextureWithDescriptor:td];
+    NSUInteger n = ow * oh;
+    id<MTLBuffer> got = [g_dev newBufferWithLength:n * 8 options:MTLResourceStorageModeShared], want = [g_dev newBufferWithLength:n * 8 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb();
+    if (!actual || !rin || !rout || !got || !want || !cb) return 0;
+    ref.colorTexture = rin; ref.outputTexture = rout; ref.inputContentWidth = r[2]; ref.inputContentHeight = r[3]; [ref encodeToCommandBuffer:cb];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:actual sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ow, oh, 1) toBuffer:got destinationOffset:0 destinationBytesPerRow:ow * 8 destinationBytesPerImage:n * 8];
+    [b copyFromTexture:rout sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ow, oh, 1) toBuffer:want destinationOffset:0 destinationBytesPerRow:ow * 8 destinationBytesPerImage:n * 8];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const __fp16 *g = got.contents, *w = want.contents; long off = 0; float worst = 0;
+    for (NSUInteger i = 0; i < n * 4; i++) { float dd = fabsf((float)g[i] - (float)w[i]); if (!(dd <= fmaxf(1.0f / 1024, fabsf((float)w[i]) / 1024))) off++; if (!(dd <= worst)) worst = dd; }
+    if (off) { fprintf(stderr, "rectangle %ux%u at %u,%u → %lux%lu: %ld channels off, up to %g\n", r[2], r[3], r[0], r[1], (unsigned long)ow, (unsigned long)oh, off, worst); return 0; }
+    return 1;
+}
 // Code holding each constant 12 times, among others: the shape of a real variant's curves
 static int color_of(const float *f32, int n32, const float *f16, int n16) {
     uint8_t code[4096]; size_t o = 0;
@@ -186,6 +212,35 @@ int main(void) { @autoreleasepool {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission completes");
     os_unfair_lock_lock(&g_rmu); id<MTLTexture> written = tex_by_id(702); os_unfair_lock_unlock(&g_rmu);
     CHECK(matches(written, on ? colour : black, MTLRegionMake2D(0, 0, 1920, 1080), black), on ? "MetalFX filled the whole 1920x1080 image with the texture's colour" : "without the switch the image is untouched");
+    // COPY_T2T_EDGE with a partial render area (renderTargetWidth/Height < texture size, MTLLoadActionDontCare): runs under MTL_DEBUG_LAYER=1 too
+    {
+        tex_t esrc = texture(95, 64, 32, NVN_FORMAT_RGBA16F), edst = texture(96, 64, 32, NVN_FORMAT_RGBA16F);
+        mtl_tex_init(&esrc); mtl_tex_init(&edst);
+        id<MTLBuffer> pat = [g_dev newBufferWithLength:64 * 32 * 8 options:MTLResourceStorageModeShared];
+        __fp16 *px = pat.contents;
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) {
+            px[(y * 64 + x) * 4 + 0] = (__fp16)(x / 64.0f); px[(y * 64 + x) * 4 + 1] = (__fp16)(y / 32.0f);
+            px[(y * 64 + x) * 4 + 2] = (__fp16)0.5f; px[(y * 64 + x) * 4 + 3] = (__fp16)1.0f;
+        }
+        id<MTLTexture> st = tex_mtl(&esrc), dt = tex_mtl(&edst);
+        { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+          [b copyFromBuffer:pat sourceOffset:0 sourceBytesPerRow:64 * 8 sourceBytesPerImage:0 sourceSize:MTLSizeMake(64, 32, 1) toTexture:st destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+          [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+        NVNcopyRegion sr = {3, 2, 0, 17, 11, 1}, dr = {0, 0, 0, 19, 13, 1};
+        mtl_sub_begin();
+        CHECK(copy_t2t_draw(st, dt, 0, 0, 0, 0, &sr, &dr, 0, COPY_T2T_EDGE), "COPY_T2T_EDGE copies a subrectangle with a 2-texel repeated edge band");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "COPY_T2T_EDGE submission completes cleanly");
+        id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 32 * 8 options:MTLResourceStorageModeShared];
+        { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+          [b copyFromTexture:dt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 32, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:64 * 8 destinationBytesPerImage:64 * 32 * 8];
+          [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+        const __fp16 *g = rb.contents; int edge_ok = 1;
+        for (int y = 0; y < 13 && edge_ok; y++) for (int x = 0; x < 19 && edge_ok; x++) {
+            int sx = 3 + (x < 17 ? x : 16), sy = 2 + (y < 11 ? y : 10);
+            for (int c = 0; c < 4; c++) if (g[(y * 64 + x) * 4 + c] != px[(sy * 64 + sx) * 4 + c]) edge_ok = 0;
+        }
+        CHECK(edge_ok, "COPY_T2T_EDGE repeats the last column and row across the 2-texel band");
+    }
     if (on) {
         // Passes around the scaler (see the top): each round a new colour, the last one the texture's colour again for the checks below
         tex_t cp = texture(82, 1920, 1080, NVN_FORMAT_RGBA16F); mtl_tex_init(&cp);
@@ -329,6 +384,94 @@ int main(void) { @autoreleasepool {
           CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 2, "UP_COLOR_SAME rejects sRGB-sampled input (RGBA8_SRGB → RGBA8Unorm)");
           mtl_wait(mtl_sub_commit(), 5000000000ull); }
         named->up_color = UP_COLOR_LINEAR;
+        // Dynamic resolution (GitHub issue #1290): the game moves its input rectangle inside one 1920x1080 texture, at the origin or not. The scaler is made once for the box
+        // MIN(in, orr) (1920x1080 here, no +2 padding; 1280x720 for a 1280x720 output), and each rectangle — including box - 2 and box - 1 edge boundaries — matches a Metal 3
+        // scaler made for exactly its size. The texture holds a pattern changing from texel to texel everywhere so an unrepeated band past the rectangle shows at the right/bottom.
+        {
+            enum { TW = 1920, TH = 1080 };
+            tex_t dyn = texture(89, TW, TH, NVN_FORMAT_RGBA16F); dyn.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; mtl_tex_init(&dyn); mtl_reg_tex(712, &dyn, NULL);
+            id<MTLBuffer> pat = [g_dev newBufferWithLength:(NSUInteger)TW * TH * 8 options:MTLResourceStorageModeShared];
+            __fp16 *px = pat.contents;
+            for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) for (int c = 0; c < 4; c++)
+                px[((size_t)y * TW + x) * 4 + c] = (__fp16)(0.5 + 0.45 * sin(x * 0.13 + c) * cos(y * 0.09 + 0.3 * c));
+            { id<MTLTexture> dt = tex_mtl(&dyn);   // first: it queues the texture's first upload, which q_cb then lands before this copy (taken after q_cb, that upload landed later, over the pattern)
+              id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+              [b copyFromBuffer:pat sourceOffset:0 sourceBytesPerRow:TW * 8 sourceBytesPerImage:0 sourceSize:MTLSizeMake(TW, TH, 1) toTexture:dt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+              [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+            id before[UP_MFX_SCALERS]; for (int i = 0; i < UP_MFX_SCALERS; i++) before[i] = g_up_mfx[i].sc;
+            const uint32_t rect[6][4] = {{0, 0, 960, 540}, {0, 0, 1344, 756}, {16, 8, 1333, 751}, {0, 0, 1600, 900}, {0, 0, 1918, 1078}, {0, 0, 1919, 1079}};   // x, y, width, height
+            uint64_t s_in = g_up_mfx_straight[0]; int same_out = 1;
+            for (int k = 0; k < 6; k++) {
+                const uint32_t *r = rect[k];
+                fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 712; S.img[5][1] = 702;
+                { const uint32_t pr[8] = {r[0], r[1], r[2] - 1, r[3] - 1, 0, 0, 1919, 1079}; memcpy(S.push[1], pr, sizeof pr); }
+                mtl_sub_begin();
+                CHECK(up_mfx_encode(named), "MetalFX takes each rectangle of a dynamic-resolution texture");
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the dynamic-resolution submission completes");
+                if (!matches_mfx_ref(written, px, TW, r, 1920, 1080)) same_out = 0;
+            }
+            CHECK(same_out, "each rectangle (including box-2 and box-1 boundaries) matches a scaler made for exactly its size");
+            CHECK(g_up_mfx_straight[0] == s_in, "a rectangle smaller than its texture is copied into the scaler's own input");
+            int made = 0, boxed = 0;
+            for (int i = 0; i < UP_MFX_SCALERS; i++) {
+                int fresh = g_up_mfx[i].sc != nil; for (int j = 0; j < UP_MFX_SCALERS && fresh; j++) if ((id)before[j] == (id)g_up_mfx[i].sc) fresh = 0;
+                made += fresh; boxed += fresh && g_up_mfx[i].key[0] == TW && g_up_mfx[i].key[1] == TH && g_up_mfx[i].key[2] == 1920 && g_up_mfx[i].key[3] == 1080;
+            }
+            CHECK(made == 1 && boxed == 1, "all six rectangles share one scaler sized to the 1920x1080 box, not one per rectangle");
+            if (made != 1) fprintf(stderr, "scalers made for the six 1080p rectangles: %d\n", made);
+
+            // Handheld output smaller than the input texture (1920x1080 texture → 1280x720 output): box clamps to MIN(in, orr) = 1280x720
+            tex_t out720 = texture(90, 1280, 720, NVN_FORMAT_RGBA16F); out720.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+            mtl_tex_init(&out720); mtl_reg_image(713, &out720, NULL);
+            id<MTLTexture> w720 = tex_mtl(&out720);
+            for (int i = 0; i < UP_MFX_SCALERS; i++) before[i] = g_up_mfx[i].sc;
+            const uint32_t hrect[3][4] = {{0, 0, 640, 360}, {16, 8, 960, 540}, {0, 0, 1279, 719}};
+            int same_720 = 1;
+            for (int k = 0; k < 3; k++) {
+                const uint32_t *r = hrect[k];
+                fill(w720, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 712; S.img[5][1] = 713;
+                { const uint32_t pr[8] = {r[0], r[1], r[2] - 1, r[3] - 1, 0, 0, 1279, 719}; memcpy(S.push[1], pr, sizeof pr); }
+                mtl_sub_begin();
+                CHECK(up_mfx_encode(named), "MetalFX takes subrectangles of a 1920x1080 texture into a 1280x720 output");
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the 720p handheld dynamic-resolution submission completes");
+                if (!matches_mfx_ref(w720, px, TW, r, 1280, 720)) same_720 = 0;
+            }
+            CHECK(same_720, "handheld subrectangles in a larger texture match exact-size scalers");
+            made = 0; boxed = 0;
+            for (int i = 0; i < UP_MFX_SCALERS; i++) {
+                int fresh = g_up_mfx[i].sc != nil; for (int j = 0; j < UP_MFX_SCALERS && fresh; j++) if ((id)before[j] == (id)g_up_mfx[i].sc) fresh = 0;
+                made += fresh; boxed += fresh && g_up_mfx[i].key[0] == 1280 && g_up_mfx[i].key[1] == 720 && g_up_mfx[i].key[2] == 1280 && g_up_mfx[i].key[3] == 720;
+            }
+            CHECK(made == 1 && boxed == 1, "handheld subrectangles share one 1280x720 box scaler (clamped to MIN(in, orr))");
+
+            // Whole-texture RGBA16F input and subrectangle of the same texture share one scaler (straight when whole, copied when subrectangle)
+            tex_t t1600 = texture(91, 1600, 900, NVN_FORMAT_RGBA16F); mtl_tex_init(&t1600); mtl_reg_tex(714, &t1600, NULL);
+            { id<MTLTexture> dt = tex_mtl(&t1600); id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+              [b copyFromBuffer:pat sourceOffset:0 sourceBytesPerRow:TW * 8 sourceBytesPerImage:0 sourceSize:MTLSizeMake(1600, 900, 1) toTexture:dt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+              [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+            for (int i = 0; i < UP_MFX_SCALERS; i++) before[i] = g_up_mfx[i].sc;
+            s_in = g_up_mfx_straight[0];
+            const uint32_t srect[2][4] = {{0, 0, 1600, 900}, {0, 0, 1280, 720}};
+            int same_share = 1;
+            for (int k = 0; k < 2; k++) {
+                const uint32_t *r = srect[k];
+                fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 714; S.img[5][1] = 702;
+                { const uint32_t pr[8] = {r[0], r[1], r[2] - 1, r[3] - 1, 0, 0, 1919, 1079}; memcpy(S.push[1], pr, sizeof pr); }
+                mtl_sub_begin();
+                CHECK(up_mfx_encode(named), "MetalFX takes whole and subrectangle frames of a 1600x900 RGBA16F texture");
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the shared-scaler submission completes");
+                if (!matches_mfx_ref(written, px, TW, r, 1920, 1080)) same_share = 0;
+            }
+            CHECK(same_share, "whole and subrectangle dispatches of a 1600x900 texture match exact-size scalers");
+            CHECK(g_up_mfx_straight[0] == s_in + 1, "the whole 1600x900 dispatch goes straight and the 1280x720 subrectangle copies");
+            made = 0; boxed = 0;
+            for (int i = 0; i < UP_MFX_SCALERS; i++) {
+                int fresh = g_up_mfx[i].sc != nil; for (int j = 0; j < UP_MFX_SCALERS && fresh; j++) if ((id)before[j] == (id)g_up_mfx[i].sc) fresh = 0;
+                made += fresh; boxed += fresh && g_up_mfx[i].key[0] == 1600 && g_up_mfx[i].key[1] == 900 && g_up_mfx[i].key[2] == 1920 && g_up_mfx[i].key[3] == 1080;
+            }
+            CHECK(made == 1 && boxed == 1, "whole-texture and subrectangle RGBA16F frames share one 1600x900 scaler");
+            S.tex[5][0] = 701; S.img[5][1] = 702; { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }
+        }
         NvShader *encoded_out = upscaler(key); encoded_out->up_color = UP_COLOR_KEEP;
         CHECK(!up_mfx_wanted(encoded_out), "a named shader whose output stays encoded is left to its shader");
         S.tex[5][0] = 701;

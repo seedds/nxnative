@@ -1,9 +1,8 @@
 """Keep the CFlat gameplay loop at 30 Hz when Unity renders at 60 fps."""
-import bisect
 import struct
 
 from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, LDP, LDP_POST, STP, STP_PRE
-from nso_match import MatchError
+from nso_match import MatchError, locator_searches
 
 
 def _b_or_bl(w, pc):
@@ -18,24 +17,8 @@ def _b_or_bl(w, pc):
 
 def _locate_cflat_timing(module):
     img, text_end = module.image, module.text_end
-    starts = sorted(module.functions)
-    ends = [module.functions[s] for s in starts]
     words = memoryview(img)[:text_end // 4 * 4].cast('I')
-
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < ends[i]:
-            return starts[i], ends[i]
-        return None
-
-    def scan_words(pat_words):
-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
-        hits, pos = [], img.find(pat, 0, text_end)
-        while pos >= 0:
-            if pos % 4 == 0:
-                hits.append(pos)
-            pos = img.find(pat, pos + 1, text_end)
-        return hits
+    fn_of, scan_words = locator_searches(module)
 
     # 1. PadController.UpdatePad -> unique wrapper `b UpdatePad` -> caller CFlatEngine.Update +0xac (`ldr x0,[x19,#0x50]`).
     pad_tails = scan_words((0xb900017f, 0x2a080148, 0xb9000128, 0x3940b268, 0x34fffe28, 0xf9001274))

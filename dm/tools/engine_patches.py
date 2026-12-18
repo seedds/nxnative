@@ -10,7 +10,7 @@ import nso_asm
 import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target
+from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
 
 
 def _locate_redengine_va_reserve(module):
@@ -1673,24 +1673,8 @@ def locate_monolith_region_lock_s2(module):
 
 def locate_unity_2018_threaded_stream_buffer(module):
     """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
-    img, text_end = module.image, module.text_end
-    starts = sorted(module.functions)
-    ends = [module.functions[s] for s in starts]
-
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < ends[i]:
-            return starts[i], ends[i]
-        return None
-
-    def scan_words(pat_words):
-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
-        hits, pos = [], img.find(pat, 0, text_end)
-        while pos >= 0:
-            if pos % 4 == 0:
-                hits.append(pos)
-            pos = img.find(pat, pos + 1, text_end)
-        return hits
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
 
     # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
     fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))

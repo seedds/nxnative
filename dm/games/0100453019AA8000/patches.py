@@ -1,13 +1,12 @@
 # Xenoblade Chronicles X DE: changes to the game's own module, located structurally.
 # Nintendo SDK changes belong to dm/tools/sdk_patches.py.
-import bisect
 import struct
 
 from loader_census import adrp
 from monolith_fps import locate_interval_setter
 from monolith_region import locate_compact_region_and_arena
 from nso_asm import ADRP, B, LDRX
-from nso_match import MatchError
+from nso_match import MatchError, locator_searches
 
 
 def _bl_target(w, pc):
@@ -32,24 +31,8 @@ def _adrp_add(img, pc):
 
 
 def _locate_camera_step(module):
-    img, text_end = module.image, module.text_end
-    starts = sorted(module.functions)
-    ends = [module.functions[s] for s in starts]
-
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < ends[i]:
-            return starts[i], ends[i]
-        return None
-
-    def scan_words(pat_words):
-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
-        hits, pos = [], img.find(pat, 0, text_end)
-        while pos >= 0:
-            if pos % 4 == 0:
-                hits.append(pos)
-            pos = img.find(pat, pos + 1, text_end)
-        return hits
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
 
     # 1. clamped task step: unique 60 / interval -> scvtf -> fdiv s9 -> bl elapsed_sec -> fadd s1, s9, s9 -> fmov s2, #30.
     cs_sig = (0x52800789, 0x1ac80d28, 0x1e220108, 0xb9000fe8, 0x1e281809, 0xbd0013e9)

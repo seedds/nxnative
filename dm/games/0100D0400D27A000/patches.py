@@ -1,10 +1,9 @@
 """Romancing SaGa 3's frame-counted script and transition timers at 60 fps."""
 
-import bisect
 import struct
 
 from nso_asm import ADRP, B, BL, CBNZW, LDP, LDP_POST, LDRX, STP, STP_PRE
-from nso_match import MatchError
+from nso_match import MatchError, locator_searches
 
 
 def _b_or_bl(w, pc):
@@ -36,24 +35,8 @@ def _decode_adrp_ldr(img, pc):
 
 def _locate_script_and_transition_timing(module):
     img, text_end = module.image, module.text_end
-    starts = sorted(module.functions)
-    ends = [module.functions[s] for s in starts]
     words = memoryview(img)[:text_end // 4 * 4].cast('I')
-
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < ends[i]:
-            return starts[i], ends[i]
-        return None
-
-    def scan_words(pat_words):
-        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
-        hits, pos = [], img.find(pat, 0, text_end)
-        while pos >= 0:
-            if pos % 4 == 0:
-                hits.append(pos)
-            pos = img.find(pat, pos + 1, text_end)
-        return hits
+    fn_of, scan_words = locator_searches(module)
 
     # 1. ScriptDrive.Update: contains 999999 cap, two countdowns, virtual frame increment, Process1Step, ActionVM loop, and EventUtil.UpdateFade.
     sd_hits = []

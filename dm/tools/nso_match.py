@@ -22,6 +22,7 @@ It returns the operands for the stub or raises MatchError before any site is wri
 No fuzzy matching or guessed function boundaries; every locator finds exactly one place
 with its assumptions checked, or none.
 """
+import bisect
 import hashlib
 import json
 import struct
@@ -67,6 +68,30 @@ def _relative(w):
 
 def _pc_relative(w):
     return _relative(w) or w & 0x1f000000 == 0x10000000 or w & 0x3b000000 == 0x18000000
+
+
+def locator_searches(module):
+    """Return a function bounds lookup and an aligned instruction search for this module's text."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    def scan_words(pat_words):
+        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+        hits, pos = [], img.find(pat, 0, text_end)
+        while pos >= 0:
+            if pos % 4 == 0:
+                hits.append(pos)
+            pos = img.find(pat, pos + 1, text_end)
+        return hits
+
+    return fn_of, scan_words
 
 
 class Image:

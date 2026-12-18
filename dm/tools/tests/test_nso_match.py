@@ -23,7 +23,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from nso_asm import ADRP, ADDI, B, NOP
-from nso_match import Image, MatchError, resolve, validate
+from nso_match import Image, MatchError, locator_searches, resolve, validate
 
 MOV = 0xaa1703e0  # mov x0, x23
 ADD = 0x914012e0  # add x0, x23, #0x4000
@@ -100,6 +100,14 @@ class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
         self.rule = Image(self.original, 0x2000).recipe(0x108, 'e00317aa', 'e0124091', 'heap')
+
+    def test_locator_searches(self):
+        module = SimpleNamespace(image=b'\xff' + bytes(23), text_end=20, functions={12: 20, 4: 8})
+        fn_of, scan_words = locator_searches(module)
+        # The first byte match is unaligned. Aligned matches overlap, including one in the unwind gap.
+        self.assertEqual(scan_words((0, 0)), [4, 8, 12])
+        self.assertEqual([fn_of(pc) for pc in (0, 4, 8, 12, 16, 20)],
+                         [None, (4, 8), None, (12, 20), (12, 20), None])
 
     def test_relocated_function_callee_and_data_addresses(self):
         new = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET]})

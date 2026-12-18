@@ -608,6 +608,16 @@ t_vbuf: $(OBJ_DIR)/t/t_vbuf.m.o $(MTL_T_OBJ)
 .PHONY: check_t_vbuf
 check_t_vbuf: t_vbuf
 	MTL_DEBUG_LAYER=1 ./t_vbuf
+# Sharded g_vbuf, O(1) vrange_index_del, Dekker gmem_skip bloom, big_covers_lockfree, g_done_mu, and replay caches under concurrency (issue #4217)
+t_vbuf_concurrent: $(OBJ_DIR)/t/t_vbuf_concurrent.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_vbuf_concurrent_tsan: $(OBJ_DIR)/tsan/t/t_vbuf_concurrent.m.o $(MTL_T_TSAN_NOHLE_OBJ)
+	clang $(TSAN_OBJ_FLAGS) -o $@ $^ $(FW)
+.PHONY: check_t_vbuf_concurrent vbuf-concurrent-tsan
+check_t_vbuf_concurrent: t_vbuf_concurrent vbuf-concurrent-tsan
+	MTL_DEBUG_LAYER=1 ./t_vbuf_concurrent
+vbuf-concurrent-tsan: t_vbuf_concurrent_tsan
+	TSAN_OPTIONS=halt_on_error=1:abort_on_error=0:second_deadlock_stack=1 ./t_vbuf_concurrent_tsan
 t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1

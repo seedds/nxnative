@@ -21,6 +21,7 @@ void mtl_pool_unaddress(const void *mem, uint64_t size);   // a virtual reservat
 void mtl_pool_del(const void *mem);
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd);   // in one step for every lookup (a sparse pool's runs, hle_nvn.c vrun_set)
 void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size);   // live NVNbuffer in a virtual pool (bounds MTL_LEN_UNKNOWN and admits its segments to gmem_map)
+int mtl_vbuf_add_flags(const void *buf_obj, const void *pool, const void *mem, uint64_t size, uint32_t pool_flags);   // returns 1 when tracked in g_vbuf (0 when skipped for an ordinary chunked big pool)
 void mtl_vbuf_del(const void *buf_obj);
 void mtl_vbuf_drop_pool(const void *pool);
 void mtl_vbuf_drop_range(const void *mem, uint64_t size);

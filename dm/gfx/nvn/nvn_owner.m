@@ -378,8 +378,9 @@ void serial_put(uint64_t k, id o) {
     pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); pthread_mutex_unlock(&g_smu);
     prog_retired_clear_unpinned(k);
 }
-static void live_del_locked(uint64_t k) { id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); } }   // nothing to drop: the texture
-void serial_del(uint64_t k) { pthread_mutex_lock(&g_smu); live_del_locked(k); pthread_mutex_unlock(&g_smu); }
+void own_live_del_locked(uint64_t k) { id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); } }   // nothing to drop: the texture
+static void live_del_locked(uint64_t k) { own_live_del_locked(k); }
+void serial_del(uint64_t k) { pthread_mutex_lock(&g_smu); own_live_del_locked(k); pthread_mutex_unlock(&g_smu); }
 void prog_serial_put(uint64_t k, id o) {
     pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); atomic_fetch_add(&g_prog_ser_gen, 1); pthread_mutex_unlock(&g_smu);
     prog_retired_clear_unpinned(k);

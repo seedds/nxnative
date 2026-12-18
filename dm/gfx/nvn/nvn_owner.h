@@ -79,6 +79,7 @@ static inline id tex_get(uint64_t k) { return (__bridge id)own_resolve_ref(k); }
 // Changes (each takes g_smu)
 void serial_put(uint64_t k, id o);        // a live serial's object; the one it replaces is dropped (notes g_ser_gen and g_prog_ser_gen)
 void serial_del(uint64_t k);              // a live serial's entry goes (a finalize); a ghost entry of the serial stays, as a replayed record may still resolve it
+void own_live_del_locked(uint64_t k);     // serial_del with g_smu already held (mtl_tex_release)
 void prog_serial_put(uint64_t k, id o);   // a live program serial's object (NvProg): updates g_prog_ser_gen without disturbing texture caches (g_ser_gen)
 void prog_serial_del(uint64_t k);         // a live program serial's entry goes: updates g_prog_ser_gen without disturbing texture caches (g_ser_gen)
 id own_ext_take(uint64_t k);         // an external texture's live entry (2^62 and up) goes and its object comes back to the caller, unretired (nil: none)

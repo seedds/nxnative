@@ -1,9 +1,13 @@
-"""shader_split.py's progress lines: the jobs are counted as they finish, in any order, while the results keep the job order."""
+"""shader_split.py's progress lines: the jobs are counted as they finish, in any order, while the results keep the job order; a worker that dies leaves its
+jobs uncounted and a red line naming the files it could have held."""
 import concurrent.futures as cf
 import contextlib
 import io
+import multiprocessing
+import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -38,6 +42,30 @@ class PooledProgressTests(unittest.TestCase):
             results = split.pooled(ex, list(range(37)), 40, start=3, chunk=16)
         self.assertEqual(results, [j * 2 for j in range(37)])
         self.assertEqual(lines.getvalue().split('\n')[-2], 'progress: 40/40')   # the 3 jobs before, then all 37 of these
+
+    def test_a_dead_worker_names_its_files_and_counts_no_lost_job(self):   # GitHub issue #3946: 'progress: 535/535', then BrokenProcessPool and no file named
+        def scan(job):   # the largest file kills its worker, as macOS kills one that runs the Mac out of memory
+            if job[1] == 'big.pak': os.kill(os.getpid(), 9)
+            return job[1]
+        with tempfile.TemporaryDirectory() as d:
+            jobs = []
+            for i, (name, size) in enumerate([('a.bin', 10), ('b.bin', 20), ('big.pak', 3 << 20), ('c.bin', 30)] + [(f'f{k}.bin', 40) for k in range(12)]):
+                path = os.path.join(d, name); Path(path).write_bytes(b'x' * size); jobs.append((path, name))
+            lines = io.StringIO()
+            with mock.patch.object(split, 'scan_file', scan), cf.ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('fork')) as ex, contextlib.redirect_stdout(lines):
+                with self.assertRaises(cf.process.BrokenProcessPool): split.pooled(ex, jobs, len(jobs))
+        out = lines.getvalue().split('\n')
+        counts = [int(l.split()[1].split('/')[0]) for l in out if l.startswith('progress: ')]
+        self.assertTrue(counts and counts[-1] < len(jobs), f'the jobs a dead worker lost are not counted as done: {counts}')
+        red = [l for l in out if l.startswith('[RED] ')]
+        self.assertEqual(len(red), 1, out)
+        self.assertIn('ended abruptly while scanning one of these', red[0])
+        self.assertIn(': big.pak (3.0 MB)', red[0])   # largest first, with its size
+
+    def test_lost_files_without_paths(self):
+        self.assertIn('one of these 3 files: 1, 2, 3.', split.lost_files([[1, 2], [3]]))
+        many = split.lost_files([[(None, f'r{i}') for i in range(10)]])
+        self.assertIn('r7 and 2 more.', many)
 
 
 if __name__ == '__main__':

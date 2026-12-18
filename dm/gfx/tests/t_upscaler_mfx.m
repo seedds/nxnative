@@ -329,6 +329,63 @@ int main(void) { @autoreleasepool {
           CHECK(!up_mfx_encode(named) && g_up_mfx_kept == kept_same + 2, "UP_COLOR_SAME rejects sRGB-sampled input (RGBA8_SRGB → RGBA8Unorm)");
           mtl_wait(mtl_sub_commit(), 5000000000ull); }
         named->up_color = UP_COLOR_LINEAR;
+        // Dynamic resolution (GitHub issue #1290): the game moves its input rectangle inside one 1920x1080 texture, at the origin or not. The copied input's scaler is made once,
+        // for the texture's box (1922x1082: UP_MFX_EDGE), not once per rectangle, and each rectangle comes out as a scaler made for exactly its size draws it (Metal 3's MetalFX
+        // made for that size, on the rectangle alone). The texture holds a pattern that changes from texel to texel everywhere, so a band past the rectangle that does not repeat
+        // its last column and row (the pattern's continuation instead) shows at the output's right and bottom
+        {
+            enum { TW = 1920, TH = 1080 };
+            tex_t dyn = texture(89, TW, TH, NVN_FORMAT_RGBA16F); dyn.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; mtl_tex_init(&dyn); mtl_reg_tex(712, &dyn, NULL);
+            id<MTLBuffer> pat = [g_dev newBufferWithLength:(NSUInteger)TW * TH * 8 options:MTLResourceStorageModeShared];
+            __fp16 *px = pat.contents;
+            for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) for (int c = 0; c < 4; c++)
+                px[((size_t)y * TW + x) * 4 + c] = (__fp16)(0.5 + 0.45 * sin(x * 0.13 + c) * cos(y * 0.09 + 0.3 * c));
+            { id<MTLTexture> dt = tex_mtl(&dyn);   // first: it queues the texture's first upload, which q_cb then lands before this copy (taken after q_cb, that upload landed later, over the pattern)
+              id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+              [b copyFromBuffer:pat sourceOffset:0 sourceBytesPerRow:TW * 8 sourceBytesPerImage:0 sourceSize:MTLSizeMake(TW, TH, 1) toTexture:dt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+              [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+            id before[UP_MFX_SCALERS]; for (int i = 0; i < UP_MFX_SCALERS; i++) before[i] = g_up_mfx[i].sc;   // the scalers made before the rectangles
+            const uint32_t rect[4][4] = {{0, 0, 960, 540}, {0, 0, 1344, 756}, {16, 8, 1333, 751}, {0, 0, 1600, 900}};   // x, y, width, height
+            uint64_t s_in = g_up_mfx_straight[0]; int same_out = 1;
+            for (int k = 0; k < 4; k++) {
+                const uint32_t *r = rect[k];
+                fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 712; S.img[5][1] = 702;
+                { const uint32_t pr[8] = {r[0], r[1], r[2] - 1, r[3] - 1, 0, 0, 1919, 1079}; memcpy(S.push[1], pr, sizeof pr); }
+                mtl_sub_begin();
+                CHECK(up_mfx_encode(named), "MetalFX takes each rectangle of a dynamic-resolution texture");
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the dynamic-resolution submission completes");
+                // The reference: a Metal 3 scaler made for exactly this rectangle, on a texture holding only it
+                MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+                d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatRGBA16Float; d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
+                d.inputWidth = r[2]; d.inputHeight = r[3]; d.outputWidth = 1920; d.outputHeight = 1080;
+                id<MTLFXSpatialScaler> ref = [d newSpatialScalerWithDevice:g_dev];
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:r[2] height:r[3] mipmapped:NO];
+                td.storageMode = MTLStorageModeShared; td.usage = ref.colorTextureUsage; id<MTLTexture> rin = [g_dev newTextureWithDescriptor:td];
+                [rin replaceRegion:MTLRegionMake2D(0, 0, r[2], r[3]) mipmapLevel:0 withBytes:px + ((size_t)r[1] * TW + r[0]) * 4 bytesPerRow:TW * 8];
+                td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1920 height:1080 mipmapped:NO];
+                td.storageMode = MTLStorageModePrivate; td.usage = ref.outputTextureUsage; id<MTLTexture> rout = [g_dev newTextureWithDescriptor:td];
+                id<MTLBuffer> got = [g_dev newBufferWithLength:1920 * 1080 * 8 options:MTLResourceStorageModeShared], want = [g_dev newBufferWithLength:1920 * 1080 * 8 options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = q_cb();
+                ref.colorTexture = rin; ref.outputTexture = rout; ref.inputContentWidth = r[2]; ref.inputContentHeight = r[3]; [ref encodeToCommandBuffer:cb];
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                [b copyFromTexture:written sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1920, 1080, 1) toBuffer:got destinationOffset:0 destinationBytesPerRow:1920 * 8 destinationBytesPerImage:1920 * 1080 * 8];
+                [b copyFromTexture:rout sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1920, 1080, 1) toBuffer:want destinationOffset:0 destinationBytesPerRow:1920 * 8 destinationBytesPerImage:1920 * 1080 * 8];
+                [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const __fp16 *g = got.contents, *w = want.contents; long off = 0; float worst = 0;
+                for (long i = 0; i < 1920L * 1080 * 4; i++) { float dd = fabsf((float)g[i] - (float)w[i]); if (!(dd <= fmaxf(1.0f / 1024, fabsf((float)w[i]) / 1024))) off++; if (!(dd <= worst)) worst = dd; }
+                if (off) { fprintf(stderr, "rectangle %ux%u at %u,%u: %ld channels off, up to %g\n", r[2], r[3], r[0], r[1], off, worst); same_out = 0; }
+            }
+            CHECK(same_out, "each rectangle comes out as a scaler made for exactly its size draws it, at its right and bottom edges too");
+            CHECK(g_up_mfx_straight[0] == s_in, "a rectangle smaller than its texture is copied into the scaler's own input");
+            int made = 0, boxed = 0;
+            for (int i = 0; i < UP_MFX_SCALERS; i++) {
+                int fresh = g_up_mfx[i].sc != nil; for (int j = 0; j < UP_MFX_SCALERS && fresh; j++) if ((id)before[j] == (id)g_up_mfx[i].sc) fresh = 0;
+                made += fresh; boxed += fresh && g_up_mfx[i].key[0] == TW + UP_MFX_EDGE && g_up_mfx[i].key[1] == TH + UP_MFX_EDGE && g_up_mfx[i].key[2] == 1920 && g_up_mfx[i].key[3] == 1080;
+            }
+            CHECK(made == 1 && boxed == 1, "the four rectangles share one scaler, made for the texture's box (1922x1082), not one per rectangle");
+            if (made != 1) fprintf(stderr, "scalers made for the four rectangles: %d\n", made);
+            S.tex[5][0] = 701; S.img[5][1] = 702; { const uint32_t r[8] = {0, 0, 959, 539, 0, 0, 1919, 1079}; memcpy(S.push[1], r, sizeof r); }
+        }
         NvShader *encoded_out = upscaler(key); encoded_out->up_color = UP_COLOR_KEEP;
         CHECK(!up_mfx_wanted(encoded_out), "a named shader whose output stays encoded is left to its shader");
         S.tex[5][0] = 701;

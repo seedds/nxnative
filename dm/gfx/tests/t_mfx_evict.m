@@ -52,12 +52,12 @@ int main(void) { @autoreleasepool {
     __weak id own_scaler = g_up_mfx[slot].sc;
     CHECK(resident(own_in) && resident(own_out), "the scaler's own textures are in the residency set");
 
-    // 2. LRU eviction: fill the other slots, touch the first scaler again, then allocate one more size — the active scaler stays cached and a colder slot is taken
+    // 2. LRU eviction: fill the other slots, touch the first scaler again (its own key: the copied input's box, 962x542), then allocate one more size — the active scaler stays cached and a colder slot is taken
     mtl_sub_begin();
     int made = 0;
     for (int i = 0; i < UP_MFX_SCALERS - 1; i++) { made++;
         up_mfx_scaler_for(640 + 16 * (NSUInteger)made, 360 + 16 * (NSUInteger)made, 1280 + 32 * (NSUInteger)made, 720 + 32 * (NSUInteger)made, 0, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float); }
-    CHECK(up_mfx_scaler_for(960, 540, 1920, 1080, 0, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float) == &g_up_mfx[slot], "touching the first scaler hits its slot");
+    CHECK(up_mfx_scaler_for(g_up_mfx[slot].key[0], g_up_mfx[slot].key[1], 1920, 1080, 0, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float) == &g_up_mfx[slot], "touching the first scaler hits its slot");
     made++;
     up_mfx_scaler_for(640 + 16 * (NSUInteger)made, 360 + 16 * (NSUInteger)made, 1280 + 32 * (NSUInteger)made, 720 + 32 * (NSUInteger)made, 0, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float);
     CHECK(g_up_mfx[slot].out == own_out && g_up_mfx[slot].in == own_in, "LRU keeps the recently used scaler when a new size arrives");

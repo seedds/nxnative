@@ -639,6 +639,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [The LEGO NINJAGO Movie Video Game](01007FC00206E000/README.md) | `01007FC00206E000` | 1.0.2 (Mac opening verified) | 1.3.1 | Traveller's Tales' engine | NVN | [60 fps target](01007FC00206E000/README.md#frame-rate) |
 | [The Rise of the Golden Idol](01009F301D746000/README.md) | `01009F301D746000` | 1.5.0, 1.15.0 (Mac opening verified) | 18.3.2 | Unity 2022.3.38f1 IL2CPP, FMOD | NVN | — |
 | [The Rogue Prince of Persia](01008D9022462000/README.md) | `01008D9022462000` | 1.1.0 | 20.5.29 | Unity 6000.0.64f1 IL2CPP, FMOD | NVN | 60 fps target, [120 fps option](01008D9022462000/README.md#frame-rate) |
+| [The Room](010079400BEE0000/README.md) | `010079400BEE0000` | 1.1 (Mac tutorial verified) | 4.4.1 | Unity 2017.2.1p3 IL2CPP, FMOD | NVN | — |
 | [The Room 2](0100665017A3A000/README.md) | `0100665017A3A000` | 1.0.0 (base, Mac tutorial verified) | 14.3.0 | Unity 2020.3.34f1 IL2CPP, FMOD | NVN | — |
 | [The Sokoban](01003B4015BE4000/README.md) | `01003B4015BE4000` | 1.0.0 (base, Mac tested) | 11.4.3 | Unity 2019.4.28f1 IL2CPP, FMOD | NVN | — |
 | [The Stanley Parable: Ultra Deluxe](010029300E5C4000/README.md) | `010029300E5C4000` | 1.10 (Mac opening) | 13.3.2 | Unity 2019.4.33f1 IL2CPP, FMOD | NVN | — |

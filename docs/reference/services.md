@@ -1162,6 +1162,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) (SDK 12.3.3, Koei Tecmo's KTGL).
 - **Two-argument `InitializeGesture`:** SDK 20.5.15 has an overload `nn::hid::InitializeGesture(int, int)`, whose SDK body opens the hid service and aborts in `sm::Initialize` (Result 0xe15) on the host; it is taken over as the other one is ([PRAGMATA](../../dm/games/0400C76024710000/README.md)).
 
+### Pinching with the Mac mouse
+
+- **Symptom:** a handheld game asks for a pinch to zoom out, but a mouse drag moves the camera instead.
+- **Cause:** the Mac window sent only finger 0. The host already accepts multiple touches and reports each finger to the game.
+- **Fix:** in the Mac game view, hold the right mouse button and drag toward the centre of the picture to pinch or away to spread. The second touch mirrors the first across the centre. A left drag still sends one finger. Releasing the initiating button lifts all its touches.
+- **Found on:** [The Room](../../dm/games/010079400BEE0000/README.md).
+
 ### Touch sampling numbers across docked and handheld
 
 - **Symptom:** a game started docked takes no touch after it is switched to handheld (the in-game menu on the iPad, `DM_OE_SCRIPT=opmode=0@…` on the Mac), though `DM_TOUCH_LOG=1` logs its reads with the touch points. Started handheld, the same game takes taps.

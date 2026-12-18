@@ -328,7 +328,7 @@ def publish_cache(key, digest, rule_fp, code_fp):
                 src = os.path.join(stage_dir(label), name)
                 if name.endswith('.json'):
                     with open(src) as f: value = json.load(f)
-                    for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut'):
+                    for field in ('fetch', 'vin', 'pull', 'bias_depth', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut'):
                         value.pop(field, None)   # fin regenerates the side libraries and records how the base was built for each target
                     STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
@@ -343,6 +343,7 @@ def write_refl(key, refl, cut_targets=()):
 
 VIN_STATS = collections.Counter()
 PULL_STATS = collections.Counter()
+BC_STATS = collections.Counter()
 SIDE_STATS = collections.Counter()
 BF_STATS = collections.Counter()
 
@@ -417,29 +418,40 @@ def vs_libraries(key, msl, full):
     targets = [(t, stage_dir(t)) for t in ('mac', 'ios') if stage_dir(t) and t in TARGETS]
     cut_targets = set()
     pv, pinfo = dmsh_pull.variant(full); why = None
-    if pv and isinstance(pinfo, dict):
+    has_pull = bool(pv and isinstance(pinfo, dict))
+    if has_pull or pinfo == 'no stage input':
         vv, shadows = dmsh_vin.variant(full)
         vu = None if re.search(r'^vertex \S+ main0_l\(', full, re.M) else vv
         try:
-            whole = dmsh_side.vs_unit(full, pv, vu); rest = dmsh_side.vs_unit(full, None, vu) if vu else None   # rest: for a target without the pulling library
+            whole = dmsh_side.vs_unit(full, pv if has_pull else None, vu, with_bias=True)
+            rest = dmsh_side.vs_unit(full, None, vu, with_bias=True) if has_pull and (vu or whole[3]) else None   # rest: for a target without the pulling library
             for t, d in targets:
-                src, pn, vn = whole if t == 'mac' or IOS_PULL else rest or (None, None, None)
-                if not src: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib')); continue
-                names = ['_b'] + (['_bp'] if pn else []) + (['_bv'] if vn else []); groups = [set(n.values()) for n in (pn, vn) if n]
+                src, pn, vn, bn = whole if t == 'mac' or IOS_PULL or not has_pull else rest or (None, None, None, None)
+                if not src or (not pn and not vn and not bn): MTL.compile(t, msl, os.path.join(d, key + '_b.metallib')); continue
+                names = ['_b'] + (['_bp'] if pn else []) + (['_bv'] if vn else []) + (['_bd'] if bn else [])
+                groups = [set(n.values()) for n in (pn, vn, bn) if n]
                 u = os.path.join(w, f'{key}_bu_{t}.metal'); open(u, 'w').write(src)
                 try: MTL.compile_split(t, u, [os.path.join(d, key + n + '.metallib') for n in names], lambda lib, groups=groups: dmsh_side.cut(lib, *groups))
                 finally: os.unlink(u)
                 cut_targets.add(t)
         except (subprocess.CalledProcessError, ValueError) as e: why = str(e)[:120]
         else:
-            PULL_STATS['generated'] += 1; PULL_STATS['unit'] += bool(cut_targets)
-            refl = {'stage': 'vs', 'pull': {k: v for k, v in {**pinfo, **whole[1]}.items() if v is not None}}
+            if has_pull: PULL_STATS['generated'] += 1
+            else: PULL_STATS['no stage input'] += 1
+            PULL_STATS['unit'] += bool(cut_targets)
+            refl: dict[str, object] = {'stage': 'vs'}
+            if has_pull and isinstance(pinfo, dict): refl['pull'] = {k: v for k, v in {**pinfo, **whole[1]}.items() if v is not None}
+            if whole[3]: refl['bias_depth'] = whole[3]; BC_STATS['generated'] += 1
+            else: BC_STATS['not generated'] += 1
             if not vu: vin_finish(key, full, refl)   # none, or the layer shader's own compile
             else:
                 refl['vin'] = {'entry': 'main0', 'entry_z': 'main0_z', **whole[2], 'shadow': shadows}
                 VIN_STATS['generated'] += 1; VIN_STATS['inputs'] += len(shadows); VIN_STATS['float only'] += sum(1 for s in shadows if 'sint' not in s and 'uint' not in s)
-            return {k: refl[k] for k in ('pull', 'vin') if k in refl}, cut_targets
-    for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
+            return {k: refl[k] for k in ('pull', 'vin', 'bias_depth') if k in refl}, cut_targets
+    for t, d in targets:
+        try: os.unlink(os.path.join(d, key + '_bd.metallib'))
+        except FileNotFoundError: pass
+        MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
     if why: PULL_STATS['unit failed'] += 1; print(f'[RED] {key}: its libraries do not build from one compile ({why}): each is compiled from its own source', flush=True)   # after the plain source built: a source that does not compile at all is the caller's failure, not the unit's
     refl = pull_finish(key, full, vin_finish(key, full, {'stage': 'vs'}))
     return {k: refl[k] for k in ('pull', 'vin') if k in refl}, set()
@@ -1298,7 +1310,7 @@ def finished(*_):   # one more shader finished, for the progress
 # in the batch's order, so the results, the summary and every file written are those of the threads (DMSH_PROCS=0). The precompiled Metal headers (dmsh_pch.py) are made here before the
 # fork: a worker would make its own (three compiles for each target in each worker) in a folder that nothing removes, as a worker process ends without atexit. A worker that dies
 # (killed, out of memory) stops the build with one line
-COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, SIDE_STATS, BF_STATS, MTL.stats)
+COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, BC_STATS, SIDE_STATS, BF_STATS, MTL.stats)
 def worker_start():
     global PROGRESS, STORE
     assert SERVED is not None and isinstance(MTL, dmsh_mtlcache.Cache)
@@ -1465,6 +1477,7 @@ print(f'alpha test and logic operation libraries (<key>_bx, dmsh_side.py): {SIDE
 print(f'pulling libraries (<key>_bp, dmsh_pull.py): {PULL_STATS["generated"]} generated, {PULL_STATS["failed"]} failed to compile, {PULL_STATS["not generated"]} not generated, '
       f'{PULL_STATS["no stage input"]} vertex shaders without stage inputs (none needed); '
       f'{PULL_STATS["unit"]} vertex shaders\' libraries cut from one compile (dmsh_side.vs_unit), {PULL_STATS["unit failed"]} compiled each from its own source instead')
+print(f'bias-clamp depth libraries (<key>_bd, dmsh_side.py): {BC_STATS["generated"]} generated, {BC_STATS["not generated"]} not generated')
 print('mesh libraries (<vertex>_<geometry>_m3, dmsh_mesh.py): ' + (', '.join(f'{k} {v}' for k, v in MESH_STATS.items()) or 'none'))
 print(MTL.summary())
 for lvl in [k for k in st if k != 'ok']:

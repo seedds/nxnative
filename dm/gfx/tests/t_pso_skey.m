@@ -14,7 +14,7 @@ static void fill(pso_key *k, unsigned seed) {
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
     k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
     k->early_read_only = 0; k->pool_mark_off = 0; k->sparse = 0;
-    k->pso_pad = 0;
+    k->bias_clamp = 0;
 }
 
 int main(void) {
@@ -115,8 +115,8 @@ int main(void) {
         pso_skey_from(&k, ms, nil, 0, NULL, &stable); pso_skey_hex(&stable, hex);
         assert(pso_mesh_skey_parse(hex, &parsed) == 0 && !parsed.fs[0]);
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
-        stable.k.pso_pad = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
-        stable.k.pso_pad = 0;
+        stable.k.bias_clamp = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.bias_clamp = 0;
     }
     // Non-zero struct padding and unknown flag values are rejected; dirty blend_st upper padding bits are cleared by normalization.
     {
@@ -125,7 +125,17 @@ int main(void) {
         k.blend[0].src_rgb = 1; k.blend[0].dst_rgb = 2;
         pso_skey base, bad, parsed; char hex[sizeof base * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &base);
-        bad = base; bad.k.pso_pad = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        for (uint8_t bc = 1; bc <= 3; bc++) {
+            pso_skey ok = base; ok.k.bias_clamp = bc; pso_skey_hex(&ok, hex);
+            assert(pso_skey_parse(hex, &parsed) == 0 && parsed.k.bias_clamp == bc);
+        }
+        {
+            NvShader *fs = [NvShader new]; snprintf(fs->key, sizeof fs->key, "fs-noop"); fs->stage = 1;
+            pso_key kb = k; kb.bias_clamp = 1;
+            pso_skey skb; pso_skey_from(&kb, vs, fs, 0, NULL, &skb);
+            assert(skb.fs[0] == 0 && skb.fs_stage == 0 && skb.k.bias_clamp == 1);
+        }
+        bad = base; bad.k.bias_clamp = 4; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.sparse = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.early_read_only = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.pool_mark_off = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);

@@ -180,6 +180,9 @@
 #define DMSH_POOL_BUFFER_ABSENT 0xffffffff  // sampled BUFFER table: this ID does not name a compatible buffer texture
 #define DMSH_KIND_UNKNOWN "?"            // a binding the build could not place: the host refuses the shader
 
+// Software polygon-offset-before-clamp parameters (dm/gfx/msl/bias_clamp.metal, nvn_mtl.m bc_bind): z_near, z_scale, z_lo, z_hi, units, factor, clamp, r_fixed
+#define DMSH_BIAS_BUFFER 27
+
 // The alpha test's state (dm/gfx/tools/dmsh_alpha.py, the _a entry points of the <key>_bx libraries): uint function (NVN_ALPHA_FUNC_*), float reference, at this fragment buffer index (nvn_mtl.m at_bind)
 #define DMSH_ALPHA_BUFFER 30             // the fragment argument table's last binding; translated shaders use only buffer 0 there
 
@@ -212,6 +215,9 @@
 #define DMSH_BLEND_ZERO_FC 217
 #define DMSH_BLEND_ROUND_FC 221
 #define DMSH_BLEND_FC_DYNAMIC 0x80000000
+// Software polygon-offset-before-clamp depth-convention function constant (bool, <key>_bd entries in dmsh_side.py): false (default) applies the GL [-1,1]->[0,1] depth remap (VS_DEPTH);
+// true keeps NVN ZERO_TO_ONE depth unchanged (nvn_mtl.m FN_OFF_BIAS_Z0). Sharing one entry point across both conventions halves <key>_bd bitcode size.
+#define DMSH_BIAS_Z0_FC 222
 // Texture-pool read-tracking function constant (bool, shaders with dm_pool_mark, dmsh_reflect.py POOL_MARK): true compiles out the bitmap load and atomic OR when the host does not need
 // GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
 // on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)

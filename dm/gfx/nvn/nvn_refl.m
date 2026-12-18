@@ -221,7 +221,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             for (NSDictionary *e in vin[@"shadow"]) {
                 int loc = [e[@"location"] intValue], v = 0;
                 while (v < o->nv && o->v[v].loc != loc) v++;
-                if (v == o->nv || loc >= 31 || o->v[v].ct == NVN_CT_FLOAT) FAIL("shadow input for location %d, which is not a 0-30 integer input", loc);
+                if (v == o->nv || loc >= 31) FAIL("shadow input for location %d, which is not a 0-30 input", loc);
                 const struct { NSString *k; int ct; } T[3] = { { @"float", NVN_CT_FLOAT }, { @"sint", NVN_CT_INT }, { @"uint", NVN_CT_UINT } };
                 for (int q = 0; q < 3; q++) { id x = e[T[q].k]; if (!x) continue; int idx = [x intValue];
                     if (idx < 0 || idx > 30 || used >> idx & 1 || T[q].ct == o->v[v].ct) FAIL("shadow input %s of location %d at attribute %d: out of 0-30, collides or of the input's own type", T[q].k.UTF8String, loc, idx);

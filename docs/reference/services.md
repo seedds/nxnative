@@ -250,6 +250,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 21 (two processes on APFS: A holds primary+alias+device+RO+extend and writes `A`, B fails with `ResultTargetLocked` on mount/device/RO/extend and `save_sync_after_exit` defers while B succeeds on user 2 and an independent save root, A commits `A` and exits, B and launcher acquire cleanly; `SIGKILL` crash release; pre-mount capacity extension; `O_CLOEXEC` across `execve`), `t_fs`, `t_fs_case`, `t_fs_commit_list`, `t_fs_mutation`, `t_save_sync_metadata`, and `t_account_save` (plain, ASan/UBSan, and TSan).
 - **Found on:** no single game; codebase save-integrity audit.
 
+### A session's end gives back the save store locks
+
+- **Symptom:** in an app that starts the next game in the same process (the iPhone and iPad app), the second game of the process runs with no save: `[RED] fs mount save data accountslot0: save … is in use by another process`, no `save sync:` line, and the game starts as if it had no save (Clubhouse Games: 51 Worldwide Classics). The first game of each process mounts fine, and so does the Mac, where each game is its own process.
+- **Cause:** the mount's persistent `flock` on `<save>.lock` (see above) was never given back when a session ended. `dm_game_end` leaves the image dormant, and the dormant image's statics, its lock table and descriptors included, stay until the process ends. The next game is a new image with a table of its own, so its `flock` is another open file description on the same inode and finds the store owned by "another process", which is the dormant image of the same process.
+- **Fix:** the first lock a process takes registers `save_store_release_all` (`dm/host/save_sync.c`) with `dm_end_on` at `DM_END_RELEASE`, after the sender stopped and the image's threads are suspended: it closes every descriptor of the table, persistent ones included. The Mac launcher and the tests link `save_sync.c` without `dm_end_on`, where the registration does nothing.
+- **Check:** `dm/host/tests/t_save_store_locks.c`: the registration happens once at the release stage, another open file description of the lock file is refused while the session runs and takes the lock after the registered end, a temporary token released after the end changes nothing, and the process can take the store again.
+- **Found on:** [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md#found-on-this-game), second and third game of one app run on an iPad.
+
 ### Cloud send could publish a torn multi-component save snapshot
 
 - **Symptom:** `[RED] save sync: snapshotting … failed (errno=…): not sent` on a failed component clone, or previously a published cloud archive mixing components from different committed states (for example, account save `1` with device save `2`, or updated save files with a stale `.size` record) after a concurrent `Commit` or `ExtendSaveData`.

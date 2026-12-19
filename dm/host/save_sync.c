@@ -1251,6 +1251,10 @@ done:
 }
 static int send_save(const char *save, const char *title, const char *cloud) { return send_save_user(save, title, cloud, 0); }
 
+// The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, a weak fallback, the stages as numbers
+__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
+enum { SS_END_STOP = 0 };   // DM_END_STOP
+enum { SS_END_RELEASE = 2 };   // DM_END_RELEASE
 // ---------- process-level save store ownership (nonblocking OS-released flock) ----------
 // Each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
 // concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
@@ -1339,7 +1343,15 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     };
     if (!persistent && token_out) *token_out = id;
     pthread_mutex_unlock(&g_store_lock_mu);
+    dm_end_on(SS_END_RELEASE, "the save store locks", save_store_release_all);   // once: dm_end_on skips a function it has
     return SS_LOCK_OK;
+}
+
+void save_store_release_all(void) {
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) close(g_store_locks[i].fd);
+    g_store_lock_n = 0;
+    pthread_mutex_unlock(&g_store_lock_mu);
 }
 
 int save_store_acquire(const char *base) { return store_lock_acquire_impl(base, 1, NULL); }
@@ -1382,9 +1394,6 @@ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_sender_started;
 static int g_confirmed;   // under g_mu: the game showed its first frame (save_sync_confirm)
 static int g_ended;       // under g_mu: the session has ended (sync_end): the sender sends nothing more
-// The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, a weak fallback, the stage as a number
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
-enum { SS_END_STOP = 0 };   // DM_END_STOP
 // DM_SAVE_FIRST_FRAME=1: a front end that starts the game in a view asks for a session's saves to wait for its first frame (save_sync.h); a run without one (the tools,
 // a windowless regression run) shows none, so it is off by default
 static int hold_for_frame(void) { const char *e = getenv("DM_SAVE_FIRST_FRAME"); return e && !strcmp(e, "1"); }

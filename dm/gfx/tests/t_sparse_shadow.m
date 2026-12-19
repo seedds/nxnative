@@ -300,6 +300,108 @@ int main(void) {
         munmap(other_mem, 2 * pg);
     }
 
+    // 6c. Shadow snapshot reclamation (nvn_shadow_trim), exact g_sh_snap_bytes accounting, cold g_gml aging + unarmed writeback wake-up,
+    //     and g_gml coalescing + fast repeated gml_take at Cyberpunk-like scale (2,000 disjoint learned ranges).
+    {
+        uint64_t shb0 = 0, shs0 = 0;
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("snap bytes start at 0 with no shadows mapped", shb0 == 0 && shs0 == 0);
+
+        // Map two disjoint shadows with a gap: phys1 at +2*pg..+4*pg, phys2 at +6*pg..+8*pg
+        map_req two[2] = {
+            { &phys1, 0, (int64_t)(2 * pg), 2 * pg, 0, 0 },
+            { &phys2, 0, (int64_t)(6 * pg), 2 * pg, 0, 0 },
+        };
+        CHECK("map two disjoint shadows for snap trim and gml aging", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)two));
+        uint64_t va1 = (uint64_t)(uintptr_t)(vbase + 2 * pg);
+        uint64_t va2 = (uint64_t)(uintptr_t)(vbase + 6 * pg);
+
+        // Explicit GPU fill arms shadow 0; trim refuses while fence is in flight, then reclaims once completed + idle.
+        mtl_sub_begin();
+        mtl_sub_fill(va1, 64, 0xCAFEBABEu);
+        uint64_t f_fill = mtl_sub_commit();
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("GPU fill allocated snap bytes", shb0 == 4 * pg && shs0 >= pg);
+        CHECK("trim does not free snap while its fence is still in flight", nvn_shadow_trim(f_fill - 1, g_sub_serial + 500, 256) == 0);
+        CHECK("GPU fill completed", mtl_wait(f_fill, 5000000000ull));
+        CHECK("trim keeps recently armed snap before idle threshold", nvn_shadow_trim(g_done, g_sub_serial, 256) == 0);
+        uint64_t freed_snap = nvn_shadow_trim(g_done, g_sub_serial + 300, 256);
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("trim reclaimed completed idle snap bytes down to 0", freed_snap >= pg && shs0 == 0 && ((pool_t *)&virt)->vp->sh[0].snap == NULL);
+
+        // After snap reclamation, a CPU write syncs directly into shadow without losing the completed GPU fill.
+        p1_mem[512] = 0x5E;
+        mtl_sub_begin();
+        uint32_t w_fill = 0; memcpy(&w_fill, vbase + 2 * pg, 4);
+        CHECK("completed GPU fill survived snap trim + CPU sync", w_fill == 0xCAFEBABEu && vbase[2 * pg + 512] == 0x5E);
+        CHECK("CPU sync after snap trim keeps snap at 0", atomic_load(&g_sh_snap_bytes) == 0);
+        CHECK("post-trim submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // g_gml_insert_locked coalesces adjacent/overlapping intervals in sorted order.
+        pthread_mutex_lock(&g_gml_mu);
+        g_gml_n = 0; g_gml_over = 0; g_gml_stable = GML_STABLE; g_gml_gen++;
+        CHECK("insert va2 first", gml_insert_locked(va2, va2 + 2 * pg, g_sub_serial) == 1);
+        CHECK("insert second half of va1", gml_insert_locked(va1 + pg, va1 + 2 * pg, g_sub_serial) == 1);
+        CHECK("insert first half of va1 merges adjacently", gml_insert_locked(va1, va1 + pg, g_sub_serial) == 1 && g_gml_n == 2 && g_gml_lo[0] == va1 && g_gml_hi[0] == va1 + 2 * pg);
+        CHECK("re-inserting subrange returns 0 (already known)", gml_insert_locked(va1 + 64, va1 + 128, g_sub_serial) == 0 && g_gml_n == 2);
+        // Age va1 past GML_ARM_IDLE so va1 is cold while va2 stays hot.
+        g_gml_last_sub[0] = 1;
+        g_gml_last_sub[1] = g_sub_serial + 500;
+        g_gml_gen++;
+        pthread_mutex_unlock(&g_gml_mu);
+
+        // Advance sub serial so va1 is cold (> GML_ARM_IDLE) while va2 is hot.
+        g_sub_serial += 500;
+        mtl_sub_begin();
+        id<MTLBuffer> map2 = [g_dev newBufferWithLength:3 * DMSH_GMEM_MAP_ENTRY options:MTLResourceStorageModeShared];
+        uint64_t *t2 = map2.contents;
+        memset(t2, 0, map2.length);
+        t2[DMSH_GMEM_MAP_ENTRY / 8] = va1; t2[DMSH_GMEM_MAP_ENTRY / 8 + 1] = va1 + 2 * pg;
+        t2[2 * DMSH_GMEM_MAP_ENTRY / 8] = va2; t2[2 * DMSH_GMEM_MAP_ENTRY / 8 + 1] = va2 + 2 * pg;
+        (void)gml_take(map2);
+        CHECK("cold g_gml range was not armed while hot g_gml range was armed", ((pool_t *)&virt)->vp->sh[0].snap == NULL && ((pool_t *)&virt)->vp->sh[1].snap != NULL);
+        // Cold range va1 wakes up and writes on the GPU: writeback must still land in physical memory without dropping,
+        // and gml_read must refresh va1 back to hot so the next submission arms it.
+        ((uint32_t *)g_gml_last->b.contents)[0] = 1u << 1;
+        vbase[2 * pg + 2048] = 0xD3;
+        CHECK("cold wake-up submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        CHECK("unarmed cold shadow writeback still landed in physical memory", p1_mem[2048] == 0xD3);
+        mtl_sub_begin();
+        (void)gml_take(map2);
+        CHECK("cold g_gml range woke up to hot and armed on next submission", ((pool_t *)&virt)->vp->sh[0].snap != NULL);
+        CHECK("wake-up re-arm submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // Scale/dedup test: 2,000 disjoint learned g_gml ranges x 200 gml_take calls in one submission must
+        // snapshot/arm/note once (g_gml_snap_key unchanged after call 1) while still invalidating overlapping bound UBOs.
+        pthread_mutex_lock(&g_gml_mu);
+        g_gml_n = 0; g_gml_over = 0; g_gml_stable = GML_STABLE;
+        for (int i = 0; i < 2000; i++) {
+            uint64_t lo = 0x7000000000ull + (uint64_t)i * 0x100000ull;
+            gml_insert_locked(lo, lo + 0x40000ull, g_sub_serial);
+        }
+        pthread_mutex_unlock(&g_gml_mu);
+        mtl_sub_begin();
+        uint64_t target_ubo = 0x7000000000ull + 1500ull * 0x100000ull + 0x1000ull;
+        uint64_t miss_ubo = 0x7000000000ull + 1500ull * 0x100000ull + 0x80000ull;
+        S.ubo[0][3] = (p_bind_buf){ .addr = target_ubo, .size = 256 };
+        S.ubo[0][4] = (p_bind_buf){ .addr = miss_ubo, .size = 256 };
+        uint64_t ugen_hit0 = g_ubo_sgen[0][3], ugen_miss0 = g_ubo_sgen[0][4];
+        (void)gml_take(map2);
+        uint64_t snap_key_after_first = g_gml_snap_key;
+        for (int call = 1; call < 200; call++) (void)gml_take(map2);
+        CHECK("2000 learned g_gml ranges x 200 gml_take calls invalidated only overlapping UBO", g_ubo_sgen[0][3] > ugen_hit0 && g_ubo_sgen[0][4] == ugen_miss0);
+        CHECK("200 repeated gml_take calls in one submission reused snapshot/sbw/arm state", g_gml_snap_n == 2000 && g_gml_snap_key == snap_key_after_first && g_gml_arm_sub == g_sub_serial && g_gml_sbw_pgen == g_pend_gen);
+        S.ubo[0][3] = (p_bind_buf){0}; S.ubo[0][4] = (p_bind_buf){0};
+        CHECK("scale test submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // Reset g_gml and unmap both shadows; verify snap bytes return to 0.
+        pthread_mutex_lock(&g_gml_mu); g_gml_n = 0; g_gml_over = 0; g_gml_gen++; pthread_mutex_unlock(&g_gml_mu);
+        map_req unmap_all = { NULL, 0, (int64_t)(2 * pg), 6 * pg, 0, 0 };
+        CHECK("unmap all shadows after 6c", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap_all));
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("shadow and snap bytes both returned to 0", shb0 == 0 && shs0 == 0);
+    }
+
     // 7. bind_handles_ex & BindTexturesDeferred >32 handles (49 handles)
     NVNcommandBuffer cmd; NVNmemoryPool cpool;
     uint8_t *cmem = calloc(1, 64 << 10);

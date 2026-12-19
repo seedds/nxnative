@@ -1,7 +1,7 @@
 // Runtime SPIR-V -> MSL fallback translator for dm/gfx/vk/hle_vk.m, built on vendored SPIRV-Cross (CompilerMSL).
 // Matches dm/gfx/tools/vk_shaders.py's binding contract: discrete slots first (buffers 0-30, textures 0-30,
 // samplers 0-15), argument buffers only when a stage's bindings exceed Metal limits, push constants in the next
-// free buffer slot, flip_vert_y on vertex stages, 1D-as-2D textures, native texture buffers, precise:: min/max/clamp
+// free buffer slot, flip_vert_y on vertex stages, 1D-as-2D textures, native texture buffers, precise:: min/max/clamp/normalize
 // (NaN semantics matching NVIDIA Maxwell/Switch), and optional dual-source fragment variants.
 #include "vk_spirv.h"
 #include "spirv_msl.hpp"
@@ -123,17 +123,17 @@ bool is_ident_char(char c) {
     return std::isalnum(u) || u == '_';
 }
 
-// Replace fast::min/max/clamp( with precise::min/max/clamp( (NaN semantics, matching vk_shaders.py PRECISE).
+// Replace fast::min/max/clamp/normalize( with precise:: equivalents (NaN and subnormal/underflow semantics, matching vk_shaders.py PRECISE).
 std::string apply_precise(const std::string &src) {
-    static const char *const kNames[] = {"fast::min(", "fast::max(", "fast::clamp("};
-    static const char *const kRepls[] = {"precise::min(", "precise::max(", "precise::clamp("};
+    static const char *const kNames[] = {"fast::min(", "fast::max(", "fast::clamp(", "fast::normalize("};
+    static const char *const kRepls[] = {"precise::min(", "precise::max(", "precise::clamp(", "precise::normalize("};
     std::string out;
     out.reserve(src.size() + 64);
     size_t i = 0;
     while (i < src.size()) {
         bool matched = false;
         if (src[i] == 'f' && (i == 0 || !is_ident_char(src[i - 1]))) {
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < 4; k++) {
                 size_t len = std::strlen(kNames[k]);
                 if (src.compare(i, len, kNames[k]) == 0) {
                     out.append(kRepls[k]);

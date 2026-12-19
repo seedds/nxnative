@@ -56,11 +56,14 @@ KINDS = {'ubos': 'u', 'ssbos': 'b', 'separate_images': 't', 'images': 't', 'sepa
 SLOT_CLASS = {'u': 'buffer', 'b': 'buffer', 't': 'texture', 's': 'sampler', 'c': 'texture', 'p': 'buffer'}
 # Metal Feature Set Tables, buffers 0–30, textures 0–30 (Apple2/3 minimum), samplers 0–15: https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 METAL_BINDING_LIMITS = {'buffer': 31, 'texture': 31, 'sampler': 16}
-# GLSL's FMin / FMax / FClamp, which spirv-cross writes as fast::min / max / clamp, leave a NaN operand's result to the GPU; the Switch's GPU returns the other operand, as Metal's
-# precise:: functions (IEEE fmin / fmax) do on every GPU. Super Mario Galaxy 2's GX lighting normalizes light directions the game leaves at (0, 0, 0) (the key and fill lights of
-# its characters) and takes max(0, dot(ldir, NaN)) as the spot term: 0 on the Switch and on the M4 Pro, so the attenuation is 1; on an A20 Pro (iPhone) the half of Mario
-# that the fill light (from the camera's left) faces came out white (GitHub issue 72)
-PRECISE = re.compile(r'\bfast::(min|max|clamp)\(')
+# GLSL's FMin / FMax / FClamp and Normalize, which spirv-cross writes as fast::min / max / clamp / normalize, diverge from the Switch's GPU on NaN and near-zero vectors:
+#   · fast::min / max / clamp leave a NaN operand's result to the GPU, whereas Maxwell/Ampere FMNMX returns the other operand, as Metal's precise:: functions (IEEE fmin / fmax) do.
+#     Super Mario Galaxy 2's GX lighting normalizes light directions left at (0, 0, 0) and takes max(0, dot(ldir, NaN)): 0 on the Switch and M4 Pro, white on A20 Pro (GitHub issue 72).
+#   · fast::normalize computes v * fast::rsqrt(dot(v, v)): when dot(v, v) underflows to 0 on non-zero subnormal/near-FLT_MIN components (e.g. uninitialized GX lightDir holding guest
+#     pointers 0x00000070…), Apple Silicon keeps fp32 denormals (no FTZ) and produces (±inf, ±inf, ±inf), turning dot(ldir, n) into +inf and dot((1, +inf, +inf), (1, 0, 0)) into NaN
+#     (killing attenuation on SMG2 Switch 2's rim light in the x<0, y<0 quadrant). Metal's precise::normalize scales tiny/huge vectors before dot and never produces ±inf (float2/3/4 only;
+#     spirv-cross emits sign for scalar and normalize for half).
+PRECISE = re.compile(r'\bfast::(min|max|clamp|normalize)\(')
 
 def red(msg: str) -> NoReturn: sys.exit('[RED] ' + msg)
 
@@ -933,9 +936,9 @@ def main():
                '# spirv-cross ' + ' '.join((lambda r: r.stdout + r.stderr)(subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True)).split())]
         tsv += [f'{key}\t{stage}\t{" ".join(res)}\t{src}' + (f'\t{entry}\t{metal_key}' if entry else '')
                 for (key, _, entry), (stage, res, _, src, metal_key) in sorted(seen.items())]
-        dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG])]   # the Mac host's minimum macOS, as the NVN chain's libraries (dmsh_chain.py MAC_MIN)
-        # The iPhone library is compiled with -fmetal-math-mode=relaxed, as the NVN chain's (dm/ios/tools/ios_metal.py): the default fast mode lets the GPU compiler assume there is
-        # no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above
+        # Compile both macOS and iOS libraries with -fmetal-math-mode=relaxed (matching dmsh_chain.py mac_metal(), dm/ios/tools/ios_metal.py, and hle_vk.m runtime MTLMathModeRelaxed):
+        # the default fast mode lets the GPU compiler assume no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above.
+        dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG, '-fmetal-math-mode=relaxed'])]
         if ios: dirs.append((os.path.join(ios, 'vk'), 'iphoneos', list(IOS_FLAGS)))
         for d, sdk, extra in dirs:
             lib = metallib(msls, d, sdk, extra)

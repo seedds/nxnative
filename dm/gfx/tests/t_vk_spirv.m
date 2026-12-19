@@ -115,6 +115,38 @@ static const uint32_t k_fs_color[] = {
     0x000100fdu, 0x00010038u,
 };
 
+// Compute shader: reads vec4 in[0], computes n = normalize(in[0].xyz), s = max(0, dot(vec3(0.1, 0.1, 0.99), n)),
+// a = dot(vec3(1, s, s*s), vec3(1, 0, 0)), writes vec4(n.x, n.y, s, a) to out[1].
+// Exercises precise::normalize on near-FLT_MIN/subnormal inputs (e.g. uninitialized GX lightDir on Apple Silicon).
+static const uint32_t k_cs_norm[] = {
+    0x07230203u, 0x00010300u, 0x00070000u, 0x00000023u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0005000fu, 0x00000005u, 0x00000002u, 0x6e69616du, 0x00000000u, 0x00060010u, 0x00000002u, 0x00000011u,
+    0x00000001u, 0x00000001u, 0x00000001u, 0x00030047u, 0x00000003u, 0x00000002u, 0x00050048u, 0x00000003u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000003u, 0x00000001u, 0x00000023u, 0x00000010u,
+    0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u, 0x00000021u, 0x00000000u,
+    0x00020013u, 0x00000005u, 0x00030021u, 0x00000006u, 0x00000005u, 0x00030016u, 0x00000007u, 0x00000020u,
+    0x00040017u, 0x00000008u, 0x00000007u, 0x00000003u, 0x00040017u, 0x00000009u, 0x00000007u, 0x00000004u,
+    0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000au, 0x0000000bu, 0x00000000u,
+    0x0004002bu, 0x0000000au, 0x0000000cu, 0x00000001u, 0x0004002bu, 0x00000007u, 0x0000000du, 0x00000000u,
+    0x0004002bu, 0x00000007u, 0x0000000eu, 0x3f800000u, 0x0004002bu, 0x00000007u, 0x0000000fu, 0x3dcccccdu,
+    0x0004002bu, 0x00000007u, 0x00000010u, 0x3f7d70a4u, 0x0006002cu, 0x00000008u, 0x00000011u, 0x0000000fu,
+    0x0000000fu, 0x00000010u, 0x0006002cu, 0x00000008u, 0x00000012u, 0x0000000eu, 0x0000000du, 0x0000000du,
+    0x0004001eu, 0x00000003u, 0x00000009u, 0x00000009u, 0x00040020u, 0x00000013u, 0x0000000cu, 0x00000003u,
+    0x00040020u, 0x00000014u, 0x0000000cu, 0x00000009u, 0x0004003bu, 0x00000013u, 0x00000004u, 0x0000000cu,
+    0x00050036u, 0x00000005u, 0x00000002u, 0x00000000u, 0x00000006u, 0x000200f8u, 0x00000015u, 0x00050041u,
+    0x00000014u, 0x00000016u, 0x00000004u, 0x0000000bu, 0x0004003du, 0x00000009u, 0x00000017u, 0x00000016u,
+    0x0008004fu, 0x00000008u, 0x00000018u, 0x00000017u, 0x00000017u, 0x00000000u, 0x00000001u, 0x00000002u,
+    0x0006000cu, 0x00000008u, 0x00000019u, 0x00000001u, 0x00000045u, 0x00000018u, 0x00050094u, 0x00000007u,
+    0x0000001au, 0x00000011u, 0x00000019u, 0x0007000cu, 0x00000007u, 0x0000001bu, 0x00000001u, 0x00000028u,
+    0x0000000du, 0x0000001au, 0x00050085u, 0x00000007u, 0x0000001cu, 0x0000001bu, 0x0000001bu, 0x00060050u,
+    0x00000008u, 0x0000001du, 0x0000000eu, 0x0000001bu, 0x0000001cu, 0x00050094u, 0x00000007u, 0x0000001eu,
+    0x0000001du, 0x00000012u, 0x00050051u, 0x00000007u, 0x0000001fu, 0x00000019u, 0x00000000u, 0x00050051u,
+    0x00000007u, 0x00000020u, 0x00000019u, 0x00000001u, 0x00070050u, 0x00000009u, 0x00000021u, 0x0000001fu,
+    0x00000020u, 0x0000001bu, 0x0000001eu, 0x00050041u, 0x00000014u, 0x00000022u, 0x00000004u, 0x0000000cu,
+    0x0003003eu, 0x00000022u, 0x00000021u, 0x000100fdu, 0x00010038u,
+};
+
 // Dual-source fragment shader: color(0) = (0.2, 0.4, 0.6, 1.0), color(1) = (0.5, 0.5, 0.5, 1.0).
 static const uint32_t k_fs_dual[] = {
     0x07230203u, 0x00010000u, 0x0008000bu, 0x00000012u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
@@ -509,6 +541,52 @@ int main(void) {
     uint32_t bad[4] = {0xdeadbeefu, 1, 2, 3};
     VkShaderModule mbad = make_mod(bad, sizeof bad);
     CHECK(mbad->rt == NULL && mbad->fn == nil, "malformed SPIR-V rejected cleanly");
+
+    // 8. precise::normalize keeps subnormal / near-FLT_MIN / zero vectors finite (no +inf -> NaN attenuation).
+    VkShaderModule csn = make_mod(k_cs_norm, sizeof k_cs_norm);
+    CHECK(csn->rt != NULL && csn->si && csn->si->comp, "precise::normalize compute shader translated at runtime");
+    VkDescriptorSetLayoutBinding bn = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayout dsln = NULL;
+    VkDescriptorSetLayoutCreateInfo dslcin = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &bn};
+    h_vkCreateDescriptorSetLayout(dev, &dslcin, NULL, &dsln);
+    VkPipelineLayout pln = NULL;
+    VkPipelineLayoutCreateInfo plcin = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsln};
+    h_vkCreatePipelineLayout(dev, &plcin, NULL, &pln);
+    VkComputePipelineCreateInfo cpci_n = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = csn, .pName = "main"},
+        .layout = pln};
+    VkPipeline pn_pipe = NULL;
+    CHECK(h_vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci_n, NULL, &pn_pipe) == VK_SUCCESS && pn_pipe && pn_pipe->cpso, "normalize compute pipeline built");
+    VkBuffer nbuf = new_buf(32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    VkDescriptorSet dsn = NULL;
+    VkDescriptorSetAllocateInfo dsain = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = desc_pool,
+        .descriptorSetCount = 1, .pSetLayouts = &dsln};
+    h_vkAllocateDescriptorSets(dev, &dsain, &dsn);
+    VkDescriptorBufferInfo bi_n = {nbuf, 0, 32};
+    VkWriteDescriptorSet wdsn = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsn, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_n};
+    h_vkUpdateDescriptorSets(dev, 1, &wdsn, 0, NULL);
+    const uint32_t cases[3][4] = {
+        {0x00000070u, 0x0209f4ecu, 0x00000070u, 0},   // SMG2 Switch 2 L2 uninitialized lightDir (denormal + near-FLT_MIN)
+        {0x00000000u, 0x00000000u, 0x00000000u, 0},   // exact zero
+        {0x7f800000u, 0x7f800000u, 0x7f800000u, 0},   // +inf
+    };
+    for (int ci = 0; ci < 3; ci++) {
+        uint32_t *in_u = (uint32_t *)bytes(nbuf);
+        memcpy(in_u, cases[ci], 16);
+        memset(in_u + 4, 0, 16);
+        cb = new_cb();
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pn_pipe);
+        h_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pln, 0, 1, &dsn, 0, NULL);
+        h_vkCmdDispatch(cb, 1, 1, 1);
+        run(cb);
+        float *out_f = (float *)bytes(nbuf) + 4;
+        CHECK(isfinite(out_f[2]) && fabsf(out_f[3] - 1.0f) < 1e-4f,
+              "normalize case %d expected finite spot and atten=1.0, got n=(%g,%g) spot=%g atten=%g",
+              ci, out_f[0], out_f[1], out_f[2], out_f[3]);
+    }
+    h_vkDestroyBuffer(dev, nbuf, NULL);
 
     h_vkDestroyBuffer(dev, u_vs, NULL);
     h_vkDestroyBuffer(dev, u_fs, NULL);

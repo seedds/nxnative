@@ -43,7 +43,7 @@ Paces natively at 60 fps on the host display link (`DM_WINDOW=1 DM_AUDIO=1 DM_ME
 
 ## Rendering
 
-- **Known open issue on Mac (Apple M6, tracked by PR #4228; related to [issue #72](https://github.com/seedds/nxnative/issues/72)):** character materials appear washed out on the camera-left side — clearly visible on the rotating File 1 Mario save icon (pale right iris, bright vertical terminator on the nose and cap) and on Mario and the Toads in the first storybook stage. Hagi's GX lighting shaders normalize near-zero / zero light directions while the offline Mac `vk_shaders.py` build runs without relaxed math and without a near-zero `lightDir` guard.
+- **Resolved: character materials washed out to white in the lower-left screen quadrant (`x < 0, y < 0`)** on Apple M6 (pale right iris and bright terminators across the File 1 Mario save icon, and washed-out Mario and Toads in the first storybook stage). Uninitialized `GXLightObj::lightDir` slots hold 64-bit guest pointers (`0x00000070…`, fp32 denormals + near-`FLT_MIN`), which `fast::normalize` turned into `(+inf, +inf, +inf)` on Apple Silicon, dropping `L2` rim-light attenuation from `1` to `0` (`Color0.w: 255 → 140`) whenever `ldir` had three positive components. Fixed generally via `precise::normalize` and `-fmetal-math-mode=relaxed` on macOS offline Vulkan/GL builds ([Subnormal and near-zero normalize inputs produce Inf in Metal](../../../docs/reference/shaders.md#subnormal-and-near-zero-normalize-inputs-produce-inf-in-metal)); re-verified clean on both the rotating Mario icon and Stage 1 gameplay at 60.0 fps (`p50 0.175–0.178 ms`, `p95 0.220–0.242 ms`).
 
 ## Driving it on the Mac
 
@@ -52,8 +52,8 @@ Build the Mac development host and Vulkan shaders with `scripts/build_ipa_from_n
 ## Found on this game
 
 - [Vulkan geometry shaders lowered to Metal mesh shaders](../../../docs/reference/shaders.md#vulkan-geometry-shaders-lowered-to-metal-mesh-shaders) (`vk_geom.py`, `vk_shaders.py`, `hle_vk.m`): translates both GX point and line geometry shaders (`f9c78c4522a97cf9`, `fab1fcd581c6fa1f`) cleanly into Metal mesh pipelines with zero `[RED]` lines.
+- [Subnormal and near-zero normalize inputs produce Inf in Metal](../../../docs/reference/shaders.md#subnormal-and-near-zero-normalize-inputs-produce-inf-in-metal) (`vk_shaders.py`, `vk_spirv.cpp`, `gl_shaders.py`): rewrites `fast::normalize(` to `precise::normalize(` and compiles macOS offline Vulkan/GL libraries with `-fmetal-math-mode=relaxed`, fixing washed-out lower-left character lighting on Apple Silicon.
 
 ## Open
 
-- Washed-out character lighting on Mac (M6) from near-zero GX light directions (reproduced on the File 1 Mario icon and first storybook stage; tracked in PR #4228).
 - Extended gameplay beyond the first storybook stage, docked mode (`DM_OPMODE=1`) verification in this port pass, final Mac `.app` and iOS `.ipa` builds, and iOS device runs remain unverified.

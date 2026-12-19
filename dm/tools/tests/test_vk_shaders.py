@@ -898,6 +898,63 @@ OpFunctionEnd
         mesh_words, _ = vk_geom.lower_geometry_to_mesh(words)
         self.assertIsNone(mesh_words)
 
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        asm = '''OpCapability Shader
+%ext = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in_v %out_c
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in_v Location 0
+OpDecorate %out_c Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v3f = OpTypeVector %f32 3
+%v4f = OpTypeVector %f32 4
+%f0 = OpConstant %f32 0
+%f1 = OpConstant %f32 1
+%p_in = OpTypePointer Input %v3f
+%p_out = OpTypePointer Output %v4f
+%in_v = OpVariable %p_in Input
+%out_c = OpVariable %p_out Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%v = OpLoad %v3f %in_v
+%n = OpExtInst %v3f %ext Normalize %v
+%m = OpExtInst %f32 %ext FMax %f0 %f1
+%nx = OpCompositeExtract %f32 %n 0
+%ny = OpCompositeExtract %f32 %n 1
+%nz = OpCompositeExtract %f32 %n 2
+%c = OpCompositeConstruct %v4f %nx %ny %nz %m
+OpStore %out_c %c
+OpReturn
+OpFunctionEnd
+'''
+        spv = self.assemble(asm)
+        data = spv.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, _, _, msls, _ = vs.one((key, '/n.spv', data), str(self.tmp))
+        src = Path(msls[0]).read_text()
+        self.assertIn('precise::normalize(', src)
+        self.assertNotIn('fast::normalize(', src)
+        self.assertIn('precise::max(', src)
+
+        seen_extra = []
+        def fake_metallib(msl_files, out_dir, sdk, extra):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            seen_extra.append((sdk, list(extra)))
+            lib = Path(out_dir) / 'vk_shaders.metallib'
+            lib.write_bytes(b'MTLB')
+            return str(lib)
+        out_dir = self.tmp / 'out'
+        with patch.object(sys, 'argv', ['vk_shaders.py', str(spv.parent), str(out_dir)]), \
+             patch.object(vs, 'metallib', side_effect=fake_metallib):
+            vs.main()
+        self.assertEqual(len(seen_extra), 1)
+        self.assertEqual(seen_extra[0][0], 'macosx')
+        self.assertIn('-fmetal-math-mode=relaxed', seen_extra[0][1])
+
+
 
 if __name__ == '__main__':
     unittest.main()

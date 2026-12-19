@@ -867,6 +867,36 @@ class JobScheduling(unittest.TestCase):
             self.assertEqual(len(calls), len(set(calls)))
             self.assertEqual(recorded, {f'{key}_vert': 'ok'})
 
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        import io
+        frag = (b'#version 320 es\nprecision highp float;\nin vec3 v;\nout vec4 c;\n'
+                b'void main() { c = vec4(normalize(v), max(0.0, v.x)); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 's'; src.mkdir()
+            (src / 'n.frag').write_bytes(frag)
+            res = gl_shaders.translate(frag, 'frag', '0000000000000001', str(root))
+            self.assertIsInstance(res, tuple, res)
+            msl = Path(res[0]).read_text()
+            self.assertIn('precise::normalize(', msl)
+            self.assertNotIn('fast::normalize(', msl)
+            self.assertIn('precise::max(', msl)
+            seen = []
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                seen.append((sdk, list(extra)))
+                lib = Path(out_dir) / 'gl_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['gl_shaders.py', str(src), str(out)]), \
+                 mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+                 mock.patch.object(sys, 'stdout', io.StringIO()):
+                gl_shaders.main()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], 'macosx')
+            self.assertIn('-fmetal-math-mode=relaxed', seen[0][1])
+
 
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""

@@ -1,4 +1,4 @@
-# Pokémon Scarlet – Nintendo Switch 2 Edition (`0400A3D008C5C000`)
+# Pokémon Scarlet (Switch 2, `0400A3D008C5C000`)
 
 Version 4.0.0 (`v0` in the NUP, `v786432`), SDK 19.3.9 (Ounce). Game Freak's Trinity engine uses NVN2, Havok and Wwise. The Switch 2 build has its own program ID, SDK (`dac74593…`, shared with [ELDEN RING Tarnished Edition](../0400F5802371E000/README.md)) and Trinity archive. The original Switch release uses [profile `0100A3D008C5C000`](../0100A3D008C5C000/README.md).
 

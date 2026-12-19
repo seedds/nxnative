@@ -52,7 +52,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md)
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md)
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
-- [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md)
+- [Pokémon Scarlet](dm/games/0400A3D008C5C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Resident Evil 4](dm/games/0400569027BF4000/README.md)

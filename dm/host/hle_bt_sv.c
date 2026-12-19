@@ -1,6 +1,6 @@
 // Direct Horizon Bluetooth LE services (bt / btm:u / IBtmUserCore) for statically linked clients.
 // Switch 1 SDKs export nn::bluetooth::* from sdk and are intercepted in hle_offline.c, but Switch 2
-// Ounce SDKs (Pokémon Scarlet – Nintendo Switch 2 Edition 4.0.0, SDK 19.3.9) link nn::bluetooth and
+// Ounce SDKs (Pokémon Scarlet 4.0.0 on Switch 2, SDK 19.3.9) link nn::bluetooth and
 // nn::btm statically into main: InitializeBle calls InitializeBluetoothUserInterface (connects to
 // "bt") and InitializeBtmUserInterface (connects to "btm:u", cmd 0 GetCore -> moved IBtmUserCore
 // session), then acquires the five BLE SystemEvents (IBtmUserCore cmds 0, 17, 21, 26, 33, each

@@ -1,8 +1,6 @@
-# Super Mario Galaxy 2 (Switch 2) (`0400FD8022DAA000`)
+# Super Mario Galaxy 2 (Switch 2, `0400FD8022DAA000`)
 
-Nintendo distributes this Switch 2 build as a [free update](https://www.nintendo.com/us/gaming-systems/switch-2/transfer-guide/games-with-free-updates/), not a separate Nintendo Switch 2 Edition.
-
-The [profile](game.tsv) registers display version `1.4.0` (`v393216`, `2.58 GB` NUP, update-only container holding the full game). Like the Switch 1 release ([0100FD8022DAA000](../0100FD8022DAA000/README.md)), it runs on NERD's Hagi Wii layer (statically recompiled PowerPC code in `main` over **Vulkan** with SPIR-V generated at run time), rebuilt on Nintendo SDK `20.5.16` (Ounce). Only `main` and `sdk` are loaded; `subsdk0`–`subsdk2` (GLSLC, `NintendoSDK_OpenGL`, `NintendoSDK_Vulkan`) are replaced by the host's Vulkan layer.
+The [profile](game.tsv) registers the [free Switch 2 update](https://www.nintendo.com/us/gaming-systems/switch-2/transfer-guide/games-with-free-updates/), display version `1.4.0` (`v393216`, `2.58 GB` NUP, update-only container holding the full game). Like the Switch 1 release ([0100FD8022DAA000](../0100FD8022DAA000/README.md)), it runs on NERD's Hagi Wii layer (statically recompiled PowerPC code in `main` over **Vulkan** with SPIR-V generated at run time), rebuilt on Nintendo SDK `20.5.16` (Ounce). Only `main` and `sdk` are loaded; `subsdk0`–`subsdk2` (GLSLC, `NintendoSDK_OpenGL`, `NintendoSDK_Vulkan`) are replaced by the host's Vulkan layer.
 
 ## What it needs
 

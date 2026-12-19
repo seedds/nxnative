@@ -870,7 +870,11 @@ VK(vkGetPhysicalDeviceImageFormatProperties2, VkResult, VkPhysicalDevice pd, con
 VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n, VkSparseImageMemoryRequirements *r) { (void)d; (void)i; (void)r; *n = 0; }
 
 // ---------- Surface ----------
-static VkExtent2D surf_ext(void) { return dm_opmode() ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720}; }
+static VkExtent2D surf_ext(void) {
+    // Switch 2 handheld VI reports 1080p; offering a 720p Vulkan surface there
+    // clips content the guest draws using the 1080p layer coordinates.
+    return (dm_opmode() || dm_sdk_ounce()) ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720};
+}
 VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
     (void)i; (void)a; VkSurfaceKHR s = zalloc(sizeof *s); s->win = ci->window; *out = s;
     VLOG("CreateViSurfaceNN window %p", ci->window); return VK_SUCCESS;

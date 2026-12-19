@@ -2850,6 +2850,13 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** the texture is made over the bound `MTLBuffer` with Metal's linear row alignment, which `vkGetImageSubresourceLayout` reports.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
 
+### Switch 2 handheld Vulkan surface stays at 720p
+
+- **Symptom:** the right and bottom of the new-save dialog are clipped in handheld mode.
+- **Cause:** the Vulkan surface advertises 1280x720 even though VI reports and crops to 1920x1080 for the Switch 2 handheld. The game draws the dialog in a 1080p coordinate space on a smaller swapchain image.
+- **Fix:** report a 1920x1080 Vulkan surface for a Switch 2 SDK in handheld mode. Leave the Switch 1 handheld and existing docked extents unchanged.
+- **Found on:** Super Mario Galaxy 2, Switch 2 program `0400FD8022DAA000`, 1.4.0. The full dialog, including Back and OK, was visible after the change on an M6 Mac.
+
 ### Timestamp and occlusion queries
 
 - Timestamps are their submit's completion time; occlusion queries count into a per-submit visibility buffer, copied to the pool when the submit completes.

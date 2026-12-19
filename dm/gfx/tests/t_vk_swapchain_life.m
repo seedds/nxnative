@@ -12,11 +12,30 @@ module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }
-int dm_opmode(void) { return 1; }
+static int g_test_ounce;
+int dm_sdk_ounce(void) { return g_test_ounce; }
+static int g_test_opmode = 1;
+int dm_opmode(void) { return g_test_opmode; }
 static _Atomic int g_vk_frame_ticks;
 void dm_guest_frame_tick(void) { atomic_fetch_add(&g_vk_frame_ticks, 1); }
 static int checks, fails;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+static void test_surface_extent(void) {
+    for (int ounce = 0; ounce <= 1; ounce++) {
+        for (int docked = 0; docked <= 1; docked++) {
+            g_test_ounce = ounce; g_test_opmode = docked;
+            VkSurfaceCapabilitiesKHR caps;
+            VkResult result = h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps);
+            uint32_t w = (ounce || docked) ? 1920 : 1280, h = (ounce || docked) ? 1080 : 720;
+            CHECK(result == VK_SUCCESS && caps.currentExtent.width == w && caps.currentExtent.height == h,
+                  "Switch %d %s surface is %ux%u, got %ux%u", ounce + 1, docked ? "docked" : "handheld",
+                  w, h, caps.currentExtent.width, caps.currentExtent.height);
+        }
+    }
+    g_test_ounce = 0;
+    g_test_opmode = 1;
+}
 
 enum { CYCLES = 140, FRAMES = 3, IMAGES = 3 };   // more cycles than the present path's window-texture list holds (128)
 
@@ -271,6 +290,7 @@ int main(void) {
         g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(64, 32);
     }
     test_present_modes_and_mailbox();
+    test_surface_extent();
     test_ownership_and_timeouts();
     test_map_memory_lifetime();
     int ticks_before = atomic_load(&g_vk_frame_ticks);

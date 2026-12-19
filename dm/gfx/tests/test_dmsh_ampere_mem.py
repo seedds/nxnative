@@ -191,6 +191,51 @@ class GuardedWrites(Translated):
         self.assertNotIn('cb65560', msl)
         self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
 
+    def test_outer_guard_default_not_matched_past_inner_override(self):
+        # Resident Evil Requiem #4213: an outer guarded block (past BRA.!P6) initializes R49 to handle A (c[2][0x1b0]),
+        # then an inner @P0 branch overrides R49 with handle B (c[2][0x1b8]) before a downstream read still inside the outer
+        # block. Ssa.InsertPhi records the outer defining block (def.Block) in the inner phi; Utils.BlockConditionsMatch must
+        # not match a dominating outer block against itself and discard the inner override.
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_7 = (0x000fea0003800000, 0x000000700000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        mov_r49_b_p0 = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x0a02)
+        or_r49_samp_p0 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x0812)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            isetp_p6, bra_not_p6_7, mov_r49_a, or_r49_samp, isetp_p0, mov_r49_b_p0, or_r49_samp_p0, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+
+    def test_matched_arm_not_selected_past_nested_override(self):
+        # Under BRA.!P6 (a non-dominating arm), R49 is set to handle A (c[2][0x1b0]) and then a nested BRA.!P0 arm inside
+        # that branch overrides R49 to handle B (c[2][0x1b8]) before merging at the same phi. A later BRA.!P6 read must not
+        # collapse the phi to handle A alone because the P6 arm can reach the competing P0 override before the merge.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_5 = (0x000fea0003800000, 0x000000500000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        bra_not_p0_2 = (0x000fea0003800000, 0x0000002000008947)
+        mov_r49_b = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x7a02)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            mov_r49_c24, isetp_p6, isetp_p0, bra_not_p6_5, mov_r49_a, or_r49_samp, bra_not_p0_2, mov_r49_b, or_r49_samp,
+            bra_not_p6_2, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+        self.assertNotIn('cb65560', msl)
+
 
 class GatherOffsets(Translated):
     def test_runtime_per_texel_offsets_move_the_coordinates(self):

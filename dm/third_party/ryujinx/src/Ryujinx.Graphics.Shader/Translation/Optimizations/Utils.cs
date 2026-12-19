@@ -193,31 +193,107 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return false;
         }
 
-        private static bool BlockConditionsMatch(BasicBlock currentBlock, BasicBlock queryBlock)
+        private static bool Dominates(BasicBlock candidate, BasicBlock block)
+        {
+            return candidate != null && (candidate == block || StrictlyDominates(candidate, block));
+        }
+
+        private static bool HasCompetingReachableSource(PhiNode phiNode, BasicBlock phiMergeBlock, BasicBlock queryBranchBlock, BasicBlock queryBlock, Operand querySource)
+        {
+            HashSet<BasicBlock> competing = null;
+
+            for (int j = 0; j < phiNode.SourcesCount; j++)
+            {
+                BasicBlock otherBlock = phiNode.GetBlock(j);
+                if (otherBlock == queryBlock || IsSameOperand(phiNode.GetSource(j), querySource))
+                {
+                    continue;
+                }
+
+                // A competing source dominated by phiMergeBlock is a loop back-edge into this phi,
+                // so a later iteration can overwrite querySource even when queryBranchBlock's guard still holds.
+                if (Dominates(phiMergeBlock, otherBlock))
+                {
+                    return true;
+                }
+
+                competing ??= new();
+                competing.Add(otherBlock);
+            }
+
+            if (competing == null)
+            {
+                return false;
+            }
+
+            // Walk forward from queryBlock without crossing phiMergeBlock or re-entering queryBranchBlock:
+            // if any competing phi source block is reachable first (e.g. a nested override inside queryBlock),
+            // taking queryBlock does not guarantee phiNode receives querySource.
+            HashSet<BasicBlock> seen = new() { queryBlock, phiMergeBlock, queryBranchBlock };
+            Stack<BasicBlock> stack = new();
+            stack.Push(queryBlock);
+
+            while (stack.Count > 0)
+            {
+                BasicBlock cur = stack.Pop();
+                for (int edge = 0; edge < 2; edge++)
+                {
+                    BasicBlock succ = edge == 0 ? cur.Next : cur.Branch;
+                    if (succ == null || succ == phiMergeBlock || succ == queryBranchBlock)
+                    {
+                        continue;
+                    }
+
+                    if (competing.Contains(succ))
+                    {
+                        return true;
+                    }
+
+                    if (seen.Add(succ))
+                    {
+                        stack.Push(succ);
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool BlockConditionsMatch(BasicBlock currentBlock, PhiNode phiNode, BasicBlock queryBlock, Operand querySource)
         {
             // Check if queryBlock's direct guard is implied by a guard dominating currentBlock.
-            // Requiring queryBranchBlock to strictly dominate currentBlock ensures every path reaching
-            // currentBlock already evaluated queryBranchBlock (excluding loop back-edges and sibling branches).
+            // Because Ssa.InsertPhi stores each operand's defining block (def.Block), queryBlock can be an
+            // enclosing block that dominates phiMergeBlock and currentBlock (e.g. a default value later
+            // overridden by an inner branch): require queryBranchBlock to strictly dominate phiMergeBlock
+            // and currentBlock, queryBlock to dominate neither, and no competing phi source to be reachable
+            // from queryBlock before phiMergeBlock (or via a loop back-edge into phiMergeBlock).
             if (!TryGetBlockCondition(queryBlock, out BasicBlock queryBranchBlock, out Operand queryCondition, out bool queryExpected))
             {
                 return false;
             }
 
-            if (!StrictlyDominates(queryBranchBlock, currentBlock))
+            BasicBlock phiMergeBlock = phiNode.Block;
+            if (phiMergeBlock == null ||
+                !StrictlyDominates(queryBranchBlock, phiMergeBlock) ||
+                !StrictlyDominates(queryBranchBlock, currentBlock) ||
+                Dominates(queryBlock, phiMergeBlock) ||
+                Dominates(queryBlock, currentBlock))
             {
                 return false;
             }
 
+            bool matched = false;
             for (BasicBlock dom = currentBlock; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
             {
                 if (TryGetBlockCondition(dom, out _, out Operand currentCondition, out bool currentExpected) &&
                     ConditionsMatch(currentCondition, currentExpected, queryCondition, queryExpected))
                 {
-                    return true;
+                    matched = true;
+                    break;
                 }
             }
 
-            return false;
+            return matched && !HasCompetingReachableSource(phiNode, phiMergeBlock, queryBranchBlock, queryBlock, querySource);
         }
 
         public static Operand FindLastOperation(Operand source, BasicBlock block, bool recurse = true)
@@ -247,7 +323,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         BasicBlock phiBlock = phiNode.GetBlock(i);
                         Operand phiSource = phiNode.GetSource(i);
 
-                        if (BlockConditionsMatch(block, phiBlock))
+                        if (BlockConditionsMatch(block, phiNode, phiBlock, phiSource))
                         {
                             // nxnative: continue through chained phis guarded by the same condition (e.g. a predicated handle build followed by a predicated copy).
                             if (phiSource.AsgOp is PhiNode)

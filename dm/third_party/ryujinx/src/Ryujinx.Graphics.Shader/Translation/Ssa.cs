@@ -341,7 +341,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             // then use the definition from that Phi.
             Operand local = Local();
 
-            PhiNode phi = new(local);
+            PhiNode phi = new(block, local);
 
             AddPhi(block, phi);
 

@@ -786,11 +786,17 @@ int main(void) {
     assert(h_au_OpenDef0(outr, prm6) == RES_OK);
     aout *rt = ao(outr);
     assert(rt->dev_ch == 6 && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 4);
+    // Open queues a route check. Keep each mock route change and its notification together so a pending check
+    // cannot replace the unit and remove its listeners between them. The notification queues work, so wait outside the lock.
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 2; unit.layout_tag = 0;
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 2) && unit.format_ch == 2 && unit.layout_tag == 0 && unit.disposals == 5);
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 6; unit.device = 7;   // disposal cleared the unit's device; the new unit is on the default output again
     changed(kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 6) && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 6);
     // A notification that leaves the route's count alone keeps the unit (the queued check, then the same check run here)
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);

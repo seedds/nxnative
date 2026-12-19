@@ -275,6 +275,13 @@
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
 
+### Pipeline compilation estimates hours until the merge
+
+- **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s.
+- **Cause:** the estimate applied the rate of the first 35 serial render batches (up to 1,000 bases each) to 258 short compute batches (up to 16 pipelines each) that can run in parallel.
+- **Fix:** `PsoLines` uses the base count and the first batch size to report render and compute separately. The estimate starts over at the first compute batch. The reader counts every ready message, even when two workers write to the same line.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5. Checked in `dm/tools/tests/test_nsp_progress.py`.
+
 ### The shader step stands at 99% after the last shader
 
 - **Symptom:** a shader build's progress line stops just short of its total (`42,811 of 42,848` for Ocarina of Time, every shader from the cache) and stays frozen through the late mesh, library-image and table steps before the stage ends, which looks like a hang.

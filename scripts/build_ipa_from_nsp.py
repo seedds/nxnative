@@ -4039,36 +4039,53 @@ def build_gl_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
 
 
 class PsoLines:
-    """Progress of pso_offline.py (both mac_pso and IpaWatch): batch counts ("<arch>: batch i/n: ready (...)", counting ready lines because compute batches finish in any order),
-    "<arch>: merging n batches" (metal-pack), and "prewarm: ..." batch counts and steps. Returns True when the line was handled"""
-    BATCH = re.compile(r'^pso_offline: (\w+): batch \d+/(\d+): (ready)?')
+    """Progress of pso_offline.py for mac_pso and IpaWatch. Split the metal-tt plan into render and compute steps,
+    counting ready messages because compute batches finish in any order. Also report merging (metal-pack) and prewarm.
+    Return True when the line was handled."""
+    PLAN = re.compile(r'^pso_offline: (\w+): metal-tt, (\d+) bases, \d+ compute pipelines')
+    BATCH = re.compile(r'pso_offline: (\w+): batch (\d+)/(\d+): (ready|(\d+) bases)?')
     MERGE = re.compile(r'^pso_offline: (\w+): merging (\d+) batches')
     PREWARM_BATCH = re.compile(r'^pso_offline: prewarm: (\w+): batch \d+/(\d+): (ready)?')
 
-    def __init__(self): self.ready, self.started = collections.Counter(), set()
+    def __init__(self):
+        self.ready = collections.Counter()
+        self.bases, self.render_batches = {}, {}
+
+    def batch(self, step, total, ready, unit='batches'):
+        if not ready and step in self.ready: return
+        self.ready[step] += bool(ready)
+        PROG.set(step=step, done=self.ready[step], total=total, unit=unit)
 
     def __call__(self, line):
-        if m := self.BATCH.match(line):
-            arch, total = m.group(1), int(m.group(2))
-            if m.group(3):
-                self.ready[arch] += 1; self.started.add(arch)
-                PROG.set(step=f'{arch}: compiling', done=self.ready[arch], total=total, unit='batches')
-            elif arch not in self.started:
-                self.started.add(arch)
-                PROG.set(step=f'{arch}: compiling', done=self.ready[arch], total=total, unit='batches')
+        if m := self.PLAN.match(line):
+            self.bases[m[1]] = int(m[2])
+            if not self.bases[m[1]]: self.render_batches[m[1]] = 0
+            return True
+        if batches := self.BATCH.findall(line):
+            # Concurrent compute workers can write two messages before either newline.
+            for arch, number, count, status, bases in batches:
+                index, total = int(number), int(count)
+                # groups_of fills the serial render batches first. The first gives their size,
+                # even with --batch-size. The smaller parallel compute batches need their own rate.
+                if index == 1 and bases and arch in self.bases:
+                    size = int(bases)
+                    self.render_batches[arch] = (self.bases[arch] + size - 1) // size
+                split = self.render_batches.get(arch)
+                if split is None:
+                    self.batch(f'{arch}: compiling', total, status == 'ready')
+                    continue
+                kind, total = ('render', split) if index <= split else ('compute', total - split)
+                if PROG.mode == 'bar':   # leave room for the ETA in an 80-column terminal
+                    self.batch(f'{arch.removeprefix("applegpu_")}: {kind}', total, status == 'ready', unit='')
+                else:
+                    self.batch(f'{arch}: compiling {kind} pipelines', total, status == 'ready')
             return True
         if m := self.MERGE.match(line):
             PROG.set(step=f'{m.group(1)}: merging {int(m.group(2)):,} batches (metal-pack)')
             return True
         if m := self.PREWARM_BATCH.match(line):
             arch, total = m.group(1), int(m.group(2))
-            key = f'prewarm:{arch}'
-            if m.group(3):
-                self.ready[key] += 1; self.started.add(key)
-                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
-            elif key not in self.started:
-                self.started.add(key)
-                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
+            self.batch(f'prewarm ({arch})', total, m[3])
             return True
         if line.startswith('pso_offline: prewarm:'):
             PROG.set(step=line.removeprefix('pso_offline: ').strip())

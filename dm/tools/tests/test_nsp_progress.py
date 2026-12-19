@@ -75,6 +75,41 @@ class Json(unittest.TestCase):
         steps = [e['step'] for e in es if e['ev'] == 'step']
         self.assertEqual(steps, ['applegpu_g16g: compiling', 'applegpu_g16g: merging 3 batches (metal-pack)', 'prewarm: 2 R and M rows'])
 
+    def test_pipeline_eta_restarts_for_compute(self):
+        # A partial last render batch, then the much smaller batches that run concurrently.
+        self.prog.stage('Pipeline archive')
+        lines = nsp.PsoLines()
+        with mock.patch.object(nsp.time, 'time', side_effect=lambda: self.now):
+            for seconds, line in [(0, 'metal-tt, 34435 bases, 4125 compute pipelines (minutes) ...'),
+                                  (0, 'batch 1/293: 1000 bases, compiling or checking cache'),
+                                  (30, 'batch 1/293: ready (compiled)'),
+                                  (1, 'batch 36/293: 16 compute pipelines, compiling or checking cache'),
+                                  (4, 'batch 37/293: ready (compiled)pso_offline: g17g: batch 36/293: ready (reused)'),
+                                  (2, 'batch 39/293: 16 compute pipelines, compiling or checking cachepso_offline: g17g: batch 38/293: ready (compiled)'),
+                                  (2, 'metal-tt failed on 16 pipelines, isolating ...pso_offline: g17g: batch 39/293: ready (compiled)')]:
+                self.now += seconds
+                self.assertTrue(lines('pso_offline: g17g: ' + line))
+        self.prog.end()
+        progress = [(e['step'], e['done'], e['total'], e['eta']) for e in self.events('progress') if e['done'] is not None]
+        self.assertEqual(progress[0], ('g17g: compiling render pipelines', 0, 35, None))
+        self.assertEqual(progress[1], ('g17g: compiling render pipelines', 1, 35, 34 * 30))
+        self.assertEqual(progress[2], ('g17g: compiling compute pipelines', 0, 258, None))
+        self.assertEqual(progress[-1], ('g17g: compiling compute pipelines', 4, 258, 254 * 2))
+
+    def test_pipeline_batch_sizes_and_architectures(self):
+        self.prog.stage('app build')
+        lines = nsp.PsoLines()
+        cases = [('g14s', 42, 32, 10, 7, 'render', 5),
+                 ('g16g', 0, 32, 16, 2, 'compute', 2),
+                 ('g18p', 64, 0, 32, 2, 'render', 2)]
+        for arch, bases, computes, size, n, kind, batches in cases:
+            lines(f'pso_offline: {arch}: metal-tt, {bases} bases, {computes} compute pipelines (minutes) ...')
+            lines(f'pso_offline: {arch}: batch 1/{n}: {size} {"bases" if bases else "compute pipelines"}, compiling or checking cache')
+            self.now += 1
+            lines(f'pso_offline: {arch}: batch 1/{n}: ready (reused)')
+            e = self.events('progress')[-1]
+            self.assertEqual((e['step'], e['done'], e['total']), (f'{arch}: compiling {kind} pipelines', 1, batches))
+
     def test_prewarm_batches_are_a_bar(self):
         self.prog.stage('Pipeline archive', step='applegpu_g16g (metal-tt)')
         lines = nsp.PsoLines()
@@ -94,16 +129,19 @@ class Json(unittest.TestCase):
             self.prog.stage('app build', step='starting')
             w = nsp.IpaWatch(Path(__file__).resolve().parents[3], t, t / 'G.ipa')
             for line in ('[12:00:00] pipeline archive for g18p (metal-tt; minutes when its inputs changed)',
-                         '[12:00:01] pso_offline: applegpu_g18p: batch 1/2: 1000 bases, compiling or checking cache',
+                         '[12:00:00] pso_offline: applegpu_g18p: metal-tt, 42 bases, 16 compute pipelines (minutes) ...',
+                         '[12:00:01] pso_offline: applegpu_g18p: batch 1/2: 42 bases, compiling or checking cache',
                          '[12:00:02] pso_offline: applegpu_g18p: batch 1/2: ready (compiled)',
-                         '[12:00:03] pso_offline: applegpu_g18p: merging 2 batches',
-                         '[12:00:04] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
+                         '[12:00:03] pso_offline: applegpu_g18p: batch 2/2: 16 compute pipelines, compiling or checking cache',
+                         '[12:00:04] pso_offline: applegpu_g18p: batch 2/2: ready (reused)',
+                         '[12:00:05] pso_offline: applegpu_g18p: merging 2 batches',
+                         '[12:00:06] pso_offline: prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'):
                 w.line(line); self.now += 1
         steps = [e['step'] for e in self.events('step')]
-        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'applegpu_g18p: compiling', 'applegpu_g18p: merging 2 batches (metal-pack)',
-                                 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
-        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'] == 'applegpu_g18p: compiling']
-        self.assertEqual(counts, [(0, 2, 'batches'), (1, 2, 'batches')])
+        self.assertEqual(steps, ['pipeline archive (metal-tt)', 'applegpu_g18p: compiling render pipelines', 'applegpu_g18p: compiling compute pipelines',
+                                 'applegpu_g18p: merging 2 batches (metal-pack)', 'prewarm: applegpu_g18p: prewarm-00.mtl4-json, metal-tt ...'])
+        counts = [(e['done'], e['total'], e['unit']) for e in self.events('progress') if e['step'].startswith('applegpu_g18p: compiling')]
+        self.assertEqual(counts, [(0, 1, 'batches'), (1, 1, 'batches')] * 2)
 
     def test_build_shaders_tail_and_regression_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,6 +344,19 @@ class Cli(unittest.TestCase):
         self.assertIn('[RED] not a folder:', es[-1]['msg'])
 
 class HumanModes(unittest.TestCase):
+    def test_pipeline_bar_keeps_the_eta_in_view(self):
+        prog = nsp.Progress('bar')
+        with mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp.threading, 'Thread'), mock.patch.object(nsp.time, 'time', return_value=0) as clock:
+            prog.plan(6); prog.stage('Pipeline archive')
+            lines = nsp.PsoLines()
+            lines('pso_offline: applegpu_g17g: metal-tt, 0 bases, 4125 compute pipelines (minutes) ...')
+            lines('pso_offline: applegpu_g17g: batch 1/258: 16 compute pipelines, compiling or checking cache')
+            clock.return_value = 30
+            lines('pso_offline: applegpu_g17g: batch 1/258: ready (compiled)')
+            line = prog._line(prog.cur, 80)
+            self.assertIn('1/258', line)
+            self.assertIn('ETA 2:08:30', line)
+
     def test_lines(self):
         for mode in ('bar', 'lines', 'off'):
             with self.subTest(mode=mode), contextlib.redirect_stdout(io.StringIO()) as out:

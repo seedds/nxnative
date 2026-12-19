@@ -150,6 +150,10 @@ jobs:
           fi
           while IFS= read -r old_tag; do
             [[ -z "$old_tag" ]] && continue
-            echo "Pruning old release and tag: ${old_tag}"
-            gh release delete "$old_tag" --yes --cleanup-tag
+            # A failed publish can leave a release without a tag. matching-refs also returns longer names.
+            refs="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/$old_tag" --jq '.[].ref')"
+            cleanup=false
+            if grep -Fxq "refs/tags/$old_tag" <<< "$refs"; then cleanup=true; fi
+            echo "Pruning old release: ${old_tag} (delete tag: $cleanup)"
+            gh release delete "$old_tag" --yes --cleanup-tag="$cleanup"
           done <<< "$OLD_TAGS"

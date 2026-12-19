@@ -91,7 +91,7 @@ typedef struct {
                                          // This used to be the low byte of end: rewritten to 01 it cut the segment end by up to 254 bytes, and SMBW's material setup handles (512-byte blocks at minimum) kept overflowing into host segments at the iPhone's addresses
     uint8_t *end;                        // End of the current command memory segment
     uint8_t *begin;                      // First record of this recording; recording 2 = not written yet
-    PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb; void *cb_data;
+    PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb; void *cb_data; int in_cb;   // inside the game's memory callback (cmd_alloc): a record it makes must not call the callback again
     NVNdevice *dev;
     uint64_t used;                       // Record bytes written since the game last added command memory, across recordings and host segments (returned by GetCommandMemoryUsed)
     int64_t copy_row, copy_image;        // SetCopyRowStride / SetCopyImageStride: state of the command buffer, written into each buffer <-> texture copy (p_copy_strides), not recorded

@@ -1,0 +1,35 @@
+# Game profile of Cars 3: Driven to Win 1.0.0 (SDK 0, nnSdk-0_12_17, NVN).
+# Format: see dm/games/README.md; bring-up and measurements in README.md beside this file.
+							
+# ---- Identity ----							
+title_id	01008D1001512000						
+program_id	01008D1001512000						
+							
+# ---- App ----							
+name	Cars 3: Driven to Win						
+ipa	Cars3DrivenToWin.ipa						
+app_category	public.app-category.games						
+							
+# ---- Versions ----							
+build	v0	1.0.0	main=26470d307ad8d14592c6bb6e7d69657b	subsdk0=ae40a23348fc9fc0126c3786a8d5f70e	subsdk1=669e4a7ee7f99b52048d897a4e36c7a4	subsdk2=4d9845cde87c951f244f59b19485bc3e	sdk=3b353895d8e688841c45c34b45169228
+package	v0						
+shader_versions	v0						
+							
+# ---- Files ----							
+# every module main imports from							
+modules	main subsdk0 subsdk1 subsdk2 sdk						
+romfs_marker	assets/sound/esl/zdialog_all.pck						
+zip_store	.bik:.bnk:.pck:.tszip:.wem:.metallib						
+							
+# ---- Memory ----							
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region							
+mem_reserve	0x100000000						
+mem_alias	0x10000000						
+mem_stack	0x10000000						
+app_pool	0xCD500000						
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0						
+							
+# ---- Shader split ----							
+shader_groups	/assets/=assets /bundles/=bundles /update/=update						
+shader_note	Cars 3: Driven to Win shaders						

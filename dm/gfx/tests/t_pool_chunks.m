@@ -122,6 +122,7 @@ int main(void) { @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
         int li = pool_peek((uint64_t)(uintptr_t)lone);
+        pool_materialize(&g_pools[li]);
         g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
         s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
         pthread_mutex_unlock(&g_mu);

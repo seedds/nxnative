@@ -264,6 +264,7 @@ int main(void) { @autoreleasepool {
         uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
         g_tu_now = 2400;
         g_treg[501].used = 2000; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = 2000; }
+        dispatch_sync(g_feedback_q, ^{}); defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         uint64_t ev0 = g_evict_n;
         mtl_sub_begin(); finish();

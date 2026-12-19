@@ -1,0 +1,46 @@
+# Super Mario Galaxy 2 – Nintendo Switch 2 Edition (1.4.0 = v393216, SDK 20.5.16 Ounce).
+# NERD's "Hagi" Wii layer, as in the Switch 1 release (0100FD8022DAA000): the Wii game's PowerPC code is statically recompiled into main, and Hagi stands in for the Wii
+# hardware (GX → Vulkan with SPIR-V generated at run time, the DSP, DVD reads from the RomFS). main's bss is about 2.8 GB (the emulated memory).
+# Renders with Vulkan: main imports 98 vk* functions, which subsdk2 (NintendoSDK_Vulkan, on GLSLC in subsdk0) supplies; subsdk1 is NintendoSDK_OpenGL.
+# The host implements the vk* functions on Metal itself (dm/gfx/vk/hle_vk.m), so only main and sdk are loaded.
+
+# ---- Identity ----
+title_id	0400FD8022DAA000
+program_id	0400FD8022DAA000
+
+# ---- App ----
+name	Super Mario Galaxy 2 – Nintendo Switch 2 Edition
+ipa	SuperMarioGalaxy2Switch2Edition.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+# handheld: the pointer (star bits, menus, the file select) is the touch screen; docked it is the Joy-Con gyro, which the host does not have. Switch 2 handheld renders at 1920x1080.
+op_mode	handheld
+
+# ---- Versions ----
+build	v393216	1.4.0	main=5d299317799c31ca9b3e31ded011c309	sdk=ebe14d348243889ac959a77aa9f4c3d6
+package	v393216
+shader_versions	v393216
+
+# ---- Graphics ----
+# main imports Vulkan, not NVN: the host's Vulkan layer (dm/gfx/vk/hle_vk.m). Hagi generates its GX shaders as SPIR-V at run time, and the RomFS has no SPIR-V file,
+# so the NSP script captures them by booting the game on the Mac (vk_capture.tsv lists the keys); vk_shaders.py translates the capture
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk; subsdk0–2 (GLSLC, NintendoSDK_OpenGL, NintendoSDK_Vulkan) are replaced by the host's Vulkan layer and not loaded
+modules	main sdk
+romfs_marker	hagi.config
+zip_store	.arc:.ast:.bmp:.cache:.har:.png:.szs:.zst:.metallib
+
+# ---- Memory ----
+# NPDM declares 8 MB of system resource (virtual address memory) on the 9 GB Switch 2 application pool, and main never sets a heap (its memory is main's 2.8 GB bss).
+# The movie player's StandardAllocator reserves 384 MB (0x18000000) of virtual address memory at alias +64 MB (main+0x656140), within the 4.375 GB alias region after the SDK's
+# node area (cut 1 GB → 62 MB automatically by dm/tools/sdk_patches.py MATCH_CUTS at sdk+0x14df18 / +0x14dfa4).
+# Physical footprint on the Mac (Mac18,5 / Apple M6, first storybook stage): 1,981 MB (1.93 GiB; 1,121 MB graphics, 288.0 MB Vulkan buffer memory).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x800000
+
+# ---- Shader split ----
+shader_note	Super Mario Galaxy 2 – Nintendo Switch 2 Edition has no NVN shaders (its SPIR-V shaders go through the Vulkan layer)

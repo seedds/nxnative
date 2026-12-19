@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include "pad_hid.h"
 #include "pad_steam.h"
+#include "pad_ds3.h"
 #include "pad_pro.h"
 #include "pad_jc1.h"
 #include "motion_pro.h"
@@ -63,6 +64,8 @@ typedef struct hid_pad {
     int lights, rumble_off, sink;   // lights: the pattern last sent (-1 none); rumble_off: silent reports still to send after a buzz; sink: 1 + the player its rumble goes to
     int steam, sc_live, sc_owned, sc_logged;   // a Steam Controller's interface (pad_steam.h); a controller behind it; put in gamepad mode here (lizard mode back at exit); Bluetooth reports logged
     pad_steam sc;          // its joystick, from its state reports into pro_m / pro_s
+    int ds3, ds3_lights;   // a DualShock 3 (pad_ds3.h), read from its report 0x01; the player its lights last showed (-2 none sent)
+    pad_ds3 ds;            // its buttons and sticks, copied into pro_m / pro_s
     uint8_t report[512];   // its report buffer
 } hid_pad;
 static IOHIDManagerRef g_hidpad_manager;
@@ -90,7 +93,7 @@ static int hidpad_is_pro(const hid_pad *d) { return d->vid == 0x057e && d->pid =
 static int hidpad_pro_active(const hid_pad *d) { return (d->twin || d->virtual_hid) && hidpad_is_pro(d); }
 // Whether its buttons and sticks come from its reports (pro_m, pro_s) rather than its elements (st): an active Pro Controller, a pad of Nintendo's protocol in full mode
 // (report 0x30), or a Steam Controller (its state reports)
-static int hidpad_full(const hid_pad *d) { return hidpad_pro_active(d) || d->full || d->steam; }
+static int hidpad_full(const hid_pad *d) { return hidpad_pro_active(d) || d->full || d->steam || d->ds3; }
 enum { HIDPAD_COL_PAD = 1, HIDPAD_COL_OTHER = 2, HIDPAD_COL_CONSUMER = 4 };
 // Ancestor collections of an element: GamePad / Joystick / MultiAxisController vs Mouse / Keyboard / Keypad vs Consumer Control.
 // Physical Pointer collections are not marked OTHER because standard HID gamepad descriptors group absolute sticks under Usage (Pointer).
@@ -184,7 +187,9 @@ static void hidpad_write(hid_pad *d, const uint8_t *out, size_t n) {
 }
 static void hidpad_send(hid_pad *d, uint8_t sub, const uint8_t *arg, size_t n) { uint8_t out[JC1_REPORT_LEN]; jc1_output_report(out, d->pro_counter++, sub, arg, n); hidpad_write(d, out, sizeof out); }
 // Its player on its four lights (jc1_led_pattern: the console's patterns, all four flashing before it joins), sent when that changes: from hidpad_read and the handshake's end
+static void hidpad_ds3_lights(hid_pad *d, int p);
 static void hidpad_lights(hid_pad *d, int p) {
+    if (d->ds3) { hidpad_ds3_lights(d, p); return; }
     if (d->twin || hidpad_pro_active(d) || !pad_hid_nin_lights(d->nin) || d->steps) return;   // twins and silent Pro Controllers do not drive player lights
     uint8_t pat = jc1_led_pattern(p); if (d->lights == pat) return;
     d->lights = pat; hidpad_send(d, JC1_SUB_LEDS, &pat, 1);
@@ -627,6 +632,48 @@ static void hidpad_steam_found(hid_pad *d) {
     uint8_t cmd[PAD_STEAM_LEN]; pad_steam_cmd(cmd, PAD_STEAM_CMD_WIRELESS_STATE); hidpad_steam_send(d, cmd, 0);   // answered with a connect or disconnect event
 }
 
+// ---- Sony's DualShock 3 (pad_ds3.h) ----
+// GameController does not support it and macOS has no driver for it, so it stays a HID joystick that sends nothing (its lights blink) until it is put in operational mode
+// here: over USB by reading its feature report 0xF2 (then 0xF5), over Bluetooth by setting feature report 0xF4. Then it is read from its report 0x01, and its lights show its
+// player (output report 0x01). DM_DS3=0 leaves it alone.
+static int g_ds3_pad = 1;
+static void hidpad_ds3_lights(hid_pad *d, int p) {
+    if (d->ds3_lights == p) return;
+    d->ds3_lights = p;
+    uint8_t out[PAD_DS3_OUT_LEN]; size_t n = pad_ds3_output(out, p, 0, 0);
+    hidpad_write(d, out, n);
+}
+static void hidpad_ds3_report(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t report_id, uint8_t *r, CFIndex len) {
+    (void)sender; (void)report_id;
+    hid_pad *d = ctx;
+    if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || len < 1) return;
+    if (!pad_ds3_decode(&d->ds, r, (size_t)len)) return;
+    if (!d->heard) LOG("controller '%s' (HID, %04x:%04x): DualShock 3 operational: read from its report 0x01", d->name, d->vid, d->pid);
+    d->heard = now_ns();
+    if (g_hidpad_log) LOG("[hid] %s: Switch buttons 0x%llx, L2 %u R2 %u, sticks %d %d %d %d", d->name, (unsigned long long)d->ds.buttons, d->ds.l2, d->ds.r2, d->ds.s[0], d->ds.s[1], d->ds.s[2], d->ds.s[3]);
+    d->pro_m = d->ds.buttons; memcpy(d->pro_s, d->ds.s, sizeof d->pro_s);
+    hidpad_read(d);
+}
+static void hidpad_ds3_found(hid_pad *d) {
+    d->ds3 = 1; d->ds3_lights = -2;
+    if (!hidpad_open(d)) { hidpad_drop(d); return; }
+    IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_ds3_report, d);
+    const char *t = hidpad_transport(d); int bt = !strcmp(t, "Bluetooth");
+    IOReturn e;
+    if (bt) e = IOHIDDeviceSetReport(d->hid, kIOHIDReportTypeFeature, 0xF4, pad_ds3_bt_enable, sizeof pad_ds3_bt_enable);
+    else {
+        uint8_t f2[64]; CFIndex n = sizeof f2;
+        e = IOHIDDeviceGetReport(d->hid, kIOHIDReportTypeFeature, 0xF2, f2, &n);
+        uint8_t f5[64]; CFIndex n5 = sizeof f5;
+        if (e == kIOReturnSuccess) IOHIDDeviceGetReport(d->hid, kIOHIDReportTypeFeature, 0xF5, f5, &n5);
+    }
+    if (e != kIOReturnSuccess) LOG("[RED] controller '%s' (HID, %04x:%04x, %s): DualShock 3: cannot put it in operational mode (0x%x): it sends nothing", d->name, d->vid, d->pid, t, e);
+    else LOG("controller '%s' (HID, %04x:%04x, %s): DualShock 3 put in operational mode", d->name, d->vid, d->pid, t);
+    d->next = g_hidpads; g_hidpads = d;
+    hidpad_attach(d);
+    hidpad_ds3_lights(d, hidpad_player(d));   // steady lights: before it joins, all off
+}
+
 // The device's I/O Registry entry: IOHIDManager hands one device over once per matching dictionary it meets (a Pro Controller meets both the GamePad usage
 // and its vendor / product one), each time as a new IOHIDDeviceRef, so a pad is known by its entry, not by its reference
 static uint64_t hidpad_entry(IOHIDDeviceRef hid) { uint64_t id = 0; IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(hid), &id); return id; }
@@ -647,6 +694,9 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     if (pad_steam_is(d->vid, d->pid)) {   // its vendor interface: hidpad_start matches only that one
         if (!g_steam_pad) { free(d); return; }
         d->hid = (IOHIDDeviceRef)CFRetain(hid); hidpad_steam_found(d); return;
+    }
+    if (pad_ds3_is(d->vid, d->pid) && g_ds3_pad) {   // before hidpad_gc_native, which trusts every Sony pad to GameController
+        d->hid = (IOHIDDeviceRef)CFRetain(hid); hidpad_ds3_found(d); return;
     }
     NSArray *els = CFBridgingRelease(IOHIDDeviceCopyMatchingElements(hid, NULL, kIOHIDOptionsTypeNone));
     uint8_t has[PH_AXES] = {0};
@@ -826,6 +876,7 @@ static void hidpad_start(void) {
     e = getenv("DM_PAD_IDENTICAL"); g_twins_off = e && !atoi(e);
     e = getenv("DM_MOTION"); const char *h = getenv("DM_MOTION_HID"); g_hidpad_motion = !(e && !atoi(e)) && !(h && !atoi(h));   // a twin's gyro is HID motion, as motion_pro_mac.h's
     e = getenv("DM_STEAM_PAD"); g_steam_pad = !(e && !atoi(e));
+    e = getenv("DM_DS3"); g_ds3_pad = !(e && !atoi(e));
     g_hidpad_manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices); if (!g_hidpad_manager) return;
     g_hidpad_out = dispatch_queue_create("dm.hidpad.out", DISPATCH_QUEUE_SERIAL);   // Nintendo's protocol's output reports, in order
     g_hidpad_rumble_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());   // resumed while a pad rumbles (hidpad_rumble_sync)
@@ -836,6 +887,7 @@ static void hidpad_start(void) {
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
         @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
+        @{@kIOHIDVendorIDKey: @PAD_DS3_VID, @kIOHIDProductIDKey: @PAD_DS3_PID},   // the DualShock 3, whatever usage it declares
         // a Steam Controller's vendor interface: over USB not its keyboard and mouse interfaces, which would need Input Monitoring; over Bluetooth LE they are one
         // device, which does (hidpad_open)
         @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},

@@ -5,6 +5,7 @@
 #define HLE_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
 #include "../hle_movie.c"
 #include <assert.h>
+#include <math.h>
 
 static const uint8_t vp8[] = {
     0xf0,0x02,0x00,0x9d,0x01,0x2a,0x10,0x00,0x10,0x00,0x00,0x47,0x08,0x85,0x85,0x88,
@@ -250,6 +251,53 @@ static void aac_flush(unsigned ch) {
     pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
     printf("AAC %u channels: seek / repeated Flush restarts with the original PCM and frame count\n", ch);
 }
+// HE-AAC as an MP4 carries it (Pikmin 3 Deluxe's openingMovie.mp4): the game passes the demuxer's "esds" instead of csd-0, the AudioSpecificConfig signals SBR
+// (explicitly, object type 5, or backward-compatibly after an AAC-LC config: 13 10 56 e5 98), and the SDK's decoder hands out 2048 samples at the SBR rate. Before the fix the
+// host never read "esds", opened a plain AAC-LC decoder at the 24 kHz core rate and gave 1024 samples a packet: half the samples, the top octave missing. No game media.
+static void aac_he_esds(void) {
+    int r = 0;
+    static const uint8_t lc24[] = {0x13, 0x10}, bc[] = {0x13, 0x10, 0x56, 0xe5, 0x98}, explicit5[] = {0x2b, 0x11, 0x88, 0x00};
+    assert(!aac_asc_sbr(lc24, sizeof lc24, &r) && r == 24000);
+    assert(aac_asc_sbr(bc, sizeof bc, &r) && r == 48000);
+    assert(aac_asc_sbr(explicit5, sizeof explicit5, &r) && r == 48000);
+    assert(!aac_asc_sbr(bc, 2, &r));   // a truncated configuration is the plain one
+    // esds box payload: version and flags, ES_Descriptor › DecoderConfigDescriptor › DecoderSpecificInfo (the backward-compatible config)
+    static const uint8_t esds[] = {0, 0, 0, 0, 0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x05, 0x13, 0x10, 0x56, 0xe5, 0x98, 0x06, 0x01, 0x02};
+    const uint8_t *asc = NULL;
+    assert(esds_asc(esds, sizeof esds, &asc) == 5 && !memcmp(asc, bc, 5));
+    assert(esds_asc(esds + 4, sizeof esds - 4, &asc) == 5 && !memcmp(asc, bc, 5));   // without version and flags
+    assert(!esds_asc(esds, 12, &asc));   // cut short
+    // real HE-AAC packets from AudioToolbox's encoder, decoded through the configuration taken from its own esds
+    const unsigned ch = 2;
+    aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
+    for (unsigned i = 0; i < 48000; i++) for (unsigned c = 0; c < ch; c++) input->samples[i * ch + c] = (int16_t)(8000 * sin(i * 2 * M_PI * 1000 / 48000) + 4000 * sin(i * 2 * M_PI * 15000 / 48000));
+    AudioStreamBasicDescription pcm = {.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * ch, .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
+    AudioStreamBasicDescription he = {.mSampleRate = 48000, .mFormatID = kAudioFormatMPEG4AAC_HE, .mFramesPerPacket = 2048, .mChannelsPerFrame = ch};
+    AudioConverterRef encoder = NULL; assert(!AudioConverterNew(&pcm, &he, &encoder));
+    uint8_t ck[256]; UInt32 ckn = sizeof ck; assert(!AudioConverterGetProperty(encoder, kAudioConverterCompressionMagicCookie, &ckn, ck));
+    int an = esds_asc(ck, ckn, &asc); assert(an >= 2 && aac_asc_sbr(asc, an, &r) && r == 48000);
+    uint8_t packets[16][4096]; unsigned lengths[16];
+    for (int i = 0; i < 16; i++) {
+        UInt32 n = 1; AudioStreamPacketDescription desc; AudioBufferList b = {1, {{ch, sizeof packets[i], packets[i]}}};
+        assert(!AudioConverterFillComplexBuffer(encoder, aac_pcm, input, &n, &b, &desc) && n == 1);
+        lengths[i] = b.mBuffers[0].mDataByteSize;
+    }
+    AudioConverterDispose(encoder); free(input);
+    // the game's Configure: 24 kHz (the core rate, as Pikmin 3 Deluxe reports it) and the configuration from esds
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .nout = MD_NOUT_AAC, .started = 1, .ch = (int)ch, .rate = 24000};
+    pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.mu, NULL);
+    d.vhdr[0] = malloc((size_t)an); memcpy(d.vhdr[0], asc, (size_t)an); d.vhdr_n[0] = an;
+    void *self[2] = {NULL, &d}; int size, mode;
+    assert(md_out_rate(&d) == 48000);   // known before the decoder opens (GetOutputFormat may come first)
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 2048 * 2 * (int)ch);
+    long frames = 0; int full = 0;   // the first packet may give fewer (the decoder's start-up delay), never more than one SBR frame
+    for (int i = 0; i < 16; i++) if (md_aac(&d, packets[i], (int)lengths[i], 0)) { assert(d.out[0].bytes <= 2048 * ch * 2); full += d.out[0].bytes == 2048 * ch * 2; frames += (long)d.out[0].bytes / (2 * ch); }
+    assert(full >= 14 && d.aac_out_rate == 48000 && md_out_rate(&d) == 48000);
+    AudioConverterDispose(d.aac); free(d.out[0].frm); free(d.vhdr[0]);
+    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
+    printf("AAC HE: configuration from esds (explicit and backward-compatible SBR), 2048 samples a packet at 48000 Hz, %ld frames\n", frames);
+}
 // At a window change each packet leaves with (previous blocksize + its blocksize) / 4 samples. With blocksizes 64 / 256, stb_vorbis gives 176 and 32 for a long window before a short one and the short one,
 // where the specification has 128 and 80. Samples kept across a change do not survive a Flush
 static void vorbis_window_change(void) {
@@ -320,6 +368,7 @@ int main(void) {
     vorbis_flush();
     aac_output_capacity();
     aac_flush(2); aac_flush(6);
+    aac_he_esds();
     vorbis_window_change();
     vorbis_split();
     int w = 0, h = 0;

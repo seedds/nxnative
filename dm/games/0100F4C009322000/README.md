@@ -17,6 +17,7 @@ Remaining validation: extended Story Mode / Mission Mode / Bingo Battle gameplay
 
 ## Found on this game
 
+- **Opening movie sound at twice the speed, stuttering (`dm/host/hle_movie.c`):** the opening movie's audio is HE-AAC (AAC-LC 24 kHz + SBR to 48 kHz), its configuration passed as `esds`; the host read only `csd-0` and decoded plain AAC-LC at 24 kHz, half the samples the game's 48 kHz movie output expects. → [AAC's configuration comes as `esds`; HE-AAC is decoded with SBR](../../../docs/reference/movies.md#aacs-configuration-comes-as-esds-he-aac-is-decoded-with-sbr)
 - **SARC trailing empty members past unpadded EOF (`dm/gfx/tools/shader_split.py`):** 135 `.szs` archives contain trailing 0-byte `exist.bin` members whose aligned data offset lies past the unpadded payload length (`s == e` within 256 bytes of EOF); allowing empty trailing members recovered 521 shaders with zero `[RED]` errors.
 - **ARM32 translator fixes (`dm/tools/arm32_xlate.c`):**
   - `read_reg` PC-relative scratch register (`REG_X26` instead of `REG_X16`) so `emit_load_guest_pc` at `.text` offsets `>= 16 MiB` (`main` PLT at `+0x10fcff0`) does not clobber the shifter operand in `REG_X16`.

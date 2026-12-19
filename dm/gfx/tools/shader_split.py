@@ -7346,6 +7346,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == b'ARH':
         arh_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == BIGANT_BLOB:
+        found = bigant_blob_shaders(path, '/' + rel, *args[2][1:])
+        return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == NLG_DICT:
         nlg_shaders(path, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -7866,6 +7869,117 @@ def diesel_jobs(files):
     return jobs, packs
 
 
+BIGANT_BLOB = b'BLOB'
+BIGANT_SHADERS_HASH = 0xe45e4095ee55f1e2   # lowercase FNV-1a 64-bit hash of "shaders.blob" (Cricket 24 main 0xb92c0)
+
+
+def bigant_unchunk(buf, expect, where):
+    """Big Ant blob stream: stored raw or a sequence of [u32 chunk_size (including the 4-byte prefix)][zstd frame] chunks."""
+    if len(buf) == expect and not (len(buf) >= 8 and buf[4:8] == ZSTD_MAGIC):
+        return bytes(buf)
+    pos, out, zstd = 0, bytearray(), zstd_mod()
+    while pos < len(buf):
+        csz = field(buf, '<I', pos, where)[0]
+        if csz < 8 or pos + csz > len(buf) or buf[pos + 4:pos + 8] != ZSTD_MAGIC:
+            red(f'{where}: invalid chunked zstd frame at {pos:#x} (size {csz:#x})')
+        try:
+            out.extend(zstd.decompress(buf[pos + 4:pos + csz]))
+        except Exception as e:
+            red(f'{where}: chunked zstd decode failed at {pos:#x}: {e}')
+        pos += csz
+    if len(out) != expect:
+        red(f'{where}: decompressed {len(out):#x} bytes, blobset expects {expect:#x}')
+    return bytes(out)
+
+
+def bigant_blob_shaders(path, label, main_comp, main_decomp, vram_comp, vram_decomp):
+    """Big Ant Studios shaders.blob (Cricket 24): two chunked-zstd streams (CPU metadata + NVN control sections, then GPU code pool).
+    Header +0x28 / +0x2c hold signed self-relative offsets to the graphics and compute program tables (u32 count, then 0x80-byte entries)."""
+    with open(path, 'rb') as f:
+        raw = f.read()
+    if len(raw) != main_comp + vram_comp:
+        red(f'{label}: size {len(raw):#x} does not match blobset main {main_comp:#x} + vram {vram_comp:#x}')
+    main_d = bigant_unchunk(raw[:main_comp], main_decomp, f'{label} main')
+    vram_d = bigant_unchunk(raw[main_comp:], vram_decomp, f'{label} vram')
+    out = []
+
+    def read_stage(where, code_off, ctl_at, expect_cs=False):
+        ctl_head = span(main_d, ctl_at, 0x24, where)
+        ctl = span(main_d, ctl_at, ctl_len(ctl_head), where)
+        ncode = field(ctl, '<I', 0x704, where)[0]
+        code = span(vram_d, code_off, ncode, where)
+        st = 'cs' if expect_cs else sph_stage(code)
+        if not st:
+            red(f'{where}: unknown shader stage')
+        why = check(where, st, ctl, code)
+        if why:
+            red(f'{where}: {why}')
+        return st, bytes(ctl), bytes(code)
+
+    g_rel = field(main_d, '<i', 0x28, label)[0]
+    g_at = 0x28 + g_rel
+    g_count = field(main_d, '<I', g_at, f'{label} gfx table')[0]
+    for i in range(g_count):
+        ent = g_at + 4 + i * 0x80
+        nst = field(main_d, '<I', ent, f'{label} gfx[{i}]')[0]
+        if nst > 5:
+            red(f'{label} gfx[{i}]: invalid stage count {nst}')
+        for s in range(nst):
+            where = f'{label} gfx[{i}].{s}'
+            code_off, ctl_rel = field(main_d, '<Ii', ent + 4 + s * 8, where)
+            st, ctl, code = read_stage(where, code_off, ent + 8 + s * 8 + ctl_rel)
+            out.append((f'{label}#var{i}', st, ctl, code))
+
+    c_rel = field(main_d, '<i', 0x2c, label)[0]
+    c_at = 0x2c + c_rel
+    c_count = field(main_d, '<I', c_at, f'{label} cs table')[0]
+    for i in range(c_count):
+        ent = c_at + 4 + i * 0x80
+        where = f'{label} cs[{i}]'
+        code_off, ctl_rel = field(main_d, '<Ii', ent, where)
+        st, ctl, code = read_stage(where, code_off, ent + 4 + ctl_rel, expect_cs=True)
+        out.append((f'{label}#cs{i}', st, ctl, code))
+    return out
+
+
+def bigant_blobset_jobs(files, heads):
+    """Big Ant Studios BLOB index (data-0.blobset.nx): claims its hashed data/<hh>/<14hex> members and schedules shaders.blob only."""
+    jobs, claimed = [], set()
+    by_path = dict(files)
+    for p, rel in files:
+        if heads[p][:4] != BIGANT_BLOB or len(heads[p]) < 8:
+            continue
+        count = struct.unpack_from('<I', heads[p], 4)[0]
+        if not count or os.path.getsize(p) != 8 + 24 * count:
+            continue
+        with open(p, 'rb') as f:
+            data = f.read()
+        hashes = struct.unpack_from(f'<{count}Q', data, 8)
+        hash_set = set(hashes)
+        base_dir = os.path.dirname(p)
+        prefix = base_dir + '/' if base_dir else ''
+        claimed.add(p)
+        for fp, _ in files:
+            if not fp.startswith(prefix):
+                continue
+            sub = fp[len(prefix):]
+            if len(sub) == 17 and sub[2] == '/':
+                try:
+                    h = int(sub[:2] + sub[3:], 16)
+                except ValueError:
+                    continue
+                if h in hash_set:
+                    claimed.add(fp)
+        if BIGANT_SHADERS_HASH in hash_set:
+            idx = hashes.index(BIGANT_SHADERS_HASH)
+            sizes = struct.unpack_from('<4I', data, 8 + 8 * count + 16 * idx)
+            sp = os.path.join(base_dir, f'{BIGANT_SHADERS_HASH >> 56:02x}', f'{BIGANT_SHADERS_HASH & ((1 << 56) - 1):014x}')
+            if sp not in by_path:
+                red(f'{rel}: blobset lists shaders.blob ({sp}) but file is missing')
+            jobs.append((sp, by_path[sp], (BIGANT_BLOB, *sizes)))
+    return jobs, claimed
+
+
 def plan_jobs(files, heads, romfs_v, main_v):
     import idcl, kpka
     liquid = [(p, r, (LIQUID_ARC, n)) for p, r in files if heads[p][:3] == LIQUID_ARC and (n := liquid_index(p)) is not None]
@@ -7907,8 +8021,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
     sd_jobs, sdfs = snowdrop_sdf_jobs(files, heads)   # Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records (stored or Oodle)
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas]
+    ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
+    big += ba_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in ba_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas]
     return big, files
 
 

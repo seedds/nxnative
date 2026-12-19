@@ -179,6 +179,18 @@ int front_screen_settling(void) {
 // switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one
 // with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
+// Weak default so Vulkan/GL hosts and unit tests link cleanly without nvn_mtl.m.
+__attribute__((weak)) void dm_gfx_compile_status(int *active, int *prewarm_done, int *prewarm_total, uint64_t *built) {
+    if (active) *active = 0;
+    if (prewarm_done) *prewarm_done = 0;
+    if (prewarm_total) *prewarm_total = 0;
+    if (built) *built = 0;
+}
+static int compile_title_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_COMPILE_TITLE"); v = (e && !strcmp(e, "1")); }
+    return v;
+}
 // A switch reconfigures every screen, and with several screens (a DisplayLink one among them) that moved the fullscreen window off the switched screen and back: each move
 // switched the screen back and then again, 18 times in a minute, until two of three screens lost their signal and the Dock and Finder stopped answering (LNPANDY/NX2Apple#1085).
 // A switch is undone when the screens take it back, not the player or the game: the fullscreen window left the switched screen, or the screen is at its own mode again
@@ -2439,6 +2451,26 @@ void front_run(void (*guest)(void)) {
                                                       backing:NSBackingStoreBuffered defer:NO];
         static DmWinDelegate *wd; wd = [DmWinDelegate new]; win.delegate = wd;   // windowShouldClose: routes the close button through terminate:; fullscreen failures report here too
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
+#if !TARGET_OS_IPHONE
+        if (compile_title_on()) {
+            static dispatch_source_t s_title_timer;
+            NSString *base_title = @(DM_GAME_NAME);
+            __block NSString *last_title = base_title;
+            s_title_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(s_title_timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(s_title_timer, ^{
+                int active = 0, pdone = 0, ptotal = 0; uint64_t built = 0;
+                dm_gfx_compile_status(&active, &pdone, &ptotal, &built);
+                NSString *next = base_title;
+                if (ptotal > 0)
+                    next = [NSString stringWithFormat:@"%@ \u2014 Compiling PSOs (%d/%d prewarm, %d active)", base_title, pdone, ptotal, active];
+                else if (active > 0)
+                    next = [NSString stringWithFormat:@"%@ \u2014 Compiling PSOs (%llu built, %d active)", base_title, (unsigned long long)built, active];
+                if (![next isEqualToString:last_title]) { last_title = next; [win setTitle:next]; }
+            });
+            dispatch_resume(s_title_timer);
+        }
+#endif
         win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)
         // DM_WINDOW_TOP=1: floats the window above other apps' windows on its own Space while keeping FullScreenPrimary, so startup DM_FULLSCREEN,
         // the green button, and ⌃⌘F still work (toggled live via Window › Keep on Top). DM_WINDOW_TOP=spaces (scripts/regress.py): a host another process

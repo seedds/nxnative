@@ -18627,6 +18627,7 @@ static pthread_mutex_t g_ser_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
 static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
 static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
+static _Atomic int g_compile_active;   // lock-free in-flight compile count for DM_COMPILE_TITLE
 static void ser_compile_enter(int plain) {
     pthread_mutex_lock(&g_ser_mu);
     if (g_ser_want) {
@@ -18634,10 +18635,14 @@ static void ser_compile_enter(int plain) {
         atomic_fetch_add(&g_ser_held_ns, bp_now() - t0); atomic_fetch_add(&g_ser_holds, 1);
     }
     g_ser_compiles++; g_ser_plain += plain; pthread_mutex_unlock(&g_ser_mu);
+    atomic_fetch_add_explicit(&g_compile_active, 1, memory_order_relaxed);
 }
 static void ser_compile_begin(void) { ser_compile_enter(0); }
 static void plain_compile_begin(void) { ser_compile_enter(1); }
-static void ser_compile_leave(int plain) { pthread_mutex_lock(&g_ser_mu); g_ser_plain -= plain; if (!--g_ser_compiles && g_ser_want) pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
+static void ser_compile_leave(int plain) {
+    atomic_fetch_sub_explicit(&g_compile_active, 1, memory_order_relaxed);
+    pthread_mutex_lock(&g_ser_mu); g_ser_plain -= plain; if (!--g_ser_compiles && g_ser_want) pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu);
+}
 static void ser_compile_end(void) { ser_compile_leave(0); }
 static void plain_compile_end(void) { ser_compile_leave(1); }
 // A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
@@ -20957,7 +20962,18 @@ static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock 
 @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
 @implementation WarmLoad @end
 static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
-static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
+static _Atomic long g_warm_done, g_warm_total;   // lines done (the prepare screen's count) and total lines for DM_COMPILE_TITLE
+// Read-only, lock-free snapshot of in-flight shader/PSO compile activity for the macOS debug title bar (DM_COMPILE_TITLE=1).
+void dm_gfx_compile_status(int *active, int *prewarm_done, int *prewarm_total, uint64_t *built) {
+    if (active) {
+        int a = atomic_load_explicit(&g_compile_active, memory_order_relaxed);
+        *active = a > 0 ? a : 0;
+    }
+    int running = atomic_load_explicit(&g_warm_running, memory_order_relaxed);
+    if (prewarm_done) *prewarm_done = running ? (int)atomic_load_explicit(&g_warm_done, memory_order_relaxed) : 0;
+    if (prewarm_total) *prewarm_total = running ? (int)atomic_load_explicit(&g_warm_total, memory_order_relaxed) : 0;
+    if (built) *built = atomic_load_explicit(&g_pb_built, memory_order_relaxed);
+}
 static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0, g_warm_avail_next_ns;
 static _Atomic int g_warm_budget_active, g_warm_mp_level;
 static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS or working-set headroom on macOS
@@ -21469,6 +21485,7 @@ static int warm_keys_verify_hit(WarmKeyRec *r) {
 static void warm_load_begin(void) {
     g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
     atomic_store(&g_warm_done, 0);
+    atomic_store_explicit(&g_warm_total, 0, memory_order_relaxed);
     atomic_store(&g_warm_capped, 0); atomic_store(&g_warm_budget_stop, 0);
     atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_mp_level, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
     atomic_store(&g_warm_avail_next_ns, 0);
@@ -21940,6 +21957,7 @@ static void warm_finish(void) {
         if (trimmed_bases) MLOG("pipeline prewarm: released %llu archived base pipelines after specialization (Metal's working set under 6 GB)", (unsigned long long)trimmed_bases);
     }
     atomic_store(&g_warm_running, 0);
+    atomic_store_explicit(&g_warm_total, 0, memory_order_relaxed);
     if (compile_only && !atomic_load(&g_warm_bg)) {
         // Flush any newly compiled or compacted periods synchronously and adopt the new archive files before frame 1
         // so draws in this same session find them in g_arch_ix without recompiling.
@@ -22051,6 +22069,7 @@ static void warm_prog_begin(warm_prog_t *p, long total) {
     memset(p, 0, sizeof *p);
     p->done0 = atomic_load(&g_warm_done);
     p->total = total;
+    atomic_store_explicit(&g_warm_total, total, memory_order_relaxed);
     p->t0 = bp_now();
     p->built0 = g_pb_built; p->arch0 = g_pb_archived; p->reused0 = g_pb_reused; p->spec0 = g_pb_spec;
     p->shaders0 = g_warm_shaders; p->rps0 = g_warm_rps; p->cps0 = g_warm_cps;

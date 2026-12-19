@@ -16,6 +16,12 @@ static int g_test_ounce;
 int dm_sdk_ounce(void) { return g_test_ounce; }
 static int g_test_opmode = 1;
 int dm_opmode(void) { return g_test_opmode; }
+static int g_test_tv_w, g_test_tv_h;
+int dm_vi_docked_res(int *w, int *h) {
+    if (!g_test_opmode || !g_test_tv_w) return 0;
+    *w = g_test_tv_w; *h = g_test_tv_h;
+    return 1;
+}
 static _Atomic int g_vk_frame_ticks;
 void dm_guest_frame_tick(void) { atomic_fetch_add(&g_vk_frame_ticks, 1); }
 static int checks, fails;
@@ -33,6 +39,17 @@ static void test_surface_extent(void) {
                   w, h, caps.currentExtent.width, caps.currentExtent.height);
         }
     }
+    const uint32_t tiers[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    for (unsigned i = 0; i < sizeof tiers / sizeof *tiers; i++) {
+        g_test_ounce = 1; g_test_opmode = 1; g_test_tv_w = tiers[i][0]; g_test_tv_h = tiers[i][1];
+        VkSurfaceCapabilitiesKHR caps;
+        VkResult result = h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps);
+        CHECK(result == VK_SUCCESS && caps.currentExtent.width == tiers[i][0] && caps.currentExtent.height == tiers[i][1],
+              "Switch 2 docked surface matches VI tier %ux%u", tiers[i][0], tiers[i][1]);
+        CHECK(caps.maxImageExtent.width >= caps.currentExtent.width && caps.maxImageExtent.height >= caps.currentExtent.height,
+              "Switch 2 docked maximum permits VI tier %ux%u", tiers[i][0], tiers[i][1]);
+    }
+    g_test_tv_w = g_test_tv_h = 0;
     g_test_ounce = 0;
     g_test_opmode = 1;
 }

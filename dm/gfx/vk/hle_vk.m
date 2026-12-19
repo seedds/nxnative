@@ -871,8 +871,10 @@ VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n,
 
 // ---------- Surface ----------
 static VkExtent2D surf_ext(void) {
-    // Switch 2 handheld VI reports 1080p; offering a 720p Vulkan surface there
-    // clips content the guest draws using the 1080p layer coordinates.
+    // Match Switch 2 VI: 1080p handheld, the selected TV tier when docked.
+    // A smaller Vulkan surface clips content drawn in the VI coordinates.
+    int w, h;
+    if (dm_sdk_ounce() && dm_vi_docked_res(&w, &h)) return (VkExtent2D){w, h};
     return (dm_opmode() || dm_sdk_ounce()) ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720};
 }
 VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
@@ -883,7 +885,7 @@ VK(vkDestroySurfaceKHR, void, VkInstance i, VkSurfaceKHR s, const VkAllocationCa
 VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t fam, VkSurfaceKHR s, VkBool32 *ok) { (void)pd; (void)s; *ok = fam == 0; return VK_SUCCESS; }
 VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
     (void)pd; (void)s; memset(c, 0, sizeof *c);
-    c->minImageCount = 2; c->maxImageCount = 4; c->currentExtent = surf_ext(); c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
+    c->minImageCount = 2; c->maxImageCount = 4; c->currentExtent = surf_ext(); c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){umax(1920, c->currentExtent.width), umax(1080, c->currentExtent.height)};
     // INHERIT as well: Super Mario Galaxy creates its swapchain with preTransform INHERIT and asserts when the surface does not list it (transforms are ignored here)
     c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR; c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;

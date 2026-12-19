@@ -2850,12 +2850,12 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** the texture is made over the bound `MTLBuffer` with Metal's linear row alignment, which `vkGetImageSubresourceLayout` reports.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
 
-### Switch 2 handheld Vulkan surface stays at 720p
+### Switch 2 Vulkan surface is smaller than the VI layer
 
-- **Symptom:** the right and bottom of the new-save dialog are clipped in handheld mode.
-- **Cause:** the Vulkan surface advertises 1280x720 even though VI reports and crops to 1920x1080 for the Switch 2 handheld. The game draws the dialog in a 1080p coordinate space on a smaller swapchain image.
-- **Fix:** report a 1920x1080 Vulkan surface for a Switch 2 SDK in handheld mode. Leave the Switch 1 handheld and existing docked extents unchanged.
-- **Found on:** Super Mario Galaxy 2, Switch 2 program `0400FD8022DAA000`, 1.4.0. The full dialog, including Back and OK, was visible after the change on an M6 Mac.
+- **Symptom:** the right and bottom of the new-save dialog are clipped in handheld or higher-resolution docked mode.
+- **Cause:** the Vulkan surface uses Switch 1 sizes (720p handheld and 1080p docked), but Switch 2 VI reports a 1080p handheld screen or the selected TV tier. The game lays out the UI using the VI dimensions and draws into a smaller image.
+- **Fix:** report 1080p handheld and the same TV tier as VI when docked on Switch 2. The Vulkan maximum extent must also allow that tier. The Switch 1 extents stay unchanged.
+- **Found on:** Super Mario Galaxy 2, Switch 2 program `0400FD8022DAA000`, 1.4.0. On an M6 Mac, the full handheld dialog was visible after the fix. At 1440p docked, the swapchain and VI dimensions agreed and the file selection screen fit.
 
 ### Timestamp and occlusion queries
 

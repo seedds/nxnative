@@ -2,8 +2,8 @@
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import bisect
 import struct
-from nso_asm import ADRP, B, NOP, STP_PRE
-from nso_match import Function, MatchError
+from nso_asm import ADRP, B, LDRX, NOP, STP_PRE, STRX
+from nso_match import Function, MatchError, adrp_add_target, locator_searches
 
 # Tears of the Kingdom 1.4.x picks a present interval each frame (1.4.3 main+0x2db174: 2 = 30 fps, 3 under load) and steps its game time by 60 / fps (int fps at timing +0x50,
 # read at 1.4.3 main+0x2daa54 and main+0x3e562c). In whole-step mode int fps = 60 / step, and the float fps (timing +0x24, unused, per masagrator's FPSLocker config,
@@ -418,6 +418,187 @@ MATCH_FRAME_STEP = {'main': [
      ]},
 ]}
 
+
+# Ultrahand / Recall screen-pick use-after-free (issues #2155, #4232):
+# Model(Analyze/Opa) writes each pickable actor's 8-byte GameModelController->0x20 pointer (holding Actor*) into the transient "ptr" target, ScreenPicker reads it back with a 2-frame
+# double-buffered lag into [Player+0x6b0], and BaseProcExecutor dereferences *[Player+0x6b0] after BaseProcMgr::updateDeleteList has already run tryFinalize. ModelComponent::tryFinalize
+# and ModelUnit::isRenderFinished only wait 1 frame (max(model->last_drawn_frame) < current_frame), and GameModelController::tryFinalize only guards the Camera/Compendium picker
+# ([SceneRenderer+0xb70]), leaving Ultrahand/Recall's ScreenPicker unguarded so BaseProcCreateAndDeleteThread frees both the 8-byte block and the Actor before Player reads them.
+# Fix at actor deletion: require 2 extra frames (max_drawn_frame + 2 < current_frame when max_drawn_frame != 0) in ModelComponent::tryFinalize and ModelUnit::isRenderFinished, and
+# clear *GameModelController->0x20 once GameModelController::tryFinalize passes the Camera/Compendium guard so a dying actor is never handed back during the 2-frame drain.
+_pick_others = ('model unit render finished', 'game model controller try finalize')
+
+
+def _locate_screen_pick_finalization(module):
+    """Locate ModelComponent::tryFinalize, ModelUnit::isRenderFinished and GameModelController::tryFinalize structurally."""
+    img, te, text = module.image, module.text_end, module.text
+    fn_of, scan_words = locator_searches(module)
+
+    mc_hits, mu_hits = [], []
+    for bne_addr in scan_words((0x54ffff41,)):   # b.ne -24 (6-instruction max(model->last_drawn_frame) loop)
+        j = bne_addr // 4
+        i = j - 6
+        if i < 0: continue
+        w0, w1, w2, w3, w4, w5 = text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4], text[i + 5]
+        if w0 & 0xfffffc00 != 0xf8408400: continue                        # ldr xA, [xB], #8
+        a = w0 & 31
+        if a == 31: continue
+        if w1 != (0xf9400000 | (a << 5) | a): continue                    # ldr xA, [xA]
+        if w2 != (0xb9401800 | (a << 5) | a): continue                    # ldr wA, [xA, #0x18] (last_drawn_frame)
+        if w3 & 0xfffffc1f != (0x6b00001f | (a << 16)): continue          # cmp wM, wA
+        m = (w3 >> 5) & 31
+        if m in (31, a) or w4 != (0x1a808000 | (a << 16) | (m << 5) | m): continue   # csel wM, wM, wA, hi
+        if w5 & 0xfffffc00 != 0xf1002000 or ((w5 >> 5) & 31) != (w5 & 31): continue  # subs xC, xC, #8
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, fn_end = bounds
+        # Advance to the frame-counter load immediately after the loop (following one optional internal `b`).
+        k = j + 1
+        if k * 4 < fn_end and text[k] & 0xfc000000 == 0x14000000:
+            tgt = k * 4 + _signed(text[k] & 0x3ffffff, 26) * 4
+            if not fn_start <= tgt < fn_end: continue
+            k = tgt // 4
+        if (k + 7) * 4 > fn_end: continue
+        g_addr = adrp_add_target(img, k * 4)
+        if g_addr is None: continue
+        f = text[k] & 31
+        if f in (31, m): continue
+        if text[k + 2] != (0xf9400000 | (f << 5) | f): continue           # ldr xF, [xF]
+        if text[k + 3] != (0xb9400c00 | (f << 5) | f): continue           # ldr wF, [xF, #0xc] (current_frame)
+        w_cmp = text[k + 4]
+        if w_cmp != (0x6b00001f | (f << 16) | (m << 5)): continue         # cmp wM, wF
+        w_next, w_after = text[k + 5], text[k + 6]
+        targets = Function(module, fn_start, []).branch_targets()
+        if w_next & 0xff00001f == 0x54000002 and w_after == 0x52800020:   # b.hs wait_bb; mov w0, #1
+            wait_bb = (k + 5) * 4 + _signed((w_next >> 5) & 0x7ffff, 19) * 4
+            if not fn_start <= wait_bb < fn_end: continue
+            if text[wait_bb // 4] not in (0x2a1f03e0, 0x52800000): continue   # mov w0, wzr
+            if (k + 5) * 4 in targets: continue
+            mc_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, wait_bb - fn_start, m, f, int(w_cmp), int(w_next))))
+        elif w_next == 0x1a9f27e0 and w_after == 0xd65f03c0:              # cset w0, lo; ret
+            if (k + 5) * 4 in targets or (k + 6) * 4 in targets: continue
+            mu_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, m, f, int(w_cmp), int(w_next))))
+
+    if len(mc_hits) != 1:
+        raise MatchError(f'{len(mc_hits)} ModelComponent::tryFinalize sites in main (need one)')
+    if len(mu_hits) != 1:
+        raise MatchError(f'{len(mu_hits)} ModelUnit::isRenderFinished sites in main (need one)')
+    (mc_start, mc_global, mc_info), = mc_hits
+    (mu_start, mu_global, mu_info), = mu_hits
+    if mc_global != mu_global:
+        raise MatchError(f'gsys frame counter global mismatch ({mc_global:#x} vs {mu_global:#x})')
+
+    # Locate GameModelController::tryFinalize via its unique Camera/Compendium picker guard:
+    #   ldr xA,[xG,#8]; cbz xA,skip; ldr xA,[xA]; tst xA,#1; ldr xB,[xS,#0x18]; csel xA,xA,xzr,eq; cmp xB,xA; b.ne skip; mov w0,wzr; strb wzr,[xG]
+    gmc_hits, pos = [], 0
+    while True:
+        at = img.find(b'\x9f\x9a', pos, te)   # upper halfword of `csel xA, xA, xzr, eq` (0x9a9f0000)
+        if at < 0: break
+        pos = at + 1
+        if at < 2 or (at - 2) % 4 != 0: continue
+        i = (at - 2) // 4
+        if i < 5 or i + 5 >= len(text): continue
+        w_csel = text[i]
+        a = w_csel & 31
+        if a == 31 or w_csel != (0x9a9f0000 | (a << 5) | a): continue     # csel xA, xA, xzr, eq
+        if text[i - 2] != (0xf240001f | (a << 5)): continue               # tst xA, #1
+        if text[i - 3] != (0xf9400000 | (a << 5) | a): continue           # ldr xA, [xA]
+        w_cbz, w_ldptr, w_ldact = text[i - 4], text[i - 5], text[i - 1]
+        if w_cbz & 0xff00001f != (0xb4000000 | a): continue               # cbz xA, skip
+        if w_ldptr & 0xfffffc1f != (0xf9400400 | a): continue             # ldr xA, [xG, #8]
+        g = (w_ldptr >> 5) & 31
+        if g in (31, a): continue
+        if w_ldact & 0xfffffc00 != 0xf9400c00: continue                   # ldr xB, [xS, #0x18]
+        s, b = (w_ldact >> 5) & 31, w_ldact & 31
+        if s == 31 or b in (31, a): continue
+        w_cmp, w_bne = text[i + 1], text[i + 2]
+        if w_cmp not in (0xeb00001f | (a << 16) | (b << 5), 0xeb00001f | (b << 16) | (a << 5)): continue
+        if w_bne & 0xff00001f != 0x54000001: continue                     # b.ne skip
+        skip_cbz = (i - 4) * 4 + _signed((w_cbz >> 5) & 0x7ffff, 19) * 4
+        skip_bne = (i + 2) * 4 + _signed((w_bne >> 5) & 0x7ffff, 19) * 4
+        if skip_cbz != skip_bne: continue
+        if text[i + 3] not in (0x2a1f03e0, 0x52800000): continue          # mov w0, wzr
+        if text[i + 4] != (0x3900001f | (g << 5)): continue               # strb wzr, [xG]
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        gmc_start, gmc_end = bounds
+        if not gmc_start <= skip_bne < gmc_end - 4: continue
+        w_site = text[skip_bne // 4]
+        if w_site & 0xffffffe0 != (0xf9400c00 | (s << 5)): continue       # ldr xD, [xS, #0x18]
+        d = w_site & 31
+        if d in (31, s): continue
+        gmc_hits.append((gmc_start, (skip_bne - gmc_start, s, d, int(w_site))))
+
+    if len(gmc_hits) != 1:
+        raise MatchError(f'{len(gmc_hits)} GameModelController::tryFinalize sites in main (need one)')
+    (gmc_start, gmc_info), = gmc_hits
+    found = {'mc': mc_info, 'mu': mu_info, 'gmc': gmc_info}
+    others = {'model unit render finished': mu_start, 'game model controller try finalize': gmc_start}
+    return mc_start, found, others
+
+
+def stub_screen_pick_finalization(ctx):
+    """Hold model finalization 2 extra frames for ScreenPicker and clear *GameModelController->0x20 once tryFinalize clears the Camera guard."""
+    here, emit, st_site, st_put = ctx.here, ctx.emit, ctx.site, ctx.put
+    mc_off, wait_off, mc_m, mc_f, mc_cmp_w, mc_bhs_w = ctx.found['mc']
+    mu_off, mu_m, mu_f, mu_cmp_w, mu_cset_w = ctx.found['mu']
+    gmc_off, gmc_s, gmc_d, gmc_site_w = ctx.found['gmc']
+
+    # 1. ModelComponent::tryFinalize: require max_drawn_frame + 2 < current_frame when max_drawn_frame != 0.
+    mc_at, mc_wait, mc_allow = ctx.base + mc_off, ctx.base + wait_off, ctx.base + mc_off + 8
+    st_site(mc_at, struct.pack('<II', mc_cmp_w, mc_bhs_w).hex())
+    start = here()
+    for w in (0x34000060 | mc_m,                                # cbz wM, +12 (never drawn: compare 0 vs wF)
+              0x31000800 | (mc_m << 5) | mc_m,                  # adds wM, wM, #2
+              0x54000062,                                       # b.hs +12 (carry / overflow -> wait)
+              0x6b00001f | (mc_f << 16) | (mc_m << 5),          # cmp wM, wF
+              0x54000043):                                      # b.lo +8 (< current_frame -> allow)
+        emit(w)
+    emit(B(here(), mc_wait))
+    emit(B(here(), mc_allow))
+    st_put(mc_at, [B(mc_at, start), NOP], 'wait 2 extra frames for ScreenPicker readback before freeing model/actor')
+
+    # 2. ModelUnit::isRenderFinished: same 2-frame margin for CrowdModel / ReplaceModel / SpecialFigure / Terrain.
+    mu_base = ctx.others['model unit render finished']
+    mu_at = mu_base + mu_off
+    st_site(mu_at, struct.pack('<II', mu_cmp_w, mu_cset_w).hex())
+    start = here()
+    for w in (0x340000a0 | mu_m,                                # cbz wM, +20 (never drawn: compare 0 vs wF)
+              0x31000800 | (mu_m << 5) | mu_m,                  # adds wM, wM, #2
+              0x54000063,                                       # b.lo +12 (no carry -> compare)
+              0x2a1f03e0,                                       # mov w0, wzr
+              0xd65f03c0,                                       # ret
+              0x6b00001f | (mu_f << 16) | (mu_m << 5),          # cmp wM, wF
+              0x1a9f27e0,                                       # cset w0, lo
+              0xd65f03c0):                                      # ret
+        emit(w)
+    st_put(mu_at, [B(mu_at, start), NOP], 'wait 2 extra frames for ScreenPicker readback in ModelUnit::isRenderFinished')
+
+    # 3. GameModelController::tryFinalize: clear *this->0x20 once the Camera/Compendium guard passes, so Ultrahand/Recall skips the dying actor during the 2-frame drain.
+    gmc_base = ctx.others['game model controller try finalize']
+    gmc_at = gmc_base + gmc_off
+    st_site(gmc_at, struct.pack('<I', gmc_site_w).hex())
+    start = here()
+    for w in (LDRX(gmc_d, gmc_s, 4),                            # ldr xD, [xS, #0x20] (analyze user-data slot)
+              0xb4000040 | gmc_d,                               # cbz xD, +8
+              STRX(31, gmc_d, 0),                               # str xzr, [xD] (*slot = 0)
+              LDRX(gmc_d, gmc_s, 3)):                           # ldr xD, [xS, #0x18] (original)
+        emit(w)
+    emit(B(here(), gmc_at + 4))
+    st_put(gmc_at, [B(gmc_at, start)], 'clear *GameModelController->0x20 on tryFinalize so Ultrahand/Recall skips dying actors')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'screen-pick model finalization lifetime',
+     'anchor': 'ModelComponent::tryFinalize max(last_drawn_frame) vs gsys frame counter',
+     'others': _pick_others, 'locate': _locate_screen_pick_finalization, 'stub': stub_screen_pick_finalization,
+     'reviewed': [
+         {'mc': (0x84, 0x18c, 9, 8, 0x6b08013f, 0x54000822),
+          'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
+          'gmc': (0x40, 0, 8, 0xf9400c08)},   # 1.4.3
+     ]},
+]}
+
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
@@ -428,4 +609,11 @@ BINDING = [
             'Metroid Dread, Origami King: no exact match, 2026-11-09)',
      'checked': '1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): '
                 'fails closed cleanly with no state page; 1.4.2\'s nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests'},
+    {'what': 'screen-pick model finalization lifetime', 'now': 'game', 'goal': 'game', 'purpose': 'race',
+     'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize and ModelUnit::isRenderFinished wait 1 frame "
+            'while ScreenPicker reads GameModelController->0x20 back with a 2-frame double-buffered lag and GameModelController::tryFinalize only guards Camera/Compendium '
+            '([SceneRenderer+0xb70]); located structurally via the unique max(last_drawn_frame) loop, shared gsys frame-counter global, and Camera picker guard without fixed addresses '
+            'or whole-function fingerprints; Ultrahand/Recall Analyze pick path is specific to TotK',
+     'checked': '1.4.3 main: all three functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, GameModelController::tryFinalize) located uniquely and verified by '
+                'disassembly and synthetic image tests'},
 ]

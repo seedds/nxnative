@@ -598,7 +598,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](040015100B514001/README.md) | `040015100B514001` | 1.2.1 (Switch 2) | 21.4.1 (Ounce) | Nintendo EPD (sead / agl) | NVN2 | — |
 | [Super Mario Galaxy](010099C022B96000/README.md) | `010099C022B96000` | 1.3.1 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Galaxy 2](0100FD8022DAA000/README.md) | `0100FD8022DAA000` | 1.4.0 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
-| [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](0400FD8022DAA000/README.md) | `0400FD8022DAA000` | 1.4.0 (Switch 2, Mac opening stage tested) | 20.5.16 (Ounce) | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
+| [Super Mario Galaxy 2 (Switch 2)](0400FD8022DAA000/README.md) | `0400FD8022DAA000` | 1.4.0 (Switch 2, Mac opening stage tested) | 20.5.16 (Ounce) | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Maker 2](01009B90006DC000/README.md) | `01009B90006DC000` | 3.0.3 (Mac opening verified) | 7.3.2 | Nintendo EPD (sead / agl / gsys, NintendoWare) | NVN | — |
 | [Super Mario Odyssey](0100000000010000/README.md) | `0100000000010000` | 1.4.1 | 7.3.2 | Nintendo EPD (sead / agl, NintendoWare) | NVN | — |
 | [Super Mario Odyssey](0400000000010000/README.md) | `0400000000010000` | 1.4.1 (Switch 2) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl, NintendoWare) | NVN2 | — |

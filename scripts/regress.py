@@ -1996,6 +1996,12 @@ def report_md(rep):
          f"Baseline {rev(b)}" + (f", candidate {rev(c)}" if c else '') + f"; {rep['machine']['chip']}, macOS {rep['machine']['macos']}, {rep['machine']['xcode']}; {rep['secs']:g} s", '',
          '| game | status | shaders (base → cand) | newly failing | newly building | changed MSL | interface (new / known) | boot | fps p50 | frame p99 ms | peak MB | prepare s | new RED |',
          '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+    def chain_unexercised(ch):
+        bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
+        bch, cch = bb.get('chain'), cb.get('chain')
+        ch_d = ch.get('changed') or {}
+        return bool(cb and bch and cch and bch != cch and ch_d.get('msl') == 0 and ch_d.get('shaders') == 0
+                    and not ch.get('newly_failing') and not ch.get('added_failing') and not ch.get('newly_passing'))
     for gid, g in rep['games'].items():
         ch = g.get('chain', {}); sm = g.get('smoke', {})
         bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
@@ -2009,12 +2015,16 @@ def report_md(rep):
             if 'candidate' in sm: return f'{bv} → {cv}'
             return str(bv) if bv is not None else '–'
         nr = len((sm.get('diff') or {}).get('new_red', [])) if 'diff' in sm else '–'
+        ch_d = ch.get('changed') or {}
+        msl_col = '0 (unexercised)' if chain_unexercised(ch) else (ch_d.get('msl', '–') if cb else '–')
         L.append(f"| {g['name']} `{gid}` | **{g['status']}** | {shaders} | {len(ch.get('newly_failing', [])) if cb else '–'} | {len(ch.get('newly_passing', [])) if cb else '–'} | "
-                 f"{(ch.get('changed') or {}).get('msl', '–') if cb else '–'} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
+                 f"{msl_col} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
     for gid, g in rep['games'].items():
         L += ['', f"### {g['name']} `{gid}`: {g['status']}"]
         L += [f'- {x}' for x in g['reasons']] + [f'- known (baseline too): {x}' for x in g['known']]
         ch = g.get('chain', {})
+        if chain_unexercised(ch):
+            L.append(f"- note: chain changed (`{ch['baseline']['chain']}` → `{ch['candidate']['chain']}`) with 0 changed shaders (0 changed MSL) — this game did not exercise the chain change")
         for x in ch.get('newly_failing', [])[:30]: L.append(f"  - newly failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for x in ch.get('added_failing', [])[:30]: L.append(f"  - new shader failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for kind, text in LOSS_TEXT.items():

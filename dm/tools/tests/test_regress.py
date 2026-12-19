@@ -485,6 +485,30 @@ class Regress(unittest.TestCase):
             md = regress.report_md({'baseline': None, 'candidate': None, 'command': 'chain', 'mode': 'chain', 'status': 'NEW-FAIL', 'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {'game': {'secs': {}, **gr}}})
             self.assertIn('`0123456789abcdef`', md); self.assertIn('extra entry points', md)
 
+    def test_report_md_flags_unexercised_chain_change(self):
+        def make_rep(base_chain, cand_chain, changed_msl=0, changed_shaders=0):
+            return {
+                'baseline': None, 'candidate': None, 'command': 'check', 'mode': 'quick', 'status': 'PASS',
+                'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1,
+                'games': {'040041E0212AE000': {
+                    'name': 'Fast Fusion', 'status': 'PASS', 'reasons': [], 'known': [], 'secs': {},
+                    'chain': {
+                        'kind': 'nvn',
+                        'baseline': {'ok': 10, 'total': 10, 'chain': base_chain},
+                        'candidate': {'ok': 10, 'total': 10, 'chain': cand_chain},
+                        'newly_failing': [], 'added_failing': [], 'newly_passing': [],
+                        'changed': {'msl': changed_msl, 'reflection': changed_shaders - changed_msl, 'variants': 0, 'shaders': changed_shaders, 'keys': []},
+                    },
+                }},
+            }
+        md_unexercised = regress.report_md(make_rep('aaaaaaaaaaaa', 'bbbbbbbbbbbb', 0, 0))
+        self.assertIn('| 0 (unexercised) |', md_unexercised)
+        self.assertIn('did not exercise the chain change', md_unexercised)
+        md_same_chain = regress.report_md(make_rep('aaaaaaaaaaaa', 'aaaaaaaaaaaa', 0, 0))
+        self.assertNotIn('unexercised', md_same_chain)
+        md_refl_only = regress.report_md(make_rep('aaaaaaaaaaaa', 'bbbbbbbbbbbb', 0, 2))
+        self.assertNotIn('unexercised', md_refl_only)
+
     def test_smoke_diff(self):
         route = {'reach': (100, 30.0)}
         shot = {'dhash': '0f0f0f0f0f0f0f0f', 'rgb16': '10' * 768}

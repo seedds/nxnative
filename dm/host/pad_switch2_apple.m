@@ -80,6 +80,8 @@ static int s2_blocked(void) { return !g_active || (g_front.blocked && g_front.bl
 // Which Joy-Cons a pad holds, to the npad layer (dm_joy_attach): a Pro Controller 2 is 0
 static void s2_sync_sides(s2_pad *p) {
     int pl = g_joy ? s2_player(p) : -1; if (pl < 0) return;
+    const s2_dev *half[2] = {&p->st.left, &p->st.right};
+    for (int s = 0; s < 2; s++) if (half[s]->have) dm_joy_colors(pl, s, half[s]->colored ? half[s]->rgb : NULL);
     dm_joy_attach(pl, p->st.pro.have ? 0 : (uint32_t)((p->st.left.have ? 1 : 0) | (p->st.right.have ? 2 : 0) | DM_JOY_2 | (p->alone ? DM_JOY_ALONE : 0)));
 }
 static void s2_joy_release(int pl, int side) { if (g_joy && pl >= 0) { dm_joy_set(pl, side, 0, 0, 0); dm_motion_clear_joy(pl, side); } }
@@ -100,7 +102,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     BOOL _pending; uint8_t _pendingCmd; NSUInteger _seq; void (^_cb)(NSData *);
     s2_cal _cal[2];
     dispatch_source_t _tick; uint64_t _reports; BOOL _handshaken; s2_rest _rest;
-    s2_clock _clk; uint64_t _lost; char _serial[15]; uint64_t _restSaved;   // sample times from the controller's clock; the serial its learned gyro offset is kept under
+    s2_clock _clk; uint64_t _lost; char _serial[15]; uint64_t _restSaved; int _colored; uint8_t _rgb[9];   // sample times from the controller's clock; the serial its learned gyro offset is kept under; its colours (s2_info_colors)
     CBCharacteristic *_vib; uint8_t _vseq; int _offLeft; s2_rumble_cursor _rcur;   // _rcur: where this controller is in its player's rumble log
     // The console's own command path (switch2_proto.h): its vibration + command channel and its side report. _viaVc: the first command got no answer on _wr before any reply
     // came back, so commands go to _vc from then on, and the side report gives its buttons, stick and motion (_sm: the last orientation of its compact motion)
@@ -212,6 +214,11 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
         if (!info || !s2_info_parse(info.bytes, info.length, &vid, &pid, serial) || vid != S2_VENDOR_ID) { [s fail:@"the controller did not answer the identity read"]; return; }
         if (pid != s->_pid) LOG("[sw2] advertised 0x%04x but identifies as 0x%04x", s->_pid, pid);
         s->_pid = pid; memcpy(s->_serial, serial, sizeof s->_serial);
+        if (pid != S2_PID_PRO) {
+            s->_colored = s2_info_colors(info.bytes, info.length, s->_rgb);
+            if (s->_colored) LOG("[sw2] %s: colours body #%02x%02x%02x, buttons #%02x%02x%02x, accent #%02x%02x%02x", s2_kind(pid), s->_rgb[0], s->_rgb[1], s->_rgb[2], s->_rgb[3], s->_rgb[4], s->_rgb[5], s->_rgb[6], s->_rgb[7], s->_rgb[8]);
+            else LOG("[sw2] %s: no colours in its memory, the usual ones are shown", s2_kind(pid));
+        }
         void (^calibrate0)(void) = ^{ S2Session *a = w; if (!a) return;
             if (a->_viaVc) {   // a controller that needed the console's channel keeps no stick calibration in its memory (its blocks read as filler, and its stick drifted with them)
                 s2_cal_default(&a->_cal[0]); s2_cal_default(&a->_cal[1]);
@@ -356,7 +363,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     if (!p) { [self fail:@"out of memory"]; return; }
     BOOL fresh = s2_pad_empty(p);
     s2_dev *d = s2_dev_of(p, _pid); memset(d, 0, sizeof *d);
-    d->have = 1; d->pid = _pid; d->cal[0] = _cal[0]; d->cal[1] = _cal[1];
+    d->have = 1; d->pid = _pid; d->cal[0] = _cal[0]; d->cal[1] = _cal[1]; d->colored = _colored; memcpy(d->rgb, _rgb, sizeof d->rgb);
     _pad = p; _live = YES; _handshaken = YES;
     s2_rumble_timer();
     if (fresh) {

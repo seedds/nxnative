@@ -75,6 +75,9 @@ void dm_motion_clear_hid(int player);
 void dm_joy_attach(int pad, uint32_t sides);   // sides | DM_JOY_2: they are Joy-Con 2s (the Switch 2 styles, the mouse sensor)
 #define DM_JOY_2 4u
 #define DM_JOY_ALONE 8u   // with one side: the player chose to play that Joy-Con on its own (SL + SR held), so it is a single Joy-Con, not a pair that lost a half
+// A Joy-Con's own colours, RGB each: body, buttons, accent (a Joy-Con 2 keeps them in its memory, s2_info_colors); NULL: not known. The game paints its Joy-Con icons with them
+// (GetNpadJoyIconDecorationColor, hle_hid.c). Set before the dm_joy_attach that shows the Joy-Con, which forgets those of a side the pad does not hold
+void dm_joy_colors(int pad, int side, const uint8_t rgb[9]);
 void dm_joy_set(int pad, int side, uint64_t buttons, int32_t sx, int32_t sy);   // side 0 left, 1 right
 void dm_motion_set_joy(int pad, int side, const float acc[3], const float rot[3], uint64_t sample_ns);   // like dm_motion_set_hid, for one Joy-Con's sensor
 void dm_motion_clear_joy(int pad, int side);

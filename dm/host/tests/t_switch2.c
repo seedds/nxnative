@@ -194,6 +194,13 @@ int main(void) {
     n = unhex("0100484357353130303432333437323400007e0566200108023232", b);
     CHECK(s2_info_parse(b, n, &vid, &pid, serial) && vid == 0x057E && pid == S2_PID_JOYCON_R && !strncmp(serial, "HCW", 3) && strlen(serial) == 14);
     CHECK(!s2_info_parse(b, 10, &vid, &pid, serial));
+    // Its colours at 0x19, 0x1C and 0x1F: body, buttons, accent; none in a block cut short or never written
+    uint8_t rgb[9] = {0}; static const uint8_t orange[9] = {0x32, 0x32, 0x32, 0xaa, 0xaa, 0xaa, 0xff, 0x8c, 0x5f};
+    CHECK(!s2_info_colors(b, n, rgb) && !s2_info_colors(NULL, 0x40, rgb) && !rgb[0]);
+    n = unhex("0100484357353130303432333437323400007e056620010802323232aaaaaaff8c5f", b);
+    CHECK(n == 0x22 && s2_info_colors(b, n, rgb) && !memcmp(rgb, orange, 9) && !s2_info_colors(b, n - 1, rgb));
+    memset(b + 0x19, 0xFF, 9); CHECK(!s2_info_colors(b, n, rgb)); memset(b + 0x19, 0x00, 9); CHECK(!s2_info_colors(b, n, rgb));
+    b[0x21] = 1; CHECK(s2_info_colors(b, n, rgb) && !rgb[0] && rgb[8] == 1);
 
     // Calibration of the right Joy-Con (factory, first slot): centre 2095, 1999; travel 1175, 1225 up and 1181, 1129 down
     s2_cal c; n = unhex("2ff87c97944c9d9446ffff", b);

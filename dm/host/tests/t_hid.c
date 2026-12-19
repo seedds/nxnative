@@ -1982,13 +1982,45 @@ static void t_six_ic_info(void) {
     CHECK(h_hid_SixPassOn(&dev3, 1) == 0xd6ca && !h_hid_SixPassQ(&dev3), "passthrough: a device index past 2 is refused");
 }
 
-// Joy-Con icon decoration colour (Switch 2): no controller of the host is a decorated Joy-Con, so each npad answers 0x4b6ca, which the SDK's own wrapper returns to the game, and the
-// colours are not written; an id that is no npad is refused
+// Joy-Con icon decoration colour (Switch 2): a plain controller answers 0x4b6ca, which the SDK's own wrapper returns to the game, and the colours are
+// written all the same (a game paints with them unchecked); an id that is no npad is refused
 static void t_icon_decoration(void) {
-    uint8_t a[12], b[12]; memset(a, 0xAB, sizeof a); memset(b, 0xAB, sizeof b); const uint32_t no1 = 0, handheld = 0x20, bad = 9;
-    CHECK(h_hid_IconColor(a, &no1) == 0x4b6ca && h_hid_IconColor(a, &handheld) == 0x4b6ca && a[0] == 0xAB, "icon decoration: none for a host controller, colour not written");
-    CHECK(h_hid_IconColors(a, b, &no1) == 0x4b6ca && a[11] == 0xAB && b[0] == 0xAB, "icon decoration: none for either half");
+    uint8_t a[12], b[12]; memset(a, 0xAB, sizeof a); memset(b, 0xAB, sizeof b); const uint32_t no1 = 0, no2 = 1, handheld = 0x20, bad = 9;
+    CHECK(h_hid_IconColor(a, &no1) == 0x4b6ca && h_hid_IconColor(a, &handheld) == 0x4b6ca && a[0] == 0x82 && a[3] == 0xff && a[4] == 0x0f && a[11] == 0xff, "icon decoration: none for a plain controller, the colour is written all the same");
+    CHECK(h_hid_IconColors(a, b, &no1) == 0x4b6ca && a[11] == 0xff && b[0] == 0x82 && b[11] == 0xff, "icon decoration: none for either half, both written"); memset(a, 0xAB, sizeof a);
     CHECK(h_hid_IconColor(a, &bad) != 0x4b6ca && h_hid_IconColor(a, &bad) != 0 && a[0] == 0xAB, "icon decoration: an id that is no npad is refused");
+    // Joy-Con 2s whose colours are not known: the black retail pair's, for a pair, then a right and a left one alone
+    static const uint8_t left2[12] = {0x32, 0x32, 0x32, 0xff, 0xaa, 0xaa, 0xaa, 0xff, 0x9b, 0xe1, 0xe6, 0xff}, right2[12] = {0x32, 0x32, 0x32, 0xff, 0xaa, 0xaa, 0xaa, 0xff, 0xff, 0x8c, 0x5f, 0xff};
+    uint8_t c[12]; memset(c, 0xAB, sizeof c); int mode = g_mode; g_mode = 1;
+    dm_joy_attach(0, 3 | DM_JOY_2);
+    CHECK(h_hid_IconColors(a, b, &no1) == RES_OK && !memcmp(a, left2, 12) && !memcmp(b, right2, 12), "icon colours: a Joy-Con 2 pair with no colours of its own, the retail ones");
+    CHECK(h_hid_IconColor(c, &no1) == 0x4b6ca && c[0] == 0x82 && c[11] == 0xff, "icon colours: 1-arg overload on a dual pair stays plain and 'not decorated'");
+    dm_joy_attach(0, 2 | DM_JOY_2); CHECK(h_hid_IconColor(c, &no1) == RES_OK && !memcmp(c, right2, 12), "icon colours: a right Joy-Con 2");
+    CHECK(h_hid_IconColors(a, b, &no1) == 0x4b6ca && a[0] == 0x82 && b[0] == 0x82, "icon colours: 2-arg overload on a single Joy-Con 2 stays plain and 'not decorated'");
+    dm_joy_attach(0, 1 | DM_JOY_2); CHECK(h_hid_IconColor(c, &no1) == RES_OK && !memcmp(c, left2, 12), "icon colours: a left Joy-Con 2");
+    // The controllers' own colours (dm_joy_colors), black included, each half its own; one that leaves takes its colours along, and a plain controller never shows them
+    static const uint8_t own_l[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9}, own_r[9] = {0, 0, 0, 14, 15, 16, 17, 18, 19};
+    static const uint8_t own_l4[12] = {1, 2, 3, 0xff, 4, 5, 6, 0xff, 7, 8, 9, 0xff}, own_r4[12] = {0, 0, 0, 0xff, 14, 15, 16, 0xff, 17, 18, 19, 0xff};
+    dm_joy_colors(0, 0, own_l); dm_joy_colors(0, 1, own_r); dm_joy_attach(0, 3 | DM_JOY_2);
+    CHECK(h_hid_IconColors(a, b, &no1) == RES_OK && !memcmp(a, own_l4, 12) && !memcmp(b, own_r4, 12), "icon colours: each half of a pair its controller's own");
+    // Split by the game (single assignment): each npad keeps its own half's colours
+    ids((uint32_t[]){0, 1}, 2); h_hid_JoySingle(&no1);
+    CHECK(h_hid_IconColor(a, &no1) == RES_OK && !memcmp(a, own_l4, 12) && h_hid_IconColor(b, &no2) == RES_OK && !memcmp(b, own_r4, 12), "icon colours: a game-split pair keeps each half's own");
+    h_hid_JoyDual(&no1);
+    // A Joy-Con 2 pair in a full-key-only game is shown as full-key, not a Joy-Con
+    h_hid_SetStyles(STYLE_FULLKEY);
+    CHECK(h_hid_IconColors(a, b, &no1) == 0x4b6ca && a[0] == 0x82 && b[0] == 0x82, "icon colours: a Joy-Con 2 pair shown as full-key stays plain");
+    h_hid_SetStyles(0xffffffffu);
+    dm_joy_attach(0, 2 | DM_JOY_2); CHECK(h_hid_IconColor(c, &no1) == RES_OK && !memcmp(c, own_r4, 12), "icon colours: the right one left alone keeps its own");
+    // A single Joy-Con 2 in a JoyDual-only lobby answers the 2-arg call with its own half's colours
+    h_hid_SetStyles(STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYDUAL2);
+    CHECK(h_hid_IconColors(a, b, &no1) == RES_OK && !memcmp(b, own_r4, 12), "icon colours: a single right Joy-Con 2 shown as JoyDual keeps its own");
+    h_hid_SetStyles(0xffffffffu);
+    dm_joy_attach(0, 3 | DM_JOY_2); CHECK(h_hid_IconColors(a, b, &no1) == RES_OK && !memcmp(a, left2, 12) && !memcmp(b, own_r4, 12), "icon colours: the half that left took its colours along");
+    dm_joy_colors(0, 1, NULL); CHECK(h_hid_IconColors(a, b, &no1) == RES_OK && !memcmp(b, right2, 12), "icon colours: no longer known, the retail ones");
+    dm_joy_colors(0, 1, own_r); dm_joy_attach(0, 2); CHECK(h_hid_IconColor(c, &no1) == 0x4b6ca && c[0] == 0x82 && c[8] == 0xff, "icon colours: an original Joy-Con stays plain");
+    dm_joy_colors(-1, 0, own_l); dm_joy_colors(DM_PLAYERS, 0, own_l); dm_joy_colors(0, 2, own_l);   // out of range: ignored
+    dm_joy_attach(0, 0); ids((uint32_t[]){0, 1, 2, 3}, 4); g_mode = mode;
 }
 
 // A game that supports no full-key style (Nintendo Switch Sports Resort's lobby: Handheld | JoyDual, 0x6): a controller that is not a Joy-Con pair (the keyboard, a Pro-like pad)

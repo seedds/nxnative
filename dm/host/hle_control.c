@@ -2,8 +2,9 @@
 // holding the engine in its own process calls, and the same lines over a Unix socket for a front end in another process
 // (the Mac, where a game is a process of its own). docs/frontends.md, "Commands to a running game", is the contract.
 // A request is one line of words separated by spaces; the answer is one or more lines, the first "ok …" or "err <why>".
-//   hello            ok <DM_CONTROL_API> <the main module's build ID, 16 hex digits>
-//   cheats reload    the cheat file is read again (a front end added or changed a cheat while the game runs)
+//   hello              ok <DM_CONTROL_API> <the main module's build ID, 16 hex digits>
+//   cheats reload      the cheat file is read again (a front end added or changed a cheat while the game runs)
+//   amiibo scan <path> the amiibo dump at path goes on the virtual reader (hle_sdk16.c); the path is the rest of the line, spaces kept
 //   scan … read … write … hold … release … holds    the value search (hle_memscan.c)
 // DM_CONTROL=<path> (Mac): the host listens on a Unix stream socket at that path, made for this user only, from after the
 // modules are loaded until the process ends (the file stays behind a process that ended without exit(): the front end
@@ -30,14 +31,29 @@ static void cheats_reload(void) {
     else dispatch_async(dispatch_get_main_queue(), ^{ if (!dm_dormant()) dm_cheats_reload(); });
 }
 
+// The one request whose last word is a path, which may hold spaces: "ok", "err busy" (another amiibo is still active on the reader) or "err not-amiibo"
+static int amiibo_scan(char *path, char *reply, size_t cap) {
+    size_t n = strlen(path);
+    while (n && (path[n - 1] == '\n' || path[n - 1] == '\r')) path[--n] = 0;
+    if (!n) return snprintf(reply, cap, "err usage\n");
+    int rc = dm_amiibo_scan(path);
+    return snprintf(reply, cap, rc > 0 ? "ok\n" : rc < 0 ? "err busy\n" : "err not-amiibo\n");
+}
+
 // Answer one request line. Returns the answer's length, or -1 when cap is too small for it (reply then holds "err
 // reply-too-small" when that fits). Any thread; a search of all memory takes as long as reading it does
 int dm_control(const char *request, char *reply, size_t cap) {
+    static const char scan_amiibo[] = "amiibo scan";
     if (!request || !reply || !cap) return -1;
     char line[512]; char *argv[WORDS_MAX]; int argc = 0;
     reply[0] = 0;
     if (strlen(request) >= sizeof line) return snprintf(reply, cap, "err usage\n");
     strcpy(line, request);
+    char *after = line + sizeof scan_amiibo - 1;
+    if (!strncmp(line, scan_amiibo, sizeof scan_amiibo - 1) && strchr(" \r\n", *after)) {
+        int n = amiibo_scan(*after == ' ' ? after + 1 : after, reply, cap);
+        return n > 0 && (size_t)n < cap ? n : -1;
+    }
     for (char *s = strtok(line, " \r\n"); s; s = strtok(NULL, " \r\n")) {
         if (argc == WORDS_MAX) return snprintf(reply, cap, "err usage\n");
         argv[argc++] = s;

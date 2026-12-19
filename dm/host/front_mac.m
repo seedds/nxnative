@@ -1549,6 +1549,8 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 - (void)scanAmiibo:(NSMenuItem *)it {
     (void)it; NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.message = @"Choose an amiibo dump (.bin)"; panel.allowsMultipleSelection = NO; panel.canChooseDirectories = NO;
+    const char *dir = getenv("DM_AMIIBO_DIR");   // a front end's own collection of dumps
+    if (dir && *dir) panel.directoryURL = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
     [panel beginWithCompletionHandler:^(NSModalResponse r) {
         if (r != NSModalResponseOK || !panel.URL) return;
         int rc = dm_amiibo_scan(panel.URL.fileSystemRepresentation);

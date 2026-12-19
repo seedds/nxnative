@@ -140,12 +140,13 @@ Cheats are files, not settings: the host (`dm/host/hle_cheats.c`) reads Atmosph�
 
 A front end talks to the game it started in lines of text (`dm/host/hle_control.c`). An app that holds the engine in its own process calls `dm_control(request, reply, cap)` (`dm/host/dm.h`; a game framework exports it), from any thread. A front end in another process, as on the Mac, names a path in `DM_CONTROL`: the host listens there on a Unix stream socket, open to this user only, from when the game's modules are loaded. The path must fit a socket address (103 bytes). One connection is served at a time, and the host removes the file only on an `exit()`, so the front end that named it removes it after the game.
 
-A request is one line of words separated by spaces. The answer is one or more lines, the first `ok …` or `err <why>`; over the socket an empty line ends it. `dm_control` returns the answer's length, or `-1` when `cap` is too small.
+A request is one line of words separated by spaces (`amiibo scan` takes the rest of its line as one path). The answer is one or more lines, the first `ok …` or `err <why>`; over the socket an empty line ends it. `dm_control` returns the answer's length, or `-1` when `cap` is too small.
 
 | Request | Answer |
 |---|---|
 | `hello` | `ok 1 <build ID>`: the interface's number and the main module's build ID (16 hex digits, as cheat files are named) |
 | `cheats reload` | `ok`; the [cheat file](#cheats) is read again with its toggles, so a cheat the front end added or changed counts without a restart |
+| `amiibo scan <path>` | `ok` once the amiibo dump at `path` (a raw `.bin` of 520 to 572 bytes) is on the virtual reader, `err busy` while another amiibo is still active there, `err not-amiibo` for a file that is not a dump. The path is the rest of the line, spaces kept. A game built before this request answers `err unknown` |
 | `scan first <type> <cmp> <value> [<tolerance>]` | a new search of all the game's data for places whose value is `eq`, `ne`, `gt` or `lt` the value: `ok <found> <kept> <bytes read> <bytes skipped>` |
 | `scan next <cmp> [<value> [<tolerance>]]` | narrows the search to the places that still match: the four above against a value, or `increased`, `decreased`, `unchanged`, `changed` against each place's value when it last matched. Same answer |
 | `scan list <first> <count>` | `ok <n>`, then `n` lines `<region> <offset> <value at its last match> <value now>` (`?` for a place that can't be read now) |

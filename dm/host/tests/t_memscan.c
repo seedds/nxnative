@@ -5,7 +5,8 @@
 // signed, unsigned and float comparisons with a tolerance; pages the game never touched are skipped, not read; a search
 // that finds more than is kept keeps none, searches all memory again for the next value and refuses a relative
 // comparison; write and hold reach only the two regions' extents, a hold is written back each frame and released; a
-// heap that shrank drops its places; the game's end refuses everything. Expectations are written by hand.
+// heap that shrank drops its places; the game's end refuses everything. An amiibo scan reaches the reader with its whole
+// path, spaces kept, and each answer of the reader comes back as its own line. Expectations are written by hand.
 #define MEMSCAN_KEEP_TEST 1
 #include "../hle_memscan.c"
 #include "../hle_control.c"
@@ -20,6 +21,8 @@ int dm_guest_heap_write(uint64_t a, const void *src, size_t n) { if (!in_heap(a,
 static void (*end_fn)(void);
 void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; end_fn = fn; }
 int dm_dormant(void) { return 0; }
+static char scanned[512]; static int reader_answer;
+int dm_amiibo_scan(const char *path) { snprintf(scanned, sizeof scanned, "%s", path); return reader_answer; }
 
 static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok_ = !!(c); fails += !ok_; printf("%s %s\n", ok_ ? "✓" : "✗", s); } while (0)
@@ -53,6 +56,17 @@ int main(void) {
     dm_control_init();
     CHECK(says("hello", "ok 1 2222222222222222\n"), "hello names the interface and the build");
     CHECK(says("frobnicate", "err unknown\n") && says("", "err usage\n") && says("scan", "err usage\n"), "an unknown or empty request is refused");
+
+    reader_answer = 1;
+    CHECK(says("amiibo scan /Shared Files/Amiibo/Made Up (0123000000450702).bin\r\n", "ok\n") && !strcmp(scanned, "/Shared Files/Amiibo/Made Up (0123000000450702).bin"),
+          "an amiibo scan takes the rest of the line as its path, spaces kept");
+    reader_answer = -1;
+    CHECK(says("amiibo scan /a.bin", "err busy\n"), "an amiibo still active on the reader is busy");
+    reader_answer = 0;
+    CHECK(says("amiibo scan /notes.txt", "err not-amiibo\n"), "a file that is no amiibo dump is refused by the reader");
+    scanned[0] = 0;
+    CHECK(says("amiibo scan", "err usage\n") && says("amiibo scan ", "err usage\n") && says("amiibo scanner /a.bin", "err unknown\n") && !scanned[0],
+          "an amiibo scan without a path never reaches the reader");
 
     put32(img, 0x100, 777);        // code: never found
     put32(img, 0x4010, 777);       // main data

@@ -671,6 +671,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_pad_xusb` (pure decoder, filters and deduplication) and `t_pad_gip_mac` (synthetic `IOUSBHost` attach, claim skip, wireless receiver skip, detach races and slot ownership).
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) 4.0.1 on macOS 27.2 (Apple M5), reported in [PR #2436](https://github.com/seedds/nxnative/pull/2436) with a PDP Xbox 360 pad (`0e6f:0301`) alongside a Turtle Beach REACT-R (`10f5:7024`); hardware retest on this unified `IOUSBHost` path is pending.
 
+### Sony's DualShock 3 sends nothing until it is put in operational mode
+
+- **Symptom:** a DualShock 3 (`054c:0268`) plugged in by USB is listed as a HID joystick, but its four lights keep blinking and no button or stick reaches the game. Pressing PS changes nothing.
+- **Cause:** GameController does not support the DualShock 3 and macOS has no driver for it, so nothing puts it in operational mode: the PS3 and Linux's `hid-sony` do it by reading its feature report `0xF2` (then `0xF5`) over USB, or setting feature report `0xF4` to `42 03 00 00` over Bluetooth. Until then it sends only zeroed reports. `pad_hid_mac.h` also left every Sony pad to GameController (`hidpad_gc_native`), which is right for the DualShock 4 and DualSense but not for this one.
+- **Fix:** `pad_ds3.h` (pure: report `0x01`, buttons by position, L2 / R2 analog past 25% as `pad_gip.h`, the sticks with pad_hid.h's round dead zone, and output report `0x01` for the player lights) and a DualShock 3 path in `pad_hid_mac.h`, taken before `hidpad_gc_native`: the pad is opened, put in operational mode, read from its report `0x01`, and its lights show its player (all off until it joins at its first press). PS is not a Switch button. `DM_DS3=0` leaves it alone.
+- **Limits:** no rumble (output report `0x01` carries it, not wired to the haptics sink yet), no motion (the Sixaxis axes in report `0x01` are not read), pressure-sensitive face buttons read as digital. Bluetooth pairing on macOS needs the pad's host address written over USB first, which this does not do.
+- **Found on:** an official DualShock 3 over USB on a MacBook Pro (Apple silicon, macOS): put in operational mode, its first light steady, every button, both sticks and the analog L2 / R2 read (with the `ds3probe` test tool, the same calls as `pad_hid_mac.h`). Not yet played in a game.
+- **Check:** `t_pad_ds3` (`dm/host/tests`): the zeroed report before operational mode, each button by position, the triggers' 25% threshold and a clone's digital L2 / R2 bits, the sticks' range and dead zone, and the output report's lights and rumble bytes.
+
 ### Joy-Cons as dual or single npads
 
 - **Symptom:** a pair of Joy-Cons is one Pro-style controller: the game cannot see a dual controller with two sensors, one Joy-Con cannot be a sideways player with its rail buttons, and a game's single / dual assignment calls (`SetNpadJoyAssignmentModeSingle` / `Dual`) change nothing; a game that wants two players from one pair (its controller screen) gets one.

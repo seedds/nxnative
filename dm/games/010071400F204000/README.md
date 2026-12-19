@@ -15,3 +15,7 @@ The first run to the rooftop logged 77 audio underruns (385 ms of silence) in th
 - [VFS3 archives with 64-bit file offsets](../../../docs/reference/shaders.md#vfs3-archives-with-64-bit-file-offsets). `data.vfs` uses 32-byte alignment and contains 857 GLSLC outputs in `pipeline.nx32.cache` plus 13 individual stages. `world.vfs` uses 16-byte alignment.
 - [ARM32 shift accumulation and interleaved triples](../../../docs/reference/rewriter.md#arm32-shift-accumulation-and-interleaved-triples). Startup stopped at `main+0x528c` (VSRA.S32), `main+0x1f768` (UHADD8) and `main+0x1d9b54` (VST3.32).
 - [Separate handle returns on ARM32](../../../docs/reference/nvn-objects.md#separate-handle-returns-on-arm32). Fixed the black picture during the logos and opening sequence.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

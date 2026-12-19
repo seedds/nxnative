@@ -48,3 +48,7 @@ It runs on mechanisms found on other games, SDK 4.5.0's NVN, movie library and s
 - The prologue skip ([Input](#input)).
 - The empty prewarm list ([Files and shaders](#files-and-shaders)).
 - Combat, the Celestial Brush (touch and motion controls), later areas and the other languages are untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.0.0 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the first field. Longer play remains untested.

@@ -27,3 +27,7 @@ On an M4 Pro with macOS 27.2.1 and Xcode 27.2, the 1920×1080 station scene aver
 ## Open
 
 - Later areas, save and reload, the standalone base version and iOS device gameplay are untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.0.2 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the prologue. Longer play remains untested.

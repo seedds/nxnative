@@ -56,3 +56,7 @@ On Apple M6 with macOS 27.2.1, both caps reached the crash site from a new Survi
 
 - **Offline depth metadata:** [Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree).
 - The SDK 13.3.5 instance of [Size-class alignment doubles Unity's regions](../../../docs/reference/memory.md#size-class-alignment-doubles-unitys-regions).
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a ~5-minute check of unregistered build `v524288` on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in gameplay. Longer play remains untested.

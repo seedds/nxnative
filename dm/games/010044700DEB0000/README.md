@@ -34,3 +34,7 @@ The development build compiled the 2,121 keys in [the program 0 list](shader_see
 ## Open
 
 Later missions, Freedom Cry and Aveline remain untested. Full shader compilation, packaged Mac and iOS builds and iPhone testing were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of Assassin's Creed IV: Black Flag on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** on the ship deck in the storm. Longer play remains untested.

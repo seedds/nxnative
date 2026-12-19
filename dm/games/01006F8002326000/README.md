@@ -94,3 +94,7 @@ General host changes first needed here; each applies to every game:
 - `game.tsv` still describes the game as "In bring-up", while it plays on the iPhone.
 - A save on the Mac (the end of the first day) has not been reached.
 - The keyboard's 8 geometry shaders do not translate.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 3.0.3 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **30 fps** (native) at the start of the game, with first-launch pipeline prebuild (9,267 pipelines) taking about 8 minutes. Longer play remains untested.

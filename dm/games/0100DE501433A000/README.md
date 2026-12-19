@@ -30,3 +30,7 @@ After reviewing the first-run agreement, use J (Switch A) to select **Journey Mo
 
 - On 1.0.0, the translator reports unhandled sample-mask operations in global pixel shader `9317b163ba8bb276` (absent in 2.0.2.2); it built successfully and did not appear in the recorded pipeline list.
 - Later gameplay, multiplayer, and iOS are unverified. Final Mac app and iOS IPA builds were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

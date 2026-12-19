@@ -31,3 +31,7 @@ The native Switch frame rate is 30 fps (`present interval 2`, Unity `QualitySett
 | Title & menus | 60 fps target (`DM_ALIAS_SIZE=0x118000000`) | 3,001 frames | 59.94 | 60.0 | 17.00 / 17.00 ms | 4.00 / 4.60 ms |
 | Whirling-in-Rags room | 60 fps target (`DM_ALIAS_SIZE=0x118000000`) | 3,468 frames | 59.88 | 60.0 | 17.00 / 17.00 ms | 6.60 / 7.01 ms |
 | Whirling-in-Rags scene (final profile) | 60 fps target (`stdalloc_cap 0x90000000`) | 601 frames | 59.80 | 60.0 | 17.00 / 17.00 ms | 6.64 / 6.88 ms |
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of unregistered build 1.0.12 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the first dialogue. Longer play remains untested.

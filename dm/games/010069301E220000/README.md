@@ -17,3 +17,7 @@ Build with `scripts/build_ipa_from_nsp.py --platform mac` and run the command it
 ## Open
 
 The other six games in the collection, online play, the base NSP alone, and iOS gameplay remain untested. The final Mac app and iOS IPA were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

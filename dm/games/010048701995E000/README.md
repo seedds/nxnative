@@ -19,3 +19,7 @@ On the M4 Pro, the A-1 arrival sequence from the first exterior draw to the tran
 The M4 Pro development host reached the title screen, created a save, loaded it on a later boot and entered A-1, Poltergust 5000. Press A to start, choose the first file and confirm Gloomy Manor and A-1. Use A through the briefing and Plus to skip when offered.
 
 At the original 30 fps setting, the windowed run with audio and Metal HUD averaged 29.8 fps over 3,600 positive on-screen intervals including the menus and opening scenes. Outside Gloomy Manor, standing still with the flashlight and minimap visible, frames 3538–3598 held 30.0 fps (33.33 ms). Including the two screenshot stalls at 3537 and 3599 gives 28.5 fps. This is a two-second sample. No runtime red lines or audio underruns occurred in the verified run. Combat, later rooms, online play and iOS remain untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

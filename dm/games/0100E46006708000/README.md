@@ -19,3 +19,7 @@ Unity selected near depth zero before drawing, so the profile uses `depth_mode z
 On an Apple M4 Pro with macOS 27.2.1, audio and the Metal HUD enabled, the player stood at spawn in a new medium world at 1920×1080. Frames 4,201–4,800 averaged 59.9 fps rendered and 60.0 fps displayed. Median frame time was 16.67 ms and p95 was 16.73 ms. No frames were dropped in that sample.
 
 The first run logged a thread suspension delay while the name keyboard was open. Input completed and the character save reloaded. The capped run reused that character and logged no red lines or audio underruns. Large worlds, multiplayer, extended play and iOS remain untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

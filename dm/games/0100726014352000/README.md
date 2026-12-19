@@ -46,3 +46,7 @@ Game behaviour:
 - No fight yet: the route reached the camp's gate in the 10 minutes of a gameplay test.
 - Long frames in the camp, about six a minute at 30 fps: 80 to 105 ms with submit and GPU at 5 to 7 ms (the game's own CPU work), and single first-use pipeline builds (50 to 90 ms).
 - Only update 1.0.34.0 is registered; the base game alone (v0) is not checked.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of unregistered build `v2293760` on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in camp and running (no combat tested). Longer play remains untested.

@@ -22,3 +22,7 @@ The opening averaged **60.0 fps** over frames 2101–3600. Cap Kingdom averaged 
 Both runs exited cleanly with no `[RED]` lines. The logs showed occasional hitches while loading scenes and audio underruns in the first 2,000 device callbacks of each run. Subsequent callback reports showed no underruns.
 
 Later kingdoms, the packaged Mac app and iOS remain untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

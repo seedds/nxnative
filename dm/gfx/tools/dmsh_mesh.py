@@ -82,10 +82,12 @@ def guards(src):
 def compose(vs_src, gs_src, reads):
     """vs_src: the vertex shader's library source (<key>_b.metal); gs_src: the lean kernel
     (<geometry key>_bl3.metal) and the capture words it reads, in its record order."""
-    if 2 in reads or not reads: raise ValueError('mesh: the kernel reads clip z or nothing')
+    if not reads: raise ValueError('mesh: the kernel reads nothing')
     pulled, info = dmsh_pull.variant(vs_src)   # keeps main0 / main0_z only
     if pulled is None or not isinstance(info, dict): raise ValueError(f'mesh: no pulling entry: {info}')
     words = dmsh_geometry.output_words(pulled)
+    raw_z = 2 in reads and 2 in words
+    if raw_z and not info.get('entry_z'): raise ValueError('mesh: clip z requires main0_z')
     pulled = pulled.replace(' [[point_size]];', ';')   # a triangle mesh has no point size
     P = prims_for(out_bytes(pulled))
     # The vertex entries as functions; their resource parameters become the mesh entry's
@@ -151,8 +153,14 @@ def compose(vs_src, gs_src, reads):
     run_res = [m for m in (re.fullmatch(r'constant (.+?)& (\w+) \[\[buffer\((\d+)\)\]\]', p) for p in res) if m and int(m[3]) < RUN_SLOTS]
     run_ok = len(run_res) == len(res)
     head = f'metal::mesh<main0_out, dm_mesh_prim, {3 * P}, {P}, metal::topology::triangle> dm_m'
+    # When the kernel reads clip z (word 2), the GL entry (main0) runs main0_z first so the kernel sees the raw
+    # guest gl_Position.z (as main0_gs captures it) before the GL [-w, w] -> [0, w] depth remap reaches set_vertex.
+    z_fix = f'\n        dm_o.{words[2][4:]} = fma(dm_o.{words[2][4:]}, 0.5, dm_o.{words[3][4:]} * 0.5);' if raw_z else ''
     for name, args in entries.items():
         sfx = f'{name[5:]}{"" if P == PRIMS else f"_p{P}"}'
+        call_name = info['entry_z'] if raw_z and name == info['entry'] else name
+        call_args = entries[call_name]
+        fix = z_fix if raw_z and name == info['entry'] else ''
         body = f'''
     threadgroup float dm_rec[{3 * P * n}];
     uint dm_p0 = dm_tg * {P}u, dm_np = min({P}u, dm_d.count / 3u - dm_p0);
@@ -160,9 +168,9 @@ def compose(vs_src, gs_src, reads):
         uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;
         uint dm_ix = dm_d.itype == 0u ? dm_i : dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];
         uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;
-        main0_out dm_o = dm_vs_{name}({', '.join(args)});
+        main0_out dm_o = dm_vs_{call_name}({', '.join(call_args)});
+        {stores}{fix}
         dm_m.set_vertex(dm_t, dm_o);
-        {stores}
     }}
     if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
     threadgroup_barrier(mem_flags::mem_threadgroup);

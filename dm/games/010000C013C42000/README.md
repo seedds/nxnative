@@ -15,3 +15,7 @@ The Mac development host reached the Cathedral movement prompt on a fresh save a
 Standing still at the prompt on an Apple M6 running macOS 27.2.1, the host recorded 1,199 frames in 20 seconds (**59.95 fps**) at the game's own interval. Frame time was 16.67 ms at the median and 16.75 ms at the 95th percentile. The timing window excluded screenshot readbacks.
 
 Movement, later chapters, save reload and iOS remain unverified.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

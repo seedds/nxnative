@@ -34,3 +34,7 @@ On 2026-11-25, the user replayed the same offline match with `DM_FPS_TARGET=60` 
 
 - Bink reported a track-count mismatch three times. The replay also logged audio output underruns. Their audible effect and whether they are related remain unverified.
 - In-game DLC effects, online play, and iPhone gameplay remain unverified. The profile registers update 1.0.6.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

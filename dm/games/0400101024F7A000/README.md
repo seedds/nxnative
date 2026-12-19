@@ -35,3 +35,7 @@ The split found 43,590 shaders and 81,173 variation pairs. On chain `14a172aebde
 - Later gameplay and on-device free-signed iPhone validation remain open.
 - Eight compute shaders (FSR3's luma pyramid, local exposure, four depth downsamplers and two inpainting passes) use [push-constant image handles (`c[24]`)](../../../docs/reference/shaders.md#images-with-their-handle-in-nvn2-push-constants-c24); decoded by `img_push` / `NVN_RB_IMGQ` on chain `bb98d64bede3`, pending rebuild/retest in later scenes or non-DLSS graphics modes.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow. The opening showed no visible artifact from it.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports an 18-minute check of the profile build on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **54–60 fps** in the forest at 1.4–2.4 GB. Longer play remains untested.

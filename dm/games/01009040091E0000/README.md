@@ -26,3 +26,8 @@ Armor, sleeves, walls and floor grates in `c01p1` showed bright magenta patches.
 
 - [id Tech render programs in IDCL archives](../../../docs/reference/shaders.md#id-tech-render-programs-in-idcl-archives).
 - [Streamed textures kept stale in sampled descriptor pools](../../../docs/reference/rendering.md#streamed-textures-kept-stale-in-sampled-descriptor-pools).
+- [Passthrough geometry kernels that read clip z](../../../docs/reference/shaders.md#passthrough-geometry-kernels-that-read-clip-z).
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.2 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **15–39 fps** before composing clip-`z` passthrough geometry pairs into mesh libraries (310 of 534 variation pairs fell back to the compute path), and **52–60 fps** in the hospital and first fights (**33–39 → 60 fps** on the same save) with the clip-`z` mesh fix (now on `main`). Longer play remains untested.

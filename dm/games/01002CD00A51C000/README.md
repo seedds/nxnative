@@ -44,3 +44,7 @@ On 2026-11-23, Xcode 27.2 built `BabaIsYou.ipa` from the registered 1.0.12 profi
 - iPhone: sideload the unsigned IPA to verify launch and gameplay on device.
 - One boot's first audio callback came 216 ms late, and the host retried the AudioUnit (`[RED] audio #0: the device has not called back`); sound played after it. The later runs did not log it.
 - Only level 00 and the world map were played; later worlds, the level editor and the other languages are untested.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.0.12 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the first levels. Longer play remains untested.

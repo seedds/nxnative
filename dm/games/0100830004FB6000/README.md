@@ -30,3 +30,7 @@ In the Mac bring-up, the opening patrol-car scene and first intersection rendere
 
 - The unsigned iOS IPA built with `--romfs separate` and passed archive validation. It needs the 20.4 GiB game image copied once per version after sideloading.
 - The base build, later cases, other languages and gameplay on iOS await testing.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a 5-minute check on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from a late-November build: **30 fps** (game cap) while driving. Longer play remains untested.

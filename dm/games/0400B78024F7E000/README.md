@@ -38,3 +38,7 @@ On chain `8c76fb9e5c5b` (with `metalfe-32023.928.1` via `own_compilers.py`), the
 
 - Full 84,973-shader build, later gameplay beyond Ethan's house, final Mac app / iOS IPA builds, and on-device iPhone testing remain open.
 - The game enables [float blend clamp](../../../docs/reference/nvn-objects.md#float-blend-clamp-nvncommandbuffersetfloatblendclamp), which Metal cannot reproduce on floating-point overflow; the opening showed no visible artifact from it.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.1.0 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **38–60 fps** through the prologue and house with no OOM. Without an offline GPU pipeline archive (`--gpu` / `PSO_GPUS`), first-launch prebuild of all 135,879 variation pairs takes hours on-device; `DM_PSO_PREBUILD=0` skipped it and played cleanly. Longer play remains untested.

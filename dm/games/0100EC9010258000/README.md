@@ -46,3 +46,7 @@ On the Mac (2026-10-29, a short gameplay check): the publisher logos and the int
 - iPhone: an IPA from this profile is not built or tested. Resident memory reaches 2.6 GB on the Mac in stage 1.
 - Only stage 1's start was played; later stages, the other modes (Arcade, Boss Rush, Battle), two players and the other languages are untested. The sound was not listened to.
 - `DrawTexture` with blending on is drawn without it (a red line); this game's draw has blending off.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

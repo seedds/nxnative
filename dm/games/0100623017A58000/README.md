@@ -26,3 +26,7 @@ On the same M6 at 1920 × 1080, standing still 14–24 seconds into the scene wi
 ## Open
 
 Movement, combat, later scenes, the base version and iOS are unverified.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the menu and intro and **38–55 fps** on the bridge (CPU-limited). Longer play remains untested.

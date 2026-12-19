@@ -2216,6 +2216,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_dmsh_geometry.py` composes a vertex shader and a kernel that both carry the guarded helper, the kernel calling it, and compiles the result with Metal; it fails without the fix.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#found-on-this-game): 20 of its 31 variation pairs, with kernels `2c8dd0644ddf30d5` and `b3c54c3b1bf31e7c`, when [the split's pairs](#passthrough-geometry-shaders-drawn-by-the-vertex-shader) first asked for their libraries (2026-11-22). No earlier pair used the helper in its kernel.
 
+### Passthrough geometry kernels that read clip z
+
+- **Symptom:** `dmsh_build.py` skips or prints `mesh: the kernel reads clip z or nothing` (`variation pairs not composed`), leaving lean passthrough geometry pairs on the multi-pass compute path (`geometry compute path`: `no mesh library`).
+- **Cause:** `dmsh_mesh.compose` rejected any lean kernel whose `capture_reads` contained word `2` (`gl_Position.z`) because `dmsh_entry.vs_depth` already applies the GL `near = -w` remap (`fma(z, 0.5, w * 0.5)`) inside `main0`, whereas `main0_gs` captures the unmodified guest clip `z` before `vs_depth`.
+- **Fix:** `dmsh_mesh.compose` allows word `2` in `reads` (refusing only empty `reads`, or word `2` when the vertex shader writes `[[position]]` without a `main0_z` entry). In `dm_mesh_z` / `dm_mesh_run_z`, `dm_vs_main0_z` already produces the raw guest clip `z`; in `dm_mesh` / `dm_mesh_run`, when `2` is in both `reads` and `output_words`, the entry calls `dm_vs_main0_z`, stores the raw clip `z` into `dm_rec`, and then applies `fma(z, 0.5, w * 0.5)` before `dm_m.set_vertex`.
+- **Check:** `test_dmsh_geometry.py` (`test_compose_clip_z`) verifies capture-before-remap ordering in `dm_mesh` / `dm_mesh_run`, unmodified `z` in `dm_mesh_z` / `dm_mesh_run_z`, rejection of empty `reads` and missing `main0_z`, and Metal compilation for both `macosx` and `iphoneos`.
+- **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md#found-on-this-game) ([discussion #4230](https://github.com/seedds/nxnative/discussions/4230)): 310 of 534 variation pairs read clip `z`, holding an M4 iPad Pro to 15–39 fps (33–39 → 60 fps in the same hospital save once composed).
+
 ### Mesh geometry draws gathered into one dispatch
 
 - **Symptom:** a depth prepass of many small geometry-shader draws, drawn as mesh draws, leaves the GPU nearly idle: the per-pass profile (`DM_NVN_GPUPROF`) shows an idle gap before the pass that grows with its draw count (about 2.3 µs a draw), and the GPU counters show vertex-only time at about 4 % occupancy.

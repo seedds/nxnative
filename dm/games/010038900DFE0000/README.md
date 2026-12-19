@@ -24,3 +24,7 @@ In a 13-second window on the opening ferry on Apple M6 (macOS 27.2.1), the rende
 
 - **Resolved.** The split found zero shaders before it could read the game's pak. [Version 5 Unreal paks with shared shaders](../../../docs/reference/shaders.md#version-5-unreal-paks-with-shared-shaders)
 - **Checked.** The Unreal region matcher reports a warning because `nninitStartup` passes the address of a stack slot to `AllocateAddressRegion` at `main+0x7c2da8`. The actual reservation is 2 MiB and needs no size adjustment.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.0.0 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the 3D opening. Longer play remains untested.

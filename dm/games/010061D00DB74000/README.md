@@ -59,3 +59,7 @@ Update 1.0.2 (v131072) over the base game, SDK 8.2.0. Moon Studios' game (publis
 ## Found on this game
 
 - [Present interval 0 waits for no vsync](../../../docs/reference/frame-rate.md#present-interval-0-waits-for-no-vsync): the shader prewarm behind the first loading screen.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

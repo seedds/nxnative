@@ -32,3 +32,7 @@ The bundled prewarm list contains the 264 distinct render pipelines recorded thr
 - Audio started before pipeline preparation. In the original 30 fps tests, the first ten seconds logged 115 ms of silence from underruns without the list and 2,678 ms with it. At 60 fps, the audio capture run also logged 873 ms of underruns during episode loading. Neither 60 fps retest without audio capture reported underruns after startup.
 - The original 30 fps run logged two [slow Metal residency commits](../../../docs/reference/memory.md#upload-retirement-can-block-metal-4-feedback) of 183 and 115 ms during scene changes. Both completed and play continued.
 - Later gameplay, save reload, Shadows Edition, online features and the unpatched base game remain untested. Final Mac and iOS packaging and iPhone testing were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

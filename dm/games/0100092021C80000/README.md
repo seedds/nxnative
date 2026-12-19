@@ -29,3 +29,7 @@ Run `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` a
 ## Found on this game
 
 - [Foundation Engine Tiger shader libraries](../../../docs/reference/shaders.md#foundation-engine-tiger-shader-libraries).
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of unregistered build `v196608` on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in the intro and start of the game. Longer play remains untested.

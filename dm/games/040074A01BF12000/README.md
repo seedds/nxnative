@@ -14,6 +14,8 @@ A Switch 2 game: update v458752 over the base game, SDK 20.5.19 built for the Sw
 
 On an 11-inch M4 iPad Pro (8 GB RAM), Bananza built from `e5620b1a` stopped at `FATAL reserve guest AS` when installed with Sideloadly or run in LiveContainer 3.8.0. The profile requests a contiguous 9.75 GiB guest address range (`mem_reserve 0x270000000`), which exceeded the address space available without Extended Virtual Addressing on that setup. The game booted and played after Xcode signed it with both memory entitlements using a paid Apple Developer Program team. [Community report in issue #924](https://github.com/seedds/nxnative/issues/924#issuecomment-6584539618)
 
+In a separate late-November short check on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1), [discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **30–60 fps** in handheld mode with MetalFX (heavy areas settling at 30 fps).
+
 Save this plist as `bananza.entitlements`. `DM_ENTITLEMENTS` replaces the entire entitlement set, so the plist includes Increased Memory Limit and Extended Virtual Addressing.
 
 ```xml

@@ -28,3 +28,7 @@ Press Q and E together for L + R at the title screen. J confirms, K goes back, W
 ## Open
 
 - Camera feel and animation timing at 60 fps, later missions, add-on content and on-device iOS gameplay still need testing.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.1.5 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** aboard the Torrens. Longer play remains untested.

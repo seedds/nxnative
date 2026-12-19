@@ -11,3 +11,7 @@ Press A at the title and confirm Sweet difficulty. When the camera pulls back to
 Standing still at the mansion checkpoint on Apple M6 (macOS 27.3, windowed with audio and Metal HUD), frames 6001–7200 averaged **59.7 fps** over about 20 seconds. The four 300-frame windows measured 59.0, 60.2, 59.6 and 60.0 fps. No red diagnostics or audio underruns were logged.
 
 Combat controls, later levels, save and reload, the base release and iOS remain untested. Final Mac and iOS packages were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

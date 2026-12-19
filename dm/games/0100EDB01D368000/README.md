@@ -22,3 +22,7 @@ The base version alone, later gameplay, save reload and iOS remain unverified. F
 ## Frame rate
 
 On an Apple M6 running macOS 27.3 (26C62), the windowed development host rendered **59.9 fps** at 1920×1080 with audio and the Metal HUD enabled. Standing still at the first movement prompt, 899 frames in seconds 64–79 of the frame log had a median frame time of 16.67 ms and p95 of 16.72 ms. The game requested one refresh per frame. The 60 Hz display link took one frame per tick throughout the sample. Metal returned [no positive presentation timestamps](../../../docs/reference/frame-rate.md#a-virtual-display-reports-every-drawable-without-a-presentation-time), so the on-screen rate could not be measured independently.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).

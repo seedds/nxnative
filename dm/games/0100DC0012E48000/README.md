@@ -38,3 +38,7 @@ Windowed Mac development host on Apple M6 (16 GB), macOS 27.3 (`26C62`), audio a
 ## Open
 
 Circuit races, later championships, garage customization, multiplayer/LAN, save reload after career progress, base-only (`v0`) play, and iOS remain untested. Final Mac app and iOS IPA builds were skipped.
+
+## iPad community report
+
+[Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports a short check of build 1.0.2 on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main`: **60 fps** in a race. Longer play remains untested.

@@ -797,10 +797,11 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         setenv("DM_PSO_USER", user_file.UTF8String, 1);
         setenv("DM_SAVE", save_dir.UTF8String, 1);
 
-        pso_key k0 = {0}, k1 = {0}, k2 = {0}, k_depth = {0};
+        pso_key k0 = {0}, k1 = {0}, k2 = {0}, k3 = {0}, k_depth = {0};
         k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
         k1 = k0; k1.chmask = 2;
         k2 = k0; k2.chmask = 7;
+        k3 = k0; k3.chmask = 1;
         k_depth.dfmt = MTLPixelFormatDepth32Float; k_depth.samples = 1;
         NvShader *vs_k = [NvShader new], *ms_k = [NvShader new], *fs_k = [NvShader new];
         strcpy(vs_k->key, "warm-vs"); strcpy(ms_k->key, "warm-ms"); ms_k->stage = 4; strcpy(fs_k->key, "warm-fs"); fs_k->stage = 1;
@@ -812,7 +813,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         if (!strcmp(mode, "--compile-only-progress-cold")) {
             NSString *user_txt = [NSString stringWithFormat:@"%@%@", row(&k0, 0), row(&k1, 0)];
             NSString *seed_txt = [NSString stringWithFormat:@"%@R\t%s\nM\t-\t%s\n", row(&k2, 0), h_depth, h_ms];
-            NSString *dl_txt = [NSString stringWithFormat:@"M\t-\t%s\n", h_ms];
+            NSString *dl_txt = row(&k3, 0);
             EXPECT("progress cold: wrote user list", 1, [user_txt writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
             EXPECT("progress cold: wrote seed list", 1, [seed_txt writeToFile:seed_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
             EXPECT("progress cold: wrote dl list", 1, [dl_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -938,6 +939,94 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
             for (NSString *lf in live)
                 EXPECT("pm compile-only warm: arch_sweep preserved steady-frame compute archive file", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:lf]]);
         }
+    } else if (!strncmp(mode, "--compile-only-dedup-", 21)) {
+        // Cross-list and file-hash deduplication under warm_keys.bin (#4215).
+        NSString *multi = [arch stringByAppendingPathComponent:@"dedup_lists"];
+        NSString *seed_dir = [multi stringByAppendingPathComponent:@"seed"];
+        NSString *dl_dir = [multi stringByAppendingPathComponent:@"dl"];
+        NSString *save_dir = [dl_dir stringByAppendingPathComponent:@"save"];
+        [NSFileManager.defaultManager createDirectoryAtPath:seed_dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [NSFileManager.defaultManager createDirectoryAtPath:save_dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *shmap_file = [seed_dir stringByAppendingPathComponent:@"shader_map.tsv"];
+        NSString *seed_file = [seed_dir stringByAppendingPathComponent:@"pso_manifest.tsv"];
+        NSString *user_file = [multi stringByAppendingPathComponent:@"pso_user.tsv"];
+        NSString *dl_file = [dl_dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+        NSString *shmap_txt = @"warm-vs\tvertex\nwarm-fs\tpixel\nwarm-ms\tmesh\nwarm-cs\tcompute\n";
+        EXPECT("dedup: wrote shader_map.tsv", 1, [shmap_txt writeToFile:shmap_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        g_shmap_path = shmap_file;
+        unsetenv("DM_PSO_MANIFEST");
+        setenv("DM_PSO_USER", user_file.UTF8String, 1);
+        setenv("DM_SAVE", save_dir.UTF8String, 1);
+
+        pso_key k0 = {0}, k1 = {0}, k2 = {0}, k_depth = {0};
+        k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
+        k1 = k0; k1.chmask = 2;
+        k2 = k0; k2.chmask = 7;
+        k_depth.dfmt = MTLPixelFormatDepth32Float; k_depth.samples = 1;
+        NvShader *vs_k = [NvShader new], *ms_k = [NvShader new], *fs_k = [NvShader new];
+        strcpy(vs_k->key, "warm-vs"); strcpy(ms_k->key, "warm-ms"); ms_k->stage = 4; strcpy(fs_k->key, "warm-fs"); fs_k->stage = 1;
+        pso_skey sk_depth = {0}, sk_ms = {0}; char h_depth[sizeof(pso_skey) * 2 + 1], h_ms[sizeof(pso_skey) * 2 + 1];
+        pso_skey_from(&k_depth, vs_k, nil, 0, NULL, &sk_depth); pso_skey_hex(&sk_depth, h_depth);
+        pso_key km = {0}; km.cfmt[0] = MTLPixelFormatRGBA8Unorm; km.samples = 1; km.chmask = 15;
+        pso_skey_from(&km, ms_k, fs_k, 0, NULL, &sk_ms); pso_skey_hex(&sk_ms, h_ms);
+        NSString *seed_txt = [NSString stringWithFormat:@"%@R\t%s\nM\t-\t%s\n", row(&k0, 0), h_depth, h_ms];
+
+        if (!strcmp(mode, "--compile-only-dedup-cold")) {
+            NSString *user_txt = [NSString stringWithFormat:@"%@R\t%s\n%@", row(&k0, 0), h_depth, row(&k1, 0)];
+            EXPECT("dedup cold: wrote seed", 1, [seed_txt writeToFile:seed_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            EXPECT("dedup cold: wrote identical dl", 1, [seed_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            EXPECT("dedup cold: wrote overlapping user", 1, [user_txt writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_start();
+            EXPECT("dedup cold: prepares 4 unique rows across 3 lists (not 9)", 4, atomic_load(&g_warm_done));
+            EXPECT("dedup cold: compiles 1 R base + 1 M", 2, atomic_load(&g_warm_compiled));
+            warm_claim();
+            EXPECT("dedup cold: hydrates depth-only R row once", 1, g_pso.n == 1 && g_warm_claim_rps == 1);
+            EXPECT("dedup cold: saves 2 warm_keys records (identical dl skipped)", 2, (int)warm_keys_load().count);
+        } else if (!strcmp(mode, "--compile-only-dedup-warm")) {
+            warm_start();
+            EXPECT("dedup warm: 0 compiles", 0, atomic_load(&g_warm_compiled));
+            EXPECT("dedup warm: counts 4 unique rows (3 cached arch + 1 cached depth-only)", 4, atomic_load(&g_warm_done));
+            EXPECT("dedup warm: counts 3 unique arch_hits (identical dl not double-counted)", 3, atomic_load(&g_warm_arch_hits));
+            EXPECT("dedup warm: loads only 1 shader for cached depth-only row", 1, g_warm_shaders);
+            warm_claim();
+            EXPECT("dedup warm: hydrates depth-only R row once", 1, g_pso.n == 1 && g_warm_claim_rps == 1);
+        } else if (!strcmp(mode, "--compile-only-dedup-dl-update")) {
+            // Downloaded list adds 1 new compute row on top of seed's 3 rows: seed hits cache, dl prepares only its 1-row delta,
+            // and user re-deduplicates against seed+dl (preparing only k1; warm-ms from seed is never loaded).
+            NSString *dl_txt = [seed_txt stringByAppendingString:@"C\twarm-cs\n"];
+            EXPECT("dedup dl-update: wrote updated dl", 1, [dl_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_start();
+            EXPECT("dedup dl-update: compiles only the 1 new compute row", 1, atomic_load(&g_warm_compiled));
+            EXPECT("dedup dl-update: counts 5 unique rows total", 5, atomic_load(&g_warm_done));
+            EXPECT("dedup dl-update: counts 1 compute and 1 mesh pipeline", 1, g_warm_cps == 1 && g_warm_mps == 1);
+            EXPECT("dedup dl-update: never loads warm-ms from cached seed", 1, g_warm_shaders <= 3);
+            EXPECT("dedup dl-update: saves 3 warm_keys records (seed, dl, user)", 3, (int)warm_keys_load().count);
+        } else if (!strcmp(mode, "--compile-only-dedup-covered")) {
+            // User list becomes a strict subset of seed + dl (different bytes/hash from both): caches as a 0-row record.
+            NSString *user_txt = [NSString stringWithFormat:@"%@C\twarm-cs\n", row(&k0, 0)];
+            EXPECT("dedup covered: wrote subset user", 1, [user_txt writeToFile:user_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_start();
+            EXPECT("dedup covered: 0 compiles", 0, atomic_load(&g_warm_compiled));
+            EXPECT("dedup covered: counts 4 unique rows", 4, atomic_load(&g_warm_done));
+            EXPECT("dedup covered: loads only 1 shader (cached depth-only)", 1, g_warm_shaders);
+            EXPECT("dedup covered: saves 3 records including 0-row user record", 3, (int)warm_keys_load().count);
+        } else if (!strcmp(mode, "--compile-only-dedup-covered-hit")) {
+            warm_start();
+            EXPECT("dedup covered-hit: 0 compiles", 0, atomic_load(&g_warm_compiled));
+            EXPECT("dedup covered-hit: counts 4 unique rows", 4, atomic_load(&g_warm_done));
+            EXPECT("dedup covered-hit: counts 3 unique arch_hits", 3, atomic_load(&g_warm_arch_hits));
+            EXPECT("dedup covered-hit: loads only 1 shader (cached depth-only)", 1, g_warm_shaders);
+        } else if (!strcmp(mode, "--compile-only-dedup-prior-changed")) {
+            // Downloaded list drops C\twarm-cs\n (replacing it with k2) while user list (k0 + C\twarm-cs\n) stays unchanged:
+            // user's dependent record hash must invalidate so C\twarm-cs\n is prepared from user.
+            NSString *dl_txt = [seed_txt stringByAppendingString:row(&k2, 0)];
+            EXPECT("dedup prior-changed: rewrote dl without compute row", 1, [dl_txt writeToFile:dl_file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_start();
+            EXPECT("dedup prior-changed: 0 compiles (already archived)", 0, atomic_load(&g_warm_compiled));
+            EXPECT("dedup prior-changed: invalidated user record and prepared compute row", 1, g_warm_cps);
+            EXPECT("dedup prior-changed: counts 5 unique rows", 5, atomic_load(&g_warm_done));
+            EXPECT("dedup prior-changed: counts 4 unique arch_hits", 4, atomic_load(&g_warm_arch_hits));
+        }
     }
     printf("t_pso_warm %s: %d checks, %d failed\n", mode, checks, failed);
     return failed != 0;
@@ -994,6 +1083,20 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
         EXPECT(mode.UTF8String, 0, pmok ? pmt.terminationStatus : 1);
     }
     [NSFileManager.defaultManager removeItemAtPath:pm_arch error:nil];
+    char dedup_tmpl[] = "/tmp/t_pso_warm_dedup.XXXXXX";
+    if (!mkdtemp(dedup_tmpl)) { EXPECT("compile-only dedup archive dir", 1, 0); return; }
+    NSString *dedup_arch = @(dedup_tmpl);
+    for (NSString *mode in @[@"--compile-only-dedup-cold", @"--compile-only-dedup-warm", @"--compile-only-dedup-dl-update",
+                             @"--compile-only-dedup-covered", @"--compile-only-dedup-covered-hit", @"--compile-only-dedup-prior-changed"]) {
+        NSTask *dt = [NSTask new];
+        dt.executableURL = [NSURL fileURLWithPath:@(self_path)];
+        dt.arguments = @[mode, dir, dedup_arch];
+        NSError *derr = nil;
+        int dok = [dt launchAndReturnError:&derr];
+        if (dok) [dt waitUntilExit];
+        EXPECT(mode.UTF8String, 0, dok ? dt.terminationStatus : 1);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:dedup_arch error:nil];
 }
 
 int main(int argc, char **argv) { @autoreleasepool {

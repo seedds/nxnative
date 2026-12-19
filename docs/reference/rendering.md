@@ -874,6 +874,12 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `DM_NVN_PASSDUMP` shows the scissored `clear drawn as a triangle` lines in a pass that loads, and no `C … cleared to` load-action clear of that target in a later pass of the frame.
 - **Found on:** FINAL FANTASY IX (`01007EF00B094000`, no profile in the repository): each field frame clears the window whole, then clears the 4:3 field view (scissor 189,0 1542x1080) as a triangle and draws the backgrounds and characters in that pass; the whole clear landed in the UI pass, so fields showed only the UI. Battles, which clear the whole window, were unaffected.
 
+### Clear-only passes swallowed pending draw-pass barriers under `DM_NVN_BARRIER=game`
+
+- **Cause:** internal zero-draw clear passes (`rp_begin_ex(1)`: `lc_land_group`, `rp_flush_at`, duplicate-slot clear conflict and dual-source `pend_hi` clears in `nvn_mtl.m`) opened through `enc_r_begin_pass` and ended through `enc_r_end_pass`. That unconditionally cleared `g_game_barrier = 0` and set `g_last_end_relaxed = 1`, so a pending `ORDER_PRIMITIVES` / `ORDER_INDIRECT_DATA` barrier or an unrelaxed boundary (after MetalFX/DLSS `mfx_order` or cross-queue `mtl_queue_activate`) was consumed by the clear pass instead of the draw pass immediately following it — leaving the draw pass's vertex, task/mesh or indirect fetch unordered against the cleared target or earlier work.
+- **Fix:** `enc_r_begin_pass_ex(pd, clear_only)` and `rp_end_at` (`nvn_mtl.m`) make `clear_only == 1` passes transparent to draw-pass barrier state: they do not clear `g_game_barrier`, take the relaxed entry branch when `g_last_end_relaxed` was already set (moving the single full consumer barrier to the real draw pass after them), and end with `m4_end` when opened with `g_last_end_relaxed == 0` so the next draw pass still takes its full consumer barrier.
+- **Check:** `clear_only_barrier_transparency` in `dm/gfx/tests/t_lazy_clear_order.m` checks `lc_land_group` after `ORDER_PRIMITIVES | INVALIDATE_TEXTURE`, `rp_flush` after `ORDER_INDIRECT_DATA`, relaxed clear-only passes with no barrier, and clear-only passes after `g_last_end_relaxed == 0` under `MTL_DEBUG_LAYER=1` and `DM_NVN_BARRIER=game`.
+
 ### A channel mask that covers every channel is a whole clear
 
 - **Symptom:** `texture clear case not implemented … mask 0x1`.

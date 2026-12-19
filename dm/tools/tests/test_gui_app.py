@@ -64,6 +64,18 @@ class GuiPrivacyKeys(unittest.TestCase):
         self.assertLessEqual(set(game), set(self.gui.get('NSBonjourServices', [])))
 
 
+class GuiNotAGame(unittest.TestCase):
+    def test_not_labelled_a_game(self):
+        # The GUI is a build/launcher tool, not a game: a games category triggers macOS Game Mode
+        # while the GUI is frontmost and starves background apps' audio (docs/reference/frame-rate.md).
+        gui = gui_info_plist()
+        category = gui.get('LSApplicationCategoryType')
+        self.assertIsInstance(category, str)
+        self.assertTrue(category.strip())
+        self.assertNotIn('games', category.lower())
+        self.assertIs(gui.get('LSSupportsGameMode'), False)
+
+
 class GuiRepoBundle(unittest.TestCase):
     def test_required_build_files_are_included_and_non_runtime_files_excluded(self):
         included = {arc for _, arc in bundle_repo.iter_bundle_files(REPO)}

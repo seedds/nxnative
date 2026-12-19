@@ -63,6 +63,8 @@ fi
 # A game started from here runs as this app's child, so macOS holds this app responsible for its Bluetooth (DM_SW2), microphone (DM_MIC) and
 # local network (DM_NETWORK=lan) requests and reads the strings from this Info.plist, not the game's: without the Bluetooth or microphone
 # string, macOS ends the game at its first request for it (docs/frontends.md, Privacy permissions on Mac; dm/tools/tests/test_gui_app.py).
+# Not a game: keep a non-game category and LSSupportsGameMode false so gamepolicyd does not enable Game Mode while the GUI is frontmost
+# and throttle background apps' audio (docs/reference/frame-rate.md, macOS Game Mode on the Mac GUI makes other apps' audio crackle).
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -87,7 +89,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSApplicationCategoryType</key>
-    <string>public.app-category.games</string>
+    <string>public.app-category.developer-tools</string>
+    <key>LSSupportsGameMode</key>
+    <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>

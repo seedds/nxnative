@@ -788,6 +788,15 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `test_nsp_mac_app.py` checks the key. To see a game's state: `/usr/bin/log show --last 10m --predicate 'process == "gamepolicyd"' --style compact | grep -E "Found game|Game mode|DPS"`.
 - **Not checked:** a game packed with the key false (the reporter's runs turned Game Mode off with the Game Overlay switch and with the category); other Apple chips; iOS, whose project still declares the key true (the same collapse is only suspected there, PR #314).
 
+### macOS Game Mode on the Mac GUI makes other apps' audio crackle
+
+- **Symptom:** while the Mac GUI (`NxNative.app`, `org.nxnative.gui`) is frontmost—even idle with no build or game running—audio playing in another app (such as Chrome) crackles, and stops crackling as soon as the GUI loses focus. `gamepolicyd` logs `Found game ... labelReason=Plist category type`, `Game mode enabled` and `Set DPS to 2`, background audio renderer priority drops (97 → 4), and `coreaudiod` logs `ClientHALIODurationExceededBudget` / `SafetyViolationOccurred` IO overloads.
+- **Cause:** `gui/build_app.sh` declared `LSApplicationCategoryType` as `public.app-category.games` with no `LSSupportsGameMode`, so `gamepolicyd` classified the GUI itself as a game and activated Game Mode whenever it was frontmost, lowering background process priority. Packed game apps (`dm/mac/pack_app.py`) already opt out with `LSSupportsGameMode` false, and games launched from the GUI are separate bundles.
+- **Fix:** `gui/build_app.sh` sets `LSApplicationCategoryType` to `public.app-category.developer-tools` (removing `labelReason=Plist category type`) and writes `LSSupportsGameMode` false.
+- **Limit:** macOS remembers apps it has previously labelled as games ([above](#macos-game-mode-holds-the-gpu-at-its-lowest-clock)). Whether changing the category clears an existing label for `org.nxnative.gui` on an already-affected Mac is **open**; if `gamepolicyd` still logs `Found game` after updating, turn Game Mode off for it once in the Game Overlay.
+- **Found on:** Mac GUI (`org.nxnative.gui`) on an M-series MacBook Pro, macOS 27.2, Chrome 158 ([GitHub issue #4227](https://github.com/seedds/nxnative/issues/4227)).
+- **Check:** `dm/tools/tests/test_gui_app.py` (`GuiNotAGame.test_not_labelled_a_game`) checks `gui/build_app.sh`'s `Info.plist`. On a Mac, verify with `/usr/bin/log show --last 10m --predicate 'process == "gamepolicyd"' --style compact | grep -E "Found game|Game mode"`.
+
 ### A game's own 30 fps fallback held by the GPU clock its longer hold lowered
 
 - **Symptom:** on the Mac, in a window, a game that picks its own present interval drops from 60 to 30 fps in a heavy moment and stays there for tens of seconds, until a pause or a view of a wall, then snaps back to 60 and holds it. The `[nvn] timing` lines show the same draws a frame taking much longer on the GPU at 30 fps than at 60; no `[RED]` line, thermal state -1, `the game sets present interval 1 → 2`.

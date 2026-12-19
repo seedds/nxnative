@@ -12,11 +12,76 @@ module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }
-int dm_opmode(void) { return 1; }
+static int g_test_ounce;
+int dm_sdk_ounce(void) { return g_test_ounce; }
+static int g_test_opmode = 1;
+int dm_opmode(void) { return g_test_opmode; }
+static int g_test_tv_w, g_test_tv_h;
+int dm_vi_docked_res(int *w, int *h) {
+    if (!g_test_opmode || !g_test_tv_w) return 0;
+    *w = g_test_tv_w; *h = g_test_tv_h;
+    return 1;
+}
 static _Atomic int g_vk_frame_ticks;
 void dm_guest_frame_tick(void) { atomic_fetch_add(&g_vk_frame_ticks, 1); }
 static int checks, fails;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+static void test_surface_extent(void) {
+    for (int ounce = 0; ounce <= 1; ounce++) {
+        for (int docked = 0; docked <= 1; docked++) {
+            g_test_ounce = ounce; g_test_opmode = docked;
+            VkSurfaceCapabilitiesKHR caps;
+            VkResult result = h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps);
+            uint32_t w = (ounce || docked) ? 1920 : 1280, h = (ounce || docked) ? 1080 : 720;
+            CHECK(result == VK_SUCCESS && caps.currentExtent.width == w && caps.currentExtent.height == h,
+                  "Switch %d %s surface is %ux%u, got %ux%u", ounce + 1, docked ? "docked" : "handheld",
+                  w, h, caps.currentExtent.width, caps.currentExtent.height);
+            CHECK(caps.maxImageExtent.width == 1920 && caps.maxImageExtent.height == 1080,
+                  "Switch %d %s default maxImageExtent stays 1920x1080, got %ux%u", ounce + 1,
+                  docked ? "docked" : "handheld", caps.maxImageExtent.width, caps.maxImageExtent.height);
+        }
+    }
+    const uint32_t tiers[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    for (unsigned i = 0; i < sizeof tiers / sizeof *tiers; i++) {
+        g_test_ounce = 1; g_test_opmode = 1; g_test_tv_w = tiers[i][0]; g_test_tv_h = tiers[i][1];
+        VkSurfaceCapabilitiesKHR caps;
+        VkResult result = h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps);
+        uint32_t want_max_w = tiers[i][0] > 1920 ? tiers[i][0] : 1920;
+        uint32_t want_max_h = tiers[i][1] > 1080 ? tiers[i][1] : 1080;
+        CHECK(result == VK_SUCCESS && caps.currentExtent.width == tiers[i][0] && caps.currentExtent.height == tiers[i][1],
+              "Switch 2 docked surface matches VI tier %ux%u", tiers[i][0], tiers[i][1]);
+        CHECK(caps.maxImageExtent.width == want_max_w && caps.maxImageExtent.height == want_max_h,
+              "Switch 2 docked maximum is %ux%u for VI tier %ux%u, got %ux%u",
+              want_max_w, want_max_h, tiers[i][0], tiers[i][1], caps.maxImageExtent.width, caps.maxImageExtent.height);
+        VkPhysicalDeviceSurfaceInfo2KHR info2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+        VkSurfaceCapabilities2KHR caps2 = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+        VkResult result2 = h_vkGetPhysicalDeviceSurfaceCapabilities2KHR(NULL, &info2, &caps2);
+        CHECK(result2 == VK_SUCCESS && caps2.surfaceCapabilities.currentExtent.width == tiers[i][0] &&
+              caps2.surfaceCapabilities.currentExtent.height == tiers[i][1] &&
+              caps2.surfaceCapabilities.maxImageExtent.width == want_max_w &&
+              caps2.surfaceCapabilities.maxImageExtent.height == want_max_h,
+              "Capabilities2 matches VI tier %ux%u", tiers[i][0], tiers[i][1]);
+    }
+    // Switch 1 docked ignores Switch 2 TV tiers; Switch 2 handheld stays 1080p even when a docked tier is configured
+    g_test_tv_w = 2560; g_test_tv_h = 1440;
+    g_test_ounce = 0; g_test_opmode = 1;
+    VkSurfaceCapabilitiesKHR caps;
+    CHECK(h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps) == VK_SUCCESS &&
+          caps.currentExtent.width == 1920 && caps.currentExtent.height == 1080 &&
+          caps.maxImageExtent.width == 1920 && caps.maxImageExtent.height == 1080,
+          "Switch 1 docked ignores 1440p TV tier (got %ux%u, max %ux%u)",
+          caps.currentExtent.width, caps.currentExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height);
+    g_test_ounce = 1; g_test_opmode = 0;
+    CHECK(h_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(NULL, NULL, &caps) == VK_SUCCESS &&
+          caps.currentExtent.width == 1920 && caps.currentExtent.height == 1080 &&
+          caps.maxImageExtent.width == 1920 && caps.maxImageExtent.height == 1080,
+          "Switch 2 handheld stays 1920x1080 with 1440p TV tier configured (got %ux%u, max %ux%u)",
+          caps.currentExtent.width, caps.currentExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height);
+    g_test_tv_w = g_test_tv_h = 0;
+    g_test_ounce = 0;
+    g_test_opmode = 1;
+}
 
 enum { CYCLES = 140, FRAMES = 3, IMAGES = 3 };   // more cycles than the present path's window-texture list holds (128)
 
@@ -271,6 +336,7 @@ int main(void) {
         g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(64, 32);
     }
     test_present_modes_and_mailbox();
+    test_surface_extent();
     test_ownership_and_timeouts();
     test_map_memory_lifetime();
     int ticks_before = atomic_load(&g_vk_frame_ticks);

@@ -1021,6 +1021,7 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)
+    if j['stage'] == 'ps': src = dmsh_rewrite.discard_late(src)[0]   # a discard the shader runs on from to its outputs: made once, at the end (see discard_late)
     open(msl, 'w').write(src)
     spill, loop_sites = 0, []
     mesh = j.get('mesh_stage')

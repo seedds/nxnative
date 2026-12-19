@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), a discard that runs on to main0's single return moved to that return (discard_late), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -1849,6 +1849,77 @@ def discard_unify(msl):
     if not e or e['ret'] not in ('main0_out', 'void'): return msl, 0
     body, k = _discard_unify(msl[e['head']:e['end']], msl, ret_kind=e['ret'], main_start=e['start'])
     return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
+
+
+# A discard whose path goes on to the shader's normal end: one discard at the end instead. Maxwell's `KIL` marks the pixel and the program runs on; a game's compiler often emits no
+# `EXIT` after it, so the translated main0 calls `discard_fragment()` near its top and then computes and writes every output (The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition's
+# leaves, `f9ea0474b0ead39f`: two discards, then 1,240 lines of MSL with eight more samples and one `return out;`). Apple's optimizing compiler gets that wrong on Apple GPUs
+# (measured on an M2 Max, macOS 27.2.1, metal 32023.928, GitHub issue #4235): the discarded pixels do not keep what is behind them, they take whatever the tile memory held, other
+# tiles of other passes, differently in every frame. The same source at -O0 is right, and so is this one. discard_outputs and discard_unify take the shapes with a discarded early
+# return; they leave this one alone. See docs/reference/shaders.md, A discard that the shader runs on from.
+_LATE_BODY_UNSAFE = re.compile(r'\bgoto\b|\bdm_late\b')
+_LATE_LANE_UNSAFE = re.compile(r'\b(?:simd_\w+|quad_(?:all|any|ballot|is_|vote)\w*|spvSubgroup\w*)\s*\(|\bsimd_is_helper_thread\b')
+_LATE_STORE = re.compile(r'\batomic_\w+\s*\(|\.write\s*\(|\.atomic_\w+\s*\(|\baccess::(?:write|read_write)\b')
+# The host's own read mark (dmsh_reflect.py POOL_MARK) is no store of the game's: it records that a texture was sampled, which a pixel discarded after the sample did too
+_LATE_POOL_MARK = re.compile(r'^template<typename P> [^\n]*\bdm_pool_mark\([^\n]*\n\{\n.*?^\}\n', re.M | re.S)
+_LATE_UNSAFE_ARR = re.compile(r'(?:template<[^>]*>\s*)?\bstruct spvUnsafeArray\s*\{')
+_LATE_CONST_DEVICE = re.compile(r'\b(?:const\s+device|device\s+const)\b')
+_LATE_DEVICE = re.compile(r'\b(?:device|coherent)\b')
+
+
+def _strip_unsafe_array(code):
+    while True:
+        m = _LATE_UNSAFE_ARR.search(code)
+        if not m: return code
+        try: end = block_end(code, m.end() - 1) + 1
+        except ValueError: return code
+        code = code[:m.start()] + code[end:]
+
+
+def _writes_memory(code):   # whether comment-stripped msl can store anything but its outputs: a pixel discarded at the end would make stores a discarded pixel must not make
+    code = _strip_unsafe_array(_LATE_POOL_MARK.sub('', code))
+    return bool(_LATE_STORE.search(code)) or bool(_LATE_DEVICE.search(_LATE_CONST_DEVICE.sub('', code)))
+
+
+def discard_late(msl):
+    """→ (msl whose discards are noted in `dm_late` and made once, before main0's single `return out;`, the number of discards moved).
+    Only for a single-exit `main0_out main0(...)` that writes an output after a discard and stores to no memory. Implicit-LOD samples keep their quads,
+    since no pixel leaves earlier than it did, and restricting to a single `return out;` avoids introducing multiple discard-return branches (Metal 4 #1723)
+    or rewriting single-discard early-return shaders that `discard_unify` intentionally left untouched.
+    Unchanged (0) when a discard is already followed by its own return (discard_unify's exits), when `main0` has more than one `return`, has its body
+    shared already, returns anything but `main0_out`, uses `goto`, or uses subgroup/quad-vote/helper-lane queries."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body = msl[e['head']:e['end']]; masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    code = _DISCARD_COMMENT.sub(' ', msl)
+    if _LATE_BODY_UNSAFE.search(masked) or _LATE_LANE_UNSAFE.search(code) or _writes_memory(code): return msl, 0
+    raw, lines = body.splitlines(True), masked.splitlines()
+    decl = next((i for i, l in enumerate(lines) if l.rstrip() == '    main0_out out = {};'), None)
+    calls = [i for i, l in enumerate(lines) if 'discard_fragment' in l]
+    if decl is None or not calls or calls[0] < decl or any(lines[i].strip() != 'discard_fragment();' for i in calls): return msl, 0
+    if not any(re.search(r'\bout\.', l) for l in lines[calls[0]:]): return msl, 0
+    if any(next((l.strip() for l in lines[i + 1:] if l.strip()), '') == 'return out;' for i in calls): return msl, 0
+    rets = [i for i, l in enumerate(lines) if re.search(r'\breturn\b', l)]
+    if len(rets) != 1 or lines[rets[0]].strip() != 'return out;': return msl, 0
+    # a return under an unbraced `if` has no room for the discard before it
+    insert = rets[0]
+    prev = insert - 1
+    while prev >= 0 and not lines[prev].strip(): prev -= 1
+    if prev >= 0 and lines[prev].strip() == 'dm_blend0(out, dm_blend);':
+        insert = prev
+        prev -= 1
+        while prev >= 0 and not lines[prev].strip(): prev -= 1
+    if prev < 0 or lines[prev].strip()[-1:] not in (';', '{', '}', ':'): return msl, 0
+    ind = raw[rets[0]][:len(raw[rets[0]]) - len(raw[rets[0]].lstrip())]
+    call_set = set(calls)
+    parts = []
+    for i, l in enumerate(raw):
+        if i == insert: parts.append(f'{ind}if (dm_late)\n{ind}{{\n{ind}    discard_fragment();\n{ind}    return out;\n{ind}}}\n')
+        parts.append(l.replace('discard_fragment();', 'dm_late = true;', 1) if i in call_set else l)
+        if i == decl: parts.append('    bool dm_late = false;\n')
+    return msl[:e['head']] + ''.join(parts) + msl[e['end']:], len(calls)
 
 
 def blend_zero(msl):

@@ -72,6 +72,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Check:** `t_movie_avc` (`frame_rate_format`) verifies `Configure` → `GetOutputFormat` / `GetOutputBufferFormat` propagation (60, 24), default 30 when omitted or zero, and omission on audio decoders.
 - **Found on:** [Stella of The End](../../dm/games/01007200201C8000/README.md) ([PR #1674](https://github.com/seedds/nxnative/pull/1674)) and [Summer Pockets REFLECTION BLUE](../../dm/games/0100273013ECA000/README.md) ([PR #1677](https://github.com/seedds/nxnative/pull/1677)).
 
+### AAC below 48 kHz is decoded to 48 kHz
+
+- **Symptom:** a movie's sound plays at twice the speed and stutters, a gap after every packet; the host log shows the movie's AudioOut underrunning in about half its device callbacks (`audio #1 device callbacks 2000: … 925 underruns, 4538.0 ms zero-padded`) while the game's own output has none.
+- **Cause:** `audout` takes 48 kHz only, and a movie player may copy each decoded AAC frame into its 48 kHz `AudioOut` as it comes, without resampling. The host decoded AAC at the stream's own rate, so a 24 kHz stream's 1,024-sample frame filled 21 ms of a 43 ms slot (Pikmin 3 Deluxe's opening movie: 2,239 packets = 95.5 s of movie, 47.8 s appended).
+- **Fix:** `md_aac_open` (`hle_movie.c`) decodes AAC to 48 kHz (AudioToolbox's converter resamples), `md_format` reports `sample-rate` 48000 (`md_out_rate`), and `GetOutputBufferSize` grows by the factor (8,192 bytes for 24 kHz stereo). A 48 kHz stream is decoded and sized as before; a player that reads `sample-rate` and resamples gets data and rate that agree. Vorbis is unchanged.
+- **Check:** `t_movie_vpx` (`aac_resample_24k`): a 1 kHz tone encoded at 24 kHz decodes to 2,048 frames a packet within the advertised size and still measures 1 kHz; the reported rate is 48 kHz. Pikmin 3 Deluxe's opening movie afterwards: 97.8 s of movie, 97.1 s appended.
+- **Found on:** [Pikmin 3 Deluxe 1.2.0](../../dm/games/0100F4C009322000/README.md).
+
 ### `nv12-colorspace` picks the game's YUV matrix
 
 - **Symptom:** a movie decodes and its sound plays, but the picture is black: `DM_MOVIE_TRACE=1` shows pictures coming out, the pass dump shows the two planes uploaded and one quad drawn, and the uniform block of the conversion shader (`DM_NVN_CBDUMP`) is all zeros.

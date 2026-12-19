@@ -675,6 +675,11 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     return md_vorbis_emit(d, slot, (size_t)((prev + cur) / 4) * ch);
 }
 // ---------- AAC ----------
+// AAC is decoded to 48 kHz whatever the stream's rate, and reported so (md_out_rate): audout takes 48 kHz only, and Pikmin 3 Deluxe's movie player copies each decoded frame into
+// its 48 kHz AudioOut as it comes. Its opening movie is 24 kHz AAC: at the stream's rate each 1,024-sample packet filled 21 ms of a 43 ms slot, so the sound played at twice the
+// speed with a gap after every packet (2,239 packets = 95.5 s of movie, 47.8 s appended; 925 of 2,000 device callbacks underran). A player that reads "sample-rate" and resamples
+// itself still gets data and rate that agree. AudioToolbox's converter decodes and resamples in one step.
+#define MD_AAC_OUT_RATE 48000
 // The demuxer hands over raw AAC frames (1024 samples each) and the AudioSpecificConfig in csd-0. AudioToolbox takes the configuration as an MPEG-4 ES descriptor (the magic cookie built
 // here as FFmpeg's AudioToolbox decoder builds it); without csd-0 an AAC-LC configuration is made from the sample rate and channel count
 static uint8_t *esds_descr(uint8_t *p, int tag, unsigned n) { *p++ = (uint8_t)tag; for (int i = 3; i > 0; i--) *p++ = (uint8_t)(n >> (7 * i) | 0x80); *p++ = (uint8_t)(n & 0x7f); return p; }
@@ -685,8 +690,15 @@ static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, A
     d->aac_desc = (AudioStreamPacketDescription){0, 0, d->aac_pkt_n}; if (pd) *pd = &d->aac_desc;
     *np = 1; d->aac_pkt = NULL; return 0;
 }
+static const int aac_rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+// The stream's own rate: Configure's "sample-rate", else the AudioSpecificConfig's sampling frequency index, else 48 kHz (GetOutputBufferSize asks before the decoder opens)
+static int md_aac_in_rate(const mdec_t *d) {
+    if (d->rate > 0) return d->rate;
+    if (d->vhdr_n[0] >= 2) { int fi = (d->vhdr[0][0] & 7) << 1 | d->vhdr[0][1] >> 7; if (fi < 13) return aac_rates[fi]; }
+    return 48000;
+}
 static int md_aac_open(mdec_t *d) {
-    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    const int *rates = aac_rates;
     uint8_t asc[64]; int an = d->vhdr_n[0] > 0 && d->vhdr_n[0] <= (int)sizeof asc ? d->vhdr_n[0] : 0;
     if (an) memcpy(asc, d->vhdr[0], (size_t)an);
     if (an >= 2) {   // sampling frequency index and channel configuration from the configuration itself
@@ -696,7 +708,7 @@ static int md_aac_open(mdec_t *d) {
     if (d->rate <= 0) d->rate = 48000; if (d->ch <= 0) d->ch = 2;
     if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
     AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)d->ch};
-    AudioStreamBasicDescription out = {.mSampleRate = d->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+    AudioStreamBasicDescription out = {.mSampleRate = MD_AAC_OUT_RATE, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
                                        .mBytesPerPacket = 2u * d->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * d->ch, .mChannelsPerFrame = (UInt32)d->ch, .mBitsPerChannel = 16};
     OSStatus st = AudioConverterNew(&in, &out, &d->aac);
     if (st) { if (!d->red_vb++) LOG("[RED] movie: AudioToolbox cannot create an AAC decoder (%d; %d channels %d Hz), outputting silence", (int)st, d->ch, d->rate); d->aac = NULL; return 0; }
@@ -706,7 +718,7 @@ static int md_aac_open(mdec_t *d) {
     p = esds_descr(p, 5, (unsigned)an); memcpy(p, asc, (size_t)an); p += an;
     st = AudioConverterSetProperty(d->aac, kAudioConverterDecompressionMagicCookie, (UInt32)(p - ck), ck);
     if (st && !d->red_vb++) LOG("[RED] movie: AAC configuration not accepted by AudioToolbox (%d)", (int)st);
-    LOG("[movie] AAC: %d channels %d Hz, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, an, asc[0] >> 3);
+    LOG("[movie] AAC: %d channels %d Hz%s, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, d->rate != MD_AAC_OUT_RATE ? ", decoded to 48000 Hz" : "", an, asc[0] >> 3);
     return 1;
 }
 // one packet → PCM16 interleaved in the slot; 1 when there are samples (the decoder's start-up delay may give none for the first packet)
@@ -1147,11 +1159,13 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
     return r;
 }
+// The PCM rate the decoder hands out: AAC always at 48 kHz (md_aac_open), Vorbis at the stream's own
+static int md_out_rate(const mdec_t *d) { return d->type == MD_TYPE_AAC ? MD_AAC_OUT_RATE : d->rate > 0 ? d->rate : 48000; }
 static void md_format(mdec_t *d, void *md) {
     // MediaCodec's decoded output identifies its media type. Halley uses
     // this key to select the fields that give the dimensions of its texture.
     if (G.set_str) md_g_set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
-    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
+    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", md_out_rate(d)); return; }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     md_g_set_i32(md, "width", w); md_g_set_i32(md, "height", h);
     md_g_set_rect(md, "crop", 0, 0, w - 1, h - 1);
@@ -1200,8 +1214,13 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
         // entire allocation to AudioOut, irrespective of the decoded byte count.
         *size = MD_PCM_CAP;
-        if (d->type == MD_TYPE_AAC && d->ch > 0)
+        if (d->type == MD_TYPE_AAC && d->ch > 0) {
             *size = (d->aac_sdk_capacity || sbr ? 4096 : 2048) * d->ch;
+            // a stream below 48 kHz comes out resampled (md_aac_open), its frame that much longer: 24 kHz twice (Pikmin 3 Deluxe's opening movie), 44.1 kHz rounded up to whole
+            // frames. At 48 kHz the size is as before, exactly one frame, which clients that append the whole buffer rely on (above)
+            int in = md_aac_in_rate(d);
+            if (in < MD_AAC_OUT_RATE) { int f = *size / (2 * d->ch); f = (int)(((long long)f * MD_AAC_OUT_RATE + in - 1) / in); *size = f * 2 * d->ch; }
+        }
         *mode = d->out_align ? d->out_align : d->mode;
         MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", *size); return 0;
     }

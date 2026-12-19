@@ -250,6 +250,47 @@ static void aac_flush(unsigned ch) {
     pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
     printf("AAC %u channels: seek / repeated Flush restarts with the original PCM and frame count\n", ch);
 }
+// A 24 kHz AAC stream comes out at 48 kHz (Pikmin 3 Deluxe's opening movie: its player copies decoded frames into a 48 kHz AudioOut as they come, so 24 kHz PCM played at twice
+// the speed with a gap after each packet). A 1 kHz tone, encoded at 24 kHz: each packet's PCM fits the advertised buffer, the total is twice the input's frames, the tone stays 1 kHz
+// (at the stream's rate read as 48 kHz it measured 2 kHz), and the reported rate is 48 kHz
+static void aac_resample_24k(void) {
+    enum { CH = 2, PKTS = 40, RATE_IN = 24000 };
+    aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = CH;
+    for (unsigned i = 0; i < 48000; i++) for (unsigned c = 0; c < CH; c++) input->samples[i * CH + c] = (int16_t)(12000 * sin(2 * M_PI * 1000.0 * i / RATE_IN));
+    AudioStreamBasicDescription pcm = {.mSampleRate = RATE_IN, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * CH, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * CH, .mChannelsPerFrame = CH, .mBitsPerChannel = 16};
+    AudioStreamBasicDescription compressed = {.mSampleRate = RATE_IN, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = CH};
+    AudioConverterRef encoder = NULL; assert(!AudioConverterNew(&pcm, &compressed, &encoder));
+    static uint8_t packets[PKTS][8192]; unsigned lengths[PKTS];
+    for (int i = 0; i < PKTS; i++) {
+        UInt32 n = 1; AudioStreamPacketDescription desc;
+        AudioBufferList b = {1, {{CH, sizeof packets[i], packets[i]}}};
+        assert(!AudioConverterFillComplexBuffer(encoder, aac_pcm, input, &n, &b, &desc));
+        assert(n == 1 && b.mBuffers[0].mDataByteSize > 0);
+        lengths[i] = b.mBuffers[0].mDataByteSize;
+    }
+    AudioConverterDispose(encoder); free(input);
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .nout = MD_NOUT_AAC, .started = 1, .ch = CH, .rate = RATE_IN};
+    pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.mu, NULL);
+    void *self[2] = {NULL, &d}; int size = 0, mode = 0;
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 2 * 2048 * CH);   // twice one 48 kHz frame
+    assert(md_out_rate(&d) == 48000);
+    static int16_t out[PKTS * 2048 * CH]; size_t frames = 0;
+    for (int i = 0; i < PKTS; i++) {
+        md_aac(&d, packets[i], (int)lengths[i], 0);
+        assert(d.out[0].bytes <= (size_t)size);
+        memcpy(out + frames * CH, d.out[0].frm, d.out[0].bytes); frames += d.out[0].bytes / (2 * CH);
+    }
+    assert(frames >= (PKTS - 2) * 2048 && frames <= PKTS * 2048);   // the decoder's start-up delay holds back at most two packets' worth
+    int cross = 0; size_t from = 4096, to = frames - 1024;   // past the start-up delay and the encoder's ramp
+    for (size_t i = from + 1; i < to; i++) cross += (out[(i - 1) * CH] < 0) != (out[i * CH] < 0);
+    double hz = cross / 2.0 / ((double)(to - from) / 48000);
+    assert(hz > 980 && hz < 1020);
+    AudioConverterDispose(d.aac); free(d.out[0].frm);
+    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
+    printf("AAC 24 kHz: decoded to 48 kHz, %zu frames from %d packets, a 1 kHz tone measures %.0f Hz\n", frames, PKTS, hz);
+}
 // At a window change each packet leaves with (previous blocksize + its blocksize) / 4 samples. With blocksizes 64 / 256, stb_vorbis gives 176 and 32 for a long window before a short one and the short one,
 // where the specification has 128 and 80. Samples kept across a change do not survive a Flush
 static void vorbis_window_change(void) {
@@ -320,6 +361,7 @@ int main(void) {
     vorbis_flush();
     aac_output_capacity();
     aac_flush(2); aac_flush(6);
+    aac_resample_24k();
     vorbis_window_change();
     vorbis_split();
     int w = 0, h = 0;

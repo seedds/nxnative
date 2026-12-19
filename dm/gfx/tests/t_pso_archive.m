@@ -2564,6 +2564,72 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
         }
 
+        // 10. Real Metal 4 archive integration for two-generation pipeline rotation (#4223):
+        // archived bases + their specializations mark archived=1, freshly compiled and PSO_WHOLE pipelines stay pinned (archived=0),
+        // two rotations retire archived bases into g_pbase_trimmed while keeping compiled bases, and reloading hits the archive with 0 compiles.
+        {
+            MTLRenderPipelineDescriptor *d_arch = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_arch.vertexDescriptor.layouts[16].stride = 16 * 91;
+            MTLRenderPipelineDescriptor *d_arch2 = desc(MTLPixelFormatBGRA8Unorm, 1, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_arch2.vertexDescriptor.layouts[16].stride = 16 * 91;
+            MTLRenderPipelineDescriptor *d_fresh = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_fresh.vertexDescriptor.layouts[16].stride = 16 * 92;
+            MTLRenderPipelineDescriptor *d_whole = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatInvalid, MTLColorWriteMaskAll, 1);
+            d_whole.vertexDescriptor.layouts[16].stride = 16 * 93;
+            d_whole.label = PSO_WHOLE;
+
+            pbase_key bk_arch, bk_fresh;
+            pbase_key_of(d_arch, 0, &bk_arch);
+            pbase_key_of(d_fresh, 0, &bk_fresh);
+
+            // Seed d_arch into the temp archive and adopt it so it is an already-open archive entry.
+            MTL4RenderPipelineDescriptor *b4_arch = pso_desc4(d_arch, 1, 0);
+            int cap_a = 0; id cap_ps = b4_arch ? arch_capture(b4_arch, &err, 1, &cap_a) : nil;
+            arch_flush_wait();
+            if (g_arch_q) dispatch_sync(g_arch_q, ^{});
+            arch_adopt_files(0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel);
+            nvn_hm_clear(&g_pbase_trimmed, NULL); nvn_hm_clear(&g_pbase_miss, hm_rel);
+            atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+
+            int a1 = 0, a2 = 0, af = 0, aw = 0;
+            uint64_t built0 = atomic_load(&g_pb_built);
+            id ps_a1 = pso_build_ex_a(d_arch, 0, &err, 0, &a1);
+            id ps_a2 = pso_build_ex_a(d_arch2, 0, &err, 0, &a2);
+            EXPECT("pso-rot real: archived lookup and reused-base specialization both report archived=1 with 0 compiles", 1,
+                   cap_ps != nil && cap_a == 1 && ps_a1 != nil && ps_a2 != nil && a1 == 1 && a2 == 1 &&
+                   atomic_load(&g_pb_built) == built0 && atomic_load(&g_pbase_arch_n) >= 1);
+
+            id ps_f = pso_build_ex_a(d_fresh, 0, &err, 1, &af);
+            id ps_w = pso_build_ex_a(d_whole, 0, &err, 1, &aw);
+            EXPECT("pso-rot real: freshly compiled and PSO_WHOLE pipelines report archived=0 (pinned)", 1,
+                   ps_f != nil && af == 0 && ps_w != nil && aw == 0);
+
+            (void)pso_cache_rotate_all("t_pso_archive-1", 0);
+            (void)pso_cache_rotate_all("t_pso_archive-2", 0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            int arch_evicted = pso_gen_peek(&g_pbase, &g_pbase_warm, &bk_arch) == NULL;
+            int arch_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_arch) != NULL;
+            int fresh_kept = nvn_hm_get(&g_pbase, &bk_fresh) != NULL;
+            os_unfair_lock_unlock(&g_pbase_lock);
+            EXPECT("pso-rot real: two rotations evict archived base into g_pbase_trimmed and keep compiled base pinned", 1,
+                   arch_evicted && arch_trimmed && fresh_kept);
+
+            uint64_t built1 = atomic_load(&g_pb_built);
+            int ar = 0;
+            id ps_reload = pso_build_ex_a(d_arch, 0, &err, 0, &ar);
+            os_unfair_lock_lock(&g_pbase_lock);
+            int cleared_trim = nvn_hm_get(&g_pbase_trimmed, &bk_arch) == NULL;
+            nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel);
+            nvn_hm_clear(&g_pbase_trimmed, NULL); nvn_hm_clear(&g_pbase_miss, hm_rel);
+            atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+            EXPECT("pso-rot real: evicted archived pipeline reloads via compile=0 with 0 compiles and clears trimmed flag", 1,
+                   ps_reload != nil && ar == 1 && atomic_load(&g_pb_built) == built1 && cleared_trim);
+        }
+
         g_comp4 = saved_comp4;
         nvn_hm_clear(&g_arch_ix, NULL);
         g_arch_ix = saved_ix;

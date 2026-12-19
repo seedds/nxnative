@@ -678,6 +678,7 @@ static NSUInteger mtk_payload_len(const NvShader *ts) { return !ts ? 16 : mtk_sp
 static void draw_(const p_draw *dw, const p_draw_idx *di);
 static uint64_t g_mtk_n, g_mtk_wait;
 static nvn_hmap g_pso_mtk = {.klen = sizeof(pso_key)};   // only the submit thread uses it: prewarm workers build pipelines (mtk_build) and the submit thread claims them (warm_claim)
+static nvn_hmap g_pso_mtk_evict = {.klen = sizeof(pso_key)}, g_pso_mtk_warm = {.klen = sizeof(pso_key)};
 // A mesh pipeline must have a fragment function, where a vertex one need not (validateWithDevice). A task / mesh program with no pixel shader draws depth only (Ocarina of Time's foliage shadows).
 // Noted for Metal 4 (fn4_note) and tagged with lib_tag so depth-only mesh pipelines get a stable archive key (arch_key), enter indexed archives, and do not invalidate warm_keys.bin (#4007)
 static id<MTLFunction> mtk_nop_fragment(void) {
@@ -779,11 +780,11 @@ static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
     k->vs = (__bridge void *)ms; k->fs = (__bridge void *)fs;
     k->fsfn = (__bridge void *)(ts ? ts->fn : ms ? ms->fn : nil);   // the third function, distinct from a specialized fragment
 }
-static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps) {
+static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps, int archived) {
     if (!ms || !ms->fn || !ps) return;
     mtk_bind_key(k, ts, ms, fs);
-    id current = hm_get_id(&g_pso_mtk, k);
-    if (!current || current == NSNull.null) hm_put_id(&g_pso_mtk, k, ps);
+    id current = (__bridge id)pso_gen_peek(&g_pso_mtk, &g_pso_mtk_warm, k);
+    if (!current || current == NSNull.null) pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, k, ps, archived && !g_compact_enabled);
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
@@ -795,7 +796,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
-    id ps = hm_get_id(&g_pso_mtk, &k);
+    id ps = (__bridge id)pso_gen_get(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k);
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
@@ -805,9 +806,10 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
              error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats");
-        hm_put_id(&g_pso_mtk, &k, NSNull.null); return nil;
+        pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, NSNull.null, 0); return nil;
     }
-    hm_put_id(&g_pso_mtk, &k, ps);
+    int evictable = archived && !(g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed));
+    pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, ps, evictable);
     k.fsfn = NULL;   // The third function has its own key column; this is not a specialized fragment.
     pso_skey sk; char hex[sizeof sk * 2 + 1];
     pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);

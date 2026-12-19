@@ -2750,18 +2750,28 @@ def unity_wait_before_renderer_release(ctx):
 # Buffet, Kirby's Return to Dream Land Deluxe): Scn.Step.Modules.Initialize
 # queues InitializeBaseSystem, InitializeInfo and InitializeDecor in one
 # parallel batch. InitializeInfo dereferences managers that InitializeBaseSystem
-# creates (_sfxManager, GamePauseManager, etc.) without a barrier. Wrap
-# Parallel.Manager.Add so that adding Scn.Step.Modules.InitializeBaseSystem
-# immediately drains the queue via ExecuteAndWait before the caller queues Info
-# and Decor (which still run in parallel).
+# creates (_sfxManager, GamePauseManager, etc.), while InitializeBaseSystem's
+# Advice.Manager constructor creates AdviceWindow.MasterImpl whose OnSetup reads
+# Scn.Step.Info.Manager.__bf_ReplaceTextureMaster (created at the start of
+# InitializeInfo). Wrap Parallel.Manager.Add so adding
+# Scn.Step.Modules.InitializeBaseSystem drains it immediately via ExecuteAndWait,
+# wrap the task runner and CreateMaster's OnSetup call so any UiSys.Master
+# created on the InitializeBaseSystem worker defers OnSetup, and wrap
+# Parallel.Manager.ExecuteAndWait to flush those deferred OnSetup calls right
+# after the subsequent InitializeInfo/InitializeDecor batch completes.
 #
 # Structural anchor: locate Parallel.Manager.Add (hash 0x8d9bcd82) and
 # ExecuteAndWait (hash 0x0b8ea035) in Basil's native-method registration
 # function, derive args_offset (0x80 / 0x88 / ...) and prologues directly from
-# Add and ExecuteAndWait, follow Add's task vtable (+0x18) to the task runner,
-# and verify the runner's [instance - 8] -> [type + 8] class-name layout.
+# Add, ExecuteAndWait and the task runner, verify the runner's
+# [instance - 8] -> [type + 8] class-name layout, and locate UiSys.Master's
+# "%s.OnSetup(UiSys.Master)" helper and its single call site inside
+# UiSys.Manager.CreateMaster (hash 0xf5f9771c).
 _hal_basil_add_hash = 0x8d9bcd82
 _hal_basil_exec_hash = 0x0b8ea035
+_hal_basil_create_master_hash = 0xf5f9771c
+_hal_basil_onsetup_fmt = b'%s.OnSetup(UiSys.Master)\0'
+_hal_basil_defer_cap = 12
 
 
 def _hal_basil_hash_refs(module, hash_val):
@@ -2857,10 +2867,13 @@ def _hal_basil_parse_execute(module, exec_fn, expected_args_offset):
 
 
 def _hal_basil_verify_runner(module, runner_fn):
-    """Verify task runner reads [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] (class name)."""
+    """Verify task runner prologue and [xSelf, #0x10] -> [xInst, #-8] -> [xType, #8] class-name load."""
     end = module.functions[runner_fn]
     words = module.text
     lo, hi = runner_fn // 4, end // 4
+    runner_prologue = words[lo]
+    if (runner_prologue & 0xff8003ff) != 0xd10003ff:  # sub sp, sp, #imm
+        raise MatchError(f'HAL Basil task runner {runner_fn:#x} prologue is not sub sp, sp, #imm')
     self_reg = None
     for idx in range(lo, min(hi, lo + 16)):
         w = words[idx]
@@ -2882,12 +2895,53 @@ def _hal_basil_verify_runner(module, runner_fn):
         if (w1 & 0xffffffe0) == (0xf85f8000 | (inst_reg << 5)):  # ldur xType, [xInst, #-8]
             type_reg = w1 & 31
             if type_reg != 31 and (w2 & 0xffffffe0) == (0xf9400400 | (type_reg << 5)):  # ldr xCls, [xType, #8]
-                return
+                return runner_prologue
     raise MatchError(f'HAL Basil task runner {runner_fn:#x} missing [instance - 8] -> [type + 8] class-name load')
 
 
+def _hal_basil_locate_ui_onsetup(module):
+    """Locate UiSys.Master's OnSetup dispatcher and its single call site inside UiSys.Manager.CreateMaster."""
+    str_va = module.image.find(_hal_basil_onsetup_fmt)
+    if str_va < 0 or module.image.find(_hal_basil_onsetup_fmt, str_va + 1) >= 0:
+        raise MatchError('HAL Basil "%s.OnSetup(UiSys.Master)" string not found uniquely')
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        pos = bisect.bisect_right(starts, addr) - 1
+        return starts[pos] if pos >= 0 and starts[pos] <= addr < ends[pos] else None
+
+    words = module.text
+    onsetup_fns = set()
+    for i in range(len(words) - 1):
+        if adrp_add_target(module.image, i * 4) == str_va:
+            fn = fn_of(i * 4)
+            if fn is not None:
+                onsetup_fns.add(fn)
+    if len(onsetup_fns) != 1:
+        raise MatchError(f'expected 1 HAL Basil UiSys.Master OnSetup function, found {len(onsetup_fns)}')
+    onsetup_fn, = onsetup_fns
+
+    call_sites = []
+    for i, w in enumerate(words):
+        if (w & 0xfc000000) == 0x94000000:
+            tgt = i * 4 + (_signed(w & 0x3ffffff, 26) << 2)
+            if tgt == onsetup_fn:
+                cfn = fn_of(i * 4)
+                if cfn is not None:
+                    call_sites.append((cfn, i * 4))
+    if len(call_sites) != 1:
+        raise MatchError(f'expected 1 HAL Basil OnSetup call site, found {len(call_sites)}')
+    create_master_fn, call_site = call_sites[0]
+
+    cm_targets = sorted({tgt for _, _, tgt in _hal_basil_hash_refs(module, _hal_basil_create_master_hash)})
+    if cm_targets != [create_master_fn]:
+        raise MatchError(f'HAL Basil CreateMaster hash (0xf5f9771c) does not match OnSetup caller {create_master_fn:#x}')
+    return create_master_fn, onsetup_fn, call_site - create_master_fn
+
+
 def _locate_hal_basil_init(module):
-    """Locate HAL Basil's Parallel.Manager.Add, ExecuteAndWait, and task runner structurally."""
+    """Locate HAL Basil's Parallel.Manager Add/ExecuteAndWait, task runner, and UiSys OnSetup structurally."""
     add_hits = _hal_basil_hash_refs(module, _hal_basil_add_hash)
     if not add_hits:
         raise MatchError('HAL Basil Parallel.Manager.Add hash (0x8d9bcd82) not found')
@@ -2906,83 +2960,248 @@ def _locate_hal_basil_init(module):
     relocs = got_values(module.image)
     add_prologue, args_offset, runner_fn = _hal_basil_parse_add(module, add_fn, relocs)
     exec_prologue = _hal_basil_parse_execute(module, exec_fn, args_offset)
-    _hal_basil_verify_runner(module, runner_fn)
+    runner_prologue = _hal_basil_verify_runner(module, runner_fn)
+    create_master_fn, onsetup_fn, onsetup_call_off = _hal_basil_locate_ui_onsetup(module)
     return (
         add_fn,
         {
             'args_offset': args_offset,
             'add_prologue': struct.pack('<I', add_prologue).hex(),
             'execute_prologue': struct.pack('<I', exec_prologue).hex(),
+            'runner_prologue': struct.pack('<I', runner_prologue).hex(),
+            'onsetup_call_off': onsetup_call_off,
         },
-        {'execute and wait': exec_fn, 'task runner': runner_fn},
+        {
+            'execute and wait': exec_fn,
+            'task runner': runner_fn,
+            'create master': create_master_fn,
+            'ui onsetup': onsetup_fn,
+        },
     )
 
 
-def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue='ff0302d1'):
-    """Complete BaseSystem before the caller queues dependent Info setup."""
+def _hal_basil_initialize_base_system(ctx, args_offset, execute_prologue, add_prologue, runner_prologue, onsetup_call_off):
+    """Complete BaseSystem before Info/Decor, deferring BaseSystem's UiSys.Master::OnSetup until Info finishes."""
     execute = ctx.others.get('execute and wait')
-    if execute is None or ctx.others.get('task runner') is None:
-        return  # The matcher already reported the missing companion; install nothing.
+    runner = ctx.others.get('task runner')
+    create_master = ctx.others.get('create master')
+    onsetup = ctx.others.get('ui onsetup')
+    scratch = getattr(ctx, 'scratch', 0)
+    if None in (execute, runner, create_master, onsetup) or not scratch:
+        return  # Missing companion or scratch slot; install nothing.
     add = ctx.base
+    onsetup_call = create_master + onsetup_call_off
     ctx.site(add, add_prologue)
     ctx.site(execute, execute_prologue)
+    ctx.site(runner, runner_prologue)
+    ctx.site(onsetup_call, struct.pack('<I', nso_asm.BL(onsetup_call, onsetup)).hex())
     start, words, labels = ctx.here(), [], {}
 
     def label(name):
         labels[name] = start + 4 * len(words)
 
-    def address(register, name):
-        words.append(lambda pc: nso_asm.ADRP(register, pc, labels[name]))
-        words.append(lambda pc: nso_asm.ADDI(register, register, labels[name] & 0xfff))
+    def addr_label(reg, name):
+        words.append(lambda pc, r=reg, n=name: nso_asm.ADRP(r, pc, labels[n]))
+        words.append(lambda pc, r=reg, n=name: nso_asm.ADDI(r, r, labels[n] & 0xfff))
 
-    def match_string(name):
-        address(10, name)
-        label(name + ' loop')
+    def addr_abs(reg, target):
+        words.append(lambda pc, r=reg, t=target: nso_asm.ADRP(r, pc, t))
+        words.append(lambda pc, r=reg, t=target: nso_asm.ADDI(r, r, t & 0xfff))
+
+    def cbz_x(reg, target_label):
+        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x81000000)
+
+    def cbnz_x(reg, target_label):
+        words.append(lambda pc, r=reg, n=target_label: nso_asm.CBNZW(r, pc, labels[n]) ^ 0x80000000)
+
+    def match_string(str_name, fail_label, loop_name):
+        addr_label(10, str_name)
+        label(loop_name)
         words.extend((0x3840152b, 0x3840154c, 0x6b0c017f))  # ldrb w11,[x9],#1; ldrb w12,[x10],#1; cmp w11,w12
-        words.append(lambda pc: nso_asm.BEQ(pc, labels['return']) | 1)  # b.ne return
-        words.append(lambda pc: nso_asm.CBNZW(11, pc, labels[name + ' loop']))
+        words.append(lambda pc, fl=fail_label: nso_asm.BEQ(pc, labels[fl]) | 1)  # b.ne fail_label
+        words.append(lambda pc, ln=loop_name: nso_asm.CBNZW(11, pc, labels[ln]))
 
-    # Keep the original native-call context across Add, whose x0 result is not
-    # the context. Its argument slots remain {queue, instance, method name}.
+    # Scratch layout at `scratch` (128 bytes, zero-initialized on TIMING_PAGE):
+    #   +0x00 defer_active  (1 while InitializeBaseSystem drains inside Add)
+    #   +0x08 worker_sp     (sp of the InitializeBaseSystem worker inside task runner)
+    #   +0x10 pending_queue (Parallel.Manager* awaiting deferred OnSetup flush)
+    #   +0x18 count         (number of deferred UiSys.Master* in slots[0..11])
+    #   +0x20 slots[12]     (deferred UiSys.Master* pointers)
+    dmb_ish = 0xd5033bbf
+
+    # 1) Parallel.Manager.Add wrapper: drain InitializeBaseSystem before Info/Decor are added.
+    label('add_wrapper')
     words.extend((nso_asm.STP_PRE(29, 30, 31, -0x20), 0x910003fd, nso_asm.STRX(0, 31, 2)))
-    words.append(lambda pc: nso_asm.BL(pc, labels['original']))
+    words.append(lambda pc: nso_asm.BL(pc, labels['add_original']))
     words.extend((nso_asm.LDRX(0, 31, 2), nso_asm.LDRX(8, 0), nso_asm.LDRX(8, 8, args_offset // 8), nso_asm.LDRX(9, 8, 2)))
-    # Null names/instances are not the Modules task; compare the full names,
-    # including NUL, so unrelated tasks and similarly named classes keep Add.
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
-    match_string('method')
+    cbz_x(9, 'add_return')
+    match_string('method', 'add_return', 'add_method_loop')
     words.append(nso_asm.LDRX(9, 8, 1))
-    words.append(lambda pc: nso_asm.CBNZW(9, pc, labels['return']) ^ 0x81000000)  # cbz x9,return
+    cbz_x(9, 'add_return')
     words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
-    match_string('class')
-    words.append(nso_asm.LDRX(0, 31, 2))
-    words.append(lambda pc: nso_asm.ADRP(16, pc, execute))
-    words.extend((nso_asm.ADDI(16, 16, execute & 0xfff), nso_asm.BLR(16)))
-    label('return')
+    cbz_x(9, 'add_return')
+    match_string('class', 'add_return', 'add_class_loop')
+    addr_abs(10, scratch)
+    words.extend((
+        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
+        nso_asm.STRX(31, 10, 2),  # pending_queue = 0
+        nso_asm.STRX(31, 10, 3),  # count = 0
+        0x5280002b,               # mov w11, #1
+        dmb_ish,
+        nso_asm.STRX(11, 10, 0),  # defer_active = 1
+        dmb_ish,
+        nso_asm.LDRX(0, 31, 2),
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
+    addr_abs(10, scratch)
+    words.extend((
+        nso_asm.STRX(31, 10, 0),  # defer_active = 0
+        nso_asm.STRX(31, 10, 1),  # worker_sp = 0
+        dmb_ish,
+        nso_asm.LDRX(11, 10, 3),  # count
+    ))
+    cbz_x(11, 'add_return')
+    words.extend((
+        nso_asm.LDRX(0, 31, 2),
+        nso_asm.LDRX(8, 0),
+        nso_asm.LDRX(8, 8, args_offset // 8),
+        nso_asm.LDRX(8, 8, 0),    # Parallel.Manager* queue
+        nso_asm.STRX(8, 10, 2),   # pending_queue = queue
+    ))
+    label('add_return')
     words.extend((nso_asm.LDP_POST(29, 30, 31, 0x20), 0xd65f03c0))
-    label('original')
-    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))  # original sub sp,sp,#imm
+    label('add_original')
+    words.append(int.from_bytes(bytes.fromhex(add_prologue), 'little'))
     words.append(lambda pc: nso_asm.B(pc, add + 4))
+
+    # 2) Task runner wrapper: record worker_sp while Scn.Step.Modules runs under defer_active.
+    label('runner_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 0))  # defer_active
+    cbnz_x(17, 'runner_defer')
+    label('runner_original')
+    words.append(int.from_bytes(bytes.fromhex(runner_prologue), 'little'))
+    words.append(lambda pc: nso_asm.B(pc, runner + 4))
+    label('runner_defer')
+    words.append(nso_asm.LDRX(9, 0, 2))    # [task + 0x10] = instance
+    cbz_x(9, 'runner_original')
+    words.extend((nso_asm.LDUR(9, 9, -8), nso_asm.LDRX(9, 9, 1)))
+    cbz_x(9, 'runner_original')
+    match_string('class', 'runner_original', 'runner_class_loop')
+    words.extend((
+        nso_asm.STP_PRE(29, 30, 31, -0x10),
+        0x910003fd,
+        nso_asm.ADDI(17, 31, 0),  # mov x17, sp
+        nso_asm.STRX(17, 16, 1),  # worker_sp = sp
+        dmb_ish,
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['runner_original']))
+    addr_abs(16, scratch)
+    words.extend((
+        nso_asm.STRX(31, 16, 1),  # worker_sp = 0
+        dmb_ish,
+        nso_asm.LDP_POST(29, 30, 31, 0x10),
+        0xd65f03c0,
+    ))
+
+    # 3) CreateMaster -> UiSys.Master::OnSetup call wrapper: defer only on the BaseSystem worker stack.
+    label('onsetup_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 1))  # worker_sp
+    cbz_x(17, 'onsetup_run')
+    words.extend((
+        nso_asm.ADDI(9, 31, 0),            # mov x9, sp
+        0xcb090229,                        # sub x9, x17, x9
+        0xf140213f,                        # cmp x9, #0x8000 (32 KiB)
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
+    cbz_x(9, 'onsetup_run')
+    words.extend((
+        nso_asm.LDRX(10, 16, 3),           # count
+        0xf100001f | (_hal_basil_defer_cap << 10) | (10 << 5),  # cmp x10, #12
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['onsetup_run']) | 2)  # b.hs onsetup_run
+    words.extend((
+        nso_asm.ADDI(11, 16, 0x20),        # &slots[0]
+        0xf82a7960,                        # str x0, [x11, x10, lsl #3]
+        nso_asm.ADDI(10, 10, 1),
+        nso_asm.STRX(10, 16, 3),           # count = count + 1
+        0xd65f03c0,                        # ret (deferred)
+    ))
+    label('onsetup_run')
+    addr_abs(16, onsetup)
+    words.append(nso_asm.BR(16))
+
+    # 4) Parallel.Manager.ExecuteAndWait wrapper: flush deferred OnSetup calls after Info/Decor finish.
+    label('exec_wrapper')
+    addr_abs(16, scratch)
+    words.append(nso_asm.LDRX(17, 16, 2))  # pending_queue
+    cbnz_x(17, 'exec_check')
+    label('exec_original')
+    words.append(int.from_bytes(bytes.fromhex(execute_prologue), 'little'))
+    words.append(lambda pc: nso_asm.B(pc, execute + 4))
+    label('exec_check')
+    words.extend((
+        nso_asm.LDRX(8, 0),
+        nso_asm.LDRX(8, 8, args_offset // 8),
+        nso_asm.LDRX(8, 8, 0),             # queue
+        nso_asm.CMPR(8, 17),
+    ))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['exec_original']) | 1)  # b.ne exec_original
+    words.extend((
+        nso_asm.STP_PRE(29, 30, 31, -0x30),
+        0x910003fd,
+        nso_asm.STP(19, 20, 31, 0x10),
+        nso_asm.STRX(21, 31, 4),
+    ))
+    words.append(lambda pc: nso_asm.BL(pc, labels['exec_original']))
+    addr_abs(19, scratch)
+    words.extend((
+        nso_asm.STRX(31, 19, 2),           # pending_queue = 0
+        nso_asm.LDRX(20, 19, 3),           # total = count
+        nso_asm.STRX(31, 19, 3),           # count = 0
+        nso_asm.MOVX(21, 31),              # i = 0
+    ))
+    label('flush_loop')
+    words.append(nso_asm.CMPR(21, 20))
+    words.append(lambda pc: nso_asm.BEQ(pc, labels['flush_done']) | 2)  # b.hs flush_done
+    words.extend((
+        nso_asm.ADDI(8, 19, 0x20),
+        0xf8757900,                        # ldr x0, [x8, x21, lsl #3]
+        nso_asm.ADDI(21, 21, 1),
+    ))
+    addr_abs(16, onsetup)
+    words.append(nso_asm.BLR(16))
+    words.append(lambda pc: nso_asm.B(pc, labels['flush_loop']))
+    label('flush_done')
+    words.extend((
+        nso_asm.LDRX(21, 31, 4),
+        nso_asm.LDP(19, 20, 31, 0x10),
+        nso_asm.LDP_POST(29, 30, 31, 0x30),
+        0xd65f03c0,
+    ))
+
     for name, value in [('method', b'InitializeBaseSystem\0'), ('class', b'Scn.Step.Modules\0')]:
         label(name)
         value += b'\0' * (-len(value) % 4)
         words.extend(struct.unpack('<' + 'I' * (len(value) // 4), value))
     for word in words:
         ctx.emit(word(ctx.here()) if callable(word) else word)
-    ctx.put(add, [nso_asm.B(add, start)], 'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+    ctx.put(add, [nso_asm.B(add, labels['add_wrapper'])],
+            'HAL Basil: complete Modules.InitializeBaseSystem before Info/Decor are added')
+    ctx.put(runner, [nso_asm.B(runner, labels['runner_wrapper'])],
+            'HAL Basil: track InitializeBaseSystem worker stack for deferred UiSys OnSetup')
+    ctx.put(onsetup_call, [nso_asm.BL(onsetup_call, labels['onsetup_wrapper'])],
+            'HAL Basil: defer UiSys.Master::OnSetup during InitializeBaseSystem until Info completes')
+    ctx.put(execute, [nso_asm.B(execute, labels['exec_wrapper'])],
+            'HAL Basil: flush deferred UiSys.Master::OnSetup after Info/Decor complete')
 
 
 def hal_basil_initialize_base_system(ctx):
-    f = getattr(ctx, 'found', None) or {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'}
-    _hal_basil_initialize_base_system(ctx, f['args_offset'], f['execute_prologue'], f.get('add_prologue', 'ff0302d1'))
-
-
-def hal_basil_initialize_base_system_80(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x80, 'f657bda9')  # stp x22,x21,[sp,#-0x30]!
-
-
-def hal_basil_initialize_base_system_88(ctx):
-    _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
+    f = ctx.found
+    _hal_basil_initialize_base_system(
+        ctx, f['args_offset'], f['execute_prologue'], f['add_prologue'], f['runner_prologue'], f['onsetup_call_off'],
+    )
 
 
 _ktgl_flag_only_ops = frozenset(('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn'))
@@ -4301,13 +4520,14 @@ MATCH_STUBS = {'main': [
          {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
      ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
-     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
+     'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',
      'locate': _locate_hal_basil_init,
      'stub': hal_basil_initialize_base_system,
-     'others': ['execute and wait', 'task runner'],
+     'others': ['execute and wait', 'task runner', 'create master', 'ui onsetup'],
+     'scratch': 128,
      'reviewed': [
-         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9'},  # Kirby and the Forgotten Land
-         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9'},  # Kirby's Dream Buffet / RTDLD
+         {'args_offset': 0x80, 'add_prologue': 'ff0302d1', 'execute_prologue': 'f657bda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby and the Forgotten Land
+         {'args_offset': 0x88, 'add_prologue': 'ff0302d1', 'execute_prologue': 'fd7bbda9', 'runner_prologue': 'ff4307d1', 'onsetup_call_off': 0x98},  # Kirby's Dream Buffet / RTDLD
      ]},
     {'name': 'Unity renderer cleanup after culling',
      'anchor': 'Unity 2019.3 SRP render-cameras wrapper, cleanup_frame cull-results array, and fence drain',

@@ -251,7 +251,10 @@ if FPS_CUTS and (HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP):
 if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
     print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
     FPS_CUTS = []
-if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS:
+HAS_STUB_SCRATCH = any(r.get('scratch') for r, *_ in STUB_MATCHES + SHARED_STUB_MATCHES)
+if HAS_STUB_SCRATCH and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+    sys.exit(f'[RED] {NAME}: stub scratch page is out of range')
+if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS or HAS_STUB_SCRATCH:
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -1880,12 +1883,20 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
+STUB_SCRATCH_CUR = TIMING_PAGE + 0x100
+def alloc_stub_scratch(size):
+    global STUB_SCRATCH_CUR
+    if not size: return 0
+    off = STUB_SCRATCH_CUR
+    STUB_SCRATCH_CUR += (size + 15) & ~15
+    assert STUB_SCRATCH_CUR <= TIMING_PAGE + 0x4000, f'{NAME}: stub scratch overflow ({STUB_SCRATCH_CUR - TIMING_PAGE:#x} > 0x4000)'
+    return off
 if BUILD_ID in STUBS:
     use_area(0)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=0, others={}, found=None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               base=0, others={}, found=None, scratch=0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
     STUBS[BUILD_ID](st)
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1898,7 +1909,8 @@ elif STUB_MATCHES:
         st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                                   base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
+                                   fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                    state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
         rule['stub'](st)
         assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1910,7 +1922,8 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
+                               base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
+                               fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 

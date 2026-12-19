@@ -408,8 +408,8 @@ def validate_stub(rule):
     """
     if 'locate' in rule:
         required = {'name', 'locate', 'stub', 'reviewed'}
-        if not required <= rule.keys() <= required | {'others', 'anchor'}:
-            raise ValueError('an image-anchored stub rule needs name, locate, stub and reviewed (and may name anchor or others)')
+        if not required <= rule.keys() <= required | {'others', 'anchor', 'scratch'}:
+            raise ValueError('an image-anchored stub rule needs name, locate, stub and reviewed (and may name anchor, others or scratch)')
         if not isinstance(rule['reviewed'], (list, tuple)) or not rule['reviewed']:
             raise ValueError('an image-anchored stub rule lists what locate returned on the reviewed builds')
         if not rule['name']: raise ValueError('an image-anchored stub rule needs a name')
@@ -417,6 +417,8 @@ def validate_stub(rule):
             raise ValueError('an image-anchored stub rule\'s locate and stub must be functions')
         if 'anchor' in rule and (not isinstance(rule['anchor'], str) or not rule['anchor']):
             raise ValueError('an image-anchored stub rule anchor must be a non-empty string')
+        if 'scratch' in rule and (isinstance(rule['scratch'], bool) or not isinstance(rule['scratch'], int) or not 0 < rule['scratch'] <= 0x3f00):
+            raise ValueError('an image-anchored stub rule scratch must be an integer in 1..0x3f00')
         if 'others' in rule:
             labels = rule['others']
             if (not isinstance(labels, (list, tuple)) or not labels or len(set(labels)) != len(labels)

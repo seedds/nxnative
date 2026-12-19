@@ -1150,7 +1150,7 @@ Applied automatically across every game's `main` module ([engine_patches.py](../
 | id Tech immediate adaptive tick scale | `structural` | no | in-place stub | 1 | 1 | `in_place`, `no_fde` |
 | gsys ModelResource command pool request rounded to backing pool size | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |
 | KTGL compressed stream parallel inflate batching | `structural` | no | trampoline stub | 1 | 1 | `no_fde`, `trampoline` |
-| HAL Basil BaseSystem initialization precedes Info setup | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |
+| HAL Basil BaseSystem initialization precedes Info setup | `structural` | no | in-place stub | 5 | 1 | `in_place`, `no_fde` |
 | Unity renderer cleanup after culling | `structural` | no | trampoline stub | 7 | 1 | `no_fde`, `trampoline` |
 | Anvil indirect culling count barrier | `structural` | no | trampoline stub | 3 | 1 | `no_fde`, `trampoline` |
 | REDengine 3 luminance histogram clear barrier | `structural` | no | in-place stub, trampoline stub | 2 | 2 | `in_place`, `no_fde`, `trampoline` |

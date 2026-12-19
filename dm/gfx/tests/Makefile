@@ -1142,6 +1142,9 @@ check_t_vk_argbuf: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 t_vk_renderdragon: $(OBJ_DIR)/vk/t/t_vk_renderdragon.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_renderdragon: RUN_ENV = MTL_DEBUG_LAYER=1
+t_vk_geom: $(OBJ_DIR)/vk/t/t_vk_geom.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_vk_geom: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 # Runtime SPIR-V -> MSL fallback (vk_spirv.cpp + vendored SPIRV-Cross): graphics, push constants, dual-source, compute, multi-entry, fix_strides.
 SPIRV_CROSS_LIB = ../../host/gen/spirv_cross/libspirv_cross.a
 $(SPIRV_CROSS_LIB): host_msl_force

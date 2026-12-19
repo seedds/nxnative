@@ -24,13 +24,13 @@ No game-specific rewriter cuts or host workarounds are needed.
 ## Shaders
 
 - `3,797` SPIR-V modules captured at boot in 22 s (all 3,797 keys match Switch 1 `0100FD8022DAA000` `1.4.0`).
-- `dm/gfx/tools/vk_shaders.py` translates `3,795` shaders cleanly into `vk_shaders.metallib` for macOS; the remaining 2 are the same unsupported GX point/line geometry shaders (`f9c78c4522a97cf9`, `fab1fcd581c6fa1f`, `shader stage 0x8 not implemented`), so point and line effects draw as 1 px primitives as on Switch 1.
+- `dm/gfx/tools/vk_shaders.py` translates all `3,797` shaders cleanly into `vk_shaders.metallib` for macOS with `0` skipped — including the 2 GX point/line geometry shaders (`f9c78c4522a97cf9`, `fab1fcd581c6fa1f`) lowered to Metal mesh shaders ([Vulkan geometry shaders lowered to Metal mesh shaders](../../../docs/reference/shaders.md#vulkan-geometry-shaders-lowered-to-metal-mesh-shaders)).
 - `romfs_marker` is `hagi.config` (`6,763` RomFS files, `2.58 GB`).
 
 ## Mac verification
 
 - Tested in the Mac development host (`scripts/build_ipa_from_nsp.py --platform mac`) on `Mac18,5` (Apple M6, `macOS 27.3`, Xcode `27.3` / `metalfe-32023.928.1`, `DM_WINDOW=1 DM_AUDIO=1 DM_METAL_HUD=1`, fresh save, `op_mode handheld`).
-- Booted cleanly at native `1920×1080` (unclipped File Select and new-save dialogs via [Switch 2 Vulkan surface is smaller than the VI layer](../../../docs/reference/rendering.md#switch-2-vulkan-surface-is-smaller-than-the-vi-layer)) through the title screen, File Select, Mario icon selection, Regular Mode, File 1 preview, opening storybook cutscenes, and walking/jumping in the first playable storybook stage (`75,900+` frames, `5,930` Vulkan pipelines, `0` skipped draws, `5` atomic save commits, no unexpected `[RED]` lines).
+- Booted cleanly at native `1920×1080` (unclipped File Select and new-save dialogs via [Switch 2 Vulkan surface is smaller than the VI layer](../../../docs/reference/rendering.md#switch-2-vulkan-surface-is-smaller-than-the-vi-layer)) through the title screen, File Select, Mario icon selection, Regular Mode, File 1 preview, opening storybook cutscenes, and walking/jumping in the first playable storybook stage (`75,900+` frames on initial port + `22,200+` frames with translated geometry shaders, `5,930` Vulkan pipelines, `0` skipped draws, `5` atomic save commits, `0` `[RED]` lines).
 - Stereo 48 kHz audio (`audio #0`, 240 frames) completed `254,000` device callbacks with `0` underruns (`0.0 ms` zero-padded).
 
 ## Frame rate
@@ -49,8 +49,11 @@ Paces natively at 60 fps on the host display link (`DM_WINDOW=1 DM_AUDIO=1 DM_ME
 
 Build the Mac development host and Vulkan shaders with `scripts/build_ipa_from_nsp.py <game folder> --platform mac`, then run the printed `dmhost` command (`DM_WINDOW=1 DM_AUDIO=1`). Press `A` at the title screen, tap File 1 (`T0.268x0.579`), confirm (`T0.641x0.778`), pick an icon (Mario: `T0.128x0.426`, OK: `T0.641x0.778`), choose Regular Mode (`T0.659x0.366`), tap Start (`T0.8125x0.889`), and press `A` through the opening storybook pages.
 
+## Found on this game
+
+- [Vulkan geometry shaders lowered to Metal mesh shaders](../../../docs/reference/shaders.md#vulkan-geometry-shaders-lowered-to-metal-mesh-shaders) (`vk_geom.py`, `vk_shaders.py`, `hle_vk.m`): translates both GX point and line geometry shaders (`f9c78c4522a97cf9`, `fab1fcd581c6fa1f`) cleanly into Metal mesh pipelines with zero `[RED]` lines.
+
 ## Open
 
 - Washed-out character lighting on Mac (M6) from near-zero GX light directions (reproduced on the File 1 Mario icon and first storybook stage; tracked in PR #4228).
-- GX points and lines (2 geometry shaders) are not translated and draw as 1 px primitives.
 - Extended gameplay beyond the first storybook stage, docked mode (`DM_OPMODE=1`) verification in this port pass, final Mac `.app` and iOS `.ipa` builds, and iOS device runs remain unverified.

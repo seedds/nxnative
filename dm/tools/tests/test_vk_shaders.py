@@ -706,5 +706,198 @@ class ShaderTable(unittest.TestCase):
         self.assertEqual(row[2], ['c:2.0=0', 'c:2.0=1', 'c:2.0=2', 'u:3.0=0'])
 
 
+@unittest.skipUnless(shutil.which('spirv-as'), 'geometry shader tests need spirv-as')
+class GeomMeshLowering(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def assemble(self, asm):
+        out = self.tmp / f'{hashlib.sha256(asm.encode()).hexdigest()[:12]}.spv'
+        subprocess.run(['spirv-as', '--target-env', 'vulkan1.0', '-o', str(out)],
+                       input=asm, text=True, check=True)
+        return out
+
+    def test_point_and_line_geometry_lower_to_valid_mesh_msl(self):
+        import vk_geom
+        point_gs = '''OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main" %gl_in %out_v %out_col %in_col
+OpExecutionMode %main InputPoints
+OpExecutionMode %main Invocations 1
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 4
+OpDecorate %PC Block
+OpMemberDecorate %PC 0 Offset 0
+OpDecorate %PV Block
+OpMemberDecorate %PV 0 BuiltIn Position
+OpDecorate %PVO Block
+OpMemberDecorate %PVO 0 BuiltIn Position
+OpDecorate %in_col Location 0
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%v4f = OpTypeVector %float 4
+%u1 = OpConstant %uint 1
+%i0 = OpConstant %int 0
+%f0 = OpConstant %float 0.0
+%PC = OpTypeStruct %float
+%p_pc = OpTypePointer PushConstant %PC
+%p_pcf = OpTypePointer PushConstant %float
+%pc = OpVariable %p_pc PushConstant
+%PV = OpTypeStruct %v4f
+%a_pv = OpTypeArray %PV %u1
+%p_in_apv = OpTypePointer Input %a_pv
+%p_in_v4 = OpTypePointer Input %v4f
+%gl_in = OpVariable %p_in_apv Input
+%a_v4 = OpTypeArray %v4f %u1
+%p_in_av4 = OpTypePointer Input %a_v4
+%in_col = OpVariable %p_in_av4 Input
+%PVO = OpTypeStruct %v4f
+%p_out_pv = OpTypePointer Output %PVO
+%p_out_v4 = OpTypePointer Output %v4f
+%out_v = OpVariable %p_out_pv Output
+%out_col = OpVariable %p_out_v4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%hp = OpAccessChain %p_pcf %pc %i0
+%h = OpLoad %float %hp
+%nh = OpFNegate %float %h
+%pp = OpAccessChain %p_in_v4 %gl_in %i0 %i0
+%pos = OpLoad %v4f %pp
+%cp = OpAccessChain %p_in_v4 %in_col %i0
+%col = OpLoad %v4f %cp
+%d0 = OpCompositeConstruct %v4f %nh %nh %f0 %f0
+%d1 = OpCompositeConstruct %v4f %nh %h %f0 %f0
+%d2 = OpCompositeConstruct %v4f %h %nh %f0 %f0
+%d3 = OpCompositeConstruct %v4f %h %h %f0 %f0
+%op = OpAccessChain %p_out_v4 %out_v %i0
+%p0 = OpFAdd %v4f %pos %d0
+OpStore %op %p0
+OpStore %out_col %col
+OpEmitVertex
+%p1 = OpFAdd %v4f %pos %d1
+OpStore %op %p1
+OpStore %out_col %col
+OpEmitVertex
+%p2 = OpFAdd %v4f %pos %d2
+OpStore %op %p2
+OpStore %out_col %col
+OpEmitVertex
+%p3 = OpFAdd %v4f %pos %d3
+OpStore %op %p3
+OpStore %out_col %col
+OpEmitVertex
+OpEndPrimitive
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(point_gs).read_bytes()
+        words = list(struct.unpack(f'<{len(data) // 4}I', data))
+        mesh_words, info = vk_geom.lower_geometry_to_mesh(words)
+        self.assertIsNotNone(mesh_words, info)
+        self.assertEqual((info.in_verts, info.out_kind, info.max_verts, info.max_prims, info.invocations),
+                         (1, 'triangles', 4, 2, 1))
+        if shutil.which('spirv-val'):
+            out_spv = self.tmp / 'mesh.spv'
+            out_spv.write_bytes(struct.pack(f'<{len(mesh_words)}I', *mesh_words))
+            r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', str(out_spv)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, field, res, msls, _ = vs.one((key, '/pt.spv', data), str(self.tmp), has_geom=True)
+        self.assertEqual(field, 'geom:1,3,4,2,1')
+        self.assertEqual(res, ['p:0.0=0'])
+        self.assertEqual(len(msls), 1)
+        src = Path(msls[0]).read_text()
+        self.assertIn('[[mesh]]', src)
+        self.assertIn('[[buffer(28)]]', src)
+        self.assertIn('[[buffer(29)]]', src)
+        self.assertIn('static inline void spvSetMeshOutputsEXT(', src)
+        self.assertIn('-(spvV.gl_Position.y)', src)
+
+    def test_vertex_capture_layout_with_push_constants_and_geom(self):
+        vert_asm = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %in_pos %out_pos %out_col
+OpDecorate %UB Block
+OpMemberDecorate %UB 0 Offset 0
+OpDecorate %ub DescriptorSet 0
+OpDecorate %ub Binding 0
+OpDecorate %PC Block
+OpMemberDecorate %PC 0 Offset 0
+OpDecorate %in_pos Location 0
+OpDecorate %out_pos BuiltIn Position
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%i0 = OpConstant %int 0
+%v4f = OpTypeVector %float 4
+%UB = OpTypeStruct %v4f
+%p_ub = OpTypePointer Uniform %UB
+%p_ub4 = OpTypePointer Uniform %v4f
+%ub = OpVariable %p_ub Uniform
+%PC = OpTypeStruct %v4f
+%p_pc = OpTypePointer PushConstant %PC
+%p_pc4 = OpTypePointer PushConstant %v4f
+%pc = OpVariable %p_pc PushConstant
+%p_in4 = OpTypePointer Input %v4f
+%p_out4 = OpTypePointer Output %v4f
+%in_pos = OpVariable %p_in4 Input
+%out_pos = OpVariable %p_out4 Output
+%out_col = OpVariable %p_out4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpLoad %v4f %in_pos
+%up = OpAccessChain %p_ub4 %ub %i0
+%uv = OpLoad %v4f %up
+%pp = OpAccessChain %p_pc4 %pc %i0
+%pv = OpLoad %v4f %pp
+%pos = OpFAdd %v4f %a %uv
+OpStore %out_pos %pos
+OpStore %out_col %pv
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(vert_asm).read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, field, res, msls, _ = vs.one((key, '/v.spv', data), str(self.tmp), has_geom=True)
+        self.assertEqual(res, ['u:0.0=0', 'p:0.0=1'])
+        self.assertTrue(field.startswith('vert:g:32,'), field)
+        self.assertEqual(len(msls), 2)
+        tv = (self.tmp / f'{key}_tv.metal').read_text()
+        self.assertIn('[[buffer(0)]]', tv)
+        self.assertIn('[[buffer(1)]]', tv)
+        self.assertIn('[[buffer(28)]]', tv)
+
+    def test_unsupported_adjacency_geometry_returns_none(self):
+        import vk_geom
+        adj_gs = '''OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main"
+OpExecutionMode %main InputLinesAdjacency
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(adj_gs).read_bytes()
+        words = list(struct.unpack(f'<{len(data) // 4}I', data))
+        mesh_words, _ = vk_geom.lower_geometry_to_mesh(words)
+        self.assertIsNone(mesh_words)
+
+
 if __name__ == '__main__':
     unittest.main()

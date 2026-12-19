@@ -202,14 +202,17 @@ static id<MTLSamplerState> ab_sampler_fail(void) {
 // o is a dynamic offset's index in q, and q is the slot of that offset buffer
 typedef struct { char kind; uint8_t set, slot; uint16_t count, binding, arg_id; } shres;
 typedef struct { unsigned stride; char signature[17]; } tess_layout;
+typedef struct { uint32_t stride, pos_desc, loc_desc[32]; } geom_vtx_layout;
 typedef struct {
     char key[17], entry[17], metal[52];
     int frag, comp, nres, geom_vp;   // geom_vp: location + 1
     uint16_t wg[3]; shres *res;     // res: owned for the loaded table's lifetime
     unsigned tess_domain, tess_points, tess_partition, tess_winding;
     tess_layout tess_input, tess_control, tess_patch;
+    uint8_t geom_in, geom_out_prim, geom_inv; uint16_t geom_max_v, geom_max_p;
+    geom_vtx_layout geom_vtx;
 } shinfo;
-enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_COUNT };
+enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_GEOM, ST_COUNT };
 static int compute_encoder_stage(int st) { return st == ST_COMP || st == ST_TESS_VERT || st == ST_TESS_CTRL; }
 static int is_arg(char k) { return k && strchr("UBTS", k); }
 static shinfo *g_sh; static int g_nsh;
@@ -221,13 +224,33 @@ static int sh_number(const char **p, unsigned *out) {
     if (value > UINT16_MAX) return 0;   // every numeric table field fits in the metadata's uint16_t
     *p = end; *out = (unsigned)value; return 1;
 }
+static int sh_u32(const char **p, uint32_t *out) {
+    if (**p < '0' || **p > '9') return 0;
+    char *end; unsigned long long value = strtoull(*p, &end, 10);
+    if (value > UINT32_MAX) return 0;
+    *p = end; *out = (uint32_t)value; return 1;
+}
+static int sh_geom_vtx(const char **p, geom_vtx_layout *g) {
+    if (!sh_u32(p, &g->stride) || !g->stride || (g->stride % 4) || **p != ',') return 0;
+    (*p)++;
+    if (!sh_u32(p, &g->pos_desc)) return 0;
+    while (**p == ',') {
+        (*p)++;
+        unsigned loc; uint32_t desc;
+        if (!sh_number(p, &loc) || loc >= 32 || **p != '=') return 0;
+        (*p)++;
+        if (!sh_u32(p, &desc)) return 0;
+        g->loc_desc[loc] = desc;
+    }
+    return !**p;
+}
 static int sh_tess_layout(const char **p, tess_layout *layout) {
     if (!sh_number(p, &layout->stride) || **p != ',') return 0;
     (*p)++;
     if (strspn(*p, "0123456789abcdef") != 16) return 0;
     memcpy(layout->signature, *p, 16);
     *p += 16;
-    return !**p || *(*p)++ == ',';
+    return !**p || **p == ';' || *(*p)++ == ',';
 }
 static int sh_tess_mode(const char **p, unsigned *value, unsigned max) {
     return sh_number(p, value) && *value && *value <= max && *(*p)++ == ',';
@@ -286,9 +309,23 @@ static void sh_read_table(FILE *f) {
             const char *p = stage + 7; unsigned loc;
             if (!sh_number(&p, &loc) || *p || loc >= 32) goto invalid_stage;
             s.geom_vp = (int)loc + 1;
+        } else if (!strncmp(stage, "geom:", 5)) {
+            const char *p = stage + 5; unsigned in_v, out_p, max_v, max_p, inv;
+            if (!sh_tess_mode(&p, &in_v, 3) || !sh_tess_mode(&p, &out_p, 3) || !sh_tess_mode(&p, &max_v, 256) ||
+                !sh_tess_mode(&p, &max_p, 256) || !sh_number(&p, &inv) || !inv || inv > 255 || *p) goto invalid_stage;
+            s.geom_in = (uint8_t)in_v; s.geom_out_prim = (uint8_t)out_p;
+            s.geom_max_v = (uint16_t)max_v; s.geom_max_p = (uint16_t)max_p; s.geom_inv = (uint8_t)inv;
+        } else if (!strncmp(stage, "vert:g:", 7)) {
+            const char *p = stage + 7;
+            if (!sh_geom_vtx(&p, &s.geom_vtx)) goto invalid_stage;
         } else if (!strncmp(stage, "vert:", 5)) {
             const char *p = stage + 5;
-            if (!sh_tess_layout(&p, &s.tess_input) || *p || !s.tess_input.stride) goto invalid_stage;
+            if (!sh_tess_layout(&p, &s.tess_input) || !s.tess_input.stride) goto invalid_stage;
+            if (*p) {
+                if (strncmp(p, ";g:", 3)) goto invalid_stage;
+                p += 3;
+                if (!sh_geom_vtx(&p, &s.geom_vtx)) goto invalid_stage;
+            }
         } else if (!strncmp(stage, "tesc:", 5) || !strncmp(stage, "tese:", 5)) {
             const char *p = stage + 5;
             int control = stage[3] == 'c';
@@ -532,7 +569,7 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
     while (s > g_sh && !memcmp(s[-1].key, m->key, 16)) s--;
     for (; s < g_sh + g_nsh && !memcmp(s->key, m->key, 16); s++) {
         VkShaderStageFlagBits kind = s->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : s->comp ? VK_SHADER_STAGE_COMPUTE_BIT :
-            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : s->tess_points ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT :
+            s->geom_vp || s->geom_in ? VK_SHADER_STAGE_GEOMETRY_BIT : s->tess_points ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT :
             s->tess_domain ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         if (kind == stage->stage && !strcmp(s->entry, key)) return s;
     }
@@ -613,7 +650,7 @@ struct VkPipeline_T {
     const shinfo *vs, *fs; uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
     __strong id<MTLComputePipelineState> cpso; const shinfo *cs; MTLSize wg;
     __strong id<MTLComputePipelineState> tess_vertex[3], tess_control;
-    const shinfo *tc, *te; uint32_t input_points;
+    const shinfo *tc, *te, *gs; uint32_t input_points; uint8_t geom;
     uint32_t pc_size, nset; VkDescriptorSetLayout set[8]; uint64_t compat[8];   // copied from its pipeline layout, which may be destroyed first
     MTLPrimitiveType prim; MTLCullMode cull; int cull_both; MTLWinding wind; MTLTriangleFillMode fill; MTLDepthClipMode clip;
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
@@ -1621,27 +1658,8 @@ static id<MTLDepthStencilState> dss_get(const dss_key_t *k) {
 static int tess_layout_matches(const tess_layout *a, const tess_layout *b) {
     return a->stride == b->stride && !strcmp(a->signature, b->signature);
 }
-static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDescriptor *vd,
-                      const VkPipelineShaderStageCreateInfo *vs, const VkPipelineShaderStageCreateInfo *cs,
-                      const VkPipelineShaderStageCreateInfo *es, uint32_t points) {
-    if (!vs || !cs || !es || !points || points > 32 || (p->eds & EDS_PRIM)) return 0;
-    p->tc = shader_entry(cs->module, cs); p->te = shader_entry(es->module, es);
-    if (!p->vs || !p->tc || !p->te || !p->vs->tess_input.stride || !p->tc->tess_points || p->te->tess_points ||
-        p->tc->tess_domain != p->te->tess_domain || !tess_layout_matches(&p->vs->tess_input, &p->tc->tess_input) ||
-        !tess_layout_matches(&p->tc->tess_control, &p->te->tess_control) || !tess_layout_matches(&p->tc->tess_patch, &p->te->tess_patch)) return 0;
-    id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
-    id<MTLFunction> control = shader_function(cs->module, p->tc);
-    id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
-    vertex = spec_fn(shader_lib(vs->module, p->vs), vertex, vs->pSpecializationInfo);
-    control = spec_fn(shader_lib(cs->module, p->tc), control, cs->pSpecializationInfo);
-    eval = spec_fn(shader_lib(es->module, p->te), eval, es->pSpecializationInfo);
-    if (!vertex || !control || !eval || !argbuf_ok(p->tc) || !argbuf_ok(p->te)) return 0;
+static int capture_vertex_build(VkPipeline p, MTLVertexDescriptor *vd, id<MTLFunction> vertex, const char *label) {
     NSError *err = nil;
-    p->tess_control = [g_dev newComputePipelineStateWithFunction:control error:&err];
-    if (!p->tess_control) {
-        LOG("[vk] [RED] tessellation control pipeline %s: %s", p->tc->key, err.localizedDescription.UTF8String);
-        return 0;
-    }
     MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
     cd.computeFunction = vertex;
     MTLStageInputOutputDescriptor *input = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
@@ -1674,10 +1692,34 @@ static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDe
         cd.stageInputDescriptor = input;
         p->tess_vertex[i] = [g_dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&err];
         if (!p->tess_vertex[i]) {
-            LOG("[vk] [RED] tessellation vertex pipeline %s: %s", p->vs->key, err.localizedDescription.UTF8String);
+            LOG("[vk] [RED] %s vertex pipeline %s: %s", label, p->vs->key, err.localizedDescription.UTF8String);
             return 0;
         }
     }
+    return 1;
+}
+static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDescriptor *vd,
+                      const VkPipelineShaderStageCreateInfo *vs, const VkPipelineShaderStageCreateInfo *cs,
+                      const VkPipelineShaderStageCreateInfo *es, uint32_t points) {
+    if (!vs || !cs || !es || !points || points > 32 || (p->eds & EDS_PRIM)) return 0;
+    p->tc = shader_entry(cs->module, cs); p->te = shader_entry(es->module, es);
+    if (!p->vs || !p->tc || !p->te || !p->vs->tess_input.stride || !p->tc->tess_points || p->te->tess_points ||
+        p->tc->tess_domain != p->te->tess_domain || !tess_layout_matches(&p->vs->tess_input, &p->tc->tess_input) ||
+        !tess_layout_matches(&p->tc->tess_control, &p->te->tess_control) || !tess_layout_matches(&p->tc->tess_patch, &p->te->tess_patch)) return 0;
+    id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
+    id<MTLFunction> control = shader_function(cs->module, p->tc);
+    id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
+    vertex = spec_fn(shader_lib(vs->module, p->vs), vertex, vs->pSpecializationInfo);
+    control = spec_fn(shader_lib(cs->module, p->tc), control, cs->pSpecializationInfo);
+    eval = spec_fn(shader_lib(es->module, p->te), eval, es->pSpecializationInfo);
+    if (!vertex || !control || !eval || !argbuf_ok(p->tc) || !argbuf_ok(p->te)) return 0;
+    NSError *err = nil;
+    p->tess_control = [g_dev newComputePipelineStateWithFunction:control error:&err];
+    if (!p->tess_control) {
+        LOG("[vk] [RED] tessellation control pipeline %s: %s", p->tc->key, err.localizedDescription.UTF8String);
+        return 0;
+    }
+    if (!capture_vertex_build(p, vd, vertex, "tessellation")) return 0;
     pd.vertexFunction = eval;
     pd.tessellationPartitionMode = (MTLTessellationPartitionMode)p->tc->tess_partition;
     // The evaluation shader flips clip-space Y. Reverse the generated patch order so normal Vulkan culling still applies.
@@ -1693,17 +1735,19 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     @autoreleasepool {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         char keys[64] = ""; int dual = dual_source(ci->pColorBlendState), lacking = 0;   // lacking: the pipeline requests a fragment stage whose Metal function is missing from the library
-        int geom_vp = 0;
-        const VkPipelineShaderStageCreateInfo *vs_stage = NULL, *tc_stage = NULL, *te_stage = NULL;
+        int geom_vp = 0, geom = 0;
+        const VkPipelineShaderStageCreateInfo *vs_stage = NULL, *tc_stage = NULL, *te_stage = NULL, *gs_stage = NULL;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s];
             if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
                 const shinfo *si = shader_entry(st->module, st);
-                if (si) geom_vp = si->geom_vp;
+                if (si && si->geom_vp) geom_vp = si->geom_vp;
+                else if (si && si->geom_in) { geom = 1; gs_stage = st; }
             }
         }
         VkPrimitiveTopology topology = ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         int tess = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        if (tess && geom) { geom = 0; gs_stage = NULL; }   // combined tessellation + geometry not implemented
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
@@ -1738,6 +1782,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             }
             else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) tc_stage = st;
             else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) te_stage = st;
+            else if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT && geom) p->gs = shader_entry(m, st);
             else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) {
                 RED1("shader stage %#x not implemented", st->stage);
                 if (tess) lacking = 1;
@@ -1778,7 +1823,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         }
         const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-        uint32_t buffer_used = tess ? (1u << 28) | (1u << 30) : 0, used = 0;   // tessellation captures output at 28 and indexes at 30
+        uint32_t buffer_used = (tess || geom) ? (1u << 28) | (1u << 30) : 0, used = 0;   // vertex capture writes at 28 and indexes at 30
         if (p->vs) for (int i = 0; i < p->vs->nres; i++) {
             const shres *r = &p->vs->res[i];
             if (r->slot >= 31) continue;
@@ -1811,6 +1856,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             const VkVertexInputAttributeDescription *at = &vi->pVertexAttributeDescriptions[i];
             if (at->location < 31 && at->binding < 14) vd.attributes[at->location].bufferIndex = p->vb_slot[at->binding];
         }
+        id<MTLFunction> geom_vtx_fn = nil, geom_mesh_fn = nil;
         if (tess) {
             uint32_t points = ci->pTessellationState ? ci->pTessellationState->patchControlPoints : 0;
             if (!tess_build(p, pd, vd, vs_stage, tc_stage, te_stage, points)) {
@@ -1818,6 +1864,20 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                 return p;
             }
             p->prim = MTLPrimitiveTypeTriangle;
+        } else if (geom) {
+            if (!vs_stage || !gs_stage || !p->vs || !p->gs || !p->vs->geom_vtx.stride || !p->gs->geom_in || !argbuf_ok(p->gs)) {
+                LOG("[vk] [RED] geometry pipeline %s: vertex capture or geometry mesh shader unavailable", keys);
+                return p;
+            }
+            geom_vtx_fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs_stage->module, p->vs)]];
+            geom_vtx_fn = spec_fn(shader_lib(vs_stage->module, p->vs), geom_vtx_fn, vs_stage->pSpecializationInfo);
+            geom_mesh_fn = spec_fn(shader_lib(gs_stage->module, p->gs), shader_function(gs_stage->module, p->gs), gs_stage->pSpecializationInfo);
+            if (!geom_vtx_fn || !geom_mesh_fn || !capture_vertex_build(p, vd, geom_vtx_fn, "geometry")) {
+                LOG("[vk] [RED] geometry pipeline %s: capture or mesh function unavailable", keys);
+                return p;
+            }
+            p->prim = prim_of(topology, &p->fan);
+            p->geom = 1;
         } else {
             pd.vertexDescriptor = vd;
             p->prim = prim_of(topology, &p->fan);
@@ -1895,9 +1955,23 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             memcpy(p->sc, vs->pScissors, p->nviewport * sizeof *p->sc);
         }
         NSError *err = nil;
-        p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (geom) {
+            MTLMeshRenderPipelineDescriptor *mpd = [MTLMeshRenderPipelineDescriptor new];
+            mpd.meshFunction = geom_mesh_fn;
+            mpd.fragmentFunction = pd.rasterizationEnabled ? pd.fragmentFunction : nil;
+            mpd.rasterSampleCount = pd.rasterSampleCount;
+            mpd.alphaToCoverageEnabled = pd.alphaToCoverageEnabled;
+            mpd.alphaToOneEnabled = pd.alphaToOneEnabled;
+            for (int i = 0; i < 8; i++) mpd.colorAttachments[i] = pd.colorAttachments[i];
+            mpd.depthAttachmentPixelFormat = pd.depthAttachmentPixelFormat;
+            mpd.stencilAttachmentPixelFormat = pd.stencilAttachmentPixelFormat;
+            p->pso = [g_dev newRenderPipelineStateWithMeshDescriptor:mpd options:MTLPipelineOptionNone reflection:NULL error:&err];
+        } else {
+            p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        }
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
-        else if ((!tess && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
+        else if ((geom && (!ab_init(p, ST_TESS_VERT, geom_vtx_fn, p->vs) || !ab_init(p, ST_GEOM, geom_mesh_fn, p->gs))) ||
+                 (!tess && !geom && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
             p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
         } else {
             g_n_pso++;
@@ -2519,13 +2593,22 @@ static void begin_rp(rs_t *s, const c_brp *c) {
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
 static void put_buf(rs_t *s, int st, id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
-    if (compute_encoder_stage(st)) [s->ce setBuffer:b offset:off atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i]; else [s->re setVertexBuffer:b offset:off atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setBuffer:b offset:off atIndex:i];
+    else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i];
+    else if (st == ST_GEOM) [s->re setMeshBuffer:b offset:off atIndex:i];
+    else [s->re setVertexBuffer:b offset:off atIndex:i];
 }
 static void put_tex(rs_t *s, int st, id<MTLTexture> t, NSUInteger i) {
-    if (compute_encoder_stage(st)) [s->ce setTexture:t atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i]; else [s->re setVertexTexture:t atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setTexture:t atIndex:i];
+    else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i];
+    else if (st == ST_GEOM) [s->re setMeshTexture:t atIndex:i];
+    else [s->re setVertexTexture:t atIndex:i];
 }
 static void put_smp(rs_t *s, int st, id<MTLSamplerState> m, NSUInteger i) {
-    if (compute_encoder_stage(st)) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setSamplerState:m atIndex:i];
+    else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i];
+    else if (st == ST_GEOM) [s->re setMeshSamplerState:m atIndex:i];
+    else [s->re setVertexSamplerState:m atIndex:i];
 }
 typedef __typeof__(((rs_t *)0)->set[0]) replay_set;
 static VkDescriptorSet shader_set(const replay_set *sets, VkPipeline p, uint32_t i) {
@@ -2581,6 +2664,7 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
         uint32_t n = (umax(p->pc_size, 16) + 15) & ~15u; NSUInteger slot = si->res[i].slot;
         if (compute_encoder_stage(st)) [s->ce setBytes:s->pc[st] length:n atIndex:slot];
         else if (st == ST_FRAG) [s->re setFragmentBytes:s->pc[st] length:n atIndex:slot];
+        else if (st == ST_GEOM) [s->re setMeshBytes:s->pc[st] length:n atIndex:slot];
         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
     }
 }
@@ -2636,7 +2720,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
             if (a->nro) [s->ce useResources:a->ro count:a->nro usage:MTLResourceUsageRead];
             if (a->nrw) [s->ce useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         } else {
-            MTLRenderStages rs = st == ST_FRAG ? MTLRenderStageFragment : MTLRenderStageVertex;
+            MTLRenderStages rs = st == ST_FRAG ? MTLRenderStageFragment : st == ST_GEOM ? MTLRenderStageMesh : MTLRenderStageVertex;
             if (a->nro) [s->re useResources:a->ro count:a->nro usage:MTLResourceUsageRead stages:rs];
             if (a->nrw) [s->re useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:rs];
         }
@@ -2652,7 +2736,10 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
     }
     if (q >= 0) {
         NSUInteger len = ((NSUInteger)umax(4, n * 4) + 15) & ~(NSUInteger)15;
-        if (compute_encoder_stage(st)) [s->ce setBytes:off length:len atIndex:q]; else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q]; else [s->re setVertexBytes:off length:len atIndex:q];
+        if (compute_encoder_stage(st)) [s->ce setBytes:off length:len atIndex:q];
+        else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q];
+        else if (st == ST_GEOM) [s->re setMeshBytes:off length:len atIndex:q];
+        else [s->re setVertexBytes:off length:len atIndex:q];
     }
     return 1;
 }
@@ -2709,7 +2796,8 @@ static int pre_draw(rs_t *s) {
     if (p->logic) { static uint64_t n; if (!n++) LOG("[vk] [RED] logic op %d not implemented: the pipeline draws with its shader's colour", p->logic); if (!(n % 1000)) LOG("[vk] logic op draws so far: %llu", (unsigned long long)n); }
     int cull_both = (p->eds & EDS_CULL) && s->have_cull ? s->cull == VK_CULL_MODE_FRONT_AND_BACK : p->cull_both;
     int dummy_fan = 0; MTLPrimitiveType prim = draw_prim(s, &dummy_fan);
-    if (cull_both && (prim == MTLPrimitiveTypeTriangle || prim == MTLPrimitiveTypeTriangleStrip)) return 0;
+    int draws_tris = p->geom ? p->gs->geom_out_prim == 3 : (prim == MTLPrimitiveTypeTriangle || prim == MTLPrimitiveTypeTriangleStrip);
+    if (cull_both && draws_tris) return 0;
     int db_en = p->db_ok && ((p->eds & EDS_DB_EN) ? (s->have_db_en && s->db_en) : p->db_en);
     int dbk = DBND_OFF; float dbb[2] = {0, 1};
     if (db_en) {
@@ -2781,11 +2869,11 @@ static int pre_draw(rs_t *s) {
         s->s_dirty = 0;
     }
     if (s->vp_dirty || s->sc_dirty) apply_viewports(s, p);
-    const shinfo *vert = p->input_points ? p->te : p->vs;
-    int vert_stage = p->input_points ? ST_TESS_EVAL : ST_VERT;
+    const shinfo *vert = p->geom ? p->gs : p->input_points ? p->te : p->vs;
+    int vert_stage = p->geom ? ST_GEOM : p->input_points ? ST_TESS_EVAL : ST_VERT;
     bind_res(s, p, vert, vert_stage); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, vert, vert_stage); bind_push(s, p, p->fs, ST_FRAG);
     if (!bind_args(s, p, vert, vert_stage) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
-    if (p->input_points) return 1;
+    if (p->input_points || p->geom) return 1;
     for (uint32_t i = 0; i < 14; i++)
         if (p->vb_mask >> i & 1) {
             VkBuffer b = s->vb[i]; if (!b || !b->mem) { RED1("vertex buffer %u not bound", i); return 0; }
@@ -2803,6 +2891,31 @@ static int pre_draw(rs_t *s) {
 // the same private buffer after the previous render encoder ends; Metal orders tracked resources on g_q.
 static id<MTLBuffer> g_tess_scratch;
 static NSUInteger tess_align(NSUInteger bytes) { return (bytes + 255) & ~(NSUInteger)255; }
+static int capture_vertex_dispatch(rs_t *s, VkPipeline p, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t first_instance, int indexed) {
+    for (uint32_t i = 0; i < 14; i++) if ((p->vb_mask >> i & 1) && (!s->vb[i] || !s->vb[i]->mem)) {
+        RED1("vertex capture buffer %u not bound", i); return 0;
+    }
+    if (s->re) { end_rp(s, 0); s->cut = 1; }
+    end_blit(s); end_comp(s);
+    s->ce = [s->cb computeCommandEncoder]; s->enc_id = ++g_enc_id;
+    if (!s->ce) { RED1("cannot create vertex capture compute encoder"); return 0; }
+    id<MTLComputePipelineState> vp = p->tess_vertex[indexed ? s->isz / 2 : 0];
+    [s->ce setComputePipelineState:vp];
+    bind_res(s, p, p->vs, ST_TESS_VERT); bind_push(s, p, p->vs, ST_TESS_VERT);
+    if (!bind_args(s, p, p->vs, ST_TESS_VERT)) { end_comp(s); return 0; }
+    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:28];
+    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
+        VkBuffer b = s->vb[i];
+        if (p->eds & EDS_STRIDE) {
+            NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
+            [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+        } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
+    }
+    if (indexed) [s->ce setBuffer:mem_buf(s->ib->mem) offset:s->ib->off + s->ibo + (VkDeviceSize)first * s->isz atIndex:30];
+    [s->ce setStageInRegion:MTLRegionMake2D(indexed ? (NSUInteger)base : first, first_instance, count, instances)];
+    [s->ce dispatchThreads:MTLSizeMake(count, instances, 1) threadsPerThreadgroup:MTLSizeMake(vp.threadExecutionWidth, 1, 1)];
+    return 1;
+}
 static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t first_instance, int indexed) {
     VkPipeline p = s->pipe;
     if (!count || !instances || !p->pso) return;
@@ -2822,28 +2935,7 @@ static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t firs
     if (total > g_dev.maxBufferLength) { RED1("tessellation scratch exceeds Metal buffer limits"); return; }
     if (g_tess_scratch.length < total) g_tess_scratch = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
     if (!g_tess_scratch) { RED1("cannot allocate tessellation scratch"); return; }
-    for (uint32_t i = 0; i < 14; i++) if ((p->vb_mask >> i & 1) && (!s->vb[i] || !s->vb[i]->mem)) {
-        RED1("tessellation vertex buffer %u not bound", i); return;
-    }
-    if (s->re) { end_rp(s, 0); s->cut = 1; }
-    end_blit(s); end_comp(s);
-    s->ce = [s->cb computeCommandEncoder]; s->enc_id = ++g_enc_id;
-    if (!s->ce) { RED1("cannot create tessellation compute encoder"); return; }
-    id<MTLComputePipelineState> vp = p->tess_vertex[indexed ? s->isz / 2 : 0];
-    [s->ce setComputePipelineState:vp];
-    bind_res(s, p, p->vs, ST_TESS_VERT); bind_push(s, p, p->vs, ST_TESS_VERT);
-    if (!bind_args(s, p, p->vs, ST_TESS_VERT)) { end_comp(s); return; }
-    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:28];
-    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
-        VkBuffer b = s->vb[i];
-        if (p->eds & EDS_STRIDE) {
-            NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
-            [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
-        } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
-    }
-    if (indexed) [s->ce setBuffer:mem_buf(s->ib->mem) offset:s->ib->off + s->ibo + (VkDeviceSize)first * s->isz atIndex:30];
-    [s->ce setStageInRegion:MTLRegionMake2D(indexed ? (NSUInteger)base : first, first_instance, count, instances)];
-    [s->ce dispatchThreads:MTLSizeMake(count, instances, 1) threadsPerThreadgroup:MTLSizeMake(vp.threadExecutionWidth, 1, 1)];
+    if (!capture_vertex_dispatch(s, p, count, instances, first, base, first_instance, indexed)) return;
     [s->ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [s->ce setComputePipelineState:p->tess_control];
     bind_res(s, p, p->tc, ST_TESS_CTRL); bind_push(s, p, p->tc, ST_TESS_CTRL);
@@ -2862,6 +2954,50 @@ static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t firs
     [s->re setVertexBuffer:g_tess_scratch offset:capture + varyings + per_patch atIndex:26];
     [s->re setTessellationFactorBuffer:g_tess_scratch offset:capture + varyings + per_patch instanceStride:0];
     [s->re drawPatches:p->tc->tess_points patchStart:0 patchCount:patches patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    g_n_draw++;
+}
+typedef struct {
+    uint32_t prim_count, verts_per_inst, prims_per_inst, topology, vtx_stride, pos_desc;
+    uint32_t loc_desc[32];
+} geom_params_t;
+static void geom_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t first_instance, int indexed) {
+    VkPipeline p = s->pipe;
+    if (!count || !instances) return;
+    if (!p->pso) { (void)pre_draw(s); return; }
+    if (!s->rpd || (indexed && (!s->ib || !s->ib->mem || (s->isz != 2 && s->isz != 4)))) {
+        RED1("geometry draw has no render pass or supported index buffer"); return;
+    }
+    int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
+    uint32_t topo = 0, prims_per_inst = 0;
+    if (fan) { RED1("geometry shader with triangle fan topology not implemented"); return; }
+    if (p->gs->geom_in == 1 && prim == MTLPrimitiveTypePoint) { topo = 0; prims_per_inst = count; }
+    else if (p->gs->geom_in == 2 && prim == MTLPrimitiveTypeLine) { topo = 1; prims_per_inst = count / 2; }
+    else if (p->gs->geom_in == 2 && prim == MTLPrimitiveTypeLineStrip) { topo = 2; prims_per_inst = count >= 2 ? count - 1 : 0; }
+    else if (p->gs->geom_in == 3 && prim == MTLPrimitiveTypeTriangle) { topo = 3; prims_per_inst = count / 3; }
+    else if (p->gs->geom_in == 3 && prim == MTLPrimitiveTypeTriangleStrip) { topo = 4; prims_per_inst = count >= 3 ? count - 2 : 0; }
+    else { RED1("geometry shader input primitive %u mismatches topology %lu", p->gs->geom_in, (unsigned long)prim); return; }
+    if (!prims_per_inst) return;
+    uint64_t total_verts = (uint64_t)count * instances;
+    uint64_t total_prims = (uint64_t)prims_per_inst * instances;
+    uint64_t total_groups = total_prims * p->gs->geom_inv;
+    if (total_prims > UINT32_MAX || total_groups > UINT32_MAX) { RED1("geometry draw primitive count exceeds supported size"); return; }
+    uint64_t need = total_verts * p->vs->geom_vtx.stride;
+    if (need > g_dev.maxBufferLength) { RED1("geometry capture scratch exceeds Metal buffer limits"); return; }
+    NSUInteger total = tess_align((NSUInteger)need);
+    if (g_tess_scratch.length < total) g_tess_scratch = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+    if (!g_tess_scratch) { RED1("cannot allocate geometry capture scratch"); return; }
+    if (!capture_vertex_dispatch(s, p, count, instances, first, base, first_instance, indexed)) return;
+    end_comp(s);
+    if (!pre_draw(s)) return;
+    geom_params_t gp = {
+        (uint32_t)total_prims, count, prims_per_inst, topo, p->vs->geom_vtx.stride / 4, p->vs->geom_vtx.pos_desc, {0}
+    };
+    memcpy(gp.loc_desc, p->vs->geom_vtx.loc_desc, sizeof gp.loc_desc);
+    [s->re setMeshBuffer:g_tess_scratch offset:0 atIndex:28];
+    [s->re setMeshBytes:&gp length:sizeof gp atIndex:29];
+    [s->re drawMeshThreadgroups:MTLSizeMake((NSUInteger)total_groups, 1, 1)
+        threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+        threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
     g_n_draw++;
 }
 // ---------- Triangle fans ----------
@@ -3758,6 +3894,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_DRAWI: {
                 const c_drawi *x = c;
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
+                if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (!s->ib || !s->ib->mem) { RED1("index buffer not bound"); break; }
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
@@ -3798,6 +3935,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_DRAW: {
                 const c_draw *x = c;
                 if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
+                if (s->pipe && s->pipe->geom) { geom_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
                 if (fan) { fan_arrays(s, x); g_n_draw++; break; }
@@ -3808,7 +3946,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_PUSH: {
                 const c_push *x = c;
                 const VkShaderStageFlags stages[ST_COUNT] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
-                    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+                    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
                 for (int st = 0; st < ST_COUNT; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
                 break;
             }

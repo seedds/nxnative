@@ -1,0 +1,36 @@
+# ZENONIA 1 (Switch, update 1.1.1). Unity 6000.3.21f1 IL2CPP, FMOD, SDK 22.2.5, NVN.
+
+# ---- Identity ----
+title_id	01006BE029808000
+program_id	01006BE029808000
+
+# ---- App ----
+name	ZENONIA 1
+ipa	Zenonia1.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.1	main=762d8675772a20b77def64025dd0da25	subsdk0=bd9af3397f38608dba3f01510fd206e8	sdk=b33804825108340e4cad9d080a636a3f
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/data_assets_all_4e1591301db97113466ec6ec7c3fabde.bundle
+zip_store	.assets:.bundle:.dat:.ress:.metallib
+
+# ---- Memory ----
+# NPDM declares 16 MiB of system resource. Unity maps its allocations in the alias region without requesting a heap.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Graphics ----
+# Unity selects near = 0 in nvnDeviceSetDepthMode. Prebuild the same vertex entry points.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	ZENONIA 1 shaders

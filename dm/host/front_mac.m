@@ -1534,33 +1534,52 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     [g_cheats_panel show];
 }
 @end
-// The Amiibo menu (hle_sdk16.c), rebuilt on every open
+// The Amiibo menu (hle_sdk16.c), rebuilt on every open: the dumps in DM_AMIIBO_DIR (a front end's own collection), one item
+// each by file name, then a file panel for any other dump and Remove while one is on the reader
 @interface DmAmiiboMenuDelegate : NSObject <NSMenuDelegate>
 @end
 @implementation DmAmiiboMenuDelegate
++ (NSArray<NSURL *> *)collection {
+    const char *dir = getenv("DM_AMIIBO_DIR");
+    if (!dir || !*dir) return @[];
+    NSArray<NSURL *> *found = [NSFileManager.defaultManager contentsOfDirectoryAtURL:[NSURL fileURLWithPath:@(dir) isDirectory:YES]
+        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    NSPredicate *dumps = [NSPredicate predicateWithBlock:^BOOL(NSURL *url, NSDictionary *b) { (void)b; return [url.pathExtension caseInsensitiveCompare:@"bin"] == NSOrderedSame; }];
+    return [[found filteredArrayUsingPredicate:dumps] sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+    }];
+}
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
-    NSMenuItem *scan = [menu addItemWithTitle:@"Scan Amiibo…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
-    scan.target = self; scan.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     char name[128]; int have = dm_amiibo_name(name, sizeof name);
-    NSMenuItem *rm = [menu addItemWithTitle:have ? [NSString stringWithFormat:@"Remove %@", @(name)] : @"No amiibo on the reader" action:have ? @selector(removeAmiibo:) : nil keyEquivalent:@""];
-    rm.target = self; rm.enabled = have != 0;
+    NSString *onReader = have ? @(name) : nil;
+    NSArray<NSURL *> *collection = [DmAmiiboMenuDelegate collection];
+    for (NSURL *dump in collection) {
+        NSString *figure = dump.lastPathComponent.stringByDeletingPathExtension;
+        NSMenuItem *it = [menu addItemWithTitle:figure action:@selector(scanFigure:) keyEquivalent:@""];
+        it.target = self; it.representedObject = dump;
+        it.state = [figure isEqualToString:onReader] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (collection.count) [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *file = [menu addItemWithTitle:@"Scan Amiibo from File…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
+    file.target = self; file.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    if (onReader) [menu addItemWithTitle:[NSString stringWithFormat:@"Remove %@", onReader] action:@selector(removeAmiibo:) keyEquivalent:@""].target = self;
 }
++ (void)scan:(NSURL *)dump {
+    int rc = dm_amiibo_scan(dump.fileSystemRepresentation);
+    if (rc > 0) return;
+    NSAlert *a = [NSAlert new];
+    a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
+    a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
+                               : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
+    [a runModal];
+}
+- (void)scanFigure:(NSMenuItem *)it { [DmAmiiboMenuDelegate scan:it.representedObject]; }
 - (void)scanAmiibo:(NSMenuItem *)it {
     (void)it; NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.message = @"Choose an amiibo dump (.bin)"; panel.allowsMultipleSelection = NO; panel.canChooseDirectories = NO;
-    const char *dir = getenv("DM_AMIIBO_DIR");   // a front end's own collection of dumps
-    if (dir && *dir) panel.directoryURL = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
     [panel beginWithCompletionHandler:^(NSModalResponse r) {
-        if (r != NSModalResponseOK || !panel.URL) return;
-        int rc = dm_amiibo_scan(panel.URL.fileSystemRepresentation);
-        if (rc <= 0) {
-            NSAlert *a = [NSAlert new];
-            a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
-            a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
-                                       : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
-            [a runModal];
-        }
+        if (r == NSModalResponseOK && panel.URL) [DmAmiiboMenuDelegate scan:panel.URL];
     }];
 }
 - (void)removeAmiibo:(NSMenuItem *)it { (void)it; dm_amiibo_remove(); }
@@ -2523,6 +2542,7 @@ void front_run(void (*guest)(void)) {
             NSMenu *am = [[NSMenu alloc] initWithTitle:@"Amiibo"];
             am.delegate = g_amiibo_menu; am.autoenablesItems = NO;
             [g_amiibo_menu menuNeedsUpdate:am];   // so that the key equivalent exists before the menu is first opened
+            if (getenv("DM_AMIIBO_DIR")) LOG("amiibo: the Amiibo menu lists %lu dumps from DM_AMIIBO_DIR", (unsigned long)[DmAmiiboMenuDelegate collection].count);
             [[bar addItemWithTitle:@"Amiibo" action:nil keyEquivalent:@""] setSubmenu:am];
         }
         if (getenv("DM_CHEATS_WINDOW") && atoi(getenv("DM_CHEATS_WINDOW")))   // the Cheats panel open from the start (beside the game, not key)

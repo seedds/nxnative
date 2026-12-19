@@ -22,7 +22,7 @@
 @property NSNumber *virtualDevice; @property BOOL synthetic;
 @property IOHIDValueCallback valueCallback; @property void *valueContext;
 @property NSString *name; @property NSArray *elements;
-@property IOReturn refuse; @property int opened, scheduled;   // refuse: IOHIDDeviceOpen return (0: opens); opened/scheduled: balanced open/close and schedule/unschedule counts
+@property IOReturn refuse, refuseGetReport; @property int opened, scheduled;   // refuse: IOHIDDeviceOpen return (0: opens); opened/scheduled: balanced open/close and schedule/unschedule counts
 @end
 @implementation TestDev
 @end
@@ -82,6 +82,15 @@ static kern_return_t test_entry_id(io_registry_entry_t e, uint64_t *id) { *id = 
 static uint8_t outs[64][3]; static int nouts;   // each output report: its id, subcommand and first argument byte
 static int set_report_delay_us;
 static uint8_t feats[64][PAD_STEAM_LEN]; static int nfeats;   // each feature report (a Steam Controller's commands)
+static CFIndex feat_gets[64]; static int ngets;               // each feature report ID read via IOHIDDeviceGetReport
+static IOReturn test_get_report(IOHIDDeviceRef device, IOHIDReportType t, CFIndex rid, uint8_t *r, CFIndex *n) {
+    TestDev *d = (__bridge TestDev *)device;
+    assert(d.opened == 1 && t == kIOHIDReportTypeFeature && r && n && *n > 0 && ngets < 64);
+    feat_gets[ngets++] = rid;
+    if (d.refuseGetReport) return d.refuseGetReport;
+    memset(r, 0, (size_t)*n); r[0] = (uint8_t)rid;
+    return kIOReturnSuccess;
+}
 static IOReturn test_set_report(IOHIDDeviceRef device, IOHIDReportType t, CFIndex rid, const uint8_t *r, CFIndex n) {
     TestDev *d = (__bridge TestDev *)device;
     if (set_report_delay_us) usleep((useconds_t)set_report_delay_us);
@@ -155,6 +164,7 @@ static void advance_timers(uint64_t ns) {
 #define IOHIDDeviceGetService test_service
 #define IORegistryEntryGetRegistryEntryID test_entry_id
 #define IOHIDDeviceSetReport test_set_report
+#define IOHIDDeviceGetReport test_get_report
 #define IOHIDDeviceOpen test_open
 #define IOHIDDeviceClose test_close
 #define IOHIDDeviceScheduleWithRunLoop test_schedule
@@ -188,7 +198,7 @@ static uint64_t buttons;
 static int32_t sticks[4];
 static void hidpad_read(hid_pad *d) {
     reads++;
-    if (!d->steam) { buttons = pad_hid_buttons(&d->st); return; }
+    if (!hidpad_full(d)) { buttons = pad_hid_buttons(&d->st); return; }
     buttons = d->pro_m; memcpy(sticks, d->pro_s, sizeof sticks);   // hidpad_full: from its reports
 }
 static int motion_samples;
@@ -784,6 +794,77 @@ static void steam_controller(void) {
     puts("t_pad_hid_mac: Steam Controller passed");
 }
 
+static TestDev *ds3_dev(uint64_t entry, NSString *transport) {
+    TestDev *d = [TestDev new];
+    d.vid = PAD_DS3_VID; d.pid = PAD_DS3_PID; d.name = @"PLAYSTATION(R)3 Controller";
+    d.entry = entry; d.transport = transport;
+    return d;
+}
+static void dualshock3(void) {
+    // DM_DS3=0 leaves a DualShock 3 alone even when GameController does not claim it (must not fall through to hidpad_use).
+    BOOL saved_supports = g_supports;
+    g_supports = NO; g_ds3_pad = 0;
+    int a0 = attached, o0 = opens, g0 = ngets, out0 = nouts;
+    TestDev *off = ds3_dev(301, @"USB");
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(off));
+    assert(!find(off) && !off.opened && !off.callback && !off.valueCallback && opens == o0 && ngets == g0 && nouts == out0 && attached == a0);
+    g_ds3_pad = 1; g_supports = saved_supports;
+
+    // Bluetooth is not supported: dropped before opening.
+    TestDev *bt = ds3_dev(302, @"Bluetooth");
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(bt));
+    assert(!find(bt) && !bt.opened && !bt.callback && opens == o0 && ngets == g0 && attached == a0);
+
+    // Refused open or failed operational-mode feature read drops the device cleanly instead of attaching it.
+    TestDev *denied = ds3_dev(303, @"USB"); denied.refuse = kIOReturnNotPermitted;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(denied));
+    assert(!find(denied) && !denied.opened && !denied.scheduled && !denied.callback && attached == a0);
+
+    TestDev *bad = ds3_dev(304, @"USB"); bad.refuseGetReport = kIOReturnError; g0 = ngets; out0 = nouts;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(bad));
+    assert(!find(bad) && !bad.opened && !bad.scheduled && !bad.callback && ngets == g0 + 1 && feat_gets[g0] == 0xF2 && nouts == out0 && attached == a0);
+
+    // Normal USB attach: opens, reads feature 0xF2 then 0xF5, attaches, turns lights off before joining, deduplicates by registry entry.
+    TestDev *usb = ds3_dev(305, @"USB"); g0 = ngets; out0 = nouts; player = -1;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(usb));
+    hid_pad *d = find(usb);
+    assert(d && d->ds3 && hidpad_full(d) && usb.opened == 1 && usb.scheduled == 1 && usb.callback && attached == a0 + 1);
+    assert(ngets == g0 + 2 && feat_gets[g0] == 0xF2 && feat_gets[g0 + 1] == 0xF5);
+    assert(nouts == out0 + 1 && outs[out0][0] == 0x01 && outs[out0][1] == 0x00);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(usb));   // duplicate matching dictionary ignored
+    assert(attached == a0 + 1 && ngets == g0 + 2);
+
+    // Zeroed pre-operational report ignored; operational report sets heard, delivers buttons/sticks, and keeps post-heard (0,0,0,0) sticks.
+    uint8_t r[PAD_DS3_REPORT_LEN] = {PAD_DS3_REPORT};
+    int r0 = reads;
+    push_report(usb, r, sizeof r);
+    assert(reads == r0 && !d->heard);
+    r[6] = r[7] = r[8] = r[9] = 0x80;
+    push_report(usb, r, sizeof r);
+    assert(reads == r0 + 1 && d->heard && buttons == 0 && !sticks[0] && !sticks[1]);
+    r[3] = 1 << 5; r[6] = 0; r[7] = 0;   // Circle -> A, left stick full top-left
+    push_report(usb, r, sizeof r);
+    assert(buttons == DM_BTN_A && sticks[0] < -32000 && sticks[1] > 32000);
+    r[3] = 0; r[8] = 0; r[9] = 0;        // both sticks full top-left, no buttons: delivered after heard
+    push_report(usb, r, sizeof r);
+    assert(buttons == 0 && sticks[0] < -32000 && sticks[1] > 32000 && sticks[2] < -32000 && sticks[3] > 32000);
+
+    // Player lights: player 1, deduplicated, player 8, cleared on reassign (-1).
+    out0 = nouts;
+    hidpad_lights(d, 0); hidpad_lights(d, 0);
+    assert(nouts == out0 + 1 && outs[out0][0] == 0x01 && outs[out0][1] == 0x02);
+    hidpad_lights(d, 7);
+    assert(nouts == out0 + 2 && outs[out0 + 1][1] == 0x1e);
+    hidpad_lights(d, -1);
+    assert(nouts == out0 + 3 && outs[out0 + 2][1] == 0x00);
+
+    // Unplug detaches, unschedules, closes, and frees cleanly.
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(usb));
+    assert(!find(usb) && !usb.opened && !usb.scheduled && !usb.callback && attached == a0);
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
+    puts("t_pad_hid_mac: DualShock 3 passed");
+}
+
 int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
@@ -793,6 +874,7 @@ int main(void) { @autoreleasepool {
     hid_composite_and_wrapped();
     refused_open();
     steam_controller();
+    dualshock3();
     TestGC *gc = [TestGC new]; gc.productCategory = @"Switch Pro Controller"; gc.vendorName = @"Pro Controller"; gc.extendedGamepad = @1;
     // issue #2237: one Pro Controller over Bluetooth, which GameController lists, and a second entry of its model at location 0 that sends nothing
     [g_gc addObject:gc];

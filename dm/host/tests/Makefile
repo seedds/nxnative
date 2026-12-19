@@ -97,6 +97,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_pad_gip
 	$(B)/t_pad_xusb
 	$(B)/t_pad_steam
+	$(B)/t_pad_ds3
 	$(B)/t_pad_hid_mac
 	$(B)/t_kbd_hid_mac
 	$(B)/t_pad_gip_mac
@@ -440,7 +441,7 @@ $(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../stick_deadzone.h ../hle_haptics
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_jc1.c
 $(B)/t_motion_pro: t_motion_pro.c ../motion_pro.h ../motion_fusion.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -o $@ t_motion_pro.c
-$(B)/t_pad_hid_mac: t_pad_hid_mac.m ../pad_hid_mac.h ../pad_hid.h ../pad_steam.h ../pad_pro.h ../pad_jc1.h ../stick_deadzone.h ../hle_haptics.h ../motion_pro.h ../motion_fusion.h ../dm_input.h | $(B)
+$(B)/t_pad_hid_mac: t_pad_hid_mac.m ../pad_hid_mac.h ../pad_hid.h ../pad_steam.h ../pad_ds3.h ../pad_pro.h ../pad_jc1.h ../stick_deadzone.h ../hle_haptics.h ../motion_pro.h ../motion_fusion.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid_mac.m -framework Foundation -framework GameController -framework IOKit
 $(B)/t_kbd_hid_mac: t_kbd_hid_mac.m ../kbd_hid_mac.h ../ctrl_prompt.h ../pad_slots.h ../input_map.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_kbd_hid_mac.m -framework Foundation -framework IOKit
@@ -707,6 +708,9 @@ $(B)/t_pad_xusb: t_pad_xusb.c ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_xusb.c
 $(B)/t_pad_gip_mac: t_pad_gip_mac.m ../pad_gip_mac.h ../pad_gip.h ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../pad_slots.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_gip_mac.m -framework Foundation -framework IOKit -framework IOUSBHost
+run: $(B)/t_pad_ds3
+$(B)/t_pad_ds3: t_pad_ds3.c ../pad_ds3.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_ds3.c
 run: $(B)/t_pad_steam
 $(B)/t_pad_steam: t_pad_steam.c ../pad_steam.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_steam.c

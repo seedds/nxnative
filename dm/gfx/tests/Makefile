@@ -1155,6 +1155,11 @@ $(OBJ_DIR)/vk/vk_spirv.cpp.o: ../vk/vk_spirv.cpp ../vk/vk_spirv.h
 t_vk_spirv: $(OBJ_DIR)/vk/t/t_vk_spirv.m.o $(OBJ_DIR)/vk/vk_spirv.cpp.o $(SPIRV_CROSS_LIB) $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ -lc++ $(FW)
 check_t_vk_spirv: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+# DM_VK_PASSDUMP (frame selection, the lines of one submit): the Vulkan layer as t_vk_desc builds it
+t_vk_passdump: $(OBJ_DIR)/vk/t/t_vk_passdump.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+# MallocScribble: a freed image reads as 0x55 bytes, so a view that followed its destroyed image would show
+check_t_vk_passdump: RUN_ENV = MTL_DEBUG_LAYER=1 MallocScribble=1
 # Float32 missing components retain float padding through integer shader inputs.
 t_float_pad: $(OBJ_DIR)/t/t_float_pad.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

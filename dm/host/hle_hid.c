@@ -418,6 +418,7 @@ enum { KIND_NONE = 0, KIND_PAD, KIND_DUAL, KIND_LEFT, KIND_RIGHT };
 typedef struct { int pad, kind; } npad_ref;
 static _Atomic uint32_t g_joy_sides[DM_PLAYERS];
 static _Atomic uint32_t g_joy_two[DM_PLAYERS];   // the pad's Joy-Cons are Joy-Con 2s (DM_JOY_2)
+static _Atomic uint32_t g_joy_color[DM_PLAYERS][2][3];   // each Joy-Con's body, buttons and accent (dm_joy_colors): R | G << 8 | B << 16 | 1 << 24, 0 when not known
 static _Atomic uint32_t g_joy_paired[DM_PLAYERS];   // the pad has held both Joy-Cons since it last held none or an intentional SL+SR split (six_stream: a lost half lies flat)
 static _Atomic uint32_t g_joy_reported[DM_PLAYERS];   // bit side: that Joy-Con has reported its own motion since it was attached (joy_own)
 static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];
@@ -568,12 +569,17 @@ static int joy_assign(uint32_t id, int single, int keep);
 #endif
 static _Atomic uint64_t g_joy_rejoin[DM_PLAYERS];   // since when both have been held (ns); 0 while not
 static _Atomic int g_lr_assign;                     // StartLrAssignmentMode / StopLrAssignmentMode
+void dm_joy_colors(int p, int side, const uint8_t rgb[9]) {
+    if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
+    for (int i = 0; i < 3; i++) atomic_store(&g_joy_color[p][side][i], rgb ? (uint32_t)rgb[3 * i] | (uint32_t)rgb[3 * i + 1] << 8 | (uint32_t)rgb[3 * i + 2] << 16 | 1u << 24 : 0u);
+}
 // Joy-Cons as devices (dm_input.h): which a pad holds, then each one's buttons and stick. The style events tell the game that its npads changed
 void dm_joy_attach(int p, uint32_t sides) {
     if (p < 0 || p >= DM_PLAYERS) return;
     atomic_store(&g_joy_two[p], (sides & DM_JOY_2) && (sides & 3) ? 1u : 0u);
     int alone = (sides & DM_JOY_ALONE) != 0;
     sides &= 3;
+    for (int s = 0; s < 2; s++) if (!(sides >> s & 1)) dm_joy_colors(p, s, NULL);
     int split_q = -1;
     if (sides != 3) {
         if (joy_split(p)) split_q = split_target(p);
@@ -1022,18 +1028,39 @@ HLE_FORCE("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", "swap controller ids: the con
 static int npad_id_slot(uint32_t id) { return id < 8 ? (int)id : id == 0x10 ? 8 : id == 0x20 ? 9 : -1; }
 // Joy-Con icon decoration colour (Switch 2 SDKs; a 12-byte NpadJoyIconDecorationColor). Unhooked, the SDK read the npad's internal state from hid shared memory the host does not fill,
 // found none and answered 0x58cca, which its wrapper aborts on (Nintendo Switch Sports Resort, sdk+0x6cab6c, once it draws). For an npad whose controller is no decorated Joy-Con the SDK
-// answers 0x4b6ca without writing the colour (sdk+0x6be204), and its wrapper hands that to the game; no controller of the host is one. An id that is no npad aborts in the SDK (0x58aca)
+// answers 0x4b6ca without writing the colour (sdk+0x6be204), and its wrapper hands that to the game. An id that is no npad aborts in the SDK (0x58aca)
 #define RES_NO_ICON_DECORATION 0x4b6cau
 #define RES_INVALID_NPAD_ID 0x58acau
-static Result icon_decoration(const uint32_t *id) {
-    if (npad_id_slot(*id) >= 0) return RES_NO_ICON_DECORATION;
-    LOG("[RED] hid GetNpadJoyIconDecorationColor: %#x is no npad id", *id);
-    return RES_INVALID_NPAD_ID;
+// The colour is three RGBA values: body, buttons, accent. Nintendo Switch Sports Resort (main+0x3a467c, main+0x3a4dbc) never looks at the Result and paints its Joy-Con icons with the
+// 12 bytes from its stack, so unwritten they were whatever lay there and the icons changed colour from draw to draw: the colour is always written. A Joy-Con 2 answers success with
+// its own colours, as its front end read them from the controller (dm_joy_colors), or those of the black retail pair where it has none; any other controller gets the game's own
+// colours for an absent half (main+0x3a4ecc) and the SDK's "not decorated"
+static void icon_color(uint8_t *out, int p, int two, int side) {
+    static const uint8_t plain[9] = {0x82, 0x82, 0x82, 0x0f, 0x0f, 0x0f, 0xff, 0xff, 0xff},
+                         retail[2][9] = {{0x32, 0x32, 0x32, 0xaa, 0xaa, 0xaa, 0x9b, 0xe1, 0xe6}, {0x32, 0x32, 0x32, 0xaa, 0xaa, 0xaa, 0xff, 0x8c, 0x5f}};
+    if (!out) return;
+    const uint8_t *def = two ? retail[side] : plain;
+    for (int i = 0; i < 3; i++) {
+        uint32_t own = two ? atomic_load(&g_joy_color[p][side][i]) : 0;
+        for (int k = 0; k < 3; k++) out[4 * i + k] = own ? (uint8_t)(own >> (8 * k)) : def[3 * i + k];
+        out[4 * i + 3] = 0xff;
+    }
 }
-HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorERKj", "Joy-Con icon decoration: none, no host controller is a decorated Joy-Con",
-          Result, h_hid_IconColor, void *out, const uint32_t *id) { (void)out; return icon_decoration(id); }
-HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorES2_RKj", "Joy-Con icon decoration of both halves: none, no host controller is a decorated Joy-Con",
-          Result, h_hid_IconColors, void *left, void *right, const uint32_t *id) { (void)left; (void)right; return icon_decoration(id); }
+static Result icon_decoration(uint8_t *one, uint8_t *left, uint8_t *right, const uint32_t *id) {
+    if (npad_id_slot(*id) < 0) {
+        LOG("[RED] hid GetNpadJoyIconDecorationColor: %#x is no npad id", *id);
+        return RES_INVALID_NPAD_ID;
+    }
+    npad_ref r = npad_resolve(*id);
+    int joy = r.pad >= 0 && r.pad < DM_PLAYERS && joy_active(r.pad), two = joy && atomic_load(&g_joy_two[r.pad]);
+    icon_color(one, r.pad, two, r.kind == KIND_RIGHT || (r.kind != KIND_LEFT && joy && atomic_load(&g_joy_sides[r.pad]) == 2));
+    icon_color(left, r.pad, two, 0); icon_color(right, r.pad, two, 1);
+    return two ? RES_OK : RES_NO_ICON_DECORATION;
+}
+HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorERKj", "Joy-Con icon colours: a Joy-Con 2's own, else plain grey and 'not decorated'",
+          Result, h_hid_IconColor, void *out, const uint32_t *id) { return icon_decoration(out, NULL, NULL, id); }
+HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorES2_RKj", "Joy-Con icon colours of both halves: a Joy-Con 2's own, else plain grey and 'not decorated'",
+          Result, h_hid_IconColors, void *left, void *right, const uint32_t *id) { return icon_decoration(NULL, left, right, id); }
 HLE_FORCE("_ZN2nn3hid21StartLrAssignmentModeEv", "L/R assignment mode on: L + R rejoins a split Joy-Con pair at once when JoyDual is supported", void, h_hid_LrStart, void) {
     if (!atomic_exchange(&g_lr_assign, 1)) LOG("hid: L/R assignment mode on");
 }

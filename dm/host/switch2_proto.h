@@ -138,6 +138,18 @@ static inline int s2_info_parse(const uint8_t *d, size_t n, uint16_t *vid, uint1
     return 1;
 }
 
+// The controller's colours, in the same block: body at 0x19, buttons at 0x1C, accent at 0x1F (then a Pro Controller 2's grip at 0x22), RGB each. 0 for a short block or one never
+// written (all 0x00 or all 0xFF)
+enum { S2_INFO_COLORS = 0x19 };
+static inline int s2_info_colors(const uint8_t *d, size_t n, uint8_t rgb[9]) {
+    if (!d || n < S2_INFO_COLORS + 9) return 0;
+    int zero = 1, ones = 1;
+    for (int i = 0; i < 9; i++) { uint8_t v = d[S2_INFO_COLORS + i]; zero &= v == 0x00; ones &= v == 0xFF; }
+    if (zero || ones) return 0;
+    memcpy(rgb, d + S2_INFO_COLORS, 9);
+    return 1;
+}
+
 // Stick calibration (0x0B bytes): centre, maximum and minimum travel, each a packed 12-bit pair
 typedef struct { float cx, cy, maxx, maxy, minx, miny; int valid; float dead; } s2_cal;   // dead: the stick's own dead zone in raw counts (s2_params_dead), 0 when unknown
 static inline void s2_cal_default(s2_cal *c) { c->cx = c->cy = 2048; c->maxx = c->maxy = c->minx = c->miny = 1200; c->valid = 0; c->dead = 0; }
@@ -217,7 +229,7 @@ static const uint8_t s2_led_pattern[8] = {0x01, 0x03, 0x07, 0x0F, 0x09, 0x05, 0x
 
 // ---- One controller (one Bluetooth device) and the pad a player holds (one or two of them) ----
 
-typedef struct { int have; uint16_t pid; s2_report r; s2_cal cal[2]; } s2_dev;   // cal[0]: the first stick slot (a Joy-Con's only stick), cal[1]: the second (Pro Controller 2's right stick)
+typedef struct { int have; uint16_t pid; s2_report r; s2_cal cal[2]; int colored; uint8_t rgb[9]; } s2_dev;   // colored: rgb is the controller's own (s2_info_colors); cal[0]: the first stick slot (a Joy-Con's only stick), cal[1]: the second (Pro Controller 2's right stick)
 typedef struct { s2_dev pro, left, right; } s2_pad_state;                       // a Pro Controller 2 in pro, or Joy-Con 2s in left / right
 
 // A device's own buttons as NpadButtons. A Joy-Con held on its own (alone: 1) is used sideways, so its rail buttons are the shoulder buttons and its stick the left stick.

@@ -83,7 +83,8 @@ static inline int32_t pad_pro_axis(pad_pro *s, int a, int raw) {
 }
 // A report of the right kind fills *m and st (left x, y, right x, y) and returns 1; anything else leaves them and returns 0
 static inline int pad_pro_decode(pad_pro *s, const uint8_t *r, size_t len, uint64_t *m, int32_t st[4]) {
-    if (len < 12 || r[0] != 0x30) return 0;
+    // Joy-Con IR mode 0x31 has the same buttons and sticks ahead of the MCU data.
+    if (len < 12 || (r[0] != 0x30 && r[0] != 0x31)) return 0;
     const int raw[4] = {r[6] | (r[7] & 0x0f) << 8, r[7] >> 4 | r[8] << 4, r[9] | (r[10] & 0x0f) << 8, r[10] >> 4 | r[11] << 4};
     if (!s->seen) {
         s->seen = 1;

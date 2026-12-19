@@ -148,20 +148,21 @@ static inline int jc1_quiet(const jc1_stream *s, uint64_t asked, uint64_t wait, 
     return now >= since && now - since >= wait;
 }
 
-// One report 0x30 in: its three samples out (n of them, 0 to 3). 0 for a short or foreign report, a repeated one, or one whose sensor block is all zero: that is the sensor
+// One report 0x30/0x31 in: its three samples out (n of them, 0 to 3). 0 for a short or foreign report, a repeated one, or one whose sensor block is all zero: that is the sensor
 // off (before EnableIMU, or after a wake reset it), never a reading, since a real gyro is never exactly 0 on all three axes three times running, even in free fall. Each
 // fresh report also teaches the rest (jc1_rest_update). acc is the gravity direction in G and rot radians/s, in the host's Switch frame; ns is each sample's own time.
-static inline int jc1_input(jc1_unit *u, const uint8_t *r, size_t len, int left, uint64_t now, jc1_sample out[JC1_IMU_SAMPLES]) {
+static inline int jc1_input_count(jc1_unit *u, const uint8_t *r, size_t len, int left, uint64_t now, jc1_sample out[JC1_IMU_SAMPLES], int samples) {
     jc1_stream *s = &u->stream;
-    if (len < JC1_REPORT_LEN || r[0] != 0x30 || now < 2 * (uint64_t)JC1_IMU_PERIOD_NS) return 0;
+    if (len < JC1_REPORT_LEN || (r[0] != 0x30 && r[0] != 0x31) || now < 2 * (uint64_t)JC1_IMU_PERIOD_NS) return 0;
     if (s->seen && (now < s->received || now - s->received > JC1_STALE_NS)) *s = (jc1_stream){0};
     if (s->seen && s->counter == r[1]) return 0;
     int16_t v[JC1_IMU_SAMPLES][6]; int data = 0;
-    for (int k = 0; k < JC1_IMU_SAMPLES; k++) for (int i = 0; i < 6; i++) { v[k][i] = jc1_s16(r + 13 + 12 * k + 2 * i); data |= v[k][i] != 0; }
+    if (samples < 1 || samples > JC1_IMU_SAMPLES) return 0;
+    for (int k = 0; k < samples; k++) for (int i = 0; i < 6; i++) { v[k][i] = jc1_s16(r + 13 + 12 * k + 2 * i); data |= v[k][i] != 0; }
     s->seen = 1; s->counter = r[1]; s->received = now;
     if (!data) return 0;
     s->data_ns = now;
-    for (int k = 0; k < JC1_IMU_SAMPLES; k++) {
+    for (int k = 0; k < samples; k++) {
         int16_t res[6];
         for (int i = 0; i < 3; i++) { res[i] = v[k][i]; res[3 + i] = (int16_t)(v[k][3 + i] - (int)u->cal.gyro_origin[i]); }
         jc1_rest_update(&u->rest, res);
@@ -178,7 +179,7 @@ static inline int jc1_input(jc1_unit *u, const uint8_t *r, size_t len, int left,
     const float deg = (float)M_PI / 180.f;
     const jc1_cal *cal = &u->cal;
     int n = 0;
-    for (int k = 0; k < JC1_IMU_SAMPLES; k++) {
+    for (int k = 0; k < samples; k++) {
         uint64_t t = newest - (uint64_t)(2 - k) * JC1_IMU_PERIOD_NS;
         if (s->emitted && t <= s->emitted) continue;
         float ax = v[k][0] * cal->accel_scale[0], ay = v[k][1] * cal->accel_scale[1], az = v[k][2] * cal->accel_scale[2];
@@ -196,6 +197,9 @@ static inline int jc1_input(jc1_unit *u, const uint8_t *r, size_t len, int left,
         n++;
     }
     return n;
+}
+static inline int jc1_input(jc1_unit *u, const uint8_t *r, size_t len, int left, uint64_t now, jc1_sample out[JC1_IMU_SAMPLES]) {
+    return jc1_input_count(u, r, len, left, now, out, JC1_IMU_SAMPLES);
 }
 
 

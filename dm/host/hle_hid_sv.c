@@ -58,6 +58,18 @@ static Result hid_applet_resource_answer(sf_req *r) {
 
 static Result hid_server_answer(sf_req *r) {
     switch (r->cmd) {
+    // Horizon remaps its system Capture button here. Host screenshots are
+    // handled by the front end's Capture/Share shortcut, not Horizon's input
+    // assignment, so there is no system mapping to change. Still validate the
+    // real command ABI rather than aborting clients that configure it.
+    case 135: { // SetNpadCaptureButtonAssignment: style, pad, ARUID, buttons
+        if (!hid_sv_no_bufs(r, 0) || r->in_len < 24) return HID_BAD_REQUEST;
+        return hid_sv_aruid(r->in + 8);
+    }
+    case 136: { // ClearNpadCaptureButtonAssignment: ARUID
+        if (!hid_sv_no_bufs(r, 0) || r->in_len < 8) return HID_BAD_REQUEST;
+        return hid_sv_aruid(r->in);
+    }
     case HID_CMD_CREATE_APPLET_RESOURCE: {
         if (!hid_sv_no_bufs(r, 0) || r->in_len < 8) return HID_BAD_REQUEST;
         Result rc = hid_sv_aruid(r->in);

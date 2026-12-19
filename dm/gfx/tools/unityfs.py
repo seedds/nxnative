@@ -257,6 +257,9 @@ SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'v
     'SerializedProgram progDomain; bool', 'SerializedProgram progDomain; SerializedProgram progRayTracing; bool').replace(
     'vector<data:unsigned int> offsets; vector<data:unsigned int> compressedLengths; vector<data:unsigned int> decompressedLengths',
     'vector<data:vector<data:unsigned int>> offsets; vector<data:vector<data:unsigned int>> compressedLengths; vector<data:vector<data:unsigned int>> decompressedLengths')
+# Unity 2019.2.21f1 (Boomerang Fu 1.0, v0): the 2018.3 layout with 2019.1's global and local keyword indices per subprogram, before 2019.3's ray tracing program and per-platform
+# segments. Every serialized file is stripped and no bundle carries a tree; all 97 of the game's Shader objects read to their exact ends with it (the 2018.3 and 2019.4 layouts do not).
+SHADER_2019_2 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'vector<data:UInt16> m_GlobalKeywordIndices; vector<data:UInt16> m_LocalKeywordIndices')
 # Unity 2020.1.17f1 adds conservative raster state and a buffer binding array size to the 2019.4 Shader layout.
 # All 1,499 nodes and alignment flags match AssetRipper's StructsDump/release/2020.1.17f1.dump.
 SHADER_2020_1 = SHADER_2019_4.replace(
@@ -369,6 +372,7 @@ KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751'))
                (CLASS_SHADER, bytes.fromhex('472bfa4c1a5c40f3919aaa36ff509188')): ('Shader', SHADER_2020_2),
                (CLASS_SHADER, bytes.fromhex('31c1d774d30883c78dfe966a3fc76e7e')): ('Shader', SHADER_2020_1),
                (CLASS_SHADER, bytes.fromhex('ed2a06ce7fb8203f6efb5ab5e0ce20d5')): ('Shader', SHADER_2019_4),
+               (CLASS_SHADER, bytes.fromhex('ba38e7fa8c2561e09fad219bd4b98f3b')): ('Shader', SHADER_2019_2),
                (CLASS_SHADER, bytes.fromhex('8db760073e1392061e4a36995f0735af')): ('Shader', SHADER_2018_3),
                (CLASS_SHADER, bytes.fromhex('266d53113fa30d2b858f2768f92eaa14')): ('Shader', SHADER_2017_4),
                (CLASS_SHADER, bytes.fromhex('71556c0fc74d861cf024e0cd349bd987')): ('Shader', SHADER_2017_2),

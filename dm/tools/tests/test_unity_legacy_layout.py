@@ -43,3 +43,22 @@ class LegacyShaderLayoutTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Unity2019_2ShaderLayoutTests(unittest.TestCase):
+    """Unity 2019.2: 2019.1's keyword split, before 2019.3's ray tracing program and per-platform segments."""
+    def setUp(self):
+        self.tree = unityfs.known_tree(48, bytes.fromhex('ba38e7fa8c2561e09fad219bd4b98f3b'))
+
+    def test_fields(self):
+        fields = {n.name: n for n in self.tree.kids}
+        self.assertEqual(fields['offsets'].kids[0].kids[1].type, 'unsigned int')   # one flat list, not one per platform (2019.3)
+        parsed = fields['m_ParsedForm']
+        sub = next(n for n in parsed.kids if n.name == 'm_SubShaders').kids[0].kids[1]
+        pas = next(n for n in sub.kids if n.name == 'm_Passes').kids[0].kids[1]
+        self.assertNotIn('progRayTracing', [n.name for n in pas.kids])
+        sp = next(n for n in pas.kids if n.name == 'progVertex').kids[0].kids[0].kids[1]
+        names = [n.name for n in sp.kids]
+        self.assertIn('m_GlobalKeywordIndices', names)
+        self.assertIn('m_LocalKeywordIndices', names)
+        self.assertNotIn('m_KeywordIndices', names)

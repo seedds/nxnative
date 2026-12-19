@@ -652,7 +652,7 @@ enum { REC_FRAMES = 64, REC_END = 62 };
 static frame_view rec_live[REC_FRAMES], rec_replay[REC_FRAMES];
 static frame_view game_reads(void) {   // what the game reads in this frame (and consumes: the press latches, a new touch)
     NpadState s; fill(&s, 0, STYLE_FULLKEY);
-    frame_view v = {(s.buttons & 0xffff) | ((atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE)};
+    frame_view v = {(s.buttons & 0xffff) | ((atomic_load(&g_btn) | atomic_load(&g_sc_btn[0]) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE)};
     v.q[0] = s.lx; v.q[1] = s.ly; v.q[2] = s.rx; v.q[3] = s.ry;
     if ((v.touch = touch_down || touch_new)) { v.tx = (int32_t)lrintf(touch_x * 1000); v.ty = (int32_t)lrintf(touch_y * 1000); }
     touch_new = 0;
@@ -661,6 +661,14 @@ static frame_view game_reads(void) {   // what the game reads in this frame (and
 static void live_to(uint64_t f) { while (test_frame < f) { rec_live[test_frame] = game_reads(); test_frame++; } }   // the game reads, then the next frame is presented
 static void replay_frame(void) { if (test_frame < REC_FRAMES) rec_replay[test_frame] = game_reads(); test_frame++; }   // keys_main waits: a frame goes by
 static void replay_late(void) { replay_frame(); replay_frame(); }   // keys_main waits and wakes late: two frames go by
+static _Atomic int mp_at_hold, mp_overlap_ok;
+static void mp_hold_sync(void) {
+    atomic_fetch_add(&mp_at_hold, 1);
+    while (atomic_load(&mp_at_hold) < 2) sched_yield();
+    if ((atomic_load(&g_sc_btn[0]) & DM_BTN_A) && (atomic_load(&g_sc_btn[1]) & DM_BTN_B)) atomic_store(&mp_overlap_ok, 1);
+    atomic_fetch_add(&mp_at_hold, 1);
+    while (atomic_load(&mp_at_hold) < 4) sched_yield();
+}
 static void t_rec(void) {
     g_mode = 1; dm_pad_players(1);
     dm_input_set(0, 0, 0, 0, 0); dm_pad_set(0, 0, 0, 0, 0); script_set(0, 0, 0, 0, 0); game_reads();
@@ -718,7 +726,7 @@ static void t_rec(void) {
         if (wrong) fprintf(stderr, "%d stick values read back differently, the first %d\n", wrong, first);
         g_nsteps = 0; keys_parse(text);
     }
-    touch_downs = 0; g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1);
+    touch_downs = 0; keys_sync_reset(); atomic_store(&g_sync_on, 1);
     for (test_frame = 0; test_frame <= REC_END; test_frame++) rec_replay[test_frame] = game_reads();
     CHECK(touch_downs == 1, "a recorded drag replays as one finger that moves, not as taps");
     CHECK(rec_replay[REC_END - 1].btn == DM_BTN_Y && !rec_replay[REC_END].btn && !atomic_load(&g_sync_on), "the replay ends at the frame the recording ended");
@@ -734,7 +742,7 @@ static void t_rec(void) {
                           rec_live[bad].touch, (unsigned long long)rec_replay[bad].btn, rec_replay[bad].q[0], rec_replay[bad].q[1], rec_replay[bad].touch);
     CHECK(rec_live[22].btn == DM_BTN_B && rec_replay[22].btn == DM_BTN_B && !rec_replay[23].btn, "a tap between two reads reaches the game once, live and replayed");
     CHECK(!rec_live[50].btn && !rec_replay[50].btn && rec_replay[51].btn == DM_BTN_X, "input that came after a frame's read reaches the replay's next frame, as it did live");
-    CHECK(!atomic_load(&g_sc_btn) && !touch_down, "the replay releases everything at its end");
+    CHECK(!atomic_load(&g_sc_btn[0]) && !touch_down, "the replay releases everything at its end");
     free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
     // With the step limit raised for long recordings the steps are ordered by a merge sort: repeated groups still interleave, and steps at one time keep their listed order
     keys_parse("290:A*3/3,291:Left*3/3 291.5:B*3/3\n300:X,300:Y");
@@ -744,7 +752,7 @@ static void t_rec(void) {
     free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
     // A recording of the earlier format (stamped when input arrived: a press within one frame as ~f0) still plays at the reads: the press latch hands it to its frame's read
     keys_parse("f5:B~f0,\nf6:A~f1,\n");
-    g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1); memset(rec_replay, 0, sizeof rec_replay);
+    keys_sync_reset(); atomic_store(&g_sync_on, 1); memset(rec_replay, 0, sizeof rec_replay);
     for (test_frame = 0; test_frame < 9; test_frame++) rec_replay[test_frame] = game_reads();
     CHECK(rec_replay[5].btn == DM_BTN_B && rec_replay[6].btn == DM_BTN_A && !rec_replay[4].btn && !rec_replay[7].btn, "a hold of 0 frames reaches its frame's read once");
     free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
@@ -763,6 +771,105 @@ static void t_rec(void) {
     CHECK(g_nsteps == 50000 && g_steps[49999].at == 99998, "all 50,000 steps of the file are parsed");
     free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
     CHECK(!keys_file(path), "a missing steps file reads as none");
+
+    // Multi-player DM_REC + DM_KEYS: P1 (unprefixed) and P2 (p2: prefix) recorded simultaneously and replayed independently
+    g_mode = 1; ids((const uint32_t[]){0, 1, 2, NPAD_HANDHELD}, 4);
+    atomic_store(&g_script_players, 0); dm_pad_players(0x3);   // P1 (keyboard) + P2 (controller)
+    dm_input_set(0, 0, 0, 0, 0); dm_pad_set_player(0, 0, 0, 0, 0, 0); dm_pad_set_player(1, 0, 0, 0, 0, 0);
+    script_set_player(0, 0, 0, 0, 0, 0); script_set_player(1, 0, 0, 0, 0, 0);
+    buttons_of(0, STYLE_FULLKEY); buttons_of(1, STYLE_FULLKEY);
+    test_frame = 0;
+    CHECK(rec_open(path), "DM_REC opens its file for 2P recording");
+    frame_view live_p1[32] = {0}, live_p2[32] = {0}, rep_p1[32] = {0}, rep_p2[32] = {0};
+    for (uint64_t f = 0; f < 30; f++) {
+        test_frame = f;
+        if (f == 5)  dm_input_set(DM_BTN_A, 0, 0, 0, 0);                          // P1 holds A (frames 5..15)
+        if (f == 7)  dm_pad_set_player(1, DM_BTN_B, 16384, -8192, 0, 0);          // P2 presses B + stick while P1 is still holding A (frames 7..10)
+        if (f == 10) dm_pad_set_player(1, 0, 0, 0, 0, 0);                         // P2 releases while P1 keeps holding A
+        if (f == 12) dm_pad_set_player(1, DM_BTN_X, 0, 0, 0, 0);                  // P2 presses X (frames 12..14)
+        if (f == 14) dm_pad_set_player(1, 0, 0, 0, 0, 0);
+        if (f == 15) dm_input_set(0, 0, 0, 0, 0);                                 // P1 releases A
+        if (f == 18) script_set_player(1, DM_BTN_Y, 0, 0, 0, 0);                  // scripted P2 input must never be recorded
+        if (f == 19) script_set_player(1, 0, 0, 0, 0, 0);
+        if (f == 20) dm_pad_set_player(1, DM_BTN_ZR, 0, 0, 0, 0);                 // P2 still held at exit (frames 20..30)
+        NpadState s1, s2; fill(&s1, 0, STYLE_FULLKEY); fill(&s2, 1, STYLE_FULLKEY);
+        live_p1[f] = (frame_view){s1.buttons & 0xffff, {s1.lx, s1.ly, s1.rx, s1.ry}};
+        live_p2[f] = (frame_view){s2.buttons & 0xffff, {s2.lx, s2.ly, s2.rx, s2.ry}};
+    }
+    test_frame = 30; dm_rec_finish();
+    atomic_store(&g_rec_on, 0); atomic_store(&dm_touch_observer, NULL); fclose(g_rec_file); g_rec_file = NULL;
+    dm_input_set(0, 0, 0, 0, 0); dm_pad_set_player(1, 0, 0, 0, 0, 0);
+    buttons_of(0, STYLE_FULLKEY); buttons_of(1, STYLE_FULLKEY);
+
+    // Replay with 0 physical controllers (dm_pad_players(1)): keys_connect_players() auto-connects P2
+    atomic_store(&g_script_players, 0); dm_pad_players(0x1);
+    CHECK(h_hid_GetStyle(&(uint32_t){1}) == 0, "before DM_KEYS connects scripted players, P2 is disconnected");
+    char *t2 = keys_file(path); CHECK(t2 != NULL, "2P recording file read via keys_file (@<file> path)");
+    if (t2) {
+        CHECK(strstr(t2, "f5:A~f10,") != NULL, "2P recording writes P1 without prefix");
+        CHECK(strstr(t2, "p2:f7:B+L0.500015/-0.250008~f3,") != NULL, "2P recording writes P2 with p2: prefix and exact stick");
+        CHECK(strstr(t2, "p2:f12:X~f2,") != NULL && strstr(t2, "p2:f20:ZR~f10,") != NULL, "2P recording writes P2 subsequent and exit-closed steps");
+        CHECK(strstr(t2, "Y") == NULL, "2P scripted input is never recorded");
+        keys_parse(t2); free(t2);
+    }
+    unlink(path);
+    CHECK(h_hid_GetStyle(&(uint32_t){1}) == 0, "keys_parse alone does not mutate connected players");
+    keys_connect_players();
+    CHECK(h_hid_GetStyle(&(uint32_t){1}) == STYLE_FULLKEY, "DM_KEYS with p2: steps auto-connects P2 even with 0 physical controllers");
+    CHECK(g_nsteps == 4 && keys_framed(), "all 4 P1+P2 steps parsed as frame steps");
+    keys_sync_reset(); atomic_store(&g_sync_on, 1);
+    for (uint64_t f = 0; f <= 30; f++) {
+        test_frame = f;
+        NpadState s1, s2; fill(&s1, 0, STYLE_FULLKEY); fill(&s2, 1, STYLE_FULLKEY);
+        rep_p1[f] = (frame_view){s1.buttons & 0xffff, {s1.lx, s1.ly, s1.rx, s1.ry}};
+        rep_p2[f] = (frame_view){s2.buttons & 0xffff, {s2.lx, s2.ly, s2.rx, s2.ry}};
+    }
+    int p12_ok = 1;
+    for (int f = 0; f < 30; f++) {
+        if (f == 18) continue;   // frame 18 had scripted Y during live run (not recorded)
+        if (live_p1[f].btn != rep_p1[f].btn || live_p2[f].btn != rep_p2[f].btn) p12_ok = 0;
+        for (int k = 0; k < 4; k++) if (live_p1[f].q[k] != rep_p1[f].q[k] || live_p2[f].q[k] != rep_p2[f].q[k]) p12_ok = 0;
+    }
+    CHECK(p12_ok && !rep_p1[30].btn && !rep_p2[30].btn && !atomic_load(&g_sync_on), "2P replay matches P1 and P2 every frame including overlapping holds and releases at end");
+    CHECK(!atomic_load(&g_sc_btn[0]) && !atomic_load(&g_sc_btn[1]), "both players' scripted state cleared at end");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
+
+    // Uppercase P1:/P2: prefixes work and out-of-range p0:/p9: prefixes are rejected
+    keys_parse("P1:f2:A~f1,P2:f2:B~f1,p0:f3:X~f1,p9:f4:Y~f1");
+    CHECK(g_nsteps == 2 && g_steps[0].player == 0 && g_steps[0].btn == DM_BTN_A && g_steps[1].player == 1 && g_steps[1].btn == DM_BTN_B && g_keys_players == 0x3,
+          "uppercase P1:/P2: prefixes parse cleanly and out-of-range player prefixes are rejected");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
+
+    // Timed / mixed multi-player playback (keys_player_main): consecutive P1 frame steps hand over across an interleaved P2 step, and concurrent P1+P2 timed holds overlap
+    keys_parse("f10:A~f2,p2:f11:B~f2,f12:X~f2");
+    memset(rec_replay, 0, sizeof rec_replay); test_frame = 0; script_hold = replay_frame; keys_main(NULL); script_hold = NULL; replay_frame();
+    CHECK(rec_replay[10].btn == DM_BTN_A && rec_replay[11].btn == DM_BTN_A && rec_replay[12].btn == DM_BTN_X && rec_replay[13].btn == DM_BTN_X && !rec_replay[14].btn,
+          "keys_player_main hands over consecutive P1 frame steps across an interleaved P2 step without a false release");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
+
+    keys_parse("0:A~0.5,p2:0:B~0.5");
+    atomic_store(&mp_at_hold, 0); atomic_store(&mp_overlap_ok, 0);
+    script_hold = mp_hold_sync;
+    pthread_t th1, th2;
+    int r1 = pthread_create(&th1, NULL, keys_player_main, (void *)0);
+    int r2 = pthread_create(&th2, NULL, keys_player_main, (void *)1);
+    CHECK(!r1 && !r2, "start concurrent P1 and P2 timed script threads");
+    if (!r1) pthread_join(th1, NULL);
+    if (!r2) pthread_join(th2, NULL);
+    script_hold = NULL;
+    CHECK(atomic_load(&mp_overlap_ok) && !atomic_load(&g_sc_btn[0]) && !atomic_load(&g_sc_btn[1]), "concurrent timed P1 and P2 holds overlap and release cleanly");
+    free(g_steps); g_steps = NULL; g_nsteps = g_cap_steps = 0;
+
+    // Applet peek and hold cover player 2's scripted path too
+    uint64_t pb = 0; int32_t pa[4] = {0};
+    dm_input_peek(&pb, pa);   // drain any earlier peek latch
+    script_set_player(1, DM_BTN_Y, 0, 12000, 0, 0);
+    dm_input_peek(&pb, pa);
+    CHECK((pb & DM_BTN_Y) && pa[1] == 12000, "dm_input_peek sees player 2's scripted buttons and stick");
+    script_set_player(1, 0, 0, 0, 0, 0);
+    dm_input_hold(1); dm_input_hold(0);
+    CHECK(buttons_of(1, STYLE_FULLKEY) == 0, "dm_input_hold clears player 2's scripted press latch");
+    atomic_store(&g_script_players, 0); dm_pad_players(0x1);
 }
 
 // Live controller motion (dm_motion_set): player 1's six-axis sensor reports the controller's tilt and rotation instead of lying flat, and goes back to flat when cleared
@@ -1039,7 +1146,7 @@ static void t_touch_sampling(void) {
     CHECK(h_hid_TouchN_16(h, 0) == 0 && h_hid_TouchN_16(h, -1) == 0, "touch: n <= 0 returns 0");
     CHECK(touch_samp == n1 && touch_guard(h, 0, sizeof h), "touch: n <= 0 makes no sample and writes nothing");
     // A read applies the DM_KEYS frame steps due in its frame first (keys_sync), so a replayed touch reaches the sample made at that read
-    keys_parse("f3:T0.5x0.25~f1,\n"); g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1); touch_down = 0;
+    keys_parse("f3:T0.5x0.25~f1,\n"); keys_sync_reset(); atomic_store(&g_sync_on, 1); touch_down = 0;
     test_frame = 3; motion_now += TOUCH_GRID_NS; h_hid_Touch1_16(s);
     CHECK(touch_down && touch_x == .5f && touch_y == .25f, "touch: a read applies the DM_KEYS frame steps due in its frame first");
     test_frame = 4; motion_now += TOUCH_GRID_NS; h_hid_Touch1_16(s);
@@ -2027,7 +2134,7 @@ static void t_style_read_snapshot(void) {
     h_hid_SetStyles(STYLE_FULLKEY);
     dm_input_set(DM_BTN_A, -12000, 0, 0, 0);
     // The style changes while fill() advances the keyboard script, after validating the caller's FullKey request.
-    g_sync_next = g_nsteps; g_sync_held = 0; atomic_store(&g_sync_on, 1);
+    keys_sync_reset(); g_keys_players = 0; atomic_store(&g_sync_on, 1);
     turn_mutex = &g_sync_mu; lock_turn = show_right_joycon;
     NpadState st = npad_of(0, STYLE_FULLKEY);
     CHECK(!lock_turn && h_hid_GetStyle(&(uint32_t){0}) == STYLE_JOYRIGHT, "the style changed during the state read");

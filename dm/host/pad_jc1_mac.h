@@ -41,7 +41,7 @@ typedef struct jc1_dev {
 } jc1_dev;
 struct jc1_pad {
     jc1_dev *side[2]; char name[32];
-    int player; uint32_t told;      // the player and the sides last given to the npad layer (jc1_pad_sync)
+    int player, alone; uint32_t told;      // the player, intentional-split flag and sides/flags last given to the npad layer (jc1_pad_sync)
     struct jc1_pad *next;
 };
 
@@ -81,7 +81,9 @@ static void jc1_send(jc1_dev *d, uint8_t sub, const uint8_t *arg, size_t n) {
     jc1_write(d, out, sizeof out, sub);
 }
 static void jc1_lights(jc1_dev *d) {
-    int pl = d->pad ? jc1pad_player(d->pad) : -1; uint8_t pat = jc1_led_pattern(pl);
+    int pl = d->pad ? jc1pad_player(d->pad) : -1;
+    uint32_t id = pl < 0 ? 0xffffffffu : dm_joy_npad(pl, d->right);
+    uint8_t pat = jc1_led_pattern(id < 8 ? (int)id : pl);
     if (d->lights == pat) return;
     d->lights = pat; jc1_send(d, JC1_SUB_LEDS, &pat, 1);
 }
@@ -132,12 +134,12 @@ static void jc1_pad_ab(const jc1_pad *p, int *a, int *b) {   // A and B are on t
 static void jc1_joy_release(int pl, int side) { if (g_jc1_joy && pl >= 0) { dm_joy_set(pl, side, 0, 0, 0); dm_motion_clear_joy(pl, side); } }
 // The npad layer and the lights follow the pad's player and its Joy-Cons: after a join at a first press, a pair made or split, a Joy-Con come or gone
 static void jc1_pad_sync(jc1_pad *p) {
-    int pl = jc1pad_player(p); uint32_t sides = jc1_pad_sides(p);
-    if (pl != p->player || sides != p->told) {
+    int pl = jc1pad_player(p); uint32_t sides = jc1_pad_sides(p), flags = sides | (p->alone ? DM_JOY_ALONE : 0);
+    if (pl != p->player || flags != p->told) {
         if (g_jc1_joy && p->player >= 0 && p->player != pl) dm_joy_attach(p->player, 0);
-        if (g_jc1_joy && pl >= 0) dm_joy_attach(pl, sides);
+        if (g_jc1_joy && pl >= 0) dm_joy_attach(pl, flags);
         for (int k = 0; k < 2; k++) if (pl >= 0 && !(sides >> k & 1) && p->told >> k & 1) jc1_joy_release(pl, k);   // a Joy-Con that left: nothing of it stays pressed
-        p->player = pl; p->told = sides;
+        p->player = pl; p->told = flags;
     }
     for (int k = 0; k < 2; k++) if (p->side[k] && !p->side[k]->steps) jc1_lights(p->side[k]);
 }
@@ -167,6 +169,7 @@ static void jc1_gesture_check(jc1_dev *d, uint64_t now) {
     if (d->hold.kind == JC1_GESTURE_SPLIT) {
         d->hold.done = 1;
         int was = jc1pad_player(p); jc1_pad *n = jc1_pad_new(); if (!n) return;
+        p->alone = 1; n->alone = 1;
         jc1_leave(d); jc1_enter(d, n); jc1pad_attach(n); jc1_pad_sync(n);   // the held SL + SR are its first press: attach reads it at once
         LOG("[jc1] %s Joy-Con plays alone now (SL + SR held)%s; the other one stays player %d", jc1_name(d), jc1pad_player(n) < 0 ? ", once a button is pressed" : "", was + 1);
         return;
@@ -176,6 +179,7 @@ static void jc1_gesture_check(jc1_dev *d, uint64_t now) {
         d->hold.done = o->hold.done = 1;
         int pd = jc1pad_player(d->pad), po = jc1pad_player(o->pad);   // the one with the later player (or none) moves into the other's pad
         jc1_dev *mover = (pd < 0 ? DM_PLAYERS : pd) > (po < 0 ? DM_PLAYERS : po) ? d : o, *stay = mover == d ? o : d;
+        stay->pad->alone = 0;
         jc1_leave(mover); jc1_enter(mover, stay->pad); jc1_pad_sync(stay->pad); jc1pad_read(stay->pad);
         LOG("[jc1] left and right Joy-Con play as one pair now (L + R held): player %d", jc1pad_player(stay->pad) + 1);
         return;
@@ -297,9 +301,9 @@ static void jc1_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef h
         return;
     }
     d->next = g_jc1_devs; g_jc1_devs = d;
-    // Its pad: the other side alone, else one of its own
+    // Its pad: the other side alone (not split off by SL + SR), else one of its own
     uint32_t sides[64]; jc1_pad *pads[64]; int n = 0;
-    for (jc1_pad *p = g_jc1_pads; p && n < 64; p = p->next) { sides[n] = jc1_pad_sides(p); pads[n++] = p; }
+    for (jc1_pad *p = g_jc1_pads; p && n < 64; p = p->next) if (!p->alone) { sides[n] = jc1_pad_sides(p); pads[n++] = p; }
     int at = g_jc1_joy ? jc1_pair_pick(sides, n, d->right) : -1;
     jc1_pad *p = at >= 0 ? pads[at] : jc1_pad_new();
     if (!p) { LOG("[RED] Joy-Con: cannot allocate pad state"); g_jc1_devs = d->next; IOHIDDeviceRegisterInputReportCallback(hid, d->report, sizeof d->report, NULL, NULL); IOHIDDeviceClose(hid, kIOHIDOptionsTypeNone); CFRelease(d->hid); free(d); return; }
@@ -332,6 +336,7 @@ static void jc1_watchdog(void) {
     uint64_t now = now_ns();
     for (jc1_dev *d = g_jc1_devs; d; d = d->next) {
         if (d->steps) continue;
+        jc1_lights(d);   // follow game splits and SwapNpadAssignment (no-op unless the LED pattern changed)
         if (jc1_quiet(&d->unit.stream, d->asked, d->wait, now)) {
             if (!d->quiet_said || g_jc1_log) LOG("[jc1] %s Joy-Con: no sensor data for %.0f s: asking for the sensor again", jc1_name(d), (double)d->wait / 1e9);
             d->quiet_said = 1;

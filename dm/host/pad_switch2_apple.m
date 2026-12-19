@@ -71,18 +71,23 @@ static const char *s2_kind(uint16_t pid) { return pid == S2_PID_PRO ? "Pro Contr
 static s2_dev *s2_dev_of(s2_pad *p, uint16_t pid) { return pid == S2_PID_PRO ? &p->st.pro : pid == S2_PID_JOYCON_L ? &p->st.left : &p->st.right; }
 static int s2_pad_empty(const s2_pad *p) { return !p->st.pro.have && !p->st.left.have && !p->st.right.have; }
 static int s2_player(s2_pad *p) { return p && g_front.player ? g_front.player(p) : -1; }
+// The player lights' number (from 0): the npad the game has this Joy-Con on (follows game splits and SwapNpadAssignment; written every second)
+static int s2_shown(s2_pad *p, uint16_t pid) {
+    int pl = s2_player(p); uint32_t id = pl < 0 ? 0 : pid == S2_PID_PRO ? dm_player_npad(pl) : dm_joy_npad(pl, pid == S2_PID_JOYCON_R);
+    return id < 8 ? (int)id : 0;
+}
 static int s2_blocked(void) { return !g_active || (g_front.blocked && g_front.blocked()); }
 // Which Joy-Cons a pad holds, to the npad layer (dm_joy_attach): a Pro Controller 2 is 0
 static void s2_sync_sides(s2_pad *p) {
     int pl = g_joy ? s2_player(p) : -1; if (pl < 0) return;
-    dm_joy_attach(pl, p->st.pro.have ? 0 : (uint32_t)((p->st.left.have ? 1 : 0) | (p->st.right.have ? 2 : 0) | DM_JOY_2));
+    dm_joy_attach(pl, p->st.pro.have ? 0 : (uint32_t)((p->st.left.have ? 1 : 0) | (p->st.right.have ? 2 : 0) | DM_JOY_2 | (p->alone ? DM_JOY_ALONE : 0)));
 }
 static void s2_joy_release(int pl, int side) { if (g_joy && pl >= 0) { dm_joy_set(pl, side, 0, 0, 0); dm_motion_clear_joy(pl, side); } }
 static void s2_pad_unlink(s2_pad *p) { s2_pad **link = &g_pads; while (*link && *link != p) link = &(*link)->next; if (*link) *link = p->next; }
-static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has the other one alone; anything else starts a pad
+static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has the other one alone (not split off by SL + SR); anything else starts a pad
     if (pid != S2_PID_PRO)
         for (s2_pad *p = g_pads; p; p = p->next)
-            if (!p->st.pro.have && ((pid == S2_PID_JOYCON_L && p->st.right.have && !p->st.left.have) || (pid == S2_PID_JOYCON_R && p->st.left.have && !p->st.right.have))) return p;
+            if (!p->alone && !p->st.pro.have && ((pid == S2_PID_JOYCON_L && p->st.right.have && !p->st.left.have) || (pid == S2_PID_JOYCON_R && p->st.left.have && !p->st.right.have))) return p;
     s2_pad *p = calloc(1, sizeof *p); if (!p) return NULL;
     snprintf(p->name, sizeof p->name, "%s", pid == S2_PID_PRO ? "Pro Controller 2" : "Joy-Con 2");
     p->next = g_pads; g_pads = p;
@@ -189,7 +194,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     }];
 }
 - (void)setLEDs:(void (^)(void))done {
-    int p = s2_player(_pad); uint8_t pl[4] = {s2_led_pattern[p >= 0 && p < 8 ? p : 0], 0, 0, 0};
+    int p = s2_shown(_pad, _pid); uint8_t pl[4] = {s2_led_pattern[p], 0, 0, 0};
     [self send:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:pl len:4 done:^(NSData *r) { (void)r; if (done) done(); }];
 }
 // After the front end's read(): it may have given the pad a player at its first button press (DM_PAD_PRESS_TO_JOIN), and the pad's Joy-Con styles and player lights follow
@@ -367,7 +372,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     if (_tick) dispatch_source_cancel(_tick);
     _tick = s2_every(1.0, 0.1, ^{
         S2Session *s = w; if (!s) return;
-        int pl = s2_player(s->_pad); uint8_t l[4] = {s2_led_pattern[pl >= 0 && pl < 8 ? pl : 0], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
+        uint8_t l[4] = {s2_led_pattern[s2_shown(s->_pad, s->_pid)], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
         CBCharacteristic *ch = s->_viaVc ? s->_vc : s->_wr;
         size_t n = [s frameCmd:f cap:sizeof f cmd:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:l len:4];
         if (ch && n) [s->_peripheral writeValue:[NSData dataWithBytes:f length:n] forCharacteristic:ch type:CBCharacteristicWriteWithoutResponse];
@@ -468,12 +473,13 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     s2_pad *old = _pad; int was = s2_player(old), side = _pid == S2_PID_JOYCON_R;
     s2_pad *p = calloc(1, sizeof *p); if (!p) return;
     snprintf(p->name, sizeof p->name, "%s", "Joy-Con 2");
+    p->alone = 1; old->alone = 1;
     s2_dev *d = s2_dev_of(old, _pid), *nd = s2_dev_of(p, _pid); *nd = *d; memset(d, 0, sizeof *d);
     s2_joy_release(was, side); s2_sync_sides(old); if (g_front.read) g_front.read(old);
     p->next = g_pads; g_pads = p; _pad = p;
     if (!g_front.attach || !g_front.attach(p)) {   // no free player: back into the pair
         LOG("[sw2] %s: no free player to play alone, it stays in the pair", s2_kind(_pid));
-        s2_pad_unlink(p); *d = *nd; _pad = old; free(p); s2_sync_sides(old); return;
+        s2_pad_unlink(p); *d = *nd; _pad = old; old->alone = 0; free(p); s2_sync_sides(old); return;
     }
     s2_sync_sides(p); _player = s2_player(p);
     if (g_front.read) g_front.read(p);
@@ -488,6 +494,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     s2_joy_release(was, side);
     if (was >= 0) { dm_motion_clear_hid(was); if (g_joy) dm_joy_attach(was, 0); }
     s2_pad_unlink(old); if (g_front.detach) g_front.detach(old); free(old);
+    into->alone = 0;
     _pad = into; s2_sync_sides(into); if (g_front.read) g_front.read(into);
     LOG("[sw2] %s and %s play as one pair now: player %d (L + R held)", s2_kind(stay->_pid), s2_kind(_pid), s2_player(into) + 1);
     [self setLEDs:nil];

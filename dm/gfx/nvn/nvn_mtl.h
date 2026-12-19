@@ -25,7 +25,7 @@ void mtl_vbuf_del(const void *buf_obj);
 void mtl_vbuf_drop_pool(const void *pool);
 void mtl_vbuf_drop_range(const void *mem, uint64_t size);
 void mtl_vtex_drop_pool(const void *pool);
-void mtl_vtouch_add(const void *mem, uint64_t size);   // non-NVNbuffer GPU-buffer address on a virtual pool (gmem_discover, TextureGetTextureAddress on linear/CPU-visible)
+void mtl_vtouch_add(const void *mem, uint64_t size);   // GPU-buffer touch (gmem_discover, TextureGetTextureAddress on linear/CPU-visible, or first ordinary-pool NVNbuffer)
 void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with mapped runs (resource_vis MTL4VisibilityOptionResourceAlias)
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table

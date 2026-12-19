@@ -640,17 +640,40 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&t_full);
         CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
 
-        // Adding an NVNbuffer in p_late immediately re-admits p_late
-        NVNbuffer b_late; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
+        // Adding an NVNbuffer in p_late immediately re-admits p_late via a one-shot pool touch without entering g_vbuf (issue #4217)
+        uint64_t vbuf_gen0 = atomic_load(&g_vbuf_gen);
+        size_t vbuf_n0 = atomic_load(&g_vbuf_n);
+        NVNbuffer b_late, b_late2; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
         CHECK("init NVNbuffer in skipped ordinary pool", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
         CHECK("NVNbuffer re-admits ordinary pool to gmem_map", in_table(va_late + 4096));
+        CHECK("ordinary NVNbuffer marks pool once without entering g_vbuf",
+              p_late.has_buf == 1 && p_late.addr_whole == 1 && ((const buf_t *)&b_late)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
+        // Subsequent ordinary buffer init/finalize on the marked pool takes neither g_mu nor g_vbuf
+        bb.off = 4096;
+        CHECK("second ordinary NVNbuffer init succeeds without touching g_vbuf",
+              h_nvnBufferInitialize(&b_late2, (const NVNbufferBuilder *)&bb) &&
+              ((const buf_t *)&b_late2)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
 
+        h_nvnBufferFinalize(&b_late2);
         h_nvnBufferFinalize(&b_late);
         h_nvnTextureFinalize(&t_part);
         h_nvnTextureFinalize(&t_late);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_full);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_part);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
+
+        // Finalizing p_late drops its g_vtouch range so a new texture-only ordinary pool reusing m_late is skippable again
+        pool_t p_reuse;
+        pool_init_sz(&p_reuse, m_late, MB, UE_FLAGS);
+        (void)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_reuse);
+        NVNtexture t_reuse;
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_reuse, 0);
+        CHECK("reused ordinary pool memory has cleared flags and init succeeds", p_reuse.has_buf == 0 && h_nvnTextureInitialize(&t_reuse, &tb));
+        CHECK("reused ordinary pool is excluded from gmem_map after prior pool finalize", !in_table(va_late + 4096));
+        h_nvnTextureFinalize(&t_reuse);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_reuse);
         mtl_drain(); munmap(m_full, MB); munmap(m_part, 2 * MB); munmap(m_late, MB);
     }
 

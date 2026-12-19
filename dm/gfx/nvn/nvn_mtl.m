@@ -8676,13 +8676,17 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
         }
         return MTL_REWRITE_UPLOADED;
     }
-    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
+    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))))
         return MTL_REWRITE_GPU;
     int gpu_owned = mtl_tex_gpu_owned(t->serial);
     if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
         return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
     if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
     mtl_tex_cpu_written(t);
+    // IMAGE says only that shaders may store into the texture: Tears of the Kingdom fills its rain streak texture (32x64 R8, IMAGE) from the CPU and only samples it. Any
+    // uncompressed texture taken here (including 3D IMAGE and COMPRESSIBLE) becomes a GPU texture again at the GPU's next write there (cpu_unc_drop); one that already has a
+    // shader-writable or render-target Metal texture was left to the GPU above (mtl_tex_gpu_owned)
+    if (!fmt_compressed(t->d.format)) cpu_unc_take(t);
     return MTL_REWRITE_UPLOADED;
 }
 int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }

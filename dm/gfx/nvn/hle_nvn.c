@@ -789,9 +789,7 @@ static void ft_add(const tex_t *t) {
         t->d.samples > 1 || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.format >= 0x31 && t->d.format <= 0x36) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return;
-    int bw = 0, bh = 0;
-    int bc = nvn_fmt_bpb(t->d.format, &bw, &bh) && (bw > 1 || bh > 1);
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !bc) return;   // uncompressed shader images keep GPU ownership
+    // An uncompressed IMAGE texture is registered too: the CPU may fill one that is only sampled. Whether the GPU owns it is asked when its pages were written (mtl_tex_cpu_rewritten).
     flush_tex *f = calloc(1, sizeof *f);
     if (!f) die("flush_tex allocation failed");
     f->mem = t->mem; f->size = t->L.size; f->t = *t; f->stamp = nvn_dirty_now();

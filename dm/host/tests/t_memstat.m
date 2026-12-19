@@ -198,11 +198,19 @@ int main(void) { @autoreleasepool {
             expect_str(name, c0[i], c1[i]);
         }
         // After walk=1, "other" (col 14) must reflect the +16 MiB dirty mapping.
+        // Under macOS memory pressure, pages in "other" (including ASan runtime BSS/shadow or buf) may be compressed
+        // between walks, moving from pages_resident into pages_swapped_out (col 5 compressed); bill = dirty + swapped_out
+        // stays invariant, while res shrinks by the compressed delta (plus up to 1 MiB from >> 20 truncation).
         unsigned long long v0 = 0, r0 = 0, b0 = 0, v2 = 0, r2 = 0, b2 = 0;
+        unsigned long long comp0 = strtoull(c0[5], NULL, 10), comp2 = strtoull(c2[5], NULL, 10);
+        unsigned long long comp_delta = comp2 > comp0 ? comp2 - comp0 : 0;
         expect_int("parse row0 other", 3, sscanf(c0[14], "%llu/%llu/%llu", &v0, &r0, &b0));
         expect_int("parse row2 other", 3, sscanf(c2[14], "%llu/%llu/%llu", &v2, &r2, &b2));
+        if (v2 < v0 + 16 || r2 + comp_delta + 1 < r0 + 16 || b2 < b0 + 16)
+            fprintf(stderr, "walk=1 other: row0=%llu/%llu/%llu comp=%llu -> row2=%llu/%llu/%llu comp=%llu\n",
+                    v0, r0, b0, comp0, v2, r2, b2, comp2);
         expect_true("walk=1 sees other virt growth", v2 >= v0 + 16);
-        expect_true("walk=1 sees other res growth", r2 >= r0 + 16);
+        expect_true("walk=1 sees other res growth", r2 + comp_delta + 1 >= r0 + 16);
         expect_true("walk=1 sees other bill growth", b2 >= b0 + 16);
     }
 

@@ -17,10 +17,8 @@
 #include <pthread.h>
 #include <time.h>
 
-// The session's end (hle_dormant.c, dm.h): this file does not include dm.h, which declares now_ns as the host's, and a test builds it alone
-int dm_dormant(void);   // from the start of the end, every callback into this image returns at once
-void dm_end_on(int stage, const char *what, void (*fn)(void));
-enum { END_STOP = 0 };   // DM_END_STOP
+// The session's end (hle_dormant.c): this file does not include dm.h, which declares now_ns as the host's, and a test builds it alone, so it takes only session_end.h
+#include "session_end.h"
 
 @interface DmRumbleChannel : NSObject
 @property(nonatomic) CHHapticEngine *engine;
@@ -1003,6 +1001,6 @@ void dm_haptics_apple_init(void) {
         observe(NSApplicationWillTerminateNotification, ^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); });
 #endif
         atexit(dm_haptics_apple_shutdown);
-        dm_end_on(END_STOP, "haptics", haptics_end);
+        dm_end_on(DM_END_STOP, "haptics", haptics_end);
     });
 }

@@ -28,10 +28,10 @@ static void vlan_hello(void);
 static int vlan_drain(void);
 
 __attribute__((weak)) void dm_ldn_leave(const char *why) { (void)why; }
-// The session's end (hle_dormant.c; t_vlan links this file alone, without dm.h)
+// The session's end (hle_dormant.c; t_vlan links this file alone, without dm.h, which session_end.h stands in for)
+#include "session_end.h"
 __attribute__((weak)) int dm_dormant(void) { return 0; }
 __attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
-enum { VLAN_END_RELEASE = 1 };   // DM_END_RELEASE, dm.h
 // DM_END_RELEASE: the threads of the image are suspended, one of them maybe inside the inbox's lock, so no lock is taken: the inbox goes back
 static void vlan_end(void) { int fd = g_vlan_inbox; g_vlan_inbox = -1; if (fd >= 0) close(fd); }
 
@@ -167,7 +167,7 @@ static void vlan_hello(void) {
         struct sockaddr_in a = dm_vlan_loopback(0);
         if (bind(fd, (const struct sockaddr *)&a, sizeof a) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return; }
         g_vlan_inbox = fd;
-        dm_end_on(VLAN_END_RELEASE, "the room's inbox", vlan_end);
+        dm_end_on(DM_END_RELEASE, "the room's inbox", vlan_end);
         pthread_t reader;
         if (pthread_create(&reader, NULL, vlan_inbox_reader, NULL) == 0) pthread_detach(reader);
     }

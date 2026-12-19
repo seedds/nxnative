@@ -6,6 +6,7 @@
 //   (3) the registered end gives the lock back: another description takes it, then lets go, and this process takes it again
 //   (4) a temporary token released after the end is harmless
 #include "save_sync.h"
+#include "session_end.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -26,8 +27,6 @@ void dm_end_on(int stage, const char *what, void (*fn)(void)) {
     registered_stage = stage;
     registered_fn = fn;
 }
-
-enum { DM_END_RELEASE = 2 };
 
 static int other_owner_can_take(const char *lock) {
     int fd = open(lock, O_RDWR | O_CLOEXEC);

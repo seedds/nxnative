@@ -5,6 +5,7 @@
 //   end     "DMSYNCE\n", then the end of the file (a file cut off anywhere is refused)
 // The hash runs over each entry's first 16 header bytes (not the date), its path, its guest name and its contents, in the order pack_save() visits them.
 #include "save_sync.h"
+#include "session_end.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <TargetConditionals.h>
 #include <ctype.h>
@@ -1251,10 +1252,8 @@ done:
 }
 static int send_save(const char *save, const char *title, const char *cloud) { return send_save_user(save, title, cloud, 0); }
 
-// The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, a weak fallback, the stages as numbers
+// The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, only session_end.h, and a weak fallback for dm_end_on
 __attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
-enum { SS_END_STOP = 0 };   // DM_END_STOP
-enum { SS_END_RELEASE = 2 };   // DM_END_RELEASE
 // ---------- process-level save store ownership (nonblocking OS-released flock) ----------
 // Each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
 // concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
@@ -1343,7 +1342,7 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     };
     if (!persistent && token_out) *token_out = id;
     pthread_mutex_unlock(&g_store_lock_mu);
-    dm_end_on(SS_END_RELEASE, "the save store locks", save_store_release_all);   // once: dm_end_on skips a function it has
+    dm_end_on(DM_END_RELEASE, "the save store locks", save_store_release_all);   // once: dm_end_on skips a function it has
     return SS_LOCK_OK;
 }
 
@@ -1576,7 +1575,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         if (pthread_create(&th, NULL, sender, NULL)) { pthread_mutex_unlock(&g_mu); SRED("cannot start the sender: saves are not sent this session"); return 0; }
         pthread_detach(th);
         g_sender_started = 1;
-        dm_end_on(SS_END_STOP, "the save sender", sync_end);
+        dm_end_on(DM_END_STOP, "the save sender", sync_end);
     }
     atomic_store(&sl->on, 1);
     if (want) pthread_cond_broadcast(&g_cv);

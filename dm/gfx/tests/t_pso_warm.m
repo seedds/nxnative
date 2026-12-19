@@ -667,6 +667,31 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
         EXPECT("warm compile-only: arch_sweep unlinked stale prebuilt.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:stale_stamp]);
         for (NSString *lf in live)
             EXPECT("warm compile-only: arch_sweep preserved live file", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:lf]]);
+    } else if (!strcmp(mode, "--compile-only-lowuse")) {
+        // Low-use compaction via compact_low.tsv (#4216): warm_keys.bin must fall back for manifests referencing a listed
+        // file, recapture its live entries into a new file, unlink the old file and compact_low.tsv, and leave warm_keys.bin ready.
+        NSArray<NSString *> *run_files = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil]
+            filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a' AND NOT self BEGINSWITH 'p'"]];
+        EXPECT("lowuse compile-only: has plain run file", 1, run_files.count >= 1);
+        if (run_files.count) {
+            NSString *old_name = run_files[0];
+            NSString *old_path = [arch stringByAppendingPathComponent:old_name];
+            NSString *low_path = [arch stringByAppendingPathComponent:@"compact_low.tsv"];
+            EXPECT("lowuse compile-only: wrote compact_low.tsv", 1, [[old_name stringByAppendingString:@"\n"] writeToFile:low_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            warm_start();
+            EXPECT("lowuse compile-only: arch_compact_pick enabled compaction from compact_low.tsv", 1, g_compact_enabled);
+            EXPECT("lowuse compile-only: bypassed warm_keys.bin and recaptured entries", 1, atomic_load(&g_compacted) >= 1 && atomic_load(&g_warm_compiled) >= 1);
+            EXPECT("lowuse compile-only: no compaction failure", 0, atomic_load(&g_compact_bad));
+            EXPECT("lowuse compile-only: removed old compacted file and keys", 0,
+                   [NSFileManager.defaultManager fileExistsAtPath:old_path] || [NSFileManager.defaultManager fileExistsAtPath:arch_keys_path(old_path)]);
+            EXPECT("lowuse compile-only: removed compact_low.tsv", 0, [NSFileManager.defaultManager fileExistsAtPath:low_path]);
+        }
+    } else if (!strcmp(mode, "--compile-only-lowuse-after")) {
+        // The start after low-use compaction must hit warm_keys.bin cleanly with 0 compiles and 0 compaction.
+        warm_start();
+        EXPECT("lowuse-after compile-only: no compaction", 0, g_compact_enabled);
+        EXPECT("lowuse-after compile-only: 0 compiles", 0, atomic_load(&g_warm_compiled));
+        EXPECT("lowuse-after compile-only: warm_keys.bin skips loading archiveable shaders", 1, g_warm_shaders == 1);
     } else if (!strcmp(mode, "--compile-only-compact")) {
         // Force compaction over the plain run files from the earlier run, verifying compile-only recaptures and replaces them.
         pso4_init();
@@ -922,7 +947,7 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
     char arch_tmpl[] = "/tmp/t_pso_warm_arch.XXXXXX";
     if (!mkdtemp(arch_tmpl)) { EXPECT("compile-only archive dir", 1, 0); return; }
     NSString *arch = @(arch_tmpl);
-    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-compact", @"--compile-only-miss"]) {
+    for (NSString *mode in @[@"--compile-only-cold", @"--compile-only-warm", @"--compile-only-lowuse", @"--compile-only-lowuse-after", @"--compile-only-compact", @"--compile-only-miss"]) {
         NSTask *t = [NSTask new];
         t.executableURL = [NSURL fileURLWithPath:@(self_path)];
         t.arguments = @[mode, dir, arch];

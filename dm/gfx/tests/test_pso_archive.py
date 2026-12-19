@@ -217,6 +217,33 @@ class ArchiveRestartTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, phase + '\n' + result.stdout + result.stderr)
                 self.assertEqual(len(list(Path(folder).glob('*.mtl4a'))), files, phase)
 
+    def test_low_use_full_period_compacted(self):
+        with tempfile.TemporaryDirectory(prefix='pso-lowuse-') as folder:
+            env = dict(os.environ, DM_PSO_MTL4='1', MTL_DEBUG_LAYER='1')
+            for name in ('DM_GPU_CAPTURE', 'MTL_CAPTURE_ENABLED', 'DM_TEST_ARCHIVE_CONSTANTS', 'DM_TEST_ARCHIVE_MIXED'):
+                env.pop(name, None)
+            def run(phase):
+                result = subprocess.run([executable, '--lowuse-' + phase, folder],
+                                        env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, phase + '\n' + result.stdout + result.stderr)
+                return result.stdout + result.stderr
+            root = Path(folder)
+            run('seed')
+            self.assertEqual(sorted(p.name for p in root.glob('*.mtl4a')), ['00000-5.mtl4a', '00001-5.mtl4a'])
+            log_sweep = run('sweep')
+            self.assertIn('1 of them under a quarter used', log_sweep)
+            self.assertIn('1 scheduled for compaction at the next start', log_sweep)
+            self.assertTrue((root / 'compact_low.tsv').exists())
+            log_compact = run('compact')
+            self.assertIn('compacting 1 low-use files on this start', log_compact)
+            self.assertIn('pipeline archive compacted: 1 files of bases with a vertex layout gave 1 bases', log_compact)
+            self.assertFalse((root / '00000-5.mtl4a').exists())
+            self.assertFalse((root / '00000-5.keys').exists())
+            self.assertFalse((root / 'compact_low.tsv').exists())
+            self.assertEqual(sorted(p.name for p in root.glob('*.mtl4a')), ['00001-5.mtl4a', '00002-1.mtl4a'])
+            self.assertEqual(sorted(p.stem for p in root.glob('*.keys')), sorted(p.stem for p in root.glob('*.mtl4a')))
+            run('after')
+
 
 
 if __name__ == '__main__':

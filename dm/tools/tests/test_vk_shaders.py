@@ -18,6 +18,28 @@ sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import vk_shaders as vs  # noqa: E402
 
 
+class GxLightDirection(unittest.TestCase):
+    def test_guards_hagi_direction_but_not_vertex_normal(self):
+        src = ("""using namespace metal;
+struct LightUnit { float3 lightDir; };
+struct lights_data { LightUnit lights[8]; };
+float3 a = fast::normalize(gx.lights[0u].lightDir);
+float3 b = fast::normalize(gx.lights[1].lightDir);
+float3 n = fast::normalize(surface_normal);""")
+        got = vs.mac_gx_light_directions(src)
+        self.assertEqual(got.count('static inline float3 dm_hagi_light_direction'), 1)
+        self.assertIn('dot(v, v) <= 1.0e-20f', got)
+        self.assertIn('return fast::normalize(v);', got)
+        self.assertIn('dm_hagi_light_direction(gx.lights[0u].lightDir)', got)
+        self.assertIn('dm_hagi_light_direction(gx.lights[1].lightDir)', got)
+        self.assertIn('fast::normalize(surface_normal)', got)
+
+    def test_leaves_unrelated_shaders_byte_identical(self):
+        for src in ('using namespace metal;\nfast::normalize(other.lights[0].lightDir);',
+                    'using namespace metal;\nstruct LightUnit {};\nstruct lights_data {};\nfast::normalize(normal);'):
+            self.assertEqual(vs.mac_gx_light_directions(src), src)
+
+
 def fragment(entry='main', pc_type=None, ubo=False, outs=('v4float',)):
     """Assembly of a fragment shader with constant outputs, an optional UBO and optional push constants."""
     asm = f'''OpCapability Shader

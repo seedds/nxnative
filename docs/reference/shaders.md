@@ -4691,6 +4691,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Open:** reporter retest on [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](../../dm/games/04004D300C5AE001/README.md) (`04004D300C5AE001`, Apple M5, [GitHub issue #4115](https://github.com/seedds/nxnative/issues/4115)) to confirm all live decal edges in-game are clean.
 - **Found on:** [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](../../dm/games/04004D300C5AE001/README.md#found-on-this-game) (`04004D300C5AE001`, 1.1.0, [GitHub issue #4115](https://github.com/seedds/nxnative/issues/4115)): decal `26de0f5404a32171` (`gfx/Step/Decor/Motif/Decal/Parts/DcCvHole.bfres.cmp`, synthetic M5 repro: `1,449/1,566` dark edge pixels → `0/1,566`), with the same discard-return-before-implicit-LOD pattern in 13,142 of 49,738 pixel shaders (7,845 with a nested discard, 5,283 with a single discard, 53 decals).
 
+### Near-zero GX light directions wash out character materials
+
+- **Symptom:** in Super Mario Galaxy 2's Switch 2 build on the Mac, the rotating Mario save icon has pale irises and a washed-out red cap. The blue irises are present in a raw-texture diagnostic of the eye pass.
+- **Cause:** the GX character shaders normalize direction vectors with effectively zero length. Captured key and fill vectors include components around `1.6e-37`. An exact-zero check misses them; changing Metal's math mode alone did not fix the rendered output.
+- **Fix:** in the Mac Vulkan offline translator, match Hagi's GX light-direction operands and return a zero vector when squared length is at most `1e-20` before normalizing. Keep the original normalization elsewhere. Compile only those shaders in relaxed math mode. This does not change the iOS or runtime translate path.
+- **Found on:** Super Mario Galaxy 2, Switch 2 program `0400FD8022DAA000`, 1.4.0. The rotating save icon was compared before and after on Apple M6 in handheld and 1440p docked modes; character lighting was also confirmed during gameplay. See [the related GX lighting note](../../dm/games/0100FD8022DAA000/README.md#rendering) and [issue #72](https://github.com/seedds/nxnative/issues/72) for the earlier iPhone symptom.
+
 ### Aliased Vulkan SPIR-V descriptor bindings
 
 - **Symptom:** `vk_shaders.py` fails to compile a translated Vulkan shader with `[RED] ... metal compile failed: ... error: cannot reserve 'texture' resource location at index 0` (or duplicate `buffer`/`sampler` indices on entry-point parameters).

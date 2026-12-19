@@ -61,6 +61,24 @@ METAL_BINDING_LIMITS = {'buffer': 31, 'texture': 31, 'sampler': 16}
 # that the fill light (from the camera's left) faces came out white (GitHub issue 72)
 PRECISE = re.compile(r'\bfast::(min|max|clamp)\(')
 
+# Hagi's GX shader names distinguish a light direction from a surface normal, position, or other normalize input.
+GX_LIGHT_DIR = re.compile(r'\bfast::normalize\(([\w.]+\.lights\[\d+u?\]\.lightDir)\)')
+GX_LIGHT_HELPER = """
+static inline float3 dm_hagi_light_direction(float3 v) {
+    if (dot(v, v) <= 1.0e-20f) return float3(0.0f);
+    return fast::normalize(v);
+}
+"""
+
+
+def mac_gx_light_directions(src):
+    """Keep degenerate GX light directions out of reciprocal-length math without changing real directions."""
+    marker = 'using namespace metal;'
+    if 'struct LightUnit' not in src or 'struct lights_data' not in src or marker not in src: return src
+    fixed, count = GX_LIGHT_DIR.subn(r'dm_hagi_light_direction(\1)', src)
+    return fixed.replace(marker, marker + '\n' + GX_LIGHT_HELPER, 1) if count else src
+
+
 def red(msg: str) -> NoReturn: sys.exit('[RED] ' + msg)
 
 def whole_module(data, start, end):
@@ -793,7 +811,16 @@ def metallib(msls, out, sdk, extra):
     def comp(m):
         a = m[:-6] + f'.{sdk}.air'
         # -fwrapv: signed integer overflow wraps, as SPIR-V's integer arithmetic does; in MSL it is undefined and the compiler folds around it (dmsh_chain.py MAC_METAL)
-        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fwrapv', *extra, m, '-o', a], capture_output=True, text=True)
+        source, flags = m, extra
+        if sdk == 'macosx':
+            with open(m) as f: src = f.read()
+            fixed = mac_gx_light_directions(src)
+            if fixed != src:
+                # Leave the original MSL and flags alone for iOS and for unrelated Mac shaders.
+                source = m[:-6] + '.gx-macosx.metal'
+                with open(source, 'w') as f: f.write(fixed)
+                flags = [*extra, '-fmetal-math-mode=relaxed']
+        r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fwrapv', *flags, source, '-o', a], capture_output=True, text=True)
         if r.returncode: red(f'{m}: metal compile failed: {r.stderr.strip()[:400]}')
         return a
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex: airs = list(ex.map(comp, msls))

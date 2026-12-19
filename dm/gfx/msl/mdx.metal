@@ -12,5 +12,17 @@ kernel void mdx_mask(device const mjob *j [[buffer(0)]], uint t [[thread_positio
     if (m.cnt) { m.cnt[0] = m.rec[0]; m.cnt[1] = m.rec[1]; m.cnt[2] = m.rec[2]; }
     return;
   }
-  bool live = m.i < *m.cnt;
-  for (uint k = 0; k < m.words; k++) m.out[k] = live ? m.rec[k] : 0u; }
+  uint w = m.words & 7u;
+  bool live = (m.words & 8u) != 0u || m.i < *m.cnt;
+  for (uint k = 0; k < w; k++) m.out[k] = live ? m.rec[k] : 0u;
+  // Pre-Apple10 LDTRAM mesh fallback (nvn_pv_mesh.inc): bits 4..7 = NVN primitive (4..7), bits 8..15 = P triangles per mesh threadgroup;
+  // write MTLDispatchThreadgroupsIndirectArguments {groups_x, instances, 1} at +32 (out[8..10]) so drawMeshThreadgroupsWithIndirectBuffer runs with zero CPU sync.
+  uint prim = (m.words >> 4) & 15u;
+  if (prim) {
+    uint P = (m.words >> 8) & 255u;
+    uint c = m.out[0], inst = m.out[1];
+    uint np = prim == 4u ? c / 3u : (prim == 5u || prim == 6u) ? (c >= 2u ? c - 2u : 0u) : (c / 4u) * 2u;
+    uint gx = P ? (np + P - 1u) / P : 0u;
+    m.out[8] = inst ? gx : 0u; m.out[9] = gx ? inst : 0u; m.out[10] = 1u;
+  }
+}

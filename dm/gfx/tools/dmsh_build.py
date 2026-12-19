@@ -17,7 +17,7 @@ import dmsh_alpha, dmsh_logic, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide,
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HOME = os.path.expanduser('~')
 dm_dir, out = sys.argv[1:3]; want = set(sys.argv[3:]); cache_root = out
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import dmsh_chain, dmsh_fetch, dmsh_facts, dmsh_mtlcache, dmsh_pch, dmsh_vin, dmsh_pull, dmsh_side, dmsh_mesh, dmsh_ampere, shader_regressions, shader_cache, tool_lock   # translation chain version: verify the tools against the lock file first; build output goes into b-<V>/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import dmsh_chain, dmsh_fetch, dmsh_facts, dmsh_mtlcache, dmsh_pch, dmsh_vin, dmsh_pull, dmsh_side, dmsh_mesh, dmsh_pvm, dmsh_ampere, shader_regressions, shader_cache, tool_lock   # translation chain version: verify the tools against the lock file first; build output goes into b-<V>/
 SOURCE_ONLY = os.environ.get('DMSH_SOURCE_ONLY') == '1'
 if SOURCE_ONLY and not want:
     sys.exit('[RED] source-only translation requires explicit stage keys')
@@ -328,7 +328,7 @@ def publish_cache(key, digest, rule_fp, code_fp):
                 src = os.path.join(stage_dir(label), name)
                 if name.endswith('.json'):
                     with open(src) as f: value = json.load(f)
-                    for field in ('fetch', 'vin', 'pull', 'bias_depth', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut'):
+                    for field in ('fetch', 'vin', 'pull', 'bias_depth', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut', 'per_vertex', 'per_vertex_lib', 'pvm'):
                         value.pop(field, None)   # fin regenerates the side libraries and records how the base was built for each target
                     STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
@@ -346,6 +346,7 @@ PULL_STATS = collections.Counter()
 BC_STATS = collections.Counter()
 SIDE_STATS = collections.Counter()
 BF_STATS = collections.Counter()
+PV_STATS = collections.Counter()
 
 def pull_finish(key, full, refl):
     """The pulling library <key>_bp of a vertex shader with stage inputs (dmsh_pull.py: no [[stage_in]], the inputs read through the per-draw layout block), compiled through the
@@ -470,6 +471,30 @@ def ps_libraries(key, msl, full, bindings):
             for s in suffixes:
                 try: os.unlink(os.path.join(d, key + s + '.metallib'))
                 except FileNotFoundError: pass
+    def pv_finish():
+        if dmsh_rewrite.METAL4 not in full:
+            drop('_bpv')
+            return {}
+        try: pv_src, pv_locs = dmsh_rewrite.per_vertex_prim(full)
+        except ValueError as e:
+            PV_STATS['failed'] += 1; drop('_bpv')
+            print(f'[RED] {key}: pre-Apple10 per-vertex side library rewrite failed ({str(e)[:120]})', flush=True)
+            return {}
+        if not pv_src:
+            drop('_bpv')
+            return {}
+        u = os.path.join(w, key + '_bpv.metal'); open(u, 'w').write(pv_src)
+        try:
+            for t, d in targets: MTL.compile(t, u, os.path.join(d, key + '_bpv.metallib'))
+        except subprocess.CalledProcessError as e:
+            PV_STATS['failed'] += 1; drop('_bpv')
+            print(f'[RED] {key}: pre-Apple10 per-vertex side library (<key>_bpv) does not build ({str(e)[:120]})', flush=True)
+            return {'per_vertex': pv_locs}
+        finally:
+            try: os.unlink(u)
+            except FileNotFoundError: pass
+        PV_STATS['generated'] += 1
+        return {'per_vertex': pv_locs, 'per_vertex_lib': True}
     src, info = dmsh_side.unit(full)
     typed = {'main0_u'} if re.search(r'\bfragment\s+main0_out_u\s+main0_u\s*\(', full) else set()
     side = (set(info['alpha'] + info['logic']) if src else set()) | typed
@@ -489,11 +514,11 @@ def ps_libraries(key, msl, full, bindings):
             except FileNotFoundError: pass
         drop(*{'_bx', '_bf'} - set(names))
         SIDE_STATS['generated'] += bool(side - typed); BF_STATS['generated'] += bool(fetch)
-        return {**{f: {'entries': info[f]} for f in ('alpha', 'logic') if src and side and info[f]}, **({'fetch': fetch} if fetch else {}), **({'entry_u_side': True} if typed else {})}
+        return {**{f: {'entries': info[f]} for f in ('alpha', 'logic') if src and side and info[f]}, **({'fetch': fetch} if fetch else {}), **({'entry_u_side': True} if typed else {}), **pv_finish()}
     SIDE_STATS['not generated'] += not src
     drop('_bx', '_bf')
     for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
-    return {}
+    return pv_finish()
 
 pc_of, loc, RT_KEYS = {}, {}, set()
 MAP_ROWS, MAP_CONFLICT_ROWS = {}, {}
@@ -701,7 +726,7 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # It covers what runs only when a shader misses the cache, since a hit restores the output and skips it: the MSL rewrites (dmsh_rewrite.py), the reflection (dmsh_reflect.py) and the entry points (dmsh_entry.py) too.
 # fs_uint embeds dmsh_side's shared body and the alpha and logic helpers in the cached MSL. The cached reflection includes
 # screen_varyings and depends on its helpers in dmsh_fetch too. A hit can come from an older chain (test_dmsh_code_fp.py).
-CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_alpha, dmsh_logic, dmsh_fetch, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
+CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_alpha, dmsh_logic, dmsh_fetch, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_pvm, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
@@ -1314,7 +1339,7 @@ def finished(*_):   # one more shader finished, for the progress
 # in the batch's order, so the results, the summary and every file written are those of the threads (DMSH_PROCS=0). The precompiled Metal headers (dmsh_pch.py) are made here before the
 # fork: a worker would make its own (three compiles for each target in each worker) in a folder that nothing removes, as a worker process ends without atexit. A worker that dies
 # (killed, out of memory) stops the build with one line
-COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, BC_STATS, SIDE_STATS, BF_STATS, MTL.stats)
+COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, BC_STATS, SIDE_STATS, BF_STATS, PV_STATS, MTL.stats)
 def worker_start():
     global PROGRESS, STORE
     assert SERVED is not None and isinstance(MTL, dmsh_mtlcache.Cache)
@@ -1469,6 +1494,49 @@ if _mesh:
         for _i, _f in enumerate(cf.as_completed([ex.submit(mesh_finish, p) for p in _mesh]), 1):
             _f.result()
             progress('compiling mesh libraries', _i, len(_mesh), force=_i == len(_mesh), unit='pairs')
+# Pre-Apple10 LDTRAM fallback mesh libraries (<vertex key>_bm, dmsh_pvm.py): built only in games that have LDTRAM pixel shaders.
+PVM_STATS = collections.Counter()
+_ps_pv = {k: r['per_vertex'] for k, st, _, r in res if st == 'ok' and r and r.get('per_vertex')}
+_game_pv_locs = sorted({l for locs in _ps_pv.values() for l in locs})
+if _game_pv_locs and not SOURCE_ONLY:
+    _pvm_vs = [(k, r) for k, st, _, r in res if st == 'ok' and r and r.get('stage') == 'vs']
+    def pvm_finish(item):
+        vk, r = item
+        raw = output('mac', vk + '_b.metal')
+        if raw is None: PVM_STATS['missing source'] += 1; return
+        vs_src = raw.decode()
+        pair_locs = sorted({l for ps in PAIRS.get(vk, ()) for l in _ps_pv.get(ps, ())})
+        try: locs = dmsh_pvm.select_locs(vs_src, _game_pv_locs, pair_locs)
+        except ValueError: PVM_STATS['not generated'] += 1; return
+        if not locs: PVM_STATS['no scalar budget'] += 1; return
+        msl_pvm, pinfo = dmsh_pvm.variant(vs_src, locs)
+        if not msl_pvm or not isinstance(pinfo, dict): PVM_STATS['not generated'] += 1; return
+        path = os.path.join(w, f'{vk}_bm.metal'); open(path, 'w').write(msl_pvm)
+        name = vk + '_bm.metallib'
+        try:
+            if 'mac' in TARGETS: MTL.compile('mac', path, os.path.join(stage_dir('mac'), name))
+            if 'ios' in TARGETS and IOSOUT: MTL.compile('ios', path, os.path.join(stage_dir('ios'), name))
+        except subprocess.CalledProcessError as e:
+            PVM_STATS['failed'] += 1
+            print(f'[RED] {vk}: pre-Apple10 per-vertex mesh library (<key>_bm) does not build ({str(e)[:120]})', flush=True)
+            return
+        finally:
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+        r['pvm'] = pinfo
+        for label in ('mac',) + (('ios',) if IOSOUT else ()):
+            jraw = output(label, vk + '_b.json')
+            if jraw is None: continue
+            jobj = json.loads(jraw)
+            jobj['pvm'] = pinfo
+            atomic_json(os.path.join(stage_dir(label), vk + '_b.json'), jobj)
+        commit(names=[name, vk + '_b.json'])
+        PVM_STATS['built'] += 1
+    progress('compiling per-vertex mesh libraries', 0, len(_pvm_vs), force=True, unit='shaders')
+    with cf.ThreadPoolExecutor(NJ) as ex:
+        for _i, _f in enumerate(cf.as_completed([ex.submit(pvm_finish, it) for it in _pvm_vs]), 1):
+            _f.result()
+            progress('compiling per-vertex mesh libraries', _i, len(_pvm_vs), force=_i == len(_pvm_vs), unit='shaders')
 st = collections.Counter(r[1] for r in res)
 print(f'shaders {len(res)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
 print(f'shader cache: hit {PRE_STATS["hit"]}, rebuilt {PRE_STATS["miss"]}')
@@ -1483,6 +1551,9 @@ print(f'pulling libraries (<key>_bp, dmsh_pull.py): {PULL_STATS["generated"]} ge
       f'{PULL_STATS["unit"]} vertex shaders\' libraries cut from one compile (dmsh_side.vs_unit), {PULL_STATS["unit failed"]} compiled each from its own source instead')
 print(f'bias-clamp depth libraries (<key>_bd, dmsh_side.py): {BC_STATS["generated"]} generated, {BC_STATS["not generated"]} not generated')
 print('mesh libraries (<vertex>_<geometry>_m3, dmsh_mesh.py): ' + (', '.join(f'{k} {v}' for k, v in MESH_STATS.items()) or 'none'))
+if PV_STATS or PVM_STATS:
+    print(f'pre-Apple10 per-vertex libraries (<key>_bpv / <key>_bm, dmsh_pvm.py): pixel {PV_STATS["generated"]} generated, {PV_STATS["failed"]} failed; '
+          f'vertex mesh ' + (', '.join(f'{k} {v}' for k, v in PVM_STATS.items()) or 'none'))
 print(MTL.summary())
 for lvl in [k for k in st if k != 'ok']:
     for e, n in collections.Counter(r[2] for r in res if r[1] == lvl).most_common(10): print(f'  [{lvl}] {n:5d}  {e}')

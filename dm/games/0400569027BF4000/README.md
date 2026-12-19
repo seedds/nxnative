@@ -55,5 +55,5 @@ Raw-pointer discovery validation (2026-11-18, Apple M6 16 GB, macOS 27.2, Xcode 
 - Gameplay beyond the first minutes of the forest path: the village, combat, the menus in play, sound by ear.
 - The red line left in play, once: `nvnCommandBufferSetFloatBlendClamp 1` (as on [PRAGMATA](../0400C76024710000/README.md)), a platform limit that changes nothing drawn over the opening (above); a scene with very bright additive effects could still overflow a half-float target.
 - One run with the build's host froze at frame 5351 (93 s), as New Game loaded, under `DM_NVN_MAGSCAN` and a frame 0 pass dump; the next run with the same scan went through. Not reproduced.
-- The iPhone: no IPA has been built. Its 7,225 LDTRAM pixel shaders compile as MSL 4.0, which needs iOS 26.
+- The iPhone / pre-Apple10 GPUs: no IPA has been built locally. Its 7,225 LDTRAM pixel shaders use MSL 4.0 `vertex_value<float4>` on Apple10+ GPUs (M5 / M6 / A19) and fall back to the MSL 3.2 single-pass mesh path (`<key>_bm` + `<key>_bpv`, [LDTRAM](../../../docs/reference/shaders.md#ldtram-an-attribute-at-each-vertex-of-the-triangle); [#3102](https://github.com/seedds/nxnative/issues/3102), [#4199](https://github.com/seedds/nxnative/issues/4199)) on Apple7–9 GPUs (M1–M4, A14–A18); live RE4 retest on Apple8/9 awaits a rebuilt shader library.
 - The prewarm list (`pso_manifest.tsv`) is empty.

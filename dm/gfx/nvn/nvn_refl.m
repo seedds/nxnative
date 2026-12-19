@@ -284,6 +284,17 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         o->tg_spill = (uint32_t)[j[@"tg_spill"] unsignedIntValue];
         o->loop_sites = (uint32_t)[j[@"loop_sites"] count];
         o->mesh_spill = [j[@"mesh_spill"] boolValue];
+        NSArray *pv = j[@"per_vertex"];
+        if ([pv isKindOfClass:[NSArray class]]) for (NSNumber *l in pv) if (l.intValue >= 0 && l.intValue < 32) o->pv_mask |= 1u << l.intValue;
+        o->pv_lib = [j[@"per_vertex_lib"] boolValue];
+        NSDictionary *pvm = j[@"pvm"];
+        if ([pvm isKindOfClass:[NSDictionary class]]) {
+            NSArray *locs = pvm[@"locs"];
+            if ([locs isKindOfClass:[NSArray class]]) for (NSNumber *l in locs) if (l.intValue >= 0 && l.intValue < 32) o->pvm_mask |= 1u << l.intValue;
+            int pr = [pvm[@"prims"] intValue];
+            o->pvm_prims = (uint8_t)(pr > 0 && pr <= 32 ? pr : 0);
+            o->pvm_pull = [pvm[@"pull"] boolValue] ? 1 : 0;
+        }
         for (NSDictionary *u in j[@"first_store"]) { if (o->nfirst >= 4) FAIL("more than 4 first-invocation stores");
             int reg = [u[@"reg"] intValue]; if (reg < 0 || reg >= 16) FAIL("first-invocation store to storage slot %d", reg);
             o->first[o->nfirst].reg = (uint8_t)reg; o->first[o->nfirst].word = (uint16_t)[u[@"word"] intValue]; o->first[o->nfirst++].value = (uint32_t)[u[@"value"] unsignedIntValue]; }

@@ -17,6 +17,14 @@ PER_VERTEX_BASE = 64   # the translator's Declarations.PerVertexLocationBase: dm
 PER_VERTEX_IN = re.compile(r'\n    float4 dm_pv(\d+)_([012]) \[\[user\(locn(\d+)\)(?:, flat)?\]\];')
 VERTEX_INDEX = ('first', 'second', 'third')
 METAL4 = 'vertex_value<'   # in a source that needs MSL 4.0 (ios_metal.compile)
+def per_vertex_locs(msl):
+    """Sorted unique attribute locations L read per-vertex (Ampere LDTRAM) in the pre-per_vertex SPIRV-Cross MSL, or [] when none."""
+    found = list(PER_VERTEX_IN.finditer(msl))
+    if not found: return []
+    for m in found:
+        if int(m[3]) != PER_VERTEX_BASE + 3 * int(m[1]) + int(m[2]):
+            raise ValueError(f'per-vertex input dm_pv{m[1]}_{m[2]} at user(locn{m[3]}), not at the translator\'s location')
+    return sorted({int(m[1]) for m in found})
 def per_vertex(msl):
     """A user attribute as each vertex of the triangle holds it, which Ampere's LDTRAM reads in a pixel shader (fragment shader barycentrics: Resident Evil 4's shaders weigh
     the three values with the barycentric coordinates themselves). SPIRV-Cross has no MSL form of SPIR-V's PerVertexKHR, so the translator declares each vertex read as a flat
@@ -36,6 +44,29 @@ def per_vertex(msl):
     decls = ''.join(f'\n    vertex_value<float4> dm_pv{l} [[user(locn{l})]];' for l in locs)
     out = msl[:found[0].start()] + decls + ''.join(msl[a.end():b.start()] for a, b in zip(found, found[1:])) + msl[found[-1].end():]
     return re.sub(r'\.dm_pv(\d+)_([012])\b', lambda m: f'.dm_pv{m[1]}.get(vertex_index::{VERTEX_INDEX[int(m[2])]})', out)
+
+_PER_VERTEX_VV = re.compile(r'\n    vertex_value<float4> dm_pv(\d+) \[\[user\(locn(\d+)\)\]\];')
+_PER_VERTEX_GET = re.compile(r'\.dm_pv(\d+)\.get\(vertex_index::(first|second|third)\)')
+def per_vertex_prim(msl):
+    """Inverse of per_vertex: turn a shader's MSL 4.0 vertex_value<float4> back into flat per-primitive inputs
+    `float4 dm_pv<L>_<0|1|2> [[user(locn<64 + 3L + v>), flat]]` for pre-Apple10 GPUs (MSL 3.2, fed by dmsh_pvm.py's mesh shader).
+    Returns (rewritten_msl, sorted_locs) or (None, []) when the source uses no vertex_value."""
+    if METAL4 not in msl: return None, []
+    found = list(_PER_VERTEX_VV.finditer(msl))
+    if not found: return None, []
+    locs = []
+    for m in found:
+        l = int(m[1])
+        if int(m[2]) != l: raise ValueError(f'per-vertex vertex_value dm_pv{l} at user(locn{m[2]})')
+        locs.append(l)
+    locs = sorted(set(locs))
+    def repl_decl(m):
+        l = int(m[1])
+        return ''.join(f'\n    float4 dm_pv{l}_{v} [[user(locn{PER_VERTEX_BASE + 3 * l + v}), flat]];' for v in range(3))
+    out = _PER_VERTEX_VV.sub(repl_decl, msl)
+    out = _PER_VERTEX_GET.sub(lambda m: f'.dm_pv{m[1]}_{VERTEX_INDEX.index(m[2])}', out)
+    if METAL4 in out: raise ValueError('per_vertex_prim left vertex_value behind')
+    return out, locs
 
 BIT0_AND = re.compile(r'^[ \t]*(u?int) (_\d+) = ([^;\n]+) & 1u?;$', re.M)
 BIT0_LOOSER = re.compile(r'\|\||&&|[|^?,]')   # an operator binding looser than &: `a | b & 1` is a | (b & 1), not bit 0

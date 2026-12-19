@@ -100,6 +100,9 @@ typedef struct {
     uint32_t fc_tiled;   // calls read from the tile only after a barrier with ORDER_FRAGMENTS_TILED (dmsh_fetch.py 'tiled', nvn_mtl.m fb_tile_plan)
     // gmem_map's fixed pointer sources, read before argument-block reuse as well as a fresh encode (nvn_mtl.m gmem_discover).
     uint8_t ngptr; struct { uint8_t reg; uint16_t off; } gptr[64];   // DMSH_GPTR_MAX, checked in nvn_refl.m
+    // Ampere LDTRAM per-vertex attributes (dmsh_rewrite.py / dmsh_pvm.py): fragment - bitmask of attribute locations L read per-vertex (pv_mask), and whether <key>_bpv exists (pv_lib);
+    // vertex - pre-Apple10 mesh wrapper <key>_bm covering pvm_mask locations, pvm_prims triangles per mesh threadgroup, pvm_pull (1 = reads vertex streams via dmsh_pull slot 16).
+    uint32_t pv_mask, pvm_mask; uint8_t pv_lib, pvm_prims, pvm_pull;
     uint8_t *c1;             // c1 constant segment as-is (B): c1_len bytes, malloc'd by nvn_refl_from_json (NULL without one). It was a 4 KB array; Hyrule Warriors: Age of Calamity has 6 KB segments (its soldiers' vertex shaders)
 } nvn_refl;
 

@@ -28,5 +28,10 @@ sys_resource	0x0
 # Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
 depth_mode	zero
 
+# 60 fps (30 on the Switch): the game sets present interval 2 and advances simulation by real elapsed time
+# (Main Menu 3D ball/shard rotation matches over 2.0 s and 4.0 s at 30 vs 60 fps, with every consecutive 60 fps frame distinct).
+fps_target	60
+present_interval	display
+
 shader_groups	/data/=data
 shader_note	Cricket 24 shaders

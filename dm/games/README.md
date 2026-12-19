@@ -522,6 +522,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Roots of Pacha](010091801BF70000/README.md) | `010091801BF70000` | 1.3.2.0 (Mac opening verified) | 16.2.3 | Unity 2021.3.26f1 IL2CPP, FMOD | NVN | — |
 | [Rune Factory 3 Special](0100E000191B4000/README.md) | `0100E000191B4000` | 1.0.4 | 14.3.0 | Unity 2020.3.40f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Rune Factory: Guardians of Azuma](01003AF0200B0000/README.md) | `01003AF0200B0000` | 1.1.4 | 18.3.1 | Unreal Engine 5.4.4, CRIWARE, Bink 2 | NVN | [60 fps target](01003AF0200B0000/README.md#frame-rate) |
+| [S.T.A.L.K.E.R.: Call of Prypiat](010008E01E32A000/README.md) | `010008E01E32A000` | 1.0.3 (Mac and iPad opening verified) | 18.3.2 | X-Ray, NintendoSDK_movie | NVN | — |
 | [Sam & Max: The Devil's Playhouse](0100D5501857E000/README.md) | `0100D5501857E000` | 1.8.0 (provisional Mac profile) | 17.5.6 | Telltale Tool, FMOD | NVN | — |
 | [SANABI](01000AA018F24000/README.md) | `01000AA018F24000` | 1.0.11 (Mac opening verified) | 14.3.1 | Unity 2019.4.41f1 IL2CPP, FMOD | NVN | — |
 | [Sayonara Wild Hearts](010010A00A95E000/README.md) | `010010A00A95E000` | 1.3.3 (Mac opening verified) | 6.4.0 | Unity 2018.2.17f1 IL2CPP, FMOD | NVN | — |

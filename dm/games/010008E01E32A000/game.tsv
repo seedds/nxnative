@@ -1,0 +1,39 @@
+# S.T.A.L.K.E.R.: Call of Prypiat 1.0.3 (v196608 on v0), SDK 18.3.2. Mac opening tested.
+
+# ---- Identity ----
+title_id	010008E01E32A000
+program_id	010008E01E32A000
+
+# ---- App ----
+name	S.T.A.L.K.E.R.: Call of Prypiat
+ipa	STALKERCallOfPrypiat.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=ad4cbc4878008e1e07f029e201698d04	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	levels/levels.db0
+zip_store	.db:.db0:.db1:.db2:.db3:.db4:.mp4:.metallib
+
+# ---- Memory ----
+# The game uses StandardAllocator virtual regions. The first 15 s mapped 2.03 GiB.
+# The host bounds the 62 GiB virtual request on the compact layout (see README.md).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 10 MB of system resource
+sys_resource	0xa00000
+
+# ---- Shader split ----
+shader_groups	/gamedata/=gamedata /resources/=resources /levels/=levels
+shader_note	S.T.A.L.K.E.R.: Call of Prypiat shaders
+
+# ---- NVN ----
+# nvnDeviceSetDepthMode requests near = 0 before the first movie.
+depth_mode	zero

@@ -37,7 +37,7 @@ Defaults may use `<ios>|<mac>` to select the platform's value before resolving a
 
 ## Games
 
-One row per profile. Entries marked provisional have a successful Mac playtest. Entries marked Mac boot only were verified through startup in the development host. The linked notes record the remaining validation.
+One row per profile. For a free Switch 2 update with its own profile, add `(Switch 2)` to its table title and keep the retail name in `game.tsv`. Keep official Nintendo Switch 2 Edition names as published. Entries marked provisional have a successful Mac playtest. Entries marked Mac boot only were verified through startup in the development host. The linked notes record the remaining validation.
 
 **Frame rate patch** lists only games with an active frame-rate patch or profile override (`fps_target`, `fps_max`, `present_interval display`, a frame-rate patch in `patches.py`, staged RomFS defaults, or engine launch arguments) for the listed build. A dash means no frame-rate patch (the game uses its native frame rate; put measured rates and test conditions in each game note, not here). The [120 fps option](../../docs/settings.md#frame-rate) was tested on Mac and needs a 120 Hz display.
 
@@ -476,7 +476,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Pokémon: Let's Go, Pikachu!](010003F003A34000/README.md) | `010003F003A34000` | 1.0.2 (provisional Mac profile) | 5.4.151 | Game Freak's engine | NVN | <!-- frame-rate-note --> [60 fps target on matching builds](010003F003A34000/README.md#frame-rate) |
 | [Pokémon Pokopia](0400A3A01EE4C000/README.md) | `0400A3A01EE4C000` | v655360, v720896 (Switch 2) | 20.5.25 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |
 | [Pokémon Scarlet](0100A3D008C5C000/README.md) | `0100A3D008C5C000` | 1.0.0 | 13.3.5 | Game Freak's Trinity engine | NVN | <!-- frame-rate-note --> [60 fps target](0100A3D008C5C000/README.md#frame-rate) |
-| [Pokémon Scarlet – Nintendo Switch 2 Edition](0400A3D008C5C000/README.md) | `0400A3D008C5C000` | 4.0.0 (Switch 2) | 19.3.9 (Ounce) | Game Freak's Trinity engine | NVN2 | — |
+| [Pokémon Scarlet (Switch 2)](0400A3D008C5C000/README.md) | `0400A3D008C5C000` | 4.0.0 (Switch 2) | 19.3.9 (Ounce) | Game Freak's Trinity engine | NVN2 | — |
 | [Pokémon Shield](01008DB008C2C000/README.md) | `01008DB008C2C000` | 1.3.2 | 7.3.2 | Game Freak's engine (before Trinity) | NVN | [60 fps target](01008DB008C2C000/README.md#frame-rate) |
 | [Pokémon Shining Pearl](010018E011D92000/README.md) | `010018E011D92000` | 1.3.0 | 11.4.3 | Unity 2019.4.27f1 IL2CPP | NVN | [60 fps target](010018E011D92000/README.md#frame-rate) |
 | [Pokémon Sword](0100ABF008968000/README.md) | `0100ABF008968000` | 1.3.2 | 7.3.2 | Game Freak's engine (before Trinity) | NVN | [60 fps target](0100ABF008968000/README.md#frame-rate) |
@@ -598,10 +598,10 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](040015100B514001/README.md) | `040015100B514001` | 1.2.1 (Switch 2) | 21.4.1 (Ounce) | Nintendo EPD (sead / agl) | NVN2 | — |
 | [Super Mario Galaxy](010099C022B96000/README.md) | `010099C022B96000` | 1.3.1 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Galaxy 2](0100FD8022DAA000/README.md) | `0100FD8022DAA000` | 1.4.0 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
-| [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](0400FD8022DAA000/README.md) | `0400FD8022DAA000` | 1.4.0 (Switch 2, Mac opening stage tested) | 20.5.16 (Ounce) | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
+| [Super Mario Galaxy 2 (Switch 2)](0400FD8022DAA000/README.md) | `0400FD8022DAA000` | 1.4.0 (Switch 2, Mac opening stage tested) | 20.5.16 (Ounce) | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Maker 2](01009B90006DC000/README.md) | `01009B90006DC000` | 3.0.3 (Mac opening verified) | 7.3.2 | Nintendo EPD (sead / agl / gsys, NintendoWare) | NVN | — |
 | [Super Mario Odyssey](0100000000010000/README.md) | `0100000000010000` | 1.4.1 | 7.3.2 | Nintendo EPD (sead / agl, NintendoWare) | NVN | — |
-| [Super Mario Odyssey](0400000000010000/README.md) | `0400000000010000` | 1.4.1 (Switch 2) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl, NintendoWare) | NVN2 | — |
+| [Super Mario Odyssey (Switch 2)](0400000000010000/README.md) | `0400000000010000` | 1.4.1 (Switch 2) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl, NintendoWare) | NVN2 | — |
 | [Super Mario Party](010036B0034E4000/README.md) | `010036B0034E4000` | 1.1.0 | 9.4.0 | NintendoWare Bezel Engine 1.21.1 | NVN | — |
 | [Super Mario Party Jamboree](0100965017338000/README.md) | `0100965017338000` | 2.3.0 | 17.5.9 | NintendoWare Bezel Engine 2.9 ([Switch 2 Edition + Jamboree TV](0400965017338001/README.md)) | NVN / NVN2 | — |
 | [Super Mario RPG](0100BC0018138000/README.md) | `0100BC0018138000` | 1.0.1 | 14.3.1 | Unity 2021.3.15f1 IL2CPP, CRIWARE | NVN | — |

@@ -1,4 +1,4 @@
-# SPIR-V modules Super Mario Galaxy 2 – Nintendo Switch 2 Edition creates at run time (the Mac host's DM_VK_CAPTURE, booting to its title screen: built from the pipeline database during "Initializing system..."): key = sha256(SPIR-V)[:16].
+# SPIR-V modules Super Mario Galaxy 2 (Switch 2) creates at run time (the Mac host's DM_VK_CAPTURE, booting to its title screen: built from the pipeline database during "Initializing system..."): key = sha256(SPIR-V)[:16].
 # The NSP script's Vulkan shader capture runs until every key here is captured; vk_shaders.py translates the capture with the RomFS
 0027c151bf2237b0
 003a975c033ddc22

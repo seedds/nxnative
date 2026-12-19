@@ -1,12 +1,12 @@
-# Pokémon Scarlet – Nintendo Switch 2 Edition (4.0.0, SDK 19.3.9 Ounce, NVN2)
+# Pokémon Scarlet (Switch 2, 4.0.0, SDK 19.3.9 Ounce, NVN2)
 
 # ---- Identity ----
 title_id	0400A3D008C5C000
 program_id	0400A3D008C5C000
 
 # ---- App ----
-name	Pokémon Scarlet – Nintendo Switch 2 Edition
-ipa	PokemonScarletSwitch2Edition.ipa
+name	Pokémon Scarlet
+ipa	PokemonScarletSwitch2.ipa
 app_category	public.app-category.games
 # The 3D layout exposes the right stick for the camera and the D-pad.
 pad_layout	full
@@ -34,4 +34,4 @@ sys_resource	0x1000000
 # ---- Graphics ----
 depth_mode	zero
 shader_groups	/audio/=audio /arc/=arc /demo/=demo /system/=system /event/=event
-shader_note	Pokémon Scarlet – Nintendo Switch 2 Edition shaders
+shader_note	Pokémon Scarlet (Switch 2) shaders

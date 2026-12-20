@@ -875,6 +875,14 @@ class SplitShaders(Base):
             self.go(game.Game(self.src), own=False, derive_dlc=promote)
         promote.assert_not_called()
 
+    def test_a_packed_dlc_image_copied_with_its_times_keeps_the_split(self):
+        g = self.own(); image = self.tmp / 'work/aoc/1.img'; image.parent.mkdir(parents=True); image.write_bytes(b'packed')
+        self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
+        before = image.stat(); copy = image.with_name('copy.img'); shutil.copy2(image, copy); image.unlink(); copy.rename(image)
+        self.assertNotEqual((image.stat().st_ino, image.stat().st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+        self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
+        self.redump(image); self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 2)
+
     def test_dlc_shaders_are_passed_and_invalidate_the_split(self):
         g = self.own(); self.go(g); self.assertEqual(self.splits, 1)
         dlc = self.tmp / 'work/aoc/7'; dlc.mkdir(parents=True)

@@ -23,6 +23,7 @@ uint64_t now_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach
 uint64_t guest_ns(void) { return now_ns(); }
 int dm_detclock_enabled(void) { return 0; }
 __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in the host; thr_yield reads it)
+__thread uint64_t dm_clock_ticks[4];
 #endif
 __thread _Atomic int dm_host_work;   // referenced by hle_thread.c; in the host it is defined in hle_nvn.c
 #ifndef DM_TEST_REAL_THREAD

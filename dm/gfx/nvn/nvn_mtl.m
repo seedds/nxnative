@@ -31787,7 +31787,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!rt_sampled) rt_sub_check(pr);
     if (rt_sampled) { static int once; if (!once++) MLOG("same-target continuation: a draw in the continued pass samples an attachment; split here (first case pass %llu)", g_stat_pass);
         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
-    if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on);   // a write after an ordering barrier or earlier draws in the pass
+    if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
     if (R.has_rt && __builtin_expect(g_enc ? g_pass.dup_omit != 0 : rt_dup_has(&R.rt), 0)) {

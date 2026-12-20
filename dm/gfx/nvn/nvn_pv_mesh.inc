@@ -285,62 +285,68 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     uint32_t P = vs->rf.pvm_prims;
     int prim = dw ? dw->prim : di->prim;
     uint32_t isz = di ? (1u << di->itype) : 0u;
-    int restart = di && S.restart.on;
-    // Indexed triangle strip with primitive restart needs strip-parity reset at restarts: split on CPU via tri_restart_active when direct.
-    if (di && prim == 5 && restart && !di->ind) {
-        if (tri_restart_active(di)) {
+    int restart = di && S.restart.on && (uint64_t)S.restart.index < (1ull << (8u * isz));
+    // Indexed triangle strip with primitive restart needs strip-parity reset at restarts: split on CPU when direct and host-readable.
+    if (di && prim == 5 && restart && !di->ind && !di->mdi_cnt && di->count > 0) {
+        if (g_nubd) ubd_land();
+        const uint8_t *raw = index_cpu_view_(di, 1);
+        if (raw && tri_restart_present(di, raw, (int)isz, S.restart.index)) {
             // Re-run each restart-free sub-strip cleanly through pv_mesh_draw with restart off
-            const uint32_t ri_mask = isz == 1 ? UINT8_MAX : isz == 2 ? UINT16_MAX : UINT32_MAX;
-            const uint32_t ri_val = S.restart.index & ri_mask;
-            uint64_t ib_bytes = (uint64_t)di->count * isz;
-            if (nvn_host_readable(di->ibuf, ib_bytes)) {
-                const uint8_t *raw = (const uint8_t *)(uintptr_t)di->ibuf;
-                int save_r = S.restart.on; S.restart.on = 0;
-                int run0 = 0;
-                for (int k = 0; k <= di->count; k++) {
-                    uint32_t v = k < di->count ? (isz == 1 ? raw[k] : isz == 2 ? ((const uint16_t *)raw)[k] : ((const uint32_t *)raw)[k]) : ri_val;
-                    if (v == ri_val) {
-                        if (k - run0 >= 3) { p_draw_idx sub = *di; sub.ibuf = di->ibuf + (uint64_t)run0 * isz; sub.count = k - run0; pv_mesh_draw(pr, NULL, &sub); }
-                        run0 = k + 1;
-                    }
+            const uint32_t ri_val = S.restart.index;
+            int save_r = S.restart.on; S.restart.on = 0;
+            int run0 = 0;
+            for (int k = 0; k <= di->count; k++) {
+                uint32_t v = k < di->count ? (isz == 1 ? raw[k] : isz == 2 ? ((const uint16_t *)raw)[k] : ((const uint32_t *)raw)[k]) : ri_val;
+                if (v == ri_val) {
+                    if (k - run0 >= 3) { p_draw_idx sub = *di; sub.ibuf = di->ibuf + (uint64_t)run0 * isz; sub.count = k - run0; pv_mesh_draw(pr, NULL, &sub); }
+                    run0 = k + 1;
                 }
-                S.restart.on = save_r;
-                return 1;
             }
+            S.restart.on = save_r;
+            return 1;
         }
     }
+    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     uint64_t ia = dw ? dw->ind : di->ind;
     uint64_t mdx_cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
     uint32_t extra = ((uint32_t)prim << 4) | (P << 8) | (mdx_cnt ? 0u : 8u);
     if (ia && mdx_cnt && pv_mdx_next(dw, di)) return 1;
     g_pvm_mdxc.next = NULL;
 
+    uint32_t draw_cnt = (uint32_t)(dw ? dw->count : di->count);
+    uint32_t groups_x = 0, instances = 0;
+    if (!ia) {
+        uint32_t nprims = pvm_nprims(prim, draw_cnt);
+        instances = (uint32_t)(dw ? dw->instances : di->instances);
+        if (!nprims || !instances) return 1;
+        groups_x = (nprims + P - 1u) / P;
+    }
+    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+
     uint64_t ib_gpu = 0;
     if (di) {
-        void *mb; uint64_t mo;
-        uint64_t ib_len = ia ? 0 : (uint64_t)di->count * isz;
         if (ia) {
-            // Indirect indexed draw: resolve the pool containing di->ibuf (firstIndex is added in dm_pvm).
-            if (!mtl_gpu_addr(di->ibuf, isz, &mb, &mo, &ib_gpu)) PVM_NO("indirect index buffer not in GPU memory");
+            // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
+            // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
+            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
         } else {
-            if (!mtl_gpu_addr(di->ibuf, ib_len, &mb, &mo, &ib_gpu)) PVM_NO("index buffer not in GPU memory");
+            uint64_t ib_len = (uint64_t)di->count * isz;
+            if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");
         }
     }
-    uint32_t ri_mask = isz == 1 ? UINT8_MAX : isz == 2 ? UINT16_MAX : UINT32_MAX;
     pvm_block blk = {
         .ib = ib_gpu,
         .ind = 0,
         .itype = isz,
         .prim = (uint32_t)prim,
         .first = dw ? (uint32_t)dw->first : 0u,
-        .count = (uint32_t)(dw ? dw->count : di->count),
+        .count = draw_cnt,
         .base_vertex = di ? di->base_vertex : 0,
         .base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance),
         .restart = (uint32_t)restart,
-        .ri = S.restart.index & ri_mask,
+        .ri = restart ? S.restart.index : 0u,
     };
     uint64_t ind_grid = 0;
-    uint32_t groups_x = 0, instances = 0;
     if (ia) {
         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
         uint64_t out = 0;
@@ -351,11 +357,6 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         if (!out) PVM_NO("indirect draw arguments not in GPU memory");
         blk.ind = out;
         ind_grid = out + 32;
-    } else {
-        uint32_t nprims = pvm_nprims(prim, blk.count);
-        instances = (uint32_t)(dw ? dw->instances : di->instances);
-        if (!nprims || !instances) return 1;
-        groups_x = (nprims + P - 1u) / P;
     }
     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
     memcpy(at.cpu, &blk, sizeof blk);

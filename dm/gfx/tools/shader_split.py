@@ -6821,6 +6821,62 @@ def _filter_sibling_nvn2(res):
     return _filter_target_nvn2(res, True)
 
 
+def kpky_shaders(path, label):
+    """God Eater 3's (Shift / Pia) shader banks: a .pk pack file holds zlib streams, and a stream holding a KPKy
+    container = an offset table of BNSH shader records. The base game's archive00 carries 1188 of them (2352 records, the
+    updates more), each record one stage of a shader; the runtime shaders are per-material patches of these (the game rewrites
+    a GUID into the control section at +0x7d0..+0x7e7, the profile's shader_key_skip), so the bank copies are the keys the
+    host looks up. The pack's own index (.pkh beside the .pk) gives the entries directly; the stream walk is the fallback
+    for a .pk without one, resyncing at the next zlib header rather than byte by byte."""
+    from romfs import mmap
+    import zlib
+    out, skipped = [], 0
+    def bank(body):
+        nonlocal skipped
+        p = 0xc                                            # the container's offset table runs until a zero entry
+        while p + 4 <= len(body):
+            o, = struct.unpack_from('<I', body, p)
+            if o == 0: break
+            if o + 0x64 <= len(body) and body[o:o + 4] == b'BNSH' and body[o + 0x60:o + 0x64] == b'grsc':
+                try: out.extend(bnsh_shaders(body, o, f'{label}#KPKy@{o:#x}'))
+                except (SystemExit, Exception): skipped += 1   # one malformed record leaves the rest of the bank
+            p += 4
+    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        khk = os.path.splitext(path)[0] + '.pkh'
+        if os.path.isfile(khk):
+            kh = open(khk, 'rb').read()
+            if kh[:4] == b'PKH\x00':
+                count, = struct.unpack_from('>I', kh, 4)
+                for i in range(count):
+                    fields = struct.unpack_from('>6I', kh, 8 + i * 24)
+                    off, size = fields[3], fields[4]
+                    if off >= len(d) or size == 0 or size > 64 * 1024 * 1024: continue
+                    try: body = zlib.decompressobj().decompress(d[off:off + size])
+                    except zlib.error: continue            # a raw record (FORM, BLP, …), not a zlib stream
+                    if body[:4] == b'KPKy': bank(body)
+                if skipped: print(f'[RED] {label}: {skipped} KPKy BNSH record(s) unreadable, left out', flush=True)
+                return out
+        pos, n = 0, len(d)                                 # the fallback walk: streams separated by zero padding
+        while pos < n:
+            while pos < n and d[pos] == 0: pos += 1
+            if pos >= n: break
+            dz = zlib.decompressobj()
+            body, sp = b'', pos
+            try:
+                while sp < n and not dz.unused_data:
+                    piece = d[sp:sp + 16 * 1024 * 1024]
+                    if not piece: break
+                    body += dz.decompress(piece)
+                    sp += len(piece)
+            except zlib.error:
+                i = d.find(b'\x78', pos + 1)               # resync at the next zlib header, not byte by byte
+                pos = i if i >= 0 else n
+                continue
+            pos = sp if dz.unused_data else n
+            if body[:4] == b'KPKy': bank(body)
+    if skipped: print(f'[RED] {label}: {skipped} KPKy BNSH record(s) unreadable, left out', flush=True)
+    return out
+
 def scan_file(args):
     """→ (relative path, {key: …}, pairs, extra); extra = Unity type trees, a DeferredUnity scan, or ('unreadable', first reason, files left out).
     A file no reader can read (a format revision the reader does not know: its red line, or the exception it raised) is left out, and the split goes on: one such
@@ -7451,6 +7507,10 @@ def scan_file_in(args):
             if not d: return rel, {}, set(), {}
             if d[:3] == b'XNB' and d[4] == 5 and d[5] & 0xC0 and len(d) > 14: d = xnb_decompress(d)
             found = mgfx_shaders(d, '/' + rel)
+            return rel, uniq_keys(found), var_pairs(found), {}
+    if ext.lower() == '.pk':   # God Eater 3's KPKy shader banks (a .pk of zlib streams); any other .pk falls through to the generic scan
+        found = kpky_shaders(path, '/' + rel)
+        if found:
             return rel, uniq_keys(found), var_pairs(found), {}
     with open(path, 'rb') as f:
         head = f.read(16)
@@ -8491,7 +8551,8 @@ def main():
                                             ('Visual Concepts ZIP shaders', any('#VC@' in r[4] for r in rows)),
                                             ('Unreal Engine shader code archives', any('#UE' in r[4] for r in rows)),
                                             ('Media.Vision NXSH', any('#NXSH@' in r[4] for r in rows)),
-                                            ('Telltale effect packs', any('#TTFX@' in r[4] for r in rows))) if hit)
+                                            ('Telltale effect packs', any('#TTFX@' in r[4] for r in rows)),
+                                            ('Pia KPKy shader banks', any('#KPKy' in r[4] for r in rows))) if hit)
         f.write(f'# kind: evidence  {NOTE} ({kinds} in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)\n')
         f.write('# column 5 names the chosen source of each key, a copy in the game before one in an add-on; no PC shader pairing supplied\n')
         f.write('package\tindex\tstage\tdm_ctl_sha16\tsource\n')

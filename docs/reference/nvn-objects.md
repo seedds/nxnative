@@ -220,6 +220,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `check_t_vpool_first_map` (a 4,000-entry pool, IDs 4095 and 300). In the game, Super Mario Party's opening, `sampler ID 4095 outside the pool (capacity 4000)`, no red line.
 - **Found on:** Super Mario Party (`010036B0034E4000`, no profile yet), [#2513](https://github.com/seedds/nxnative/issues/2513): one sampler pool of 4,000 entries.
 
+### All-ones sentinel texture and sampler IDs in full-capacity pools
+
+- **Symptom:** `[RED] texture ID 1048575 not registered` and `[RED] sampler ID 4095 not registered` logged once when entering 3D scenes, with no missing geometry or visual defects.
+- **Cause:** a game allocates full-capacity NVN descriptor pools (`n = 1,048,576` textures, `n = 4,096` samplers) and binds the all-ones sentinel combined handle `0xFFFFFFFF` (`tid = 0xFFFFF = 1,048,575`, `sid = 0xFFF = 4,095`) to unused slots without registering them. Because `1,048,575 < g_tpool_n` and `4,095 < g_spool_n`, the out-of-pool check in `tex_by_id_ref` and `samp_by_id` did not catch them, even though those sentinel slots were unregistered.
+- **Fix:** general (`host`), in `tex_by_id_ref` and `samp_by_id` (`dm/gfx/nvn/nvn_mtl.m`): when `tid == 0xfffff` or `sid == 0xfff` is unregistered, treat it as an empty slot and log once without raising `[RED]` (registered descriptors at those slots still resolve normally, and any other unregistered ID inside the pool still reports `[RED]`).
+- **Check:** `check_t_vpool_first_map` verifies full-capacity pools (`1048576` textures, `4096` samplers) treat unregistered `1048575` / `4095` as empty slots without `[RED]` while keeping unregistered ID `300` red.
+- **Found on:** [GOD EATER™ 3](../../dm/games/01001C700873E000/README.md#found-on-this-game) (`v720896` / `2.5.1`): allocates `n = 1,048,576` texture and `n = 4,096` sampler pools; zero `[RED]` lines after the fix.
+
 ### The reserved sampler at pool slot zero
 
 - **Symptom:** thin strokes disappear from UI text. Fragment shader `bfd75fb65cc56ac0` samples a 1024×1024 glyph atlas with sampler ID 0. A Mac comparison in [#3049](https://github.com/seedds/nxnative/issues/3049) restored the strokes with linear filtering.

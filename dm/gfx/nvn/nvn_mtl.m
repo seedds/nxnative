@@ -14672,7 +14672,10 @@ static inline __attribute__((always_inline)) int treg_view_fresh(const treg_t *r
 #define tex_by_id(tid) ((__bridge id<MTLTexture>)tex_by_id_ref(tid))
 static void *tex_by_id_ref(int tid) {
     if (g_tpool_n && tid >= g_tpool_n) { if (!g_stat_tex_oob++) MLOG("texture ID %d outside the pool (capacity %d) treated as an empty slot: reads 0", tid, g_tpool_n); return NULL; }
-    if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) { RED_ONCE(10, "texture ID %d not registered", tid); return NULL; }
+    if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) {
+        if (tid == 0xfffff) { if (!g_stat_tex_oob++) MLOG("texture ID %d (all-ones sentinel) not registered: treated as an empty slot: reads 0", tid); return NULL; }
+        RED_ONCE(10, "texture ID %d not registered", tid); return NULL;
+    }
     treg_t *rp = &g_treg[tid];
     if (!g_pool_walk) {
         rp->used = g_tu_now;   // a binding: a use (tu_pass)
@@ -15209,7 +15212,10 @@ static id<MTLSamplerState> samp_rect(int sid, int border, uint64_t *rid_out) {
 static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
     if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
-    if (sid < 0 || sid >= g_nsreg || !g_sreg_ok[sid]) { RED_ONCE(12, "sampler ID %d not registered", sid); return nil; }
+    if (sid < 0 || sid >= g_nsreg || !g_sreg_ok[sid]) {
+        if (sid == 0xfff) { if (!g_stat_samp_oob++) MLOG("sampler ID %d (all-ones sentinel) not registered: treated as an empty slot", sid); return nil; }
+        RED_ONCE(12, "sampler ID %d not registered", sid); return nil;
+    }
     if (g_sview[sid]) return (__bridge id<MTLSamplerState>)g_sview[sid];
     samp_par p = g_sreg[sid];
     MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];

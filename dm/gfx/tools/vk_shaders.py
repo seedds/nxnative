@@ -250,10 +250,11 @@ def fix_strides(words):
     return words[:at] + [w for t, s in add.items() for w in ((4 << 16) | OP_DECORATE, t, DEC_ARRAY_STRIDE, s)] + words[at:]
 
 def unsigned_bone_indices(words):
-    """Repair RenderDragon's R16_UINT bone input, preserving signed values/arithmetic after each load.
+    """Repair RenderDragon's unsigned integer vertex inputs, preserving signed values/arithmetic after each load.
 
-    Its material compiler declares scalar a_indices as int. The engine's bone layout supplies an unsigned
-    short (the binary trace and the other layout paths are recorded in Minecraft's game note).
+    Its material compiler declares scalar a_indices (bone index, supplied as R16_UINT) and scalar
+    a_texcoord4 (PBR texture ID / cloud flags, supplied as R16G16_UINT) as int. Changing the SPIR-V
+    input to uint and bitcasting after each OpLoad matches Vulkan's unsigned widening on Metal.
     """
     instructions, names, ints, pointers, variables, models = [], set(), {}, {}, {}, []
     locations, interface = set(), set()
@@ -262,7 +263,7 @@ def unsigned_bone_indices(words):
         n, op = words[i] >> 16, words[i] & 0xffff
         if not n: red('SPIR-V instruction length 0')
         ins = words[i:i + n]; instructions.append(ins)
-        if op == 5 and struct.pack(f'<{n - 2}I', *ins[2:]).split(b'\0', 1)[0] == b'a_indices': names.add(ins[1])   # OpName
+        if op == 5 and struct.pack(f'<{n - 2}I', *ins[2:]).split(b'\0', 1)[0] in (b'a_indices', b'a_texcoord4'): names.add(ins[1])   # OpName
         elif op == 15:   # OpEntryPoint: interfaces follow the nul-terminated entry name
             models.append(ins[1])
             end = next(j for j in range(3, n) if b'\0' in struct.pack('<I', ins[j]))
@@ -284,7 +285,7 @@ def unsigned_bone_indices(words):
         if op == 54: in_function = True   # OpFunction
         if op in (8, 317): continue   # OpLine / OpNoLine contain debug literals, not input-pointer uses
         if in_function and targets.intersection(ins[1:]) and not (op == 61 and ins[3] in targets):
-            red('RenderDragon a_indices input has a use other than OpLoad')
+            red('RenderDragon integer vertex input has a use other than OpLoad')
     targets &= {ins[3] for ins in instructions if ins[0] & 0xffff == 61}   # ignore declared but unread inputs
     if not targets: return words
     bound = words[3]

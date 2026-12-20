@@ -1068,6 +1068,134 @@ int main(void) {
         h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
         h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
     }
+    // ---- Vulkan 1.3: dynamic rendering, synchronization2, copy_commands2, combined D24S8 blit, core aliases ----
+    {
+        VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceDynamicRenderingFeatures fdr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = &f13};
+        VkPhysicalDeviceSynchronization2Features fs2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext = &fdr};
+        VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fs2};
+        h_vkGetPhysicalDeviceFeatures2(&g_pdev, &f2);
+        CHECK(f13.synchronization2 && f13.dynamicRendering && fdr.dynamicRendering && fs2.synchronization2,
+              "vkGetPhysicalDeviceFeatures2 advertises synchronization2 and dynamicRendering");
+
+        const char *const v13_fns[] = {
+            "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkCmdWriteTimestamp2", "vkCmdSetEvent2", "vkCmdResetEvent2", "vkCmdWaitEvents2",
+            "vkCmdCopyBuffer2", "vkCmdCopyImage2", "vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer2", "vkCmdBlitImage2", "vkCmdResolveImage2",
+            "vkCmdBeginRendering", "vkCmdBeginRenderingKHR", "vkCmdEndRendering", "vkCmdEndRenderingKHR",
+            "vkCmdBindVertexBuffers2", "vkCmdSetCullMode", "vkCmdSetFrontFace", "vkCmdSetPrimitiveTopology",
+            "vkCmdSetViewportWithCount", "vkCmdSetScissorWithCount", "vkCmdSetDepthTestEnable", "vkCmdSetDepthWriteEnable",
+            "vkCmdSetDepthCompareOp", "vkCmdSetDepthBoundsTestEnable", "vkCmdSetStencilTestEnable", "vkCmdSetStencilOp",
+            "vkCmdPushDescriptorSet", "vkCmdPushDescriptorSetWithTemplate",
+        };
+        int all_v13 = 1;
+        for (size_t i = 0; i < sizeof v13_fns / sizeof *v13_fns; i++) all_v13 &= h_vkGetDeviceProcAddr(dev, v13_fns[i]) != NULL;
+        CHECK(all_v13, "vkGetDeviceProcAddr resolves all Vulkan 1.3 core, copy2, sync2, dynamic rendering and promoted EDS/push commands");
+
+        VkImage col = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImage ds_a = new_img(4, 4, VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImage ds_b = new_img(4, 4, VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        VkImageView col_v = new_view(col, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+        VkImageView ds_av = new_view(ds_a, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        VkImageView ds_bv = new_view(ds_b, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+
+        VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
+        VkPipelineRenderingCreateInfo prci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1, .pColorAttachmentFormats = &cf,
+            .depthAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+            .stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+        };
+        VkShaderModule dr_vs = module_of_fn("t_vs", "0000000000000001"), dr_fs = module_of_fn("t_fs", "0000000000000002");
+        VkPipelineShaderStageCreateInfo st_col[2] = {stage(VK_SHADER_STAGE_VERTEX_BIT, dr_vs), stage(VK_SHADER_STAGE_FRAGMENT_BIT, dr_fs)};
+        VkPipelineVertexInputStateCreateInfo vi0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        VkViewport vp0 = {0, 0, 4, 4, 0, 1}; VkRect2D sc0 = {{0, 0}, {4, 4}};
+        VkPipelineViewportStateCreateInfo vps0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vp0, .scissorCount = 1, .pScissors = &sc0};
+        VkPipelineRasterizationStateCreateInfo rs0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
+        VkPipelineMultisampleStateCreateInfo ms0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+        VkPipelineDepthStencilStateCreateInfo ds_write = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS};
+        VkPipelineDepthStencilStateCreateInfo ds_eq = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_EQUAL};
+        VkPipelineColorBlendAttachmentState ba0 = {.colorWriteMask = 0xF};
+        VkPipelineColorBlendStateCreateInfo bl0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba0};
+        VkGraphicsPipelineCreateInfo gpci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
+            .stageCount = 2, .pStages = st_col, .pVertexInputState = &vi0, .pInputAssemblyState = &ia0,
+            .pViewportState = &vps0, .pRasterizationState = &rs0, .pMultisampleState = &ms0,
+            .pDepthStencilState = &ds_write, .pColorBlendState = &bl0, .renderPass = VK_NULL_HANDLE,
+        };
+        VkPipeline p_dr = NULL, p_dr_eq = NULL;
+        h_vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &p_dr);
+        gpci.pDepthStencilState = &ds_eq;
+        h_vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &p_dr_eq);
+        CHECK(p_dr && p_dr->pso != nil && p_dr_eq && p_dr_eq->pso != nil,
+              "dynamic rendering pipelines build with renderPass == VK_NULL_HANDLE and VkPipelineRenderingCreateInfo");
+
+        // Render into col + ds_a via vkCmdBeginRendering, blit ds_a -> ds_b (combined depth+stencil 1:1), then depth-equal test against ds_b.
+        VkBuffer cp_src = new_buf(16, 0x3A), cp_dst = new_buf(16, 0);
+        VkCommandBuffer cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        VkBufferCopy2 bcr2 = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 0, .dstOffset = 0, .size = 16};
+        VkCopyBufferInfo2 cbi2 = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, .srcBuffer = cp_src, .dstBuffer = cp_dst, .regionCount = 1, .pRegions = &bcr2};
+        h_vkCmdCopyBuffer2(cb, &cbi2);
+        VkRenderingAttachmentInfo ca1 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = col_v, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.color.float32 = {0, 0, 1, 1},
+        };
+        VkRenderingAttachmentInfo da1 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds_av, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.depthStencil = {1.0f, 0},
+        };
+        VkRenderingInfo ri1 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {4, 4}}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &ca1, .pDepthAttachment = &da1, .pStencilAttachment = &da1,
+        };
+        h_vkCmdBeginRendering(cb, &ri1);
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_dr);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+        h_vkCmdEndRendering(cb);
+        VkImageBlit2 blit_r = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+            .srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {4, 4, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {4, 4, 1}},
+        };
+        VkBlitImageInfo2 bi2 = {
+            .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+            .srcImage = ds_a, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstImage = ds_b, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1, .pRegions = &blit_r, .filter = VK_FILTER_NEAREST,
+        };
+        h_vkCmdBlitImage2(cb, &bi2);
+        // Clear col to blue, load blitted ds_b (depth should equal triangle's z=0.0), and draw with COMPARE_OP_EQUAL.
+        VkRenderingAttachmentInfo da2 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds_bv, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        };
+        VkRenderingInfo ri2 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {4, 4}}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &ca1, .pDepthAttachment = &da2, .pStencilAttachment = &da2,
+        };
+        h_vkCmdBeginRendering(cb, &ri2);
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_dr_eq);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+        h_vkCmdEndRendering(cb);
+        h_vkEndCommandBuffer(cb);
+
+        VkFenceCreateInfo fci2 = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence f2_sub = NULL; h_vkCreateFence(dev, &fci2, NULL, &f2_sub);
+        VkCommandBufferSubmitInfo cbsi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+        VkSubmitInfo2 si2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbsi};
+        CHECK(h_vkQueueSubmit2(queue, 1, &si2, f2_sub) == VK_SUCCESS, "vkQueueSubmit2 submits dynamic rendering + copy2 + D24S8 blit2");
+        CHECK(h_vkWaitForFences(dev, 1, &f2_sub, VK_TRUE, 5000000000ull) == VK_SUCCESS, "vkQueueSubmit2 fence completes");
+        CHECK(bytes(cp_dst)[0] == 0x3A && bytes(cp_dst)[15] == 0x3A, "vkCmdCopyBuffer2 copied exact bytes");
+        uint8_t dr_px[64] = {0};
+        download(col, 4, 4, dr_px);
+        CHECK(all_near(dr_px, 16, 255, 128, 0, 255),
+              "dynamic rendering + 1:1 D24S8 depth+stencil vkCmdBlitImage2 passes depth-equal draw (first texel %u,%u,%u,%u)",
+              dr_px[0], dr_px[1], dr_px[2], dr_px[3]);
+        h_vkDestroyFence(dev, f2_sub, NULL);
+        h_vkDestroyPipeline(dev, p_dr, NULL); h_vkDestroyPipeline(dev, p_dr_eq, NULL);
+    }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -46,6 +46,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md)
 - [Mewgenics](dm/games/04009B802881A000/README.md)
 - [Mina the Hollower – Nintendo Switch 2 Edition](dm/games/0400DCD01F306000/README.md) — up to 120 fps
+- [Minecraft: Nintendo Switch 2 Edition](dm/games/04008A90274EC000/README.md) — Vibrant Visuals world tested with the Mac development build
 - [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](dm/games/0400D1E0237CC000/README.md)
 - [MOUSE: P.I. For Hire](dm/games/040094B02455C000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)

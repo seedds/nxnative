@@ -135,6 +135,20 @@ class RenderDragon(unittest.TestCase):
             vk.one((key, '/ordinary.vert', data), d)
             self.assertIn('int a_indices [[attribute(1)]]', Path(row[3][0]).read_text())
 
+    def test_texcoord4_unsigned_fetch_is_repaired(self):
+        with tempfile.TemporaryDirectory() as d:
+            original = Path(d) / 'shader.spv'
+            asm = bone_shader().replace('OpName %bone "a_indices"', 'OpName %bone "a_texcoord4"')
+            subprocess.run(['spirv-as', '--target-env', 'vulkan1.0', '-o', str(original), '-'], input=asm, text=True, check=True)
+            data = original.read_bytes(); key = hashlib.sha256(data).hexdigest()[:16]
+            row = vk.one((key, '/RenderChunkPrepass.material.bin@0x40', data), d)
+            self.assertEqual(row[:3], (key, 'vert', []))
+            src = Path(row[3][0]).read_text()
+            self.assertIn('uint a_texcoord4 [[attribute(1)]]', src)
+            self.assertIn('int other [[attribute(2)]]', src)
+            vk.one((key, '/ordinary.vert', data), d)
+            self.assertIn('int a_texcoord4 [[attribute(1)]]', Path(row[3][0]).read_text())
+
     def test_changed_input_pointer_contract_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             original = Path(d) / 'shader.spv'

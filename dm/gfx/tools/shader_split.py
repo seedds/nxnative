@@ -1683,7 +1683,9 @@ def ipk_shaders(path, rel, out):
                 l2 = struct.unpack_from('>I', t, p)[0]
                 if p + 4 + l2 + 8 > len(t): raise struct.error('entry string 2 or trailer truncated')
                 s2 = t[p + 4:p + 4 + l2].decode('latin1'); p += 4 + l2 + 8
-                d, fname = (s2, s1) if ver == 5 else (s1, s2)
+                # Just Dance 2022 and 2025 both use v5, but only 2025 puts the directory first.
+                # Only .fxb files are read. Use the suffix even for a directory with no slash.
+                d, fname = (s2, s1) if ver == 5 and not s2.endswith('.fxb') else (s1, s2)
                 name = f'{d}/{fname}' if d and not d.endswith('/') else d + fname
             except struct.error: red(f'{label}: entry {i} of {n} runs past the IPK table ({len(t) + hdr_len:#x} bytes): not the layout of a version {ver} archive')
             if not name.endswith('.fxb') or '/shaders_dev/' in '/' + name: continue

@@ -1,0 +1,42 @@
+# GOD EATER™ 3 — Shift / Pia engine, Nintendo SDK 6_4_2, NVN. Update v327680 (SwitchBounty), display 2.1.0.
+# Brought up Dec 17–19 2026 (the builder's provisional profile, plus the shader archaeology below).
+# The runtime shaders are per-material patches of the .pk KPKy BNSH banks: the game rewrites a GUID into the
+# control section at +0x7d0..+0x7e7 (five variants also touch +0x718, which the skip form cannot reach; those
+# resolve against bank copies carrying the same flag), so shader_key_skip makes the patched keys hash to their
+# bank copies' — the same convention as Batman: Arkham Knight's compile-info range.
+
+# ---- Identity ----
+title_id	01001C700873E000
+program_id	01001C700873E000
+
+# ---- App ----
+name	GOD EATER™ 3
+ipa	GODEATER3.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	2.1.0	main=f9fb0893e6238b2d54bafcaeb25bf04d	subsdk0=16577266bb9797abf6029f85025f6d35	sdk=184751379007f9c50fc96ba4d26a5dca
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	resource/target/nx/pack/mount/retail/archive01.pk
+zip_store	.pk:.usm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB − 96 MB of bss (counted as used memory): a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/resource/=resource
+shader_note	GOD EATER™ 3 shaders
+# the per-material GUID the game rewrites at run time (+0x7d0..+0x7e7): masked, the 88 runtime shaders of the
+# bring-up scenes hash to their KPKy bank copies
+shader_key_skip	0x7d0+0x18

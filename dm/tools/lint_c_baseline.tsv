@@ -20,7 +20,6 @@ dm/gfx/nvn/nvn_hmap.h	clang-analyzer-unix.cstring.UninitializedRead	2
 dm/gfx/nvn/nvn_mtl.m	bugprone-misplaced-widening-cast	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-signed-char-misuse	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	2
-dm/gfx/nvn/nvn_mtl.m	clang-analyzer-core.NullDereference	1
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullableDereferenced	4
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	13
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-unix.cstring.NullArg	2

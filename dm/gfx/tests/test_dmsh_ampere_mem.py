@@ -1033,6 +1033,37 @@ class WideAtomics(unittest.TestCase):
         src = self.DECL.replace('rg32ui', 'r32ui') + '        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_r32ui.atomic_fetch_max(uint2(_29), 1u).x;\n'
         self.assertEqual(dmsh_atomic.wide_atomics(src), src)
 
+    def test_bindless_array_pair(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<uint, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui [[id(0)]];\n'
+            '};\n'
+            '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_width(), spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_height())))\n    {\n'
+            '        uint _40 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_13)).x;\n'
+            '    }\n'
+        )
+        out = dmsh_atomic.wide_atomics(src)
+        self.assertIn('array<texture2d<ulong, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), uint(_13)))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+
+class Uldg(Translated):
+    """Ampere ULDG (0x8b8): uniform 64-bit global load with zero-out uniform predicate and URd == URa (Assassin's Creed Shadows)."""
+    def test_zero_predicated_load_reads_address_before_zeroing_urd(self):
+        # ULDC.64 UR4, c[3][0x10] (storage buffer base address pair); ULDG.U32 UR4, [UR4 + 0x10], !UP0 (bit 91 set, size=U32=4 at 73..76, !UP0 at 87..90);
+        # IADD3 R12, RZ, UR4, RZ; SUATOM.ADD.U32 R12, [R3], R12 so DCE keeps the load and zeroing branch.
+        uldc64 = (0x000fe20000000a00, 0x00c0040000047ab9)
+        uldg_lo = 0x78b8 | (4 << 16) | (4 << 24) | (0x10 << 32)
+        uldg_hi = 0x000fe20000000000 | (4 << 9) | (1 << 27) | (8 << 23)
+        iadd_ur4 = (0x000fe20007ffe0ff, 0x00000004ff0c7c10)
+        use_r12 = (SUATOM[0], 0x00000c0c030c7593)
+        msl = self.translate(inst(*uldc64) + inst(uldg_hi, uldg_lo) + inst(*iadd_ur4) + inst(*use_r12) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
+
 
 if __name__ == '__main__':
     unittest.main()

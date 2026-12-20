@@ -335,5 +335,25 @@ class DomainStorageBuffers(unittest.TestCase):
         self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
 
 
+class ImagePoolMarks(unittest.TestCase):
+    def test_writable_non_buffer_image_pool_is_marked(self):
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000 [[id(0)]];\n'
+            '    array<texture2d<float, access::read>, 1048576> cp_i2dr_cb0_40000000 [[id(1048576)]];\n'
+            '    array<texture_buffer<uint, access::write>, 1048576> cp_ib_cb0_40000000 [[id(2097152)]];\n'
+            '};\n'
+            'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+            '    spvDescriptorSet0.cp_i2d_cb0_40000000[1u].write(float4(1.0), uint2(0u));\n'
+            '    float4 a = spvDescriptorSet0.cp_i2dr_cb0_40000000[2u].read(uint2(0u));\n'
+            '    spvDescriptorSet0.cp_ib_cb0_40000000[3u].write(uint4(1u), 0u);\n'
+            '}\n'
+        )
+        out = dmsh_reflect.pool_arrays(src)
+        self.assertIn('dm_pool_mark(spvDescriptorSet0.cp_i2d_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_i2dr_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
+
+
 if __name__ == '__main__':
     unittest.main()

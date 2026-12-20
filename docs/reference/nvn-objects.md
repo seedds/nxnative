@@ -1725,3 +1725,11 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
 - **Cause:** Switch 2 NVN2 exposes fast-clear index registration hints, a `max_entries` getter/setter on `NVNdlssNetworkBuilder` (default 1), and the 13 `NVNdirtyTileMapParameters` setters/getters plus `ComputeDirtyTileMap[Ex]` for UI/compositor dirty-tile tracking (verified against `sdk` v20.5.15 and Snowdrop's `MR_NVN_RenderContext::CalculateDirtyTileMask`).
 - **Fix:** general, in `dm/gfx/nvn/nvn_obj.h` and `dm/gfx/nvn/hle_nvn.c`: implement all 5 `nvnDeviceRegisterFastClear*Index` hints returning `0`, store `max_entries` (default `1`) on `dlss_builder_t` with `nvnDlssNetworkBuilderGetMaxEvaluationEntries`, and implement all 13 `nvnDirtyTileMapParameters*` functions plus `nvnCommandBufferComputeDirtyTileMap[Ex]` emitting conservative all-dirty `OP_CLEAR_BUF` fills on the destination mask and stats buffers.
 - **Found on:** [Star Wars Outlaws](../../dm/games/0400FED0215A4000/README.md#found-on-this-game) (`v0` / `1.0.6`).
+
+### NVN2 Ampere bindless UBO handles and `MultiDrawMeshTasks3DIndirect`
+
+- **Symptom:** Switch 2 NVN2 games that bind uniform buffers via `nvnDeviceGetUniformBufferHandle` render solid white (broken bindless CB reads), or log `[RED] nvnCommandBufferMultiDrawMeshTasks3DIndirect` / `nvnCommandBufferMultiDrawMeshTasksIndirect` unimplemented.
+- **Cause:** `nvnDeviceGetUniformBufferHandle(d, addr, size)` did not pack the Ampere bindless CB descriptor format expected by NVN2 shaders, and the indirect multi-draw mesh-task entry points were still routed to the red-reporting stub.
+- **Fix:** general (`host`), in `dm/gfx/nvn/hle_nvn.c`: pack the Ampere bindless CB descriptor handle in `nvnDeviceGetUniformBufferHandle`, and implement `nvnCommandBufferMultiDrawMeshTasksIndirect` and `nvnCommandBufferMultiDrawMeshTasks3DIndirect`.
+- **Check:** verified live on [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (resolved solid-white output and zero unimplemented mesh-task `[RED]` lines).
+- **Found on:** [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (`v0` / `1.0.21`).

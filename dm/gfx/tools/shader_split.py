@@ -4567,6 +4567,7 @@ def idtech_res_shaders(path, rel, entries):
 
 
 FORGE, FORGE_DATA, ANVIL_CODE = b'scimitar\0', bytes.fromhex('33aafb5799fa0410'), b'GPUCODEONLY\0'
+ANVIL_SBIN, ANVIL_NVN2 = b'SBIN', b'NVN2'
 ANVIL_FORGE = 'Anvil forge'
 
 def forge_entries(f, label):
@@ -4595,7 +4596,10 @@ def forge_jobs(files, parts=64):
             except ValueError as e:
                 jobs.append((p, r, (ANVIL_FORGE, None, str(e))))
                 continue
-            if ver in forge.ANVIL_VERSIONS: es = sorted(es)
+            if ver == forge.ANVIL_V42_VERSION:
+                es = sorted((off, size, fid) for off, size, fid, tid in es if tid == forge.ANVIL_V42_SHADER_TYPE)
+                if not es: continue
+            elif ver in forge.ANVIL_VERSIONS: es = sorted(es)
             ents.append((p, r, ver, es))
     if not ents: return jobs, taken
     step = sum(s for _, _, _, e in ents for _, s, _ in e) / parts
@@ -4622,12 +4626,42 @@ def anvil_shaders(d, label):
         out.append((where, st, ctl, code))
     return out
 
+def anvil_nvn2_shaders(d, label, expected=None):
+    """Anvil Switch 2 shader records (Assassin's Creed Shadows), in loose ShaderData.bin ('SBIN' v0x71) and in *_nvn.forge type 0x7af98a66 entries:
+    'NVN2', u32 control length, u32 code length, u32 scratch size, the code area, then the NVN2 control section. Labels: <label>#ANVIL_NVN2@<offset>"""
+    out, pos = [], 0
+    while (o := d.find(ANVIL_NVN2, pos)) >= 0:
+        if o + 16 > len(d): break
+        clen, klen = struct.unpack_from('<II', d, o + 4)
+        end = o + 16 + klen + clen
+        if klen > 0 and clen >= NVN2_KEY_CTL and end <= len(d) and nvn2_ctl(d[o + 16 + klen:end]):
+            where = f'{label}#ANVIL_NVN2@{o:x}'
+            code = bytes(d[o + 16:o + 16 + klen])
+            ctl = bytes(d[o + 16 + klen:end])
+            st = nvn2_stage(ctl, code)
+            why = check(where, st, ctl, code) if st else 'no stage in the NVN2 control or code header'
+            if why: red(f'{where}: {why}')
+            out.append((where, st, ctl, code))
+            pos = end
+        else:
+            pos = o + 4
+    if expected is not None and len(out) != expected:
+        red(f'{label}: SBIN header counts {expected} NVN2 shaders, found {len(out)}')
+    return out
+
 def forge_shaders(path, rel, ver, ents, out):
-    """Decode a range of Anvil / Scimitar forge entries. V27 stores BNSH in LZO1X blocks. V28 stores GPUCODEONLY records and v25/v31 store adjacent control / code pairs, using Oodle."""
+    """Decode a range of Anvil / Scimitar forge entries. V27 stores BNSH in LZO1X blocks. V28 stores GPUCODEONLY records, v42 stores NVN2 records, and v25/v31 store adjacent control / code pairs, using Oodle."""
     import forge
     from romfs import mmap
     with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        if ver in forge.ANVIL_VERSIONS:
+        if ver == forge.ANVIL_V42_VERSION:
+            for off, size, fid in ents:
+                label = f'/{rel}#{fid:x}'
+                try: blobs = forge.read(d, off, size, oodle, label, version=ver)
+                except ValueError as e: red(str(e))
+                for b in blobs:
+                    if ANVIL_NVN2 in b: out += anvil_nvn2_shaders(b, label)
+        elif ver in forge.ANVIL_VERSIONS:
             for off, size, fid in ents:
                 label = f'/{rel}#{fid:x}'
                 try: blobs = forge.read(d, off, size, oodle, label, version=ver)
@@ -6075,6 +6109,7 @@ def scan_blob(d, label, out, depth=0, left=None):
         out.extend(phyre_shaders(d, label)); return
     if d[:4] == b'SHN!': out.extend(shn_shaders(d, label)); return
     if d[:12] == ANVIL_CODE: out.extend(anvil_shaders(d, label)); return   # Anvil's ShaderDataNVN.bin: shader records from its first byte
+    if d[:4] == ANVIL_SBIN and len(d) >= 12 and d[4:8] == b'\x71\0\0\0': out.extend(anvil_nvn2_shaders(d, label, expected=struct.unpack_from('<I', d, 8)[0])); return   # Anvil Switch 2 ShaderData.bin ('SBIN' v0x71)
     if bytes(d[:4]) in NXSH_STAGES: out.append(nxsh_shader(d, 0, label, strict=True)); return
     if d[:8] == CIVBSF: out.extend(civbsf_shaders(d, label)); return
     if d[:8] == SUMO_MUX:
@@ -6206,7 +6241,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#RDHS4@', '#RDHS5@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#NNDXDHSC', '#SDC@', '#BPAK@', '#NVN@', '#CPCK')   # sources whose every shader is a program of one stage: GLSLC outputs, CryEngine's CPCK caches (one stage per entry; Crysis 2 Remastered's HDR final-scene and stars pipelines did not link without the cover), Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#ANVIL_NVN2@', '#RDHS4@', '#RDHS5@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#NNDXDHSC', '#SDC@', '#BPAK@', '#NVN@', '#CPCK')   # sources whose every shader is a program of one stage: GLSLC outputs, CryEngine's CPCK caches (one stage per entry; Crysis 2 Remastered's HDR final-scene and stars pipelines did not link without the cover), Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -7588,7 +7623,7 @@ def scan_file_in(args):
     if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
     else:
         with open(path, 'rb') as f: d = f.read()
-    if d[:4] in (b'SHN!', EMZ, HBH1, CPCK) or d[:8] in (CIVBSF, NNDXDHSC):
+    if d[:4] in (b'SHN!', EMZ, HBH1, CPCK) or d[:8] in (CIVBSF, NNDXDHSC) or (d[:4] == ANVIL_SBIN and d[4:8] == b'\x71\0\0\0'):
         scan_blob(d, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if d[:3] == b'\x1f\x8b\x08':   # standard gzip: Skyward Sword HD's Shaders.arc.gz wraps paired GLSLC outputs

@@ -481,9 +481,11 @@ def pool_arrays(src):
     def to_pointer(m):
         if int(m.group(3)) < POOL_MIN or not (pool_fallback(m.group(4)) or decode_ubo_tex(m.group(4).removesuffix('Smplr'))): return m.group(0)
         if pool_image(m.group(4)) and not pool_fallback(m.group(4)): raise ValueError(f'{m.group(4)}: a table of images from a uniform buffer')
-        # element, length, marked (a texture pool's reads; an image pool's are not: the host fills it with every image-flagged texture, nvn_mtl.m img_pool_gpu)
+        # element, length, marked (texture pools and writable non-buffer image pools: image pool marks track GPU writes to compressed-alias textures without copying every unrelated dispatch)
         name = m.group(4)
-        pools[name] = (m.group(2), int(m.group(3)), m.group(2) != 'sampler' and not pool_image(name) and pool_fallback(name) and not pool_row_fetch(name))
+        el_ty = m.group(2)
+        is_rw_img = pool_image(name) and ('access::write' in el_ty or 'access::read_write' in el_ty) and 'texture_buffer<' not in el_ty
+        pools[name] = (el_ty, int(m.group(3)), ((el_ty != 'sampler' and not pool_image(name)) or is_rw_img) and pool_fallback(name) and not pool_row_fetch(name))
         return f'{m.group(1)}constant spvPool_{m.group(4)}* {m.group(4)} [[id('
     members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body.group(1), flags=re.M)
     if not pools: return src

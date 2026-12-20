@@ -166,7 +166,7 @@ void own_prog_pin(uint64_t serial);
 
 // The change generations. g_ser_gen counts texture-serial changes (and generic serial_put/del); g_prog_ser_gen counts program-serial changes (prog_serial_put/del and generic serial_put/del).
 // Both are read directly (atomic loads on the hot paths); only the owner's functions change them
-enum { SER_LOG = 4096, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
+enum { SER_LOG = 32768, OWN_NOTE_GHOST_EVICT = 1u << 0 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
 extern _Atomic uint64_t g_prog_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1

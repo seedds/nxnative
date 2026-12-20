@@ -242,13 +242,14 @@ NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out)
     OLOG("DeviceGetInteger %#x -> %d", w, *out);
 }
 NVN(nvnDeviceGetImageHandle, NVNimageHandle, const NVNdevice *d, int id) { (void)d; return (NVNimageHandle)id; }
-// NVN2's bindless uniform buffer handle: the shaders read it as cx[URb][offset] (InstEmitAmpere.cs ABindlessConstant), and it is the buffer's address, as in the uniform
-// entries of c[0] that NVN2 compute shaders take theirs from. PRAGMATA never calls this; the arguments (device, address, size) are inferred from NVN's other handle getters
-// and the first call's are logged, to be checked against a game's call site
+// NVN2's bindless uniform buffer handle: Ampere's hardware bindless constant buffer descriptor (as NVK's nvk_bindless_cbuf and nvn_mtl.m ucb_handle):
+// bits 0..44 = address >> 4, bits 45..63 = (size + 15) >> 4 (clamped to 19 bits). Shaders decode it via (handle & (2^45 - 1)) << 4 (InstEmitAmpere.cs ABindlessConstant);
+// returning raw addr shifted every bindless UBO read by 16x and missed gmem (Assassin's Creed Shadows: swapchain composite read 0 for contrast/gamma, rendering solid white).
 NVN_NOPROTO(nvnDeviceGetUniformBufferHandle, uint64_t, const NVNdevice *d, NVNbufferAddress addr, size_t size) {
     (void)d;
     static int once; if (!once++) LOG("[nvn] DeviceGetUniformBufferHandle address %#llx size %#zx (first call)", (unsigned long long)addr, size);
-    return addr;
+    uint64_t s = ((uint64_t)size + 15ull) >> 4;
+    return (((uint64_t)addr >> 4) & ((1ull << 45) - 1)) | ((s < (1u << 19) ? s : (1u << 19) - 1) << 45);
 }
 // Separate texture / sampler handles: value = descriptor index (the sampler index goes in bit 20 and above, consistent with the bit layout of combined handles)
 NVN(nvnDeviceGetSeparateTextureHandle, NVNseparateTextureHandle, const NVNdevice *d, int id) { (void)d; return (NVNseparateTextureHandle){(uint64_t)id}; }
@@ -2324,6 +2325,15 @@ NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3D, void, NVNcommandBuffer *c, int x, i
     rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, x, y, z, 0});
 }
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) { rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, 0, 1, 0, ind}); }
+// Multi-draw indirect mesh tasks (Assassin's Creed Shadows calls MultiDrawMeshTasks3DIndirect with stride 0x10): expand into per-record indirect mesh task draws (tightly packed stride is 12 for 3D {x,y,z} and 8 for 1D {count,first})
+NVN_NOPROTO(nvnCommandBufferMultiDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind, int count, ptrdiff_t stride) {
+    uint64_t step = stride ? (uint64_t)stride : 12u;
+    for (int i = 0; i < count; i++) rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS_3D, 0, 0, 1, 0, ind + (uint64_t)i * step});
+}
+NVN_NOPROTO(nvnCommandBufferMultiDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind, int count, ptrdiff_t stride) {
+    uint64_t step = stride ? (uint64_t)stride : 8u;
+    for (int i = 0; i < count; i++) rec_draw(c, (p_draw){DM_PRIM_MESH_TASKS, 0, 0, 1, 0, ind + (uint64_t)i * step});
+}
 // Variable rate shading: the image, its palettes and their mode ask the hardware to shade some tiles at a coarser rate. Metal's render passes have no per-tile rate (a rasterization rate
 // map resamples the whole target), and shading every pixel is the most a rate can ask, so these change no result but its sharpness: nothing is recorded
 NVN_NOPROTO(nvnCommandBufferBindShadingRateImage, void, NVNcommandBuffer *c, const void *view, const void *tex) { (void)c; (void)view; (void)tex; }

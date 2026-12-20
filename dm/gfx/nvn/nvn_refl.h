@@ -72,7 +72,7 @@ typedef struct {
     uint8_t sblen;           // Has the length table of its bounded storage buffers (an SBLEN binding; dmsh_abi.h DMSH_SBLEN_BANK)
     uint8_t has_as;          // Has stage acceleration structure bindings (NVN_RB_AS; Ampere TTU inline RayQuery)
     uint8_t sblen_fits;      // Every bounded storage binding (sbx != 0) is a c[0] SBUFP / UBOP (no SBUFU / SBUFQ): eligible for dm_sb_fits (DMSH_SB_FITS_FC)
-    uint8_t pool, tex_pool;  // Has TEXP / SAMPP / IMGP bindings (pool) or a marked texture pool TEXP (tex_pool; dm_pool_mark): its argument block holds pool addresses, which change when a pool is rebuilt
+    uint8_t pool, tex_pool, img_pool_rw;  // Has TEXP / SAMPP / IMGP bindings (pool), a marked texture pool TEXP (tex_pool), or a marked writable non-buffer image pool IMGP (img_pool_rw; dm_pool_mark)
     uint8_t htab;            // Has TEXH / SAMPH bindings (tables of a uniform buffer's handles, nvn_mtl.m htab_gpu; it also sets bindless): likewise
     uint8_t drv_read[3];     // B: reads driver segments c0 / c2 at runtime (indices 0, 2; gathered statically from the MSL at packaging time, tools/dmsh_reflect.py drv_reads)
     uint16_t c1_len;         // Length of the c1 constant segment (B; 0 / 256 / 512 / 768 across the whole library)

@@ -109,7 +109,7 @@ kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_image_pool(self):
-        # 3D read_write image pool (The Duskbloods' GXFogVolume_*) and read-only 2D image pool: both reflect as img_pool, unmarked
+        # 3D read_write image pool (The Duskbloods' GXFogVolume_*) is marked for compressed-alias GPU write tracking; read-only 2D image pool stays unmarked
         msl = ('struct spvDescriptorSetBuffer0\n{\n'
                '    array<texture3d<float, access::read_write>, 1048576> cp_i3d_cb0_40000000_ [[id(0)]];\n'
                '    array<texture2d<uint, access::read>, 1048576> cp_i2d_cb0_40000000_r32ui [[id(1048576)]];\n'
@@ -125,9 +125,9 @@ kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint
         self.assertIn('constant spvPool_cp_i3d_cb0_40000000_* cp_i3d_cb0_40000000_ [[id(0)]];', out)
         self.assertIn('constant spvPool_cp_i2d_cb0_40000000_r32ui* cp_i2d_cb0_40000000_r32ui [[id(1)]];', out)
         self.assertIn('cp_s0 [[id(2)]]', out)
-        self.assertNotIn('dm_pool_mark', out)
-        self.assertIn('(&d.cp_i3d_cb0_40000000_->e[0])[min(uint(int(i)), d.cp_i3d_cb0_40000000_->n)].write(', out)
+        self.assertIn('(&d.cp_i3d_cb0_40000000_->e[0])[dm_pool_mark(d.cp_i3d_cb0_40000000_, min(uint(int(i)), d.cp_i3d_cb0_40000000_->n))].write(', out)
         self.assertIn('(&d.cp_i2d_cb0_40000000_r32ui->e[0])[min(uint(i), d.cp_i2d_cb0_40000000_r32ui->n)].read(', out)
+        self.assertNotIn('dm_pool_mark(d.cp_i2d_cb0_40000000_r32ui', out)
         b = {e['msl_name']: e for e in NS['reflect']('k', 'cs', out, {'sbufs': [{'binding': 0, 'cb_slot': 0, 'cb_offset': 0x310 // 4, 'flags': 0, 'slot': 0}], 'cbufs': []})}
         self.assertEqual((b['cp_i3d_cb0_40000000_']['kind'], b['cp_i3d_cb0_40000000_']['elem']), (abi.KIND_IMG_POOL, 'texture3d<float, access::read_write>'))
         self.assertEqual((b['cp_i2d_cb0_40000000_r32ui']['kind'], b['cp_i2d_cb0_40000000_r32ui']['elem']), (abi.KIND_IMG_POOL, 'texture2d<uint, access::read>'))

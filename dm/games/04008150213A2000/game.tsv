@@ -1,0 +1,41 @@
+# Assassin's Creed Shadows (Switch 2): base v0 (1.0.21), SDK 21.4.3 (Ounce), NVN2; Ubisoft Anvil engine with Havok, Wwise, Oodle, and DLSS. See README.md
+
+# ---- Identity ----
+title_id	04008150213A2000
+program_id	04008150213A2000
+
+# ---- App ----
+name	Assassin's Creed Shadows
+ipa	AssassinsCreedShadows.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.21	main=8515fb923976f35fc20c743744d474b0	sdk=1352b5ec49905e356da6c711ff55d9a9
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# not loaded, main takes nothing from them the host does not supply: subsdk0 (NintendoSDK_DLSS), subsdk1 (C / libc)
+modules	main sdk
+romfs_marker	DataOunce_Japan_ext.forge
+zip_store	.bin:.forge:.nro:.otf:.ttf:.webm:.metallib
+
+# ---- Memory ----
+# the NPDM declares 40 MB of system resource (virtual address memory) and main never sets a heap:
+# a 5 GB block with a 4.375 GB alias region (Mac uses the Switch 2 128 GB virtual reservation)
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool
+app_pool	0x240000000
+# the NPDM declares 40 MB of system resource
+sys_resource	0x2800000
+
+# ---- Shader split ----
+# Shaders live in loose /ShaderData.bin ('SBIN' v0x71) and Anvil v42 *_nvn.forge archives (type 0x7af98a66)
+shader_groups	/ShaderData.bin=sbin /DataOunce_=forge
+shader_note	Assassin's Creed Shadows shaders
+
+# ---- Graphics ----
+# the game calls nvnDeviceSetDepthMode with near = 0
+depth_mode	zero

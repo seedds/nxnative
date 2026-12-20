@@ -4789,3 +4789,30 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Fix:** `dm/gfx/tools/shader_split.py` adds `bigant_blobset_jobs`, `bigant_unchunk`, and `bigant_blob_shaders`: `plan_jobs` detects `BLOB` index files, claims their hashed member paths (skipping non-shader chunked-Zstd assets cleanly), and decodes only `shaders.blob` to emit all graphics stages (grouped as `#var<i>` for variation pairing) and compute stages. Bumped `DMSH_CHAIN` in `dm/gfx/nvn/dmsh_chain.h`.
 - **Check:** `dm/tools/tests/test_split_bigant.py` tests synthetic `BLOB` index planning, chunked-Zstd decoding of split `main` + `vram` streams, graphics/compute extraction and variation pairing, skipping non-shader chunked-Zstd members without `[RED]` warnings, and error handling on truncated/corrupt streams.
 - **Found on:** [Cricket 24](../../dm/games/010026501B4C6000/README.md#found-on-this-game) (`v131072` / `1.2.0`): extracts all 8,484 unique NVN shaders (231 vertex, 8,125 pixel, 2 geometry, 126 compute; 8,401 variation pairs) from `data/e4/5e4095ee55f1e2` in 5 s with zero `[RED]` lines.
+
+### Anvil v42 `.forge` archives and `/ShaderData.bin` (`SBIN` v0x71)
+
+- **Symptom:** `shader_split.py` fails on Switch 2 Ubisoft Anvil `.forge` archives with `forge version 42 is not known` and finds 0 shaders in loose `/ShaderData.bin` (`SBIN` v0x71).
+- **Cause:** Anvil v42 `.forge` archives place the first chained index header at data-header `+0x1c` (instead of v28's `+0x24`), use 20-byte chained index headers `{u32 count, u64 table, u64 next}` pointing at 24-byte entry rows `{u64 offset, u64 file_id, u32 size, u32 type_id}`, and store `NVN2` single-stage shader records (`'NVN2'`, `u32 ctl_len`, `u32 code_len`, `u32 scratch_size`, `code`, `ctl`) inside Oodle-compressed type `0x7af98a66` entries (in `*_nvn.forge`) and loose `/ShaderData.bin` (`'SBIN'`, `u32 0x71`, `u32 count`, then `NVN2` records).
+- **Fix:** general (`host` / tool-bound), in `dm/gfx/tools/forge.py` (`ANVIL_V42_VERSION = 42`, `ANVIL_V42_SHADER_TYPE = 0x7af98a66`) and `dm/gfx/tools/shader_split.py` (`anvil_nvn2_shaders`, `forge_jobs`, `forge_shaders`, `scan_blob`).
+- **Check:** `test_forge_v42_nvn2_and_type_filter` in `dm/gfx/tests/test_anvil_forge.py` verifies v42 index parsing, type-ID filtering, Oodle/stored container decoding, and loose `SBIN` v0x71 extraction.
+- **Found on:** [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (`v0` / `1.0.21`): extracted all 31,459 unique NVN2 shaders (0 bad).
+
+### Ampere `ULDG` (`0x8b8`), separate-sampler `ConstOffsets`/`TXQ`, and bindless 64-bit `SURED`
+
+- **Symptom:** Switch 2 (Ampere / SM86) shaders fail translation in `dmsh_xlate` with `Ampere instruction 8b8 ... is not implemented`, crash or reject `ConstOffsets` / `TXQ` on separate-sampler texture instructions, or fail `dmsh_atomic.wide_atomics` on bindless `SURED.D.B.2D.MAX.U64` (`array<texture2d<uint, access::read_write>, N>`).
+- **Cause:**
+  - Ampere `0x8b8` (`ULDG URd, [URa + imm32], !UPs`) loads from a 64-bit uniform address pair with a zero-out uniform predicate at bits 87..90 when bit 91 is set (and `URd == URa` at observed bounds-checked sites).
+  - `TexturePass.cs` and SPIR-V `GenerateQueryImageLoad` did not preserve separate-sampler handles when lowering `ConstOffsets`, `InsertCoordGatherBias`, and `TXQ`.
+  - `InstEmitSurface.cs` / `GenerateImageAtomic` and `dm/gfx/tools/dmsh_atomic.py` only handled non-arrayed `texture2d<uint, access::read_write>` 64-bit atomic pairs, not indexed bindless `array<..., N>` declarations.
+- **Fix:** general (`host` / chain-bound): implemented `AUldg` (`0x8b8`, reading the 64-bit address pair before zeroing `URd` under the uniform predicate) in `InstEmitAmpereMem.cs`, extended `TexturePass.cs` and `CodeGen/Spirv/Instructions.cs` for separate-sampler `ConstOffsets`/`GatherBias`/`TXQ` and bindless 64-bit `SURED`, and extended `dmsh_atomic.wide_atomics` for indexed bindless arrays; rebuilt universal NativeAOT `dmsh_xlate` and updated `dmsh_chain.lock`.
+- **Check:** `Uldg` and `WideAtomics.test_bindless_array_pair` in `dm/gfx/tests/test_dmsh_ampere_mem.py` plus `test_nsp_chain.py`.
+- **Found on:** [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (`v0` / `1.0.21`): resolved all 127 shader translation failures (5,088/5,088 seen shaders compile cleanly).
+
+### Writable non-buffer bindless image-pool write tracking (`dm_pool_mark`)
+
+- **Symptom:** Virtual-texture engines that transcode BC7/BC3/BC4 terrain atlases (`4224×4224`) by writing raw `RGBA32UI`/`RG32UI` alias views through untyped Ampere `SUST.P` dispatches (`NVN_RB_IMGP`, `2D`, `FLOAT`, writable) either trigger hundreds of redundant 4K block-copy passes per frame on unrelated `FLOAT` image-pool dispatches (317–508 ms GPU compute) or leave compressed terrain atlases black when `bcp_img_pool_match` filters strictly by `mtl_pf_dpf == b->dpf`.
+- **Cause:** `pool_arrays` in `dm/gfx/tools/dmsh_reflect.py` left `dm_pool_mark` off for image pools, so the host could not tell which bindless image IDs a writable `NVN_RB_IMGP` dispatch actually touched.
+- **Fix:** general (`host` / chain-bound): enable `dm_pool_mark` on writable non-buffer `IMG_POOL` bindings in `dmsh_reflect.py` (using the existing `ulong seen;` field in `spvPool_<name>`), propagate `img_pool_rw` in `nvn_refl.h/.m`, bind a shared per-frame `g_img_seen_buf` bitmap on writable non-buffer image-pool tables, and scan marked IDs in `bcp_img_seen_scan()` at `mtl_sub_begin` to copy only compressed aliases the GPU actually wrote.
+- **Check:** `ImagePoolMarks` in `dm/gfx/tests/test_dmsh_reflect.py`, `t_bc_alias` (111/111), and `t_img_pool` (109/109).
+- **Found on:** [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (`v0` / `1.0.21`): Kyoto GPU compute/copy stays `18.8–29.9 ms` (vs `317–508 ms` with blind copies) while keeping all four `4224×4224` virtual-texture terrain atlases fully textured.

@@ -22,8 +22,8 @@ def control(flag, size=0x880):
     return bytes(c)
 
 
-def sph(word19=0):
-    return struct.pack('<20I', *([0] * 19 + [word19])) + bytes(0x40)   # the SPH, then instructions
+def sph(word19=0, word0=0):
+    return struct.pack('<20I', *([word0] + [0] * 18 + [word19])) + bytes(0x40)   # the SPH, then instructions
 
 
 def control2(flags=b'', size=0xe0, sub=0x11):   # an NVN2 control section (magic, version 0xc9, sub-version at +0x08), the pixel shader's flag bytes from +0x58
@@ -32,8 +32,8 @@ def control2(flags=b'', size=0xe0, sub=0x11):   # an NVN2 control section (magic
     return bytes(c)
 
 
-def sph2(word19=0):   # NVN2's 0x80-byte SPH (version 4), word 19 where Maxwell's is
-    return struct.pack('<32I', *([0] * 19 + [word19] + [0] * 12)) + bytes(0x40)
+def sph2(word19=0, word0=0):   # NVN2's 0x80-byte SPH (version 4), words 0 and 19 where Maxwell's are
+    return struct.pack('<32I', *([word0] + [0] * 18 + [word19] + [0] * 12)) + bytes(0x40)
 
 
 class EarlyFragmentTests(unittest.TestCase):
@@ -50,6 +50,10 @@ class EarlyFragmentTests(unittest.TestCase):
     def test_depth_writer_left_late(self):   # SPH word 19 bit 1: OmapDepth
         self.assertFalse(early(control(1), sph(2)))
         self.assertTrue(early(control(1), sph(1)))   # bit 0, the sample mask output, does not matter
+
+    def test_pixel_killer_left_late(self):   # SPH word 0 bit 15: KillsPixels
+        self.assertFalse(early(control(1), sph(word0=1 << 15)))
+        self.assertTrue(early(control(1), sph(word0=1 << 14)))   # bit 14, MRT enable, does not matter
 
     def test_no_sph(self):
         self.assertFalse(early(control(1), bytes(0x20)))
@@ -72,6 +76,9 @@ class EarlyFragmentTestsNvn2(unittest.TestCase):
     def test_depth_writer_left_late(self):   # +0x58 and SPH word 19 bit 1 go together; the SPH decides
         self.assertFalse(early(control2(bytes([1, 1, 0, 1, 0, 0, 0, 1])), sph2(2)))
         self.assertTrue(early(control2(bytes([0, 0, 0, 1])), sph2(1)))   # a sample mask output (bit 0) does not keep it late, as on NVN1 (the console tests early too)
+
+    def test_pixel_killer_left_late(self):   # Fallout 4's hair (638c4ddd089f2096): +0x5b set and a discard; tested early, its cut-out pixels kept their depth
+        self.assertFalse(early(control2(bytes([0, 0, 0, 1])), sph2(word0=1 << 15)))
 
     def test_sub_versions(self):   # the driver reads +0x5b in every control section version: 11 (Donkey Kong Bananza), 0x11 (PRAGMATA), 0x14 (Ocarina of Time, Orbitals) and the older ones
         for sub in (0, 2, 7, 11, 0x11, 0x14):

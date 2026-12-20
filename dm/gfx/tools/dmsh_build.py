@@ -581,7 +581,10 @@ def early_fragment_tests(ctl, code):
     is left as it is: tested early, the depth it computes would not be the one tested. NVN2 (Switch 2) keeps the flag at control +0x5b (dmsh_ampere.early_fragment_tests), its
     0x80-byte SPH starting the code as here, with word 19 where Maxwell's has it"""
     flag = dmsh_ampere.early_fragment_tests(ctl) if dmsh_ampere.is_nvn2(ctl) else len(ctl) > 0x718 and ctl[0x718] != 0
-    return flag and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2
+    # A shader that can kill pixels (SPH common word 0 bit 15, Ryujinx ShaderHeader.KillsPixels) is also left as it is: with [[early_fragment_tests]] Apple's GPU has
+    # written depth and stencil before the shader runs, so a fragment it then discards still blocks what is drawn behind it, and the discarded pixel keeps stale tile
+    # contents (Fallout 4 0400B7A02454A000: the cut-out parts of the hair cards hid the faces drawn after them, white streaks along every strand)
+    return flag and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2 and not struct.unpack_from('<I', code, 0)[0] >> 15 & 1
 
 def ps_omap(code):
     """A pixel shader's output map: SPH word 18 (Maxwell's 0x50-byte SPH and NVN2's 0x80-byte one alike, at the start of the job's code; Ryujinx ShaderHeader OmapTargets),

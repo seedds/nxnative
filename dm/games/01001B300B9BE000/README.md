@@ -19,8 +19,8 @@ No `patches.py`: the rewriter needs no cut.
 
 ## Shaders
 
-- **Current:** 1,324 (562 vertex, 762 pixel, no compute), from the zlib streams of the packages: [Diablo III's console packages](../../../docs/reference/shaders.md#diablo-iiis-console-packages). The split reads all 16 GB in 26 s.
-- The packages start `D4 C3 B2 A1` (version 7) and are not CRI's CPK despite the extension. Each file in them is stored or one zlib stream behind `{u32 decoded length, u16 stored length}`; the game's SNO assets (`0xdeadbeef` headers) are such streams, and the shader assets hold each program as a control section (0x850 bytes) directly followed by its code area. The archive's own tables (bit-packed, with 64-bit name hashes) are not read; the reader is at `main+0x76088c` and `main+0x7611b0` in 2.7.7.
+- **Current:** 1,364 (585 vertex, 779 pixel, no compute), from the packages' sub-block streams: [Diablo III's console packages](../../../docs/reference/shaders.md#diablo-iiis-console-packages). The split reads all 16 GB in 20 s.
+- The packages start `D4 C3 B2 A1` (version 7) and are not CRI's CPK despite the extension. Compressed packages (`flags & 2`) pack their logical byte stream across 16 KiB physical sub-blocks indexed by bit-packed table 3 (`main+0x76088c`, `main+0x7611b0` in 2.7.7); each sub-block holds `{u32 decoded length, u16 stored_raw}` zlib records (cut without `BFINAL` / Adler-32 when a stream hits a sub-block boundary, and 8-byte CBC-XOR scrambled with `0x873ae8e53c11d761` when `stored_raw & 0x8000` is set, `main+0x762e20..0x763254`). The shader SNO assets (`0xdeadbeef` headers) hold each program as a control section (0x850 bytes) directly followed by its code area; 40 shaders (including Act V's `8b2ce18ba1a75812`, `b20fa39c39c0fc57` and `a1f911e981a5b83f`, GitHub issue #4263) lie inside or straddle sub-block-cut streams.
 - Each shader is a program of one stage (`#D3@` in `SINGLE_STAGE`): the pairs table pairs every vertex shader with a cover of the pixel shaders' inputs.
 - All 34 programs the game asked for on the way to its first menus (dumped with `DM_NVN_SHDUMP` before the reader existed) are among them, 33 in `ClientCommon.cpk`; no draw on the route above asked for a shader the map lacks.
 
@@ -41,4 +41,4 @@ General tool changes first needed here; each applies to every game:
 - Not run on the iPhone. The 5 GB block is near the 6 GB of address space an iPhone without the extended addressing entitlement has; the address regions the game maps there in longer play are not measured.
 - Long frames while walking in New Tristram, about four a minute: most are 65 to 131 ms of the game's own CPU work (submit about 3 ms, GPU about 5 ms), a few are first-use pipeline builds (23 to 37 ms). Their cause (streaming SNO assets on the main thread, or the host's file reads) is not measured.
 - Only update 2.7.7 is registered; the base game alone (v0) is not checked.
-- The archive tables are not read, so no file names or hashes are known; a shader file split across streams would be left out with a red line naming it (none in 2.7.7).
+- File name hashes in table 1 are not read (shaders are indexed by logical offset through table 3); resolved: shaders split across 16 KiB sub-block boundaries (GitHub issue #4263) are now stitched across sub-blocks and job cuts.

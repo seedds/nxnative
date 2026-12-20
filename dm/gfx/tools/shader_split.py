@@ -2102,40 +2102,95 @@ def lspk_shaders(entries, rel, out):
     import lspk
     for e in entries: out.extend(bshd_shaders(lspk.read(e), f'/{rel}/{e[0]}'))
 
-D3CPK = b'D3CPK'   # job tag of a Diablo III package's byte range (d3cpk_jobs)
+D3CPK = b'D3CPK'   # job tag of a Diablo III package's sub-block range (d3cpk_jobs)
 def d3cpk_jobs(files, parts=64):
-    """Diablo III's console packages (d3cpk.py; .cpk like CRI's, another format) in byte ranges of about equal length: Diablo III: Eternal Collection 2.7.7 has 37, 16 GB.
-    → ([(path, rel, (D3CPK, start, end)), …], the package paths)"""
+    """Diablo III's console packages (d3cpk.py; .cpk like CRI's, another format) in sub-block ranges of about equal physical size: Diablo III: Eternal Collection 2.7.7 has 37, 16 GB.
+    → ([(path, rel, (D3CPK, start_sub, end_sub)), …], the package paths)"""
     import d3cpk
-    ds = []
+    ds, taken = [], set()
     for p, r in files:
         if not p.lower().endswith('.cpk'): continue
-        with open(p, 'rb') as f: h = f.read(8)
-        if d3cpk.is_d3cpk(h): ds.append((p, r, os.path.getsize(p)))
-    step = max(sum(n for *_, n in ds) // parts, 1 << 24)
-    return [(p, r, (D3CPK, a, min(a + step, n))) for p, r, n in ds for a in range(0, n, step)], {p for p, _, _ in ds}
+        with open(p, 'rb') as f: h = f.read(d3cpk.HEAD_V7)
+        if not d3cpk.is_d3cpk(h): continue
+        taken.add(p)
+        try: hdr = d3cpk.parse_header(h, os.path.getsize(p))
+        except d3cpk.Error as e:
+            print(f'[RED] /{r}: {e}; its shaders are left out', flush=True)
+            continue
+        if hdr.n_subblocks: ds.append((p, r, hdr.n_subblocks, hdr.subblock_size))
+    byte_step = max(sum(n * sub for _, _, n, sub in ds) // parts, 1 << 24)
+    jobs = []
+    for p, r, n, sub in ds:
+        step = max(1, byte_step // sub)
+        jobs.extend((p, r, (D3CPK, a, min(a + step, n))) for a in range(0, n, step))
+    return jobs, taken
 
-def d3cpk_shaders(path, rel, start, end, out):
-    """A byte range of a Diablo III package (d3cpk_jobs): every zlib stream whose record starts in it (d3cpk.streams), searched for control sections each directly followed by its code area
-    (control +0x704 bytes), as the game's shader SNO assets hold them (2.7.7: a control section of 0x850 bytes; the programs the game draws the title with are in ClientCommon.cpk). Each is a
-    program of one stage (separable_pairs). A control section of a plausible length (0x760 to 0x880 bytes, as tfxo_shaders) not followed by its code area in the same stream is counted and named:
-    in ClientCommon.cpk none is (3,528 control sections), so a stream that splits a file would show here"""
+def d3cpk_shaders(path, rel, k0, k1, out):
+    """A sub-block range [k0, k1) of a Diablo III package (d3cpk_jobs): decodes each physical sub-block through its header and table-3 logical offsets (d3cpk.py, including cut
+    sub-block streams and 0x8000 XOR-scrambled records), stitches decoded bytes across sub-block and job boundaries, and extracts every control section (0x760..0x880 bytes) directly
+    followed by its code area (control +0x704 bytes). Each is a program of one stage (separable_pairs). A control section whose code area is missing or invalid is named in a red line."""
     import d3cpk
-    with open(path, 'rb') as f:
-        f.seek(start); d = f.read(end - start + d3cpk.SPAN)
-    lost = []
-    for p, _, x in d3cpk.streams(d, 0, end - start, start):
-        label = f'/{rel}@{start + p:#x}'
-        for m in re.finditer(re.escape(CTL_MAGIC), x):
-            c = m.start()
-            if c + 0x708 > len(x): continue
-            n, k = struct.unpack_from('<I', x, c + 0x20)[0], struct.unpack_from('<I', x, c + 0x704)[0]
-            if not 0x760 <= n <= 0x880: continue   # the magic in other data
-            ctl, code = x[c:c + n], x[c + n:c + n + k]
-            st = glslc_stage(ctl, code) if len(code) == k else None
-            if st and not check(label, st, ctl, code): out.append((f'{label}#D3@{c:#x}', st, ctl, code))
-            else: lost.append(f'{label}+{c:#x}')
-    if lost: print(f'[RED] /{rel} {start:#x}..{end:#x}: {len(lost)} control section(s) not followed by their code area in the same stream, left out (first: {lost[0]})', flush=True)
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            hdr = d3cpk.parse_header(f.read(d3cpk.HEAD_V7), size)
+            offs = d3cpk.read_subblock_offsets(f, hdr)
+            k1 = min(k1, hdr.n_subblocks)
+            if k0 >= k1: return
+            limit = offs[k1]
+            buf = bytearray()
+            buf_log = offs[k0]
+            scan_pos = 0
+            lost = []
+            mlen = len(CTL_MAGIC)
+
+            def drain(*, final=False):
+                nonlocal buf_log, scan_pos
+                while True:
+                    max_start = min(len(buf), limit - buf_log)
+                    if scan_pos >= max_start: break
+                    c = buf.find(CTL_MAGIC, scan_pos, min(len(buf), max_start + mlen - 1))
+                    if c < 0:
+                        scan_pos = max_start if final else max(scan_pos, min(max_start, len(buf) - (mlen - 1)))
+                        break
+                    if c + 0x708 > len(buf):
+                        if final: scan_pos = c + mlen; continue
+                        scan_pos = c; break
+                    n, k = struct.unpack_from('<I', buf, c + 0x20)[0], struct.unpack_from('<I', buf, c + 0x704)[0]
+                    if not 0x760 <= n <= 0x880 or not 0 < k < (1 << 24):   # the magic in other data
+                        scan_pos = c + mlen; continue
+                    label = f'/{rel}#D3@{buf_log + c:#x}'
+                    if c + n + 4 <= len(buf):
+                        code4 = bytes(buf[c + n:c + n + 4])
+                        maybe_cs = n >= 0x754 and all(struct.unpack_from('<3I', buf, c + 0x748))
+                        if code4 not in (GFX_MAGIC, CS_MAGIC) and not maybe_cs:
+                            lost.append(label); scan_pos = c + mlen; continue
+                    if c + n + k > len(buf):
+                        if not final and buf_log + c + n + k <= hdr.total_size:
+                            scan_pos = c; break
+                        lost.append(label); scan_pos = c + mlen; continue
+                    ctl, code = bytes(buf[c:c + n]), bytes(buf[c + n:c + n + k])
+                    st = glslc_stage(ctl, code)
+                    if st and not check(label, st, ctl, code):
+                        out.append((label, st, ctl, code)); scan_pos = c + n + k
+                    else:
+                        lost.append(label); scan_pos = c + mlen
+                if scan_pos > 0:
+                    del buf[:scan_pos]; buf_log += scan_pos; scan_pos = 0
+
+            for _, _, chunk in d3cpk.iter_subblocks(f, hdr, offs, k0, k1):
+                buf += chunk
+                drain(final=False)
+            if buf_log < limit and k1 < hdr.n_subblocks:
+                for _, _, chunk in d3cpk.iter_subblocks(f, hdr, offs, k1, hdr.n_subblocks):
+                    buf += chunk
+                    drain(final=False)
+                    if buf_log >= limit: break
+            drain(final=True)
+    except d3cpk.Error as e:
+        print(f'[RED] /{rel} sub-blocks {k0}..{k1}: {e}; its shaders are left out', flush=True)
+        return
+    if lost: print(f'[RED] /{rel} sub-blocks {k0}..{k1}: {len(lost)} control section(s) not followed by their code area, left out (first: {lost[0]})', flush=True)
 
 CASC = 'CASC'   # job tag of a range of one CASC archive's files (casc_jobs)
 def casc_jobs(files, parts=64):

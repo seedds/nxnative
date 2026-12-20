@@ -1,0 +1,40 @@
+# MOUSE: P.I. For Hire (Switch 2, update v458752 / 1.2.2.8822.9fc6dc4). Plays on the Mac: see README.md
+# Unity 6000.3.13f1 IL2CPP with Wwise 2024.1.13, Nintendo SDK 21.4.7 built for Switch 2 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	040094B02455C000
+program_id	040094B02455C000
+
+# ---- App ----
+name	MOUSE: P.I. For Hire
+ipa	MousePIForHire.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+# The supplied NUP holds only update v458752 (as the whole game) with no NACP display version;
+# the main menu displays ver. 1.2.2.8822.9fc6dc4.
+build	v458752	1.2.2	main=bf453c0d862d3629012d027e04c0957c	subsdk0=7d98817943ff2266943b42d169ddf576	sdk=a7c2bf20edbf09bfbb4deee8913d7935
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets4.assets.resS
+zip_store	.assets:.bin:.bnk:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening gameplay (BIG MOUSE, LITTLE HOPE hotel lobby)
+# mapped up to +7.26 GiB in the alias region (4.51 GiB mapped at once), so size the alias region
+# to 12 GiB (0x300000000) beside the standard 640 MiB front/heap/stack space for headroom.
+mem_reserve	0x328000000
+mem_alias	0x300000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	MOUSE: P.I. For Hire shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

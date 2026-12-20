@@ -396,6 +396,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Monument Valley 2](010078C021280000/README.md) | `010078C021280000` | 1.0.385 (base) | 18.3.2 | Unity 2022.3.53f1 IL2CPP, Wwise | NVN | — |
 | [Monument Valley 3](0100EC70226F0000/README.md) | `0100EC70226F0000` | 1.5.20461 | 20.5.19 | Unity 6000.0.54f1 IL2CPP, Wwise | NVN | — |
 | [Mortal Kombat 11](0100F2200C984000/README.md) | `0100F2200C984000` | 1.0.26 | 9.3.1 | NetherRealm's Unreal Engine 3, Wwise, Havok | NVN | — |
+| [MOUSE: P.I. For Hire](040094B02455C000/README.md) | `040094B02455C000` | 1.2.2 (Switch 2, Mac opening verified) | 21.4.7 (Ounce) | Unity 6000.3.13f1 IL2CPP, Wwise | NVN2 | — |
 | [Moving Out](0100C4C00E73E000/README.md) | `0100C4C00E73E000` | 1.0.6 (Mac training facility checked) | 9.4.1 | Unity 2018.4.21f1 IL2CPP, FMOD | NVN | [60 fps target](0100C4C00E73E000/README.md#frame-rate) |
 | [Moving Out 2](010065D018172000/README.md) | `010065D018172000` | 1.3.315 (Mac opening checked) | 14.3.1 | Unity 2021.3.16f1 IL2CPP, FMOD | NVN | [60 fps target](010065D018172000/README.md#frame-rate) |
 | [My Time at Sandrock](0100B63016916000/README.md) | `0100B63016916000` | 1.4.2.0 (Mac opening checked) | 16.2.0 | Unity 2021.3.26f1 IL2CPP, Wwise | NVN | [60 fps target](0100B63016916000/README.md#frame-rate) |

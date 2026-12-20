@@ -3,6 +3,7 @@
 // OK closes it and returns control to the game; Quit ends the game, like the console's Home button over an error applet, so a repeated error cannot trap the player.
 #pragma once
 #import <Cocoa/Cocoa.h>
+#include "modal_alert_mac.h"
 
 #define ERR_DIALOG_OK NSAlertFirstButtonReturn
 #define ERR_DIALOG_QUIT NSAlertSecondButtonReturn
@@ -18,12 +19,4 @@ static inline NSAlert *err_dialog_alert(const char *title, const char *text, NSS
     return a;
 }
 
-static inline NSModalResponse err_dialog_run(NSAlert *a, NSWindow *game_win) {
-    [a layout];
-    if (game_win) {
-        NSWindowLevel need = game_win.level + 1;
-        if (need < NSModalPanelWindowLevel) need = NSModalPanelWindowLevel;
-        if (a.window.level < need) a.window.level = need;
-    }
-    return [a runModal];
-}
+static inline NSModalResponse err_dialog_run(NSAlert *a, NSWindow *game_win) { return modal_alert_run(a, game_win); }

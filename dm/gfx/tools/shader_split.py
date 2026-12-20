@@ -7360,7 +7360,11 @@ def scan_file_in(args):
             try:
                 with open(path, 'rb') as f: uepak.footer(f)
                 return rel, {}, set(), {}   # Unreal pak (inline ones are taken by ue_legacy_jobs; archive paks are decoded into ue_shaders)
-            except (OSError, ValueError, struct.error): pass
+            except (OSError, ValueError, struct.error) as e:
+                # An Unreal pak whose footer the reader does not take (a damaged one, or a layout it does not know) is no other format: unreadable, named in the split's
+                # count of such files, which stops a registered game's build. It was read whole by the generic scan and dropped with no word (GitHub issue #2134)
+                with open(path, 'rb') as f: unreal = uepak.magic_in_tail(f)
+                if unreal: red(f'/{rel}: an Unreal pak whose footer this reader does not read ({e})')
     found = []; trees = {}
     if len(args) > 2 and args[2][0] == EA_ARCHIVE:
         from easf import reader

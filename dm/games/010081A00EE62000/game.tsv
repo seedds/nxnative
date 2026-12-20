@@ -1,4 +1,4 @@
-# Game profile of Boomerang Fu (Switch, update 1.3.7 = v1441792, with the two licence-only DLC). Plays on the Mac and an iPhone
+# Game profile of Boomerang Fu (Switch, updates 1.3.7 = v1441792 and 1.4.0 = v1507328, with the licence-only DLC). Plays on the Mac and an iPhone
 # Format: see dm/games/README.md
 # Unity 2022.3.54f1 (IL2CPP) with FMOD, SDK 18.3.5: the sdk and the movie module (subsdk0) are Monster Train 2's builds (Super Mario Galaxy's sdk), whose node area and 2 MB alignment
 # cuts come from dm/tools/sdk_patches.py's SDK-wide MATCH_CUTS rules. The game shows no movie. The provisional profile was right as generated; it needed no host change
@@ -16,8 +16,9 @@ app_category	public.app-category.games
 
 # ---- Versions ----
 build	v1441792	1.3.7	main=c00a9c56ae9796fdd55d7f156dcce0f9	subsdk0=8a72a4dcbfd375d2952288284259da94	sdk=6075151627016eef437c1312f2e3ed56
-package	v1441792
-shader_versions	v1441792
+build	v1507328	1.4.0	main=c530fe9c67acec89586494ff3ee3d31d	subsdk0=8a72a4dcbfd375d2952288284259da94	sdk=6075151627016eef437c1312f2e3ed56
+package	v1507328
+shader_versions	v1507328
 
 # ---- Files ----
 # load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie, which main imports from)
@@ -42,3 +43,7 @@ stdalloc_cap	0x40000000
 # everything is under Data/: the player's serialized files and the StreamingAssets files
 shader_groups	/Data/=data
 shader_note	Boomerang Fu shaders
+
+# ---- Address region check ----
+# the game calls nvnDeviceSetDepthMode with near = 0: the pipeline bases made before it runs are made for that mode
+depth_mode	zero

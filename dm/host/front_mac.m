@@ -686,7 +686,7 @@ static void display_awake(int on) {
 // text box, minimized) would stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also
 // DM_KEYS / DM_CTL's (hle_hid.c). With DM_PAD_BACKGROUND=1, keyboard and mouse still release on focus loss while controllers stay active and GameController delivers background
 // button-up events; minimizing or opening an in-app modal dialog still releases controllers immediately. When paused controllers resume, each is read as it is now.
-static int g_mouse_down;   // number of touches held by the mouse (DmGameView)
+static int g_mouse_down;   // number of touches held by the mouse (DmGameView); 3 = a trackpad pinch, which holds two
 // Nothing the controllers pressed stays pressed (focus lost, minimized, modal dialog, or the Home quit prompt open)
 static void pads_release(void) {
     if (g_merge) { if (merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0); return; }
@@ -1240,17 +1240,40 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     if (item.action == @selector(reassignPlayers:)) return !g_merge;
     return YES;
 }
-- (void)touchMouse:(NSEvent *)e fingers:(int)n {
-    if (!g_in.kbd_on || (g_mouse_down && g_mouse_down != n)) return;
+// The event's position on the touchscreen, 0..0.999 from the top left of the centered picture
+- (BOOL)touchPoint:(NSEvent *)e into:(dm_touch *)t {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return NO;
     double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a sized vi::CreateLayer's shape)
     if (w / h > a) w = h * a; else h = w / a;
     double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
-    dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+    *t = (dm_touch){0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+    return YES;
+}
+- (void)touchMouse:(NSEvent *)e fingers:(int)n {
+    if (!g_in.kbd_on || (g_mouse_down && g_mouse_down != n)) return;
+    dm_touch t;
+    if (![self touchPoint:e into:&t]) return;
     dm_touch touches[] = {t, {1, fminf(1 - t.x, 0.999f), fminf(1 - t.y, 0.999f)}};
     dm_touch_set(touches, n); g_mouse_down = n;
+}
+// A trackpad pinch holds two fingers side by side around the pointer and spreads or closes them with the gesture.
+// It owns the touches as g_mouse_down == 3 until the gesture ends.
+static dm_touch g_pinch_centre;
+static double g_pinch_scale;
+- (void)magnifyWithEvent:(NSEvent *)e {
+    if (!g_in.kbd_on) return;
+    if (e.phase == NSEventPhaseBegan) {
+        if (g_mouse_down || ![self touchPoint:e into:&g_pinch_centre]) return;
+        g_pinch_scale = 1; g_mouse_down = 3;
+    }
+    if (g_mouse_down != 3) return;
+    if (e.phase == NSEventPhaseEnded || e.phase == NSEventPhaseCancelled) { g_mouse_down = 0; dm_touch_set(NULL, 0); return; }
+    g_pinch_scale = fmin(fmax(g_pinch_scale * (1 + e.magnification), 0.2), 4);
+    float d = (float)(0.08 * g_pinch_scale);   // half the finger spread, in picture widths
+    dm_touch touches[] = {{0, fmaxf(g_pinch_centre.x - d, 0), g_pinch_centre.y}, {1, fminf(g_pinch_centre.x + d, 0.999f), g_pinch_centre.y}};
+    dm_touch_set(touches, 2);
 }
 - (void)mouseDown:(NSEvent *)e { [self touchMouse:e fingers:1]; }
 - (void)mouseDragged:(NSEvent *)e { if (g_mouse_down == 1) [self touchMouse:e fingers:1]; }

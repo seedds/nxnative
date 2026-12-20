@@ -3285,10 +3285,11 @@ static void blit_image(rs_t *s, const c_blit *x) {
         if (!dx || !dy || !dz || a0.x == a1.x || a0.y == a1.y || a0.z == a1.z) continue;
         int color = aspect == VK_IMAGE_ASPECT_COLOR_BIT;
         int exact_aspect = (color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK)) ||
-                           (sk == K_DEPTH && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) || (sk == K_STENCIL && aspect == VK_IMAGE_ASPECT_STENCIL_BIT);
+                           (sk == K_DEPTH && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) || (sk == K_STENCIL && aspect == VK_IMAGE_ASPECT_STENCIL_BIT) ||
+                           (sk == K_DS && aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));   // a same-size blit of both aspects of a depth/stencil image is a copy (Minecraft Switch 2 Edition, D24S8)
         int copy = exact_aspect && a->fmt == b->fmt && a->type == b->type && dx > 0 && dy > 0 && dz > 0 &&
                    dx == a1.x - a0.x && dy == a1.y - a0.y && dz == a1.z - a0.z &&
-                   (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL));
+                   (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL && sk != K_DS));
         int depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && fmt_has_depth(a->f) && a->fmt == b->fmt && x->filter == VK_FILTER_NEAREST;
         int color_transfer = color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK) && (dk == K_COLOR || dk == K_INT) &&
                              ((sk == K_INT) == (dk == K_INT)) && (sk != K_INT || (sign == fmt_is_signed_int(b->f) && x->filter == VK_FILTER_NEAREST));

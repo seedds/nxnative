@@ -756,6 +756,24 @@ int main(void) {
         for (int i = 0; i < 4; i++) ok &= depth_values[i] == 0x00400000u && aspects_bytes[16 + i] == 7;
         CHECK(ok, "a scaled depth-only blit writes depth and preserves the destination stencil");
 
+        VkImage ds_same = new_img(4, 4, ds_format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImageBlit both = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {4, 4, 1}},
+                            .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {4, 4, 1}}};
+        VkBuffer both_aspects = new_buf(128, 0);
+        VkBufferImageCopy both_regions[] = {
+            {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}},
+            {.bufferOffset = 64, .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}},
+        };
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdClearDepthStencilImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &near_depth, 1, &ds_range);
+        h_vkCmdClearDepthStencilImage(cb, ds_same, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_depth, 1, &ds_range);
+        h_vkCmdBlitImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds_same, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &both, VK_FILTER_NEAREST);
+        h_vkCmdCopyImageToBuffer(cb, ds_same, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, both_aspects, 2, both_regions); run(cb);
+        const uint8_t *both_bytes = bytes(both_aspects);
+        ok = 1;
+        for (int i = 0; i < 16; i++) ok &= ((const uint32_t *)both_bytes)[i] == 0x00400000u && both_bytes[64 + i] == 3;
+        CHECK(ok, "a same-size blit of both aspects of a depth/stencil image copies its depth and its stencil (Minecraft Switch 2 Edition, D24S8)");
+
         // ---- Indirect draws ----
         VkBuffer args = new_buf(64, 0);
         VkDrawIndirectCommand *dic = (VkDrawIndirectCommand *)bytes(args); dic[0] = (VkDrawIndirectCommand){0, 1, 0, 0}; dic[1] = (VkDrawIndirectCommand){3, 1, 0, 0};

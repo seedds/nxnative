@@ -2743,6 +2743,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `t_vk_cmds` verifies both aspects of the destination with Metal validation.
 - **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md), scaling `D24_UNORM_S8_UINT` from 960 × 720 to 320 × 240.
 
+### Vulkan same-size blits of both depth/stencil aspects
+
+- **Symptom:** `[RED] unsupported vkCmdBlitImage format or region: format 129 type 1 (0,0,0)-(1920,1080,1) to 129 type 1 (0,0,0)-(1920,1080,1), aspect 0x6 filter 0`. The destination keeps its old depth and stencil.
+- **Cause:** the blit's copy path took one aspect at a time. A region that names both the depth and the stencil aspect of a combined format (aspect `0x6`) matched no path, though at the same size with a nearest filter it is a plain copy.
+- **Fix:** a same-size blit of both aspects between images of the same depth/stencil format is a copy, as a same-size colour blit is. With a linear filter, depth and stencil still never take the copy path.
+- **Check:** `t_vk_cmds` clears a `D24_UNORM_S8_UINT` source and destination to different values, blits both aspects at the same size, and reads back the destination's depth and stencil under Metal validation. Without the fix it prints the line above and fails.
+- **Found on:** Minecraft Switch 2 Edition (`04008A90274EC000`), update v262144, a full-screen `D24_UNORM_S8_UINT` blit.
+
 ### Vulkan shaders in UCFB archives
 
 - **Symptom:** the packer falls back to Vulkan startup capture for a game that ships its shaders in `.lvl` archives. Shaders for scenes reached after startup are absent from the resulting library.

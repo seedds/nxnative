@@ -1831,7 +1831,7 @@ static int ctl_next(ctl_iter *it, uint64_t *out) {
     for (int links = 0; !it->done && links < 1024; links++) {
         uint64_t v; memcpy(&v, it->e, 8);
         if (ctl_kind(v) == CTL_LINK) { it->e = ctl_addr(v); continue; }
-        if (ctl_kind(v) != CTL_CHUNK) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
+        if (ctl_kind(v) != CTL_CHUNK && ctl_kind(v) != CTL_SYNC) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
         it->e += 8; it->done = !!(v & CTL_LAST); *out = v & ~CTL_LAST; return 1;
     }
     if (!it->done) { LOG("[RED] NVN command list: more than 1024 links in a row at %p", (const void *)it->e); it->done = 1; }
@@ -1864,6 +1864,19 @@ static inline __attribute__((always_inline)) int nvn_piece_record(const void *li
     if (__builtin_expect((size_t)(sz - 8u) <= rem - 8u && !(sz & 7u), 1)) return 1;
     return nvn_piece_record_bad(list, v, p, pe, h);
 }
+// In real NVN (verified in SDK 1.6.0 subsdk1: 0x7c3ec / 0x7c668), FenceSync and WaitSync write control-memory tokens (opcodes 5 / 6), never command memory.
+// Recording them as CTL_SYNC entries keeps command memory untouched, so a game that fences its command buffer inside its OUT_OF_COMMAND_MEMORY callback before adding memory
+// (Cars 3: Driven to Win, main+0x556e8) does not re-enter the callback in infinite recursion.
+static void cmd_emit_sync(cmd_t *o, uint32_t op, const NVNsync *s) {
+    uintptr_t a = (uintptr_t)s;
+    if (o->recording && !(a & 7) && !(a >> 47)) {
+        ctl_chunk_close(o);
+        ctl_push(o, ctl_e(CTL_SYNC, s, op == OP_WAIT_SYNC ? CTL_SYNC_WAIT : CTL_SYNC_FENCE));
+        ctl_flush(o);
+        return;
+    }
+    uint8_t *p = cmd_alloc(o, 16); put_hdr(p, op, 16); memcpy(p + 8, &s, 8);
+}
 // CallCommands: the called recording's pieces join the caller's list (its records run in place at submit: what its command memory holds then, nvn_piece_record; its control
 // memory may be given out again at once). It takes no command memory
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
@@ -1873,7 +1886,7 @@ NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcom
         if (!ctl_handle_ok(h[i])) continue;
         ctl_chunk_close(o);
         ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v;
-        while (ctl_next(&it, &v)) if (ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
+        while (ctl_next(&it, &v)) if (ctl_kind(v) == CTL_SYNC || ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
     }
 }
 // CopyCommands: the called recording's records are copied into the caller's command memory, as the driver copies the GPU commands; the source may be recorded over at once
@@ -1883,10 +1896,12 @@ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcom
     for (int i = 0; i < n; i++) {
         if (!ctl_handle_ok(h[i])) continue;
         ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v; op_hdr r;
-        while (ctl_next(&it, &v))
+        while (ctl_next(&it, &v)) {
+            if (ctl_kind(v) == CTL_SYNC) { cmd_emit_sync(o, ctl_len(v) == CTL_SYNC_WAIT ? OP_WAIT_SYNC : OP_FENCE_SYNC, (const NVNsync *)ctl_addr(v)); continue; }
             for (const uint8_t *p = ctl_addr(v), *pe = p + ctl_chunk_bytes(v); nvn_piece_record((const void *)(uintptr_t)h[i], v, p, pe, &r); p += r.size) {
                 uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size);
             }
+        }
     }
 }
 static size_t rec_expand(const uint8_t *rec_, uint8_t *out);
@@ -1895,10 +1910,17 @@ uint8_t *nvn_rec_linear(uint64_t handle, size_t *len) {
     size_t n = 0, cap = 4096; uint8_t *buf = malloc(cap);
     if (!buf) die("NVN command list: out of memory for a linear copy");
     ctl_iter it = { (const uint8_t *)(uintptr_t)handle, 0 }; uint64_t v;
-    for (;;) {
-        size_t k = ctl_next(&it, &v) ? ctl_chunk_bytes(v) : 0, want = n + k + 8;
+    while (ctl_next(&it, &v)) {
+        if (ctl_kind(v) == CTL_SYNC) {
+            if (n + 24 > cap) { uint8_t *nb = realloc(buf, cap = (n + 24) * 2); if (!nb) die("NVN command list: out of memory for a linear copy"); buf = nb; }
+            const void *s = ctl_addr(v);
+            put_hdr(buf + n, ctl_len(v) == CTL_SYNC_WAIT ? OP_WAIT_SYNC : OP_FENCE_SYNC, 16);
+            memcpy(buf + n + 8, &s, 8); n += 16;
+            continue;
+        }
+        size_t k = ctl_chunk_bytes(v), want = n + k + 8;
         if (want > cap) { uint8_t *nb = realloc(buf, cap = want * 2); if (!nb) die("NVN command list: out of memory for a linear copy"); buf = nb; }
-        if (!k) { if (it.done) break; continue; }
+        if (!k) continue;
         op_hdr h;
         for (const uint8_t *p = ctl_addr(v), *pe = p + k; nvn_piece_record((const void *)(uintptr_t)handle, v, p, pe, &h); ) {   // compact records expanded, as the queue's flatten does
             uint8_t x[REC_EXPAND_MAX] __attribute__((aligned(8))); const uint8_t *src = p; size_t m = h.size;
@@ -1916,7 +1938,7 @@ NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVN
     memcpy(p+8,&word,8); memcpy(p+16,&m,4); memcpy(p+20,&value,4);
 }
 NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) {
-    uint8_t *p=cmd_alloc(CB(c),16); put_hdr(p,OP_WAIT_SYNC,16); memcpy(p+8,&s,8);
+    cmd_emit_sync(CB(c), OP_WAIT_SYNC, s);
 }
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
     (void)loc; (void)flags;
@@ -1927,7 +1949,7 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
 // A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)cond; (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_FENCE_SYNC, 16); memcpy(p + 8, &s, 8);
+    cmd_emit_sync(CB(c), OP_FENCE_SYNC, s);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
     uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_RESET_COUNTER, 16); uint64_t tt = t; memcpy(p + 8, &tt, 8);
@@ -1940,12 +1962,26 @@ NVN(nvnCommandBufferCopyBufferToBuffer, void, NVNcommandBuffer *c, NVNbufferAddr
     uint8_t *p = cmd_alloc(CB(c), 32); put_hdr(p, OP_COPY_B2B, 32); uint64_t nn = n;
     memcpy(p + 8, &src, 8); memcpy(p + 16, &dst, 8); memcpy(p + 24, &nn, 8);
 }
-// uniform update: the data is copied into command memory at record time (NVN semantics: the caller may modify the original data after recording) and written into the buffer at submit
+// uniform update: the data is copied into command memory at record time (NVN semantics: the caller may modify the original data after recording) and written into the buffer at submit.
+// Split an overflowing update so no single cmd_alloc exceeds NVN_DEVICE_INFO_COMMAND_BUFFER_MIN_COMMAND_SIZE (512 B): real NVN splits inline pushbuffer data, and games whose
+// OUT_OF_COMMAND_MEMORY callback wraps only when remaining < minCommandSize (Cars 3: Driven to Win, main+0x55764) re-grant a 512..1879 B tail instead of wrapping if asked for more.
 NVN(nvnCommandBufferUpdateUniformBuffer, void, NVNcommandBuffer *c, NVNbufferAddress buf, size_t bufsz, ptrdiff_t off, size_t n, const void *data) {
     (void)bufsz;
-    uint32_t sz = (uint32_t)(24 + n);
-    uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, OP_UPDATE_UB, (sz + 7) & ~7u);
-    uint64_t dst = buf + off, nn = n; memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8); memcpy(p + 24, data, n);
+    cmd_t *o = CB(c);
+    const uint8_t *src = (const uint8_t *)data;
+    uint64_t dst = buf + (uint64_t)off;
+    do {
+        size_t chunk = n;
+        size_t avail = o->cur && o->end > o->cur ? (size_t)(o->end - o->cur) : 0;
+        if (o->cb && chunk > 480 && (24 + ((chunk + 7) & ~(size_t)7)) > avail)
+            chunk = avail >= 512 ? ((avail - 24) & ~(size_t)7) : 480;
+        uint32_t sz = (uint32_t)((24 + chunk + 7) & ~(size_t)7);
+        uint8_t *p = cmd_alloc(o, sz); put_hdr(p, OP_UPDATE_UB, sz);
+        uint64_t nn = chunk;
+        memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8);
+        if (chunk) memcpy(p + 24, src, chunk);
+        dst += chunk; src += chunk; n -= chunk;
+    } while (n);
 }
 
 // ---------- Render commands: parameters are recorded into command memory in the payload format of nvn_obj.h; for replay see nvn_mtl.m ----------

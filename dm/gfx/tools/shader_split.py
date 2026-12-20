@@ -2302,6 +2302,8 @@ def pdat_shaders(path, rel, start, end, out):
 
 ZIP = b'PK\x03\x04'
 VZIP = b'VZIP'   # Star Fox's data.zip: a zip archive behind the engine's own 18 MB index (its "vfs.zip.c"), which zipfile reads through its central directory as any other
+OCTANE_ZIP = b'PK\xff\xff'   # Avalanche Octane's indexed zip (Cars 3: Driven to Win): {PK\xff\xff, u32 count, count * {u32 hash, u32 offset}} before a standard zip stream
+OCTANE_SHADER_EXTS = ('.vp', '.fp', '.cp', '.gp', '.tp', '.ep')
 VC_ZIP = b'VC_ZIP'
 VIPER_GLSLC = b'\x91\x68\x86\x19'
 VIPER_CHUNK = 0x10000
@@ -2493,16 +2495,44 @@ def civbsf_shaders(d, label):
         out.append((f'{label}#CIVBSF@{entry:#x}', st, ctl, code))
     return out
 
+def octane_shader(d, label):
+    """Avalanche Octane's shader binary (.vp/.fp/.cp in PK\\xff\\xff shaders.zip, Cars 3: Driven to Win): u64 control length, NVN control section (0x98761234, +0x20 == length),
+    and GPU code area (0x12345678 for graphics, headerless Maxwell for compute). Single-stage programs paired at draw time (separable_pairs)."""
+    if len(d) < 0x768: return []
+    nctl = struct.unpack_from('<Q', d, 0)[0]
+    if nctl < 0x760 or 8 + nctl >= len(d) or d[8:12] != CTL_MAGIC: return []
+    if struct.unpack_from('<I', d, 8 + 0x20)[0] != nctl: return []
+    ctl, code = d[8:8 + nctl], d[8 + nctl:]
+    st = glslc_stage(ctl, code)
+    if st is None: red(f'{label}: Octane shader has an unknown stage')
+    why = check(label, st, ctl, code)
+    if why: red(f'{label} ({st}): {why}')
+    return [(f'{label}#OCTANE', st, ctl, code)]
+
 def zip_jobs(files, parts=64):
     """Every member of every zip archive in ranges of about equal length (Portal: the whole game in game.zip, 41,416 members, 4.6 GB inflated, Deflate or stored; its GLSLC outputs are the
     221 nxcontent/nvsb/*.nvsb files, but no name is relied on). → ([(path, rel, (ZIP, members)), …], the zip paths). An archive zipfile cannot read is scanned as one file, as before"""
     import zipfile
-    zs = []
+    zs, claimed = [], set()
     for p, r in files:
         with open(p, 'rb') as f: h = f.read(4)
-        if h not in (ZIP, VZIP): continue   # VZIP: Star Fox's data.zip
+        if h not in (ZIP, VZIP, OCTANE_ZIP): continue   # VZIP: Star Fox's data.zip; OCTANE_ZIP: Avalanche Octane's indexed zips
         try:
-            with open(p, 'rb') as source, zipfile.ZipFile(source) as z: zs.append((p, r, [(i.filename, i.file_size) for i in z.infolist() if not i.is_dir()]))
+            with open(p, 'rb') as source, zipfile.ZipFile(source) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                if h == OCTANE_ZIP:
+                    claimed.add(p)
+                    names = {i.filename for i in infos}
+                    listed = set()
+                    if 'shaderPrograms.list' in names:
+                        listed = {s for s in z.read('shaderPrograms.list').decode('utf-8', 'replace').split('\0') if s}
+                        missing = listed - names
+                        if missing: red(f'/{r}/shaderPrograms.list: lists missing member(s) {sorted(missing)[:3]}')
+                    entries = [(i.filename, i.file_size) for i in infos if i.filename in listed or i.filename.lower().endswith(OCTANE_SHADER_EXTS)]
+                    if not entries: continue
+                else:
+                    entries = [(i.filename, i.file_size) for i in infos]
+                zs.append((p, r, entries))
         except (zipfile.BadZipFile, OSError, ValueError) as e: print(f'[RED] /{r}: the zip cannot be read ({e}); scanned as one file', flush=True)
     jobs, step = [], sum(n for _, _, es in zs for _, n in es) / parts
     for p, r, es in zs:
@@ -2511,7 +2541,7 @@ def zip_jobs(files, parts=64):
             cur.append(nm); size += n
             if size >= step: jobs.append((p, r, (ZIP, tuple(cur)))); cur, size = [], 0
         if cur: jobs.append((p, r, (ZIP, tuple(cur))))
-    return jobs, {p for p, _, _ in zs}
+    return jobs, claimed | {p for p, _, _ in zs}
 
 def zip_shaders(path, rel, names, out):
     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
@@ -6178,6 +6208,7 @@ def scan_blob(d, label, out, depth=0, left=None):
     if d[:4] in PG_STAGES and len(d) >= 0x18 and d[(o := struct.unpack_from('<I', d, 0xc)[0]):o + 4] == CTL_MAGIC: out.extend(pg_shader(d, label)); return
     if shaders := pg_sized_shader(d, label): out.extend(shaders); return
     if (shaders := viper_shader(d, label)) is not None: out.extend(shaders); return   # Star Fox's shader binaries
+    if shaders := octane_shader(d, label): out.extend(shaders); return   # Avalanche Octane's shader binaries
     if shaders := nvn_loose(d, label): out.extend(shaders); return
     if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC:
         if shaders := phyre_shaders(d, label): out.extend(shaders); return
@@ -7416,7 +7447,7 @@ def scan_file_in(args):
     if len(args) > 2 and head[:4] == PDAT:   # a byte range of a phx archive (pdat_jobs)
         pdat_shaders(path, rel, args[2][1], args[2][2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
-    if len(args) > 2 and head[:4] in (ZIP, VZIP) and args[2][0] == ZIP:   # members of a zip archive (zip_jobs)
+    if len(args) > 2 and head[:4] in (ZIP, VZIP, OCTANE_ZIP) and args[2][0] == ZIP:   # members of a zip archive (zip_jobs)
         zip_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == VC_ZIP:
@@ -8041,7 +8072,7 @@ def plan_jobs(files, heads, romfs_v, main_v):
     d3_jobs, d3s = d3cpk_jobs(files)   # Diablo III's packages (zlib streams, d3cpk.py)
     ca_jobs, cascs = casc_jobs(files)   # Diablo II: Resurrected's CASC archives (casc.py)
     cr_jobs, cras = cra_jobs(starting(CRA))   # Mario Tennis Fever's CRA archive, its index in the NRO the game decodes at run time
-    zp_jobs, zips = zip_jobs(starting(ZIP, VZIP))   # Portal's game.zip (Deflate members)
+    zp_jobs, zips = zip_jobs(starting(ZIP, VZIP, OCTANE_ZIP))   # Portal's game.zip, Star Fox's VZIP, Avalanche Octane's indexed zips
     ah_jobs, arhs = arh_jobs(files)   # Monolith's ARH1/ARH2 indexes and embedded XBC1/HCPS programs
     fb_jobs, fbs = frostbite_jobs(files)   # EA SPORTS FC 27's Frostbite bundles, Oodle Leviathan decoded by the game's own decoder in the Mac host
     fg_jobs, forges = forge_jobs(files)   # Ubisoft Anvil / Scimitar forges (Immortals Fenyx Rising v28, The Ezio Collection v25/v31), Oodle decoded by the game's own decoder in the Mac host

@@ -130,10 +130,11 @@ typedef struct { uint32_t op, size; } op_hdr;
 // reports and games size their command memory by (docs/reference/memory.md, "Model heaps sized by the host's command record sizes"). CallCommands copies the called list's
 // pieces into the caller's list, as the driver copies a command set's GPU FIFO entries: the called recording's control memory may be given out again once the call is recorded,
 // its command memory not before the caller has run (Donkey Kong Bananza resets the arena of its control memory twice per arena of command memory).
-//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_LINK the list goes on at addr (its control memory ran out). Kinds 0 and 2 are never written.
+//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_SYNC FenceSync (CTL_SYNC_FENCE) or WaitSync (CTL_SYNC_WAIT) on NVNsync* at addr; CTL_LINK the list goes on at addr (its control memory ran out). Kind 0 is never written.
 //   bit 61 CTL_LAST: the list ends after this entry (not on a LINK). bits 60-44 len / 8 (CTL_CHUNK: at most CTL_CHUNK_MAX bytes; CTL_ONE = one record, as long as its header says).
 //   bits 43-0 addr / 8 (every address is 8-aligned, below 2^47)
-enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+enum { CTL_CHUNK = 1, CTL_SYNC = 2, CTL_LINK = 3 };
+enum { CTL_SYNC_FENCE = 0, CTL_SYNC_WAIT = 8 };
 #define CTL_LAST (UINT64_C(1) << 61)
 #define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
 #define CTL_CHUNK_MAX (CTL_ONE - 8)

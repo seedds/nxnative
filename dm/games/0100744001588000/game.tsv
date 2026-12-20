@@ -1,0 +1,37 @@
+# Cars 3: Driven to Win 1.0.2, Avalanche Software's Octane engine, Wwise, Bink, SDK 1.6.0, NVN.
+
+# ---- Identity ----
+title_id	0100744001588000
+program_id	0100744001588000
+
+# ---- App ----
+name	Cars 3: Driven to Win
+ipa	Cars3DrivenToWin.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=6e191829548c2a419edb2d280e76ebe6	subsdk0=b43e2fdcf4b3fad2eb10e3680981223f	subsdk1=1686ae4b62a9c6a3b6ee7a9187ee4932	subsdk2=51b3e7996b61c8c5b3a253e89c5ba195	sdk=972cc2555ec0d6a03473f8c0b03e2413
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 subsdk2 sdk
+romfs_marker	assets/sound/ded/zdialog_all.pck
+zip_store	.bik:.bnk:.pck:.tszip:.wem:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The older non-VAM layout holds the application's 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+# The game sets NVN present interval 2 (30 fps stock), but simulation and cutscenes are delta-timed and run at normal 1x speed at 60 fps.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/assets/=assets /bundles/=bundles /update/=update
+shader_note	Cars 3: Driven to Win shaders

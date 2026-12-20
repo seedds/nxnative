@@ -1021,7 +1021,7 @@ def finish(key, w, j, c1):
     try: src = dmsh_rewrite.uniform_tests(src)   # a uniform word tested against constants read by a volatile load per test, so the front end folds no switch (see uniform_tests)
     except ValueError as e: return 'uniform tests rewrite failed', str(e)[:160], None
     bounded_sbufs = [b for b in res['sbufs'] if b['flags'] & 2]
-    if bounded_sbufs and all(b['cb_slot'] == 0 for b in bounded_sbufs):   # only shaders whose bounded storage buffers are all c[0] SBUFP / UBOP (SBUFU / SBUFQ always stay checked)
+    if bounded_sbufs:   # all bounded storage buffers (c[0] SBUFP/UBOP and unsized SBUFU/SBUFQ); host keeps tests via sb_note/sb_note_addr on sparse/chunked/non-fitting bindings
         try: src = dmsh_rewrite.sb_fits(src)   # length-table tests behind dm_sb_fits, which the host sets while every bounded binding fits (see sb_fits)
         except ValueError as e: return 'storage bounds specialization failed', str(e)[:160], None
     blend0 = 0

@@ -35,6 +35,12 @@ Measured on an Apple M6 (16 GB, macOS 27.2.1) in playable Sector 0 standing stil
 | Stock (`DM_FPS_TARGET=0`, frames 2100–3300) | 30.0 fps | 33.35–33.44 / 34.71–35.18 / 35.93–50.97 ms | 3.59–4.57 ms | 13.30–15.86 / 15.69–19.92 ms | 47–54% / 0.76–1.35 W | 6,798 MB / 4,163 MB |
 | `fps_target 60` (`DM_FPS_TARGET=60`, frames 3300–5100) | 60.0 fps | 16.64–16.76 / 17.43–17.87 / 17.91–20.06 ms | 2.84–3.15 ms | 13.33–14.10 / 14.49–16.87 ms | 66–78% / 2.62–2.79 W | 6,768–6,771 MB / 4,139–4,150 MB |
 
+Uncapped Sector 0 standing still on Apple M6 (16 GB, macOS 27.3, `DM_FPS_TARGET=0 DM_FPS_HOLD=off DM_NVN_PRESENT_INTERVAL=0`, dynamic resolution at 100% 1920x1080):
+
+- **In-run A/B** (`DM_AB=150 DM_NVN_ALIAS_SCOPE=ab DM_NVN_LAZY_CLEAR=ab DM_NVN_SB_FITS=ab`, 2,051 settled frames): frame p50 `12.23 → 11.83 ms` (`81.8 → 84.5 fps`, `−0.40 ms` / `−3.3%`), p95 `13.92 → 13.36 ms` (`−0.56 ms`), GPU p50 `12.12 → 11.77 ms` / p95 `13.64 → 13.22 ms`, GPU queue time `9.09 → 8.45 ms` (`−0.64 ms` / `−7.0%`), attachment load+store `1,157.7 → 1,031.2 MB/frame` (`−126.6 MB/frame`), render passes `82 → 81`, mid-pass alias barriers `54.5 → 0/frame`.
+- **Cool cross-run** (rebased `be4196e54` vs steady-state fixes before thermal soak): frame p50 `12.22 → 11.49 ms` (`81.8 → 87.0 fps`, p95 `14.31 → 12.53 ms`), NVN submit+present p50 `4.23 → 4.05 ms`.
+- **Level streaming** (Sector 0 load-in, frames 5100–5700): deferring `gmem_map` rebuilds to `cb_seal()` cut `gmem_map` rebuilds `6,823 → 1,022` (`−85%`), transient allocations `8,217 → 1,252 MB` (`−7.0 GB`), residency commits `10,244 / 505.5 ms → 5,647 / 402.6 ms`, lifting streaming windows `19.1 → 22.7 fps` (F5400) and `10.6 → 11.3 fps` (F5700).
+
 ## Memory
 
 - Title and load-in sit around 3.1–3.9 GB resident (~2.3–2.6 GB GPU allocated), peaking briefly around ~7.2–7.9 GB resident during Sector 0 streaming before settling at ~6.77 GB resident and ~4.14–4.16 GB GPU allocated (~3.68 GB residency set).
@@ -46,6 +52,10 @@ Measured on an Apple M6 (16 GB, macOS 27.2.1) in playable Sector 0 standing stil
 - [3D mesh-task draws and NVN2 mesh grid dimensions (`c0 + 0x8e0`)](../../../docs/reference/rendering.md#mesh-draws-with-no-task-shader-above-1024-workgroups): `DM_PRIM_MESH_TASKS_3D` direct/indirect draws and `DMSH_C0_MESH_DIM` (`0x8e0`) supply `{x, y, z}` grid counts via `mdx_mask` and `c0` slices.
 - [Unreal Engine 4.26 Switch 2 `EShaderFrequency` numbering](../../../docs/reference/shaders.md#unreal-engine-54-shaders-for-the-switch-2): `shader_split.py` detects archives using UE4 with Mesh/Amplification before Hull/Domain (`0: vs, 1: ms, 2: ts, 3: hs, 4: ds, 5: ps, 6: gs, 7: cs`).
 - [Raw global memory table capacity (`16,384` entries) and `pool_held_impl` prefix bound](../../../docs/reference/memory.md#raw-global-memory-16384-entries-and-pool_held_impl-prefix-max-bound): handles 14,000+ sparse/pool segments without `gmem_map` overflow or `O(N)` miss scans.
+- [Single-tenant recycled placement heaps triggered mid-pass alias flushes](../../../docs/reference/frame-rate.md#single-tenant-recycled-placement-heaps-triggered-mid-pass-alias-flushes): eliminated 54.5 false mid-pass `ResourceAlias` barriers/frame across bloom and lighting/post render passes.
+- [Lazy clears folded into the next pass](../../../docs/reference/rendering.md#lazy-clears-folded-into-the-next-pass): resolving `IMGU`/`IMGQ`/buffer-`IMGP` and deferring `unknown_tex` until after writable-attachment clear adoption folded all 7 G-buffer clears into the base pass (`−126.6 MB/frame` DRAM attachment traffic).
+- [Mid-submission `gmem_map` rebuilds during level streaming](../../../docs/reference/frame-rate.md#mid-submission-gmem_map-rebuilds-during-level-streaming): cut streaming `gmem_map` rebuilds by 85% and transient table allocations by 7.0 GB over 600 frames.
+- [Storage bounds in shaders whose bindings fit](../../../docs/reference/shaders.md#storage-bounds-in-shaders-whose-bindings-fit): extended `dm_sb_fits` to ordinary whole-pool `SBUFU`/`SBUFQ` bindings (6,111 shaders), automatically latching checked pipelines on sparse virtual pools.
 
 ## Open
 

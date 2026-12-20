@@ -175,7 +175,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 FAIL("B binding %s has no resolved slot number", [b[@"msl_name"] UTF8String]);
             o->nb++;
         }
-        o->sblen_fits = (o->sblen && sbx_sized && !sbx_unsized) ? 1 : 0;
+        o->sblen_fits = (o->sblen && (sbx_sized || sbx_unsized)) ? 1 : 0;
         // Each sampler binding's paired texture: SPIRV-Cross splits a combined image sampler into <texture> and <texture>Smplr (and border_emu adds <texture>Smplr_w).
         // Every binding above took one entry of o->b, in order.
         for (int i = 0; i < o->nb && i < (int)bs.count; i++) {

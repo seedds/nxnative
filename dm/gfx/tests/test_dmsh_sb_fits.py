@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""dmsh_rewrite.sb_fits: shaders whose bounded storage buffers are all c[0] SBUFP / UBOP get the function constant dm_sb_fits
-(dmsh_abi.h DMSH_SB_FITS_FC). Set (nvn_mtl.m sb_checked_need: every bounded binding is an aligned SBUFP / UBOP of known size
-inside its direct Metal buffer), it folds each length-table test to true so the compiler drops the bounds checks; unset or false,
-the shader keeps every check. Sparse storage lookup is guarded separately by dm_sparse_off (DMSH_SPARSE_OFF_FC). Runs without the translator."""
+"""dmsh_rewrite.sb_fits: shaders with bounded storage buffers (c[0] SBUFP / UBOP and unsized SBUFU / SBUFQ) get the function
+constant dm_sb_fits (dmsh_abi.h DMSH_SB_FITS_FC). Set (nvn_mtl.m sb_checked_need: every bounded c[0] binding is an aligned
+SBUFP / UBOP of known size inside its direct Metal buffer, and every SBUFU / SBUFQ binding is an aligned whole-pool ordinary
+memory pool), it folds each length-table test to true so the compiler drops the bounds checks; unset or false, the shader keeps
+every check. Sparse storage lookup is guarded separately by dm_sparse_off (DMSH_SPARSE_OFF_FC). Runs without the translator."""
 import re, sys, unittest
 from pathlib import Path
 

@@ -300,6 +300,28 @@ int main(void) { @autoreleasepool {
     g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
     rp_end();
 
+    // Pass 14 (relaxed): single-tenant NvRecycledHeap does not dirty g_ad[]; pairing (aliased=1) or external reuse dirties it.
+    {
+        ad_clear();
+        id<MTLTexture> rht = rh_place(td);
+        CHECK("rh_place allocates single-tenant recycled texture", rht != nil);
+        if (rht) {
+            res_add(rht);
+            MTL4RenderPassDescriptor *drh = [MTL4RenderPassDescriptor new];
+            drh.colorAttachments[0].texture = rht; drh.colorAttachments[0].loadAction = MTLLoadActionClear; drh.colorAttachments[0].storeAction = MTLStoreActionStore;
+            ad_note(drh);
+            CHECK("Single-tenant NvRecycledHeap does not dirty g_ad", g_ad_n == 0 && !g_ad_all);
+            NvRecycledHeap *rh_owner = objc_getAssociatedObject(rht, &g_rh_owner_key);
+            CHECK("NvRecycledHeap starts unaliased", rh_owner != nil && !atomic_load_explicit(&rh_owner->aliased, memory_order_acquire));
+            atomic_store_explicit(&rh_owner->aliased, 1, memory_order_release);
+            atomic_store_explicit(&g_ad_ext_dirty, 1, memory_order_release);
+            CHECK("External dirty flag triggers entry flush via ad_pass", ad_pass(d_own) == 1 && g_ad_all == 1);
+            ad_clear();
+            ad_note(drh);
+            CHECK("Aliased NvRecycledHeap dirties g_ad", g_ad_n == 1 && !g_ad_all);
+        }
+    }
+
     mtl_sub_commit();
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);

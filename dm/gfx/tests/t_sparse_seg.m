@@ -151,11 +151,19 @@ int main(void) { @autoreleasepool {
         i1_mid = pool_peek(va + SEG);
         CHECK("seg1 remains unmaterialized after interior direct lookup", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
         pthread_mutex_unlock(&g_mu);
-        uint64_t c0 = va >> DMSH_GMEM_HINT_SHIFT, c2 = (va + SEG) >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h0, h2;
-        memcpy(&h0, gmt + (c0 % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h0);
-        memcpy(&h2, gmt + (c2 % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h2);
-        CHECK("4 MiB aligned segments and interior REACH_SPAN get exact O(1) 2 MiB gmem_map hints", (h0 / DMSH_GMEM_MAP_ENTRIES) == c0 && (h2 / DMSH_GMEM_MAP_ENTRIES) == c2);
+        const uint32_t *gmw = (const uint32_t *)gmt;
+        uint32_t v0 = gmw[DMSH_GMEM_RADIX_WORD + ((va >> 39) & 511u)];
+        v0 = v0 ? gmw[v0 + ((va >> 30) & 511u)] : 0;
+        v0 = v0 ? gmw[v0 + ((va >> 21) & 511u)] : 0;
+        uint64_t a2 = va + SEG;
+        uint32_t v2 = gmw[DMSH_GMEM_RADIX_WORD + ((a2 >> 39) & 511u)];
+        v2 = v2 ? gmw[v2 + ((a2 >> 30) & 511u)] : 0;
+        v2 = v2 ? gmw[v2 + ((a2 >> 21) & 511u)] : 0;
+        uint64_t r0[2] = {0, 0}, r2[2] = {0, 0};
+        if (v0 & 0x80000000u) memcpy(r0, gmt + (size_t)(v0 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r0);
+        if (v2 & 0x80000000u) memcpy(r2, gmt + (size_t)(v2 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r2);
+        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve directly at L2 radix leaves",
+              (v0 & 0x80000000u) && (v2 & 0x80000000u) && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
 
         // Unmapping seg1 invalidates overlapping REACH_SPAN while preserving seg0 and seg2
         CHECK("unmap seg1", map_req1(&virt, NULL, SEG, 0, SEG));

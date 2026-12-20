@@ -92,26 +92,30 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
     CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
     CHECK("lookups take it", look(base + 900 * MB, 4096).length == GB);
-    // The lookup hint of a 2 MiB chunk: tagged with the chunk, names the entry holding all of it, and a chunk only partly inside has none of its own
+    // The 4-level (9+9+9+9) radix directory: a 2 MiB chunk inside the big pool resolves directly at an L2 leaf
     {
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
-        uint64_t chunk = (base + 900 * MB) >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t hint; memcpy(&hint, map + (chunk % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof hint);
-        unsigned entry = hint % DMSH_GMEM_MAP_ENTRIES;
-        CHECK("the hint names its chunk and an entry", entry && hint / DMSH_GMEM_MAP_ENTRIES == chunk);
+        const uint32_t *w = (const uint32_t *)map;
+        uint64_t a = base + 900 * MB;
+        uint32_t l1 = w[DMSH_GMEM_RADIX_WORD + ((a >> 39) & 511u)];
+        uint32_t l2 = l1 ? w[l1 + ((a >> 30) & 511u)] : 0;
+        uint32_t e2 = l2 ? w[l2 + ((a >> 21) & 511u)] : 0;
+        unsigned entry = (e2 & 0x80000000u) ? (e2 & (DMSH_GMEM_MAP_ENTRIES - 1)) : 0;
+        CHECK("big pool chunk resolves at L2 leaf", entry != 0);
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
-        CHECK("the entry holds the whole chunk", r[0] <= chunk << DMSH_GMEM_HINT_SHIFT && r[1] >= (chunk + 1) << DMSH_GMEM_HINT_SHIFT);
+        uint64_t c2 = a & ~((1ull << 21) - 1);
+        CHECK("the L2 leaf entry holds the whole 2 MiB chunk", r[0] <= c2 && r[1] >= c2 + (1ull << 21));
     }
-    // Single-entry < chunk sparse pools get a chunk hint, multi-entry chunks stay unhinted, and a 4 GiB-straddling pool splits so every entry has span > 0
+    // Single-entry < 2 MiB sparse pool gets an L2 leaf, two pools sharing a 2 MiB chunk split cleanly into L3 4 KiB pages, and a 4 GiB-straddling pool splits so every entry has span > 0
     {
         size_t pg = (size_t)getpagesize();
-        const size_t chunk = (size_t)1 << DMSH_GMEM_HINT_SHIFT;
-        // Allocate a 3-chunk region aligned to chunk so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
+        const size_t chunk = (size_t)1 << 21;
+        // Allocate a 3-chunk region aligned to 2 MiB so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
         uint8_t *reg = mmap(NULL, 3 * chunk, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (reg == MAP_FAILED) abort();
         uintptr_t a2 = ((uintptr_t)reg + (chunk - 1)) & ~(uintptr_t)(chunk - 1);
-        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in chunk a2 (not chunk-aligned!)
-        uint8_t *sh0 = (uint8_t *)(a2 + chunk);                  // two pools sharing chunk a2 + chunk
+        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in 2 MiB chunk a2 (not 2 MiB-aligned!)
+        uint8_t *sh0 = (uint8_t *)(a2 + chunk);                  // two pools sharing 2 MiB chunk a2 + chunk
         uint8_t *sh1 = (uint8_t *)(a2 + chunk + 256 * 1024);
         mtl_pool_add(lone, 64 * 1024); mtl_pool_add(sh0, 64 * 1024); mtl_pool_add(sh1, 64 * 1024);
         mtl_pool_addressed(lone, 64 * 1024); mtl_pool_addressed(sh0, 64 * 1024); mtl_pool_addressed(sh1, 64 * 1024);
@@ -128,14 +132,29 @@ int main(void) { @autoreleasepool {
         pthread_mutex_unlock(&g_mu);
         mtl_sub_begin();
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
-        uint64_t c_lone = (uint64_t)(uintptr_t)lone >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h_lone; memcpy(&h_lone, map + (c_lone % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_lone);
-        unsigned e_lone = h_lone % DMSH_GMEM_MAP_ENTRIES;
+        const uint32_t *w = (const uint32_t *)map;
+        unsigned (^walk_raw)(uint64_t, int *) = ^unsigned(uint64_t addr, int *lvl_out) {
+            uint32_t v = w[DMSH_GMEM_RADIX_WORD + ((addr >> 39) & 511u)];
+            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 30) & 511u)];
+            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 21) & 511u)];
+            int lvl = 2;
+            if (v > 0 && !(v & 0x80000000u)) { v = w[v + ((addr >> 12) & 511u)]; lvl = 3; }
+            if (lvl_out) *lvl_out = lvl;
+            return (v & 0x80000000u) ? (v & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1)) : 0u;
+        };
+        int lv_lone = 0; unsigned e_lone = walk_raw((uint64_t)(uintptr_t)lone, &lv_lone);
         uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
-        CHECK("lone <chunk pool gets a chunk hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
-        uint64_t c_sh = (uint64_t)(uintptr_t)sh0 >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h_sh; memcpy(&h_sh, map + (c_sh % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_sh);
-        CHECK("multi-pool chunk stays unhinted", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
+        CHECK("lone <2 MiB pool gets an L2 leaf", e_lone && lv_lone == 2 && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        int lv_sh0 = 0, lv_sh1 = 0, lv_gap = 0;
+        unsigned e_sh0 = walk_raw((uint64_t)(uintptr_t)sh0, &lv_sh0);
+        unsigned e_sh1 = walk_raw((uint64_t)(uintptr_t)sh1, &lv_sh1);
+        unsigned e_gap = walk_raw((uint64_t)(uintptr_t)sh0 + 128 * 1024, &lv_gap);
+        uint64_t r_sh0[2], r_sh1[2];
+        memcpy(r_sh0, map + (size_t)e_sh0 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh0);
+        memcpy(r_sh1, map + (size_t)e_sh1 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh1);
+        CHECK("multi-pool 2 MiB chunk splits to L3 4 KiB pages",
+              lv_sh0 == 3 && lv_sh1 == 3 && lv_gap == 3 && e_sh0 && e_sh1 && e_sh0 != e_sh1 && !e_gap &&
+              r_sh0[0] == (uintptr_t)sh0 && r_sh1[0] == (uintptr_t)sh1);
         int split_lo_ok = 0, split_hi_ok = 0;
         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
             uint64_t r[2]; uint32_t sp;
@@ -144,7 +163,9 @@ int main(void) { @autoreleasepool {
             if (r[0] == s_lo && r[1] == 0x4000000000ull && sp == 0x10000u) split_lo_ok = 1;
             if (r[0] == 0x4000000000ull && r[1] == s_hi && sp == 0x10000u) split_hi_ok = 1;
         }
-        CHECK("4 GiB-straddling pool splits into two non-zero-span entries", split_lo_ok && split_hi_ok);
+        unsigned e_slo = walk_raw(s_lo, NULL), e_shi = walk_raw(0x4000000000ull, NULL);
+        CHECK("4 GiB-straddling pool splits into two non-zero-span entries reachable via radix",
+              split_lo_ok && split_hi_ok && e_slo && e_shi && e_slo != e_shi);
         finish();
         pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
         mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();

@@ -588,6 +588,8 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "LANOIRE_RENDER_SKIP")) m->lanoire_render_skip = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
+        else if (!strcmp(key, "FPS_TARGET_COPIES")) m->fps_target_copies = (v >= 1 && v <= 4) ? (uint8_t)v : 0;
+        else if (!strcmp(key, "FPS_LOW_RATE_FLAG")) m->fps_low_rate_flag = v;
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;

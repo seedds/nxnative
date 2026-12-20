@@ -571,5 +571,80 @@ class CriterionTimingTest(unittest.TestCase):
         self.assertTrue(why.startswith('[RED] '), why)
 
 
+class AnvilLimiterTest(unittest.TestCase):
+    def make_image(self, *, ptr=0xa200, field=0x98, low_flag=0xa119, with_strings=True, with_getter=True,
+                   with_backup=True, duplicate=False, setter_reg=8, flag_reg=9, ptr_reg=10):
+        img = image()
+        if with_strings:
+            s = b'FrameRateTarget\0UseFrameRateLimiterInCutscene\0'
+            img[RO:RO + len(s)] = s
+
+        def emit_setter(at, p, f, lf, kreg, preg, qreg):
+            words = [
+                0x52a84400 | kreg,                                               # movz wK, #0x4220, lsl #16 (40.0f)
+                ADRP(preg, at + 4, lf),                                          # adrp xP, lf_page
+                0x1e270001 | (kreg << 5),                                        # fmov s1, wK
+                0x1e212000,                                                      # fcmp s0, s1
+                0x2f00e401,                                                      # movi d1, #0
+                0x1e214404,                                                      # fccmp s0, s1, #4, mi
+                0x1a9fd7e0 | kreg,                                               # cset wK, gt
+                0x39000000 | ((lf & 0xfff) << 10) | (preg << 5) | kreg,          # strb wK, [xP, #lf_lo]
+                ADRP(qreg, at + 32, p),                                          # adrp xQ, p_page
+                LDRX(qreg, qreg, (p & 0xfff) // 8),                              # ldr xQ, [xQ, #p_lo]
+                0xbd000000 | ((f // 4) << 10) | (qreg << 5),                     # str s0, [xQ, #field]
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        def emit_getter(at, p, f, qreg):
+            words = [
+                ADRP(qreg, at, p),
+                LDRX(qreg, qreg, (p & 0xfff) // 8),
+                0xbd400000 | ((f // 4) << 10) | (qreg << 5),
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        def emit_backup(at, f, lf, kreg, preg, qreg):
+            words = [
+                0x52a84400 | kreg,
+                ADRP(preg, at + 4, lf),
+                0xbd400000 | (((f + 4) // 4) << 10) | (qreg << 5),               # ldr s0, [xQ, #field+4]
+                0xbd000000 | ((f // 4) << 10) | (qreg << 5),                     # str s0, [xQ, #field]
+                0x39000000 | ((lf & 0xfff) << 10) | (preg << 5) | kreg,          # strb wK, [xP, #lf_lo]
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        emit_setter(0x1000, ptr, field, low_flag, setter_reg, flag_reg, ptr_reg)
+        if with_getter:
+            emit_getter(0x1400, ptr, field, ptr_reg)
+        if with_backup:
+            emit_backup(0x1800, field, low_flag, setter_reg, flag_reg, ptr_reg)
+        if duplicate:
+            emit_setter(0x2000, ptr + 8, field + 8, low_flag + 1, setter_reg, flag_reg, ptr_reg)
+            emit_getter(0x2400, ptr + 8, field + 8, ptr_reg)
+        return bytes(img)
+
+    def test_finds_anvil_limiter_and_backup_copy(self):
+        img = self.make_image(ptr=0xa200, field=0x98, low_flag=0xa119, setter_reg=11, flag_reg=12, ptr_reg=13)
+        got, why = fps_target.find_anvil_limiter(img, TEXT, RO, DATA, END)
+        self.assertEqual(got, (0xa200, 0x98, 0xa119, 2), why)
+
+    def test_single_copy_without_backup_restore(self):
+        img = self.make_image(with_backup=False)
+        got, why = fps_target.find_anvil_limiter(img, TEXT, RO, DATA, END)
+        self.assertEqual(got, (0xa200, 0x98, 0xa119, 1), why)
+
+    def test_requires_strings_and_getter(self):
+        self.assertEqual(fps_target.find_anvil_limiter(self.make_image(with_strings=False), TEXT, RO, DATA, END), (None, ''))
+        self.assertEqual(fps_target.find_anvil_limiter(self.make_image(with_getter=False), TEXT, RO, DATA, END), (None, ''))
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = fps_target.find_anvil_limiter(self.make_image(duplicate=True), TEXT, RO, DATA, END)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
 if __name__ == '__main__':
     unittest.main()

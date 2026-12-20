@@ -159,6 +159,41 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 81) {
+        // 81..84: Anvil-style float target with 2 copies (active + backup) and <40 fps low-rate flag:
+        // 81 = 60 fps (writes both floats + clears low-rate flag to 0); 82 = 30 fps (writes both floats + sets flag to 1);
+        // 83 = 0 (leaves game's 30 fps & flag intact); 84 = out-of-range flag ignored safely.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0x98;
+        g_mod[0].fps_target_f32 = 1; g_mod[0].fps_target_copies = 2;
+        g_mod[0].fps_low_rate_flag = which == 84 ? len : 0x6019;
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        float *rate = (float *)(object + 0x98);
+        uint8_t *lrf = base + 0x6019;
+        lrf[-1] = 0x55; lrf[1] = 0xaa;
+        rate[0] = which == 82 ? 60.0f : 30.0f;
+        rate[1] = which == 82 ? 60.0f : 30.0f;
+        *lrf = which == 82 ? 0 : 1;
+        if (which == 82) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 83) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == 1);
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 81) {
+            assert(rate[0] == 60.0f && rate[1] == 60.0f && *lrf == 0 && writes == 3);
+            rate[0] = 30.0f; *lrf = 1;
+            dm_fps_lock_tick();
+            assert(rate[0] == 60.0f && rate[1] == 60.0f && *lrf == 0 && writes == 5);
+        } else if (which == 82) {
+            assert(rate[0] == 30.0f && rate[1] == 30.0f && *lrf == 1 && writes == 3);
+        } else if (which == 83) {
+            assert(rate[0] == 30.0f && rate[1] == 30.0f && *lrf == 1 && writes == 0);
+        } else {
+            assert(rate[0] == 60.0f && rate[1] == 60.0f && *lrf == 1 && writes == 2);
+        }
+        assert(lrf[-1] == 0x55 && lrf[1] == 0xaa);
+        munmap(base, len); return;
+    }
     if (which >= 76) {
         check_frostbite_indirect(base, which);
         munmap(base, len); return;
@@ -515,7 +550,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 81; i++) {
+    for (int i = 0; i < 85; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

@@ -1602,6 +1602,10 @@ static void pc_put(int i, uint64_t addr) {
     pc_put_ex(i, addr, g_pools[i].lo, g_pools[i].hi, g_pools[i].end, g_pools[i].reach);
 }
 static _Atomic uint64_t g_reg_gen = 1;   // Change generation of memory pool / texture / sampler registration: one of the invalidation conditions for argument buffer reuse
+// Submission-scoped registration floor set by nq_worker across one NQ_COMMANDS replay (0 outside nq_worker): registrations that happen after submission for future frames cannot be referenced by draws already submitted, so pool tables and argument blocks stay valid within the submission instead of re-forking on every concurrent streaming registration.
+static uint64_t g_sub_reg_gen;
+uint64_t mtl_reg_gen_now(void) { return atomic_load_explicit(&g_reg_gen, memory_order_acquire); }
+void mtl_sub_set_reg_gen(uint64_t rg) { g_sub_reg_gen = rg; }
 // The changes behind g_reg_gen, by generation: a texture or sampler registration (under g_rmu) records the generation it made and its ID, so a pool table (pool_gpu) built at an earlier
 // generation can take just those IDs again. One the ring has overwritten makes the table be built whole. A memory pool added or removed (mtl_pool_add / mtl_pool_del) records REG_POOL
 // and no ID: it changes no registration, only which storage exists, so a table takes again only the IDs it found without storage. The IDs of a pool that Finalize removes are marked
@@ -14469,10 +14473,23 @@ static void pool_seen_retype(int id_) {
     }
 }
 static _Atomic uint64_t g_pm_on_until = 2;   // keep dm_pool_mark active through this frame (startup, active streaming bursts)
+static uint64_t g_pm_warm_streak, g_pm_warm_last, g_pm_warm_cool_until;
 static uint64_t g_pm_tu_probe_frame, g_pm_tu_probe_fence;   // 1-frame mark-ON probe before tu_pass() runs
 static int g_pm_skipped_since_tu;
 static void pool_mark_warm(uint64_t frames) {
-    uint64_t want = atomic_load(&g_cur_frame) + frames;
+    uint64_t f = atomic_load(&g_cur_frame);
+    if (f > 60) {
+        // After startup, cap consecutive warm extensions to 2 frames with a 6-frame cooldown so steady
+        // open-world streaming cannot pin dm_pool_mark / pm_mark_draw permanently ON every frame.
+        if (f < g_pm_warm_cool_until) return;
+        if (f == g_pm_warm_last + 1) {
+            if (++g_pm_warm_streak >= 2) { g_pm_warm_cool_until = f + 6; g_pm_warm_streak = 0; return; }
+        } else if (f > g_pm_warm_last + 1) {
+            g_pm_warm_streak = 0;
+        }
+        g_pm_warm_last = f;
+    }
+    uint64_t want = f + frames;
     uint64_t cur = atomic_load_explicit(&g_pm_on_until, memory_order_relaxed);
     while (want > cur && !atomic_compare_exchange_weak_explicit(&g_pm_on_until, &cur, want, memory_order_relaxed, memory_order_relaxed)) {}
 }
@@ -23278,6 +23295,7 @@ static uint64_t dummy_samp_rid(void) { static uint64_t rid; if (!rid) rid = dumm
 // as ubo_tex_id adds), the dummy where an ID holds nothing or a texture of another type, and the dummy at n for IDs past the table. Patched or rebuilt when a registration or a texture's
 // storage changes (g_reg_gen, g_ser_gen); the old buffer goes when the submissions that used it have completed. Every texture is in the residency set already (res_add at creation). Caller holds g_rmu
 #define POOL_SNAPS 24
+#define POOL_LOG_SLOTS (POOL_SNAPS + 16)   // POOL_SNAPS sampled pools + IMG_POOLS image pools
 // Each table keeps two lists of IDs, so that a change takes again only the IDs it can reach (n -1: more than POOL_IDS_MAX of them, and that change builds the table whole):
 // dead: the IDs a texture table holds the dummy for because their storage did not exist (pool_entry), which a memory pool added later can bring (REG_POOL);
 // trans: the IDs whose entry is a view of a retired registration made in submission sub, which goes at that submission's end (treg_finish_submission), so the next submission
@@ -23291,22 +23309,27 @@ static pool_snap g_psnap[POOL_SNAPS]; static unsigned g_psnap_next;
 // Each table's log of the entries written into it since its build: the patches' (pool_walk) and the scan updates' (pool_seen_scan, pool_stand_scan), so a spare the table left at log
 // position lpos is brought up to date by the entries after it (pool_patch_take). A ring of a quarter of the table's entries: past that a whole copy is cheaper than the writes. build: the
 // table's build (g_pool_build), which a spare names, so a spare of an earlier build, or of another table in that slot, is never brought up to date from this log
-static struct { uint32_t *at; uint64_t *v; uint32_t *lead; uint64_t n, build; uint32_t cap; } g_plog[POOL_SNAPS]; static uint64_t g_pool_build;
-static inline void plog_add_lead(const pool_snap *q, uint32_t at, uint64_t v, uint32_t lead) {
-    int k = (int)(q - g_psnap); if (!g_plog[k].cap) return;
+static struct { uint32_t *at; uint64_t *v; uint32_t *lead; uint64_t n, build; uint32_t cap; } g_plog[POOL_LOG_SLOTS]; static uint64_t g_pool_build;
+static inline void plog_add_lead_k(int k, uint32_t at, uint64_t v, uint32_t lead) {
+    if ((unsigned)k >= POOL_LOG_SLOTS || !g_plog[k].cap) return;
     uint32_t j = (uint32_t)(g_plog[k].n++ % g_plog[k].cap); g_plog[k].at[j] = at; g_plog[k].v[j] = v;
     if (g_plog[k].lead) g_plog[k].lead[j] = lead;
 }
+static inline void plog_add_lead(const pool_snap *q, uint32_t at, uint64_t v, uint32_t lead) {
+    plog_add_lead_k((int)(q - g_psnap), at, v, lead);
+}
 static inline void plog_add(const pool_snap *q, uint32_t at, uint64_t v) { plog_add_lead(q, at, v, 0xffffffffu); }
-static void plog_build(const pool_snap *q, int n, int is_tbuf) {   // q's table built anew with n IDs: its log starts over
-    int k = (int)(q - g_psnap); uint32_t cap = MAX(64u, (uint32_t)(n + 1) / 4);
+static void plog_build_k(int k, int n, int is_tbuf) {   // table slot k built anew with n IDs: its log starts over
+    uint32_t cap = MAX(64u, (uint32_t)(n + 1) / 4);
     int resized = cap != g_plog[k].cap;
     if (resized) { g_plog[k].at = realloc_or_die(g_plog[k].at, cap * sizeof *g_plog[k].at, "a pool table's log"); g_plog[k].v = realloc_or_die(g_plog[k].v, cap * sizeof *g_plog[k].v, "a pool table's log"); g_plog[k].cap = cap; }
     if (is_tbuf && (resized || !g_plog[k].lead)) g_plog[k].lead = realloc_or_die(g_plog[k].lead, cap * sizeof *g_plog[k].lead, "a texture-buffer pool table's log");
     else if (!is_tbuf && g_plog[k].lead) { free(g_plog[k].lead); g_plog[k].lead = NULL; }
     g_plog[k].n = 0; g_plog[k].build = ++g_pool_build;
 }
-static uint64_t g_psnap_gen = 1;   // bumped by each rebuild or patch: an argument block holding a pool address is not reused past it (encode_args_)
+static void plog_build(const pool_snap *q, int n, int is_tbuf) { plog_build_k((int)(q - g_psnap), n, is_tbuf); }
+static uint64_t g_psnap_gen = 1;   // bumped by each sampled or image pool rebuild/patch: an argument block holding a pool address is not reused past it (encode_args_)
+static uint64_t g_tex_snap_gen = 1;   // bumped only by sampled pool (g_psnap) rebuild/patch: fb_pool_depth checks this so image pool patches do not force redundant table copies
 static uint64_t g_stat_pool_builds; static double g_stat_pool_ms;
 static uint64_t g_stat_pool_why[5];   // why a table was built whole: no table of its kind, a registration changed (g_reg_gen), a texture's storage changed (g_ser_gen), retired IDs of an earlier submission, textures left out (the walk goes on)
 // Tables patched or kept on noted changes alone; why not: [0] too many changes or a sparse texture, [1] a memory pool change over more than POOL_IDS_MAX IDs without storage,
@@ -23590,7 +23613,7 @@ static void pool_snap_set_ex(pool_snap *q, uint32_t at, uint64_t val, uint32_t l
         uint64_t lpos = g_plog[k].n;
         pool_table_give(q->buf, k, lpos);
         q->buf = b; q->gpu = b.gpuAddress; q->handed_out = 0;
-        g_psnap_gen++;
+        g_psnap_gen++; g_tex_snap_gen++;
         *forked |= 1u << k;
         e = (uint64_t *)((uint8_t *)b.contents + DMSH_POOL_HEAD);
         leads = is_tbuf ? (uint32_t *)(void *)((uint8_t *)b.contents + lead_off) : NULL;
@@ -23636,6 +23659,7 @@ static void pool_first_read(int id_, uint64_t f) {
              (unsigned long long)f, id_, r->stand ? (stale ? "its stand-in, written since" : "its stand-in") : r->stand_no == STAND_WAIT ? "the dummy (its stand-in waits for a mapping)" : r->stand_no ? "the dummy (no stand-in for it)" : "the dummy", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, t->d.flags,
              (unsigned long long)(pool_tex_size(t) >> 10), (unsigned long long)(f - r->reg_frame), r->has_v, r->v.set_format, r->v.format, r->v.set_levels, r->v.base_level, r->v.nlevels, r->v.set_layers, r->v.min_layer, r->v.nlayers, r->v.set_target, r->v.target, r->v.set_swizzle);
 }
+static int g_seen_todo_any;
 static void pool_seen_scan(void) {
     if (!g_seen_buf || g_seen_sub == g_sub_serial) return;
     g_seen_sub = g_sub_serial;
@@ -23648,64 +23672,105 @@ static void pool_seen_scan(void) {
                (unsigned long long)f, (unsigned long long)g_stand_made, g_stand_ns / 1e6, (unsigned long long)g_stand_picked, (unsigned long long)g_stand_sparse, (unsigned long long)g_stand_sparse_unmapped, (unsigned long long)g_stand_done, (unsigned long long)g_stand_live, g_nstand_heap, (unsigned)(STAND_HEAP >> 20), (unsigned long long)g_stand_full, g_stand_todo_n, (unsigned long long)g_first_stand,
                g_first_stale ? [NSString stringWithFormat:@" (%llu written since the stand-in was made)", (unsigned long long)g_first_stale].UTF8String : "", (unsigned long long)g_first_dummy, (unsigned long long)g_first_dummy_big); } }
     const uint32_t *w = (const uint32_t *)g_seen_buf.contents; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
+    unsigned words64 = (words + 1u) >> 1;
     int touch_ghost = own_ghost_any();
     uint64_t gtouch_stack[64], *gtouch = gtouch_stack;
     size_t ngtouch = 0, gtouch_cap = sizeof gtouch_stack / sizeof gtouch_stack[0];
-    for (unsigned i = 0; i < words; i++) {
-        uint32_t got = 0, typed_new = 0;   // every section's marks, and the marks new to their section
-        for (unsigned s_ = 0; s_ < POOL_SEEN_TYPES; s_++) {
-            uint32_t g = w[s_ * POOL_SEEN_WORDS + i];
-            if (!g) continue;
-            typed_new |= g & ~g_seen_typed[s_][i]; g_seen_typed[s_][i] |= g; got |= g;
-        }
-        for (uint32_t bits = got; bits; bits &= bits - 1) {
-            int id_ = (int)i * 32 + __builtin_ctz(bits);
-            if (id_ >= g_ntreg) continue;
-            g_treg[id_].used = g_tu_now;
-            if (touch_ghost && g_treg[id_].ok && g_treg[id_].retired && g_treg[id_].t.serial) {
-                if (ngtouch == gtouch_cap) {
-                    size_t nc = gtouch_cap * 2;
-                    uint64_t *nb = gtouch == gtouch_stack ? malloc(nc * sizeof *nb) : realloc(gtouch, nc * sizeof *nb);
-                    if (nb) { if (gtouch == gtouch_stack) memcpy(nb, gtouch_stack, ngtouch * sizeof *nb); gtouch = nb; gtouch_cap = nc; }
+    // Scan each type section sequentially in 64-bit chunks so empty words skip 64 IDs at a time with no 64 KB cross-section L1 set aliasing.
+    uint32_t fresh_words_stack[64]; uint32_t *fresh_words = fresh_words_stack;
+    size_t nfresh_w = 0, fresh_w_cap = sizeof fresh_words_stack / sizeof fresh_words_stack[0];
+    for (unsigned s_ = 0; s_ < POOL_SEEN_TYPES; s_++) {
+        const uint64_t *w64 = (const uint64_t *)(const void *)(w + s_ * POOL_SEEN_WORDS);
+        for (unsigned j = 0; j < words64; j++) {
+            uint64_t v = w64[j];
+            if (!v) continue;
+            for (unsigned h = 0; h < 2; h++) {
+                unsigned i = j * 2u + h;
+                if (i >= words) break;
+                uint32_t g = (uint32_t)(h ? (v >> 32) : v);
+                if (!g) continue;
+                uint32_t typed_new = g & ~g_seen_typed[s_][i];
+                if (typed_new) {
+                    g_seen_typed[s_][i] |= typed_new;
+                    uint32_t retype = typed_new & g_seen_done[i];
+                    if (retype) { g_seen_todo[i] |= retype; g_seen_todo_any = 1; }
                 }
-                if (ngtouch < gtouch_cap) gtouch[ngtouch++] = g_treg[id_].t.serial;
+                uint32_t fresh = g & ~g_seen_done[i];
+                if (fresh) {
+                    g_seen_done[i] |= fresh; g_seen_todo[i] |= fresh; g_seen_todo_any = 1;
+                    for (uint32_t bits = fresh; bits; bits &= bits - 1) {
+                        int id_ = (int)i * 32 + __builtin_ctz(bits);
+                        pool_ds_note(id_); pool_first_read(id_, f);
+                    }
+                    if (nfresh_w == fresh_w_cap) {
+                        size_t nc = fresh_w_cap * 2;
+                        uint32_t *nb = fresh_words == fresh_words_stack ? malloc(nc * sizeof *nb) : realloc(fresh_words, nc * sizeof *nb);
+                        if (nb) { if (fresh_words == fresh_words_stack) memcpy(nb, fresh_words_stack, nfresh_w * sizeof *nb); fresh_words = nb; fresh_w_cap = nc; }
+                    }
+                    if (nfresh_w < fresh_w_cap) fresh_words[nfresh_w++] = i;
+                }
+                for (uint32_t bits = g; bits; bits &= bits - 1) {
+                    int id_ = (int)i * 32 + __builtin_ctz(bits);
+                    if (id_ >= g_ntreg) continue;
+                    g_treg[id_].used = g_tu_now;
+                    if (touch_ghost && g_treg[id_].ok && g_treg[id_].retired && g_treg[id_].t.serial) {
+                        if (ngtouch == gtouch_cap) {
+                            size_t nc = gtouch_cap * 2;
+                            uint64_t *nb = gtouch == gtouch_stack ? malloc(nc * sizeof *nb) : realloc(gtouch, nc * sizeof *nb);
+                            if (nb) { if (gtouch == gtouch_stack) memcpy(nb, gtouch_stack, ngtouch * sizeof *nb); gtouch = nb; gtouch_cap = nc; }
+                        }
+                        if (ngtouch < gtouch_cap) gtouch[ngtouch++] = g_treg[id_].t.serial;
+                    }
+                }
             }
         }
-        g_seen_todo[i] |= typed_new & g_seen_done[i];   // already read through another type: the tables of the new type take it in place
-        uint32_t fresh = got & ~g_seen_done[i];
-        if (fresh) { g_seen_done[i] |= fresh; g_seen_todo[i] |= fresh; for (uint32_t bits = fresh; bits; bits &= bits - 1) { pool_ds_note((int)i * 32 + __builtin_ctz(bits)); pool_first_read((int)i * 32 + __builtin_ctz(bits), f); } }
-        for (uint32_t bits = g_seen_todo[i]; bits; bits &= bits - 1) {
-            int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
-            if (id_ < 0 || id_ >= g_ntreg || !g_treg[id_].ok || g_treg[id_].gone || (!g_treg[id_].view && !tex_storage_live(&g_treg[id_].t))) { g_seen_todo[i] &= ~(1u << b); continue; } // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
-            int made = g_treg[id_].view != NULL || tex_already_made(&g_treg[id_].t);
-            if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial) { g_seen_todo[i] &= ~(1u << b); continue; }
-            if (!made) { pool_mark_warm(1); if (g_walk_req >= POOL_REQ_BYTES) { if (ngtouch) own_ghost_touch_batch(gtouch, ngtouch); if (gtouch != gtouch_stack) free(gtouch); return; } g_walk_req += pool_tex_size(&g_treg[id_].t); }
-            g_seen_todo[i] &= ~(1u << b);
-            void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
-            g_treg[id_].evicted = 0;
-            if (!treg_fam_pool_ok(id_, (__bridge id<MTLTexture>)tv, g_treg[id_].t.serial)) continue;
-            MTLTextureType tt = ((__bridge id<MTLTexture>)tv).textureType;
-            int sub_trans = g_treg[id_].retired && g_treg[id_].transient_sub == g_sub_serial;
-            int ret_trans = g_treg[id_].retired && g_treg[id_].view != NULL;
-            for (int k = 0; k < POOL_SNAPS; k++) { pool_snap *q = &g_psnap[k]; int at = id_ - q->base;
-                if (!q->buf || q->samp || at < 0 || (uint32_t)at >= *(uint32_t *)q->buf.contents) continue;
-                uint64_t er = tr;
-                if ((MTLTextureType)q->dtt != tt) {   // a table of another type: a view when a shader read the ID through its type (pool_fit)
-                    if (q->dtt == MTLTextureTypeTextureBuffer || !pool_seen_t(id_, q->dtt)) continue;
-                    er = pool_bridge_pair((int)tt, q->dtt) ? pool_fit(id_, (__bridge id<MTLTexture>)tv, q->dtt) : 0;
-                    if (!er) { pool_type_note(id_, (int)tt, q->dtt); continue; } }
-                if (q->dtt == MTLTextureTypeTextureBuffer) {
-                    uint64_t br = er;
-                    id<MTLTexture> bv = pool_buffer_view(id_, (__bridge id<MTLTexture>)tv, q->dpf, &br);
-                    if (!bv) continue;
-                    pool_snap_set_ex(q, (uint32_t)at, br, tbuf_lead(id_, bv), 1, &forked);
-                } else {
-                    pool_snap_set(q, (uint32_t)at, er, &forked);
-                }
-                treg_sampled_pkg_add(id_);
-                if (ret_trans) { ids_push(&q->trans, id_); if (!q->trans_gen) q->trans_gen = g_treg_trans_gen; if (sub_trans && !q->sub) q->sub = g_sub_serial; } }
-        }
     }
+    if (g_seen_todo_any) {
+        int budget_hit = 0;
+        const uint64_t *t64 = (const uint64_t *)(const void *)g_seen_todo;
+        for (unsigned j = 0; j < words64 && !budget_hit; j++) {
+            if (!t64[j]) continue;
+            for (unsigned h = 0; h < 2 && !budget_hit; h++) {
+                unsigned i = j * 2u + h;
+                if (i >= words || !g_seen_todo[i]) continue;
+                int word_fresh = 0;
+                for (size_t fi = 0; fi < nfresh_w; fi++) if (fresh_words[fi] == i) { word_fresh = 1; break; }
+                for (uint32_t bits = g_seen_todo[i]; bits; bits &= bits - 1) {
+                    int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
+                    if (id_ < 0 || id_ >= g_ntreg || !g_treg[id_].ok || g_treg[id_].gone || (!g_treg[id_].view && !tex_storage_live(&g_treg[id_].t))) { g_seen_todo[i] &= ~(1u << b); continue; } // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
+                    int made = g_treg[id_].view != NULL || tex_already_made(&g_treg[id_].t);
+                    if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial) { g_seen_todo[i] &= ~(1u << b); continue; }
+                    if (!made) { if (word_fresh) pool_mark_warm(1); if (g_walk_req >= POOL_REQ_BYTES) { budget_hit = 1; break; } g_walk_req += pool_tex_size(&g_treg[id_].t); }
+                    g_seen_todo[i] &= ~(1u << b);
+                    void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
+                    g_treg[id_].evicted = 0;
+                    if (!treg_fam_pool_ok(id_, (__bridge id<MTLTexture>)tv, g_treg[id_].t.serial)) continue;
+                    MTLTextureType tt = ((__bridge id<MTLTexture>)tv).textureType;
+                    int sub_trans = g_treg[id_].retired && g_treg[id_].transient_sub == g_sub_serial;
+                    int ret_trans = g_treg[id_].retired && g_treg[id_].view != NULL;
+                    for (int k = 0; k < POOL_SNAPS; k++) { pool_snap *q = &g_psnap[k]; int at = id_ - q->base;
+                        if (!q->buf || q->samp || at < 0 || (uint32_t)at >= *(uint32_t *)q->buf.contents) continue;
+                        uint64_t er = tr;
+                        if ((MTLTextureType)q->dtt != tt) {   // a table of another type: a view when a shader read the ID through its type (pool_fit)
+                            if (q->dtt == MTLTextureTypeTextureBuffer || !pool_seen_t(id_, q->dtt)) continue;
+                            er = pool_bridge_pair((int)tt, q->dtt) ? pool_fit(id_, (__bridge id<MTLTexture>)tv, q->dtt) : 0;
+                            if (!er) { pool_type_note(id_, (int)tt, q->dtt); continue; } }
+                        if (q->dtt == MTLTextureTypeTextureBuffer) {
+                            uint64_t br = er;
+                            id<MTLTexture> bv = pool_buffer_view(id_, (__bridge id<MTLTexture>)tv, q->dpf, &br);
+                            if (!bv) continue;
+                            pool_snap_set_ex(q, (uint32_t)at, br, tbuf_lead(id_, bv), 1, &forked);
+                        } else {
+                            pool_snap_set(q, (uint32_t)at, er, &forked);
+                        }
+                        treg_sampled_pkg_add(id_);
+                        if (ret_trans) { ids_push(&q->trans, id_); if (!q->trans_gen) q->trans_gen = g_treg_trans_gen; if (sub_trans && !q->sub) q->sub = g_sub_serial; } }
+                }
+            }
+        }
+        if (!budget_hit) g_seen_todo_any = 0;
+    }
+    if (fresh_words != fresh_words_stack) free(fresh_words);
     if (ngtouch) own_ghost_touch_batch(gtouch, ngtouch);
     if (gtouch != gtouch_stack) free(gtouch);
 }
@@ -23717,13 +23782,13 @@ static void pool_seen_scan(void) {
 // spare furthest along and writes the entries logged since, and copies the table whole only when it has none, or the log has moved past them. A table built whole takes a spare of no live
 // table first. The spares hold at most POOL_SPARE_BYTES together; past that the oldest go. 16 MB holds about 50 of that game's 320 KB tables, enough for its patches
 // over the frames in flight: 8 MB took a spare for 85-90% of them, 4 MB for about half, slower than copying, as its copies found no finished buffer and allocated one
-enum { POOL_SPARE_MAX = 64, POOL_SPARE_BYTES = 16 << 20 };
+enum { POOL_SPARE_MAX = 96, POOL_SPARE_BYTES = 16 << 20 };
 static size_t g_pool_spare_cap = POOL_SPARE_BYTES;   // a variable for t_pool_replay
-typedef struct { __strong id<MTLBuffer> buf; uint64_t fence, build, lpos; int k; } pool_spare;   // k: the table (g_psnap) of build whose state at log position lpos it holds; -1 none
+typedef struct { __strong id<MTLBuffer> buf; uint64_t fence, build, lpos; int k; } pool_spare;   // k: log slot (0..POOL_SNAPS-1 sampled, POOL_SNAPS.. image) of build whose state at log position lpos it holds; -1 none
 static pool_spare g_pool_spare[POOL_SPARE_MAX]; static int g_npool_spare; static uint64_t g_pool_spare_bytes, g_pool_made, g_pool_reused;
 // Patches: into a spare of their own table, the entries that took, copied whole because the table had no spare of its own, none finished or the log had moved past them; the time they took
 static uint64_t g_stat_pool_replayed, g_stat_pool_replay_n, g_stat_pool_copied[3], g_stat_pool_take_ns;
-static int spare_live(const pool_spare *s) { return s->k >= 0 && g_plog[s->k].build == s->build; }
+static int spare_live(const pool_spare *s) { return s->k >= 0 && s->k < POOL_LOG_SLOTS && g_plog[s->k].build == s->build; }
 static id<MTLBuffer> spare_out(int i) { if (i < 0 || i >= g_npool_spare || g_npool_spare > POOL_SPARE_MAX) return nil; id<MTLBuffer> b = g_pool_spare[i].buf; g_pool_spare_bytes -= b.length; g_pool_spare[i] = g_pool_spare[--g_npool_spare]; g_pool_spare[g_npool_spare].buf = nil; return b; }
 static int g_pool_table_fail;   // test hook: fail the next N new-buffer allocations in pool_table_take (< 0: fail all)
 static id<MTLBuffer> pool_table_take(size_t need) {
@@ -23792,11 +23857,11 @@ static size_t pool_spare_limit(void) {
 #if !TARGET_OS_IPHONE
     uint64_t used = img_pool_table_bytes();
     for (int k = 0; k < POOL_SNAPS; k++) if (g_psnap[k].buf) used += g_psnap[k].buf.length;
-    if (used * 2 > POOL_SPARE_BYTES) return (size_t)MIN(used * 2, (uint64_t)(96 << 20));
+    if (used * 3 > POOL_SPARE_BYTES) return (size_t)MIN(used * 3, (uint64_t)(256 << 20));
 #endif
     return g_pool_spare_cap;
 }
-static void pool_table_give(id<MTLBuffer> b, int k, uint64_t lpos) {   // k: the table (g_psnap) whose current build b holds at log position lpos; -1 none
+static void pool_table_give(id<MTLBuffer> b, int k, uint64_t lpos) {   // k: log slot (g_plog) whose current build b holds at log position lpos; -1 none
     if (!b) return;
     size_t cap = pool_spare_limit();
     uint64_t done = g_done;
@@ -23804,7 +23869,7 @@ static void pool_table_give(id<MTLBuffer> b, int k, uint64_t lpos) {   // k: the
     // then in-flight spares (which must wait in g_deferred anyway), and only last a table's sole finished spare. Evicting oldest fence first
     // destroyed finished spares before in-flight ones and caused pool_patch_take to allocate a new buffer on every patch.
     while (g_npool_spare > 0 && (g_npool_spare >= POOL_SPARE_MAX || g_pool_spare_bytes + b.length > cap)) {
-        int fin_cnt[POOL_SNAPS] = {0};
+        int fin_cnt[POOL_LOG_SLOTS] = {0};
         for (int i = 0; i < g_npool_spare; i++) {
             const pool_spare *s = &g_pool_spare[i];
             if (s->fence <= done && spare_live(s)) fin_cnt[s->k]++;
@@ -23819,26 +23884,26 @@ static void pool_table_give(id<MTLBuffer> b, int k, uint64_t lpos) {   // k: the
         defer_obj_release(spare_out(o));
     }
     if (b.length > cap) { defer_obj_release(b); return; }
-    g_pool_spare[g_npool_spare] = (pool_spare){b, g_fence + 1, k >= 0 ? g_plog[k].build : 0, lpos, k}; g_pool_spare_bytes += b.length; g_npool_spare++;
+    g_pool_spare[g_npool_spare] = (pool_spare){b, g_fence + 1, (k >= 0 && k < POOL_LOG_SLOTS) ? g_plog[k].build : 0, lpos, k}; g_pool_spare_bytes += b.length; g_npool_spare++;
 }
-// A buffer for the next version of q's table, holding what q->buf holds now (the patch writes its entries after): its finished spare furthest along, brought up to date from the log, or a copy
-static id<MTLBuffer> pool_patch_take(const pool_snap *q) {
-    uint64_t t0 = mach_absolute_time(), done = g_done, ln; int k = (int)(q - g_psnap), o = -1, own = 0, fin = 0; ln = g_plog[k].n;
+// A buffer for the next version of table slot k, holding what cur_buf holds now (the patch writes its entries after): its finished spare furthest along, brought up to date from the log, or a copy
+static id<MTLBuffer> pool_patch_take_k(int k, id<MTLBuffer> cur_buf, int has_lead) {
+    uint64_t t0 = mach_absolute_time(), done = g_done, ln = g_plog[k].n; int o = -1, own = 0, fin = 0;
     for (int i = 0; i < g_npool_spare; i++) { const pool_spare *s = &g_pool_spare[i];
-        if (s->k != k || s->build != g_plog[k].build || s->buf.length != q->buf.length) continue;
+        if (s->k != k || s->build != g_plog[k].build || s->buf.length != cur_buf.length) continue;
         own = 1; if (s->fence > done) continue;
         fin = 1; if (ln - s->lpos > g_plog[k].cap) continue;
         if (o < 0 || s->lpos > g_pool_spare[o].lpos) o = i; }
     id<MTLBuffer> b;
-    if (o < 0) { b = pool_table_take(q->buf.length); if (b) { g_stat_pool_copied[!own ? 0 : !fin ? 1 : 2]++; memcpy(b.contents, q->buf.contents, q->buf.length); } }
+    if (o < 0) { b = pool_table_take(cur_buf.length); if (b) { g_stat_pool_copied[!own ? 0 : !fin ? 1 : 2]++; memcpy(b.contents, cur_buf.contents, cur_buf.length); } }
     else {
         uint64_t from = g_pool_spare[o].lpos; b = spare_out(o); g_pool_reused++;
         uint64_t *e = (uint64_t *)((uint8_t *)b.contents + DMSH_POOL_HEAD); const uint32_t *at = g_plog[k].at; const uint64_t *v = g_plog[k].v; uint32_t cap = g_plog[k].cap;
-        uint32_t nn = *(const uint32_t *)q->buf.contents;
-        uint32_t *bleads = (!q->samp && q->dtt == MTLTextureTypeTextureBuffer && g_plog[k].lead)
+        uint32_t nn = *(const uint32_t *)cur_buf.contents;
+        uint32_t *bleads = (has_lead && g_plog[k].lead)
             ? (uint32_t *)(void *)((uint8_t *)b.contents + DMSH_POOL_HEAD + 8 * (size_t)(nn + 1)) : NULL;
         const uint32_t *l = g_plog[k].lead;
-        memcpy(b.contents, q->buf.contents, DMSH_POOL_HEAD);   // the head: the bound and the read bitmap's address
+        memcpy(b.contents, cur_buf.contents, DMSH_POOL_HEAD);   // the head: the bound and the read bitmap's address
         for (uint64_t j = from; j < ln; j++) {
             uint32_t idx = at[j % cap];
             e[idx] = v[j % cap];
@@ -23848,6 +23913,9 @@ static id<MTLBuffer> pool_patch_take(const pool_snap *q) {
     }
     g_stat_pool_take_ns += mach_absolute_time() - t0;   // ticks: mtl_pool_stats converts
     return b;
+}
+static id<MTLBuffer> pool_patch_take(const pool_snap *q) {
+    return pool_patch_take_k((int)(q - g_psnap), q->buf, !q->samp && q->dtt == MTLTextureTypeTextureBuffer);
 }
 // The power line's pool table counts (hle_nvn.c): builds, their time (us), patched, kept, of those over pool changes and over a new submission; patches into a spare of their own and the entries
 // that took, patches copied whole (no spare of their own, none finished, the log past them), the patches' copy and replay time (us); the bytes of the tables' buffers in use and spare
@@ -24199,13 +24267,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     pool_seen_scan();
     if (!samp) (void)treg_ep();   // sync pending serial notes so pool_entry's !r->view guards see views dropped by ghost eviction / takeover in this submission
     uint64_t rg = atomic_load(&g_reg_gen), sg = samp ? 0 : atomic_load(&g_ser_gen);   // a sampler table follows registrations alone
+    uint64_t need_rg = g_sub_reg_gen ? g_sub_reg_gen : rg;
     pool_snap *p = NULL, *free_ = NULL;
     for (int i = 0; i < POOL_SNAPS && !p; i++) { pool_snap *q = &g_psnap[i];
         if (!q->buf) { if (!free_) free_ = q; }
         else if (q->samp == samp && q->dtt == dtt && q->dpf == dpf && q->base == base) p = q; }
     int stale = p && ((p->sub && p->sub != g_sub_serial) || (p->trans_gen && p->trans_gen != g_treg_trans_gen));   // its transient entries name views that went at submission end or on a serial-epoch reset
     int walk_on = p && p->left && p->frame != atomic_load(&g_cur_frame) && (p->left_req || !pool_budget_full() || (!p->over && stand_on()));   // left: the walk goes on next frame, unless the budget has no room and nothing read waits: another walk would build the same table (but one, when the budget has filled since the last: what that left out for a later walk gets its stand-in)
-    if (p && p->reg == rg && p->ser == sg && !stale && !walk_on) { p->sync_sub = g_sub_serial; p->handed_out = 1; *out = p->buf; return p->gpu; }
+    if (p && p->reg >= need_rg && p->ser == sg && !stale && !walk_on) { p->sync_sub = g_sub_serial; p->handed_out = 1; *out = p->buf; return p->gpu; }
     // Only registrations and noted storage changes since the table was built (each generation in its log), the IDs without storage after a pool change and the transient IDs in a
     // new submission: take those IDs again, by the walk's rules and within what this frame may still make. The table is kept when none of them changes an entry; otherwise the old
     // one is copied and patched, as draws already encoded read the old one. A sparse mapping comes as notes of the textures it changes (treg_sparse_notes). Ocarina of Time,
@@ -24287,7 +24356,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
         if (!b) { g_stat_pool_kept++; p->handed_out = 1; *out = p->buf; return p->gpu; }
         if (b != p->buf) { pool_table_give(p->buf, (int)(p - g_psnap), lpos); p->buf = b; p->gpu = b.gpuAddress; }
         p->handed_out = 1;
-        g_psnap_gen++; g_stat_pool_patched++;
+        g_psnap_gen++; g_tex_snap_gen++; g_stat_pool_patched++;
         *out = b; return p->gpu;
     } while (0);
     // A change the patch cannot take starts another walk. Small pools pay little (Mario Party Superstars: 0.1 ms), but Ocarina of Time registers something between most of its draws in a pool of
@@ -24329,7 +24398,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
     pool_table_give(p->buf, -1, 0); free(p->dead.v); free(p->trans.v); plog_build(p, n, metadata != 0);   // the spares of the table's earlier build, or of another table in this slot, are of no live table now
     // Unowned retired views drop at submission end (sub); owner-held retired views stay valid until ghost/takeover note (own_note -> ser_sync) or a serial-epoch reset (trans_gen)
     *p = (pool_snap){b, b.gpuAddress, rg, sg, atomic_load(&g_cur_frame), has_sub_trans ? g_sub_serial : 0, nt.n ? g_treg_trans_gen : 0, g_sub_serial, samp, dtt, dpf, base, left, left_req, nd, nt, samp || g_walk_over, 1};
-    g_psnap_gen++;
+    g_psnap_gen++; g_tex_snap_gen++;
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     double ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6; g_stat_pool_ms += ms;
     if (!samp) g_walk_ms += ms;
@@ -24534,7 +24603,10 @@ static int *g_ipool_ids, g_ipool_nids, g_ipool_cap; static uint64_t g_ipool_ids_
 static uint8_t *g_ipool_ids_in; static int g_ipool_ids_incap;
 // Explicit NVN_TEXTURE_FLAGS_IMAGE registrations for image_prepare_shader, kept incrementally via REG_LOG so Switch 2's full-pool implicit list is not scanned on every dispatch.
 static int *g_ipool_img_ids, g_ipool_img_nids, g_ipool_img_cap; static uint64_t g_ipool_img_rg;
-static uint8_t *g_ipool_img_in; static int g_ipool_img_incap;
+static int *g_ipool_img_gws_ids, g_ipool_img_ngws, g_ipool_img_gws_cap;   // IMAGE IDs in non-virtual CPU-accessible pools
+static int *g_ipool_img_sp_ids, g_ipool_img_nsp, g_ipool_img_sp_cap;      // non-buffer IMAGE IDs in sparse pools
+static int *g_ipool_img_dead_ids, g_ipool_img_ndead, g_ipool_img_dead_cap;   // IMAGE IDs whose pool storage was not live when seen (re-checked on REG_POOL)
+static uint8_t *g_ipool_img_in; static int g_ipool_img_incap;   // bit 0: img_ids, bit 1: gws_ids, bit 2: sp_ids, bit 3: dead_ids
 
 static int img_pool_target_ok(const treg_t *r, int want) {
     int tgt = r->has_v && r->v.set_target ? r->v.target : r->t.d.target;
@@ -24628,19 +24700,37 @@ static void img_pool_ids(void) {   // registered candidates, maintained incremen
     g_ipool_ids_rg = rg; g_ipool_ids_implicit = implicit;
 }
 static void img_pool_img_add(int id_) {
-    if (id_ < 0) return;
+    if (id_ < 0 || id_ >= g_ntreg) return;
+    const treg_t *r = &g_treg[id_];
+    if (!r->ok || r->gone || !(r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE)) return;
     if (!g_ipool_img_in || id_ >= g_ipool_img_incap) {
         int nc = id_ + 4096;
         g_ipool_img_in = realloc_or_die(g_ipool_img_in, (size_t)nc, "explicit image pool membership");
         memset(g_ipool_img_in + g_ipool_img_incap, 0, (size_t)(nc - g_ipool_img_incap));
         g_ipool_img_incap = nc;
     }
-    if (g_ipool_img_in[id_]) return;
-    g_ipool_img_in[id_] = 1;
-    if (g_ipool_img_nids == g_ipool_img_cap) { g_ipool_img_cap = g_ipool_img_cap ? g_ipool_img_cap * 2 : 64; g_ipool_img_ids = realloc_or_die(g_ipool_img_ids, (size_t)g_ipool_img_cap * sizeof *g_ipool_img_ids, "explicit image pool"); }
-    g_ipool_img_ids[g_ipool_img_nids++] = id_;
+    if (!(g_ipool_img_in[id_] & 1u)) {
+        g_ipool_img_in[id_] |= 1u;
+        if (g_ipool_img_nids == g_ipool_img_cap) { g_ipool_img_cap = g_ipool_img_cap ? g_ipool_img_cap * 2 : 64; g_ipool_img_ids = realloc_or_die(g_ipool_img_ids, (size_t)g_ipool_img_cap * sizeof *g_ipool_img_ids, "explicit image pool"); }
+        g_ipool_img_ids[g_ipool_img_nids++] = id_;
+    }
+    if (!(g_ipool_img_in[id_] & 2u) && r->t.pool && !(r->t.pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) {
+        g_ipool_img_in[id_] |= 2u;
+        if (g_ipool_img_ngws == g_ipool_img_gws_cap) { g_ipool_img_gws_cap = g_ipool_img_gws_cap ? g_ipool_img_gws_cap * 2 : 64; g_ipool_img_gws_ids = realloc_or_die(g_ipool_img_gws_ids, (size_t)g_ipool_img_gws_cap * sizeof *g_ipool_img_gws_ids, "explicit image pool gws"); }
+        g_ipool_img_gws_ids[g_ipool_img_ngws++] = id_;
+    }
+    if (!(g_ipool_img_in[id_] & 4u) && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && r->t.pool && nvn_sparse_pool(r->t.pool)) {
+        g_ipool_img_in[id_] |= 4u;
+        if (g_ipool_img_nsp == g_ipool_img_sp_cap) { g_ipool_img_sp_cap = g_ipool_img_sp_cap ? g_ipool_img_sp_cap * 2 : 64; g_ipool_img_sp_ids = realloc_or_die(g_ipool_img_sp_ids, (size_t)g_ipool_img_sp_cap * sizeof *g_ipool_img_sp_ids, "explicit image pool sparse"); }
+        g_ipool_img_sp_ids[g_ipool_img_nsp++] = id_;
+    }
+    if (!(g_ipool_img_in[id_] & 8u) && !tex_storage_live(&r->t)) {
+        g_ipool_img_in[id_] |= 8u;
+        if (g_ipool_img_ndead == g_ipool_img_dead_cap) { g_ipool_img_dead_cap = g_ipool_img_dead_cap ? g_ipool_img_dead_cap * 2 : 64; g_ipool_img_dead_ids = realloc_or_die(g_ipool_img_dead_ids, (size_t)g_ipool_img_dead_cap * sizeof *g_ipool_img_dead_ids, "explicit image pool dead"); }
+        g_ipool_img_dead_ids[g_ipool_img_ndead++] = id_;
+    }
 }
-static void img_pool_explicit_ids(void) {   // caller holds g_rmu; maintains compact list of NVN_TEXTURE_FLAGS_IMAGE IDs incrementally
+static void img_pool_explicit_ids(void) {   // caller holds g_rmu; maintains compact lists of NVN_TEXTURE_FLAGS_IMAGE IDs incrementally
     uint64_t rg = atomic_load(&g_reg_gen);
     if (rg == g_ipool_img_rg) return;
     if (g_ipool_img_rg && rg - g_ipool_img_rg < REG_LOG) {
@@ -24648,17 +24738,13 @@ static void img_pool_explicit_ids(void) {   // caller holds g_rmu; maintains com
         for (uint64_t g = g_ipool_img_rg + 1; g <= rg && known; g++) {
             int nid_, nsamp; known = reg_read(g, &nid_, &nsamp);
             if (!known) break;
-            if (nsamp == 0 && nid_ >= 0 && nid_ < g_ntreg && g_treg[nid_].ok && !g_treg[nid_].gone && (g_treg[nid_].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE))
-                img_pool_img_add(nid_);
+            if (nsamp == 0) img_pool_img_add(nid_);
         }
         if (known) { g_ipool_img_rg = rg; return; }
     }
     if (g_ipool_img_in) memset(g_ipool_img_in, 0, (size_t)g_ipool_img_incap);
-    g_ipool_img_nids = 0;
-    for (int id_ = 0; id_ < g_ntreg; id_++) {
-        const treg_t *r = &g_treg[id_];
-        if (r->ok && !r->gone && (r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE)) img_pool_img_add(id_);
-    }
+    g_ipool_img_nids = 0; g_ipool_img_ngws = 0; g_ipool_img_nsp = 0; g_ipool_img_ndead = 0;
+    for (int id_ = 0; id_ < g_ntreg; id_++) img_pool_img_add(id_);
     g_ipool_img_rg = rg;
 }
 // One element of an image pool table: a view matching the shader's declared Metal type and pixel class (and writable when b->rw), or 0 (write sink) without logging mismatches
@@ -24739,6 +24825,7 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
 }
 static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained id<MTLBuffer> *out) {   // caller holds g_rmu
     uint64_t rg = atomic_load(&g_reg_gen), sg = atomic_load(&g_ser_gen), dg = nvn_dirty_now(), vg = nvn_sparse_gen(), sw = nvn_dirty_sparse_writes();
+    uint64_t need_rg = g_sub_reg_gen ? g_sub_reg_gen : rg;
     const int capacity = g_tpool_n;
     img_pool *table = NULL;
     for (int i = 0; i < IMG_POOLS; i++) if (g_ipool[i].buf && g_ipool[i].dtt == b->dtt && g_ipool[i].dpf == b->dpf &&
@@ -24747,7 +24834,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         int pkg_chg = (table->pkg.n != 0) && (table->dirty != dg);
         int spkg_chg = (table->spkg.n != 0) && (table->vgen != vg || table->sw != sw);
         int stale_ = (table->sub && table->sub != g_sub_serial) || (table->trans_gen && table->trans_gen != g_treg_trans_gen);
-        if (table->rg == rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg) {
+        if (table->rg >= need_rg && table->sg == sg && !stale_ && !pkg_chg && !spkg_chg) {
             table->sync_sub = g_sub_serial;
             *out = table->buf;
             return table->gpu;
@@ -24801,6 +24888,8 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         const uint64_t *old_e = (const uint64_t *)(const void *)(old_c + DMSH_POOL_HEAD);
         const uint32_t *old_leads = metadata ? (const uint32_t *)(const void *)(old_c + lead_off) : NULL;
         uint64_t dummy = old_e[n];
+        int tk = POOL_SNAPS + (int)(table - g_ipool);
+        uint64_t lpos = 0;
         id<MTLBuffer> buf = nil; uint64_t *be = NULL; uint32_t *bleads = NULL; int alloc_failed = 0;
         pool_ids nd = {0}, nt = {0}, np = {0}, ns = {0}; ids_begin(0); ids_begin(1); ids_begin(2); ids_begin(3);
         if (!pools) ids_keep(0, &nd, &table->dead);
@@ -24826,15 +24915,16 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
             // A retired transient view re-resolved for a new submission must not alias the previous submission's table buffer.
             if (!chg && !(stale && (flags & (IMG_POOL_TRANSIENT | IMG_POOL_RETIRED)))) continue;
             if (!buf) {
-                buf = pool_table_take(bytes);
+                buf = pool_patch_take_k(tk, table->buf, metadata != 0);
                 if (!buf) { alloc_failed = 1; break; }
+                lpos = g_plog[tk].n;
                 uint8_t *c = buf.contents;
-                memcpy(c, old_c, bytes);
                 be = (uint64_t *)(void *)(c + DMSH_POOL_HEAD);
                 bleads = metadata ? (uint32_t *)(void *)(c + lead_off) : NULL;
             }
             be[i] = nv;
             if (bleads) bleads[i] = nl;
+            plog_add_lead_k(tk, (uint32_t)i, nv, nl);
         }
         g_pool_walk = 0; g_ipool_rw_walk = 0;
         if (alloc_failed) { free(nd.v); free(nt.v); free(np.v); free(ns.v); break; }
@@ -24842,7 +24932,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         table->rg = rg; table->sg = sg; table->sub = trans ? g_sub_serial : 0; table->trans_gen = nt.n ? g_treg_trans_gen : 0; table->sync_sub = g_sub_serial; table->dirty = dg; table->vgen = vg; table->sw = sw;
         table->dead = nd; table->trans = nt; table->pkg = np; table->spkg = ns;
         if (!buf) { g_stat_ipool_kept++; *out = table->buf; return table->gpu; }
-        pool_table_give(table->buf, -1, 0);
+        pool_table_give(table->buf, tk, lpos);
         table->buf = buf; table->gpu = buf.gpuAddress;
         g_psnap_gen++; g_stat_ipool_patched++;
         *out = buf; return table->gpu;
@@ -24886,6 +24976,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
     if (!table) table = &g_ipool[g_ipool_next++ % IMG_POOLS];
     pool_table_give(table->buf, -1, 0);
     free(table->dead.v); free(table->trans.v); free(table->pkg.v); free(table->spkg.v);
+    plog_build_k(POOL_SNAPS + (int)(table - g_ipool), n, metadata != 0);
     *table = (img_pool){.dtt=b->dtt, .dpf=b->dpf, .rw=b->rw, .atom=b->atom, .base=base, .capacity=capacity,
         .rg=rg, .sg=sg, .sub=trans ? g_sub_serial : 0, .trans_gen=nt.n ? g_treg_trans_gen : 0, .sync_sub=g_sub_serial, .dirty=dg, .vgen=vg, .sw=sw, .buf=buf, .gpu=buf.gpuAddress, .dead=nd, .trans=nt, .pkg=np, .spkg=ns};
     g_psnap_gen++; g_stat_ipool_builds++;
@@ -25041,12 +25132,13 @@ static void image_prepare_shader(NvShader *sh, int st) {
             os_unfair_lock_lock(&g_rmu);
             img_pool_note_bound(st);
             uint64_t rg = atomic_load(&g_reg_gen), sg = atomic_load(&g_ser_gen);
+            uint64_t need_rg = g_sub_reg_gen ? g_sub_reg_gen : rg;
             uint64_t gws_cg = atomic_load_explicit(&g_gws_clear_gen, memory_order_acquire);
             uint64_t spg = nvn_sparse_gen();
             uint64_t bcp_gen = atomic_load_explicit(&g_bcp_pair_gen, memory_order_acquire);
             img_prep_ent *pe = NULL;
             for (int j = 0; j < IMG_POOLS; j++) if (g_iprep[j].valid && g_iprep[j].dtt == b->dtt && g_iprep[j].dpf == b->dpf && g_iprep[j].atom == b->atom && g_iprep[j].base == S.tex_base) { pe = &g_iprep[j]; break; }
-            if (pe && pe->rg == rg && pe->sg == sg && pe->gws_cg == gws_cg && pe->spg == spg && pe->bcp_gen == bcp_gen) {
+            if (pe && pe->rg >= need_rg && pe->sg == sg && pe->gws_cg == gws_cg && pe->spg == spg && pe->bcp_gen == bcp_gen) {
                 for (int k = 0; k < pe->nbcp; k++) {
                     if (nprep == prep_cap) { prep_cap = prep_cap ? prep_cap * 2 : 64; prep_ids = realloc_or_die(prep_ids, (size_t)prep_cap * sizeof *prep_ids, "image pool prepare"); }
                     prep_ids[nprep++] = pe->bcp_ids[k];
@@ -25057,24 +25149,28 @@ static void image_prepare_shader(NvShader *sh, int st) {
                 iprep_run_decomp(decomp_ids, ndecomp);
                 continue;
             }
-            // Incremental update: when only a bounded number of registrations or storage changes happened (and no CPU write cleared g_gws, no sparse remap, and no new BC-alias pair),
-            // prepare only the changed IDs from REG_LOG / SER_LOG instead of re-walking every registered IMAGE texture (Assassin's Creed Shadows: ~69,000 IMAGE IDs).
+            // Incremental update: when only a bounded number of registrations or storage changes happened (and no new BC-alias pair),
+            // prepare only the changed IDs from REG_LOG / SER_LOG, and handle g_gws_clear_gen / nvn_sparse_gen using the compact per-class lists
+            // instead of re-walking all registered IMAGE textures (Assassin's Creed Shadows: ~69,000 IMAGE IDs).
             int incremental_ok = 0;
-            if (pe && pe->gws_cg == gws_cg && pe->spg == spg && pe->bcp_gen == bcp_gen &&
-                rg - pe->rg < REG_LOG && sg - pe->sg < SER_LOG) {
-                static int *delta; static size_t dcap; size_t nd = 0; int known = 1;
+            if (pe && pe->bcp_gen == bcp_gen && rg - pe->rg < REG_LOG && sg - pe->sg < SER_LOG) {
+                static int *delta; static size_t dcap; size_t nd = 0; int known = 1, pools = 0;
                 #define IPREP_DELTA(x) do { if (nd == dcap) { dcap = dcap ? dcap * 2 : 128; delta = realloc_or_die(delta, dcap * sizeof *delta, "image pool prepare delta"); } delta[nd++] = (x); } while (0)
                 for (uint64_t g = pe->rg + 1; g <= rg && known; g++) {
                     int nid_, nsamp; known = reg_read(g, &nid_, &nsamp);
-                    if (!known || nsamp == REG_POOL) { known = 0; break; }
-                    if (nsamp == 0) IPREP_DELTA(nid_);
+                    if (!known) break;
+                    if (nsamp == REG_POOL) pools = 1;
+                    else if (nsamp == 0) IPREP_DELTA(nid_);
                 }
                 if (known && pe->sg != sg) {
                     for (uint64_t g = pe->sg + 1; g <= sg && known; g++) {
                         uint64_t serial = 0; known = own_note_at(g, &serial);
-                        if (!known || !serial) { known = 0; break; }
-                        for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nd < POOL_IDS_MAX; k = g_treg[k - 1].next) IPREP_DELTA(k - 1);
+                        if (known && serial) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nd < POOL_IDS_MAX; k = g_treg[k - 1].next) IPREP_DELTA(k - 1);
                     }
+                }
+                if (known && pools) {
+                    img_pool_explicit_ids();
+                    for (int k = 0; k < g_ipool_img_ndead && nd < POOL_IDS_MAX; k++) IPREP_DELTA(g_ipool_img_dead_ids[k]);
                 }
                 #undef IPREP_DELTA
                 if (known && nd < POOL_IDS_MAX) {
@@ -25082,6 +25178,29 @@ static void image_prepare_shader(NvShader *sh, int st) {
                     for (int k = 0; k < pe->nbcp; k++) {
                         if (nprep == prep_cap) { prep_cap = prep_cap ? prep_cap * 2 : 64; prep_ids = realloc_or_die(prep_ids, (size_t)prep_cap * sizeof *prep_ids, "image pool prepare"); }
                         prep_ids[nprep++] = pe->bcp_ids[k];
+                    }
+                    if (pe->gws_cg != gws_cg || pe->spg != spg) img_pool_explicit_ids();
+                    if (pe->gws_cg != gws_cg) {
+                        for (int k = 0; k < g_ipool_img_ngws; k++) {
+                            int tid = g_ipool_img_gws_ids[k];
+                            if (tid < S.tex_base || tid >= g_ntreg) continue;
+                            const treg_t *r = &g_treg[tid];
+                            if (!r->ok || r->gone || !(r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || !img_pool_matches(r, b)) continue;
+                            if (!r->t.pool || (r->t.pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) continue;
+                            tex_t img = r->t; img.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+                            mtl_tex_gpu_written(&img);
+                        }
+                    }
+                    if (pe->spg != spg) {
+                        for (int k = 0; k < g_ipool_img_nsp; k++) {
+                            int tid = g_ipool_img_sp_ids[k];
+                            if (tid < S.tex_base || tid >= g_ntreg) continue;
+                            const treg_t *r = &g_treg[tid];
+                            if (!r->ok || r->gone || !(r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || r->t.d.target == NVN_TEXTURE_TARGET_BUFFER || !img_pool_matches(r, b)) continue;
+                            if (!r->t.pool || !nvn_sparse_pool(r->t.pool)) continue;
+                            if (nprep == prep_cap) { prep_cap = prep_cap ? prep_cap * 2 : 64; prep_ids = realloc_or_die(prep_ids, (size_t)prep_cap * sizeof *prep_ids, "image pool prepare"); }
+                            prep_ids[nprep++] = tid;
+                        }
                     }
                     for (size_t k = 0; k < nd; k++) {
                         int tid = delta[k];
@@ -25213,7 +25332,7 @@ static uint64_t g_args_reg_seen, g_args_dirty_seen, g_args_ser_seen, g_args_spar
 // A reused block holds resource IDs: it is stale after a registration change, a guest write, or a serial's Metal object replaced (g_ser_gen: an upgraded or re-uploaded packaged texture,
 // an alias taken or evicted) with the same program and bindings (MacNativeGames e49aa55)
 static inline __attribute__((always_inline)) void args_sync_dirty(void) {
-    uint64_t reg = atomic_load_explicit(&g_reg_gen, memory_order_relaxed), dirty = nvn_dirty_now(), ser = atomic_load_explicit(&g_ser_gen, memory_order_relaxed);
+    uint64_t reg = g_sub_reg_gen ? g_sub_reg_gen : atomic_load_explicit(&g_reg_gen, memory_order_relaxed), dirty = nvn_dirty_now(), ser = atomic_load_explicit(&g_ser_gen, memory_order_relaxed);
     uint64_t sparse = nvn_sparse_gen();
     if (__builtin_expect(reg != g_args_reg_seen || dirty != g_args_dirty_seen || ser != g_args_ser_seen || sparse != g_args_sparse_seen, 0)) {
         atomic_thread_fence(memory_order_acquire);
@@ -25247,12 +25366,33 @@ static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support
 // pool wraps the guest's own pages, so any pool holding an address gives its GPU address), unused entries starting at ~0. Rebuilt when the pools change; the replaced table goes through
 // deferred release, so submissions encoded with it keep it. Only pools something gave an address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
 static id<MTLBuffer> g_gmem_buf; static uint64_t g_gmem_gen;
+static uint32_t gmem_radix_alloc(uint32_t **rad, size_t *len, size_t *cap) {
+    if (*len + 512 > *cap) {
+        *cap = *cap ? *cap * 2 : 4096;
+        while (*len + 512 > *cap) *cap *= 2;
+        *rad = realloc_or_die(*rad, *cap * sizeof(uint32_t), "raw global memory radix directory");
+    }
+    uint32_t off = (uint32_t)*len;
+    memset(*rad + off, 0, 512 * sizeof(uint32_t));
+    *len += 512;
+    return (uint32_t)DMSH_GMEM_RADIX_WORD + off;
+}
+static void gmem_radix_fill_l3(uint32_t *rad, uint32_t l3_word, uint64_t lo, uint64_t hi, uint64_t c2_lo, uint32_t entry_k) {
+    uint64_t c2_hi = c2_lo + (1ull << 21);
+    uint64_t a = MAX(lo, c2_lo), b = MIN(hi, c2_hi);
+    if (a >= b) return;
+    uint32_t p0 = (uint32_t)((a - c2_lo) >> 12), p1 = (uint32_t)((b - 1 - c2_lo) >> 12);
+    uint32_t *l3 = rad + (l3_word - (uint32_t)DMSH_GMEM_RADIX_WORD);
+    uint32_t val = 0x80000000u | entry_k;
+    for (uint32_t p = p0; p <= p1; p++) l3[p] = val;
+}
 static id<MTLBuffer> gmem_map(void) {
     if (big_can_drain_now()) big_prepare_gmem();
     uint64_t gen = atomic_load(&g_pool_gen);
     if (g_gmem_buf && g_gmem_gen == gen) return g_gmem_buf;
-    id<MTLBuffer> b = [g_dev newBufferWithLength:DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY options:MTLResourceStorageModeShared];
-    uint8_t *t = (uint8_t *)b.contents; memset(t, 0, b.length);
+    size_t ent_bytes = (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY;
+    uint8_t *t = calloc(1, ent_bytes);
+    if (!t) MDIE("raw global memory: out of memory for pool table entries");
     for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
     int n = 1, over = 0; uint64_t end = 0;
     pthread_mutex_lock(&g_mu);
@@ -25273,7 +25413,7 @@ static id<MTLBuffer> gmem_map(void) {
         if (lo >= hi) continue;
         if (!p->res) { pool_materialize(p); res_add(p->buf); p->res = 1; g_pool_res_n++; }
         uint64_t delta = p->gpu - p->base;
-        // Split ranges that cross a 4 GiB boundary (or span a full 4 GiB) into 4 GiB-aligned / 2 GiB sub-ranges so every entry carries a non-zero 32-bit span for the shader's register cache
+        // Split ranges that cross a 4 GiB boundary (or span a full 4 GiB) into 4 GiB-aligned / 2 GiB sub-ranges so every entry carries a non-zero 32-bit span
         while (lo < hi) {
             if (n == DMSH_GMEM_MAP_ENTRIES) { over++; break; }
             uint64_t sub_hi = hi;
@@ -25290,29 +25430,53 @@ static id<MTLBuffer> gmem_map(void) {
         if (lo > end) end = lo;
     }
     pthread_mutex_unlock(&g_mu);
-    // Each chunk (1 << DMSH_GMEM_HINT_SHIFT) intersecting only one entry gets a hint (including smaller sparse pools: dmsh_raw_find checks both start and end). Chunks shared by multiple entries stay unhinted; colliding chunks fall back to binary search via the tag check
+    // Build the 4-level (9+9+9+9) page-table radix directory appended at DMSH_GMEM_RADIX_WORD:
+    // L0 (512 GiB) -> L1 (1 GiB) -> L2 (2 MiB) -> L3 (4 KiB). Unshared 2 MiB chunks stay L2 leaves
+    // (dmsh_raw_find checks exact entry [lo, hi)); colliding 2 MiB chunks split into L3 4 KiB pages.
+    uint32_t *rad = NULL; size_t rlen = 0, rcap = 0;
+    (void)gmem_radix_alloc(&rad, &rlen, &rcap);   // L0 root at DMSH_GMEM_RADIX_WORD
     for (int k = 1; k < n; k++) {
-        const uint64_t *e = (const uint64_t *)(t + (size_t)k * DMSH_GMEM_MAP_ENTRY);
-        if (e[1] <= e[0]) continue;
-        uint64_t c0 = e[0] >> DMSH_GMEM_HINT_SHIFT, c1 = (e[1] - 1) >> DMSH_GMEM_HINT_SHIFT;
-        if (k > 1) {
-            uint64_t prev_end; memcpy(&prev_end, t + (size_t)(k - 1) * DMSH_GMEM_MAP_ENTRY + 8, sizeof prev_end);
-            if (prev_end > (c0 << DMSH_GMEM_HINT_SHIFT)) c0++;
-        }
-        if (k + 1 < n) {
-            uint64_t next_lo; memcpy(&next_lo, t + (size_t)(k + 1) * DMSH_GMEM_MAP_ENTRY, sizeof next_lo);
-            if (next_lo < ((c1 + 1) << DMSH_GMEM_HINT_SHIFT)) { if (c1 == 0) continue; c1--; }
-        }
-        for (uint64_t c = c0; c <= c1 && c < (1ull << (32 - DMSH_GMEM_MAP_LOG2)); c++) {
-            uint32_t hint = (uint32_t)(c << DMSH_GMEM_MAP_LOG2 | (unsigned)k);
-            memcpy(t + (size_t)(c % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, &hint, sizeof hint);
+        uint64_t lo, hi;
+        memcpy(&lo, t + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof lo);
+        memcpy(&hi, t + (size_t)k * DMSH_GMEM_MAP_ENTRY + 8, sizeof hi);
+        if (hi <= lo || lo >= (1ull << 48)) continue;
+        if (hi > (1ull << 48)) hi = 1ull << 48;
+        uint64_t c2_0 = lo >> 21, c2_1 = (hi - 1) >> 21;
+        for (uint64_t c2 = c2_0; c2 <= c2_1; c2++) {
+            uint32_t l0i = (uint32_t)((c2 >> 18) & 511u);
+            uint32_t l1_w = rad[l0i];
+            if (!l1_w) { l1_w = gmem_radix_alloc(&rad, &rlen, &rcap); rad[l0i] = l1_w; }
+            uint32_t l1i = (uint32_t)((c2 >> 9) & 511u);
+            uint32_t l2_w = rad[(l1_w - (uint32_t)DMSH_GMEM_RADIX_WORD) + l1i];
+            if (!l2_w) { l2_w = gmem_radix_alloc(&rad, &rlen, &rcap); rad[(l1_w - (uint32_t)DMSH_GMEM_RADIX_WORD) + l1i] = l2_w; }
+            uint32_t l2i = (uint32_t)(c2 & 511u);
+            uint32_t l2_pos = (l2_w - (uint32_t)DMSH_GMEM_RADIX_WORD) + l2i;
+            uint32_t slot = rad[l2_pos];
+            if (!slot) {
+                rad[l2_pos] = 0x80000000u | (uint32_t)k;
+            } else if (slot & 0x80000000u) {
+                uint32_t prev_k = slot & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1);
+                uint32_t l3_w = gmem_radix_alloc(&rad, &rlen, &rcap);
+                rad[l2_pos] = l3_w;
+                uint64_t plo, phi;
+                memcpy(&plo, t + (size_t)prev_k * DMSH_GMEM_MAP_ENTRY, sizeof plo);
+                memcpy(&phi, t + (size_t)prev_k * DMSH_GMEM_MAP_ENTRY + 8, sizeof phi);
+                gmem_radix_fill_l3(rad, l3_w, plo, phi, c2 << 21, prev_k);
+                gmem_radix_fill_l3(rad, l3_w, lo, hi, c2 << 21, (uint32_t)k);
+            } else {
+                gmem_radix_fill_l3(rad, slot, lo, hi, c2 << 21, (uint32_t)k);
+            }
         }
     }
+    id<MTLBuffer> b = [g_dev newBufferWithLength:ent_bytes + rlen * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    memcpy(b.contents, t, ent_bytes);
+    memcpy((uint8_t *)b.contents + ent_bytes, rad, rlen * sizeof(uint32_t));
+    free(t); free(rad);
     if (over) RED_ONCE(140, "raw global memory: %d more memory pools than the %d entries of the pool table; addresses in them are not reached", over, DMSH_GMEM_MAP_ENTRIES - 1);
     res_add(b); res_commit();
     if (g_gmem_buf) defer_obj_release(g_gmem_buf);
     g_gmem_buf = b; g_gmem_gen = gen;
-    { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (unsigned long long)gen); }
+    { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (%zu KB radix, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, (unsigned long long)gen); }
     return b;
 }
 static uint64_t gmem_map_gpu(void) { return gmem_map().gpuAddress; }
@@ -25792,7 +25956,7 @@ static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage) {
         sh->bd_sampu = has ? 2 : 1;
     }
     int memo = can_memo && sh->bd_sampu == 1;
-    uint64_t rgen = can_memo ? atomic_load_explicit(&g_reg_gen, memory_order_acquire) : 0;
+    uint64_t rgen = can_memo ? (g_sub_reg_gen ? g_sub_reg_gen : atomic_load_explicit(&g_reg_gen, memory_order_acquire)) : 0;
     uint64_t fgen = can_memo ? fbc_gen_load() : 0;
     const void *shp = (__bridge const void *)sh;
     if (memo && g_bdc[nvn_stage].sh == shp && g_bdc[nvn_stage].agen == g_args_gen[nvn_stage] && g_bdc[nvn_stage].fgen == fgen && g_bdc[nvn_stage].rgen == rgen)
@@ -29022,7 +29186,8 @@ static int fb_pool_copy_table(const nvn_rbind *b, const tex_t *depth, id<MTLText
     const pool_snap *snap = NULL;
     for (int i = 0; i < POOL_SNAPS; i++) if (g_psnap[i].buf == table) { snap = &g_psnap[i]; break; }
     // A table from the walk budget's fallback can still name views replaced by a newer registration.
-    if (!snap || snap->reg != g_reg_gen || snap->ser != g_ser_gen) {
+    uint64_t need_rg = g_sub_reg_gen ? g_sub_reg_gen : atomic_load(&g_reg_gen);
+    if (!snap || snap->reg < need_rg || snap->ser != g_ser_gen) {
         PD("N %llu pool depth snapshot declined: texture table is waiting for registrations or storage changes", g_stat_pass);
         return 0;
     }
@@ -29143,14 +29308,16 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
     if (!pools) return typed_pool;
     if (pools > FB_POOL_TABLES) return 0;
     const uint64_t reg = atomic_load(&g_reg_gen), storage = atomic_load(&g_ser_gen), sub = g_sub_serial;
+    const uint64_t need_reg = g_sub_reg_gen ? g_sub_reg_gen : reg;
     const int target_changed = g_fb_pool_root != root || g_fb_pool_ser != depth->serial;
-    const int changed = target_changed || g_fb_pool_sub != sub;
+    const int snap_changed = !g_fb_pool_snapshot || root.width != g_fb_pool_snapshot.width || root.height != g_fb_pool_snapshot.height ||
+        root.pixelFormat != g_fb_pool_snapshot.pixelFormat;
     const int in_pass_dirty = g_enc && g_pass.dsrc == (__bridge const void *)root && g_fb_dwrote != 0;
     const int dirty = g_fb_pool_snap_dw_seq != g_fb_pool_dw_seq || in_pass_dirty;
     const int fresh = target_changed || ((g_fb_pool_bar != g_fb_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s;
-    // A barrier or clear changes the pixels copied into the snapshot, not the resource IDs in the table.
-    const int reset_tables = changed || g_fb_pool_reg != reg || g_fb_pool_storage != storage ||
-        g_fb_pool_gen != g_psnap_gen || g_fb_pool_base != S.tex_base;
+    // A barrier, clear, or new submission changes the pixels copied into the snapshot, not the immutable resource IDs in the copied pool table.
+    const int reset_tables = target_changed || snap_changed || g_fb_pool_reg < need_reg || g_fb_pool_storage != storage ||
+        g_fb_pool_gen != g_tex_snap_gen || g_fb_pool_base != S.tex_base;
     if (reset_tables) {
         for (int i = 0; i < g_fb_pool_nt; i++) {
             pool_table_give(g_fb_pool_table[i].buf, -1, 0);
@@ -29193,8 +29360,8 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
         copies |= g_fb_pool_table[k].buf != nil;
     }
     // The guest can register a texture while the replay prepares the next binding.
-    if (reg != atomic_load(&g_reg_gen) || storage != atomic_load(&g_ser_gen) || sub != g_sub_serial) return 0;
-    g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_gen = g_psnap_gen; g_fb_pool_base = S.tex_base;
+    if ((!g_sub_reg_gen && reg != atomic_load(&g_reg_gen)) || storage != atomic_load(&g_ser_gen) || sub != g_sub_serial) return 0;
+    g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_gen = g_tex_snap_gen; g_fb_pool_base = S.tex_base;
     if (copies && !g_fb_pool_copied) {
         rp_flush();
         enc_b_copy_texture(blit(), root, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(root.width, root.height, 1),

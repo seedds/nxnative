@@ -39,3 +39,7 @@ shader_note	Assassin's Creed Shadows shaders
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0
 depth_mode	zero
+
+# ---- Frame rate ----
+# Anvil v42 FrameRateTarget (30.0f by default on Switch 2) and its <40 fps low-rate subsystem flag, found structurally by fps_target.py
+fps_target	60

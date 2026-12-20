@@ -1101,11 +1101,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // nxnative: the memory pool table the host binds for raw global memory (dmsh_abi.h DMSH_GMEM_MAP_*): a storage buffer reserved under this sentinel constant buffer
         // slot, which no constant buffer of the game has (dmsh_build.py turns it into DMSH_KIND_GMEM_MAP). 1 << GmemMapLog2 entries of GmemMapEntryWords words each,
-        // {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, span}, sorted by start; entry 0 is empty (start 0, end 0) and unused entries start at ~0
+        // {start lo, start hi, end lo, end hi, delta lo, delta hi, reserved, span}, followed at GmemRadixWord by a 4-level (9+9+9+9) page-table radix directory
         public const int GmemMapCbSlot = 0xff;
         private const int GmemMapLog2 = 14;
         private const int GmemMapEntryWords = 8;
-        private const int GmemHintShift = 22;
+        private const int GmemRadixWord = (1 << GmemMapLog2) * GmemMapEntryWords;
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
         // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
@@ -1170,92 +1170,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            // Allocate Slot B (cache2) before Slot A (cache) so SPIR-V / MSL declares Slot B's locals first.
-            // LLVM SROA promotes locals in declaration order, placing Slot B PHIs ahead of Slot A PHIs so the cold-miss
-            // FIFO shift (Slot B = old Slot A; Slot A = new) has no write-before-read parallel-copy hazard in Apple's
-            // G13/G14 backend (#3524: Ocarina of Time ac2f3feb11427426 / 4c7d6be5a7717c8d) and emits fewer copy moves on M1-M6.
-            int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
-            Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);
-            Operand baseHi = context.Load(StorageKind.LocalMemory, cache[1]);
-            Operand span = context.Load(StorageKind.LocalMemory, cache[2]);
-
-            // Shared register-cached pool range check across all raw helpers in this invocation: no pool-table loads on a hit.
-            // Keep dmsh_raw_find pure (no LocalMemory references) so Metal/LLVM promotes the cached words to pure SSA registers.
-            // When the shader has >= 2 raw lookup sites, a second cache slot (cache2) avoids thrashing on alternating 2-buffer loops
-            // with zero register swaps on Slot B hits and FIFO shift (A -> B) only on cold misses.
-            Operand offset = context.ISubtract(addrLow, baseLo);
-            Operand cacheHit = context.BitwiseAnd(
-                context.ICompareEqual(addrHigh, baseHi),
-                context.ICompareLessUnsigned(offset, span));
-
-            Operand lblChosen = Label();
             Operand lblSkip = Label();
-            Operand deltaLo = Local();
-            Operand deltaHi = Local();
-            Operand selected = writes ? Local() : null;
-            context.Copy(deltaLo, context.Load(StorageKind.LocalMemory, cache[3]));
-            context.Copy(deltaHi, context.Load(StorageKind.LocalMemory, cache[4]));
-            if (writes)
-            {
-                context.Copy(selected, context.Load(StorageKind.LocalMemory, cache[5]));
-            }
-            context.BranchIfTrue(lblChosen, cacheHit);
 
-            if (cache2 != null)
-            {
-                Operand baseLo2 = context.Load(StorageKind.LocalMemory, cache2[0]);
-                Operand baseHi2 = context.Load(StorageKind.LocalMemory, cache2[1]);
-                Operand span2 = context.Load(StorageKind.LocalMemory, cache2[2]);
-                Operand offset2 = context.ISubtract(addrLow, baseLo2);
-                Operand cacheHit2 = context.BitwiseAnd(
-                    context.ICompareEqual(addrHigh, baseHi2),
-                    context.ICompareLessUnsigned(offset2, span2));
-                context.Copy(deltaLo, context.Load(StorageKind.LocalMemory, cache2[3]));
-                context.Copy(deltaHi, context.Load(StorageKind.LocalMemory, cache2[4]));
-                if (writes)
-                {
-                    context.Copy(selected, context.Load(StorageKind.LocalMemory, cache2[5]));
-                }
-                context.BranchIfTrue(lblChosen, cacheHit2);
-            }
-
-            // Miss: one pure function per shader (dmsh_raw_find, noinline outside mesh stages) searches the pool table, checks the
-            // exact 64-bit bounds, and returns the entry index (>= 1) or 0 on a miss (leaving the cached registers undisturbed).
+            // Look up the pool entry directly through the loop-free 4-level radix table (dmsh_raw_find, kept inline with zero software register cache).
             Operand foundIdx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, addrLow, addrHigh);
             context.BranchIfFalse(lblSkip, context.ICompareNotEqual(foundIdx, Const(0)));
             Operand found = context.IMultiply(foundIdx, Const(GmemMapEntryWords));
-            if (cache2 != null)
-            {
-                context.Store(StorageKind.LocalMemory, cache2[0], baseLo);
-                context.Store(StorageKind.LocalMemory, cache2[1], baseHi);
-                context.Store(StorageKind.LocalMemory, cache2[2], span);
-                context.Store(StorageKind.LocalMemory, cache2[3], context.Load(StorageKind.LocalMemory, cache[3]));
-                context.Store(StorageKind.LocalMemory, cache2[4], context.Load(StorageKind.LocalMemory, cache[4]));
-                if (gtsContext.HasGlobalWrite)
-                {
-                    context.Store(StorageKind.LocalMemory, cache2[5], context.Load(StorageKind.LocalMemory, cache[5]));
-                }
-            }
-            Operand foundDlo = MapWord(found, 4);
-            Operand foundDhi = MapWord(found, 5);
-            context.Store(StorageKind.LocalMemory, cache[0], MapWord(found, 0));
-            context.Store(StorageKind.LocalMemory, cache[1], MapWord(found, 1));
-            context.Store(StorageKind.LocalMemory, cache[2], MapWord(found, 7));
-            context.Store(StorageKind.LocalMemory, cache[3], foundDlo);
-            context.Store(StorageKind.LocalMemory, cache[4], foundDhi);
-            if (gtsContext.HasGlobalWrite)
-            {
-                context.Store(StorageKind.LocalMemory, cache[5], foundIdx);
-            }
-            context.Copy(deltaLo, foundDlo);
-            context.Copy(deltaHi, foundDhi);
-            if (writes)
-            {
-                context.Copy(selected, foundIdx);
-            }
-
-            context.MarkLabel(lblChosen);
+            Operand deltaLo = MapWord(found, 4);
+            Operand deltaHi = MapWord(found, 5);
+            Operand selected = writes ? foundIdx : null;
 
             if (writes)
             {
@@ -1376,9 +1299,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        // nxnative: find the memory pool table entry holding an address and check its exact 64-bit end: int dmsh_raw_find(address low, address high).
-        // Returns the entry index (>= 1) on a hit, or 0 on a miss. Kept pure (no LocalMemory references) so Metal/LLVM keeps the caller's cached
-        // range/delta words in pure SSA registers rather than spilling them around noinline calls.
+        // nxnative: find the memory pool table entry holding an address through the 4-level (9+9+9+9) radix directory
+        // appended at GmemRadixWord (dmsh_abi.h DMSH_GMEM_RADIX_WORD), then check its exact 64-bit bounds: int dmsh_raw_find(address low, address high).
+        // Covers all 48-bit virtual addresses (0..256 TiB) at 4 KiB page granularity with zero loops and zero binary search; returns entry index (>= 1) or 0 on a miss.
         private static int GetRawFindFunction(GtsContext gtsContext, int mapBinding)
         {
             if (gtsContext.RawFindFunction >= 0)
@@ -1391,56 +1314,52 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand addrLow = Argument(0);
             Operand addrHigh = Argument(1);
 
-            Operand MapWord(Operand entry, int word)
+            Operand MapWord(Operand wordIndex)
             {
-                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
+                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), wordIndex);
             }
 
-            // The hint of the address's 2 MiB chunk names an entry holding the whole chunk (dmsh_abi.h DMSH_GMEM_HINT_SHIFT). An address too high for the tag searches
-            Operand chunk = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemHintShift)), context.ShiftRightU32(addrLow, Const(GmemHintShift)));
-            Operand indexMask = Const((1 << GmemMapLog2) - 1);
-            Operand hint = MapWord(context.IMultiply(context.BitwiseAnd(chunk, indexMask), Const(GmemMapEntryWords)), 6);
-            Operand hintIndex = context.BitwiseAnd(hint, indexMask);
-            Operand hintFits = context.BitwiseAnd(
-                context.BitwiseAnd(context.ICompareNotEqual(hintIndex, Const(0)), context.ICompareEqual(context.ShiftRightU32(hint, Const(GmemMapLog2)), chunk)),
-                context.ICompareLessUnsigned(addrHigh, Const(1 << (GmemHintShift - GmemMapLog2))));
-            Operand selected = Local();
-            Operand lblSearch = Label();
-            Operand lblCheck = Label();
-            context.Copy(selected, hintIndex);
-            context.BranchIfTrue(lblCheck, hintFits);
+            Operand lblMiss = Label();
+            Operand lblDone = Label();
+            context.BranchIfFalse(lblMiss, context.ICompareLessUnsigned(addrHigh, Const(65536)));
 
-            context.MarkLabel(lblSearch);
-            // The last entry whose start is at or below the address (entry 0 starts at 0, so there always is one)
-            Operand index = Const(0);
+            Operand v = Local();
+            context.Copy(v, MapWord(context.IAdd(Const(GmemRadixWord), context.ShiftRightU32(addrHigh, Const(7)))));
+            // Bit 31 set (signed < 0) = leaf entry index; 0 = unmapped; positive = child table word offset
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            for (int step = 1 << (GmemMapLog2 - 1); step != 0; step >>= 1)
-            {
-                Operand candidate = context.IAdd(index, Const(step));
-                Operand entry = context.IMultiply(candidate, Const(GmemMapEntryWords));
-                Operand startHigh = MapWord(entry, 1);
-                Operand atOrAbove = context.BitwiseOr(
-                    context.ICompareLessUnsigned(startHigh, addrHigh),
-                    context.BitwiseAnd(context.ICompareEqual(startHigh, addrHigh), context.ICompareLessOrEqualUnsigned(MapWord(entry, 0), addrLow)));
-                index = context.ConditionalSelect(atOrAbove, candidate, index);
-            }
+            Operand l1Idx = context.BitwiseAnd(
+                context.BitwiseOr(context.ShiftLeft(addrHigh, Const(2)), context.ShiftRightU32(addrLow, Const(30))),
+                Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l1Idx)));
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            context.Copy(selected, index);
-            context.MarkLabel(lblCheck);
+            Operand l2Idx = context.BitwiseAnd(context.ShiftRightU32(addrLow, Const(21)), Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l2Idx)));
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            Operand found = context.IMultiply(selected, Const(GmemMapEntryWords));
-            // Check both start and end (same 32-byte entry cache line) so single-entry < 2 MiB chunk hints reject unmapped gaps before start too.
-            Operand entryStartLow = MapWord(found, 0);
-            Operand entryStartHigh = MapWord(found, 1);
-            Operand endHigh = MapWord(found, 3);
-            Operand endLow = MapWord(found, 2);
+            Operand l3Idx = context.BitwiseAnd(context.ShiftRightU32(addrLow, Const(12)), Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l3Idx)));
+
+            context.MarkLabel(lblDone);
+            Operand sel = context.BitwiseAnd(v, Const((1 << GmemMapLog2) - 1));
+            context.BranchIfFalse(lblMiss, context.ICompareNotEqual(sel, Const(0)));
+
+            Operand found = context.IMultiply(sel, Const(GmemMapEntryWords));
+            Operand entryStartLow = MapWord(found);
+            Operand entryStartHigh = MapWord(context.IAdd(found, Const(1)));
+            Operand endLow = MapWord(context.IAdd(found, Const(2)));
+            Operand endHigh = MapWord(context.IAdd(found, Const(3)));
             Operand atOrAboveStart = context.BitwiseOr(
                 context.ICompareGreaterUnsigned(addrHigh, entryStartHigh),
                 context.BitwiseAnd(context.ICompareEqual(addrHigh, entryStartHigh), context.ICompareGreaterOrEqualUnsigned(addrLow, entryStartLow)));
             Operand belowEnd = context.BitwiseOr(
                 context.ICompareLessUnsigned(addrHigh, endHigh),
                 context.BitwiseAnd(context.ICompareEqual(addrHigh, endHigh), context.ICompareLessUnsigned(addrLow, endLow)));
-            context.Return(context.ConditionalSelect(context.BitwiseAnd(atOrAboveStart, belowEnd), selected, Const(0)));
+            context.Return(context.ConditionalSelect(context.BitwiseAnd(atOrAboveStart, belowEnd), sel, Const(0)));
+
+            context.MarkLabel(lblMiss);
+            context.Return(Const(0));
 
             Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_raw_find", true, 2, 0);
 
@@ -2538,96 +2457,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            // Allocate Slot B before Slot A (see TryGenerateRawStorageOp).
-            int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
             int[] baseMem = resourceManager.GetRawBaseMemory();
 
-            Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);
-            Operand baseHi = context.Load(StorageKind.LocalMemory, cache[1]);
-            Operand span = context.Load(StorageKind.LocalMemory, cache[2]);
-
-            Operand off = context.ISubtract(startLo, baseLo);
-            Operand cacheHit = context.BitwiseAnd(
-                context.ICompareEqual(startHi, baseHi),
-                context.ICompareLessUnsigned(off, span));
-
             Operand r0Local = Local();
-            Operand hitRemLocal = Local();
-            Operand hitDloLocal = Local();
-            Operand hitDhiLocal = Local();
-            Operand lblHit = Label();
-            Operand lblMiss = Label();
             Operand lblStraddle = Label();
-
-            context.Copy(hitRemLocal, context.ISubtract(span, off));
-            context.Copy(hitDloLocal, context.Load(StorageKind.LocalMemory, cache[3]));
-            context.Copy(hitDhiLocal, context.Load(StorageKind.LocalMemory, cache[4]));
-            context.BranchIfTrue(lblHit, cacheHit);
-
-            if (cache2 != null)
-            {
-                Operand baseLo2 = context.Load(StorageKind.LocalMemory, cache2[0]);
-                Operand baseHi2 = context.Load(StorageKind.LocalMemory, cache2[1]);
-                Operand span2 = context.Load(StorageKind.LocalMemory, cache2[2]);
-                Operand off2 = context.ISubtract(startLo, baseLo2);
-                Operand cacheHit2 = context.BitwiseAnd(
-                    context.ICompareEqual(startHi, baseHi2),
-                    context.ICompareLessUnsigned(off2, span2));
-                context.Copy(hitRemLocal, context.ISubtract(span2, off2));
-                context.Copy(hitDloLocal, context.Load(StorageKind.LocalMemory, cache2[3]));
-                context.Copy(hitDhiLocal, context.Load(StorageKind.LocalMemory, cache2[4]));
-                context.BranchIfFalse(lblMiss, cacheHit2);
-            }
-            else
-            {
-                context.Branch(lblMiss);
-            }
-
-            context.MarkLabel(lblHit);
-            Operand hitHostLo = context.IAdd(startLo, hitDloLocal);
-            Operand hitCarry = context.ConditionalSelect(context.ICompareLessUnsigned(hitHostLo, startLo), Const(1), Const(0));
-            Operand hitHostHi = context.IAdd(context.IAdd(startHi, hitDhiLocal), hitCarry);
-            context.Store(StorageKind.LocalMemory, baseMem[0], hitHostLo);
-            context.Store(StorageKind.LocalMemory, baseMem[1], hitHostHi);
-            context.Store(StorageKind.LocalMemory, baseMem[2], Const(0));
-            context.Store(StorageKind.LocalMemory, baseMem[3], Const(0));
-            context.Store(StorageKind.LocalMemory, baseMem[4], maxNeed);
-            context.Store(StorageKind.LocalMemory, baseMem[5], Const(0));
-            context.Copy(r0Local, hitRemLocal);
-            context.BranchIfTrue(lblStraddle, context.ICompareLessUnsigned(hitRemLocal, maxNeed));
-            context.Return(hitRemLocal);
-
-            context.MarkLabel(lblMiss);
+            Operand lblUnmapped = Label();
 
             Operand foundIdx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, startLo, startHi);
-            Operand lblUnmapped = Label();
             context.BranchIfFalse(lblUnmapped, context.ICompareNotEqual(foundIdx, Const(0)));
 
             Operand found = context.IMultiply(foundIdx, Const(GmemMapEntryWords));
-            if (cache2 != null)
-            {
-                context.Store(StorageKind.LocalMemory, cache2[0], baseLo);
-                context.Store(StorageKind.LocalMemory, cache2[1], baseHi);
-                context.Store(StorageKind.LocalMemory, cache2[2], span);
-                context.Store(StorageKind.LocalMemory, cache2[3], context.Load(StorageKind.LocalMemory, cache[3]));
-                context.Store(StorageKind.LocalMemory, cache2[4], context.Load(StorageKind.LocalMemory, cache[4]));
-                if (gtsContext.HasGlobalWrite)
-                {
-                    context.Store(StorageKind.LocalMemory, cache2[5], context.Load(StorageKind.LocalMemory, cache[5]));
-                }
-            }
             Operand dLo = MapWord(found, 4);
             Operand dHi = MapWord(found, 5);
-            context.Store(StorageKind.LocalMemory, cache[0], MapWord(found, 0));
-            context.Store(StorageKind.LocalMemory, cache[1], MapWord(found, 1));
-            context.Store(StorageKind.LocalMemory, cache[2], MapWord(found, 7));
-            context.Store(StorageKind.LocalMemory, cache[3], dLo);
-            context.Store(StorageKind.LocalMemory, cache[4], dHi);
-            if (gtsContext.HasGlobalWrite)
-            {
-                context.Store(StorageKind.LocalMemory, cache[5], foundIdx);
-            }
 
             Operand eLo = MapWord(found, 2);
             Operand eHi = MapWord(found, 3);

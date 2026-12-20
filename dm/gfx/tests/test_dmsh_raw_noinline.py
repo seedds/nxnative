@@ -81,30 +81,20 @@ def attribute(src, name):
 
 
 class RawNoinline(unittest.TestCase):
-    def test_mesh_keeps_the_search_inline(self):
-        for source in (SRC, raw_noinline(SRC)):
-            with self.subTest(already_noinline=source != SRC):
-                out = raw_noinline(source, stage='ms')
-                self.assertEqual(out, SRC)
-                self.assertEqual(raw_noinline(out, stage='ms'), out)
-
-    def test_other_stages_keep_one_search(self):
-        for stage in ('ts', 'vs', 'ps', 'cs', 'rt'):
-            with self.subTest(stage=stage):
-                self.assertEqual(raw_noinline(SRC, stage=stage), raw_noinline(SRC))
-
-    def test_marks(self):
-        out = raw_noinline(SRC)
-        self.assertEqual(attribute(out, 'dmsh_raw_find'), NOINLINE)
-        for name in ('_63', '_64', '_71'):
-            self.assertEqual(attribute(out, name), INLINE, name)   # the last entry's check and the access stay at each call
-        self.assertEqual(attribute(out, '_70'), INLINE, 'not named dmsh_raw_find')
-        self.assertEqual(out.replace(NOINLINE, INLINE), SRC)
+    def test_all_stages_keep_radix_find_inline(self):
+        noinl_src = SRC.replace(f'{INLINE}\nint dmsh_raw_find(', f'{NOINLINE}\nint dmsh_raw_find(')
+        for stage in ('', 'ms', 'ts', 'vs', 'ps', 'cs', 'rt'):
+            for source in (SRC, noinl_src):
+                with self.subTest(stage=stage, from_noinline=source != SRC):
+                    out = raw_noinline(source, stage=stage)
+                    self.assertEqual(out, SRC)
+                    self.assertEqual(attribute(out, 'dmsh_raw_find'), INLINE)
+                    self.assertEqual(raw_noinline(out, stage=stage), out)
 
     def test_unchanged(self):
         plain = HEAD + OTHER + helper('_71', '_70') + MAIN
         self.assertEqual(raw_noinline(plain), plain)
-        self.assertEqual(raw_noinline(raw_noinline(SRC)), raw_noinline(SRC))
+        self.assertEqual(raw_noinline(SRC), SRC)
 
     def test_const_subgroup_shuffle_folds_literals_only(self):
         src = (

@@ -329,8 +329,9 @@ static int target_row(const module_t *m, lock_t *out) {
         return 1;
     }
     if (!m->fps_target_ptr) return 0;
+    uint8_t copies = m->fps_target_copies > 1 && m->fps_target_copies <= 4 ? m->fps_target_copies : 1;
     *out = (lock_t){ "target frame rate", m->fps_target_ptr, m->fps_target_field,
-        m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };
+        m->fps_target_f32 ? FPS_F32 : FPS_I32, copies, 0 };
     return 1;
 }
 
@@ -425,7 +426,7 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 }
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
+static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock, nlg_lock, criterion[5]; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display; static uint64_t low_rate_flag;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
@@ -440,7 +441,11 @@ static void lock_find(void) {
                 lanoire.base = m->base; lanoire.clock = m->fps_target_ptr;
                 lanoire.field = m->fps_target_field; lanoire.skip = m->lanoire_render_skip;
             }
-        } else if (target_row(m, &target_lock)) { rows[nrow++] = &target_lock; base = m->base; }
+        } else if (target_row(m, &target_lock)) {
+            rows[nrow++] = &target_lock; base = m->base;
+            if (m->fps_low_rate_flag && m->fps_low_rate_flag >= m->data_off && m->fps_low_rate_flag < m->guest_size)
+                low_rate_flag = m->fps_low_rate_flag;
+        }
         if (m->fromsoft_flipper_table && m->fromsoft_flipper_count > 0 && m->fromsoft_flipper_count <= 32 &&
             (m->fromsoft_flipper_table & 3) == 0 && m->fromsoft_flipper_table >= m->ro_off &&
             m->fromsoft_flipper_table <= m->data_off &&
@@ -570,6 +575,16 @@ void dm_fps_lock_tick(void) {
     if (uq.base) unity_vsync_tick(target, src);
     if (lanoire.base) lanoire_tick(target, src);
     if (fs_flip.base) fromsoft_flipper_tick(target, src);
+    if (low_rate_flag) {
+        static int nlog_lrf;
+        uint64_t a = (uint64_t)(uintptr_t)(base + low_rate_flag);
+        uint8_t cur = 0, want = target < 40 ? 1 : 0;
+        if (rd(a, &cur, sizeof cur) && cur <= 1 && cur != want) {
+            uint8_t *p = (uint8_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog_lrf++ < 8) LOG("main: low-FPS mode flag %u → %u (%d fps; %s)", cur, want, target, src);
+        }
+    }
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet
@@ -635,7 +650,7 @@ void dm_fps_lock_tick(void) {
                 else if (L->kind == TICKS_U32) snprintf(now, sizeof now, "%u (%d fps)", want, target);
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
                 else snprintf(now, sizeof now, "%u%s", L->kind == FPS_F32 ? (unsigned)target : want, L->kind == FPS_F32 || L->kind == FPS_I32 ? " fps" : " vsyncs");
-                LOG("main: %s%s %s → %s (%s)", L->what, L->copies > 1 ? (c ? " (render thread)" : " (game thread)") : "", was, now, src); }
+                LOG("main: %s%s %s → %s (%s)", L->what, L->copies > 1 ? (!strncmp(L->what, "Unreal ", 7) ? (c ? " (render thread)" : " (game thread)") : (c ? " (backup)" : "")) : "", was, now, src); }
         }
     }
 }

@@ -163,12 +163,12 @@
 #define DMSH_RT_MEMBERSHIP 24
 
 // Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot), finds the pool
-// holding an address by a binary search over the table's starts and accesses the address plus the pool's delta through a physical storage buffer pointer
+// holding an address through a 4-level (9+9+9+9) page-table radix directory appended after the entries and accesses the address plus the pool's delta through a physical storage buffer pointer
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF
 #define DMSH_GMEM_MAP_LOG2 14
 #define DMSH_GMEM_MAP_ENTRIES 16384      // entries of the table (GlobalToStorage.GmemMapLog2 = 14), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
-#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then a 32-bit lookup hint and the byte span if the range fits in one 4 GiB window (0 otherwise)
-#define DMSH_GMEM_HINT_SHIFT 22          // the hint in entry (chunk & (entries - 1)) names the entry that holds all of this 4 MiB guest chunk: chunk in the high bits, entry index in the low 14, 0 = none. Tagged, so a colliding chunk searches
+#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then reserved word and byte span if the range fits in one 4 GiB window (0 otherwise)
+#define DMSH_GMEM_RADIX_WORD 131072      // word offset (entries * 8) of the 4-level 512-way radix directory (L0: 512 GiB, L1: 1 GiB, L2: 2 MiB, L3: 4 KiB; covers 0..256 TiB): 0 = unmapped, bit 31 set = leaf entry index, else child table word offset
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also sets the bit of its table entry in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset): a bitmap of the entries of the table bound beside it, bit i in 32-bit word i / 32. The host learns the pools from it
 #define DMSH_KIND_GMEM_LOG "gmem_log"    // that write log: the host gives each draw or dispatch its own, cleared (nvn_mtl.m gml_take)

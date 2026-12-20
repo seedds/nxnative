@@ -301,6 +301,14 @@ if lanoire_why:
 else:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_float(bytes(IMG), TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, None, '')
 FPS_TARGET_F32 = FPS_TARGET_PTR is not None
+FPS_TARGET_COPIES, FPS_LOW_RATE_FLAG = 1, None
+if NAME == 'main' and not fps_target_why:
+    anvil_lim, anvil_why = fps_target.find_anvil_limiter(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if anvil_why:
+        fps_target_why = anvil_why
+        if anvil_lim:
+            FPS_TARGET_PTR, FPS_TARGET_FIELD, FPS_LOW_RATE_FLAG, FPS_TARGET_COPIES = anvil_lim
+            FPS_TARGET_F32 = True
 if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
@@ -2333,6 +2341,8 @@ with open(P('fixups.tsv'), 'w') as f:
     if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
+    if FPS_TARGET_COPIES > 1: f.write(f'# FPS_TARGET_COPIES\t{FPS_TARGET_COPIES:#x}\n')
+    if FPS_LOW_RATE_FLAG is not None: f.write(f'# FPS_LOW_RATE_FLAG\t{FPS_LOW_RATE_FLAG:#x}\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)

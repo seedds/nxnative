@@ -122,19 +122,21 @@ class StorageBounds(unittest.TestCase):
         self.assertRegex(msl, r'\(\*spvDescriptorSet0\.cp_s0\)\._m0\[int\(_\d+\)\] = 0u;')
         self.assertEqual(msl.count('dmsh_sparse_storage_store('), 2, msl)   # definition + the unconditional word-1 store only
 
-    def test_raw_load_caches_pool_index_for_a_store_in_a_subroutine(self):
-        # CAL at 0x28 targets the STG at 0x48. Both functions use the same raw address.
+    def test_raw_load_and_subroutine_store_use_direct_radix_find(self):
+        # CAL at 0x28 targets the STG at 0x48. Both functions resolve raw addresses via inline dmsh_raw_find
+        # with no software cache, and the store logs the pool entry bit in gmem_log.
         call = 0xe260000000000000 | (0x48 - 0x30) << 20
         ret = 0xe32000000007000f
         body = code(s2r_tid(4), ldg(2, 4), sts(2, 8), call, EXIT, NOP, stg(4, 2), ret)
         _, msl, binds = self.translate(dict(stage='cs', shared=0x1000), body)
         self.assertIn(('gmem_log', True), [(b['kind'], b['rw']) for b in binds])
-        load = re.search(r'^int _\d+\([^\n]+thread uint& (_\d+)\)\n\{([\s\S]*?)^\}', msl, re.M)
+        load = re.search(r'^int _\d+\(thread const int& _\d+, thread const int& _\d+, device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
         self.assertIsNotNone(load, msl)
-        cached_index, load_body = load.groups()
-        lookup = re.search(r'int (_\d+) = dmsh_raw_find\(', load_body)
-        self.assertIsNotNone(lookup, load_body)
-        self.assertIn(f'{cached_index} = uint({lookup[1]});', load_body)
+        self.assertRegex(load.group(1), r'dmsh_raw_find\w*\(')
+        store = re.search(r'^void _\d+\(thread const int& _\d+, thread const int& _\d+, thread const int& _\d+, device _\d+& \w+, device _\d+& \w+\)\n\{([\s\S]*?)^\}', msl, re.M)
+        self.assertIsNotNone(store, msl)
+        self.assertRegex(store.group(1), r'dmsh_raw_find\w*\(')
+        self.assertIn('atomic_fetch_or_explicit(', store.group(1))
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_METAL'), 'set DMSH_TEST_METAL=1 to compile with the Metal compiler')
     def test_it_compiles(self):

@@ -250,6 +250,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 21 (two processes on APFS: A holds primary+alias+device+RO+extend and writes `A`, B fails with `ResultTargetLocked` on mount/device/RO/extend and `save_sync_after_exit` defers while B succeeds on user 2 and an independent save root, A commits `A` and exits, B and launcher acquire cleanly; `SIGKILL` crash release; pre-mount capacity extension; `O_CLOEXEC` across `execve`), `t_fs`, `t_fs_case`, `t_fs_commit_list`, `t_fs_mutation`, `t_save_sync_metadata`, and `t_account_save` (plain, ASan/UBSan, and TSan).
 - **Found on:** no single game; codebase save-integrity audit.
 
+### iOS terminates a suspended app holding a file lock
+
+- **Symptom:** iOS kills the app shortly after switching to another app (RunningBoard `0xdead10cc`, `SIGKILL`); crash reports show the main thread idle in `UIApplicationMain` while `<base>.lock` or `gpuarchiver.lock` is held.
+- **Cause:** the macOS cross-process `flock`s — `<base>.lock` in `dm/host/save_sync.c` (`save_store_acquire`), `gpuarchiver.lock` in `dm/gfx/nvn/nvn_gpuarchiver.m` (`nvn_gpuarchiver_claim`), and the cloud directory `flock` in `ss_store_conditional` — were compiled into iOS unconditionally, and iOS RunningBoard terminates apps suspended while holding file locks in shared containers (such as LiveContainer or `Documents/` exposed to Files).
+- **Fix:** gate OS `flock`s on `!TARGET_OS_IPHONE`. On iOS (one process per app container, in-process launcher, `NSFileCoordinator` for cloud writes), `save_store_acquire` / `save_store_acquire_temp` / `save_store_release` validate arguments without creating or locking `<base>.lock`, `ss_store_conditional` omits the directory `flock`, and `nvn_gpuarchiver_claim` snapshots earlier runs' `gpuarchiver-*` directories directly without opening `gpuarchiver.lock` (`nvn_mtl.m` logs `[RED]` only when `!old && lock_fd < 0`). macOS behavior is unchanged.
+- **Check:** `make -C dm/host/tests save-sync`, `make -C dm/gfx/tests check_t_gpuarchiver`, `dm/ios/tools/compile_check.py`, `nm` verification of zero `_flock` symbol references in compiled iOS objects, and `python3 dm/tools/tests/test_docs.py`. On-device LiveContainer confirmation pending.
+- **Found on:** no single game; LiveContainer-hosted iPhone 17 (iPhone OS 27.0.1) `0xdead10cc` crash reports on Animal Crossing: New Horizons 3.0.3 and Octopath Traveler II ([PR #4260](https://github.com/seedds/nxnative/pull/4260)).
+
 ### Cloud send could publish a torn multi-component save snapshot
 
 - **Symptom:** `[RED] save sync: snapshotting … failed (errno=…): not sent` on a failed component clone, or previously a published cloud archive mixing components from different committed states (for example, account save `1` with device save `2`, or updated save files with a stale `.size` record) after a concurrent `Commit` or `ExtendSaveData`.

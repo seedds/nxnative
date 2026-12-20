@@ -58,7 +58,8 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
 int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
-// Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
+// Process-level save store ownership (nonblocking OS-released flock on <base>.lock on macOS; no-op validator on iOS,
+// where one process runs per container and RunningBoard terminates an app suspended while holding a file lock, 0xdead10cc):
 // Prevents competing processes (two host runs, or a host and the Mac launcher's post-exit upload) from racing
 // on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
 // SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).

@@ -150,6 +150,16 @@ class ShadowInputs(unittest.TestCase):
                  '    return out;\n}\n')
         self.assertEqual(dmsh_vin.variant(fmnmx), (None, 'no integer input'))
 
+    def test_nested_cast_and_name_prefixes(self):
+        # m_1 and _1 share prefixes with the names used as integers, but stay plain float inputs.
+        use = ('    float4 _1 = in.m_1;\n'
+               '    float4 _10 = in.m_2;\n'
+               '    acc += _1 + float4(as_type<uint4>(in.m_10) + as_type<uint4>(as_type<int4>(_10.xyzw)));\n')
+        src = shader(['float4'] * 11).replace('    out.gl_Position = acc;', use + '    out.gl_Position = acc;')
+        v, sh = dmsh_vin.variant(src)
+        self.assertEqual(sh, [{'location': 2, 'uint': 16, 'sint': 18}, {'location': 10, 'uint': 17, 'sint': 19}])
+        self.compiles(v)
+
     def test_refusals(self):
         self.assertEqual(dmsh_vin.variant(shader(['float4']))[1], 'no integer input')
         no_input = re.sub(r'\nstruct main0_in\n\{\n.*?\n\};\n', '\n', shader(['uint4']), flags=re.S).replace('main0_in in [[stage_in]], ', '')

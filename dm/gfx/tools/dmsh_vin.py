@@ -28,15 +28,14 @@ _FMNMX_RE = re.compile(
 def _float_int_uses(members, body):
     """float4 inputs referenced via as_type<int|uint> directly or through a local initialized from in.<name>."""
     scan = _FMNMX_RE.sub('', body)
-    out = []
-    for t, n, l in members:
-        if t != 'float4': continue
-        if re.search(rf'\bas_type<u?int\d?>\(\s*in\.{n}\b', scan):
-            out.append((t, n, l)); continue
-        locs = set(re.findall(rf'\b(?:float\d?|uint\d?|int\d?)\s+([A-Za-z_]\w*)\s*=\s*in\.{n}\b', scan))
-        if any(re.search(rf'\bas_type<u?int\d?>\(\s*{lv}\b', scan) for lv in locs):
-            out.append((t, n, l))
-    return out
+    # Collect the casts once. A lookahead keeps a nested cast visible to the next match.
+    casts = re.findall(r'\bas_type<u?int\d?>\(\s*(?=([A-Za-z_]\w*)(?:\.(\w+))?)', scan)
+    if not casts: return []
+    used = {field for var, field in casts if var == 'in'}
+    names = {var for var, _ in casts}
+    aliases = re.findall(r'\b(?:float|u?int)\d?\s+([A-Za-z_]\w*)\s*=\s*in\.(\w+)', scan)
+    used.update(field for var, field in aliases if var in names)
+    return [m for m in members if m[0] == 'float4' and m[1] in used]
 
 def variant(msl):
     m = re.search(r'\nstruct main0_in\n\{\n(.*?)\n\};', msl, re.S)

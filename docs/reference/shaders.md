@@ -4387,6 +4387,13 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md#found-on-this-game), [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#found-on-this-game).
 - **Check:** `test_dmsh_fetch.py` (`OtherEntryPoints`: a `main0_d`, a copy of the body and a compile unit beside `main0_f`; `OutputMappingOnly`), `test_dmsh_side.py`, `test_shader_toolchain_cache.py`, `make -C dm/gfx/tests GAME=<id> check_t_feedback check_t_alpha check_t_logic`.
 
+### Repeated scans for integer uses of vertex inputs
+
+- **Symptom:** building vertex libraries spends CPU time in `dmsh_vin._float_int_uses` even when the Metal compile cache hits.
+- **Cause:** a vertex shader may reinterpret a `float4` input as integer bits. To choose shadow inputs, the builder searched the whole shader body for each attribute, then searched again for each local initialized from that attribute. This work grows with both source length and attribute count.
+- **Fix:** collect integer bit casts once, then match local names to input fields in a second pass. A lookahead leaves nested casts visible. Keep the FMNMX exclusion and select inputs in declaration order so shadow slots stay the same.
+- **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md#found-on-this-game).
+
 ### One compile for a vertex shader's libraries
 
 - **Symptom:** a cold Mac or iOS shader build spends most of its Metal compiles on vertex shaders' copies of one body. Breath of the Wild's 19,592 shaders took 21,552 compiles, 2,405 of the build's 3,692 CPU seconds (240 s of wall on an M5 Pro at `J=18`): 839 s of that went to pulling libraries and 109 s to shadow-input libraries, each a second and third compile of a body `<key>_b` already holds three times.

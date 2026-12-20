@@ -47,6 +47,7 @@ On the Mac (headless, docked): from a fresh save the opening movie with sound, t
 
 General changes first needed here; each applies to every game:
 
+- **[Repeated scans for integer uses of vertex inputs](../../../docs/reference/shaders.md#repeated-scans-for-integer-uses-of-vertex-inputs)** (resolved). The Mac shader stage for 2.3.0 fell from 743.6 to 523.3 s with an empty nxnative shader cache (M5, 10 workers, two runs per version on `b8b5b5f32`, opposite orders). All 66,087 Metal libraries matched byte for byte.
 - **Steam overlay presentation on macOS:** [Steam overlay on a Metal 4 present](../../../docs/reference/rendering.md#steam-overlay-on-a-metal-4-present). Verified on the base application through a derived profile, not the registered 2.3.0 build.
 - **Bezel Engine 2.9 archives** (`bea_members` reads inline entries): [Bezel Engine 2.9 archives keep their entries inline](../../../docs/reference/shaders.md#bezel-engine-29-archives-keep-their-entries-inline).
 - **Native-texture `GetOutputBuffer` returns the output index**, and a release of an index the client does not hold changes nothing (`hle_movie.c`): [`GetOutputBuffer` returns the output index in native-texture mode](../../../docs/reference/movies.md#getoutputbuffer-returns-the-output-index-in-native-texture-mode).

@@ -141,9 +141,20 @@ else:
 SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
-# Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
+# Profiles outside the repository (DM_GAMES_DIR, matching dm/games/game.py parse_games_dir; kept self-contained here for registry AST tests) may have a
 # patches.py of their own builds too; they are loaded after the repository's, under the same rule (a build ID claimed twice stops the rewrite)
-PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
+def _extra_games_dirs():
+    val = os.environ.get('DM_GAMES_DIR', '')
+    if not val: return []
+    if val.startswith('['):
+        import json
+        try: items = json.loads(val)
+        except ValueError: items = None
+        if isinstance(items, list) and all(isinstance(p, str) for p in items):
+            return [p for p in items if p]
+    if os.pathsep in val and os.path.isdir(val): return [val]
+    return [d for d in val.split(os.pathsep) if d]
+PATCH_FILES += [p for d in _extra_games_dirs() for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
 patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
@@ -159,7 +170,7 @@ def load_patches():
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
                 if os.path.basename(path) in SHARED: continue
                 profile = os.path.basename(os.path.dirname(path))
-                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + _extra_games_dirs()
                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
                 if getattr(m, kind, {}): table[profile] = getattr(m, kind)   # repository rules win for derived profiles; otherwise use the first external root

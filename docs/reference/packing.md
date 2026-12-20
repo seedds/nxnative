@@ -289,6 +289,14 @@
 - **Fix:** the NSP script sends each path list as a JSON array. The direct splitter CLI still accepts its original comma-separated arguments. A synthetic base, update and DLC under a path with a comma verify that all three shader sources reach the split.
 - **Found on:** [Pokémon: Let's Go, Pikachu!](../../dm/games/010003F003A34000/README.md#found-on-this-game) 1.0.2 (`010003F003A34000`).
 
+### A colon in the build path loses the provisional profile
+
+- **Symptom:** the NSP script surveys a game with no profile, prints the new profile's `mem_reserve` line, then stops with `[RED] no game profile <repository>/dm/games/<title ID>/game.tsv` although it has just written that profile. The NSP folder's name shows a `/` in Finder, as `Tomb Raider IV/V/VI` does.
+- **Cause:** Finder shows a `:` in a file name as `/`, so the folder's path holds a colon. The provisional (or derived) profile folder joined `DM_GAMES_DIR` with `os.pathsep` (`:`), and every `DM_GAMES_DIR` reader split it at `os.pathsep`, searching the fragments and falling back to `dm/games`.
+- **Fix:** `dm/games/game.py` adds `parse_games_dir` (used by `extra_dirs`) and `join_games_dir`, and `build_ipa_from_nsp.py` and `regress.py` go through them (`merge_prewarm_seeds.py` already calls `extra_dirs`; `patch_nso.py` carries the matching self-contained `_extra_games_dirs` parser inside its registry block). `join_games_dir` keeps the usual `os.pathsep`-delimited format for ordinary paths and switches to a JSON array whenever any entry holds `os.pathsep` or starts with `[`; `parse_games_dir` accepts a JSON array, a single existing directory path even when it holds `os.pathsep` (so direct user exports like the bring-up recipe work too), or the legacy `os.pathsep`-separated list.
+- **Check:** `dm/tools/tests/test_game_profile.py` (`GamesDirParsing`), `dm/tools/tests/test_patches.py` (`ExternalRegistry`), and `dm/tools/tests/test_nsp_work_dir.py` (`test_a_profile_folder_with_the_path_separator_loads_the_provisional_profile`).
+- **Found on:** Tomb Raider IV-VI Remastered (`0100BC101C896000`, no profile yet): [issue #4214](https://github.com/seedds/nxnative/issues/4214) (inferred from the code; the issue excerpt stops before the fallback path).
+
 ### The split shader tables differ from a game profile's
 
 - **Symptom:** the shader split stops with `the split shader tables differ from game profile <id>'s`, on the game version the profile registers.

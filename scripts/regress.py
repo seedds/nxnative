@@ -85,6 +85,7 @@ def load_module(name, path):   # a module from a file (another script or tool of
 
 
 bench = load_module('bench', REPO / 'scripts/bench.py')
+gamemod = load_module('game', REPO / 'dm/games/game.py')
 shader_regressions = load_module('shader_regressions', REPO / 'dm/gfx/tools/shader_regressions.py')
 usage = load_module('usage', REPO / 'dm/tools/usage.py')   # usage manifests and change impact (regress.py usage / impact)
 run_saves = load_module('run_saves', REPO / 'dm/tools/run_saves.py')   # cloud saves off in every run (run_env)
@@ -306,7 +307,7 @@ class Game:
     def env(self, tree):   # shader tools write profile tables: use a copy in the game's work folder, keeping the revision tree and the player's build untouched
         env = dict(os.environ, DM_GAME=self.id)
         prof = self.profile_dir(tree)
-        env.update(DM_GAMES_DIR=str(prof.parent), DM_GAMES_FIRST='1')
+        env.update(DM_GAMES_DIR=gamemod.join_games_dir([prof.parent]), DM_GAMES_FIRST='1')
         if self.kind == 'nvn' and not (prof / 'pso_pairs.tsv').is_file():
             pairs = self.build / 'shader/pso_pairs.tsv'
             if pairs.is_file(): env['DM_PSO_PAIRS'] = str(pairs)
@@ -375,7 +376,7 @@ class Game:
         if not (sdir / 'done.ok').is_file():
             part = sdir.with_name(skey + '.partial')
             shutil.rmtree(part, ignore_errors=True); (part / 'tables').mkdir(parents=True)
-            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=str(dst.parent), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
+            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=gamemod.join_games_dir([dst.parent]), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
             if (self.build / 'tools/dmhost').is_file() and self.patched:
                 senv.update(DM_OODLE_HOST=str(self.build / 'tools/dmhost'), DM_OODLE_MODULES=str(self.patched))
             if self.patched and (self.patched / 'nro').is_dir():
@@ -1031,9 +1032,9 @@ def modules_for(tree, g, rewrite, jobs):
         for ln in nro.read_text().splitlines():
             c = ln.split('\t')
             if ln.strip() and not ln.startswith(('#', 'refused\t')): src[c[0]] = nro.parent / (c[0] + '.nro')
-    extra_patches = [p for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    extra_patches = [p for d in gamemod.extra_dirs(mods) for p in sorted(d.glob('*/patches.py'))]
     profile_name = Path(mods.get('DM_GAME') or '-').name
-    profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [Path(d) / profile_name / 'game.tsv' for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+    profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [d / profile_name / 'game.tsv' for d in gamemod.extra_dirs(mods)]
     own = []
     for tsv in profile_tsvs:
         try: own.append([l for l in tsv.read_text(encoding='utf-8').splitlines() if l.startswith('build\t')])

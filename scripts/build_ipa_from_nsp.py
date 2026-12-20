@@ -2302,7 +2302,7 @@ def patch_files(repo, exe_dir, mods, game_id=None):
     its MATCH_CUTS are SDK-wide and apply to builds it does not name, as engine_patches.py's (engine-wide) do. The patches.py of profiles in DM_GAMES_DIR (a provisional profile's) count too, as patch_nso.py loads them"""
     ids = {build_id(exe_dir / m) for m in mods}
     selected = Path(game_id).name if game_id else None
-    extra = [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    extra = [p for d in gamemod.extra_dirs() for p in sorted(d.glob('*/patches.py'))]
     shared = [repo / 'dm/tools/sdk_patches.py', repo / 'dm/tools/engine_patches.py']   # their MATCH_CUTS apply to every game's module of a kind
     files = {}
     for p in shared + sorted((repo / 'dm/games').glob('*/patches.py')) + extra: files.setdefault(p.resolve(), p)
@@ -3479,7 +3479,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     def promote(derive, kind):
         nonlocal g, provisional, write_tables, env, promoted
         g, provisional, write_tables, promoted = derive(), True, True, kind; inputs[1] = True; inputs[2] = True
-        env = dict(env, DM_GAMES_DIR=os.pathsep.join([str(g.dir.parent), env.get('DM_GAMES_DIR', '')]), DM_GAMES_FIRST='1')
+        env = dict(env, DM_GAMES_DIR=gamemod.join_games_dir([g.dir.parent, *gamemod.extra_dirs(env)]), DM_GAMES_FIRST='1')
     if not write_tables and derive_dlc:
         dlckey = fingerprint(key, ('files', [Path(__file__)])) if key else None   # proof pins the comparison code as well as the registered tables and every split input
         if dlckey and reused(dlckf, dlckey) is not None:
@@ -4231,12 +4231,15 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     return f'cd {q(rd)} && ' + ' '.join(f'{k}={q(v)}' for k, v in renv.items()) + f' {q(host)} {q(patched)}' + (f' 2>&1 | tee {q(rd / "host.log")}' if partial else '')
 
 
+def games_dir_first(env, pdir):
+    """Prepend pdir to DM_GAMES_DIR in both os.environ and env so game.py, patch_nso.py, the shader tools, make and build_ipa.sh find the profile."""
+    os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = gamemod.join_games_dir([pdir, *gamemod.extra_dirs(), *gamemod.extra_dirs(env)])
+
+
 def merge_games_dir(env, dirs):
     """Ensure every profile root in dirs is on both os.environ and env DM_GAMES_DIR (and keep DM_GAMES_FIRST in sync)."""
-    have = [d for d in env.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
-    for d in [str(p) for p in dirs if p] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]:
-        if d not in have: have.append(d)
-    if have: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join(have)
+    joined = gamemod.join_games_dir([*gamemod.extra_dirs(env), *(p for p in dirs if p), *gamemod.extra_dirs()])
+    if joined: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = joined
     if os.environ.get('DM_GAMES_FIRST'): env['DM_GAMES_FIRST'] = os.environ['DM_GAMES_FIRST']
 
 
@@ -4943,7 +4946,7 @@ def _main(args, cleanup):
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
         # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         if force and gamemod.by_title(app, own):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
         g, provisional = gamemod.load(f'{app:016X}'), True
@@ -5036,7 +5039,7 @@ def _main(args, cleanup):
     if derived:   # the derived profile goes where a provisional one would, and every tool (game.py, make, build_ipa.sh) takes it first (DM_GAMES_FIRST)
         pdir = profile_folder(args, nsp_dir, app)
         disp = derive_profile(g, pdir / g.id, pkg_ver, dirs[pkg_ver], g.words('modules'), app, nup_label=nup_label)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
         g = gamemod.load(g.id)
         say(f'derived game profile for {pkg_ver} ({disp}): {g.dir}')
@@ -5188,7 +5191,7 @@ def _main(args, cleanup):
             # while keeping derived=False so registered build status and strict unreadable-file checks remain in effect.
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             write_tables = True
@@ -5198,7 +5201,7 @@ def _main(args, cleanup):
             derived = reason
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             say(f'{derived}: using a shader-only derived profile at {g.dir}; registered module fixes are preserved')

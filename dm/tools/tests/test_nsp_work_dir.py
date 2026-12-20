@@ -102,6 +102,50 @@ class WorkDir(unittest.TestCase):
             with self.assertRaisesRegex(nsp.BuildError, r'-o / OUT_IPA.*drive connected'): self.plan('-o', str(gone) + '/')
         self.assertFalse(gone.exists())
 
+    def test_a_profile_folder_with_the_path_separator_loads_the_provisional_profile(self):
+        # GitHub issue #4214: a ':' in the NSP folder's path (Finder shows it as '/') split DM_GAMES_DIR there, so after the survey the provisional profile just written
+        # was not found ("[RED] no game profile"). game.join_games_dir / parse_games_dir preserve colon-containing profile roots across main, --work-dir, --profile-out and merge_games_dir.
+        new_game = 0x0100BC101C896000   # no profile in dm/games
+        self.assertIsNone(game.by_title(new_game))
+        odd = self.tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI'; odd.mkdir()
+        fam = {'base': odd / 'base.nsp', 'updates': [], 'dlc': []}
+        def fake_write(pdir, app, facts, program_of=None):
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / 'game.tsv').write_text(
+                f'title_id\t{app:016X}\nprogram_id\t{app:016X}\nname\tTomb Raider\nipa\tTombRaider.ipa\n'
+                'app_category\tpublic.app-category.games\nbuild\tv0\t1.0.0\tmain=' + 'a' * 32 + '\n'
+                'package\tv0\nshader_versions\tv0\nmodules\tmain\nromfs_marker\tromfs.img\n'
+                'mem_reserve\t0xF0000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\n',
+                encoding='utf-8')
+            for name, text in nsp.EMPTY_TABLES.items(): (pdir / name).write_text(text, encoding='utf-8')
+        def run_to_prereqs(*opts):
+            seen = {}
+            def stop(env, *a): seen.update(env); raise Stop()
+            args = nsp.parse_args([*opts, '-k', str(self.tmp / 'prod.keys')])
+            os.environ.pop('DM_GAMES_DIR', None)
+            with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(new_game, fam)), \
+                 mock.patch.object(nsp, 'package_reader'), mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
+                 mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'BUILD_ROOT', ''), mock.patch.object(nsp, 'PROFILE_OUT', ''), \
+                 mock.patch.object(nsp, 'same_build', return_value=None), mock.patch.object(nsp, '_importable', return_value=True), mock.patch.object(nsp, 'check_capstone'), \
+                 mock.patch.object(nsp, 'survey', return_value={}), mock.patch.object(nsp, 'write_profile', side_effect=fake_write), \
+                 mock.patch.object(nsp, 'check_prereqs', side_effect=stop), mock.patch.object(nsp, 'say'):
+                with self.assertRaises(Stop): nsp.main(args)
+            return seen
+        for opts, where in (([str(odd)], odd / f'{new_game:016X}_build' / 'profile'),
+                            ([str(self.nsps), '--work-dir', str(odd / 'w')], odd / 'w' / 'profile'),
+                            ([str(self.nsps), '--profile-out', str(odd / 'p')], odd / 'p')):
+            with self.subTest(opts=opts[1:]):
+                seen = run_to_prereqs(*opts)
+                self.assertEqual(game.extra_dirs(seen)[0], where)
+                with mock.patch.dict(os.environ, {'DM_GAMES_DIR': seen['DM_GAMES_DIR']}, clear=False):
+                    self.assertEqual(game.load(f'{new_game:016X}').dir, where / f'{new_game:016X}')
+        # merge_games_dir preserves colon paths alongside ordinary roots.
+        other = self.tmp / 'other_profiles'
+        merged_env = {'DM_GAMES_DIR': game.join_games_dir([odd / 'p'])}
+        os.environ['DM_GAMES_DIR'] = str(other)
+        nsp.merge_games_dir(merged_env, [odd / 'w' / 'profile'])
+        self.assertEqual(game.extra_dirs(merged_env), [odd / 'p', odd / 'w' / 'profile', other])
+
     def test_out_folder_keeps_the_default_name(self):
         ipa, apps = profile_ipa(), self.tmp / 'Apps'; apps.mkdir()
         self.assertEqual(self.plan('-o', str(apps)), (self.nsps / f'{TID:016X}_build', apps / ipa))

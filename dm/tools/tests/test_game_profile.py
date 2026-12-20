@@ -269,5 +269,33 @@ class SnowdropPools(unittest.TestCase):
             self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text, gid)
 
 
+class GamesDirParsing(unittest.TestCase):
+    def test_plain_json_and_single_colon_directory(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import game
+        sep = os.pathsep
+        self.assertEqual(game.parse_games_dir(''), [])
+        self.assertEqual(game.parse_games_dir(f'/a{sep}/b'), [Path('/a'), Path('/b')])
+        self.assertEqual(game.join_games_dir(['/a', '', '/b', '/a']), f'/a{sep}/b')
+        colon = f'/tmp/Tomb Raider IV{sep}V{sep}VI/profile'
+        joined = game.join_games_dir([colon, '/other'])
+        self.assertTrue(joined.startswith('['), joined)
+        self.assertEqual(game.parse_games_dir(joined), [Path(colon), Path('/other')])
+        bracket = '[custom]/profile'
+        self.assertEqual(game.parse_games_dir(game.join_games_dir([bracket])), [Path(bracket)])
+        self.assertEqual(game.parse_games_dir(bracket), [Path(bracket)])   # malformed JSON falls back to plain path
+        with tempfile.TemporaryDirectory() as d:
+            odd = Path(d) / f'Tomb Raider IV{sep}V{sep}VI' / 'profile'
+            (odd / ID).mkdir(parents=True)
+            (odd / ID / 'game.tsv').write_text(TSV)
+            # Both a direct single-folder export (bring-up recipe) and a JSON-encoded list resolve cleanly.
+            for env_val in (str(odd), game.join_games_dir([odd, Path(d) / 'other'])):
+                with self.subTest(env_val=env_val):
+                    r = subprocess.run([sys.executable, str(GAME), 'dir', ID],
+                                       env={**os.environ, 'DM_GAMES_DIR': env_val}, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(Path(r.stdout.strip()).resolve(), (odd / ID).resolve())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -3336,9 +3336,10 @@ class ExternalRegistry(unittest.TestCase):
         p = root / self.gid / 'patches.py'; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
         return p
 
-    def registry(self, roots=None):
+    def registry(self, roots=None, *, raw=None):
         ns: dict[str, Any] = dict(__file__=str(self.tools / 'patch_nso.py'), os=os, glob=glob, importlib=importlib)   # exec adds the registry's tables to these globals
-        with mock.patch.dict(os.environ, DM_GAMES_DIR=os.pathsep.join(map(str, roots or [self.external]))):
+        val = game.join_games_dir(roots or [self.external]) if raw is None else raw
+        with mock.patch.dict(os.environ, DM_GAMES_DIR=val):
             exec(REGISTRY_CODE, ns)
         return ns['PATCHES'], ns['PATCH_WHERE']
 
@@ -3348,6 +3349,16 @@ class ExternalRegistry(unittest.TestCase):
         tables, where = self.registry()
         for kind in ('CUTS', 'OBS', 'FRAME_STEP'):
             self.assertIn(bid, tables[kind]); self.assertEqual(Path(where[kind, bid]), p)
+
+    def test_external_patches_under_path_separator_directory(self):
+        bid = '5e' * 16
+        odd = self.tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI' / 'profile'
+        p = self.patch_file(odd, f"CUTS = {{'{bid}': []}}\n")
+        for kw in ({'roots': [odd, self.external]}, {'raw': str(odd)}):
+            with self.subTest(kw=kw):
+                tables, where = self.registry(**kw)
+                self.assertIn(bid, tables['CUTS'])
+                self.assertEqual(Path(where['CUTS', bid]), p)
 
     def test_shared_rules_merge_by_module(self):
         (self.tools / 'sdk_patches.py').write_text("MATCH_CUTS = {'sdk': ['sdk rule']}\n")
@@ -3453,6 +3464,12 @@ class RewriteKey(unittest.TestCase):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide)
         with mock.patch.dict(os.environ, {'DM_GAMES_DIR': os.pathsep.join([str(tmp / 'profiles')] * 2)}):
             self.assertEqual(nsp.patch_files(REPO, tmp / 'exe', ['main']), sdk_wide + [mine])
+        odd = tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI' / 'profile'
+        odd_patch = odd / '0100000000000002/patches.py'; odd_patch.parent.mkdir(parents=True)
+        odd_patch.write_text(f"CUTS = {{'{bid}': []}}\n")
+        for val in (game.join_games_dir([odd, tmp / 'profiles']), str(odd)):
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': val}):
+                self.assertIn(odd_patch, nsp.patch_files(REPO, tmp / 'exe', ['main']))
 
 
 class LunarControlBufferTest(unittest.TestCase):

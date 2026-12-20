@@ -364,7 +364,9 @@ static void clear_only_barrier_transparency(void) {
     lc_push();
     g_game_barrier |= NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
     g_fb_bar++;
-    uint64_t full0 = g_bar_full, skip0 = g_bar_skip, t0, l0, t1, l1;
+    uint64_t full0 = g_bar_full, skip0 = g_bar_skip, mid0 = g_prim_mid, t0, l0, t1, l1;
+    int prim_defer = barrier_prim_on();
+    int entry_alias_flush = (resource_vis() & MTL4VisibilityOptionResourceAlias) && !(alias_scope() && sw_on(alias_scope()));
     mtl_lc_stats(&t0, &l0);
     R.rt = rt_o; R.has_rt = 1;
     S.tex[0][0] = tid_t;
@@ -372,14 +374,24 @@ static void clear_only_barrier_transparency(void) {
     mtl_lc_stats(&t1, &l1);
     CHECK(l1 - l0 == 1 && g_bar_full == full0 && g_bar_skip == skip0 + 1, "lc_land_group lands T relaxed without burning the full barrier");
     CHECK((g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT && g_last_end_relaxed == 1, "lc_land_group preserves GAME_BARRIER_FULL for the next draw pass");
-    rp_begin(); rp_end();
-    CHECK(g_bar_full == full0 + 1 && g_bar_skip == skip0 + 1 && g_game_barrier == 0, "draw pass after lc_land_group takes the full consumer barrier and clears g_game_barrier");
+    rp_begin();
+    if (prim_defer) {
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2 && g_game_barrier == 0 && g_prim_pend == !entry_alias_flush,
+              "draw pass after lc_land_group defers ORDER_PRIMITIVES into g_prim_pend and clears g_game_barrier");
+        ad_draw(pr_vs);
+        CHECK(g_prim_mid == mid0 + (uint64_t)!entry_alias_flush && g_prim_pend == 0,
+              "vertex shader draw after lc_land_group flushes the deferred ORDER_PRIMITIVES barrier");
+    } else {
+        CHECK(g_bar_full == full0 + 1 && g_bar_skip == skip0 + 1 && g_game_barrier == 0 && g_prim_pend == 0,
+              "draw pass after lc_land_group takes the full consumer barrier and clears g_game_barrier");
+    }
+    rp_end();
 
     // 1b. OP_BARRIER(ORDER_PRIMITIVES | INVALIDATE_TEXTURE) followed by OP_END landing a queued clear
     //     must preserve GAME_BARRIER_FULL for the next command list's draw pass.
     R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0.5, 1);
     lc_push();
-    full0 = g_bar_full; skip0 = g_bar_skip; mtl_lc_stats(&t0, &l0);
+    full0 = g_bar_full; skip0 = g_bar_skip; mid0 = g_prim_mid; mtl_lc_stats(&t0, &l0);
     nops = 0;
     *(int32_t *)op(OP_BARRIER, 4) = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
     op(OP_END, 0);
@@ -388,8 +400,35 @@ static void clear_only_barrier_transparency(void) {
     CHECK(l1 - l0 == 1 && g_bar_full == full0 && g_bar_skip == skip0 + 1 && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT,
           "OP_END lc_land after OP_BARRIER preserves GAME_BARRIER_FULL");
     R.rt = rt_o; R.has_rt = 1;
-    rp_begin(); rp_end();
-    CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0, "next command list draw pass takes the full consumer barrier");
+    rp_begin();
+    if (prim_defer) {
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2 && g_game_barrier == 0 && g_prim_pend == !entry_alias_flush,
+              "next command list draw pass defers ORDER_PRIMITIVES into g_prim_pend");
+        ad_draw(pr_vs);
+        CHECK(g_prim_mid == mid0 + (uint64_t)!entry_alias_flush && g_prim_pend == 0,
+              "next command list vertex shader draw flushes the deferred ORDER_PRIMITIVES barrier");
+    } else {
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_prim_pend == 0,
+              "next command list draw pass takes the full consumer barrier");
+    }
+    rp_end();
+
+    // 1c. When a prior relaxed pass wrote a buffer/storage (g_rp_wrote_buf), lc_land_group preserves both
+    //     ORDER_PRIMITIVES and g_rp_wrote_buf so the follow-up draw pass still takes an immediate full entry barrier.
+    if (!entry_alias_flush) {
+        g_rp_wrote_buf = 1;
+        R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.2, 0.8, 0.2, 1);
+        lc_push();
+        g_game_barrier |= NVN_BARRIER_ORDER_PRIMITIVES_BIT;
+        full0 = g_bar_full; skip0 = g_bar_skip;
+        lc_land();
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 1 && g_rp_wrote_buf == 1 && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT,
+              "lc_land preserves g_rp_wrote_buf and ORDER_PRIMITIVES across clear-only pass");
+        R.rt = rt_o; R.has_rt = 1;
+        rp_begin(); rp_end();
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_rp_wrote_buf == 0 && g_prim_pend == 0,
+              "draw pass after buffer write + lc_land takes immediate full entry barrier even with DM_NVN_BARRIER_PRIM");
+    }
 
     // 2. rp_flush (rp_begin_ex(1)) with ORDER_INDIRECT_DATA pending must also preserve GAME_BARRIER_FULL.
     R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
@@ -578,8 +617,11 @@ int main(void) { @autoreleasepool {
                 uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
                 lc_take(pr);
                 mtl_lc_stats(&t1, &l1);
-                CHECK((t1 - t0) == 1 && (l1 - l0) == 0,
-                      with_bar ? "bindless draw adopts writable target clear even after barrier" : "bindless draw adopts barrier-free waiting clear");
+                if (lc_sel_on() || !with_bar)
+                    CHECK((t1 - t0) == 1 && (l1 - l0) == 0,
+                          with_bar ? "bindless draw adopts writable target clear even after barrier" : "bindless draw adopts barrier-free waiting clear");
+                else
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands bindless waiting clear after barrier");
                 R.clear_c[0] = 0;
                 R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
                 lc_push(); R.rt = empty;
@@ -588,8 +630,11 @@ int main(void) { @autoreleasepool {
                 mtl_lc_stats(&t0, &l0);
                 lc_take(pr);
                 mtl_lc_stats(&t1, &l1);
-                CHECK((t1 - t0) == 0 && (l1 - l0) == (uint64_t)with_bar,
-                      with_bar ? "bindless draw lands unrelated waiting clear after barrier" : "bindless draw keeps unrelated barrier-free waiting clear");
+                if (lc_sel_on())
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == (uint64_t)with_bar,
+                          with_bar ? "bindless draw lands unrelated waiting clear after barrier" : "bindless draw keeps unrelated barrier-free waiting clear");
+                else
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands unrelated waiting clear on target switch");
                 mtl_sub_commit(); mtl_drain();
             }
             mtl_tex_release(&t); mtl_tex_release(&other);

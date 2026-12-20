@@ -54,6 +54,32 @@ class ScanFile(unittest.TestCase):
         self.assertTrue(extra[1].startswith('/sub/a.dict: the index'))
         self.assertEqual(out.count('/sub/a.dict'), 1); self.assertTrue(out.startswith('[RED] /sub/a.dict: the index') and out.endswith('(its shaders are left out)\n'))
 
+    def test_an_unreal_pak_whose_footer_is_not_read_is_named(self):
+        # GitHub issue #2134: a pak whose footer uepak.footer does not read (there, a version 9 footer before that layout was read) went to the generic scan, which
+        # read it whole and dropped it with no word, so a game whose shaders are in it ended its split with none and nothing pointed at the pak
+        def pak(back, version, ioff=0, isz=0):
+            tail = bytearray(0x100); struct.pack_into('<IIQQ', tail, 0x100 - back, 0x5A6F12E1, version, ioff, isz)
+            return bytes(0x1000) + tail
+        cases = (
+            ('magic where no footer has it', pak(0xd5, 13), 'no pak footer'),
+            ('a version not read', pak(0x2c, 13), 'pak version 13'),
+            ('index runs past the end', pak(0x2c, 4, ioff=0x2000, isz=0x100), 'runs past the end'),
+        )
+        for what, data, why in cases:
+            with self.subTest(what):
+                p = self.tmp / 'pakchunk0-Switch.pak'; p.write_bytes(data)
+                (rel, keys, pairs, extra), out = self.scan(p, 'Content/Paks/pakchunk0-Switch.pak')
+                assert isinstance(extra, tuple)
+                self.assertEqual((rel, keys, pairs, extra[0]), ('Content/Paks/pakchunk0-Switch.pak', {}, set(), 'unreadable'))
+                self.assertRegex(out, rf'^\[RED\] /Content/Paks/pakchunk0-Switch\.pak: an Unreal pak whose footer this reader does not read \(.*{why}.*\) \(its shaders are left out\)\n$')
+        q = self.tmp / 'data.pak'; q.write_bytes(bytes(0x1100))   # another engine's .pak, no Unreal magic: scanned as before, quietly
+        (_, keys, _, extra), out = self.scan(q, 'data.pak')
+        self.assertEqual((keys, extra, out), ({}, {}, ''))
+        with mock.patch.object(ss.uepak, 'footer', side_effect=OSError('I/O error')):
+            (_, keys, _, extra), out = self.scan(q, 'data.pak')
+        self.assertEqual(extra, ('unreadable', 'data.pak: OSError: I/O error', 1))
+        self.assertEqual(out, '[RED] data.pak: OSError: I/O error (its shaders are left out)\n')
+
     def test_exception_of_a_reader(self):
         p = self.tmp / 'a.dict'; p.write_bytes(index(1, 1))
         with mock.patch.object(ss, 'nlg_shaders', side_effect=IndexError('list index out of range')):

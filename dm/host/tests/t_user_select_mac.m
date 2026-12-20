@@ -29,9 +29,11 @@ static void *worker(void *arg) {
             (void)x;
             NSWindow *w = NSApp.modalWindow;
             c->level = w.level;
+            NSView *root = w.contentView;
+            if (!root) { [NSApp stopModalWithCode:NSModalResponseAbort]; return; }   // no alert window: the check on the result fails
             // the alert's buttons are the push buttons in its window: click the one with the wanted title
             NSMutableArray<NSButton *> *buttons = [NSMutableArray array];
-            NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:w.contentView];
+            NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:root];
             while (todo.count) {
                 NSView *v = todo.lastObject; [todo removeLastObject];
                 if ([v isKindOfClass:NSButton.class] && ((NSButton *)v).bezelStyle == NSBezelStylePush) [buttons addObject:(NSButton *)v];

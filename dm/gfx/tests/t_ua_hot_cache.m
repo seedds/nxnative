@@ -33,7 +33,7 @@ static void reset_ua_state(void) {
         free(g_ua_reg.keys); free(g_ua_reg.vals);
         memset(&g_ua_reg, 0, sizeof g_ua_reg); g_ua_reg.klen = sizeof(const void *);
     }
-    free(g_ua_pos.a); memset(&g_ua_pos, 0, sizeof g_ua_pos);
+    free(g_ua_pos.p); memset(&g_ua_pos, 0, sizeof g_ua_pos);
     g_nua_reg_ev = 0; g_ua_reg_ev_over = 0; g_ua_cell_gen_seq = 0;
     atomic_store(&g_ua_reg_gen, 0);
     os_unfair_lock_unlock(&g_ua_reg_lk);

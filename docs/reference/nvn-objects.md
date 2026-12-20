@@ -1757,3 +1757,11 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
 - **Fix:** general (`host`, `runtime`) in `dm/gfx/nvn/hle_nvn.c`: when an `nvnCommandBufferUpdateUniformBuffer` payload does not fit in the current segment and `n > 480`, split it into chunks so each `cmd_alloc` either fills the remaining segment (when `avail >= 512`) or requests at most `504` B (`<= 512` B `MIN_COMMAND_SIZE`), keeping the single-record fast path whenever the full update fits.
 - **Check:** `dm/gfx/tests/t_nvn.c` exercises an overflowing 1,856 B `UpdateUniformBuffer` against an 832 B ring tail with a `remaining < 512`-wrapping callback, verifying zero host-lent segments and intact uniform contents after GPU replay.
 - **Found on:** [Cars 3: Driven to Win](../../dm/games/0100744001588000/README.md#found-on-this-game) (`v131072` / `1.0.2`).
+
+### NVN2 DLSS builder getters (`nvnDlssNetworkBuilderGetMethod` and `nvnDlssNetworkBuilderGetFlags`)
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnDlssNetworkBuilderGetMethod` and `nvnDlssNetworkBuilderGetFlags` at boot when a Switch 2 game queries its `NVNdlssNetworkBuilder` before initializing the DLSS network.
+- **Cause:** `dm/gfx/nvn/hle_nvn.c` already stored `method` and `flags` on `dlss_builder_t` via `SetMethod` and `SetFlags`, but had not registered the corresponding getters (`GetMethod`, `GetFlags`).
+- **Fix:** general (`host`, `runtime`) in `dm/gfx/nvn/hle_nvn.c`: implement `nvnDlssNetworkBuilderGetMethod` (returning `b->method`) and `nvnDlssNetworkBuilderGetFlags` (returning `b->flags`).
+- **Check:** `dm/gfx/tests/t_dlss_scaler.m` verifies `SetMethod`/`GetMethod` and `SetFlags`/`GetFlags` round-trips, and live boot on [FATAL FRAME II: Crimson Butterfly REMAKE](../../dm/games/04005550254B8000/README.md#found-on-this-game) clears both `[RED]` lines.
+- **Found on:** [FATAL FRAME II: Crimson Butterfly REMAKE](../../dm/games/04005550254B8000/README.md#found-on-this-game) (`v524288` / `1.04.00`).

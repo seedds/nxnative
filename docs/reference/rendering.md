@@ -3070,6 +3070,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `check_t_vk_cmds` covers empty/barrier-only submits, idle host-side copy/overlap/fill/update/secondary execution, subsequent GPU visibility via indirect draw, >1 MiB GPU fallback, and busy-queue RAW ordering with empty-submit fence waits.
 - **Found on:** [Unavowed](../../dm/games/0100C18014DC0000/README.md#controls-tutorial-slowdown) (bgfx `BufferVK::update` submits one 32-byte staging copy and calls `vkQueueWaitIdle` per dynamic buffer update; Controls tutorial rose from 47.5 fps to 60.1 fps with zero empty display-link ticks).
 
+### Vulkan pipelines built when first drawn
+
+- **Symptom:** the frame rate drops for a moment when something is drawn for the first time (a new block, water, clouds, an effect), with lines such as `[vk] pipeline #69 built in 38.4 ms`. It happens again after an OS update, when Metal's shader cache is gone.
+- **Cause:** `vkCreateGraphicsPipelines` builds the Metal pipeline on the game's thread, and the game waits for it. Metal's shader cache makes a second build fast, but only for what this device has already built, and it is dropped on OS updates and under storage pressure. Unlike the NVN layer, the Vulkan layer kept no prewarm list.
+- **Fix:** [the Vulkan layer's list](../development.md#the-vulkan-layers-list): every pipeline built is noted as a recipe in `vk_pso_user.tsv`, and the next start builds the list on a background queue and hands each pipeline to the game when it creates it.
+- **Check:** `t_vk_cmds` (`test_pipeline_prewarm`) reads back every pipeline the test built as the same recipe and builds it from the recipe alone, builds a queued line with a specialization constant on a worker, hands it to the next pipeline with that recipe and draws with it, and checks that a line the game asks for first is built once and noted once.
+- **Found on:** Minecraft Switch 2 Edition (`04008A90274EC000`), update v262144, on an M2 Pro with macOS 27.3, 45 to 50 s from boot into the world. With Metal's shader cache removed and no list, 61 of 70 pipeline builds took 2 ms or more on the game's thread (median 8.7 ms, longest 156 ms, 1.2 s in all). With the list of the previous runs (73 lines) and the cache removed, the workers built all 73 in 0.3 s beside the loading game, and the game built only 7 new ones itself (0.15 s). With the list (80 lines) and the cache, the workers built them in 0.09 s and no build on the game's thread took 2 ms. These runs held built pipelines for the whole session; holding them only until handed out came later and was checked by the test only.
+
 ### Vulkan `vkMapMemory` leaks transient `MTLBuffer` allocations on guest threads
 
 - **Symptom:** `IOAccelerator (graphics)` dirty memory and region count grow steadily every frame (for example, +60 `rw-/rw-` 80–112 KiB regions/s, ~6.5 MB/s) even though `vkFreeMemory` runs and the host's reported Vulkan `buffer memory` stays flat.

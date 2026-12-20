@@ -493,6 +493,8 @@ DM_VIEWPORT_X	player	`-1.00` to `1.00` (default `0`): horizontal picture positio
 DM_VIEWPORT_Y	player	`-1.00` to `1.00` (default `0`): vertical picture position as a fraction of the available travel from center to either edge when `DM_VIEWPORT_CUSTOM=1` on iPhone and iPad (`front_ios.m`, `DmLayout.h`)
 DM_VK_CAPTURE	path	`=<dir>` (Mac) writes every SPIR-V module the game creates to `<dir>/<key>.spv`; the NSP script's Vulkan shader capture stage sets it
 DM_VK_LOG	diagnostic	`=1` logs Vulkan object creation in the Vulkan-on-Metal layer
+DM_VK_PSO	switch	`=0` turns off the Vulkan layer's pipeline prewarm: pipelines are neither noted in nor built ahead from `vk_pso_user.tsv`
+DM_VK_PSO_USER	path	The Vulkan layer's per-device list of pipelines built, built ahead at the next start (default: `vk_pso_user.tsv` in the parent of `DM_SAVE`)
 DM_VRR	switch	Host Switch 2 VRR (`vi::QueryDisplayVrrSupported` and `vi::SetLayerExtendedSwapInterval`, `hle_vi.c`, `hle_nvn.c`): `0` / `off` (default) answers no VRR so games keep whole present intervals; `1` / `auto` enables VRR on Mac screens whose current mode is variable-refresh at 120 Hz or more (unless `DM_PRESENT_LINK` pins the link below 120 Hz), docked too; `force` answers VRR on any Mac screen or headless run for testing. Suppressed when a frame step, 120 fps mode or present cap owns pacing. Mac only (never on iOS, where it is untested)
 DM_VSYNC_HZ	switch	`=<Hz>`: rate at which a host thread fires the vi vsync event when the display link does not drive it (default 60)
 DM_WATCH	diagnostic	`=<s>` dumps all threads after that many seconds (SIGALRM) and turns on the stall watchdog; off unless set

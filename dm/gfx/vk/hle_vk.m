@@ -24,6 +24,7 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_vi.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
@@ -366,6 +367,7 @@ static id<MTLEvent> g_ts_ev;
 static uint64_t g_ts_ev_val;
 static int g_ts_ok;   // 1 when classic Metal stage-boundary timestamp counter sampling is available
 
+static void warm_start(void);
 static void dev_init_once(void) {
     @autoreleasepool {
         g_dev = (__bridge id<MTLDevice>)mtl_device_classic();
@@ -387,6 +389,7 @@ static void dev_init_once(void) {
         }
         sh_load();
         VLOG("Metal device %s; %d shader table entries", g_dev.name.UTF8String, g_nsh);
+        warm_start();
     }
 }
 static void dev_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, dev_init_once); }
@@ -1595,23 +1598,215 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
 }
 // Specialization constants: SPIRV-Cross keeps each SpecId as a Metal function constant of the same index, and Metal builds no pipeline from a function that has constants
 // until they are given (Super Mario 3D All-Stars' Super Mario 64). The values the pipeline gives are set; the others keep the defaults the translation wrote
+// Pipeline prewarm. Metal turns a pipeline into machine code when the game creates it, and the game waits: 5 to 150 ms for one of Minecraft's, a dropped frame or more
+// each time something is drawn for the first time. Every pipeline built here is noted as one line, its recipe (the Metal descriptor it was built from), in vk_pso_user.tsv
+// beside the save directory (DM_VK_PSO_USER sets the path, DM_VK_PSO=0 turns it off). At the next start the noted lines are built on background threads from the first
+// Vulkan call on, and a pipeline the game then creates is handed the one already built; one the prewarm has not reached yet is built by the game itself, as before.
+// A built pipeline is held only until it is handed out: from then on the game's pipeline holds it, and a later one with the same recipe is built again (from Metal's
+// shader cache, a fraction of a millisecond), so the list never keeps a pipeline alive that the game has destroyed.
+// Not noted: pipelines with runtime-compiled shaders, tessellation and geometry pipelines (their recipes need more than the descriptor). A line whose function the shader
+// library no longer has (the shaders were translated again) is not built and stays in the file, harmless.
+static pthread_mutex_t g_warm_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_warm_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableDictionary<NSString *, id> *g_warm;   // recipe → its pipeline state until handed out, or g_warm_queued / g_warm_building / g_warm_known; nil while the prewarm is off
+static id g_warm_queued, g_warm_building, g_warm_known;   // g_warm_known: in the list, and built and handed out (or not buildable from its line): the game builds it
+static FILE *g_warm_file;
+static _Atomic uint64_t g_warm_hits, g_warm_built, g_warm_failed, g_warm_taken;
+static char g_fn_consts_tag;   // associated on a specialized id<MTLFunction>: the constants it was specialized with, as a recipe writes them
+static pthread_mutex_t g_spec_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, id<MTLFunction>> *g_spec_cache;   // "name<TAB>constants" → that function of the offline library, specialized (each is made once)
+
+static id<MTLFunction> spec_make(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSString *cs) {
+    NSString *key = lib == g_lib ? [NSString stringWithFormat:@"%@\t%@", name, cs] : nil;
+    id<MTLFunction> f = nil;
+    if (key) { pthread_mutex_lock(&g_spec_mu); f = g_spec_cache[key]; pthread_mutex_unlock(&g_spec_mu); if (f) return f; }
+    NSError *err = nil;
+    f = [lib newFunctionWithName:name constantValues:cv error:&err];
+    if (!f) { LOG("[vk] [RED] shader %s with its specialization constants: %s", name.UTF8String, err.localizedDescription.UTF8String); return nil; }
+    objc_setAssociatedObject(f, &g_fn_consts_tag, cs, OBJC_ASSOCIATION_RETAIN);
+    if (key) {
+        pthread_mutex_lock(&g_spec_mu);
+        if (!g_spec_cache) g_spec_cache = [NSMutableDictionary new];
+        if (g_spec_cache[key]) f = g_spec_cache[key]; else g_spec_cache[key] = f;
+        pthread_mutex_unlock(&g_spec_mu);
+    }
+    return f;
+}
 static id<MTLFunction> spec_fn(id<MTLLibrary> lib, id<MTLFunction> fn, const VkSpecializationInfo *si) {
     if (!fn || !fn.functionConstantsDictionary.count) return fn;
     if (!lib) lib = g_lib;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    for (MTLFunctionConstant *c in fn.functionConstantsDictionary.allValues)
+    NSMutableString *cs = [NSMutableString string];   // what was set, by constant index (a dictionary's order changes from one start to the next): index:type:value,
+    NSArray<MTLFunctionConstant *> *consts = [fn.functionConstantsDictionary.allValues sortedArrayUsingComparator:^NSComparisonResult(MTLFunctionConstant *x, MTLFunctionConstant *y) {
+        return x.index < y.index ? NSOrderedAscending : x.index > y.index ? NSOrderedDescending : NSOrderedSame;
+    }];
+    for (MTLFunctionConstant *c in consts)
         for (uint32_t i = 0; si && i < si->mapEntryCount; i++) {
             const VkSpecializationMapEntry *e = &si->pMapEntries[i];
             if (e->constantID != c.index || e->offset + e->size > si->dataSize) continue;
             const uint8_t *v = (const uint8_t *)si->pData + e->offset; uint32_t w = 0; memcpy(&w, v, e->size < 4 ? e->size : 4);
-            if (c.type == MTLDataTypeBool) { bool b = w != 0; [cv setConstantValue:&b type:MTLDataTypeBool atIndex:c.index]; }   // a VkBool32
+            if (c.type == MTLDataTypeBool) { bool b = w != 0; [cv setConstantValue:&b type:MTLDataTypeBool atIndex:c.index]; w = b; }   // a VkBool32
             else if (c.type == MTLDataTypeInt || c.type == MTLDataTypeUInt || c.type == MTLDataTypeFloat) [cv setConstantValue:&w type:c.type atIndex:c.index];
-            else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
+            else { RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type); continue; }
+            [cs appendFormat:@"%lu:%lu:%x,", (unsigned long)c.index, (unsigned long)c.type, w];
         }
-    NSError *err = nil;
-    id<MTLFunction> f = [lib newFunctionWithName:fn.name constantValues:cv error:&err];
-    if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
-    return f;
+    return spec_make(lib, fn.name, cv, cs);
+}
+
+// A recipe: R, then the vertex and fragment function (name, constants), vertex attributes, vertex buffer layouts, colour attachments, and the rest, tab-separated.
+// It is read back from the descriptor, so it holds what Metal builds from, however the pipeline got there. "-" stands for none. C and the function: a compute pipeline
+static NSString *fn_recipe(id<MTLFunction> f) {
+    if (!f) return @"-\t-";
+    NSString *cs = objc_getAssociatedObject(f, &g_fn_consts_tag);
+    return [NSString stringWithFormat:@"%@\t%@", f.name, cs.length ? cs : @"-"];
+}
+static NSString *pso_recipe(MTLRenderPipelineDescriptor *pd) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"R\t%@\t%@\t", fn_recipe(pd.vertexFunction), fn_recipe(pd.fragmentFunction)];
+    MTLVertexDescriptor *vd = pd.vertexDescriptor; NSUInteger n0 = s.length;
+    for (NSUInteger i = 0; vd && i < 31; i++) {
+        MTLVertexAttributeDescriptor *a = vd.attributes[i];
+        if (a.format != MTLVertexFormatInvalid) [s appendFormat:@"%lu:%lu:%lu:%lu,", i, (unsigned long)a.format, (unsigned long)a.offset, (unsigned long)a.bufferIndex];
+    }
+    [s appendString:s.length == n0 ? @"-\t" : @"\t"]; n0 = s.length;
+    for (NSUInteger i = 0; vd && i < 31; i++) {
+        MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+        if (l.stride) [s appendFormat:@"%lu:%lx:%lu:%lu,", i, (unsigned long)l.stride, (unsigned long)l.stepFunction, (unsigned long)l.stepRate];
+    }
+    [s appendString:s.length == n0 ? @"-\t" : @"\t"]; n0 = s.length;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[i];
+        if (c.pixelFormat == MTLPixelFormatInvalid) continue;
+        [s appendFormat:@"%lu:%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu,", i, (unsigned long)c.pixelFormat, (unsigned long)c.writeMask, c.blendingEnabled ? 1 : 0,
+            (unsigned long)c.sourceRGBBlendFactor, (unsigned long)c.destinationRGBBlendFactor, (unsigned long)c.rgbBlendOperation,
+            (unsigned long)c.sourceAlphaBlendFactor, (unsigned long)c.destinationAlphaBlendFactor, (unsigned long)c.alphaBlendOperation];
+    }
+    [s appendString:s.length == n0 ? @"-\t" : @"\t"];
+    [s appendFormat:@"%lu:%lu:%lu:%d:%d:%lu:%d", (unsigned long)pd.depthAttachmentPixelFormat, (unsigned long)pd.stencilAttachmentPixelFormat, (unsigned long)pd.rasterSampleCount,
+        pd.alphaToCoverageEnabled ? 1 : 0, pd.alphaToOneEnabled ? 1 : 0, (unsigned long)pd.inputPrimitiveTopology, pd.rasterizationEnabled ? 1 : 0];
+    return s;
+}
+// The function a recipe names, from the offline library, specialized as noted. *ok = 0: the library has no such function, or its constants do not parse
+static id<MTLFunction> warm_fn(NSString *name, NSString *cs, int *ok) {
+    if ([name isEqualToString:@"-"]) return nil;
+    id<MTLFunction> fn = [g_lib newFunctionWithName:name];
+    if (!fn) { *ok = 0; return nil; }
+    if (!fn.functionConstantsDictionary.count) return fn;
+    if ([cs isEqualToString:@"-"]) cs = @"";
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    for (NSString *e in [cs componentsSeparatedByString:@","]) {
+        unsigned long idx, type; unsigned w;
+        if (!e.length) continue;
+        if (sscanf(e.UTF8String ?: "", "%lu:%lu:%x", &idx, &type, &w) != 3) { *ok = 0; return nil; }
+        if (type == MTLDataTypeBool) { bool b = w != 0; [cv setConstantValue:&b type:MTLDataTypeBool atIndex:idx]; }
+        else [cv setConstantValue:&w type:(MTLDataType)type atIndex:idx];
+    }
+    fn = spec_make(g_lib, name, cv, cs);
+    if (!fn) *ok = 0;
+    return fn;
+}
+static MTLRenderPipelineDescriptor *warm_desc(NSArray<NSString *> *f) {
+    if (f.count != 9) return nil;
+    int ok = 1;
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = warm_fn(f[1], f[2], &ok); pd.fragmentFunction = warm_fn(f[3], f[4], &ok);
+    if (!ok || !pd.vertexFunction) return nil;
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (NSString *e in [f[5] componentsSeparatedByString:@","]) {
+        unsigned long i, fmt, off, buf;
+        if (!e.length || [e isEqualToString:@"-"]) continue;
+        if (sscanf(e.UTF8String ?: "", "%lu:%lu:%lu:%lu", &i, &fmt, &off, &buf) != 4 || i >= 31) return nil;
+        vd.attributes[i].format = fmt; vd.attributes[i].offset = off; vd.attributes[i].bufferIndex = buf;
+    }
+    for (NSString *e in [f[6] componentsSeparatedByString:@","]) {
+        unsigned long i, stride, step, rate;
+        if (!e.length || [e isEqualToString:@"-"]) continue;
+        if (sscanf(e.UTF8String ?: "", "%lu:%lx:%lu:%lu", &i, &stride, &step, &rate) != 4 || i >= 31) return nil;
+        vd.layouts[i].stride = stride; vd.layouts[i].stepFunction = step; vd.layouts[i].stepRate = rate;
+    }
+    pd.vertexDescriptor = vd;
+    for (NSString *e in [f[7] componentsSeparatedByString:@","]) {
+        unsigned long i, pf, wm, srgb, drgb, rgbop, sa, da, aop; int be;
+        if (!e.length || [e isEqualToString:@"-"]) continue;
+        if (sscanf(e.UTF8String ?: "", "%lu:%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu", &i, &pf, &wm, &be, &srgb, &drgb, &rgbop, &sa, &da, &aop) != 10 || i >= 8) return nil;
+        MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[i];
+        c.pixelFormat = pf; c.writeMask = wm; c.blendingEnabled = be != 0;
+        c.sourceRGBBlendFactor = srgb; c.destinationRGBBlendFactor = drgb; c.rgbBlendOperation = rgbop;
+        c.sourceAlphaBlendFactor = sa; c.destinationAlphaBlendFactor = da; c.alphaBlendOperation = aop;
+    }
+    unsigned long dpf, spf, samples, topo; int a2c, a2o, raster;
+    if (sscanf(f[8].UTF8String ?: "", "%lu:%lu:%lu:%d:%d:%lu:%d", &dpf, &spf, &samples, &a2c, &a2o, &topo, &raster) != 7) return nil;
+    pd.depthAttachmentPixelFormat = dpf; pd.stencilAttachmentPixelFormat = spf; pd.rasterSampleCount = samples;
+    pd.alphaToCoverageEnabled = a2c != 0; pd.alphaToOneEnabled = a2o != 0; pd.inputPrimitiveTopology = topo; pd.rasterizationEnabled = raster != 0;
+    return pd;
+}
+// One line of the list, on a prewarm worker: skipped when the game asked for it first
+static void warm_one(NSString *line) {
+    pthread_mutex_lock(&g_warm_mu);
+    int mine = g_warm[line] == g_warm_queued;
+    if (mine) g_warm[line] = g_warm_building;
+    pthread_mutex_unlock(&g_warm_mu);
+    if (!mine) { atomic_fetch_add(&g_warm_taken, 1); return; }
+    id pso = nil;
+    @autoreleasepool {
+        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"]; NSString *again = nil; NSError *err = nil;
+        if ([f[0] isEqualToString:@"R"]) {
+            MTLRenderPipelineDescriptor *pd = warm_desc(f);
+            if (pd && [(again = pso_recipe(pd)) isEqualToString:line]) pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        } else if ([f[0] isEqualToString:@"C"] && f.count == 3) {
+            int ok = 1; id<MTLFunction> fn = warm_fn(f[1], f[2], &ok);
+            if (fn && [(again = [@"C\t" stringByAppendingString:fn_recipe(fn)]) isEqualToString:line]) pso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        }
+        if (again && ![again isEqualToString:line]) RED1("pipeline prewarm: a line reads back differently (%s / %s)", line.UTF8String, again.UTF8String);
+    }
+    pthread_mutex_lock(&g_warm_mu);
+    g_warm[line] = pso ?: g_warm_known;   // a line that does not build is still in the list: the game builds it and it is not noted again
+    pthread_cond_broadcast(&g_warm_cv);
+    pthread_mutex_unlock(&g_warm_mu);
+    atomic_fetch_add(pso ? &g_warm_built : &g_warm_failed, 1);
+}
+static void warm_start(void) {
+    const char *on = getenv("DM_VK_PSO"), *u = getenv("DM_VK_PSO_USER"), *save = getenv("DM_SAVE");
+    if ((on && !strcmp(on, "0")) || !g_lib || g_warm) return;
+    NSString *path = u && *u ? @(u) : save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"vk_pso_user.tsv"] : nil;
+    if (!path) return;
+    g_warm_queued = [NSObject new]; g_warm_building = [NSObject new]; g_warm_known = [NSObject new];
+    NSMutableDictionary *warm = [NSMutableDictionary new];
+    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray<NSString *> *lines = [NSMutableArray new];
+    for (NSString *l in [txt componentsSeparatedByString:@"\n"])
+        if (l.length && ![l hasPrefix:@"#"] && !warm[l]) { warm[l] = g_warm_queued; [lines addObject:l]; }
+    g_warm_file = fopen(path.fileSystemRepresentation, "a");
+    if (!g_warm_file) { VLOG("[RED] pipeline prewarm: cannot write %s: %s", path.UTF8String, strerror(errno)); return; }
+    if (!txt.length) { fprintf(g_warm_file, "# Vulkan pipelines built on this device, one recipe per line, built ahead at the next start (DM_VK_PSO=0 turns it off; delete the file to start afresh)\n"); fflush(g_warm_file); }
+    g_warm = warm;
+    VLOG("pipeline prewarm: %lu pipelines listed in %s%s", (unsigned long)lines.count, path.UTF8String, lines.count ? ", building them in the background" : "");
+    if (!lines.count) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dispatch_apply(lines.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { warm_one(lines[i]); });
+        VLOG("pipeline prewarm: %llu of %lu built in %.0f ms (%llu not built, %llu the game asked for first)", (unsigned long long)g_warm_built, (unsigned long)lines.count,
+             (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, (unsigned long long)g_warm_failed, (unsigned long long)g_warm_taken);
+    });
+}
+// The pipeline the prewarm built for a recipe; waits while a worker builds it. nil: the caller builds it (a line not reached yet is taken from the workers) and calls warm_note
+static id warm_take(NSString *recipe) {
+    pthread_mutex_lock(&g_warm_mu);
+    id v;
+    while ((v = g_warm[recipe]) == g_warm_building) pthread_cond_wait(&g_warm_cv, &g_warm_mu);
+    if (v == g_warm_queued) { g_warm[recipe] = g_warm_building; v = nil; }
+    else if (v == g_warm_known) v = nil;
+    else if (v) g_warm[recipe] = g_warm_known;   // handed out: the game's pipeline holds it from here
+    pthread_mutex_unlock(&g_warm_mu);
+    if (v) atomic_fetch_add(&g_warm_hits, 1);
+    return v;
+}
+static void warm_note(NSString *recipe, id pso) {
+    pthread_mutex_lock(&g_warm_mu);
+    id v = g_warm[recipe];
+    if (!v && pso) { fprintf(g_warm_file, "%s\n", recipe.UTF8String); fflush(g_warm_file); }   // a new one: noted for the next start
+    if (pso || v) g_warm[recipe] = g_warm_known;
+    pthread_cond_broadcast(&g_warm_cv);
+    pthread_mutex_unlock(&g_warm_mu);
 }
 static void pipe_layout_hold(VkPipeline p, VkPipelineLayout layout) {
     if (!layout) return;
@@ -1735,7 +1930,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     @autoreleasepool {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         char keys[64] = ""; int dual = dual_source(ci->pColorBlendState), lacking = 0;   // lacking: the pipeline requests a fragment stage whose Metal function is missing from the library
-        int geom_vp = 0, geom = 0;
+        int geom_vp = 0, geom = 0, rt_used = 0;   // rt_used: a stage has a runtime-compiled shader (its pipeline is not noted for the prewarm)
         const VkPipelineShaderStageCreateInfo *vs_stage = NULL, *tc_stage = NULL, *te_stage = NULL, *gs_stage = NULL;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s];
@@ -1750,6 +1945,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         if (tess && geom) { geom = 0; gs_stage = NULL; }   // combined tessellation + geometry not implemented
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
+            if (m->rt) rt_used = 1;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
                 vs_stage = st;
                 const shinfo *si = shader_entry(m, st);
@@ -1967,7 +2163,12 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             mpd.stencilAttachmentPixelFormat = pd.stencilAttachmentPixelFormat;
             p->pso = [g_dev newRenderPipelineStateWithMeshDescriptor:mpd options:MTLPipelineOptionNone reflection:NULL error:&err];
         } else {
-            p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            NSString *recipe = g_warm && !tess && !rt_used ? pso_recipe(pd) : nil;
+            if (recipe) p->pso = warm_take(recipe);
+            if (!p->pso) {
+                p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+                if (recipe) warm_note(recipe, p->pso);
+            }
         }
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
         else if ((geom && (!ab_init(p, ST_TESS_VERT, geom_vtx_fn, p->vs) || !ab_init(p, ST_GEOM, geom_mesh_fn, p->gs))) ||
@@ -1982,7 +2183,13 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
 }
 VKB(vkCreateGraphicsPipelines, VkResult, VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
     (void)d; (void)c; (void)a; dev_init();
-    for (uint32_t i = 0; i < n; i++) out[i] = pipe_make(&ci[i]);   // a pipeline Metal refuses is still handed out: its draws are skipped
+    for (uint32_t i = 0; i < n; i++) {   // a pipeline Metal refuses is still handed out: its draws are skipped
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        out[i] = pipe_make(&ci[i]);
+        uint64_t us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;   // the game waits for it: a frame of 16.7 ms has no room for a slow build
+        static uint64_t total_us; static unsigned nbuilt; total_us += us; nbuilt++;
+        if (us >= 2000) LOG("[vk] pipeline #%u built in %.1f ms (all %u so far: %.0f ms)", nbuilt, us / 1000.0, nbuilt, total_us / 1000.0);
+    }
     return VK_SUCCESS;
 }
 // A compute pipeline uses the shader's full local size; reducing it would change gl_LocalInvocationID.
@@ -2002,7 +2209,12 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
     }
     @autoreleasepool {
         id<MTLFunction> fn = spec_fn(shader_lib(m, si), stage_fn, st->pSpecializationInfo); NSError *err = nil;
-        if (fn) p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        NSString *recipe = g_warm && fn && !m->rt ? [@"C\t" stringByAppendingString:fn_recipe(fn)] : nil;
+        if (recipe) p->cpso = warm_take(recipe);
+        if (fn && !p->cpso) {
+            p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+            if (recipe) warm_note(recipe, p->cpso);
+        }
         if (!p->cpso) { LOG("[vk] [RED] cannot build the compute pipeline (%s): %s", m->key, err ? err.localizedDescription.UTF8String : "no function"); return p; }
         NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;
         if (n > p->cpso.maxTotalThreadsPerThreadgroup) {
@@ -4523,9 +4735,9 @@ static void frame_end(void) {
     static uint64_t pd, pp, ps, pc, pdisp, pq, psdisp;
     uint64_t f = ++g_frames, dr = g_n_draw, pa = g_n_pass, su = g_n_submit, co = g_n_copy, di = g_n_disp, sk = g_n_skip, sd = g_n_skip_disp;
     if (f <= 3 || f % 300 == 0)
-        VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu, buffer memory %.1f MB",
+        VLOG("frame %llu: draws %llu (skipped %llu), dispatches %llu (skipped %llu), passes %llu, submits %llu, copies %llu (since the last record, %llu frames); pipelines so far %llu (%llu from the prewarm), buffer memory %.1f MB",
              (unsigned long long)f, (unsigned long long)(dr - pd), (unsigned long long)(sk - pq), (unsigned long long)(di - pdisp), (unsigned long long)(sd - psdisp),
-             (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, g_mem_bytes / 1048576.0);
+             (unsigned long long)(pa - pp), (unsigned long long)(su - ps), (unsigned long long)(co - pc), (unsigned long long)(f <= 3 ? 1 : 300), (unsigned long long)g_n_pso, (unsigned long long)g_warm_hits, g_mem_bytes / 1048576.0);
     if (f <= 3 || f % 300 == 0) { pd = dr; pp = pa; ps = su; pc = co; pdisp = di; pq = sk; psdisp = sd; }
     dm_guest_frame_tick();
 }

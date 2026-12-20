@@ -599,6 +599,65 @@ static void test_extended_dynamic_state(VkRenderPass rp, VkFramebuffer fb, VkIma
     h_vkDestroyShaderModule(dev, vs, NULL); h_vkDestroyShaderModule(dev, pfs, NULL);
 }
 
+// The pipeline prewarm: every pipeline the test built is noted, each noted render pipeline reads back as the same recipe and builds from it alone, and at a next start
+// a line built ahead is handed to the pipeline the game creates; a line the game asks for first is built once, by the game
+static NSArray<NSString *> *warm_lines(NSString *path) {
+    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray<NSString *> *lines = [NSMutableArray new];
+    for (NSString *l in [txt componentsSeparatedByString:@"\n"]) if (l.length && ![l hasPrefix:@"#"]) [lines addObject:l];
+    CHECK([txt hasPrefix:@"# "], "the list starts with its header");
+    return lines;
+}
+static void test_pipeline_prewarm(NSString *path, VkShaderModule vs) {
+    NSArray<NSString *> *lines = warm_lines(path);
+    CHECK(lines.count >= 5, "the pipelines built are noted in the list (%lu lines)", (unsigned long)lines.count);
+    int round = 1, built = 1;
+    for (NSString *l in lines) {
+        NSArray<NSString *> *f = [l componentsSeparatedByString:@"\t"];
+        if (![f[0] isEqualToString:@"R"]) continue;
+        MTLRenderPipelineDescriptor *pd = warm_desc(f);
+        if (!pd || ![pso_recipe(pd) isEqualToString:l]) { round = 0; fprintf(stderr, "does not read back: %s\n", l.UTF8String); continue; }
+        NSError *e = nil; built &= [g_dev newRenderPipelineStateWithDescriptor:pd error:&e] != nil;
+    }
+    CHECK(round, "every noted render pipeline reads back as the same recipe");
+    CHECK(built, "and Metal builds it from the recipe alone");
+
+    VkShaderModule sfs = module_of_fn("t_spec_fs", "000000000000000f");
+    VkBool32 on = VK_TRUE; VkSpecializationMapEntry me = {0, 0, sizeof on}; VkSpecializationInfo spi = {1, &me, sizeof on, &on};
+    VkPipelineShaderStageCreateInfo st[2] = {stage(VK_SHADER_STAGE_VERTEX_BIT, vs), stage(VK_SHADER_STAGE_FRAGMENT_BIT, sfs)};
+    st[1].pSpecializationInfo = &spi;
+    VkRenderPass rp = color_pass(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT);
+    VkPipeline first = make_pipe(rp, st, 2, 0);
+    NSArray<NSString *> *after = warm_lines(path);
+    NSString *line = after.lastObject;
+    CHECK(first->pso && after.count == lines.count + 1 && [line containsString:@"\tt_spec_fs\t0:53:1,\t"], "a specialized pipeline is noted with its constant (%s)", line.UTF8String);
+
+    pthread_mutex_lock(&g_warm_mu); g_warm[line] = g_warm_queued; pthread_mutex_unlock(&g_warm_mu);   // the list as it stands at a next start
+    uint64_t built0 = g_warm_built; warm_one(line);
+    id warmed = g_warm[line];
+    CHECK(g_warm_built == built0 + 1 && [warmed conformsToProtocol:@protocol(MTLRenderPipelineState)], "a prewarm worker builds a queued line, specialization constant included");
+    uint64_t hits0 = g_warm_hits;
+    VkPipeline again = make_pipe(rp, st, 2, 0);
+    CHECK(g_warm_hits == hits0 + 1 && again->pso == warmed, "the pipeline the game creates next is the one the prewarm built");
+    CHECK(g_warm[line] == g_warm_known, "and the list holds it no longer: the game's pipeline does");
+    VkPipeline third = make_pipe(rp, st, 2, 0);
+    CHECK(third->pso != nil && third->pso != warmed && g_warm_hits == hits0 + 1, "a later pipeline with the same recipe is built again, not taken from the list");
+    VkImage im = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkFramebuffer fb = new_fb(rp, new_view(im, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT), 4, 4);
+    VkCommandBuffer cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    begin_pass(cb, rp, fb, 4, 4, VK_SUBPASS_CONTENTS_INLINE); h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, again); h_vkCmdDraw(cb, 3, 1, 0, 0);
+    h_vkCmdEndRenderPass(cb); run(cb);
+    uint8_t px[64]; download(im, 4, 4, px);
+    CHECK(all_near(px, 16, 0, 255, 0, 255), "it draws with the constant it was noted with (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+
+    pthread_mutex_lock(&g_warm_mu); g_warm[line] = g_warm_queued; pthread_mutex_unlock(&g_warm_mu);
+    uint64_t taken0 = g_warm_taken;
+    VkPipeline mine = make_pipe(rp, st, 2, 0);
+    warm_one(line);
+    CHECK(mine->pso != nil && g_warm_taken == taken0 + 1 && g_warm[line] == g_warm_known, "a queued line the game asks for first is built by the game, and the worker skips it");
+    CHECK(warm_lines(path).count == after.count, "a pipeline the list already has is not noted again");
+}
+
 int main(void) {
     dev = &g_device; queue = &g_queue;
     @autoreleasepool {
@@ -614,9 +673,15 @@ int main(void) {
                 "struct TPosColOut { float4 p [[position]]; float4 c; };\n"
                 "vertex TPosColOut t_poscol_vs(TPosColIn in [[stage_in]]) { return {float4(in.p, 1.0), in.c}; }\n"
                 "fragment float4 t_col_fs(TPosColOut in [[stage_in]]) { return in.c; }\n"
-                "fragment float4 t_fs() { return float4(1.0, 0.5, 0.0, 1.0); }\n" options:nil error:&err];
+                "fragment float4 t_fs() { return float4(1.0, 0.5, 0.0, 1.0); }\n"
+                "constant bool t_flag [[function_constant(0)]];\n"
+                "fragment float4 t_spec_fs() { return t_flag ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1); }\n" options:nil error:&err];
         CHECK(lib != nil, "the test shaders compile: %s", err.localizedDescription.UTF8String);
         g_lib = lib;
+        // The pipeline prewarm notes every pipeline this test builds in a list of its own (test_pipeline_prewarm reads it back)
+        NSString *warm_path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_vk_pso_%d.tsv", getpid()]];
+        unlink(warm_path.fileSystemRepresentation); setenv("DM_VK_PSO_USER", warm_path.fileSystemRepresentation, 1); warm_start();
+        CHECK(g_warm != nil, "the pipeline prewarm starts with an empty list");
         VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; h_vkCreateCommandPool(dev, &pci, NULL, &pool);
         VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 1 << 20, .memoryTypeIndex = 1}; h_vkAllocateMemory(dev, &mai, NULL, &mem);
         VkShaderModule vs = module_of_fn("t_vs", "0000000000000001"), fs = module_of_fn("t_fs", "0000000000000002");
@@ -1067,6 +1132,8 @@ int main(void) {
         h_vkDestroyFence(dev, ef, NULL);
         h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
         h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
+        test_pipeline_prewarm(warm_path, vs);
+        unlink(warm_path.fileSystemRepresentation);
     }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;

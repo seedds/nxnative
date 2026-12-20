@@ -44,8 +44,9 @@ static inline int dm_player_diagnostic_key(const char *key) {
         "DM_SW2_MOTION", "DM_SW2_MOTION_SIDE", "DM_SYSTEM_DIR", "DM_TEMP",
         "DM_THERMAL_CAP", "DM_TOUCH_HAPTICS", "DM_UE_TEXTURE_POOL", "DM_UPSCALER",
         "DM_USER", "DM_VIEWPORT_CUSTOM", "DM_VIEWPORT_SCALE", "DM_VIEWPORT_X",
-        "DM_VIEWPORT_Y", "DM_VRR", "DM_VSYNC_HZ", "DM_WINDOW",
-        "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP", "DM_XUSB", "DM_YIELD_BACKOFF",
+        "DM_VIEWPORT_Y", "DM_VK_PSO", "DM_VK_PSO_USER", "DM_VRR",
+        "DM_VSYNC_HZ", "DM_WINDOW", "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP",
+        "DM_XUSB", "DM_YIELD_BACKOFF",
     };
     size_t lo = 0, hi = sizeof allowed / sizeof *allowed;
     while (lo < hi) {

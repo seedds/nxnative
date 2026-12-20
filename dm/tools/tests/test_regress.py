@@ -847,6 +847,54 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
         with patch.object(regress, 'sh', return_value=NS(stdout=processes)), patch.object(regress.os, 'getpid', return_value=200):
             self.assertEqual(regress.heavy_jobs(), ['103 metal /another/build.metal', '104 make dmhost'])
 
+    def test_format_dmsh_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'progress.json'
+            self.assertIsNone(regress.format_dmsh_progress(p, '0100 shader build', 40))
+            p.write_text(json.dumps({'step': 'compiling', 'done': 12400, 'total': 19592, 'misses': 3200}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 130),
+                '    0100 shader build · compiling: 63%, 12,400/19,592 shaders, 3,200 not cached, 2m 10s',
+            )
+            p.write_text(json.dumps({'step': 'cache check', 'done': 500, 'total': 1000, 'cached': 480}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 30),
+                '    0100 shader build · cache check: 50%, 500/1,000 shaders, 480 cached, 30s',
+            )
+
+    def test_run_watched_reports_prebuild_and_route_progress(self):
+        spoken = []
+        with patch.object(regress, 'say', spoken.append), patch.object(regress, 'PROGRESS_BEAT', 30):
+            self._run_synthetic_watched(first_at=2.0, limit=35, start_limit=40, shots=(), kind='nvn')
+        self.assertTrue(any('synthetic: ' in s and '/35s' in s and 'frame ' in s for s in spoken), spoken)
+
+        spoken.clear()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td); log = out / 'prebuild.log'; clock = [0.0]
+            class FakeProc:
+                pid = 999
+                returncode = 0
+                def poll(self): return None if clock[0] < 35.0 else 0
+                def send_signal(self, sig): pass
+                def wait(self, timeout=None): return 0
+            def tick(dt):
+                clock[0] += dt
+                if clock[0] >= 10.0 and not log.read_text():
+                    log.write_text('[dm] [nvn-mtl] pipeline prebuild: 2000 of 4000 prewarm lines, 1800 bases compiled, 0 already archived, 0 failed, 10 s\n')
+            a = NS(min_free_gb=0, wait_idle=0, lock=None)
+            with ExitStack() as es:
+                es.enter_context(patch.object(regress, 'check_disk'))
+                es.enter_context(patch.object(regress, 'wait_idle', return_value=True))
+                es.enter_context(patch.object(regress, 'take_lock'))
+                es.enter_context(patch.object(regress, 'footprint', return_value=None))
+                es.enter_context(patch.object(regress, 'say', spoken.append))
+                es.enter_context(patch.object(regress, 'PROGRESS_BEAT', 30))
+                es.enter_context(patch.object(regress.subprocess, 'Popen', return_value=FakeProc()))
+                es.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: clock[0]))
+                es.enter_context(patch.object(regress.time, 'sleep', side_effect=tick))
+                regress.run_watched(['host'], {}, out, log, a, limit=60, hang=120, kind='prebuild', what='0100 prebuild')
+        self.assertTrue(any('0100 prebuild: 50%, 2,000/4,000 pipelines, 1,800 compiled, 30s' in s for s in spoken), spoken)
+
     def test_build_profile_runs_only_when_derived_or_unported(self):
         # A provisional profile the NSP script left from before the game's profile was added must not shadow dm/games' (it lacked OCTOPATH TRAVELER 0's tex_dyn_slots and fps_target)
         with tempfile.TemporaryDirectory() as td, patch.object(regress, 'REPO', Path(td) / 'repo'):

@@ -33550,6 +33550,31 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     PD("t compressed alias: dst=%llu → ser=%llu at blocks %d,%d size %dx%d", dt->serial, o.serial, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height);
     return 1;
 }
+// A plain copy into a level of an uncompressed side that its host texture lacks: the side is a block view of the compressed texture and declares that texture's levels, which
+// its own size cannot hold (TIEBREAK's 64x32x2 RGBA32UI declares the 9 levels of a 256x128 BC texture; Metal makes it with 7, tex_desc). On the console its last levels are
+// blocks of the compressed texture's last levels, in the same storage; tex_level_ok skipped the copy, so those mips of the compressed texture never got the game's blocks
+// (GitHub issue #3593). They go into the compressed side's level, one layer at a time, as bc_alias_copy puts a copy into an alias with no texture of its own. 1 when it took the copy
+static uint64_t g_bcp_tail_n;
+static int bcp_tail_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, unsigned sz0, id<MTLTexture> d, unsigned dl, unsigned dz0) {
+    const tex_t *dt = c->dst; tex_t o;
+    if (!dt || !c->src || !d || dl < d.mipmapLevelCount || c->src->d.target == 2 || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT) || mtl_fmt_block(s.pixelFormat)) return 0;
+    int nz = c->sr.depth ? c->sr.depth : 1;
+    if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || nz != (c->dr.depth ? c->dr.depth : 1) || c->sr.width <= 0 || c->sr.height <= 0 || c->sr.xoffset < 0
+        || c->sr.yoffset < 0 || c->sr.zoffset < 0 || c->dr.xoffset < 0 || c->dr.yoffset < 0 || c->dr.zoffset < 0) return 0;
+    if (bcp_kind(dt) <= 0 || !bcp_find(dt, &o)) return 0;
+    id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;
+    bcp_geo g;
+    if (!bc || dl >= bc.mipmapLevelCount || (NSUInteger)(dz0 + c->dr.zoffset + nz) > bc.arrayLength
+        || !bcp_geom(s, sl, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, bc, dl, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset, &g)) return 0;
+    for (int z = 0; z < nz; z++)
+        if (!bcp_blocks(s, sl, sz0 + (unsigned)(c->sr.zoffset + z), (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height,
+                        bc, dl, dz0 + (unsigned)(c->dr.zoffset + z), (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset)) return z > 0;
+    if (g.img) gsb_store(&o, bc, dl, dz0 + (unsigned)c->dr.zoffset, (unsigned)nz, &(NVNcopyRegion){(int)g.too.x, (int)g.too.y, 0, (int)g.ts.width, (int)g.ts.height, nz});   // into storage the CPU can read
+    if (!g_bcp_tail_n++) MLOG("texture copy into level %u of a texture aliasing a compressed one, beyond the %lu levels its size holds: %dx%d texels (serial %llu) go into blocks %d,%d of compressed serial %llu's level %u",
+                              dl, (unsigned long)d.mipmapLevelCount, c->sr.width, c->sr.height, (unsigned long long)dt->serial, c->dr.xoffset, c->dr.yoffset, (unsigned long long)o.serial, dl);
+    PD("t compressed alias tail: dst=%llu lv%u → ser=%llu at blocks %d,%d size %dx%dx%d", dt->serial, dl, o.serial, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height, nz);
+    return 1;
+}
 // ---------- Demand-driven uncompressed storage aliases: copy-on-read across uncompressed 2D formats at shared guest storage ----------
 // On the Switch, two 2D single-sample block-linear uncompressed colour textures at the same storage address whose row byte widths (width * bytes/texel) and heights match share the
 // exact same Tegra GOB rows: Ocarina of Time 1.0.0's NDSR upscaler stores through an R8 image four times as wide as the RGBA8 texture its next pass reads, then stores through an
@@ -34183,6 +34208,7 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->dst)) rt_mirror_drain();
     if (bc_alias_copy(c, s, sl, sz0, dl, dz0)) return nil;   // the destination aliases a compressed texture: the bytes go there, and the alias's own texture is not made (see bc_alias_copy)
     id<MTLTexture> d = tex_mtl_all(c->dst); sparse_gpu_wrote(c->dst); tu_wrote(d);
+    if (bcp_tail_copy(c, s, sl, sz0, d, dl, dz0)) return nil;   // a level the alias's host texture lacks: into the compressed texture's level (see bcp_tail_copy)
     if (!d || !tex_level_ok(d, dl, "texture copy destination")) return nil;
     { tex_t pair; bcp_before(c->dst, d, &pair); }   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after (copy_t2t)
     int fam_full_d = (c->flags & DM_COPY_RESOLVE)

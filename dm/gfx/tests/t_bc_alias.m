@@ -151,6 +151,44 @@ static void check_array(NvProg *pr) {
     S.img[5][0] = 2;
 }
 
+static void check_tail_levels(void) {
+    // GitHub issue #3593: an alias declares the compressed texture's levels, more than its own size holds (TIEBREAK's 64x32x2 RGBA32UI, 9 levels of a 256x128 BC texture).
+    // Here a 32x32 BC3 texture and its 8x8 RGBA32UI alias both declare 6 levels; Metal makes the alias with the 4 its size holds. A copy into the alias's level 4 or 5 is the
+    // compressed texture's last blocks on the console; it was skipped ("texture copy destination at level 4 of a texture with 4 levels"). As a 2D array of two layers, and as
+    // a plain 2D texture whose alias already has its own texture (so bc_alias_copy does not take it)
+    for (int array = 1; array >= 0; array--) {
+        static uint8_t storage[2][1 << 16];
+        tex_t bc = tex2d(NVN_FORMAT_RGBA_DXT5, W, storage[array]), alias = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage[array]), one = tex2d(NVN_FORMAT_RGBA32UI, 1, NULL);
+        if (array) { bc.d.target = alias.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; bc.d.depth = alias.d.depth = 2; }
+        bc.d.levels = alias.d.levels = 6;
+        nvn_tex_layout(&bc.d, &bc.L); nvn_tex_layout(&alias.d, &alias.L);
+        mtl_tex_init(&bc); mtl_tex_init(&alias); mtl_tex_init(&one);
+        mtl_reg_tex(12 + 2 * array, &bc, NULL); mtl_reg_tex(13 + 2 * array, &alias, NULL);
+        { tex_t pair; CHECK(bcp_find(&alias, &pair) && pair.serial == bc.serial, array ? "a 2D array alias declaring 6 levels matches its BC3 texture" : "a 2D alias declaring 6 levels matches its BC3 texture"); }
+        id<MTLTexture> mbc = tex_mtl(&bc), malias = tex_mtl(&alias), mone = tex_mtl(&one);
+        while (mbc.parentTexture) mbc = mbc.parentTexture;
+        while (malias.parentTexture) malias = malias.parentTexture;
+        CHECK(mbc.mipmapLevelCount == 6 && malias.mipmapLevelCount == 4, "Metal makes the BC3 texture with 6 levels and the alias with the 4 its 8x8 size holds");
+        // the new textures' first fills land in the next submission: land them now, or the source's would overwrite the texel written below through the test's own queue
+        mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the new textures' fills land first");
+        uint64_t before = g_bc_alias_n;
+        for (unsigned lv = 4; lv < 6; lv++) for (unsigned layer = 0; layer < (array ? 2u : 1u); layer++) {
+            id<MTLBuffer> texel = buffer(BLOCK), got = buffer(BLOCK);
+            for (int i = 0; i < BLOCK; i++) ((uint8_t *)texel.contents)[i] = (uint8_t)(lv * 40 + layer * 17 + array * 101 + i);
+            run(^(id<MTLBlitCommandEncoder> b) { [b copyFromBuffer:texel sourceOffset:0 sourceBytesPerRow:BLOCK sourceBytesPerImage:BLOCK sourceSize:MTLSizeMake(1, 1, 1)
+                                                         toTexture:mone destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; });
+            p_copy_t2t c = {.src = &one, .dst = &alias, .sr = {0, 0, 0, 1, 1, 1}, .dr = {0, 0, (int)layer, 1, 1, 1}, .has_dv = 1, .dv = {.set_levels = 1, .base_level = lv, .nlevels = 1}};
+            mtl_sub_begin(); copy_t2t(&c);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the copy into the alias's tail level completes");
+            NSUInteger px = MAX((NSUInteger)W >> lv, (NSUInteger)1);
+            run(^(id<MTLBlitCommandEncoder> b) { [b copyFromTexture:mbc sourceSlice:layer sourceLevel:lv sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(px, px, 1)
+                                                          toBuffer:got destinationOffset:0 destinationBytesPerRow:BLOCK destinationBytesPerImage:BLOCK]; });
+            CHECK(!memcmp(got.contents, texel.contents, BLOCK), array ? "a copy into a level the 2D array alias lacks lands in the BC3 texture's block of that level and layer"
+                                                                    : "a copy into a level the 2D alias lacks lands in the BC3 texture's block of that level");
+        }
+        CHECK(g_bc_alias_n == before, "bc_alias_copy did not take them (the alias has a texture, or is an array)");
+    }
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     static uint8_t storage[W * W], other[BLOCKS * BLOCKS * BLOCK];   // the compressed texture's guest storage (BC3: one byte per texel), and storage nothing else shares
@@ -296,6 +334,7 @@ int main(void) { @autoreleasepool {
 
     check_cube(pr);
     check_array(pr);
+    check_tail_levels();
 
     printf("t_bc_alias: %d checks, %d failed\n", checks, failed);
     return failed != 0;

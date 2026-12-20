@@ -33564,7 +33564,7 @@ static int bcp_tail_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
     if (bcp_kind(dt) <= 0 || !bcp_find(dt, &o)) return 0;
     id<MTLTexture> bc = tex_mtl_replay(&o); while (bc.parentTexture) bc = bc.parentTexture;
     bcp_geo g;
-    if (!bc || dl >= bc.mipmapLevelCount || (NSUInteger)(dz0 + c->dr.zoffset + nz) > bc.arrayLength
+    if (!bc || dl >= bc.mipmapLevelCount || (NSUInteger)dz0 + (NSUInteger)c->dr.zoffset + (NSUInteger)nz > bc.arrayLength
         || !bcp_geom(s, sl, (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height, bc, dl, (NSUInteger)c->dr.xoffset, (NSUInteger)c->dr.yoffset, &g)) return 0;
     for (int z = 0; z < nz; z++)
         if (!bcp_blocks(s, sl, sz0 + (unsigned)(c->sr.zoffset + z), (NSUInteger)c->sr.xoffset, (NSUInteger)c->sr.yoffset, (NSUInteger)c->sr.width, (NSUInteger)c->sr.height,

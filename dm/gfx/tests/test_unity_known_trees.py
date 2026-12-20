@@ -8,7 +8,8 @@ import unityfs
 
 # The Shader (class 48) and ComputeShader (class 72) hashes of the Unity versions read without a bundle's tree.
 # An entry dropped from KNOWN_TREES stops the split on every stripped player of that version.
-SHADER_HASHES = {'5.5': '4496e93f2179252104401c8dda0a1751', '5.6': 'a70f7abc6586fb35b3a0641aa81e9375', '2017.2': '71556c0fc74d861cf024e0cd349bd987',
+SHADER_HASHES = {'5.5': '4496e93f2179252104401c8dda0a1751', '5.6': 'a70f7abc6586fb35b3a0641aa81e9375', '2017.1': '5d6434c04f879e08410f59355c6dfe0a',
+                 '2017.2': '71556c0fc74d861cf024e0cd349bd987',
                  '2017.4': '266d53113fa30d2b858f2768f92eaa14', '2018.3': '8db760073e1392061e4a36995f0735af',
                  '2019.4': 'ed2a06ce7fb8203f6efb5ab5e0ce20d5', '2020.1': '31c1d774d30883c78dfe966a3fc76e7e',
                  '2020.2': '472bfa4c1a5c40f3919aaa36ff509188', '2020.3': 'a30e3dcf6c6d25153d6f64e5e41caf4e',

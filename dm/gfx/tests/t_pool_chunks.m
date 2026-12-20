@@ -383,6 +383,145 @@ int main(void) { @autoreleasepool {
         CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
         munmap(um, GB);
     }
+    // Issue #4250: DrawElementsIndirect on a BIG_MIN chunked pool must stay chunked without promoting the whole multi-GB pool:
+    // (1) Tier 1: a live NVNbuffer in g_bbuf bounds MTL_LEN_UNKNOWN on all devices with zero GPU waits;
+    // (2) Tier 2: on small_working_set (< 6 GiB) devices, raw-address or giant mega-buffer indirect indexed draws resolve their exact
+    //     extent from the 20-byte indirect argument record (draining at most once per GPU write epoch) and draw via a bounded chunk.
+    {
+        uint8_t *im = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (im == MAP_FAILED) abort();
+        uint64_t ib = (uint64_t)(uintptr_t)im;
+        mtl_pool_add(im, GB);
+        int bpool_token = 0, bobj_small = 0, bobj_mega = 0, bobj_whole = 0;
+
+        // Render target + shader that writes vertex_id and base_instance into the single-pixel RGBA32Uint attachment so we can verify
+        // GPU-written indirect arguments (count, instances, firstIndex, baseVertex, baseInstance) rendered the exact expected vertex.
+        tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99920};
+        rt.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA32UI, .width = 1, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&rt.d, &rt.L);
+        NSError *ierr = nil;
+        id<MTLLibrary> ilib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct VOut { float4 pos [[position]]; uint4 val [[flat]]; float ps [[point_size]]; };\n"
+            "vertex VOut v(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+            "    VOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); o.ps = 1.0; o.val = uint4(vid, iid, 0x4250u, 1u); return o;\n"
+            "}\n"
+            "fragment uint4 f(VOut in [[stage_in]]) { return in.val; }\n"
+            options:nil error:&ierr];
+        prog_t ipg = {.serial = 99921};
+        NvProg *ipr = [NvProg new]; ipr->sh[0] = [NvShader new]; ipr->sh[1] = [NvShader new];
+        ipr->sh[0]->fn = [ilib newFunctionWithName:@"v"]; ipr->sh[0]->stage = 0;
+        ipr->sh[1]->fn = [ilib newFunctionWithName:@"f"]; ipr->sh[1]->stage = 1;
+        ipr->sh[1]->rf.color_known = 1; ipr->sh[1]->rf.color_mask = 1;
+        serial_put(ipg.serial, ipr);
+        CHECK("indirect test shaders compile", ipr->sh[0]->fn != nil && ipr->sh[1]->fn != nil);
+
+        // Seed an earlier chunk so big_pool has has_chunks == 1 (realistic mid-gameplay state).
+        (void)look(ib + 32 * MB, 4096);
+        uint64_t idx_addr = ib + 100 * MB;
+        uint64_t ind_addr = ib + 120 * MB;
+        uint64_t src_addr = ib + 124 * MB;
+        uint16_t *ix = (uint16_t *)(uintptr_t)idx_addr;
+        for (int k = 0; k < 16; k++) ix[k] = (uint16_t)(10 + k);   // ix[4] == 14
+
+        // --- Tier 1: live bounded NVNbuffer in g_bbuf bounds MTL_LEN_UNKNOWN on all devices without GPU waits ---
+        g_big_ind_resolve_force = 0;
+        mtl_bbuf_add(&bobj_small, &bpool_token, im + 100 * MB, 64 * 1024);
+        big_prepare_addr(idx_addr, "indirect index buffer");
+        CHECK("Tier 1: big_prepare_addr skips promotion when g_bbuf bounds addr", !g_big[big_of(idx_addr)].full);
+        void *mb1 = NULL; uint64_t mo1 = 0, g1 = 0;
+        CHECK("Tier 1: MTL_LEN_UNKNOWN resolves a bounded chunk instead of whole pool",
+              mtl_gpu_addr(idx_addr, MTL_LEN_UNKNOWN, &mb1, &mo1, &g1) &&
+              ((__bridge id<MTLBuffer>)mb1).length < GB && !g_big[big_of(idx_addr)].full);
+        CHECK("Tier 1: bounded MTL_LEN_UNKNOWN hits pc_get inside NVNbuffer and misses outside it",
+              pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) != NULL && pc_get(idx_addr + 128 * 1024, MTL_LEN_UNKNOWN) == NULL);
+
+        // DrawElementsIndirect on the g_bbuf-bounded index buffer must emit with zero promotion and zero mdi_wait().
+        uint32_t rec1[5] = {1, 1, 4, 3, 2};   // 1 point at ix[4]=14 + base_vertex 3 = vid 17, instance 2
+        memcpy((void *)(uintptr_t)ind_addr, rec1, sizeof rec1);
+        state_reset(); memset(&R, 0, sizeof R);
+        S.prog = &ipg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
+        mtl_sub_begin();
+        uint64_t waits0 = g_mdi_waits, mdraws0 = g_cm_mdraws;
+        p_draw_idx di1 = {.prim = NVN_DRAW_PRIMITIVE_POINTS, .itype = 1, .ibuf = idx_addr, .ind = ind_addr};
+        draw(NULL, &di1);
+        CHECK("Tier 1: DrawElementsIndirect stays chunked with zero GPU waits",
+              g_cm_mdraws == mdraws0 + 1 && g_mdi_waits == waits0 && !g_big[big_of(idx_addr)].full);
+        finish();
+        {
+            id<MTLTexture> rtex = tex_mtl(&rt);
+            uint32_t px[4] = {0};
+            id<MTLBuffer> rbuf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> rcb = q_cb(); id<MTLBlitCommandEncoder> rce = [rcb blitCommandEncoder];
+            [rce copyFromTexture:rtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rbuf destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:16];
+            [rce endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+            memcpy(px, rbuf.contents, sizeof px);
+            CHECK("Tier 1: DrawElementsIndirect rendered expected vertex_id and base_instance", px[0] == 17 && px[1] == 2 && px[2] == 0x4250u);
+        }
+        // Finalizing bobj_small invalidates its cached MTL_LEN_UNKNOWN entry.
+        mtl_bbuf_del(&bobj_small);
+        CHECK("Tier 1: mtl_bbuf_del invalidates cached MTL_LEN_UNKNOWN entry", pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) == NULL);
+
+        // Whole-pool NVNbuffer must not pretend to bound below the whole pool.
+        mtl_bbuf_add(&bobj_whole, &bpool_token, im, GB);
+        uintptr_t tlo = 0, thi = 0;
+        CHECK("Tier 1: whole-pool NVNbuffer does not narrow big_bbuf_bound", !big_bbuf_bound(idx_addr, ib, ib + GB, &tlo, &thi));
+        mtl_bbuf_drop_pool(&bpool_token);
+        CHECK("Tier 1: mtl_bbuf_drop_pool removes pool entries", atomic_load(&g_bbuf_n) == 0);
+
+        // --- Tier 2: small_working_set (< 6 GiB) resolves raw-address & giant-NVNbuffer DrawElementsIndirect from di->ind ---
+        g_big_ind_resolve_force = 1;
+        // Also test with a giant > BIG_IND_BBUF_MAX (128 MB) mega-buffer: Tier 2 must still resolve from di->ind instead of wiring 128+ MB.
+        mtl_bbuf_add(&bobj_mega, &bpool_token, im + 100 * MB, 128 * MB);
+        CHECK("Tier 2: giant mega-buffer (> 64 MB) triggers indirect-record resolution", big_ind_should_resolve(idx_addr));
+
+        // 2a: GPU-written empty indirect record (count=0) skips draw and makes no new chunk or promotion.
+        state_reset(); memset(&R, 0, sizeof R);
+        S.prog = &ipg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
+        mtl_sub_begin();
+        uint64_t idx_far = ib + 500 * MB;
+        uint16_t *ix_far = (uint16_t *)(uintptr_t)idx_far;
+        for (int k = 0; k < 16; k++) ix_far[k] = (uint16_t)(30 + k);
+        mtl_sub_fill(ind_addr, 20, 0);   // GPU clears indirect record to zeros
+        int np_before_empty = g_npool;
+        uint64_t mdraws_e = g_cm_mdraws;
+        p_draw_idx di_empty = {.prim = NVN_DRAW_PRIMITIVE_POINTS, .itype = 1, .ibuf = idx_far, .ind = ind_addr};
+        draw(NULL, &di_empty);
+        CHECK("Tier 2: GPU-written count=0 indirect draw skips without creating chunk or promoting",
+              g_cm_mdraws == mdraws_e && g_npool == np_before_empty && !g_big[big_of(idx_far)].full);
+
+        // 2b: GPU copy writes non-empty indirect record {1, 1, 5, 2, 7} -> ix_far[5]=35 + bv 2 = vid 37, bi 7;
+        //     second indirect draw in the same GPU write epoch reuses the drain with zero extra mdi_wait().
+        uint32_t rec2[5] = {1, 1, 5, 2, 7};
+        memcpy((void *)(uintptr_t)src_addr, rec2, sizeof rec2);
+        memset((void *)(uintptr_t)ind_addr, 0, 20);   // stale zeros on CPU before GPU copy runs
+        mtl_sub_copy(src_addr, ind_addr, 20);
+        uint64_t waits_before = g_mdi_waits, mdraws_b = g_cm_mdraws;
+        draw(NULL, &di_empty);
+        uint64_t waits_after1 = g_mdi_waits;
+        CHECK("Tier 2: GPU-written non-empty indirect draw emits via bounded chunk without promoting",
+              g_cm_mdraws == mdraws_b + 1 && waits_after1 == waits_before + 1 && !g_big[big_of(idx_far)].full);
+        draw(NULL, &di_empty);
+        CHECK("Tier 2: second indirect draw in same GPU write epoch performs zero extra GPU waits",
+              g_cm_mdraws == mdraws_b + 2 && g_mdi_waits == waits_after1 && !g_big[big_of(idx_far)].full);
+        finish();
+        {
+            id<MTLTexture> rtex = tex_mtl(&rt);
+            uint32_t px[4] = {0};
+            id<MTLBuffer> rbuf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> rcb = q_cb(); id<MTLBlitCommandEncoder> rce = [rcb blitCommandEncoder];
+            [rce copyFromTexture:rtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rbuf destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:16];
+            [rce endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+            memcpy(px, rbuf.contents, sizeof px);
+            CHECK("Tier 2: GPU-written indirect draw rendered expected vertex_id and base_instance", px[0] == 37 && px[1] == 7 && px[2] == 0x4250u);
+        }
+
+        // Cleanup + verify pool teardown drops remaining g_bbuf entries cleanly.
+        g_big_ind_resolve_force = -1;
+        state_reset(); memset(&R, 0, sizeof R); mtl_tex_release(&rt);
+        mtl_pool_del(im); mtl_drain();
+        CHECK("Tier 1/2 cleanup: pool removal drops g_bbuf entries", atomic_load(&g_bbuf_n) == 0 && g_nbig == 0);
+        munmap(im, GB);
+    }
     // NVN size=0 storage buffers (NVN_RB_SBUFP) bind as live unbounded storage buffers across both encode_args_slow and encode_args_full,
     // while size=0 uniform buffers (NVN_RB_UBOP) bind dummy_buf() without promoting chunked pools (issue #4003).
     {

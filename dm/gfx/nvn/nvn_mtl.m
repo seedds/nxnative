@@ -1593,7 +1593,8 @@ static inline const pc_ent *pc_get(uint64_t addr, uint64_t len) {
 static void pc_put_ex(int i, uint64_t addr, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu, pool i is resident and holds addr
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed); pc_tab *T = &t_pc;
     if (T->gen != gen) { T->last = (pc_ent){0}; memset(T->r, 0, sizeof T->r); memset(T->e, 0, sizeof T->e); memset(T->w, 0, sizeof T->w); T->gen = gen; }
-    uint64_t vgen = (g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ? atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed) : 0;
+    uint64_t vgen = ((g_pools[i].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (g_pools[i].reach == REACH_SHORT && reach == REACH_END))
+                    ? atomic_load_explicit(&g_vbuf_gen, memory_order_relaxed) : 0;
     pc_ent c = {lo, hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu, g_pools[i].blen, vgen, end, reach};
     T->last = c; T->e[pc_slot(addr)] = c; T->w[pc_slot_w(addr)] = c; T->r[T->next++ % PC_RECENT] = c;
 }
@@ -1697,6 +1698,10 @@ typedef struct {
 } vrange_tab;
 static vrange_tab g_vbuf = {.map = {.klen = 8}, .cells = {.klen = 8}}, g_vtex = {.map = {.klen = 8}, .cells = {.klen = 8}};
 static _Atomic size_t g_vbuf_n, g_vtex_n;   // relaxed mirrors of g_vbuf.n / g_vtex.n so Finalize skips g_mu when no virtual buffers/textures are tracked
+// Live NVNbuffer ranges in BIG_MIN ordinary pools, kept under a leaf lock separate from g_mu (so ordinary buffer init/finalize never contends on g_mu, issue #4217).
+static os_unfair_lock g_bbuf_lk = OS_UNFAIR_LOCK_INIT;
+static vrange_tab g_bbuf = {.map = {.klen = 8}, .cells = {.klen = 8}};
+static _Atomic size_t g_bbuf_n;
 static struct { uintptr_t lo, hi; } *g_vtouch; static size_t g_nvtouch, g_vtouch_cap;
 static void vrange_index_add(vrange_tab *t, uint64_t key, uintptr_t lo, uintptr_t hi) {
     uint64_t c0 = (uint64_t)lo >> VRANGE_SHIFT, c1 = (uint64_t)(hi - 1) >> VRANGE_SHIFT;
@@ -2025,6 +2030,60 @@ void mtl_vbuf_drop_range(const void *mem, uint64_t size) {
     if (ch) atomic_fetch_add(&g_vbuf_gen, 1);
     pthread_mutex_unlock(&g_mu);
 }
+void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size) {
+    if (!buf_obj || !mem || !size) return;
+    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    if (hi <= lo) return;
+    os_unfair_lock_lock(&g_bbuf_lk);
+    if (vrange_put(&g_bbuf, (uint64_t)(uintptr_t)buf_obj, pool, lo, hi)) {
+        atomic_store_explicit(&g_bbuf_n, g_bbuf.n, memory_order_relaxed);
+        atomic_fetch_add(&g_vbuf_gen, 1);
+    }
+    os_unfair_lock_unlock(&g_bbuf_lk);
+}
+void mtl_bbuf_del(const void *buf_obj) {
+    if (!buf_obj || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&g_bbuf_lk);
+    if (vrange_del(&g_bbuf, (uint64_t)(uintptr_t)buf_obj, NULL, NULL)) {
+        atomic_store_explicit(&g_bbuf_n, g_bbuf.n, memory_order_relaxed);
+        atomic_fetch_add(&g_vbuf_gen, 1);
+    }
+    os_unfair_lock_unlock(&g_bbuf_lk);
+}
+void mtl_bbuf_drop_pool(const void *pool) {
+    if (!pool || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&g_bbuf_lk);
+    if (vrange_drop_pool(&g_bbuf, pool)) {
+        atomic_store_explicit(&g_bbuf_n, g_bbuf.n, memory_order_relaxed);
+        atomic_fetch_add(&g_vbuf_gen, 1);
+    }
+    os_unfair_lock_unlock(&g_bbuf_lk);
+}
+static void bbuf_drop_range(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || !atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&g_bbuf_lk);
+    if (vrange_drop_range(&g_bbuf, lo, hi)) {
+        atomic_store_explicit(&g_bbuf_n, g_bbuf.n, memory_order_relaxed);
+        atomic_fetch_add(&g_vbuf_gen, 1);
+    }
+    os_unfair_lock_unlock(&g_bbuf_lk);
+}
+// Whether a live NVNbuffer in g_bbuf bounds an MTL_LEN_UNKNOWN lookup at addr inside [pool_lo, pool_hi) to a strict sub-range of the pool.
+static int big_bbuf_bound(uint64_t addr, uintptr_t pool_lo, uintptr_t pool_hi, uintptr_t *out_lo, uintptr_t *out_hi) {
+    if (!atomic_load_explicit(&g_bbuf_n, memory_order_relaxed)) return 0;
+    uintptr_t blo = 0, bhi = 0;
+    os_unfair_lock_lock(&g_bbuf_lk);
+    int found = vrange_find_max(&g_bbuf, (uintptr_t)addr, &blo, &bhi);
+    os_unfair_lock_unlock(&g_bbuf_lk);
+    if (!found) return 0;
+    if (blo < pool_lo) blo = pool_lo;
+    if (bhi > pool_hi) bhi = pool_hi;
+    if (bhi <= (uintptr_t)addr) return 0;
+    if (blo <= pool_lo && bhi >= pool_hi) return 0;   // whole-pool NVNbuffer does not narrow below the full pool
+    if (out_lo) *out_lo = blo;
+    if (out_hi) *out_hi = bhi;
+    return 1;
+}
 void mtl_vtex_drop_pool(const void *pool) {
     if (!pool || !atomic_load_explicit(&g_vtex_n, memory_order_relaxed)) return;
     pthread_mutex_lock(&g_mu);
@@ -2106,7 +2165,7 @@ static void vtex_del(uint64_t serial) {
 // had 4,243 MB of shared buffers over its 1,507 MB pool and its command buffers failed out of memory on an M1 (issue #877). From 256 MB: Ocarina of Time's render
 // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
 // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
-enum { BIG_MIN = 256u << 20, BIG_S = 16u << 20, BIG_MAX = 32 };
+enum { BIG_MIN = MTL_BIG_POOL_MIN, BIG_S = 16u << 20, BIG_MAX = 32 };
 typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full, has_chunks; uint32_t flags; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; has_chunks: 1 while any stride chunk exists; flags: NVN memory pool flags (diagnostic)
 static big_pool g_big[BIG_MAX]; static int g_nbig;
 static _Atomic unsigned g_big_chunked_n;   // number of entries in g_big with !full && has_chunks (guards pre-pass promotion checks)
@@ -2296,6 +2355,7 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
         removed_ord = 1;
         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
+        bbuf_drop_range(g_big[bg].lo, g_big[bg].hi);
         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
     }
     if (removed_ord && ohi > olo) {
@@ -2397,12 +2457,23 @@ static int big_full_locked(big_pool *b, const char *why) {   // caller holds g_m
              why ? why : "unknown length", gone.count ? "defer-retiring" : "no", (unsigned long)gone.count, (unsigned long long)(mb >> 20));
     return b->full - 1;
 }
-// The entry of a large pool for [addr, addr + len): the chunk of its stride, made or lengthened to reach as far as asked, or the whole pool for MTL_LEN_UNKNOWN; -1 past the pool's end.
+// The entry of a large pool for [addr, addr + len): the chunk of its stride, made or lengthened to reach as far as asked, or the whole pool for MTL_LEN_UNKNOWN (unless a live NVNbuffer in g_bbuf bounds it); -1 past the pool's end.
 // When promote_mem is non-NULL and draining is safe right now, signals -2 with *promote_mem = b->mem so the caller can drain and free prior chunks before allocating the whole-pool buffer.
-static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why, const void **promote_mem) {
+static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why, const void **promote_mem, uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach) {
     if (len == MTL_LEN_UNKNOWN) {
         if (addr >= b->hi) return -1;
         if (b->full) return b->full - 1;
+        uintptr_t blo = 0, bhi = 0;
+        if (big_bbuf_bound(addr, b->lo, b->hi, &blo, &bhi)) {
+            uint64_t blen = (uint64_t)(bhi - (uintptr_t)addr);
+            int n = big_lookup(b, addr, blen, why, NULL, NULL, NULL, NULL);
+            if (n >= 0 && pc_lo && pc_hi && pc_reach) {
+                *pc_lo = MAX(blo, g_pools[n].lo);
+                *pc_hi = MIN(bhi, g_pools[n].hi);
+                *pc_reach = REACH_END;
+            }
+            return n;
+        }
         if (promote_mem && b->has_chunks && big_can_drain_now()) { *promote_mem = b->mem; return -2; }
         return big_full_locked(b, why);
     }
@@ -2555,7 +2626,7 @@ static void vspan_reclaim_covered_locked(uintptr_t slo, uintptr_t shi) {
 // The entry for a GPU use of [addr, addr + len): a large pool's chunk is made or lengthened to reach as far as asked (big_lookup);
 // segmented sparse virtual runs resolve cross-segment spans via REACH_SPAN and bound MTL_LEN_UNKNOWN to live NVNbuffer ranges when present.
 static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const void **promote_mem, uintptr_t *pc_lo, uintptr_t *pc_hi, int *pc_reach) {
-    if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem); }
+    if (g_nbig) { int b = big_of(addr); if (b >= 0) return big_lookup(&g_big[b], addr, len, why, promote_mem, pc_lo, pc_hi, pc_reach); }
     int bi = pool_held_base(addr, 1);
     if (bi >= 0 && !(g_pools[bi].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
         uint64_t span = (len == MTL_LEN_UNKNOWN || !len) ? 1 : len;
@@ -14203,9 +14274,33 @@ static void big_prepare_addr(uint64_t addr, const char *why) {
     const void *mem = NULL;
     pthread_mutex_lock(&g_mu);
     int k = big_of(addr);
-    if (k >= 0 && !g_big[k].full && g_big[k].has_chunks) mem = g_big[k].mem;
+    if (k >= 0 && !g_big[k].full && g_big[k].has_chunks) {
+        uintptr_t blo = 0, bhi = 0;
+        if (!big_bbuf_bound(addr, g_big[k].lo, g_big[k].hi, &blo, &bhi)) mem = g_big[k].mem;
+    }
     pthread_mutex_unlock(&g_mu);
     if (mem) big_promote(mem, why);
+}
+// On < 6 GiB working sets (8 GB iOS devices), avoid wiring a multi-GB chunked pool whole for DrawElementsIndirect
+// when its index buffer is not bounded by a compact NVNbuffer (raw nvnMemoryPoolGetBufferAddress or a giant mega-buffer).
+enum { BIG_IND_BBUF_MAX = 64u << 20 };
+static int g_big_ind_resolve_force = -1;   // unit-test override (-1: follow small_working_set; 0: off; 1: on)
+static int big_ind_should_resolve(uint64_t ibuf) {
+    if (!ibuf || !atomic_load_explicit(&g_big_n, memory_order_relaxed)) return 0;
+    int on = g_big_ind_resolve_force >= 0 ? g_big_ind_resolve_force
+                                          : small_working_set(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
+    if (!on) return 0;
+    int need = 0;
+    pthread_mutex_lock(&g_mu);
+    int k = big_of(ibuf);
+    if (k >= 0 && !g_big[k].full) {
+        uintptr_t blo = 0, bhi = 0;
+        if (!big_bbuf_bound(ibuf, g_big[k].lo, g_big[k].hi, &blo, &bhi) ||
+            (uint64_t)(bhi - (uintptr_t)ibuf) > BIG_IND_BBUF_MAX)
+            need = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return need;
 }
 static void big_prepare_gmem(void) {
     if (!atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed)) return;
@@ -29358,7 +29453,7 @@ static ixc_ent g_ixc[IXC_MAX]; static int g_ixc_n; static uint64_t g_ixc_epoch, 
 // The kernels: dm/gfx/msl/ixc.metal
 static int ixc_wanted(const p_draw *dw, const p_draw_idx *di) {
     if (dw) return dw->ind && (dw->prim == 6 || dw->prim == 7);
-    return di->ind && (di->prim == 6 || di->prim == 7 || di->itype == 0);
+    return di->ind && (di->prim == 6 || di->prim == 7 || di->itype == 0) && !big_ind_should_resolve(di->ibuf);
 }
 static const ixc_ent *ixc_find(const p_draw *dw, const p_draw_idx *di) {
     if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_sub_serial) return NULL;
@@ -30311,6 +30406,44 @@ static uint32_t mdi_count(uint64_t cnt) {
     return g_mdi_count;
 }
 static int mdi_live(uint64_t cnt, int i) { return (uint32_t)i < mdi_count(cnt); }
+// Resolve DrawElementsIndirect into a direct indexed draw on an unpromoted BIG_MIN chunked pool (small_working_set):
+// reads {count, instances, firstIndex, baseVertex, baseInstance} once per GPU write epoch so the index buffer resolves
+// a bounded stride chunk instead of promoting and wiring the whole multi-GB pool (issue #4250).
+// Returns: 1 = resolved into *out, 0 = empty / past indirect count (skip draw), -1 = unreadable or out of range (fall back).
+static int big_ind_resolve(const p_draw_idx *di, p_draw_idx *out) {
+    if (g_nubd && ((di->mdi_cnt && ubd_hits(di->mdi_cnt, di->mdi_cnt + 4)) || ubd_hits(di->ind, di->ind + 20))) {
+        g_ubd_conflicts++; rp_end(); ubd_land();
+    }
+    if (g_nrtmd && ((di->mdi_cnt && rtmd_hits_range(di->mdi_cnt, di->mdi_cnt + 4)) || rtmd_hits_range(di->ind, di->ind + 20)))
+        rt_mirror_drain();
+    if (di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i)) return 0;
+    int fresh = drw_valid() && !drw_hits_backing(di->ind, 20) && !nvn_sparse_alias(di->ind, di->ind + 20);
+    if (!fresh && (g_mdi_epoch != g_wr_epoch || g_mdi_sub != g_sub_serial || (g_mdi_wr != ~0ull && g_mdi_wr != g_vbuf_write_epoch))) {
+        mdi_wait();
+        g_mdi_epoch = g_wr_epoch; g_mdi_sub = g_sub_serial; g_mdi_wr = g_vbuf_write_epoch;
+    }
+    if (!mtl_addr_known(di->ind, 20) || !nvn_host_readable(di->ind, 20)) return -1;
+    uint32_t a[5] = {0};
+    memcpy(a, (const void *)(uintptr_t)di->ind, 20);
+    if (!a[0] || !a[1]) return 0;
+    if (a[0] > INT32_MAX || a[1] > INT32_MAX || (unsigned)di->itype > 2) return -1;
+    uint64_t first_bytes = (uint64_t)a[2] << di->itype;
+    uint64_t count_bytes = (uint64_t)a[0] << di->itype;
+    if (first_bytes > UINT64_MAX - di->ibuf || count_bytes > UINT64_MAX - (di->ibuf + first_bytes)) return -1;
+    if (!mtl_addr_known(di->ibuf + first_bytes, count_bytes)) return -1;
+    *out = *di;
+    out->count = (int32_t)a[0];
+    out->instances = (int32_t)a[1];
+    out->ibuf = di->ibuf + first_bytes;
+    out->base_vertex = (int32_t)a[3];
+    out->base_instance = (int32_t)a[4];
+    out->ind = 0;
+    out->mdi_cnt = 0;
+    out->mdi_i = 0;
+    static uint64_t n_res;
+    if (!n_res++) MLOG("indirect indexed draw on chunked large pool: resolved extent from indirect record (%u indices, first %u, %u-byte) without promoting whole pool", a[0], a[2], 1u << di->itype);
+    return 1;
+}
 // ---------- Indirect-count multi-draws masked on the GPU ----------
 // The wait above held the submitting thread for the GPU at every GPU-driven pass: in Monster Hunter Rise's Kamura Village, 14 of the 20 ms a submission took on an iPhone were that wait
 // (6 ms of work), and the game ran at 36–54 fps. Instead a compute pass copies each such draw's record into the frame arena, or zeros for a draw past the count, and the draw reads the copy:
@@ -31225,7 +31358,8 @@ static void draw_multi(const p_multi_draw *m) {
     p_draw_idx *di = dw ? NULL : &idx;
     uint32_t n = (uint32_t)m->max;
     uint32_t pv_ex = !pv_hw() ? pv_mdx_extra_bst(S.bst, dw, di) : 0;
-    if (n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && !pv_ex) {
+    int big_ind = di && big_ind_should_resolve(di->ibuf);
+    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && !pv_ex) {
         uint32_t bw = dw ? 4u : 5u; uint64_t og = 0;
         if (!mdxr_find(m->ind, m->cnt, (uint32_t)m->stride, n, bw, &og)) {
             mdx_run_multi(m, 0);
@@ -31259,7 +31393,7 @@ static void draw_multi(const p_multi_draw *m) {
             return;
         }
     }
-    if (n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && pv_ex) {
+    if (!big_ind && n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di) && pv_ex) {
         g_mdx_range = m; g_md_masked_calls++; g_md_masked += n;
     } else {
         n = MIN(n, mdi_count(m->cnt));
@@ -31710,6 +31844,12 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     static long indlog = -1; if (__builtin_expect(indlog < 0, 0)) { const char *v = getenv("DM_NVN_INDLOG"); indlog = v ? atol(v) : 0; }
     uint64_t ia = dw ? dw->ind : di->ind;
     if (__builtin_expect(ia && (passdump() || indlog > 0), 0)) { if (indlog > 0) indlog--; draw_indlog_cold(ia, di); }
+    p_draw_idx ind_direct;
+    if (__builtin_expect(!g_geo_program && di && di->ind && big_ind_should_resolve(di->ibuf), 0)) {
+        int r = big_ind_resolve(di, &ind_direct);
+        if (r == 0) return;
+        if (r > 0) { di = &ind_direct; g_draw_binst = (uint32_t)di->base_instance; }
+    }
     __unsafe_unretained NvProg *bound_pr = nil;
     if (!g_geo_program && S.prog) {
         bound_pr = PROG_GET(S.prog);

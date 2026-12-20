@@ -657,6 +657,25 @@ int main(void) { @autoreleasepool {
               ((const buf_t *)&b_late2)->in_vbuf == 0 &&
               atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
 
+        // BIG_MIN ordinary pool routes NVNbuffer into g_bbuf (in_vbuf == 2) without touching g_vbuf, and cleans up on Finalize.
+        {
+            uint8_t *m_big = mmap(NULL, MTL_BIG_POOL_MIN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            CHECK("alloc BIG_MIN ordinary pool memory", m_big != MAP_FAILED);
+            pool_t p_big; pool_init_sz(&p_big, m_big, MTL_BIG_POOL_MIN, UE_FLAGS);
+            NVNbuffer b_big; buf_builder_t bbb = {.pool = &p_big, .off = 4096, .size = 65536};
+            size_t bbuf_n0 = atomic_load(&g_bbuf_n), vbuf_n1 = atomic_load(&g_vbuf_n);
+            CHECK("BIG_MIN NVNbuffer tracks in g_bbuf (in_vbuf=2) without entering g_vbuf",
+                  h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) &&
+                  ((const buf_t *)&b_big)->in_vbuf == 2 &&
+                  atomic_load(&g_bbuf_n) == bbuf_n0 + 1 && atomic_load(&g_vbuf_n) == vbuf_n1);
+            h_nvnBufferFinalize(&b_big);
+            CHECK("BIG_MIN NVNbuffer finalize removes g_bbuf entry", atomic_load(&g_bbuf_n) == bbuf_n0);
+            CHECK("BIG_MIN NVNbuffer re-init before pool finalize", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb));
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_big);
+            CHECK("BIG_MIN pool finalize drops remaining g_bbuf entries", atomic_load(&g_bbuf_n) == bbuf_n0);
+            munmap(m_big, MTL_BIG_POOL_MIN);
+        }
+
         h_nvnBufferFinalize(&b_late2);
         h_nvnBufferFinalize(&b_late);
         h_nvnTextureFinalize(&t_part);

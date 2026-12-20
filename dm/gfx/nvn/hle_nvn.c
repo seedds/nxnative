@@ -339,6 +339,7 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     o->magic = 0;
     mtl_alias_drop_pool(p);
     if (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) mtl_vbuf_drop_pool(p);
+    else if (o->size >= MTL_BIG_POOL_MIN) mtl_bbuf_drop_pool(p);
     mtl_vtex_drop_pool(p);
     if (o->flags & 0x200 && o->vp) vpool_release(o);
     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
@@ -4268,14 +4269,21 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     // in the pool's memory and reports a range that leaves the pool as its own red line). Breath of the Wild creates a 256 KB buffer over a 144 KB pool for a screen readback that feeds a
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
-    uint8_t in_vbuf = (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && bb->size ? 1 : 0;
+    uint8_t in_vbuf = 0;
+    if (bb->size) {
+        if (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) in_vbuf = 1;
+        else if (bb->pool->size >= MTL_BIG_POOL_MIN) in_vbuf = 2;
+    }
     *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .in_vbuf = in_vbuf, .pool = bb->pool, .off = bb->off, .size = bb->size};
-    if (in_vbuf) {
+    if (in_vbuf == 1) {
         mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
-    } else if (bb->size && !__atomic_load_n(&bb->pool->has_buf, __ATOMIC_ACQUIRE)) {
-        // Ordinary pools never consult g_vbuf for MTL_LEN_UNKNOWN bounds; mark the pool once in g_vtouch so gmem_map stops skipping it without locking g_mu on every buffer init/finalize (issue #4217).
-        mtl_vtouch_add(bb->pool->mem, bb->pool->size);
-        __atomic_store_n(&((pool_t *)bb->pool)->has_buf, 1, __ATOMIC_RELEASE);
+    } else {
+        if (in_vbuf == 2) mtl_bbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
+        if (bb->size && !__atomic_load_n(&bb->pool->has_buf, __ATOMIC_ACQUIRE)) {
+            // Ordinary pools stay out of g_vbuf (no g_mu lock per buffer init/finalize, issue #4217); mark the pool once in g_vtouch so gmem_map stops skipping it.
+            mtl_vtouch_add(bb->pool->mem, bb->pool->size);
+            __atomic_store_n(&((pool_t *)bb->pool)->has_buf, 1, __ATOMIC_RELEASE);
+        }
     }
     pool_mark_addressed(bb->pool);
     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);
@@ -4283,7 +4291,10 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
 }
 NVN(nvnBufferFinalize, void, NVNbuffer *buf) {
     buf_t *o = (buf_t *)buf;
-    if (o->magic == MAGIC('B', 'U', 'F', 0) && o->in_vbuf) mtl_vbuf_del(buf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
+    if (o->magic == MAGIC('B', 'U', 'F', 0)) {
+        if (o->in_vbuf == 1) mtl_vbuf_del(buf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
+        else if (o->in_vbuf == 2) mtl_bbuf_del(buf);
+    }
     o->magic = 0;
     o->in_vbuf = 0;
 }

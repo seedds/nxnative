@@ -3,6 +3,7 @@
 //   · a pipeline that requests a fragment stage whose function the library lacks is refused and its draws are counted as skipped, while one with no fragment stage at all (a
 //     depth-only pipeline) is built, and so is one with a geometry stage: requested and not available is refused, not requested is built
 //   · viewport selection and clipping, buffer fill and update, image resolve and same-size blit, indirect draws, dynamic blend constants, secondary command buffers, events and query copies
+//   · the Vulkan 1.3 forms of submit, copies, blit, resolve and timestamps, and dynamic rendering (vkCmdBeginRendering with a pipeline that names no render pass)
 #include "../vk/hle_vk.m"
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
 void *front_metal_layer(void) { return NULL; }
@@ -248,6 +249,145 @@ static void test_geometry_viewports(VkRenderPass rp, VkFramebuffer fb, VkImage t
 }
 
 // VK_EXT_extended_dynamic_state: all twelve dynamic states of the extension, read back from the GPU.
+// The Vulkan 1.3 commands that restate older ones with new structs (VK_KHR_synchronization2, VK_KHR_copy_commands2, VK_KHR_dynamic_rendering), which the Switch 2
+// Edition's RenderDragon looks up by name and calls without checking: each resolves, under its KHR name too, and does what the older command does
+static void run2(VkCommandBuffer *cbs, uint32_t n, VkFence f) {   // vkQueueSubmit2 with one submit per command buffer, then wait for the queue
+    VkCommandBufferSubmitInfo ci[4]; VkSubmitInfo2 si[4];
+    for (uint32_t i = 0; i < n; i++) {
+        h_vkEndCommandBuffer(cbs[i]);
+        ci[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cbs[i]};
+        si[i] = (VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci[i]};
+    }
+    CHECK(h_vkQueueSubmit2(queue, n, si, f) == VK_SUCCESS, "vkQueueSubmit2 of %u submits succeeds", n);
+    h_vkQueueWaitIdle(queue);
+}
+static VkPipeline dyn_pipe(VkShaderModule vs, VkShaderModule fs, VkFormat color) {   // a pipeline for dynamic rendering: no render pass, the format in VkPipelineRenderingCreateInfo
+    VkPipelineShaderStageCreateInfo st[2] = {stage(VK_SHADER_STAGE_VERTEX_BIT, vs), stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs)};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkViewport vp = {0, 0, 4, 4, 0, 1}; VkRect2D sc = {{0, 0}, {4, 4}};
+    VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba};
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &color};
+    VkGraphicsPipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st, .pInputAssemblyState = &ia, .pViewportState = &vps,
+                                       .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb};
+    VkPipeline p; h_vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p); return p;
+}
+static void dyn_render(VkCommandBuffer cb, VkImageView v, VkAttachmentLoadOp load, VkClearColorValue clear, VkRenderingFlags flags) {
+    VkRenderingAttachmentInfo at = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = clear}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = flags, .renderArea = {{0, 0}, {4, 4}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &at};
+    h_vkCmdBeginRendering(cb, &ri);
+}
+static void test_vulkan13_commands(VkShaderModule vs, VkShaderModule fs) {
+    const char *const names[] = {"vkQueueSubmit2", "vkQueueSubmit2KHR", "vkCmdBeginRendering", "vkCmdBeginRenderingKHR", "vkCmdEndRendering", "vkCmdEndRenderingKHR",
+                                 "vkCmdWriteTimestamp2", "vkCmdWriteTimestamp2KHR", "vkCmdCopyBuffer2", "vkCmdCopyImage2", "vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer2",
+                                 "vkCmdBlitImage2", "vkCmdResolveImage2", "vkCmdBindVertexBuffers2", "vkGetPhysicalDeviceToolProperties"};
+    int resolved = 1;
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!h_vkGetDeviceProcAddr(dev, names[i])) { resolved = 0; fprintf(stderr, "unresolved: %s\n", names[i]); }
+    CHECK(resolved, "vkGetDeviceProcAddr resolves the Vulkan 1.3 commands and their KHR names");
+    uint32_t ntools = 5; CHECK(h_vkGetPhysicalDeviceToolProperties(NULL, &ntools, NULL) == VK_SUCCESS && ntools == 0, "no tools are reported (%u)", ntools);
+
+    // vkQueueSubmit2: the command buffers of several submits run in order, and the fence is signalled
+    VkBuffer a = new_buf(64, 0), b = new_buf(64, 0x11), c = new_buf(64, 0x22);
+    for (int i = 0; i < 64; i++) bytes(a)[i] = (uint8_t)i;
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VkFence f; h_vkCreateFence(dev, &fci, NULL, &f);
+    VkCommandBuffer cbs[2] = {new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY), new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY)};
+    VkBufferCopy2 r1 = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 8, .dstOffset = 16, .size = 24}, r2 = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = 64};
+    VkCopyBufferInfo2 c1 = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, .srcBuffer = a, .dstBuffer = b, .regionCount = 1, .pRegions = &r1};
+    VkCopyBufferInfo2 c2 = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, .srcBuffer = b, .dstBuffer = c, .regionCount = 1, .pRegions = &r2};
+    h_vkCmdCopyBuffer2(cbs[0], &c1); h_vkCmdCopyBuffer2(cbs[1], &c2);
+    run2(cbs, 2, f);
+    CHECK(h_vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull) == VK_SUCCESS, "the fence of vkQueueSubmit2 is signalled");
+    int ok = 1;
+    for (int i = 0; i < 64; i++) ok &= bytes(c)[i] == (i >= 16 && i < 40 ? i - 8 : 0x11);
+    CHECK(ok, "vkCmdCopyBuffer2 copies its region, and the second submit's copy sees the first submit's");
+    h_vkResetFences(dev, 1, &f);
+    CHECK(h_vkQueueSubmit2(queue, 0, NULL, f) == VK_SUCCESS && h_vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull) == VK_SUCCESS, "an empty vkQueueSubmit2 signals its fence");
+    h_vkDestroyFence(dev, f, NULL);
+
+    // Image copies, blit and resolve with the new structs, offsets included
+    uint8_t src_px[64], blank[64] = {0}, px[64];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) memcpy(src_px + 4 * (y * 4 + x), (uint8_t[]){10 + x, 20 + y, 30, 255}, 4);
+    VkImageUsageFlags tu = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImage is = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, tu), ic = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, tu);
+    VkImage ib = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, tu);
+    VkBuffer up = new_buf(64, 0), zero = new_buf(64, 0), down_c = new_buf(64, 0xEE), down_b = new_buf(64, 0xEE);
+    memcpy(bytes(up), src_px, 64);
+    VkBufferImageCopy2 whole2 = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}};
+    VkCopyBufferToImageInfo2 to_s = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2, .srcBuffer = up, .dstImage = is, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &whole2};
+    VkCopyBufferToImageInfo2 to_c = to_s, to_b = to_s; to_c.srcBuffer = to_b.srcBuffer = zero; to_c.dstImage = ic; to_b.dstImage = ib;
+    VkImageCopy2 icr = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2, .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {1, 1, 0},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 2, 0}, .extent = {2, 2, 1}};
+    VkCopyImageInfo2 cii = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, .srcImage = is, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = ic,
+                            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &icr};
+    VkImageBlit2 blr = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2, .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{1, 1, 0}, {3, 3, 1}},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 2, 0}, {2, 4, 1}}};
+    VkBlitImageInfo2 bii = {.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, .srcImage = is, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = ib,
+                            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &blr, .filter = VK_FILTER_NEAREST};
+    VkCopyImageToBufferInfo2 from_c = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = ic, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstBuffer = down_c,
+                                       .regionCount = 1, .pRegions = &whole2};
+    VkCopyImageToBufferInfo2 from_b = from_c; from_b.srcImage = ib; from_b.dstBuffer = down_b;
+    VkCommandBuffer cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    h_vkCmdCopyBufferToImage2(cb, &to_s); h_vkCmdCopyBufferToImage2(cb, &to_c); h_vkCmdCopyBufferToImage2(cb, &to_b);
+    h_vkCmdCopyImage2(cb, &cii); h_vkCmdBlitImage2(cb, &bii);
+    h_vkCmdCopyImageToBuffer2(cb, &from_c); h_vkCmdCopyImageToBuffer2(cb, &from_b);
+    run2(&cb, 1, VK_NULL_HANDLE);
+    int copy_ok = 1, blit_ok = 1;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        const uint8_t *want = x < 2 && y >= 2 ? src_px + 4 * ((y - 1) * 4 + x + 1) : blank;
+        copy_ok &= !memcmp(bytes(down_c) + 4 * (y * 4 + x), want, 4); blit_ok &= !memcmp(bytes(down_b) + 4 * (y * 4 + x), want, 4);
+    }
+    CHECK(copy_ok, "vkCmdCopyBufferToImage2, vkCmdCopyImage2 and vkCmdCopyImageToBuffer2 copy their regions at their offsets");
+    CHECK(blit_ok, "vkCmdBlitImage2 blits its region like vkCmdBlitImage");
+    VkImage ms = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkImage one = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, tu);
+    VkRenderPass mrp = color_pass(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT);
+    VkFramebuffer mfb = new_fb(mrp, new_view(ms, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT), 4, 4);
+    upload(one, 4, 4, blank);
+    cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    begin_pass(cb, mrp, mfb, 4, 4, VK_SUBPASS_CONTENTS_INLINE); h_vkCmdEndRenderPass(cb);   // cleared to blue
+    VkImageResolve2 rr = {.sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2, .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {4, 4, 1}};
+    VkResolveImageInfo2 rii = {.sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2, .srcImage = ms, .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .dstImage = one,
+                               .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .regionCount = 1, .pRegions = &rr};
+    h_vkCmdResolveImage2(cb, &rii); run(cb); download(one, 4, 4, px);
+    CHECK(all_near(px, 16, 0, 0, 255, 255), "vkCmdResolveImage2 resolves like vkCmdResolveImage (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+
+    // vkCmdWriteTimestamp2: NONE is the top of the pipe, a stage only the 64-bit flags have counts as the bottom
+    VkQueryPoolCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2}; VkQueryPool qp; h_vkCreateQueryPool(dev, &qci, NULL, &qp);
+    cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    h_vkCmdResetQueryPool(cb, qp, 0, 2);
+    h_vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_NONE, qp, 0);
+    h_vkCmdCopyBuffer2(cb, &c1);
+    h_vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_COPY_BIT, qp, 1);
+    run(cb);
+    uint64_t ts[2] = {0, 0};
+    CHECK(h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[0] > 0 && ts[1] >= ts[0],
+          "vkCmdWriteTimestamp2 writes ordered timestamps (%llu, %llu)", (unsigned long long)ts[0], (unsigned long long)ts[1]);
+    h_vkDestroyQueryPool(dev, qp, NULL);
+
+    // Dynamic rendering: a pipeline made without a render pass draws into vkCmdBeginRendering's attachment; a resumed instance loads what the suspended one stored
+    VkPipeline p = dyn_pipe(vs, fs, VK_FORMAT_R8G8B8A8_UNORM);
+    CHECK(p->pso != nil, "a pipeline with VkPipelineRenderingCreateInfo and no render pass is built");
+    VkImage rt = new_img(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | tu);
+    VkImageView rv = new_view(rt, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkClearColorValue green = {{0, 1, 0, 1}}, red = {{1, 0, 0, 1}};
+    cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    dyn_render(cb, rv, VK_ATTACHMENT_LOAD_OP_CLEAR, green, 0); h_vkCmdEndRendering(cb); run(cb); download(rt, 4, 4, px);
+    CHECK(all_near(px, 16, 0, 255, 0, 255), "vkCmdBeginRendering clears its attachment (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+    cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    dyn_render(cb, rv, VK_ATTACHMENT_LOAD_OP_CLEAR, green, VK_RENDERING_SUSPENDING_BIT); h_vkCmdEndRendering(cb);
+    dyn_render(cb, rv, VK_ATTACHMENT_LOAD_OP_CLEAR, red, VK_RENDERING_RESUMING_BIT); h_vkCmdEndRendering(cb);
+    run(cb); download(rt, 4, 4, px);
+    CHECK(all_near(px, 16, 0, 255, 0, 255), "a resuming vkCmdBeginRendering keeps what the suspended one left instead of clearing (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+    cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    dyn_render(cb, rv, VK_ATTACHMENT_LOAD_OP_LOAD, red, 0);
+    h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); h_vkCmdDraw(cb, 3, 1, 0, 0); h_vkCmdEndRendering(cb);
+    run(cb); download(rt, 4, 4, px);
+    CHECK(all_near(px, 16, 255, 128, 0, 255), "a draw between vkCmdBeginRendering and vkCmdEndRendering lands in the attachment (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+}
 static void test_extended_dynamic_state(VkRenderPass rp, VkFramebuffer fb, VkImage target, VkShaderModule fs) {
     // 1. Extension advertisement, feature query, non-mutation of vkCreateDevice's const pNext, and lookup of all 12 entry points
     uint32_t next_ext = 0; h_vkEnumerateDeviceExtensionProperties(&g_pdev, NULL, &next_ext, NULL);
@@ -784,6 +924,7 @@ int main(void) {
         test_indirect_fans(crp, cfb, target, fs);
         test_geometry_viewports(crp, cfb, target);
         test_extended_dynamic_state(crp, cfb, target, fs);
+        test_vulkan13_commands(vs, fs);
         test_tight_upload_pitch();
         test_image_format_list();
 

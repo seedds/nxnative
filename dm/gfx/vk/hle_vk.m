@@ -824,6 +824,7 @@ static void pdev_feats_ext(void *pn) {
     }
 }
 VK(vkGetPhysicalDeviceFeatures2, void, VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) { (void)pd; pdev_feats(&f->features); pdev_feats_ext(f->pNext); }
+VK(vkGetPhysicalDeviceToolProperties, VkResult, VkPhysicalDevice pd, uint32_t *n, VkPhysicalDeviceToolProperties *p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }   // no layers or tools
 VK(vkGetPhysicalDeviceMemoryProperties, void, VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *m) { (void)pd; pdev_mem(m); }
 VK(vkGetPhysicalDeviceMemoryProperties2, void, VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *m) { (void)pd; pdev_mem(&m->memoryProperties); }
 VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t *n, VkQueueFamilyProperties *p) {
@@ -1512,6 +1513,49 @@ VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci,
 }
 VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks *a) { (void)d; (void)a; free(fb); }
 
+// ---------- Dynamic rendering (Vulkan 1.3 / VK_KHR_dynamic_rendering), as one-subpass render passes ----------
+// A pipeline made for dynamic rendering names no render pass: its formats come from VkPipelineRenderingCreateInfo, read as a render pass whose attachments are its colors, then depth/stencil
+static VkRenderPass dyn_rp_from_pipeline(const void *pn, struct VkRenderPass_T *rp) {
+    memset(rp, 0, sizeof *rp); rp->depth = -1;
+    for (int i = 0; i < 8; i++) rp->col[i] = rp->res[i] = -1;
+    const VkPipelineRenderingCreateInfo *ri = NULL;
+    for (const VkBaseInStructure *s = pn; s; s = s->pNext) if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) { ri = (const void *)s; break; }
+    if (!ri) { RED1("graphics pipeline with neither a render pass nor VkPipelineRenderingCreateInfo: no attachments"); return rp; }
+    if (ri->viewMask) RED1("multiview pipeline (view mask %#x) not implemented", ri->viewMask);
+    rp->ncol = umin(ri->colorAttachmentCount, 8);
+    for (uint32_t i = 0; i < rp->ncol; i++) {
+        rp->att[i].fmt = ri->pColorAttachmentFormats ? ri->pColorAttachmentFormats[i] : VK_FORMAT_UNDEFINED;
+        rp->col[i] = rp->att[i].fmt != VK_FORMAT_UNDEFINED ? (int)i : -1;
+    }
+    rp->natt = rp->ncol;
+    VkFormat ds = ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED ? ri->depthAttachmentFormat : ri->stencilAttachmentFormat;
+    if (ds != VK_FORMAT_UNDEFINED) { rp->att[rp->natt].fmt = ds; rp->depth = (int)rp->natt++; }
+    return rp;
+}
+// A view's Vulkan format: its image's when the texture has that format's Metal format, else the first format with the view texture's Metal format
+static VkFormat view_fmt(VkImageView v) {
+    if (!v) return VK_FORMAT_UNDEFINED;
+    MTLPixelFormat pf = v->tex.pixelFormat;
+    if (v->img && v->img->f && v->img->f->pf == pf) return v->img->fmt;
+    for (size_t i = 0; i < sizeof g_fmts / sizeof *g_fmts; i++) if (g_fmts[i].pf == pf) return g_fmts[i].vk;
+    return v->img ? v->img->fmt : VK_FORMAT_UNDEFINED;
+}
+// vkCmdBeginRendering records the render pass and framebuffer it stands for. Recorded commands keep pointers to them until the command buffer is replayed, so each distinct
+// setup is made once and kept (a game renders through a small set of targets). Keys are zeroed whole; the render pass and the framebuffer have no padding of their own,
+// so memcmp compares each (dynrp_t itself has padding between them)
+typedef struct { struct VkRenderPass_T rp; struct VkFramebuffer_T fb; } dynrp_t;
+enum { DYNRP_MAX = 16384 };
+static dynrp_t *g_dynrp[DYNRP_MAX]; static uint32_t g_ndynrp; static pthread_mutex_t g_dynrp_mu = PTHREAD_MUTEX_INITIALIZER;
+static dynrp_t *dynrp_get(const dynrp_t *k) {
+    pthread_mutex_lock(&g_dynrp_mu);
+    for (uint32_t i = g_ndynrp; i-- > 0;)
+        if (!memcmp(&g_dynrp[i]->rp, &k->rp, sizeof k->rp) && !memcmp(&g_dynrp[i]->fb, &k->fb, sizeof k->fb)) { dynrp_t *r = g_dynrp[i]; pthread_mutex_unlock(&g_dynrp_mu); return r; }
+    dynrp_t *r = malloc(sizeof *r); memcpy(r, k, sizeof *r);
+    if (g_ndynrp < DYNRP_MAX) g_dynrp[g_ndynrp++] = r; else RED1("over %d dynamic rendering setups: the rest are not reused", DYNRP_MAX);
+    pthread_mutex_unlock(&g_dynrp_mu);
+    return r;
+}
+
 // ---------- Shaders and pipelines ----------
 // DM_VK_CAPTURE=<dir> (Mac): every SPIR-V module the game creates is written to <dir>/<key>.spv. Super Mario Galaxy generates its GX shaders as SPIR-V at run time
 // (over 3,000 at boot, from the pipeline database), so no game file holds them; vk_shaders.py translates a capture folder like a RomFS
@@ -1896,7 +1940,8 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         if (rs && rs->rasterizerDiscardEnable) pd.rasterizationEnabled = NO;
         const VkPipelineMultisampleStateCreateInfo *ms = ci->pMultisampleState;
         pd.rasterSampleCount = ms ? umax(1, ms->rasterizationSamples) : 1; pd.alphaToCoverageEnabled = ms && ms->alphaToCoverageEnable;
-        VkRenderPass rp = ci->renderPass;
+        VkRenderPass rp = ci->renderPass; struct VkRenderPass_T dyn_rp;
+        if (!rp) rp = dyn_rp_from_pipeline(ci->pNext, &dyn_rp);   // dynamic rendering: the formats are in VkPipelineRenderingCreateInfo
         if (ci->subpass) RED1("pipeline uses subpass %u", ci->subpass);
         const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
         if (cb && cb->logicOpEnable && cb->logicOp != VK_LOGIC_OP_COPY) p->logic = cb->logicOp;   // reported when it draws (pre_draw): Hagi creates every pipeline of its database at boot
@@ -2124,6 +2169,48 @@ VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *
     if (nc) memcpy(c->clear, bi->pClearValues, nc * sizeof(VkClearValue));
 }
 VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { rec(cb, C_ERP, 0); }
+// Dynamic rendering: the attachments become a render pass (colors, each followed by its resolve target, then depth/stencil) and a framebuffer of their views.
+// A resuming instance loads what the suspended one left, and a suspending one stores it
+VK(vkCmdBeginRendering, void, VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    dynrp_t k; memset(&k, 0, sizeof k); k.rp.depth = -1;
+    for (int i = 0; i < 8; i++) k.rp.col[i] = k.rp.res[i] = -1;
+    VkClearValue clear[16]; memset(clear, 0, sizeof clear);
+    int resume = (ri->flags & VK_RENDERING_RESUMING_BIT) != 0, suspend = (ri->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+#define DYN_LOAD(op) (resume ? VK_ATTACHMENT_LOAD_OP_LOAD : (op))
+#define DYN_STORE(op) (suspend ? VK_ATTACHMENT_STORE_OP_STORE : (op))
+    if (ri->viewMask) RED1("multiview rendering (view mask %#x) not implemented", ri->viewMask);
+    uint32_t n = 0, nc = umin(ri->colorAttachmentCount, 8);
+    k.rp.ncol = nc;
+    for (uint32_t i = 0; i < nc && n < 16; i++) {
+        const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
+        if (!a->imageView) continue;
+        k.rp.att[n] = (ratt){view_fmt(a->imageView), DYN_LOAD(a->loadOp), VK_ATTACHMENT_LOAD_OP_DONT_CARE, DYN_STORE(a->storeOp), VK_ATTACHMENT_STORE_OP_DONT_CARE};
+        k.fb.v[n] = a->imageView; clear[n] = a->clearValue; k.rp.col[i] = (int)n++;
+        if (a->resolveMode != VK_RESOLVE_MODE_NONE && a->resolveImageView && n < 16) {
+            k.rp.att[n] = (ratt){view_fmt(a->resolveImageView), VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_STORE_OP_DONT_CARE};
+            k.fb.v[n] = a->resolveImageView; k.rp.res[i] = (int)n++;
+        }
+    }
+    const VkRenderingAttachmentInfo *d = ri->pDepthAttachment && ri->pDepthAttachment->imageView ? ri->pDepthAttachment : NULL;
+    const VkRenderingAttachmentInfo *s = ri->pStencilAttachment && ri->pStencilAttachment->imageView ? ri->pStencilAttachment : NULL;
+    if ((d || s) && n < 16) {
+        if (d && s && d->imageView != s->imageView) RED1("separate depth and stencil views in one dynamic rendering: the stencil goes through the depth view");
+        VkImageView v = d ? d->imageView : s->imageView;
+        k.rp.att[n] = (ratt){view_fmt(v), DYN_LOAD(d ? d->loadOp : VK_ATTACHMENT_LOAD_OP_LOAD), DYN_LOAD(s ? s->loadOp : VK_ATTACHMENT_LOAD_OP_LOAD),
+                             DYN_STORE(d ? d->storeOp : VK_ATTACHMENT_STORE_OP_STORE), DYN_STORE(s ? s->storeOp : VK_ATTACHMENT_STORE_OP_STORE)};
+        clear[n].depthStencil.depth = d ? d->clearValue.depthStencil.depth : 0; clear[n].depthStencil.stencil = s ? s->clearValue.depthStencil.stencil : 0;
+        k.fb.v[n] = v; k.rp.depth = (int)n++;
+    }
+#undef DYN_LOAD
+#undef DYN_STORE
+    k.rp.natt = k.fb.n = n;
+    k.fb.w = (uint32_t)(ri->renderArea.offset.x + (int32_t)ri->renderArea.extent.width); k.fb.h = (uint32_t)(ri->renderArea.offset.y + (int32_t)ri->renderArea.extent.height);
+    k.fb.layers = umax(ri->layerCount, 1);
+    dynrp_t *r = dynrp_get(&k);
+    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = &r->rp, .framebuffer = &r->fb, .renderArea = ri->renderArea, .clearValueCount = n, .pClearValues = clear};
+    h_vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+}
+VK(vkCmdEndRendering, void, VkCommandBuffer cb) { h_vkCmdEndRenderPass(cb); }
 static int bind_point(VkPipelineBindPoint bp) {   // 1 compute, 0 graphics, -1 other
     if (bp == VK_PIPELINE_BIND_POINT_COMPUTE) return 1;
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) return 0;
@@ -2351,6 +2438,53 @@ VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage src, VkImageLayout 
 }
 VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n) { *(c_query *)rec(cb, C_QRESET, sizeof(c_query)) = (c_query){q, first, n, 0}; }
 VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QTS, sizeof(c_query)) = (c_query){q, i, 1, st}; }
+
+// ---------- Vulkan 1.3 commands that are older commands with new structs (VK_KHR_synchronization2, VK_KHR_copy_commands2, extended dynamic state in core) ----------
+// The stage bits below bit 31 are the same as the old ones; NONE is the top of the pipe, and a stage only the new flags have counts as the bottom
+VK(vkCmdWriteTimestamp2, void, VkCommandBuffer cb, VkPipelineStageFlags2 st, VkQueryPool q, uint32_t i) {
+    VkPipelineStageFlagBits old = st == VK_PIPELINE_STAGE_2_NONE ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : st <= 0x7fffffffull ? (VkPipelineStageFlagBits)st : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    h_vkCmdWriteTimestamp(cb, old, q, i);
+}
+VK(vkCmdCopyBuffer2, void, VkCommandBuffer cb, const VkCopyBufferInfo2 *ci) {
+    VkBufferCopy *r = malloc(umax(ci->regionCount, 1) * sizeof *r);
+    for (uint32_t k = 0; k < ci->regionCount; k++) { const VkBufferCopy2 *x = &ci->pRegions[k]; r[k] = (VkBufferCopy){x->srcOffset, x->dstOffset, x->size}; }
+    h_vkCmdCopyBuffer(cb, ci->srcBuffer, ci->dstBuffer, ci->regionCount, r); free(r);
+}
+VK(vkCmdCopyImage2, void, VkCommandBuffer cb, const VkCopyImageInfo2 *ci) {
+    VkImageCopy *r = malloc(umax(ci->regionCount, 1) * sizeof *r);
+    for (uint32_t k = 0; k < ci->regionCount; k++) { const VkImageCopy2 *x = &ci->pRegions[k]; r[k] = (VkImageCopy){x->srcSubresource, x->srcOffset, x->dstSubresource, x->dstOffset, x->extent}; }
+    h_vkCmdCopyImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r); free(r);
+}
+static VkBufferImageCopy *bic_regions(uint32_t n, const VkBufferImageCopy2 *in) {
+    VkBufferImageCopy *r = malloc(umax(n, 1) * sizeof *r);
+    for (uint32_t k = 0; k < n; k++) r[k] = (VkBufferImageCopy){in[k].bufferOffset, in[k].bufferRowLength, in[k].bufferImageHeight, in[k].imageSubresource, in[k].imageOffset, in[k].imageExtent};
+    return r;
+}
+VK(vkCmdCopyBufferToImage2, void, VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *ci) {
+    VkBufferImageCopy *r = bic_regions(ci->regionCount, ci->pRegions);
+    h_vkCmdCopyBufferToImage(cb, ci->srcBuffer, ci->dstImage, ci->dstImageLayout, ci->regionCount, r); free(r);
+}
+VK(vkCmdCopyImageToBuffer2, void, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *ci) {
+    VkBufferImageCopy *r = bic_regions(ci->regionCount, ci->pRegions);
+    h_vkCmdCopyImageToBuffer(cb, ci->srcImage, ci->srcImageLayout, ci->dstBuffer, ci->regionCount, r); free(r);
+}
+VK(vkCmdBlitImage2, void, VkCommandBuffer cb, const VkBlitImageInfo2 *ci) {
+    VkImageBlit *r = malloc(umax(ci->regionCount, 1) * sizeof *r);
+    for (uint32_t k = 0; k < ci->regionCount; k++) {
+        const VkImageBlit2 *x = &ci->pRegions[k];
+        r[k] = (VkImageBlit){x->srcSubresource, {x->srcOffsets[0], x->srcOffsets[1]}, x->dstSubresource, {x->dstOffsets[0], x->dstOffsets[1]}};
+    }
+    h_vkCmdBlitImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r, ci->filter); free(r);
+}
+VK(vkCmdResolveImage2, void, VkCommandBuffer cb, const VkResolveImageInfo2 *ci) {
+    VkImageResolve *r = malloc(umax(ci->regionCount, 1) * sizeof *r);
+    for (uint32_t k = 0; k < ci->regionCount; k++) { const VkImageResolve2 *x = &ci->pRegions[k]; r[k] = (VkImageResolve){x->srcSubresource, x->srcOffset, x->dstSubresource, x->dstOffset, x->extent}; }
+    h_vkCmdResolveImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r); free(r);
+}
+// The core name of vkCmdBindVertexBuffers2EXT (vk_lookup's second pass strips only KHR)
+VK(vkCmdBindVertexBuffers2, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o, const VkDeviceSize *sizes, const VkDeviceSize *strides) {
+    (void)sizes; rec_vb(cb, first, n, b, o, strides);
+}
 VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { (void)f; *(c_query *)rec(cb, C_QBEGIN, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
 VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QEND, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
 // Barriers order nothing here: one serial queue, and Metal tracks hazards between the passes and blits it encodes
@@ -4292,6 +4426,20 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
     }
     dm_gfx_leave();
     return VK_SUCCESS;
+}
+// Vulkan 1.3 / VK_KHR_synchronization2 submit (Minecraft Switch 2 Edition's RenderDragon submits only this way; vkQueueSubmit2KHR reaches it through vk_lookup's KHR pass).
+// vkQueueSubmit replays on this layer's one serial queue and orders nothing by semaphores, so the submit is the same replay of the command buffers in order
+VKB(vkQueueSubmit2, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f) {
+    uint32_t ncb = 0;
+    for (uint32_t i = 0; i < n; i++) ncb += si[i].commandBufferInfoCount;
+    VkCommandBuffer local[64], *cbs = ncb <= 64 ? local : malloc(ncb * sizeof *cbs);
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t j = 0; j < si[i].commandBufferInfoCount; j++) cbs[k++] = si[i].pCommandBufferInfos[j].commandBuffer;
+    VkSubmitInfo one = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = ncb, .pCommandBuffers = cbs};
+    VkResult r = h_vkQueueSubmit(q, ncb ? 1 : 0, &one, f);
+    if (cbs != local) free(cbs);
+    return r;
 }
 VK(vkQueueBindSparse, VkResult, VkQueue q, uint32_t n, const VkBindSparseInfo *bi, VkFence f) {
     (void)q; (void)bi; if (n) RED1("sparse binding not implemented");

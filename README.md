@@ -16,6 +16,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 
 - [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](dm/games/04006F8002326000/README.md)
 - [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) — Animus Hub and opening Kyoto sequence tested with the Mac development build
+- [Back to the Dawn](dm/games/040055202608A000/README.md) — title, character setup and opening sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)

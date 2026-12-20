@@ -1,0 +1,37 @@
+# Back to the Dawn (Switch 2, update v524288 / V2.0.0.33-RC). Plays on the Mac: see README.md
+# Unity 6000.0.61f1 IL2CPP with FMOD, Nintendo SDK 20.5.21 built for Switch 2 (Ounce), NVN2.
+
+# ---- Identity ----
+title_id	040055202608A000
+program_id	040055202608A000
+
+# ---- App ----
+name	Back to the Dawn
+ipa	BackToTheDawn.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v524288	V2.0.0.33-RC	main=fe5a027b94551fc8afe625414419f7fd	sdk=17352c51577c1179f59981b7824a027b
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource on the Switch 2's 9 GiB pool; Unity maps its own
+# alias regions and never sets a heap. Opening gameplay mapped up to +4.02 GiB in the alias
+# region (2.76 GiB mapped at once), so size the alias region to 5.375 GiB for headroom.
+mem_reserve	0x180000000
+mem_alias	0x158000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	Back to the Dawn shaders
+# Unity sets the NVN near plane to zero during startup.
+depth_mode	zero

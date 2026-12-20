@@ -3379,8 +3379,8 @@ typedef struct {
     const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread
     nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
-    unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
-    _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
+    unsigned ndecl; _Atomic int retired;   // retired: a thread that stopped acquiring/ticking, put back on the standard policy (rt_retire, rt_stall_check); an acquire slot may go to the next acquire thread
+    _Atomic uint64_t seen_ns;   // the thread's last acquire/tick (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
     _Atomic int ready, pri, base, pol;   // the thread's priority, base priority and policy at its last sample (thread_info)
     _Atomic uint64_t frames, demoted, cpu_ns, cycles;   // since the last thread policy line: frames sampled, of them declared but below real-time priority (the kernel's fail-safe demotes
                                                         // a real-time thread that runs about 1.5 s without blocking), and the thread's CPU time and cycles
@@ -3390,8 +3390,8 @@ static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declar
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
     t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
-    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
-    atomic_store(&t->seen_ns, 0);
+    memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; atomic_store_explicit(&t->retired, 0, memory_order_relaxed); atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
+    atomic_store(&t->seen_ns, now_ns());
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
 static uint64_t rt_self_tid(void) { uint64_t id = 0; pthread_threadid_np(NULL, &id); return id; }
@@ -3448,11 +3448,11 @@ static void rt_standard(thread_act_t port) {
 static void rt_retire(const rt_thr *self) {
     uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed); int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
     for (int i = 0; i < nt; i++) { rt_thr *o = &g_rtt[i];
-        if (o == self || !atomic_load(&o->ready) || !o->acq || o->retired || f < o->r.frame + RT_WIN) continue;
+        if (o == self || !atomic_load(&o->ready) || !o->acq || atomic_load_explicit(&o->retired, memory_order_relaxed) || f < o->r.frame + RT_WIN) continue;
         thread_identifier_info_data_t ii; mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT; int same = thread_info(o->port, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &ic) == KERN_SUCCESS && ii.thread_id == o->tid;
         if (same && atomic_load(&o->period_ns)) rt_standard(o->port);
         LOG("[nvn] acquire thread %llu stopped acquiring %llu frames ago%s", (unsigned long long)o->tid, (unsigned long long)(f - o->r.frame), same ? (atomic_load(&o->period_ns) ? ": back to the standard policy" : "") : " and has ended");
-        o->retired = 1; atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0);
+        atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0); atomic_store_explicit(&o->retired, 1, memory_order_release);
     }
 }
 // An acquire thread that stops acquiring for RT_STALL_NS of wall time (and 8 of its periods) goes back to the standard policy, whether or not another thread acquires.
@@ -3478,13 +3478,13 @@ static void rt_stall_check(uint64_t now) {
     pthread_mutex_lock(&g_rt_mu);
     int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
     for (int i = 0; i < nt; i++) { rt_thr *o = &g_rtt[i];
-        if (!atomic_load(&o->ready) || !o->acq || o->retired) continue;
+        if (!atomic_load(&o->ready) || atomic_load_explicit(&o->retired, memory_order_relaxed)) continue;
         uint64_t pn = atomic_load(&o->period_ns), seen = atomic_load(&o->seen_ns);
         if (!pn || !seen || now < seen + rt_stall_wait(pn)) continue;
         thread_identifier_info_data_t ii; mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT; int same = thread_info(o->port, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &ic) == KERN_SUCCESS && ii.thread_id == o->tid;
         if (same) rt_standard(o->port);
-        static int nl; if (nl++ < 8) LOG("[nvn] acquire thread %llu has not acquired for %.0f ms%s", (unsigned long long)o->tid, (now - seen) / 1e6, same ? ": back to the standard policy until it acquires again" : " and has ended");
-        o->retired = 1; atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0);
+        static int nl; if (nl++ < 8) LOG("[nvn] %s %llu has not %s for %.0f ms%s", o->name, (unsigned long long)o->tid, o->acq ? "acquired" : "ticked", (now - seen) / 1e6, same ? (o->acq ? ": back to the standard policy until it acquires again" : ": back to the standard policy until it resumes") : " and has ended");
+        atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0); atomic_store_explicit(&o->retired, 1, memory_order_release);
     }
     pthread_mutex_unlock(&g_rt_mu);
 }
@@ -3497,6 +3497,11 @@ static void rt_stall_init(void *unused) {
     dispatch_source_set_event_handler_f(g_rt_stall_timer, rt_stall_tick); dispatch_resume(g_rt_stall_timer);
 }
 #endif
+static void rt_stall_start(void) {
+#ifndef RT_STALL_NO_TIMER
+    if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); }
+#endif
+}
 // The acquire threads, every acquire. Each thread that acquires has its own slot: a thread's CPU clock and its policy are its own, so a game that acquires from a new thread
 // (or from two in turn) gets each thread's computation measured on that thread and declared on it, not one thread's clock subtracted from another's and the policy left on the
 // first (PR #2137). Sampling once per presented frame (rt_tick) covers a frame acquired in several calls with its whole work
@@ -3508,17 +3513,32 @@ static void rt_acquire(uint64_t period_ns) {
     if (t && t->tid != tid) t = NULL;   // its slot went to another acquire thread after it stopped acquiring
     if (!t) {   // this thread's first acquire, or its first since its slot was reused: a retired slot, else a new one
         int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
-        for (int i = 0; i < nt && !t; i++) if (atomic_load(&g_rtt[i].ready) && g_rtt[i].acq && g_rtt[i].retired) { t = &g_rtt[i]; rt_init(t, "acquire thread", 1, tid); }
+        for (int i = 0; i < nt && !t; i++) if (atomic_load(&g_rtt[i].ready) && g_rtt[i].acq && atomic_load_explicit(&g_rtt[i].retired, memory_order_relaxed)) { t = &g_rtt[i]; rt_init(t, "acquire thread", 1, tid); }
         if (!t && !(t = rt_register("acquire thread", 1)) && !full) { full = 1; LOG("[nvn] [RED] no time-constraint slot is left for another acquire thread (%d slots)", RT_THREADS); }
-    } else if (t->retired) { t->r.frame = 0; t->retired = 0; }   // acquiring again: the computation it had, declared at once, and a new baseline, so the time away is no sample. The window stays: a thread away once in every 120 frames would never finish one
+    } else if (atomic_load_explicit(&t->retired, memory_order_relaxed)) { t->r.frame = 0; atomic_store_explicit(&t->retired, 0, memory_order_release); }   // acquiring again: the computation it had, declared at once, and a new baseline, so the time away is no sample. The window stays: a thread away once in every 120 frames would never finish one
     if (t) { atomic_store(&t->seen_ns, now_ns()); rt_tick(t, period_ns); rt_retire(t); }
     pthread_mutex_unlock(&g_rt_mu);
-#ifndef RT_STALL_NO_TIMER
-    if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); }
-#endif
+    rt_stall_start();
 }
-void *nvn_rt_join(const char *name) { return rt_register(name, 0); }
-void nvn_rt_tick(void *h) { if (h) rt_tick(h, atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed)); }
+void *nvn_rt_join(const char *name) {
+    rt_thr *t = rt_register(name, 0);
+    if (t) rt_stall_start();
+    return t;
+}
+void nvn_rt_tick(void *h) {
+    if (!h) return;
+    rt_thr *t = h;
+    atomic_store_explicit(&t->seen_ns, now_ns(), memory_order_relaxed);
+    if (atomic_load_explicit(&t->retired, memory_order_acquire)) {
+        pthread_mutex_lock(&g_rt_mu);
+        if (atomic_load_explicit(&t->retired, memory_order_relaxed)) {
+            t->r.frame = 0;
+            atomic_store_explicit(&t->retired, 0, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_rt_mu);
+    }
+    rt_tick(t, atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed));
+}
 // The thread policy line: each registered thread's declaration, priority and policy, the frames it was demoted in, and its CPU per frame with its mean clock (cycles per CPU
 // second: an efficiency core runs below about 2.6 GHz on the A19, a performance core up to 4.3)
 static void rt_line(char *b, size_t n) {

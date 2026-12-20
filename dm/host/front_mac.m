@@ -1592,7 +1592,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
             a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
             a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
                                        : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
-            [a runModal];
+            modal_alert_run(a, g_win);
         }
     }];
 }
@@ -2056,7 +2056,7 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
     NSAlert *a = [NSAlert new];
     a.messageText = text; a.informativeText = info ?: @"";
     [a addButtonWithTitle:yes]; [a addButtonWithTitle:@"Cancel"];
-    BOOL r = [a runModal] == NSAlertFirstButtonReturn;
+    BOOL r = modal_alert_run(a, _panel ?: g_win) == NSAlertFirstButtonReturn;   // above the panel, which is above the game window
     [self giveKeyBack];
     return r;
 }
@@ -2771,7 +2771,7 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     __block int result = FRONT_USER_CANCEL;
     dispatch_sync(dispatch_get_main_queue(), ^{
         input_modal_begin();
-        result = user_select_mac(users, count, allow_create, allow_skip);
+        result = user_select_mac(users, count, allow_create, allow_skip, g_win);
         input_modal_end();
     });
     return result;
@@ -2796,7 +2796,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
             f.stringValue = text ?: (initial ? @(initial) : @"");
             if (guide && *guide) f.placeholderString = @(guide);
             a.accessoryView = f; a.window.initialFirstResponder = f;
-            r = [a runModal] == NSAlertFirstButtonReturn;
+            r = modal_alert_run(a, g_win) == NSAlertFirstButtonReturn;
             text = f.stringValue;
             if (!r || (int)text.length >= min_chars) break;
             // On hardware the applet would not have accepted the shorter text (OK stayed disabled); a game that rejects it re-opens the keyboard for ever, so the box comes back with the rule instead
@@ -2844,14 +2844,7 @@ void front_gpu_lost(void) {
             [a addButtonWithTitle:@"Quit"];
             // An app opened in the background would leave the alert behind other apps' windows, and DM_WINDOW_TOP's floating game window would cover it
             [NSApp activateIgnoringOtherApps:YES];
-            [a layout];
-            NSWindow *game = g_win;
-            if (game) {
-                NSWindowLevel need = game.level + 1;
-                if (need < NSModalPanelWindowLevel) need = NSModalPanelWindowLevel;
-                if (a.window.level < need) a.window.level = need;
-            }
-            [a runModal];
+            modal_alert_run(a, g_win);
             exit(70);
         };
         NSWindow *win = g_win;

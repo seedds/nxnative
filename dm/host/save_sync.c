@@ -1105,13 +1105,16 @@ static int send_save(const char *save, const char *title, const char *cloud) { r
 // Each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
 // concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
 // same-process aliases reuse the held descriptor by (st_dev, st_ino); fork() drops inherited descriptors in the
-// child so parent exit releases ownership for the child immediately.
+// child so parent exit releases ownership for the child immediately. iOS kills a process suspended while it holds
+// a file lock (0xdead10cc): save_store_suspend closes every descriptor for the suspension (fd -1 means not held,
+// an acquire on such an entry locks its own) and save_store_resume takes the locks back.
 typedef struct {
     dev_t dev;
     ino_t ino;
-    int fd;
+    int fd;          // -1: not held (suspended, or a resume that could not retake it)
     int persistent;
     int temp_refs;
+    char lock_path[PATH_MAX];
     uint64_t id;
 } store_lock_t;
 static pthread_mutex_t g_store_lock_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1123,7 +1126,7 @@ static uint64_t g_store_lock_next_id;
 static void store_lock_atfork_prepare(void) { pthread_mutex_lock(&g_store_lock_mu); }
 static void store_lock_atfork_parent(void) { pthread_mutex_unlock(&g_store_lock_mu); }
 static void store_lock_atfork_child(void) {
-    for (size_t i = 0; i < g_store_lock_n; i++) close(g_store_locks[i].fd);
+    for (size_t i = 0; i < g_store_lock_n; i++) if (g_store_locks[i].fd >= 0) close(g_store_locks[i].fd);
     g_store_lock_n = 0;
     pthread_mutex_unlock(&g_store_lock_mu);
 }
@@ -1148,8 +1151,20 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     pthread_mutex_lock(&g_store_lock_mu);
     for (size_t i = 0; i < g_store_lock_n; i++) {
         if (g_store_locks[i].dev == st.st_dev && g_store_locks[i].ino == st.st_ino) {
-            close(fd);
-            if (persistent) g_store_locks[i].persistent = 1;
+            store_lock_t *l = &g_store_locks[i];
+            if (l->fd >= 0) close(fd);   // the lock is already held on another descriptor
+            else {   // not held (suspended, or a resume that failed): take it on the descriptor just opened
+                while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+                    if (errno == EINTR) continue;
+                    int e = errno;
+                    pthread_mutex_unlock(&g_store_lock_mu);
+                    close(fd);
+                    errno = e;
+                    return (e == EWOULDBLOCK || e == EAGAIN) ? SS_LOCK_BUSY : SS_LOCK_ERR;
+                }
+                l->fd = fd;
+            }
+            if (persistent) l->persistent = 1;
             else {
                 g_store_locks[i].temp_refs++;
                 if (token_out) *token_out = g_store_locks[i].id;
@@ -1187,6 +1202,7 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
         .temp_refs = persistent ? 0 : 1,
         .id = id,
     };
+    snprintf(g_store_locks[g_store_lock_n - 1].lock_path, sizeof g_store_locks[0].lock_path, "%s", lp);
     if (!persistent && token_out) *token_out = id;
     pthread_mutex_unlock(&g_store_lock_mu);
     return SS_LOCK_OK;
@@ -1229,6 +1245,7 @@ typedef struct {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_sender_started;
+static int g_store_suspended;   // guarded by g_mu: no send starts while the app is suspended, and suspend waits for the one running
 static sync_slot_t g_slots[SS_USERS] = {
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
@@ -1236,7 +1253,43 @@ static sync_slot_t g_slots[SS_USERS] = {
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
 };
 
+// iOS only (0xdead10cc): the iOS front end calls suspend after the background save send is over, and resume on the way back.
+// A send is never started while suspended (the sender checks), and resume fails closed: until every store is locked again the
+// sender stays parked and an acquire on the unlocked one reports SS_LOCK_BUSY.
+static int g_store_suspended;   // guarded by g_mu
+void save_store_suspend(void) {
+    pthread_mutex_lock(&g_mu);
+    g_store_suspended = 1;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) if (g_store_locks[i].fd >= 0) close(g_store_locks[i].fd), g_store_locks[i].fd = -1;
+    pthread_mutex_unlock(&g_store_lock_mu);
+}
+
+int save_store_resume(void) {
+    pthread_mutex_lock(&g_store_lock_mu);
+    int failed = 0;
+    for (size_t i = 0; i < g_store_lock_n; i++) {
+        store_lock_t *l = &g_store_locks[i];
+        if (l->fd >= 0) continue;
+        int fd = open(l->lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+        int r = fd < 0 ? -1 : 0;
+        while (!r && (r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
+        if (r) { if (fd >= 0) close(fd); failed++; continue; }   // another process owns it: reported below, retried on the next resume
+        l->fd = fd;
+    }
+    pthread_mutex_unlock(&g_store_lock_mu);
+    if (failed) { SRED("a save.lock could not be taken again after the app was suspended (errno=%d); save actions on it report BUSY until it can", errno); return -1; }
+    pthread_mutex_lock(&g_mu);
+    g_store_suspended = 0;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
 static int sender_next_slot_locked(void) {
+    if (g_store_suspended) return -1;
     for (int i = 0; i < SS_USERS; i++) {
         if (atomic_load(&g_slots[i].on) && g_slots[i].want) return i;
     }
@@ -1253,6 +1306,7 @@ static void *sender(void *arg) {
         int u;
         while ((u = sender_next_slot_locked()) < 0) pthread_cond_wait(&g_cv, &g_mu);
         sync_slot_t *sl = &g_slots[u];
+        sl->busy = 1;
         for (uint64_t seen = sl->commits; !sl->want; ) {   // quiet for QUIET_MS since the last Commit (a flush does not wait)
             struct timespec ts; deadline(QUIET_MS, &ts);
             int r = 0;
@@ -1260,12 +1314,14 @@ static void *sender(void *arg) {
             if (sl->commits == seen) break;
             seen = sl->commits;
         }
+        sl->want = 0;
+        if (g_store_suspended) { sl->busy = 0; pthread_cond_broadcast(&g_cv); continue; }   // suspended before the send started: it goes after resume
         uint64_t upto = sl->commits;
         char save[PATH_MAX], title[24], cloud[PATH_MAX];
         snprintf(save, sizeof save, "%s", sl->save);
         snprintf(title, sizeof title, "%s", sl->title);
         snprintf(cloud, sizeof cloud, "%s", sl->cloud);
-        sl->want = 0; sl->busy = 1;
+        sl->want = 0;
         pthread_mutex_unlock(&g_mu);
         int ok = send_save_user(save, title, cloud, u);
         pthread_mutex_lock(&g_mu);

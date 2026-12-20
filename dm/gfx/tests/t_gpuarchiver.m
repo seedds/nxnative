@@ -1,7 +1,9 @@
 // Metal compiler-cache directory ownership, locking and removal. Uses only a temporary directory.
 #import "../nvn/nvn_gpuarchiver.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -79,6 +81,24 @@ static void app_folder_claim(NSString *root) {
     EXPECT("app folder: directory swapped for symlink retained", 1, lstat(d_slink.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode));
     EXPECT("app folder: no folder, no lock", 1, nvn_gpuarchiver_claim(nil, &d) == nil && d < 0);
     EXPECT("app folder: no folder, nothing removed", 0, nvn_gpuarchiver_remove(nil, got));
+
+    // Suspension for iOS (RunningBoard 0xdead10cc): the shared lock is closed for the suspension and retaken when the app is active
+    NSString *lp = [dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpuarchiver.lock"];
+    int f = -1, p;
+    (void)nvn_gpuarchiver_claim(dir, &f);
+    p = open(lp.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+    EXPECT("suspend: the claim holds the lock shared while the app runs", 1, f >= 0 && p >= 0 && flock(p, LOCK_EX | LOCK_NB) < 0);
+    close(p);
+    nvn_gpuarchiver_suspend();
+    EXPECT("suspend: the suspension closes the claim's descriptor", 1, fcntl(f, F_GETFD) == -1);
+    p = open(lp.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+    EXPECT("suspend: the suspension drops the lock for another copy", 1, p >= 0 && flock(p, LOCK_EX | LOCK_NB) == 0);
+    close(p);
+    EXPECT("suspend: becoming active takes the lock again", 0, nvn_gpuarchiver_resume());
+    p = open(lp.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+    EXPECT("suspend: the lock is held again after resume", 1, p >= 0 && flock(p, LOCK_EX | LOCK_NB) < 0);
+    close(p);
+    nvn_gpuarchiver_suspend();   // closes the retaken descriptor: the library holds the only copy
 }
 
 int main(void) { @autoreleasepool {

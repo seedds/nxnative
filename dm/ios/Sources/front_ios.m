@@ -494,6 +494,8 @@ static void screen_refresh(void) {
 // values); leaving HDR sets kCGColorSpaceSRGB again, never NULL. The headroom of the screen the game view is on (the phone's, or a TV's) goes to the present on screen refresh (including before boot,
 // so a game querying HDR once at startup sees EDR) and every 32 presents while HDR is on: UIScreen's potentialEDRHeadroom and currentEDRHeadroom (iOS 16), which UIKit reads on the main thread and posts no notification for
 void mtl_present_edr(float potential, float live);   // nvn_mtl.h
+void mtl_gpuarchiver_suspend(void);   // the pipeline archive's gpuarchiver.lock closed for the app's suspension (0xdead10cc; nvn_mtl.h)
+void mtl_gpuarchiver_resume(void);    // the claim taken again on the way back (nvn_mtl.h)
 static _Atomic int g_hdr_want;   // the mode the present asked for (front.h): 0 SDR, 1 HDR
 static int g_hdr_mode;   // main thread: the mode the layer has
 static void hdr_screen_for(UIScreen *s) {   // main thread: the screen's headroom to the present
@@ -926,15 +928,39 @@ static void front_ios_audio_watch(void) {
 // Scene lifecycle (called by SceneDelegate in main.m): 0 resign active, 1 enter background, 2 return to foreground, 3 become active.
 // The screen stays on while the game is active: only touches reset the idle timer, so with a controller (or during a cutscene) the screen dimmed and locked mid-game
 // Cloud saves (save_sync.h): what the game committed goes out before iOS suspends the app, without the sender's quiet wait. iOS gives a background task about half a minute
+// iOS terminates an app that is suspended while holding a file lock (RunningBoard 0xdead10cc), so the save store's and the pipeline
+// archive's flocks are closed for the suspension and taken again on the way back (save_sync.h; mtl_gpuarchiver_*, nvn_mtl.h). The
+// archive lock goes after the graphics drain and the archive hand-over it starts; the save store's after the background save send
+// below (or at its expiry), and only while the app is still in the same background cycle: a flush that finishes after the app came
+// back to the foreground must not close the locks the foreground has kept.
+static unsigned g_bg_gen;
 static void save_sync_background(void) {
     UIApplication *app = UIApplication.sharedApplication;
+    unsigned gen = g_bg_gen;
     __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
     void (^end)(void) = ^{ if (task != UIBackgroundTaskInvalid) { [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; } };   // on the main queue, as the expiry handler runs
-    task = [app beginBackgroundTaskWithName:@"cloud save" expirationHandler:end];
+    task = [app beginBackgroundTaskWithName:@"cloud save" expirationHandler:^{
+        if (gen == g_bg_gen) save_store_suspend();
+        end();
+    }];
+    if (task == UIBackgroundTaskInvalid) {
+        save_store_suspend();
+        LOG("front end: no background task time: the save did not reach the cloud before the app was suspended; it goes after the next save or at the next start");
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dm_gfx_archive_flush_wait();     // the archive hand-over dm_gfx_suspend(1) started has run: let its writes end, then close the archive lock
+        mtl_gpuarchiver_suspend();
         if (!save_sync_flush(20000)) LOG("front end: the save did not reach the cloud before the app was suspended; it goes after the next save or at the next start");
-        dispatch_async(dispatch_get_main_queue(), end);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gen == g_bg_gen) save_store_suspend();
+            end();
+        });
     });
+}
+static void front_ios_resume_locks(void) {
+    if (save_store_resume()) LOG("[RED] save store: a save.lock could not be taken again after the app was suspended; its next acquire reports it");
+    mtl_gpuarchiver_resume();
 }
 
 void front_ios_focus_event(int ev) {
@@ -942,16 +968,18 @@ void front_ios_focus_event(int ev) {
     switch (ev) {
         case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
         case 1:
+            g_bg_gen++;
             UIApplication.sharedApplication.idleTimerDisabled = NO;
             dm_focus_set(3);
             g_audio_bg = 1;
             front_ios_audio_apply();
             guest_clock_freeze_for(1, 1);
-            save_sync_background();
+            save_sync_background();   // holds the background task through the archive lock and the save send
             dm_gfx_suspend(1);
             break;
-        case 2: dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
+        case 2: g_bg_gen++; front_ios_resume_locks(); dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), and retries a session that would not activate on the way back
+            front_ios_resume_locks();
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();

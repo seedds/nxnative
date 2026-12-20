@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -118,17 +119,37 @@ int nvn_gpuarchiver_remove(NSString *dir, NSArray<NVNGPUArchiverFolder *> *old) 
     close(dfd);
     return removed;
 }
-// The lock beside dir, held shared from here on through *fd (left open for the run: the lock ends with the process, a forked child sharing it). → the folders of earlier runs
-// to remove, when no other copy holds the lock; nil otherwise. Listed under the exclusive lock, before this process makes a serializer: a copy starting meanwhile waits for the
-// listing at its shared lock, so no folder of a running copy is ever among them. A copy that cannot take the lock at all removes nothing and goes on unprotected
+// The lock beside dir, held shared from here on: the library keeps the descriptor for the run (the lock ends with the process,
+// a forked child sharing it), so nvn_gpuarchiver_suspend/resume can close and retake it around an iOS app suspension without
+// any fd number outliving its close. → the folders of earlier runs to remove, when no other copy holds the lock; nil otherwise.
+// Listed under the exclusive lock, before this process makes a serializer: a copy starting meanwhile waits for the listing at
+// its shared lock, so no folder of a running copy is ever among them. A copy that cannot take the lock at all removes nothing and goes on unprotected
+static int g_lock_fd = -1;        // -1: not held (before the claim, or closed for a suspension)
+static char g_lock_path[PATH_MAX];   // claim runs once at startup, before any suspension: no lock needed on these
 NSArray<NVNGPUArchiverFolder *> *nvn_gpuarchiver_claim(NSString *dir, int *fd) {
     *fd = -1;
     if (!dir || ![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
-    int f = open([dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpuarchiver.lock"].fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    NSString *lp = [dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpuarchiver.lock"];
+    int f = open(lp.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (f < 0) return nil;
     NSArray<NVNGPUArchiverFolder *> *old = flock(f, LOCK_EX | LOCK_NB) ? nil : ga_list(dir);
     int r; while ((r = flock(f, LOCK_SH)) && errno == EINTR) {}   // from the exclusive lock, or after a starting copy's listing
     if (r) { close(f); return nil; }
+    snprintf(g_lock_path, sizeof g_lock_path, "%s", lp.fileSystemRepresentation);
+    g_lock_fd = f;
     *fd = f;
     return old;
+}
+// iOS terminates an app suspended while it holds a file lock (RunningBoard 0xdead10cc): close the claim's descriptor for the
+// suspension and take the shared lock again on becoming active. The fd from claim is the library's; it stops being valid here.
+void nvn_gpuarchiver_suspend(void) {
+    if (g_lock_fd >= 0) { close(g_lock_fd); g_lock_fd = -1; }
+}
+int nvn_gpuarchiver_resume(void) {   // 0: held again (or nothing to retake); -1: could not be retaken, kept for a later call
+    if (g_lock_fd >= 0 || !g_lock_path[0]) return 0;
+    int f = open(g_lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (f < 0) return -1;
+    if (flock(f, LOCK_SH | LOCK_NB)) { close(f); return -1; }
+    g_lock_fd = f;
+    return 0;
 }

@@ -2597,6 +2597,11 @@ static void gfx_archive_worker(void *unused) {
     mtl_arch_save(0, 0);
     atomic_store(&g_archive_handoff, 0);
 }
+// iOS front end, after dm_gfx_suspend(1): the archive hand-over worker that dispatch started has finished (the Metal archive
+// lock may then be paused and released without a serializer still being created beside it).
+void dm_gfx_archive_flush_wait(void) {
+    while (atomic_load(&g_archive_handoff)) usleep(1000);
+}
 static void gfx_suspend_timeout(void *step) {
     LOG("[RED] suspend: graphics did not drain in 3 s while waiting for %s; new work stays paused until the drain finishes and the app is in the foreground", (const char *)step);
 }

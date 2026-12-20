@@ -111,6 +111,8 @@ void mtl_drain(void);                                // Wait for all commands on
 void mtl_set_present_suspended(int on);              // Stop admitting display work while the graphics gate is closed
 void mtl_drop_queued_presents(void);                 // Release queued frames without waiting for the GPU
 void mtl_suspend_drain(void);                        // Wait for existing work only, on the suspend worker
+void mtl_gpuarchiver_suspend(void);                  // iOS only: no new archive period, wait for hand-overs and their writes, close gpuarchiver.lock (0xdead10cc)
+void mtl_gpuarchiver_resume(void);                   // retake the lock, lift the pause and hand over what was captured meanwhile (a failure reports red and stays paused)
 void mtl_arch_save(int wait_ms, int ending);         // The pipeline archive's unwritten captures, written now even during the prewarm (going to the background, quitting); ending: the process ends after waiting up to wait_ms
 enum { MTL_QUIT_ARCH_MS = 10000 };   // what quitting gives the archive's write (atexit; the graceful exit: dm.h DM_QUIT_ARCH_MS, the same): a file of 900 bases took 1.8-4 s on Macs
 void mtl_warm_stop(void);   // the process is ending: the pipeline prewarm takes no more lines, and what it has not built is left to the next start (no compiles beside the archive's write)

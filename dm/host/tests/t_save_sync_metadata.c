@@ -1315,6 +1315,51 @@ static void snapshot_failure_cases(const char *folder) {
 int main(void) {
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
+    {   // iOS suspension (RunningBoard 0xdead10cc): the store's flock is closed for the suspension and retaken on becoming active
+        char root[PATH_MAX], s[PATH_MAX], lp[PATH_MAX];
+        const char *name = "suspend";
+        snprintf(root, sizeof root, "%s/suspend", folder); mkdirs(root);
+        snprintf(s, sizeof s, "%s/save", root); snprintf(lp, sizeof lp, "%s.lock", s);
+        int probe; uint64_t tok = 0;
+        CHECK(save_store_acquire(s) == SS_LOCK_OK, "suspend: the run owns its save store");
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) < 0, "suspend: the lock is held while the app runs");
+        close(probe);
+        save_store_suspend();
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) == 0, "suspend: the suspension drops the lock for another owner");
+        close(probe);
+        save_store_suspend();   // a second call is harmless: the descriptor is already closed
+        CHECK(save_store_acquire(s) == SS_LOCK_OK, "suspend: an acquire while suspended takes the lock again");
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) < 0, "suspend: the acquire while suspended really holds the lock");
+        close(probe);
+        CHECK(save_store_resume() == 0, "suspend: resume succeeds when the store is held again");
+        save_store_suspend();
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) == 0, "suspend: another owner takes the lock while suspended");
+        CHECK(save_store_resume() == -1, "suspend: resume reports a lock held by another owner");
+        CHECK(save_store_acquire(s) == SS_LOCK_BUSY, "suspend: an acquire after a failed resume reports BUSY, not a false owner");
+        close(probe);   // the other owner lets go
+        CHECK(save_store_resume() == 0, "suspend: a later resume takes the lock back");
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) < 0, "suspend: the lock is held again after the retry");
+        close(probe);
+        save_store_suspend();
+        CHECK(save_store_acquire_temp(s, &tok) == SS_LOCK_OK, "suspend: an acquire while suspended takes the lock again");
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) < 0, "suspend: that temporary acquire really holds the lock");
+        close(probe);
+        save_store_suspend();   // the temporary reference's descriptor is closed; its claim survives for release
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) == 0, "suspend: the suspension drops the lock again");
+        close(probe);
+        CHECK(save_store_resume() == 0, "suspend: resume takes the lock back before the temporary reference ends");
+        save_store_release(tok);
+        probe = open(lp, O_RDWR | O_CREAT, 0644);
+        CHECK(probe >= 0 && flock(probe, LOCK_EX | LOCK_NB) < 0, "suspend: releasing after that resume keeps the persistent lock held");
+        close(probe);
+    }
     snprintf(save, sizeof save, "%s/save", folder);
     run_case(save, "open failure", 1, 0, 0, 0, EACCES);
     run_case(save, "write failure", 0, 1, 0, 0, ENOSPC);

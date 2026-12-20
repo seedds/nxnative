@@ -19392,6 +19392,11 @@ static void arch_warm_drain(void) {
     if (g_arch_warm_hi_q) dispatch_sync(g_arch_warm_hi_q, ^{});
     if (g_arch_warm_bg_q) dispatch_sync(g_arch_warm_bg_q, ^{});
 }
+// iOS suspends the app with mtl_gpuarchiver_suspend: no archive period starts or is handed over while g_arch_paused is set, and
+// g_arch_handover_busy counts the hand-overs (and pso4_init_once) in flight, so the suspend waits for them before it goes on.
+static pthread_mutex_t g_hand_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hand_cv = PTHREAD_COND_INITIALIZER;
+static int g_arch_paused, g_arch_handover_busy;
 static void pso4_init_once(void) {
         if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
         const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
@@ -19408,7 +19413,7 @@ static void pso4_init_once(void) {
             g_arch_pending = dispatch_group_create();
             NSString *gd = nvn_gpuarchiver_app_dir();
             if (gd) {   // before the first serializer (ep_new below): this run's folder is never among them
-                static int lock_fd;
+                static int lock_fd;   // held by nvn_gpuarchiver now: it closes and retakes it around an app suspension
                 NSArray<NVNGPUArchiverFolder *> *old = nvn_gpuarchiver_claim(gd, &lock_fd);
                 if (lock_fd < 0) MLOG("[RED] pipeline archive: no lock beside %s: Metal's build folders there are left alone this run, and this run's may go with another copy's start", gd.UTF8String);
                 else if (!old) MLOG("pipeline archive: another copy of this app is running: Metal's build folders in %s are left alone", gd.UTF8String);
@@ -19503,11 +19508,18 @@ static void pso4_init_once(void) {
 static void pso4_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        pthread_mutex_lock(&g_hand_mu);
+        while (g_arch_paused) pthread_cond_wait(&g_hand_cv, &g_hand_mu);   // the app is in the background: the archive setup waits for the foreground
+        g_arch_handover_busy++;
+        pthread_mutex_unlock(&g_hand_mu);
         // Opening the pipeline archives can take seconds on a slow external disk even with DM_PSO_PREPARE=0 or no prewarm list: hold guest clock reads (reason 4, hle_os.c)
         int freeze = !g_pre_tool;
         if (freeze) guest_clock_freeze_for(4, 1);
         pso4_init_once();
         if (freeze) guest_clock_freeze_for(4, 0);
+        pthread_mutex_lock(&g_hand_mu);
+        if (--g_arch_handover_busy == 0) pthread_cond_broadcast(&g_hand_cv);
+        pthread_mutex_unlock(&g_hand_mu);
     });
 }
 static int pso4_compiler(void) { pso4_init(); return g_comp4 != nil; }   // render pipelines go through the Metal 4 compiler (fn_spec)
@@ -19767,7 +19779,7 @@ static int arch_warm_flush_due(void) {
 }
 enum ArchFlush { ARCH_FLUSH_NORMAL, ARCH_FLUSH_NOW, ARCH_FLUSH_TIMER, ARCH_FLUSH_FULL };
 // Returns 1 when a windowed timer needs to try again. The timer claims the Metal serialization gate before detaching the period and writes it on this queue right away.
-static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+static int arch_hand_over_body(ArchEpoch *only, enum ArchFlush mode) {
     int warm_due = 0, batchable = mode == ARCH_FLUSH_FULL;
     // Bulk prebuild and prepare waves (g_pre_tool, prepare_prebuild, warm_prepare) write full ARCH_PERIOD_MAX periods in parallel waves and drain the remainder at each pass's end.
     // The 10 s idle-play timer armed by pso_build_ex and arch_harvest must not cut partial files or bump g_arch_flush_gen during those passes (otherwise pre_warm_lists leaves
@@ -19823,6 +19835,17 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
     }
     return 0;
 }
+static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {   // no hand-over while the app is suspended; one in flight is counted until it ends
+    pthread_mutex_lock(&g_hand_mu);
+    if (g_arch_paused) { pthread_mutex_unlock(&g_hand_mu); return 0; }
+    g_arch_handover_busy++;
+    pthread_mutex_unlock(&g_hand_mu);
+    int r = arch_hand_over_body(only, mode);
+    pthread_mutex_lock(&g_hand_mu);
+    if (--g_arch_handover_busy == 0) pthread_cond_broadcast(&g_hand_cv);
+    pthread_mutex_unlock(&g_hand_mu);
+    return r;
+}
 static void arch_flush_from(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_NORMAL); }
 static void arch_flush_full(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_FULL); }
 static void arch_flush(void) { arch_flush_from(nil); }
@@ -19850,6 +19873,25 @@ void mtl_arch_save(int wait_ms, int ending) {
 static void arch_at_exit(void) { mtl_warm_stop(); mtl_arch_save(MTL_QUIT_ARCH_MS, 1); }
 // What the harvest queue holds captured, then a flush, then every period handed over is written (not on g_arch_q, which writes them, nor on the harvest queue)
 static void arch_flush_wait(void) { arch_harvest_wait(DISPATCH_TIME_FOREVER); arch_flush(); arch_batch_drain(); if (g_arch_pending) dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER); }
+// iOS terminates an app suspended while it holds a file lock (RunningBoard 0xdead10cc). Pause new archive periods, wait for the
+// hand-over in flight and the writes it started (arch_flush_wait's way: one handed-over period is some 4-9 s), then close
+// gpuarchiver.lock. Resume retakes the lock first; only then does it lift the pause and hand over what was captured while suspended.
+void mtl_gpuarchiver_suspend(void) {
+    pthread_mutex_lock(&g_hand_mu);
+    g_arch_paused = 1;
+    while (g_arch_handover_busy) pthread_cond_wait(&g_hand_cv, &g_hand_mu);
+    pthread_mutex_unlock(&g_hand_mu);
+    if (g_arch_pending) dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+    nvn_gpuarchiver_suspend();
+}
+void mtl_gpuarchiver_resume(void) {
+    if (nvn_gpuarchiver_resume()) { MLOG("[RED] pipeline archive: gpuarchiver.lock could not be taken again after the app was suspended; archive periods stay paused"); return; }
+    pthread_mutex_lock(&g_hand_mu);
+    g_arch_paused = 0;
+    pthread_cond_broadcast(&g_hand_cv);
+    pthread_mutex_unlock(&g_hand_mu);
+    arch_flush();
+}
 // Recaptures offline packaging keys lost when a flush period was discarded or a capture fell back to plain compilation.
 // Runs only after arch_flush_wait() has drained prior writes and released the serialization gate (never on g_arch_q).
 // Known-buildable lost pipelines are retried in batched fresh periods first so an unconfirmed/poison pipeline cannot

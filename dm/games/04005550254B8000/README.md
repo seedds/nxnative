@@ -12,6 +12,7 @@ A Switch 2 game: update `1.04.00` (`v524288`), SDK `20.5.14` built for the Switc
 | `romfs_marker fdata_package/root.rdb`, `zip_store .fdata:.file:.rdb:.rdx:.bin:.webm:.metallib` | `game.tsv` | KTGL RDB under `fdata_package/`, loose `/shader/*.file` (`IDRK`) and `.cso`, and 221 `/video/*.webm` files |
 | `shader_groups /shader/=shader /fdata_package/=rdb` | `game.tsv` | shaders split from `/fdata_package/` (`118,412`), `/shader/` (`36,852`), and `main` (`177`) |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 |
+| `fps_target 60` | `game.tsv` | selects Katana Engine's native 60 fps `MaxFPSType` enum via [Katana Engine's native `MaxFPSType` enum (`FPS_MODE_U8`)](../../../docs/reference/frame-rate.md#katana-engines-native-maxfpstype-enum-fps_mode_u8) (`DM_FPS_TARGET=30` restores 30 fps) |
 
 [`shader_seen.tsv`](shader_seen.tsv) lists the 349 drawn/dispatched shaders exercised across boot, first-run setup, the 3D title screen, opening forest cutscene, and opening playable forest path for partial Mac builds (`--seen-shaders`).
 
@@ -22,12 +23,15 @@ A Switch 2 game: update `1.04.00` (`v524288`), SDK `20.5.14` built for the Switc
 - KTGL calls `nvnProgramSetShaders` up front for 23,150 shaders at boot (100% present in `shader_map.tsv`), while only 349 unique shaders are actually bound in draws/dispatches through boot, title, opening cutscene, and opening forest gameplay. All 351 partial-build shaders (`349` seen + `2` cover pixel shaders) translate and compile cleanly on chain `7b3f95b52651` (macOS 27.3 / Xcode 27.3 Metal `32023.928`, 0 translation failures, 0 Metal compile failures, 0 undecoded bindings).
 - Saves commit under `SYSTEMSAVEDATA00` and reload cleanly past first-run setup directly to the 3D title screen.
 
-## Performance
+## Frame rate
+
+The Switch 2 build leaves NVN present interval at `1` (60 Hz) but locks Katana Engine's `MaxFPSType` byte enum (`0 = 30`, `1 = 60`, `2 = 120 fps`) to `0` at startup. With `fps_target 60`, `fps_target.py` locates `MaxFPSType` structurally (`FPS_MODE_U8`, zero build IDs or code patches) and the host sets it to `1`, letting `graphics::option::PreBeginRegisterLight`, `CApplication::SetupTimeStep`, and `CFrameSyncTaskNode::Execute` run the game natively at 60 fps with `dt = 1/60` and 1.0× real-time pacing.
 
 Measured on Apple M6 (16 GB unified memory, macOS 27.3, chain `7b3f95b52651`, headless Mac development host, partial 349-shader library, MetalFX temporal scaler standing in for `1920x1080` NVN2 DLSS method 0):
 
-- **3D title screen / main menu** (frames 900–3000): locked **29.9 fps** (native 30 fps), frame time `33.42–33.71 ms` p50 / `34.44–34.77 ms` p95, `NVN submit+present` `2.17–2.31 ms` p50, GPU `9.94–10.41 ms` p50, resident `5.40–5.45 GB`, GPU allocated `1.68–1.71 GB`.
-- **Opening forest cutscene & playable 3D forest path** (frames 4500–8100): locked **29.9 fps** (native 30 fps), frame time `33.34–33.67 ms` p50 / `34.34–34.61 ms` p95 / `34.94–36.72 ms` p99, `NVN submit+present` `2.63–2.85 ms` p50 (`3.04–3.19 ms` p95), GPU `11.00–12.01 ms` p50 (`12.34–14.30 ms` p95), CPU `2.20–2.69 W` (`73.5–90.0 mJ/frame`), resident `6.83–6.89 GB`, GPU allocated `2.83 GB` (flat over 3,000+ frames).
+- **3D title screen / main menu (60 fps default):** **59.5 fps**, frame time `16.64–16.86 ms` p50 / `17.63–17.77 ms` p95, `NVN submit+present` `2.10–2.13 ms` p50, GPU `9.83–10.00 ms` p50, CPU `2.51–2.54 W` (`42.1–42.7 mJ/frame`).
+- **Opening forest cutscene & playable 3D forest path (60 fps default):** **59.4–59.5 fps** steady-state (`58.2–59.5 fps` while walking/panning), frame time `16.77–16.87 ms` p50 / `17.88–18.32 ms` p95 / `18.38–18.54 ms` p99 steady, `NVN submit+present` `2.44–2.90 ms` p50, GPU `11.38–12.24 ms` p50 (`12.88–14.70 ms` p95), CPU `3.63–4.31 W` (`64.3–72.5 mJ/frame`), resident `6.72–6.73 GB`, GPU allocated `2.76–2.77 GB` (flat; 0 non-shader `[RED]` lines).
+- **30 fps fallback (`DM_FPS_TARGET=30` / stock):** reverts cleanly to **29.9 fps** (`33.30–33.67 ms` p50 frame time, `9.94–12.01 ms` p50 GPU, `2.17–2.85 ms` p50 submit+present).
 
 ## Driving it on the Mac
 
@@ -41,3 +45,4 @@ Measured on Apple M6 (16 GB unified memory, macOS 27.3, chain `7b3f95b52651`, he
 ## Found on this game
 
 - [NVN2 DLSS builder getters (`nvnDlssNetworkBuilderGetMethod` and `nvnDlssNetworkBuilderGetFlags`)](../../../docs/reference/nvn-objects.md#nvn2-dlss-builder-getters-nvndlssnetworkbuildergetmethod-and-nvndlssnetworkbuildergetflags): `[RED] NVN unimplemented function called` at boot before DLSS network initialization.
+- [Katana Engine's native `MaxFPSType` enum (`FPS_MODE_U8`)](../../../docs/reference/frame-rate.md#katana-engines-native-maxfpstype-enum-fps_mode_u8): structural `fps_target.py` finder unlocking native 60 fps (`29.9 → 59.5 fps`, `DM_FPS_TARGET=30` restores 30 fps).

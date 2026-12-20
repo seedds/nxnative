@@ -38,6 +38,10 @@ sys_resource	0x0
 # the game calls nvnDeviceSetDepthMode with near = 0
 depth_mode	zero
 
+# ---- Frame rate ----
+# Katana Engine native MaxFPSType enum (0=30, 1=60, 2=120 fps), found structurally by fps_target.py
+fps_target	60
+
 # ---- Shader split (shader_split.py) ----
 shader_groups	/shader/=shader /fdata_package/=rdb
 shader_note	FATAL FRAME II: Crimson Butterfly REMAKE shaders

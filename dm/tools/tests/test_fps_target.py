@@ -646,5 +646,84 @@ class AnvilLimiterTest(unittest.TestCase):
         self.assertTrue(why.startswith('[RED] '), why)
 
 
+class KatanaFpsModeTest(unittest.TestCase):
+    def make_image(self, mode_addr=0xaeb8, table_stride=4, split_store=False,
+                   with_reader=True, duplicate=False):
+        img = bytearray(END)
+
+        def write_table(at, stride):
+            if stride == 4:
+                struct.pack_into('<3I', img, at, 30, 60, 120)
+            else:
+                for i, fps in enumerate((30, 60, 120)):
+                    struct.pack_into('<III', img, at + i * 12, 0, 0, fps)
+
+        def emit_setter(at, addr, split=False):
+            words = [
+                0x7100781f,                           # cmp w0, #0x1e
+                0x540000e0,                           # b.eq ...
+                0x7101e01f,                           # cmp w0, #0x78
+                0x540000e0,                           # b.eq ...
+                0x7100f01f,                           # cmp w0, #0x3c
+                0x54000101,                           # b.ne ret
+                0x52800028,                           # mov w8, #1
+                0x14000004,                           # b store
+                0x2a1f03e8,                           # mov w8, wzr
+                0x14000002,                           # b store
+                0x52800048,                           # mov w8, #2
+            ]
+            store_pc = at + len(words) * 4
+            if split:
+                words.append(ADRP(9, store_pc, addr))
+                words.append(0x91000000 | ((addr & 0xfff) << 10) | (9 << 5) | 9)   # add x9, x9, #lo
+                words.append(0x39000000 | (9 << 5) | 8)                            # strb w8, [x9]
+            else:
+                words.append(ADRP(9, store_pc, addr))
+                words.append(0x39000000 | ((addr & 0xfff) << 10) | (9 << 5) | 8)   # strb w8, [x9, #lo]
+            words.append(RET)
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        def emit_reader(at, addr, tab):
+            words = [
+                ADRP(8, at, addr),
+                0x39400000 | ((addr & 0xfff) << 10) | (8 << 5) | 8,               # ldrb w8, [x8, #lo]
+                ADRP(10, at + 8, tab),
+                0x91000000 | ((tab & 0xfff) << 10) | (10 << 5) | 10,              # add x10, x10, #tab_lo
+                RET,
+            ]
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        tab = RO + 0x100
+        write_table(tab, table_stride)
+        emit_setter(0x1000, mode_addr, split=split_store)
+        if with_reader:
+            emit_reader(0x1400, mode_addr, tab)
+        if duplicate:
+            emit_setter(0x2000, mode_addr + 1, split=False)
+            emit_reader(0x2400, mode_addr + 1, tab)
+        return bytes(img)
+
+    def test_finds_stride4_and_stride12_tables(self):
+        got, why = fps_target.find_katana_fps_mode(self.make_image(table_stride=4), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xaeb8, why)
+        got, why = fps_target.find_katana_fps_mode(self.make_image(table_stride=12), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xaeb8, why)
+
+    def test_finds_split_add_store(self):
+        got, why = fps_target.find_katana_fps_mode(self.make_image(split_store=True), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xaeb8, why)
+
+    def test_requires_table_reader(self):
+        self.assertEqual(
+            fps_target.find_katana_fps_mode(self.make_image(with_reader=False), TEXT, RO, DATA, END),
+            (None, ''),
+        )
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = fps_target.find_katana_fps_mode(self.make_image(duplicate=True), TEXT, RO, DATA, END)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
 if __name__ == '__main__':
     unittest.main()

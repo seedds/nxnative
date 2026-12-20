@@ -159,6 +159,38 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 85) {
+        // 85..90: Katana MaxFPSType uint8 enum (0=30, 1=60, 2=120 fps):
+        // 85 = 60 fps (0 -> 1, re-applied if game resets to 0); 86 = 30 fps (1 -> 0);
+        // 87 = 120 fps (0 -> 2); 88 = 0 (leaves game's 0 intact);
+        // 89 = invalid byte (>2) left untouched; 90 = out-of-range offset ignored.
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_mode_u8 = which == 90 ? len : 0x6018;
+        uint8_t *m = base + 0x6018;
+        m[-1] = 0x55; m[1] = 0xaa;
+        *m = which == 86 ? 1 : which == 89 ? 3 : 0;
+        if (which == 86) setenv("DM_FPS_TARGET", "30", 1);
+        else if (which == 87) setenv("DM_FPS_TARGET", "120", 1);
+        else if (which == 88) setenv("DM_FPS_TARGET", "0", 1);
+        else setenv("DM_FPS_TARGET", "60", 1);
+        assert(dm_fps_lock_engine() == (which != 90));
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 85) {
+            assert(*m == 1 && writes == 1);
+            *m = 0; dm_fps_lock_tick();
+            assert(*m == 1 && writes == 2);
+        } else if (which == 86) {
+            assert(*m == 0 && writes == 1);
+        } else if (which == 87) {
+            assert(*m == 2 && writes == 1);
+        } else if (which == 88 || which == 90) {
+            assert(*m == 0 && writes == 0);
+        } else {
+            assert(*m == 3 && writes == 0);
+        }
+        assert(m[-1] == 0x55 && m[1] == 0xaa);
+        munmap(base, len); return;
+    }
     if (which >= 81) {
         // 81..84: Anvil-style float target with 2 copies (active + backup) and <40 fps low-rate flag:
         // 81 = 60 fps (writes both floats + clears low-rate flag to 0); 82 = 30 fps (writes both floats + sets flag to 1);
@@ -550,7 +582,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 85; i++) {
+    for (int i = 0; i < 91; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

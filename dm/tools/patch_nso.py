@@ -316,6 +316,11 @@ elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[
 FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
                    if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
 if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
+FPS_MODE_U8, fps_mode_why = (
+    fps_target.find_katana_fps_mode(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None else (None, ''))
+if FPS_MODE_U8 is not None: print(f'{NAME}: {fps_mode_why} (fps_target.py)')
+elif fps_mode_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_why[6:]}: the host cannot write it')
 FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
@@ -2345,6 +2350,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if FPS_LOW_RATE_FLAG is not None: f.write(f'# FPS_LOW_RATE_FLAG\t{FPS_LOW_RATE_FLAG:#x}\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
+    if FPS_MODE_U8 is not None: f.write(f'# FPS_MODE_U8\t{FPS_MODE_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
     if CRITERION_TIMING is not None:

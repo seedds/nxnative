@@ -105,7 +105,7 @@ class WorkDir(unittest.TestCase):
     def test_a_profile_folder_with_the_path_separator_loads_the_provisional_profile(self):
         # GitHub issue #4214: a ':' in the NSP folder's path (Finder shows it as '/') split DM_GAMES_DIR there, so after the survey the provisional profile just written
         # was not found ("[RED] no game profile"). game.join_games_dir / parse_games_dir preserve colon-containing profile roots across main, --work-dir, --profile-out and merge_games_dir.
-        new_game = 0x0100BC101C896000   # no profile in dm/games
+        new_game = 0x0100DEAD00000000   # synthetic title ID with no profile in dm/games
         self.assertIsNone(game.by_title(new_game))
         odd = self.tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI'; odd.mkdir()
         fam = {'base': odd / 'base.nsp', 'updates': [], 'dlc': []}

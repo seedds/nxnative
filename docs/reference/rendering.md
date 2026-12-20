@@ -2695,6 +2695,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** `vk_shaders.py` repairs the material's scalar `a_indices` input to unsigned in SPIR-V before translation. Each unsigned load feeds an `OpBitcast` under the original signed result ID, preserving the shader's signed arithmetic. The key still hashes the original game bytes. This follows the [traced engine layout contract](../../dm/games/0100D71004694000/README.md#bone-index-layout), rather than changing Vulkan vertex-format semantics. One ordinary Metal function is built per vertex shader. `t_vk_renderdragon` reads back 32-bit values for inputs `0x8000` and `0xffff` under Metal validation.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62.
 
+### RenderDragon's unsigned chunk input on Switch 2
+
+- **Symptom:** `[RED] cannot build the pipeline (db8a5804c96ddc33 98fd88ec64a0817e): Vertex attribute a_texcoord4(4) of type int cannot be read using MTLAttributeFormatUShort2`, and the same at attribute 6. About a third of the draws are skipped: the terrain, the water and the clouds are missing.
+- **Cause:** the Switch 2 Edition's chunk, water and cloud materials (`RenderChunkPrepass`, `WaterPrepass`, `CloudsForwardPBR`) declare a scalar `int` input `a_texcoord4` that the game supplies as `R16G16_UINT`, the pairing of [the bone indices](#renderdragons-unsigned-bone-indices). The Switch driver accepts it, and Metal refuses an `int` attribute read from an unsigned format.
+- **Fix:** the same SPIR-V repair takes `a_texcoord4` too (`UNSIGNED_INPUTS` in `vk_shaders.py`): the input becomes unsigned, and each load is bitcast back under the original signed result. The format comes from Metal's refusal, not from a trace of the layout builder as for the bone index.
+- **Check:** `test_vk_renderdragon` repairs the synthetic shader under both names and validates it with `spirv-val`.
+- **Found on:** Minecraft Switch 2 Edition (`04008A90274EC000`), update v262144: after translating its shaders again, no draw is skipped and the world renders. [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) was not checked; its chunk layouts also carry semantic 14 (`a_texcoord4`).
+
 ### Vulkan triangle fans
 
 - **Symptom:** `[RED] primitive topology 5 not implemented`; a fan draws disconnected triangles or omits its later wedges.

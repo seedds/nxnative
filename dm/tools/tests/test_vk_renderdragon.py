@@ -22,13 +22,13 @@ def bgfx(code):
     return b'VSH\x05' + struct.pack('<IH', 0, 1) + uniform + struct.pack('<I', len(code)) + code + b'\0'
 
 
-def bone_shader(uint='late', alias=False):
+def bone_shader(uint='late', alias=False, name='a_indices'):
     """The signed input shares its pointer type with another input and has two loads with signed consumers."""
     unsigned = '%uint = OpTypeInt 32 0\n' if uint != 'absent' else ''
     return '''OpCapability Shader
 OpMemoryModel Logical GLSL450
 OpEntryPoint Vertex %main "main" %bone %other %position
-OpName %bone "a_indices"
+OpName %bone "''' + name + '''"
 OpName %other "other"
 OpDecorate %bone Location 1
 OpDecorate %other Location 2
@@ -102,9 +102,9 @@ class RenderDragon(unittest.TestCase):
     def test_spirv_unsigned_fetch_preserves_other_inputs_and_signed_consumers(self):
         with tempfile.TemporaryDirectory() as d:
             original, fixed = Path(d) / 'original.spv', Path(d) / 'fixed.spv'
-            for uint in ('absent', 'late', 'early'):
-                with self.subTest(uint=uint):
-                    subprocess.run(['spirv-as', '--target-env', 'vulkan1.0', '-o', str(original), '-'], input=bone_shader(uint), text=True, check=True)
+            for uint, name in [(u, n) for n in ('a_indices', 'a_texcoord4') for u in ('absent', 'late', 'early')]:
+                with self.subTest(uint=uint, name=name):
+                    subprocess.run(['spirv-as', '--target-env', 'vulkan1.0', '-o', str(original), '-'], input=bone_shader(uint, name=name), text=True, check=True)
                     subprocess.run(['spirv-val', '--target-env', 'vulkan1.0', str(original)], check=True)
                     data = original.read_bytes()
                     words = list(struct.unpack(f'<{len(data) // 4}I', data))
@@ -112,7 +112,7 @@ class RenderDragon(unittest.TestCase):
                     fixed.write_bytes(struct.pack(f'<{len(result)}I', *result))
                     subprocess.run(['spirv-val', '--target-env', 'vulkan1.0', str(fixed)], check=True)
                     src = subprocess.run(['spirv-dis', str(fixed)], capture_output=True, text=True, check=True).stdout
-                    self.assertEqual(src.count('OpLoad %uint %a_indices'), 2)
+                    self.assertEqual(src.count(f'OpLoad %uint %{name}'), 2)
                     self.assertEqual(src.count('OpBitcast %int'), 2)
                     self.assertIn('OpLoad %int %other', src)
                     self.assertIn('OpIAdd %int', src)

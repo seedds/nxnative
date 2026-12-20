@@ -291,6 +291,12 @@ static int launcher_send(const char *save, int user) {
     return child_status(pid);
 }
 
+static int front_end_send(const char *save, const char *folder, int user) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(save_sync_send_user(save, DM_GAME_ID, folder, user));
+    return child_status(pid);
+}
+
 // One start of the game on a device: the save mount (the cloud's save comes in), then, with a file, the game writing it and committing, then a flush (the iPhone app
 // going to the background). cloud NULL: sync off; choice: DM_SAVE_SYNC_CHOICE; cf: the cloud's file, made unreadable as `reach` says.
 // Returns the child's failed steps, plus NOT_SENT when the flush did not leave the save in step with the cloud
@@ -1644,6 +1650,40 @@ int main(int argc, char **argv) {
         if (f) fclose(f);
         CHECK(ok && seen == 3, "snapshots: each line names user 1, its commit number, its copy and that copy's hash");
         unsetenv("DM_SAVE");
+    }
+    printf("(26) a front end with no session sends a save it put in place, by the rules of the send after the exit\n");
+    {
+        char X[1200], xcloud[1200], xcf[1400], xbase[1400], Y[1200];
+        snprintf(X, sizeof X, "%s/frontend/save", root); mkd(X);
+        snprintf(Y, sizeof Y, "%s/frontend/other/save", root); mkd(Y);
+        snprintf(xcloud, sizeof xcloud, "%s/frontend/cloud", root); mkd(xcloud);
+        char xid[24]; for (size_t i = 0; i <= strlen(DM_GAME_ID); i++) xid[i] = (char)toupper((unsigned char)DM_GAME_ID[i]);
+        snprintf(xcf, sizeof xcf, "%s/%s/save.dmsync", xcloud, xid);
+        snprintf(xbase, sizeof xbase, "%s.sync", X);
+        unsetenv("DM_SAVE_SYNC"); unsetenv("DM_SAVE_SYNC_CHOICE");
+        snprintf(p, sizeof p, "%s/game.dat", X); put(p, "x1");
+        CHECK(front_end_send(X, xcloud, 0) == 1 && cloud_has(xcf, root, "game.dat", "x1") && exists(xbase), "no session, no DM_SAVE_SYNC: the folder named sends the save and keeps it as the base");
+        put(p, "x2");
+        CHECK(front_end_send(X, xcloud, 0) == 1 && cloud_has(xcf, root, "game.dat", "x2"), "a save put in place over the one last synced goes out");
+        time_t sent = mtime_of(xcf);
+        sleep(1);
+        CHECK(front_end_send(X, xcloud, 0) == 1 && mtime_of(xcf) == sent, "in step: the cloud's file is not rewritten");
+        snprintf(q, sizeof q, "%s/game.dat", Y); put(q, "y1");
+        CHECK(!ss_pack(Y, xid, xcf, &m), "another device sends its own save meanwhile");
+        put(p, "x3");
+        CHECK(front_end_send(X, xcloud, 0) == 0 && cloud_has(xcf, root, "game.dat", "y1"), "a cloud save changed since the last sync is not replaced: the next start decides");
+        CHECK(front_end_send(X, NULL, 0) == 1, "no folder and no DM_SAVE_SYNC: the part does not sync");
+        char Z[1200], zcloud[1200], zcf[1400], zpending[1400], zg[1400];
+        snprintf(Z, sizeof Z, "%s/frontend/provisional/save", root); mkd(Z);
+        snprintf(zcloud, sizeof zcloud, "%s/frontend/provisional-cloud", root); mkd(zcloud);
+        snprintf(zcf, sizeof zcf, "%s/%s/save.dmsync", zcloud, xid);
+        snprintf(zpending, sizeof zpending, "%s.pending", Z);
+        snprintf(zg, sizeof zg, "%s/game.dat", Z); put(zg, "z1");
+        CHECK(front_end_send(Z, zcloud, 0) == 1 && cloud_has(zcf, root, "game.dat", "z1"), "a second game: its first save goes out");
+        put(zg, "z2"); put(zpending, "none\n");
+        CHECK(front_end_send(Z, zcloud, 0) == 0 && cloud_has(zcf, root, "game.dat", "z1"), "a session's provisional save is not sent");
+        unlink(zpending);
+        CHECK(front_end_send(Z, zcloud, 0) == 1 && cloud_has(zcf, root, "game.dat", "z2"), "with the first frame reached (no pending file) it goes out");
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);

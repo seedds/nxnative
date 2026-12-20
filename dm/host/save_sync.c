@@ -1709,15 +1709,17 @@ void save_sync_confirm(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
-int save_sync_after_exit_user(const char *save, const char *title, int user) {   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
+// What this device has committed and not sent goes to the cloud now. `folder` names the cloud folder as DM_SAVE_SYNC would (NULL: DM_SAVE_SYNC itself). Nothing is sent while another
+// process owns the store, a pull did not finish, or a session ended before its first frame (the next start puts its save back); the send itself replaces only what send_save_user may
+static int send_committed(const char *save, const char *title, const char *folder, int user) {
     char cloud[PATH_MAX], dd[PATH_MAX], chosen[SS_HASH + 1];
     if (!save || !*save || !part_ok(user)) return 1;
     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
     uint64_t tok = 0;
     int lr = save_store_acquire_temp(dd, &tok);
     if (lr != SS_LOCK_OK) {
-        if (lr == SS_LOCK_BUSY) SLOG("save %s is in use by another process: deferring post-exit send", dd);
-        else SRED("cannot lock save %s before post-exit send (errno=%d): deferring", dd, errno);
+        if (lr == SS_LOCK_BUSY) SLOG("save %s is in use by another process: deferring the send", dd);
+        else SRED("cannot lock save %s before sending (errno=%d): deferring", dd, errno);
         return 0;
     }
     int ok = 0;
@@ -1725,13 +1727,17 @@ int save_sync_after_exit_user(const char *save, const char *title, int user) {  
     if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); goto out; }   // what is in place may be half the cloud's
     char started[SS_HASH + 1];
     if (read_pending(dd, started)) { SLOG("the session ended before its first frame: its save is not sent, and the next start puts back the one it started from"); goto out; }
-    if (!cloud_file_user(title, user, cloud, sizeof cloud)) { ok = 1; goto out; }
-    if (read_choice(user, chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); goto out; }
+    if (!cloud_path_user(folder ? folder : getenv("DM_SAVE_SYNC"), title, user, cloud, sizeof cloud)) { ok = 1; goto out; }
+    if (read_choice(user, chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent"); goto out; }
     ok = send_save_user(dd, title, cloud, user);
 out:
     save_store_release(tok);
     return ok;
 }
+
+int save_sync_after_exit_user(const char *save, const char *title, int user) { return send_committed(save, title, NULL, user); }   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
+
+int save_sync_send_user(const char *save, const char *title, const char *folder, int user) { return send_committed(save, title, folder, user); }
 
 int save_sync_after_exit(const char *save, const char *title) { return save_sync_after_exit_user(save, title, 0); }
 

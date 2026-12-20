@@ -289,6 +289,14 @@
 - **Fix:** the NSP script sends each path list as a JSON array. The direct splitter CLI still accepts its original comma-separated arguments. A synthetic base, update and DLC under a path with a comma verify that all three shader sources reach the split.
 - **Found on:** [Pokémon: Let's Go, Pikachu!](../../dm/games/010003F003A34000/README.md#found-on-this-game) 1.0.2 (`010003F003A34000`).
 
+### A colon in the build path loses the provisional profile
+
+- **Symptom:** the NSP script surveys a game with no profile, prints the new profile's `mem_reserve` line, then stops with `[RED] no game profile <repository>/dm/games/<title ID>/game.tsv` although it has just written that profile. The NSP folder's name shows a `/` in Finder, as `Tomb Raider IV/V/VI` does.
+- **Cause:** Finder shows a `:` in a file name as `/`, so the folder's path holds a colon. The provisional profile's folder (`<NSP folder>/<title ID>_build/profile`) joins `DM_GAMES_DIR`, a list split at `os.pathsep` (`game.py` `extra_dirs`), so the tools looked for the profile in the pieces of the path and fell back to `dm/games`. `DM_GAMES_DIR` is also the user's own setting, a list like `PATH`, so it cannot hold its separator.
+- **Fix:** before the survey, and wherever a provisional, derived or shader-only profile folder joins `DM_GAMES_DIR` (`games_dir_first`), the NSP script stops with an error that names the folder and asks to rename it, before minutes of survey. A build of a registered game writes no profile and goes on as before.
+- **Check:** `dm/tools/tests/test_nsp_work_dir.py` (`test_a_profile_folder_with_the_path_separator_stops_before_the_survey`): the NSP folder, `--work-dir` and `--profile-out` with a `:` each stop before the survey; without one the build reaches it.
+- **Found on:** Tomb Raider IV-VI Remastered (`0100BC101C896000`, no profile yet): [issue #4214](https://github.com/seedds/nxnative/issues/4214), where the build ended this way after the survey. That its folder held a colon is the only cause the code allows, but the issue does not show the path.
+
 ### The split shader tables differ from a game profile's
 
 - **Symptom:** the shader split stops with `the split shader tables differ from game profile <id>'s`, on the game version the profile registers.

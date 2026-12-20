@@ -3,6 +3,7 @@ build folder is <title ID>_build in the NSP folder and the IPA is in the NSP fol
 default place when --work-dir is new). The run stops at the prerequisite check; no game files, keys or Xcode needed."""
 import importlib.util
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -101,6 +102,28 @@ class WorkDir(unittest.TestCase):
             with self.assertRaisesRegex(nsp.BuildError, r'--build-root.*drive connected'): self.plan('--build-root', str(gone))
             with self.assertRaisesRegex(nsp.BuildError, r'-o / OUT_IPA.*drive connected'): self.plan('-o', str(gone) + '/')
         self.assertFalse(gone.exists())
+
+    def test_a_profile_folder_with_the_path_separator_stops_before_the_survey(self):
+        # GitHub issue #4214: a ':' in the NSP folder's path (Finder shows it as '/') split DM_GAMES_DIR there, so after the whole survey the provisional profile just
+        # written was not found ("[RED] no game profile"). A game without a profile now stops before the survey, naming the folder; so do --work-dir and --profile-out
+        new_game = 0x0100BC101C896000   # no profile in dm/games
+        self.assertIsNone(game.by_title(new_game))
+        odd = self.tmp / f'Tomb Raider IV{os.pathsep}V{os.pathsep}VI'; odd.mkdir()
+        fam = {'base': odd / 'base.nsp', 'updates': [], 'dlc': []}
+        def build(*opts):
+            args = nsp.parse_args([*opts, '-k', str(self.tmp / 'prod.keys')])
+            with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'scan_nsps', return_value=(new_game, fam)), \
+                 mock.patch.object(nsp, 'package_reader'), mock.patch.object(nsp, 'nsp_versions', return_value={'v0': fam['base']}), \
+                 mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'BUILD_ROOT', ''), mock.patch.object(nsp, 'PROFILE_OUT', ''), \
+                 mock.patch.object(nsp, 'same_build', return_value=None), mock.patch.object(nsp, '_importable', return_value=True), mock.patch.object(nsp, 'check_capstone'), \
+                 mock.patch.object(nsp, 'survey', side_effect=AssertionError('surveyed before checking the profile folder')), mock.patch.object(nsp, 'say'):
+                nsp.main(args)
+        for opts, where in (([str(odd)], odd / f'{new_game:016X}_build' / 'profile'),
+                            ([str(self.nsps), '--work-dir', str(odd)], odd / 'profile'),
+                            ([str(self.nsps), '--profile-out', str(odd)], odd)):
+            with self.subTest(opts[1:]), self.assertRaisesRegex(nsp.BuildError, rf'^the game profile this build writes goes in {re.escape(str(where))}, whose path holds'):
+                build(*opts)
+        with self.assertRaisesRegex(AssertionError, 'surveyed before'): build(str(self.nsps))   # without one it goes on to the survey, as before
 
     def test_out_folder_keeps_the_default_name(self):
         ipa, apps = profile_ipa(), self.tmp / 'Apps'; apps.mkdir()

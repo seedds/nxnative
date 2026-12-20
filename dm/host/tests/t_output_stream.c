@@ -99,6 +99,8 @@ int main(void) {
     uint64_t ms = (now_ns() - t0) / 1000000;
     if (h_os_Free(stream) != CAP) FAIL("frames not played back in 5 s: free %d", h_os_Free(stream));
     if (ms < 60) FAIL("100 ms of frames played in %llu ms", (unsigned long long)ms);
+    // Reclaim can see the released frames before the notify thread signals. Keep the same deadline and measure playback alone above.
+    while (!atomic_load(&release_signals) && now_ns() - t0 < 5000000000ull) usleep(2000);
     if (!atomic_load(&release_signals)) FAIL("no release event");
 
     // stopped with frames queued, a purge drops them

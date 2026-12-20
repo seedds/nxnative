@@ -250,6 +250,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 21 (two processes on APFS: A holds primary+alias+device+RO+extend and writes `A`, B fails with `ResultTargetLocked` on mount/device/RO/extend and `save_sync_after_exit` defers while B succeeds on user 2 and an independent save root, A commits `A` and exits, B and launcher acquire cleanly; `SIGKILL` crash release; pre-mount capacity extension; `O_CLOEXEC` across `execve`), `t_fs`, `t_fs_case`, `t_fs_commit_list`, `t_fs_mutation`, `t_save_sync_metadata`, and `t_account_save` (plain, ASan/UBSan, and TSan).
 - **Found on:** no single game; codebase save-integrity audit.
 
+### iOS terminates a suspended app still holding a file lock
+
+- **Symptom:** iOS kills the app shortly after another app comes to the foreground (RunningBoard `0xdead10cc`, holding a file lock while suspended); crash reports show the main thread idle in `UIApplicationMain` while the save store's `<base>.lock` or `gpuarchiver.lock` is held.
+- **Cause:** the save store held `<base>.lock` and the GPU pipeline archive held `gpuarchiver.lock` for the whole run, and iOS terminates an app suspended while holding a file lock.
+- **Fix:** `front_ios.m` calls `save_store_suspend` / `save_store_resume` (`dm/host/save_sync.c`) to close the save lock descriptors once the background send is over and retake them before the sender runs again, and closes and retakes the pipeline archive lock through `mtl_gpuarchiver_suspend` / `mtl_gpuarchiver_resume` (`dm/gfx/nvn/nvn_mtl.m`) and `nvn_gpuarchiver_suspend` / `nvn_gpuarchiver_resume` (`dm/gfx/nvn/nvn_gpuarchiver.m`), draining in-flight archive hand-overs and writes before suspension.
+- **Check:** `dm/gfx/tests/t_gpuarchiver.m` and `dm/host/tests/t_save_sync_metadata.c` cover double suspend, acquire while suspended, failed resume, and archive lock drop and retake.
+- **Found on:** no single game; LiveContainer-hosted iPhone build with RunningBoard `0xdead10cc` crash reports.
+
 ### Cloud send could publish a torn multi-component save snapshot
 
 - **Symptom:** `[RED] save sync: snapshotting … failed (errno=…): not sent` on a failed component clone, or previously a published cloud archive mixing components from different committed states (for example, account save `1` with device save `2`, or updated save files with a stale `.size` record) after a concurrent `Commit` or `ExtendSaveData`.

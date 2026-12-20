@@ -176,14 +176,17 @@ def target_fps(img, f, text_end):
 
 def context_global(img, f, text_end):
     """The managers-array slot a manager getter reads (mov w0, #K; b H, with H: adrp x8; add x8, x8, #lo; ldr x0, [x8, w0, sxtw #3]), or None. Unity 2019.4 (Pokémon Brilliant
-    Diamond) keeps a frame: stp x29, x30, [sp, #-16]!; mov x29, sp; mov w0, #K; bl H; ldp x29, x30, [sp], #16; ret"""
+    Diamond) keeps a frame: stp x29, x30, [sp, #-16]!; mov x29, sp; mov w0, #K; bl H; ldp x29, x30, [sp], #16; ret; Unity 2018.4 without a frame pointer saves only x30:
+    str x30, [sp, #-16]!; mov w0, #K; bl H; ldr x30, [sp], #16; ret"""
     w = lambda a: struct.unpack_from('<I', img, a)[0]
-    framed = w(f) == 0xA9BF7BFD and w(f + 4) == 0x910003FD and w(f + 16) == 0xA8C17BFD and w(f + 20) == RET
+    framed = f + 24 <= text_end and w(f) == 0xA9BF7BFD and w(f + 4) == 0x910003FD and w(f + 16) == 0xA8C17BFD and w(f + 20) == RET
+    lr_only = not framed and f + 20 <= text_end and w(f) == 0xF81F0FFE and w(f + 12) == 0xF84107FE and w(f + 16) == RET
     if framed: f += 8
+    elif lr_only: f += 4
     u = w(f)
     if (u & 0xFFE0001F) != 0x52800000: return None   # mov w0, #K
     v = w(f + 4)
-    if (v & 0xFC000000) != (0x94000000 if framed else 0x14000000): return None   # b H (bl H in the framed form)
+    if (v & 0xFC000000) != (0x94000000 if (framed or lr_only) else 0x14000000): return None   # b H (bl H when saving return address)
     h = branch(v, f + 4)
     if not 0 <= h < text_end - 12: return None
     a, b, c, d = w(h), w(h + 4), w(h + 8), w(h + 12)

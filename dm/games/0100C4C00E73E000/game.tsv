@@ -1,0 +1,43 @@
+# Moving Out 1.0.6 (v393216, in-game v1.3.4833.60), SMG Studio / DEVM Games / Team17.
+# Unity 2018.4.21f1 IL2CPP, FMOD, NintendoSDK_movie, Nintendo SDK 9.4.1, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100C4C00E73E000
+program_id	0100C4C00E73E000
+
+# ---- App ----
+name	Moving Out
+ipa	MovingOut.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.0.6	main=cb3172ed0c3bc646bfdf0451cba8a178	subsdk0=fbb0b46fb4fdbf4be47b76f2285f53ed	sdk=290c9a04234847a176aa1c375c16af99
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie (9.4.1).
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Switch/audio_music_e46dfad91d290d876a47a563915d7e68.abundle
+zip_store	.abundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The startup allocator opens a 3.14 GiB span and reaches 3.21 GiB into the 4.38 GiB alias region in the first 15 s.
+# The NPDM declares 16 MiB of system resource.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Frame rate ----
+# Switch menus run at 60 fps (vSyncCount=1) and 3D gameplay drops to 30 fps (vSyncCount=2).
+# The shared Unity limiter (unity_fps.py / hle_fpslock.c) locates Application.targetFrameRate and QualitySettings.vSyncCount.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Moving Out shaders
+# The game calls nvnDeviceSetDepthMode with near = 0; offline pipelines use the same mode.
+depth_mode	zero

@@ -33043,7 +33043,7 @@ static uint32_t pso_cache_rotate_all(const char *why, int drain_warm_only) {
             pb = pso_gen_rotate(&g_pbase, &g_pbase_arch, &g_pbase_warm, &g_pbase_trimmed, NULL, pb_drop);
             atomic_store_explicit(&g_pbase_arch_n, g_pbase_arch.n, memory_order_relaxed);
             os_unfair_lock_unlock(&g_pbase_lock);
-            if (rp) g_pso_evict_gen++;
+            g_pso_evict_gen++;
             PSO_DIRTY();
         }
         for (id o in pb_drop) pso_retire_obj(o);

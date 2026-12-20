@@ -46,7 +46,7 @@ int main(void) { @autoreleasepool {
     pso_key k0;
     { __unsafe_unretained NvShader *f = fs; pso_key_prepare(&k0, vs, &f, -1, 0, 0); }
     NSObject *ps1 = [NSObject new];
-    pso_gen_put(&g_pso, &g_pso_evict, &k0, ps1, 1);
+    pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &k0, ps1, 1);
 
     int lc_active = pso_last_cache_on();
     uint64_t hits0 = g_pso_lc_key_hit;
@@ -56,15 +56,17 @@ int main(void) { @autoreleasepool {
     CHECK("second lookup returns ps1", r2 == (__bridge void *)ps1);
     if (lc_active) CHECK("second lookup hit pso_last_ps", g_pso_lc_key_hit == hits0 + 1 && pr->pso_last_ps == (__bridge void *)ps1 && pr->pso_last_evgen == g_pso_evict_gen);
 
-    // P0-1: rotate hot->warm, then drain warm (retires ps1, bumps g_pso_evict_gen and PSO_DIRTY).
+    // P0-1: rotate hot->warm (bumps g_pso_evict_gen unconditionally so active pipelines promote),
+    // then drain warm (retires ps1, bumps g_pso_evict_gen and PSO_DIRTY).
     uint64_t ev0 = g_pso_evict_gen, st0 = g_pso_st_sgen;
     pso_cache_rotate_all("test-rot1", 0);
+    CHECK("rotation bumped g_pso_evict_gen unconditionally", g_pso_evict_gen == ev0 + 1);
     uint32_t retired = pso_cache_rotate_all("test-drain", 1);
-    CHECK("warm drain retired ps1 and bumped g_pso_evict_gen + PSO_DIRTY", retired >= 1 && g_pso_evict_gen == ev0 + 1 && g_pso_st_sgen > st0);
+    CHECK("warm drain retired ps1 and bumped g_pso_evict_gen + PSO_DIRTY", retired >= 1 && g_pso_evict_gen == ev0 + 2 && g_pso_st_sgen > st0);
 
     // Put a distinct object ps2 for the exact same key; pso_get_ref_pm must NOT return stale ps1.
     NSObject *ps2 = [NSObject new];
-    pso_gen_put(&g_pso, &g_pso_evict, &k0, ps2, 1);
+    pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &k0, ps2, 1);
     void *r3 = pso_get_ref_pm(pr, -1, 0);
     CHECK("post-drain lookup misses stale pso_last_ps and returns ps2", r3 == (__bridge void *)ps2);
 
@@ -72,9 +74,9 @@ int main(void) { @autoreleasepool {
     uint64_t ev1 = g_pso_evict_gen;
     pso_cache_rotate_all("test-rot2a", 0);
     uint32_t retired2 = pso_cache_rotate_all("test-rot2b", 0);
-    CHECK("second rotation retired ps2 and bumped g_pso_evict_gen", retired2 >= 1 && g_pso_evict_gen == ev1 + 1);
+    CHECK("double rotation retired ps2 and bumped g_pso_evict_gen on both rotations", retired2 >= 1 && g_pso_evict_gen == ev1 + 2);
     NSObject *ps3 = [NSObject new];
-    pso_gen_put(&g_pso, &g_pso_evict, &k0, ps3, 1);
+    pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &k0, ps3, 1);
     void *r4 = pso_get_ref_pm(pr, -1, 0);
     CHECK("post-double-rotation lookup returns ps3", r4 == (__bridge void *)ps3);
 
@@ -92,7 +94,7 @@ int main(void) { @autoreleasepool {
     pso_key kbc;
     { __unsafe_unretained NvShader *f = fs; pso_key_prepare(&kbc, vs, &f, 1, 0, 0); }
     NSObject *psbc = [NSObject new];
-    pso_gen_put(&g_pso, &g_pso_evict, &kbc, psbc, 0);
+    pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &kbc, psbc, 0);
     void *rbc = pso_get_ref_pm(pr, 1, 0);
     CHECK("bias_clamp + pm_override=1 finds psbc", rbc == (__bridge void *)psbc);
     g_pso_bc = 0; fs->rf.pool = 0;

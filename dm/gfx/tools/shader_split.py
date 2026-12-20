@@ -4089,6 +4089,18 @@ def kit_jobs(files, parts=64):
 
 # MGS4's VPAK and Remedy's RFX v9 store the same unaligned NVN code/control pairs as Phyre effects.
 ADJACENT_NVN_HEADERS = (b'VPAK\x03\x00\x01\x00', b'RFX \x09\x00\x00\x00')
+ADJACENT_NVN_MAGICS = {h[:4] for h in ADJACENT_NVN_HEADERS}
+
+def length_prefixed_code(d):
+    """NVN code whose two lengths, the code's and its control section's, come right before it, within a file's first 0x20 bytes, with the control section right after the code
+    fitting within d and naming the same code length (+0x704): FFX/X-2's loose programs (the code at +8) and Thumper's cache/shaders.nx, a 16-byte prefix and then stage records,
+    each code, its control section and the stage's variable bindings (the code at +16; GitHub issue #4209). phyre_shaders reads both. MGS4's VPAK and Remedy's RFX lay their
+    records out the same way behind a versioned header: they are read only in the versions ADJACENT_NVN_HEADERS names, so another version of them is not taken here either"""
+    k = d.find(GFX_MAGIC, 8, 0x24)
+    if k < 8 or d[:4] in ADJACENT_NVN_MAGICS: return False
+    kn, cn = struct.unpack_from('<II', d, k - 8)
+    c = k + kn
+    return kn >= 0x80 and cn >= 0x760 and c + cn <= len(d) and d[c:c + 4] == CTL_MAGIC and struct.unpack_from('<I', d, c + 0x704)[0] == kn
 
 def phyre_shaders(d, label):
     """Phyre's NVN code immediately precedes its control section, unaligned in RYHP effects; loose blobs also prefix their two lengths (FFX/X-2). Unravel TWO also has headerless compute code."""
@@ -6210,7 +6222,7 @@ def scan_blob(d, label, out, depth=0, left=None):
     if (shaders := viper_shader(d, label)) is not None: out.extend(shaders); return   # Star Fox's shader binaries
     if shaders := octane_shader(d, label): out.extend(shaders); return   # Avalanche Octane's shader binaries
     if shaders := nvn_loose(d, label): out.extend(shaders); return
-    if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC:
+    if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
         if shaders := phyre_shaders(d, label): out.extend(shaders); return
         if d[:4] == b'RYHP' and GLSLC_MAGIC in d:
             if shaders := glslc_shaders(d, label, need=False): out.extend(shaders); return
@@ -7670,8 +7682,8 @@ def scan_file_in(args):
         if found: return rel, uniq_keys(found), var_pairs(found), trees
     # Containers the generic prefilter below would drop, read whole by scan_blob: Monolith's, which it also ships loose, without an ARH/ARD archive (Xenoblade DE;
     # DRSM model streams contain several embedded XBC1 resources; DMPA and DMXM model packages (.wimdo) keep plain HCPS programs beside the model: 18 DMPA files hold the only copy
-    # of 14 shaders its Switch 2 Edition's prologue draws with, and DMXM monolib/shader/mirror_ball.wimdo holds 6 shaders at +0xd000), and Phyre's effects and FFX/X-2's loose programs, their two lengths before the code (phyre_shaders)
-    if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'DMXM', b'RYHP') or d[:8] in (b'cmp\0zlib', DBX) + ADJACENT_NVN_HEADERS or d[8:12] == GFX_MAGIC:
+    # of 14 shaders its Switch 2 Edition's prologue draws with, and DMXM monolib/shader/mirror_ball.wimdo holds 6 shaders at +0xd000), and Phyre's effects and FFX/X-2's loose programs, their two lengths before the code, as Thumper's shader cache has (length_prefixed_code, phyre_shaders)
+    if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'DMXM', b'RYHP') or d[:8] in (b'cmp\0zlib', DBX) + ADJACENT_NVN_HEADERS or d[8:12] == GFX_MAGIC or length_prefixed_code(d):
         scan_blob(d, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(d, '/' + rel)   # HAL's .cmp containers (Kirby and the Forgotten Land: 7,201 of them, 5,121 zstd frames with 19,364 BNSH inside and 2,080 LZ4 frames). Read raw, the split found 121 shaders and the game asked for 900 it did not have ("[RED] shader ... is not in the shader map")

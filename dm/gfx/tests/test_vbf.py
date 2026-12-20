@@ -75,6 +75,31 @@ class Vbf(unittest.TestCase):
         literal = bytearray(vs); literal[0x80:0x84] = split.CTL_MAGIC
         self.assertEqual([x[1] for x in split.phyre_shaders(b'RYHP' + literal, 'literal')], ['vs'])
 
+    def test_stage_records_with_their_lengths_before_the_code(self):
+        """Thumper's cache/shaders.nx (GitHub issue #4209): a 16-byte prefix, then stage records, each its code, its control section and the stage's variable
+        bindings, the code's and the control's lengths in the 8 bytes before the code. Main read none of it: the code header is at +16, not at +8 as in FFX/X-2's loose programs"""
+        def record(stage, mark, bindings):
+            p = bytearray(program(stage)); p[0x40] = mark   # three different programs
+            return struct.pack('<II', 0x100, 0x880) + bytes(p) + bindings
+        cache = struct.pack('<II', 0x12, 3) + record('vs', 1, b'\x11' * 0x44) + record('ps', 2, b'\x22' * 0x58) + record('vs', 3, b'\x33' * 0x30)
+        self.assertTrue(split.length_prefixed_code(cache))
+        self.assertTrue(split.length_prefixed_code(struct.pack('<II', 0x100, 0x880) + program('vs')))   # FFX/X-2's loose program
+        bad = bytearray(cache); struct.pack_into('<I', bad, 16 + 0x100 + 0x704, 0x104)   # the control section names another code length
+        self.assertFalse(split.length_prefixed_code(bytes(bad)))
+        self.assertFalse(split.length_prefixed_code(bytes(16) + program('vs')))   # no lengths before the code
+        self.assertFalse(split.length_prefixed_code(struct.pack('<II', 0x12, 1) + struct.pack('<II', 0x100, 0x880) + program('vs')[:-0x100]))   # control section shorter than its declared length
+        self.assertFalse(split.length_prefixed_code(struct.pack('<II', 0x12, 1) + struct.pack('<II', 0x100, 0xdeadbeef) + program('vs')))   # non-length word where control length belongs
+        self.assertFalse(split.length_prefixed_code(b'RFX ' + struct.pack('<I', 10) + struct.pack('<II', 0x100, 0x880) + program('vs')))   # a version RFX's reader does not take
+        with tempfile.TemporaryDirectory() as tmp:
+            def scan(name, data):
+                path = Path(tmp) / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
+                return split.scan_file_in((str(path), name))[1]
+            keys = scan('cache/shaders.nx', cache)
+            self.assertEqual(len(keys), 3)
+            self.assertEqual(sorted(v[1] for v in keys.values()), ['ps', 'vs', 'vs'])
+            self.assertEqual(len(scan('ffx/loose.bin', struct.pack('<II', 0x100, 0x880) + program('ps'))), 1)
+            self.assertEqual(scan('other/shaders.nx', bytes(bad[:16]) + bytes(0x200)), {})
+
     def test_headerless_compute_is_bounded_by_the_effect(self):
         cs = bytearray(program('vs')); cs[:0x100] = bytes(0x100)
         struct.pack_into('<3I', cs, 0x100 + 0x748, 8, 4, 1)

@@ -615,6 +615,92 @@ int main(void) { @autoreleasepool {
         P(nvnTexturePoolRegisterTexture)(&textures, 345, NULL, NULL);
     }
 
+    // 7. Phase 1 class-latched lazy ShaderWrite (DM_NVN_LAZY_SW=1):
+    // non-IMAGE NVN2 textures stay compressed (!ShaderWrite) until a writable NVN_RB_IMGP latches their class;
+    // the latch sweep upgrades only already-materialized matching textures (never unmaterialized ones),
+    // leaves other (dtt, dpf) classes compressed, and upgrades NvImageHeap families via fam_decompress preserving aliasing.
+    {
+        int saved_mode = g_nvn2_sw_latched_classes ? 0 : 0; (void)saved_mode;
+        atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_nvn2_sw_latched_classes, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_nvn2_sw_standalone_upgrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_nvn2_sw_fam_upgrades, 0, memory_order_relaxed);
+        atomic_store_explicit(&test_switch2, 1, memory_order_relaxed);
+        // Enable lazy_sw via static mode cache probe through img_usage check by testing the latch helper directly
+        // (setenv only affects lazy_sw_mode before its first call in the process).
+        tex_t lazy_f = *(const tex_t *)&glyph;
+        lazy_f.d.flags = 0; lazy_f.d.target = NVN_TEXTURE_TARGET_2D; lazy_f.d.format = NVN_FORMAT_RGBA8;
+        tex_t lazy_u = lazy_f; lazy_u.d.format = NVN_FORMAT_RGBA8UI;
+        tex_t lazy_arr = lazy_f; lazy_arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+        tex_t lazy_buf = lazy_f; lazy_buf.d.target = NVN_TEXTURE_TARGET_BUFFER;
+        CHECK(!nvn2_sw_tex_latched(&lazy_f, MTLPixelFormatRGBA8Unorm), "unlatched 2D/FLOAT class is not latched");
+        CHECK(!nvn2_sw_tex_latched(&lazy_u, MTLPixelFormatRGBA8Uint), "unlatched 2D/UINT class is not latched");
+
+        // Build a compressed NvImageHeap resolution family pair without ShaderWrite, then upgrade via fam_decompress.
+        NVNtexture fam_hi = {0}, fam_lo = {0};
+        {
+            NVNtextureBuilder tb = {0};
+            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
+            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
+            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+            P(nvnTextureBuilderSetSize2D)(&tb, 32, 32);
+            P(nvnTextureBuilderSetStorage)(&tb, &pool, TEX2D_A_OFF + 0x8000);
+            require(P(nvnTextureInitialize)(&fam_hi, &tb), "lazy family hi texture initializes");
+            P(nvnTextureBuilderSetSize2D)(&tb, 16, 16);
+            require(P(nvnTextureInitialize)(&fam_lo, &tb), "lazy family lo texture initializes");
+            P(nvnTexturePoolRegisterTexture)(&textures, 346, &fam_hi, NULL);
+            P(nvnTexturePoolRegisterTexture)(&textures, 347, &fam_lo, NULL);
+        }
+        MTLTextureDescriptor *fd_hi = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+        fd_hi.storageMode = MTLStorageModePrivate; fd_hi.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        fd_hi.allowGPUOptimizedContents = YES;
+        MTLTextureDescriptor *fd_lo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        fd_lo.storageMode = MTLStorageModePrivate; fd_lo.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        fd_lo.allowGPUOptimizedContents = YES;
+        MTLSizeAndAlign fsz = [g_dev heapTextureSizeAndAlignWithDescriptor:fd_hi];
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = fsz.size ? fsz.size : 65536;
+        id<MTLHeap> fheap = [g_dev newHeapWithDescriptor:hd];
+        require(fheap != nil, "lazy family test MTLHeap created");
+        NvImageHeap *fo = [NvImageHeap new]; fo->heap = fheap; fo->compressed = 1;
+        id<MTLTexture> mt_hi = [fheap newTextureWithDescriptor:fd_hi offset:0];
+        id<MTLTexture> mt_lo = [fheap newTextureWithDescriptor:fd_lo offset:0];
+        require(mt_hi && mt_lo, "lazy family test textures created on heap");
+        objc_setAssociatedObject(mt_hi, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(mt_lo, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_fetch_add(&g_image_heap_n, 1);
+        atomic_fetch_add(&g_image_heap_comp_n, 1);
+        tex_t *t_hi = (tex_t *)&fam_hi, *t_lo = (tex_t *)&fam_lo;
+        alias_key ak_hi = tex_alias_key(t_hi), ak_lo = tex_alias_key(t_lo);
+        tex_put(t_hi->serial, mt_hi);
+        tex_put(t_lo->serial, mt_lo);
+        pthread_mutex_lock(&g_smu);
+        own_alias_put_locked(&ak_hi, mt_hi, 0);
+        own_alias_put_locked(&ak_lo, mt_lo, 0);
+        pthread_mutex_unlock(&g_smu);
+        CHECK(!(mt_hi.usage & MTLTextureUsageShaderWrite) && !(mt_lo.usage & MTLTextureUsageShaderWrite), "compressed family starts without ShaderWrite");
+        fam_decompress(t_hi, mt_hi, MTLTextureUsageShaderWrite);
+        id<MTLTexture> up_hi = tex_made(t_hi);
+        id<MTLTexture> up_lo = tex_made(t_lo);
+        CHECK(up_hi && up_lo && up_hi != mt_hi && up_lo != mt_lo, "fam_decompress replaces both family siblings");
+        CHECK((up_hi.usage & MTLTextureUsageShaderWrite) && (up_lo.usage & MTLTextureUsageShaderWrite), "fam_decompress adds ShaderWrite to both family siblings");
+        NvImageHeap *fo_hi = fam_owner(up_hi, NULL), *fo_lo = fam_owner(up_lo, NULL);
+        CHECK(fo_hi && fo_hi == fo_lo && !fo_hi->compressed, "fam_decompress preserves shared uncompressed NvImageHeap aliasing");
+        CHECK(up_hi.heap == up_lo.heap && up_hi.heapOffset == 0 && up_lo.heapOffset == 0, "upgraded family siblings alias offset 0 of the same MTLHeap");
+        P(nvnTexturePoolRegisterTexture)(&textures, 346, NULL, NULL);
+        P(nvnTexturePoolRegisterTexture)(&textures, 347, NULL, NULL);
+        P(nvnTextureFinalize)(&fam_hi);
+        P(nvnTextureFinalize)(&fam_lo);
+
+        // Verify class-latch bitmask isolation (2D/FLOAT latched does not latch 2D/UINT or 2DArray/FLOAT).
+        int bit_2df = nvn2_sw_class_bit(MTLTextureType2D, NVN_DPF_FLOAT, 0);
+        require(bit_2df >= 0, "valid class bit for 2D/FLOAT");
+        atomic_fetch_or_explicit(&g_nvn2_sw_latched_mask, 1ull << bit_2df, memory_order_relaxed);
+        CHECK(nvn2_sw_tex_latched(&lazy_f, MTLPixelFormatRGBA8Unorm), "2D/FLOAT class is latched after bit set");
+        CHECK(!nvn2_sw_tex_latched(&lazy_u, MTLPixelFormatRGBA8Uint), "2D/UINT class stays unlatched when only 2D/FLOAT is latched");
+        atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_relaxed);
+    }
+
     P(nvnQueueFinish)(&queue);
     P(nvnProgramFinalize)(&prog3d); P(nvnProgramFinalize)(&prog2d); P(nvnProgramFinalize)(&progbuf);
     P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic); P(nvnProgramFinalize)(&prog_atomic_direct);

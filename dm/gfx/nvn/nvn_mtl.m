@@ -6362,11 +6362,73 @@ static int dev_atomic64(void) { static int v = -1; if (v < 0 && g_dev) v = [g_de
 static inline int pf_atomic(MTLPixelFormat pf) { return pf_r32i(pf) || (pf == MTLPixelFormatRG32Uint && dev_atomic64()); }
 int dm_sdk_ounce(void);
 static int img_pool_writable_format(MTLPixelFormat pf, int target);
+// Class-latched lazy ShaderWrite for non-IMAGE NVN2 textures (DM_NVN_LAZY_SW=0|1|ab, default 0).
+static int lazy_sw_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        m = sw_mode("DM_NVN_LAZY_SW", 0);
+        if (m) MLOG("DM_NVN_LAZY_SW=%d: NVN2 non-IMAGE textures keep lossless compression until a writable NVN_RB_IMGP latches their class", m);
+    }
+    return m;
+}
+static inline int lazy_sw_on(void) { return sw_on(lazy_sw_mode()); }
+static _Atomic uint64_t g_nvn2_sw_latched_mask;
+static _Atomic uint64_t g_nvn2_sw_latched_classes, g_nvn2_sw_standalone_upgrades, g_nvn2_sw_fam_upgrades;
+static _Atomic uint64_t g_nvn2_sw_created_compressed, g_nvn2_sw_created_restricted;
+static _Atomic uint64_t g_nvn2_sw_created_compressed_bytes, g_nvn2_sw_created_restricted_bytes;
+static inline int nvn2_sw_class_bit(int dtt, int dpf, int atom) {
+    if (dtt < 0 || dtt >= 10 || dpf < 0 || dpf >= 3) return -1;
+    return (dtt * 3 + dpf) * 2 + (atom ? 1 : 0);
+}
+static int pool_bridge_pair(int have, int want);
+static MTLTextureType ttype(int target, int fallback);
+static inline int mtl_pf_dpf(MTLPixelFormat pf);
+static inline int nvn2_sw_tex_latched(const tex_t *t, MTLPixelFormat pf) {
+    uint64_t m = atomic_load_explicit(&g_nvn2_sw_latched_mask, memory_order_relaxed);
+    if (!m) return 0;
+    int dtt = t->d.target == NVN_TEXTURE_TARGET_BUFFER ? (int)MTLTextureTypeTextureBuffer : (int)ttype(t->d.target, MTLTextureType2D);
+    int dpf = mtl_pf_dpf(pf);
+    for (int wd = 0; wd < 10; wd++) {
+        if (wd != dtt && !pool_bridge_pair(dtt, wd)) continue;
+        int b0 = nvn2_sw_class_bit(wd, dpf, 0);
+        int b1 = nvn2_sw_class_bit(wd, dpf, 1);
+        if ((b0 >= 0 && (m & (1ull << b0))) || (b1 >= 0 && (m & (1ull << b1)))) return 1;
+    }
+    return 0;
+}
+static void nvn2_sw_stats_atexit(void) {
+    uint64_t cls = atomic_load_explicit(&g_nvn2_sw_latched_classes, memory_order_relaxed);
+    uint64_t sa = atomic_load_explicit(&g_nvn2_sw_standalone_upgrades, memory_order_relaxed);
+    uint64_t fm = atomic_load_explicit(&g_nvn2_sw_fam_upgrades, memory_order_relaxed);
+    uint64_t cc = atomic_load_explicit(&g_nvn2_sw_created_compressed, memory_order_relaxed);
+    uint64_t cb = atomic_load_explicit(&g_nvn2_sw_created_compressed_bytes, memory_order_relaxed);
+    uint64_t rc = atomic_load_explicit(&g_nvn2_sw_created_restricted, memory_order_relaxed);
+    uint64_t rb = atomic_load_explicit(&g_nvn2_sw_created_restricted_bytes, memory_order_relaxed);
+    if (cls || cc || rc || sa || fm)
+        MLOG("DM_NVN_LAZY_SW summary: classes_latched=%llu standalone_upgrades=%llu family_upgrades=%llu created_compressed=%llu (%.1f MB) created_restricted=%llu (%.1f MB)",
+             (unsigned long long)cls, (unsigned long long)sa, (unsigned long long)fm,
+             (unsigned long long)cc, (double)cb / (1024.0 * 1024.0),
+             (unsigned long long)rc, (double)rb / (1024.0 * 1024.0));
+}
+static void nvn2_sw_register_atexit(void) {
+    static int once;
+    if (!once) { once = 1; atexit(nvn2_sw_stats_atexit); }
+}
 static MTLTextureUsage img_usage(const tex_t *t, MTLPixelFormat pf) {
     // NVN2 shaders can store through a texture descriptor with no IMAGE flag. Give compatible Metal textures write usage at creation, without changing the path
     // that resolves CPU-backed storage. A late preparation policy that narrowed the descriptor pool left Cyberpunk's intro black and recorded fewer CPU uploads.
     if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && (!dm_sdk_ounce() || t->d.samples > 1 || (t->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) ||
         fmt_compressed(t->d.format) || fmt_depth(t->d.format) || !img_pool_writable_format(pf, t->d.target))) return 0;
+    if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && lazy_sw_on()) {
+        nvn2_sw_register_atexit();
+        if (t->d.target != NVN_TEXTURE_TARGET_BUFFER && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && !nvn2_sw_tex_latched(t, pf)) {
+            atomic_fetch_add_explicit(&g_nvn2_sw_created_compressed, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_nvn2_sw_created_compressed_bytes, t->L.size, memory_order_relaxed);
+            return 0;
+        }
+        atomic_fetch_add_explicit(&g_nvn2_sw_created_restricted, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_nvn2_sw_created_restricted_bytes, t->L.size, memory_order_relaxed);
+    }
     return MTLTextureUsageShaderWrite | (pf_atomic(pf) ? MTLTextureUsageShaderAtomic : 0);
 }
 // Metal leaves MTLTextureUsageShaderAtomic out of a texture's usage property (0x3 for a texture made with 0x23), so it cannot be read back: every shader-writable R32Uint / R32Sint
@@ -9988,12 +10050,13 @@ static void fam_prepare_write(id<MTLTexture> t, int full) {
 // A resolution family exposed through a writable bindless image pool (NVN_RB_IMGP) lets the GPU select which resolution sibling to write at runtime.
 // The CPU cannot know that sibling ahead of dispatch to clear/transition Metal's lossless compression blocks or update valid_wh, so migrate the family
 // once to an uncompressed heap while preserving the currently valid sibling's pixels. All other resolution families keep lossless compression.
-static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage add_usage) {
     if (!t || !t->pool || !base0) return;
     id<MTLTexture> base = base0;
     while (base.parentTexture) base = base.parentTexture;
     NvImageHeap *o = fam_owner(base, NULL);
-    if (!o || !o->compressed) return;
+    if (!o) return;
+    if (!o->compressed && (!add_usage || (base.usage & add_usage) == add_usage)) return;
     rp_end();
     NSMutableArray<id<MTLTexture>> *old_list = [NSMutableArray new];
     __block MTLTextureDescriptor *largest = nil;
@@ -10011,7 +10074,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
         d.arrayLength = mt.arrayLength; d.mipmapLevelCount = mt.mipmapLevelCount; d.sampleCount = mt.sampleCount;
         d.storageMode = mt.storageMode; d.cpuCacheMode = mt.cpuCacheMode; d.hazardTrackingMode = mt.hazardTrackingMode;
         d.resourceOptions = mt.resourceOptions;
-        d.usage = mt.usage | (tex_atomic_capable(mt) ? MTLTextureUsageShaderAtomic : 0);
+        d.usage = mt.usage | add_usage | (tex_atomic_capable(mt) || ((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(mt.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
         d.allowGPUOptimizedContents = NO;
         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
         if (sz.size > capacity) { capacity = sz.size; largest = d; }
@@ -10020,6 +10083,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
         const tex_t *other = g_image_desc.vals[i];
         if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
         MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+        od.usage |= add_usage | (((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(od.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
         od.allowGPUOptimizedContents = NO;
         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
         if (sz.size > capacity) { capacity = sz.size; largest = od; }
@@ -10043,7 +10107,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
         d.arrayLength = old_mt.arrayLength; d.mipmapLevelCount = old_mt.mipmapLevelCount; d.sampleCount = old_mt.sampleCount;
         d.storageMode = old_mt.storageMode; d.cpuCacheMode = old_mt.cpuCacheMode; d.hazardTrackingMode = old_mt.hazardTrackingMode;
         d.resourceOptions = old_mt.resourceOptions;
-        d.usage = old_mt.usage | (tex_atomic_capable(old_mt) ? MTLTextureUsageShaderAtomic : 0);
+        d.usage = old_mt.usage | add_usage | (tex_atomic_capable(old_mt) || ((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(old_mt.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
         d.allowGPUOptimizedContents = NO;
         id<MTLTexture> new_mt = [no->heap newTextureWithDescriptor:d offset:0];
         if (!new_mt) return;
@@ -24825,7 +24889,7 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
     if (bindless_pool && base) {
         NvImageHeap *o = fam_owner(base, NULL);
         if (o && o->compressed) {
-            fam_decompress(&image, base);
+            fam_decompress(&image, base, 0);
             os_unfair_lock_lock(&g_rmu);
             if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
                 base = tex_mtl_replay(&image); if (!bindless_pool) tu_wrote(base); while (base.parentTexture) base = base.parentTexture;
@@ -24925,8 +24989,72 @@ static void iprep_run_decomp(const int *decomp_ids, int ndecomp) {
             mt = g_treg[tid].view ? (__bridge id<MTLTexture>)g_treg[tid].view : tex_made(&image);
         }
         os_unfair_lock_unlock(&g_rmu);
-        if (mt) fam_decompress(&image, mt);
+        if (mt) fam_decompress(&image, mt, 0);
     }
+}
+static void nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
+    if (!dm_sdk_ounce() || !lazy_sw_on() || (!b->rw && !b->atom)) return;
+    int bit = nvn2_sw_class_bit(b->dtt, b->dpf, b->atom != 0);
+    if (bit < 0) return;
+    uint64_t mask = 1ull << bit;
+    if (atomic_load_explicit(&g_nvn2_sw_latched_mask, memory_order_acquire) & mask) return;
+    nvn2_sw_register_atexit();
+    int *sweep_ids = NULL, sweep_n = 0, sweep_cap = 0;
+    os_unfair_lock_lock(&g_rmu);
+    if (atomic_fetch_or_explicit(&g_nvn2_sw_latched_mask, mask, memory_order_acq_rel) & mask) {
+        os_unfair_lock_unlock(&g_rmu);
+        return;
+    }
+    atomic_fetch_add_explicit(&g_nvn2_sw_latched_classes, 1, memory_order_relaxed);
+    for (int tid = 0; tid < g_ntreg; tid++) {
+        const treg_t *r = &g_treg[tid];
+        if (!r->ok || r->gone || (r->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) || r->t.d.target == NVN_TEXTURE_TARGET_BUFFER) continue;
+        if (!img_pool_matches(r, b)) continue;
+        uint32_t base_pf = 0;
+        if (!nvn_fmt_to_mtl(r->t.d.format, &base_pf, NULL) || mtl_pf_dpf((MTLPixelFormat)base_pf) != b->dpf) continue;
+        // Never call tex_mtl_resolve here: unmaterialized CPU-backed textures stay lazy and receive ShaderWrite via the latch bit on first upload.
+        id<MTLTexture> mt = r->view ? (__bridge id<MTLTexture>)r->view : tex_made(&r->t);
+        if (!mt) continue;
+        while (mt.parentTexture) mt = mt.parentTexture;
+        if (mt.usage & MTLTextureUsageShaderWrite) continue;
+        if (sweep_n == sweep_cap) {
+            sweep_cap = sweep_cap ? sweep_cap * 2 : 32;
+            sweep_ids = realloc_or_die(sweep_ids, (size_t)sweep_cap * sizeof *sweep_ids, "nvn2 lazy sw latch sweep");
+        }
+        sweep_ids[sweep_n++] = tid;
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    int n_sa = 0, n_fam = 0;
+    if (sweep_n > 0) {
+        rp_end();
+        for (int k = 0; k < sweep_n; k++) {
+            int tid = sweep_ids[k];
+            os_unfair_lock_lock(&g_rmu);
+            if (tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].gone) { os_unfair_lock_unlock(&g_rmu); continue; }
+            tex_t image = g_treg[tid].t;
+            id<MTLTexture> base = g_treg[tid].view ? (__bridge id<MTLTexture>)g_treg[tid].view : tex_made(&image);
+            while (base.parentTexture) base = base.parentTexture;
+            if (!base || (base.usage & MTLTextureUsageShaderWrite)) { os_unfair_lock_unlock(&g_rmu); continue; }
+            MTLTextureUsage add = MTLTextureUsageShaderWrite | (pf_atomic(base.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
+            NvImageHeap *fo = fam_owner(base, NULL);
+            if (fo) {
+                os_unfair_lock_unlock(&g_rmu);
+                fam_decompress(&image, base, add);
+                args_dirty_all();
+                n_fam++;
+            } else {
+                tex_upgrade(&image, base, add, base.pixelFormat);
+                args_dirty_all();
+                os_unfair_lock_unlock(&g_rmu);
+                n_sa++;
+            }
+        }
+        if (n_sa) atomic_fetch_add_explicit(&g_nvn2_sw_standalone_upgrades, (uint64_t)n_sa, memory_order_relaxed);
+        if (n_fam) atomic_fetch_add_explicit(&g_nvn2_sw_fam_upgrades, (uint64_t)n_fam, memory_order_relaxed);
+    }
+    free(sweep_ids);
+    MLOG("DM_NVN_LAZY_SW: latched class (dtt=%d dpf=%d atom=%d); swept %d materialized tex (%d standalone, %d family)",
+         b->dtt, b->dpf, b->atom != 0, sweep_n, n_sa, n_fam);
 }
 static void image_prepare_shader(NvShader *sh, int st) {
     if (!sh) return;
@@ -24936,6 +25064,7 @@ static void image_prepare_shader(NvShader *sh, int st) {
         const nvn_rbind *b = &sh->rf.b[i];
         if (!b->rw && !b->atom) continue;
         if (b->kind == NVN_RB_IMGP) {
+            nvn2_sw_latch_and_sweep(b);
             int nprep = 0, ndecomp = 0;
             os_unfair_lock_lock(&g_rmu);
             img_pool_note_bound(st);

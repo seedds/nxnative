@@ -147,6 +147,30 @@ def _locate_node_area(module):
     """Locate the 0x3fe00000 node area across SDK 5–22 (Switch 1 & Switch 2)."""
     words = memoryview(module.image)[:module.text_end & ~3].cast('I')
     matches = _node_constructors(module, old=False)
+    if not matches:
+        # SDK 6.5.0 (THE LAST REMNANT Remastered 1.0.0, UE 4.18): the constructor's constants sit at +0x18 and +0xb4
+        # (the SDK 7.3.2 build's are at +0x10 and +0xb0), in a 284-byte body the sequence above does not describe —
+        # match this reviewed build by fingerprint instead. Unreal's engine region takes what the alias region has
+        # room for, counting on the 62 MB (alias_room): with the 1 GB node area and the 1 GB alignment nninitStartup's
+        # AllocateAddressRegion failed on a 16 GiB alias region (the capped 15.69 GB did not fit past the node area
+        # and its alignment) and the game exited at its own abort (Break at sdk+0x2d25c0, StandardAllocator::Initialize);
+        # the heap check's iPhone-layout run (4.375 GB alias) stopped before nnMain (exit 42) the same way until this cut.
+        sdk65_fp = 'd3ee550134cb854edc53468d0d9e08f390436682919edb08785c34ed9f517d68'
+        for s, e in module.functions.items():
+            if not (160 <= e - s <= 512) or e > module.text_end:
+                continue
+            try:
+                fp = module.fingerprint(s)
+            except MatchError:
+                continue   # a callee without a verified boundary: not this build's constructor
+            if fp != sdk65_fp:
+                continue
+            si = s // 4
+            w0, w1 = words[si + 6], words[si + 45]   # +0x18 and +0xb4: the node area limit and its occupied length
+            if (w0 & 0xffffffe0) not in (_node_mov, _node_orr) or (w1 & 0xffffffe0) not in (_node_mov, _node_orr):
+                continue
+            matches.append((s, si + 6, si + 45))
+            break
     if len(matches) != 1:
         raise MatchError(f'{node_area}: expected 1 match, got {len(matches)}')
     s, i0, i1 = matches[0]

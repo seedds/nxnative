@@ -29,22 +29,20 @@ int main(void) { @autoreleasepool {
     vs->rf.pool = 0; fs->rf.pool = 1;
     g_pso_bc = 1;
     {
-        __unsafe_unretained NvShader *fs_tmp = fs;
-        pso_key k; pso_key_prepare(&k, vs, &fs_tmp, 1, 0, 0);
+        pso_key k; NvShader *fs_tmp = pso_key_prepare(&k, vs, fs, 1, 0, 0);
         CHECK("bias_clamp clears fs_tmp", fs_tmp == nil);
         CHECK("bias_clamp + fs.rf.pool + pm_override=1 yields pool_mark_off=0", k.bias_clamp == 1 && k.pool_mark_off == 0);
     }
     g_pso_bc = 0;
     {
-        __unsafe_unretained NvShader *fs_tmp = fs;
-        pso_key k; pso_key_prepare(&k, vs, &fs_tmp, 1, 0, 0);
+        pso_key k; NvShader *fs_tmp = pso_key_prepare(&k, vs, fs, 1, 0, 0);
         CHECK("no bias_clamp + fs.rf.pool + pm_override=1 yields pool_mark_off=1", k.bias_clamp == 0 && k.pool_mark_off == 1 && fs_tmp == fs);
     }
     fs->rf.pool = 0;
 
     // 2. Seed g_pso with a dummy pipeline object and verify pso_last_ps hit & eviction invalidation.
     pso_key k0;
-    { __unsafe_unretained NvShader *f = fs; pso_key_prepare(&k0, vs, &f, -1, 0, 0); }
+    (void)pso_key_prepare(&k0, vs, fs, -1, 0, 0);
     NSObject *ps1 = [NSObject new];
     pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &k0, ps1, 1);
 
@@ -92,7 +90,7 @@ int main(void) { @autoreleasepool {
     // 4. Verify bias_clamp lookup with pm_override=1 matches between lc on/off.
     fs->rf.pool = 1; g_pso_bc = 1;
     pso_key kbc;
-    { __unsafe_unretained NvShader *f = fs; pso_key_prepare(&kbc, vs, &f, 1, 0, 0); }
+    (void)pso_key_prepare(&kbc, vs, fs, 1, 0, 0);
     NSObject *psbc = [NSObject new];
     pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &kbc, psbc, 0);
     void *rbc = pso_get_ref_pm(pr, 1, 0);

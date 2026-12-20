@@ -21211,18 +21211,19 @@ static inline int pso_pull_all(void) {
     if (all < 0) { const char *ev = getenv("DM_PSO_PULL_ALL"); all = ev && !strcmp(ev, "1"); if (all) MLOG("DM_PSO_PULL_ALL=1: every draw with a pulling pipeline draws with it (diagnostic)"); }
     return all;
 }
-static inline void pso_key_prepare(pso_key *k, __unsafe_unretained NvShader *vs, __unsafe_unretained NvShader **fsp, int pm_override, uint32_t vbuf_bias, int lmap) {
-    __unsafe_unretained NvShader *fs = *fsp;
+static inline __unsafe_unretained NvShader *pso_key_prepare(pso_key *k, __unsafe_unretained NvShader *vs, __unsafe_unretained NvShader *fs, int pm_override, uint32_t vbuf_bias, int lmap) {
     pso_key_fill(k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, lmap);
-    if (k->bias_clamp) { fs = nil; *fsp = nil; }
+    if (k->bias_clamp) fs = nil;
     pso_key_vbuf_bias(k, vbuf_bias);
     if (pm_override >= 0) k->pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && pm_override;
+    return fs;
 }
 static void *pso_get_ref_pm(NvProg *pr, int pm_override, uint32_t vbuf_bias) {
     int lc = pso_last_cache_on();
     if (lc && !g_pso_lmap && !g_pso_amp && !passdump() && !pso_pull_all() && pr && pr->sh[0]) {
-        __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-        pso_key k; pso_key_prepare(&k, vs, &fs, pm_override, vbuf_bias, 0);
+        __unsafe_unretained NvShader *vs = pr->sh[0];
+        __unsafe_unretained NvShader *fs = pr->sh[1];
+        pso_key k; fs = pso_key_prepare(&k, vs, fs, pm_override, vbuf_bias, 0);
         if (S.rast_discard) k.fsfn = DISCARD_MARK;
         if (pr->pso_last_ps && pr->pso_last_evgen == g_pso_evict_gen && !memcmp(&k, &pr->pso_last_k, sizeof k)) {   // NOLINT(bugprone-suspicious-memory-comparison): pso_key_fill zeroes the whole key first
             g_pso_pull = 0;
@@ -21268,7 +21269,7 @@ static void *pso_get_k_(__unsafe_unretained NvProg *pr, int pm_override, uint32_
         k = *pre_k;
         if (k.bias_clamp) fs = nil;
     } else {
-        pso_key_prepare(&k, vs, &fs, pm_override, vbuf_bias, g_pso_lmap != NULL);
+        fs = pso_key_prepare(&k, vs, fs, pm_override, vbuf_bias, g_pso_lmap != NULL);
     }
     if (S.rast_discard) {
         k.fsfn = DISCARD_MARK;

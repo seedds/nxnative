@@ -1,0 +1,43 @@
+# THE LAST REMNANT Remastered 1.0.1 (v65536), Square Enix, Unreal Engine 4.20 (version 5 pak, inline shaders), SwitchAudio, Nintendo SDK 6.5.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100AC800D022000
+program_id	0100AC800D022000
+
+# ---- App ----
+name	THE LAST REMNANT Remastered
+ipa	TheLastRemnantRemastered.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=3a8d0f8ee79cf08a48e975dbcb8de5ff	subsdk0=b9c00c0216af9b5b7f958ddbd25271c8	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie (1080p H.264 + 6-channel AAC .mp4 movies).
+modules	main subsdk0 sdk
+romfs_marker	TLR/Content/Paks/TLR-Switch.pak
+zip_store	.mp4:.pak:.png:.metallib
+
+# ---- Input ----
+# 3D RPG: D-pad, right stick (camera), and L3 / R3 on the iPhone's virtual gamepad.
+pad_layout	full
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource (virtual address memory). Unreal Engine 4.20 reserves one 16 GiB
+# engine address region in nninitStartup; the shared ue_region.py gate gives it what the 4.375 GiB alias region
+# has room for (4.06 GiB) alongside the SDK 6 address-region node-area and 2 MiB alignment cuts (sdk_patches.py).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+# Engine global shaders (Engine/GlobalShaderCache-GLSL_SWITCH.bin), engine materials, and game materials inline in TLR-Switch.pak.
+shader_groups	GlobalShaderCache=global #Engine/=engine #TLR/=game
+shader_note	THE LAST REMNANT Remastered shaders
+# Match the game's nvnDeviceSetDepthMode(near = 0) call during offline pipeline preparation.
+depth_mode	zero

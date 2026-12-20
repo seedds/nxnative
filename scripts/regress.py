@@ -1104,7 +1104,8 @@ def heavy_jobs():   # other builds now running: not this process's, not stopped,
         return False
     for pid, (parent, stat, cpu, cmd) in rows.items():
         words = cmd.split(); exe = os.path.basename(words[0]) if words else ''
-        if managed(pid) or stat.startswith('T') or not (exe in HEAVY_EXE or re.search(HEAVY_PY, cmd)): continue
+        # An ssh client launching a remote build on another machine carries dmsh_build.py in its command string but runs nothing heavy here.
+        if managed(pid) or stat.startswith('T') or exe == 'ssh' or not (exe in HEAVY_EXE or re.search(HEAVY_PY, cmd)): continue
         # MSBuild reuse workers outlive their build. A sleeping, zero-CPU orphan is idle; active or I/O-blocked workers and build commands still count.
         if exe == 'dotnet' and parent == 1 and stat.startswith('S') and cpu == 0 and any(w.endswith('/MSBuild.dll') for w in words[1:]) and '/nodemode:1' in words and '/nodeReuse:true' in words: continue
         out.append(f'{pid} {cmd}')

@@ -847,6 +847,14 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
         with patch.object(regress, 'sh', return_value=NS(stdout=processes)), patch.object(regress.os, 'getpid', return_value=200):
             self.assertEqual(regress.heavy_jobs(), ['103 metal /another/build.metal', '104 make dmhost'])
 
+    def test_ssh_remote_builds_do_not_block_measurements(self):
+        processes = (
+            '400 1 S 0.1 /usr/bin/ssh -o AddressFamily=inet imac caffeinate -is sh -c "python3 dmsh_build.py"\n'
+            '401 1 R 85.0 python3 /local/dmsh_build.py /pkg /out\n'
+        )
+        with patch.object(regress, 'sh', return_value=NS(stdout=processes)), patch.object(regress.os, 'getpid', return_value=200):
+            self.assertEqual(regress.heavy_jobs(), ['401 python3 /local/dmsh_build.py /pkg /out'])
+
     def test_build_profile_runs_only_when_derived_or_unported(self):
         # A provisional profile the NSP script left from before the game's profile was added must not shadow dm/games' (it lacked OCTOPATH TRAVELER 0's tex_dyn_slots and fps_target)
         with tempfile.TemporaryDirectory() as td, patch.object(regress, 'REPO', Path(td) / 'repo'):

@@ -1389,6 +1389,33 @@ check_t_alias_scope: t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full ./t_alias_scope
 
+# Persistent render-pass descriptor reuse and active-attachment alias scan (DM_NVN_RP_DESC_REUSE)
+t_rp_desc_reuse: $(OBJ_DIR)/t/t_rp_desc_reuse.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_rp_desc_reuse
+check_t_rp_desc_reuse: t_rp_desc_reuse
+	MTL_DEBUG_LAYER=1 DM_NVN_RP_DESC_REUSE=0 ./t_rp_desc_reuse
+	MTL_DEBUG_LAYER=1 DM_NVN_RP_DESC_REUSE=1 ./t_rp_desc_reuse
+	MTL_DEBUG_LAYER=1 DM_NVN_RP_DESC_REUSE=ab DM_AB=60 ./t_rp_desc_reuse
+
+# Per-program PSO last-hit & pass-format cache (DM_NVN_PSO_LAST_CACHE)
+t_pso_last_cache: $(OBJ_DIR)/t/t_pso_last_cache.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pso_last_cache
+check_t_pso_last_cache: t_pso_last_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_PSO_LAST_CACHE=0 ./t_pso_last_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_PSO_LAST_CACHE=1 ./t_pso_last_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_PSO_LAST_CACHE=ab DM_AB=60 ./t_pso_last_cache
+
+# Uncompressed alias hot-bitmap memoization cache (DM_NVN_UA_HOT_CACHE)
+t_ua_hot_cache: $(OBJ_DIR)/t/t_ua_hot_cache.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_ua_hot_cache
+check_t_ua_hot_cache: t_ua_hot_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_UA_HOT_CACHE=0 ./t_ua_hot_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_UA_HOT_CACHE=1 ./t_ua_hot_cache
+	MTL_DEBUG_LAYER=1 DM_NVN_UA_HOT_CACHE=ab DM_AB=60 ./t_ua_hot_cache
+
 # Submit-time and encode-time uniform snapshots (DM_NVN_UB_SNAP, issue #678)
 t_ub_snap: $(OBJ_DIR)/t/t_ub_snap.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

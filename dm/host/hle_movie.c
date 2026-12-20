@@ -100,6 +100,7 @@ typedef struct {
     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
     AudioConverterRef aac; const uint8_t *aac_pkt; UInt32 aac_pkt_n; AudioStreamPacketDescription aac_desc;
+    int aac_out_rate;                            // the decoded rate: the SBR output rate for HE-AAC, else the core rate (aac_asc_sbr)
     uint64_t dec_n, dec_ns, dec_max;            // decode timing (on the host thread, per packet)
     _Atomic uint64_t dec_last;                  // last packet's decode time, for dm_movie_picture when no picture waits in outq
     unsigned long ncall[24];
@@ -685,8 +686,43 @@ static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, A
     d->aac_desc = (AudioStreamPacketDescription){0, 0, d->aac_pkt_n}; if (pd) *pd = &d->aac_desc;
     *np = 1; d->aac_pkt = NULL; return 0;
 }
+static const int aac_rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+// What an AudioSpecificConfig says about SBR, as FDK-AAC (the SDK's decoder) reads it: HE-AAC stated as object type 5 or 29 (explicit, hierarchical), or as AAC-LC with the
+// backward-compatible extension after its GASpecificConfig (sync 0x2b7, extension object type 5, sbrPresentFlag; Pikmin 3 Deluxe's openingMovie.mp4: 13 10 56 e5 98 =
+// LC 24 kHz stereo + SBR to 48 kHz). Returns 1 with SBR, its output rate in *out_rate; 0 without (core rate in *out_rate when the config names one, else 0)
+static int aac_asc_sbr(const uint8_t *a, int n, int *out_rate) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | (i < n ? a[i] : 0);
+#define ASC_BITS(at, w) ((int)(v >> (64 - (at) - (w)) & ((1u << (w)) - 1)))
+    *out_rate = 0;
+    if (n < 1) return 0;
+    int aot = ASC_BITS(0, 5), fi = ASC_BITS(5, 4);
+    if ((aot == 5 || aot == 29) && n < 3) return 1;   // SBR, its rate not given (the extension index ends in the third byte)
+    if (n < 2 || aot == 31 || fi == 15) return 0;   // escaped object types and explicit frequencies: not in a movie so far
+    if (fi < 13) *out_rate = aac_rates[fi];
+    if (aot == 5 || aot == 29) { int xi = ASC_BITS(13, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
+    if (aot == 2 && n >= 5 && ASC_BITS(9, 4) != 0 && !ASC_BITS(14, 1) && ASC_BITS(16, 11) == 0x2b7 && ASC_BITS(27, 5) == 5 && ASC_BITS(32, 1)) { int xi = ASC_BITS(33, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
+#undef ASC_BITS
+    return 0;
+}
+// The AudioSpecificConfig inside an MPEG-4 ES descriptor (an MP4's esds box: optional version and flags, ES_Descriptor 0x03 › DecoderConfigDescriptor 0x04 ›
+// DecoderSpecificInfo 0x05). This SDK's demuxer hands AAC's configuration to the decoder as "esds" (as it hands H.264's as "avcc"), not as csd-0
+static int esds_asc(const uint8_t *e, size_t n, const uint8_t **asc) {
+    for (size_t start = 0; start <= 4 && start < n; start += 4) {
+        size_t i = start, end = n; int want = 3;
+        while (i < end) {
+            int tag = e[i++]; size_t len = 0; int got = 0;
+            for (int k = 0; k < 4 && i < end; k++) { uint8_t b = e[i++]; len = len << 7 | (b & 0x7f); got = 1; if (!(b & 0x80)) break; }
+            if (!got || tag != want || len > end - i) break;
+            end = i + len;
+            if (tag == 5) { *asc = e + i; return (int)len; }
+            if (tag == 3) { if (end - i < 3) break; int fl = e[i + 2]; i += 3; if (fl & 0x80) i += 2; if (fl & 0x40) { if (i >= end) break; i += 1 + e[i]; } if (fl & 0x20) i += 2; want = 4; }
+            else { if (end - i < 13) break; i += 13; want = 5; }   // DecoderConfigDescriptor: object type, stream type, buffer size, bit rates
+        }
+    }
+    return 0;
+}
 static int md_aac_open(mdec_t *d) {
-    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    const int *rates = aac_rates;
     uint8_t asc[64]; int an = d->vhdr_n[0] > 0 && d->vhdr_n[0] <= (int)sizeof asc ? d->vhdr_n[0] : 0;
     if (an) memcpy(asc, d->vhdr[0], (size_t)an);
     if (an >= 2) {   // sampling frequency index and channel configuration from the configuration itself
@@ -695,8 +731,12 @@ static int md_aac_open(mdec_t *d) {
     }
     if (d->rate <= 0) d->rate = 48000; if (d->ch <= 0) d->ch = 2;
     if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
-    AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)d->ch};
-    AudioStreamBasicDescription out = {.mSampleRate = d->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+    // HE-AAC goes through AudioToolbox's HE decoder, which applies SBR: 2048 samples per packet at the SBR rate, as FDK-AAC gives them; its plain AAC decoder ignores SBR
+    // (1024 samples at the core rate, the top octave missing). No resampling: the output is the decoded native rate, as the SDK's movie::Decoder gives it
+    int xr = 0, sbr = aac_asc_sbr(asc, an, &xr);
+    d->aac_out_rate = sbr && xr > 0 ? xr : d->rate;
+    AudioStreamBasicDescription in = {.mSampleRate = d->aac_out_rate, .mFormatID = sbr ? kAudioFormatMPEG4AAC_HE : kAudioFormatMPEG4AAC, .mFramesPerPacket = sbr ? 2048 : 1024, .mChannelsPerFrame = (UInt32)d->ch};
+    AudioStreamBasicDescription out = {.mSampleRate = d->aac_out_rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
                                        .mBytesPerPacket = 2u * d->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * d->ch, .mChannelsPerFrame = (UInt32)d->ch, .mBitsPerChannel = 16};
     OSStatus st = AudioConverterNew(&in, &out, &d->aac);
     if (st) { if (!d->red_vb++) LOG("[RED] movie: AudioToolbox cannot create an AAC decoder (%d; %d channels %d Hz), outputting silence", (int)st, d->ch, d->rate); d->aac = NULL; return 0; }
@@ -706,7 +746,9 @@ static int md_aac_open(mdec_t *d) {
     p = esds_descr(p, 5, (unsigned)an); memcpy(p, asc, (size_t)an); p += an;
     st = AudioConverterSetProperty(d->aac, kAudioConverterDecompressionMagicCookie, (UInt32)(p - ck), ck);
     if (st && !d->red_vb++) LOG("[RED] movie: AAC configuration not accepted by AudioToolbox (%d)", (int)st);
-    LOG("[movie] AAC: %d channels %d Hz, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, an, asc[0] >> 3);
+    char sbr_log[32] = "";
+    if (sbr) snprintf(sbr_log, sizeof sbr_log, d->aac_out_rate > 0 && d->aac_out_rate != d->rate ? ", SBR to %d Hz" : ", SBR", d->aac_out_rate);
+    LOG("[movie] AAC: %d channels %d Hz%s, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, sbr_log, an, asc[0] >> 3);
     return 1;
 }
 // one packet → PCM16 interleaved in the slot; 1 when there are samples (the decoder's start-up delay may give none for the first packet)
@@ -735,7 +777,7 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
-static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
+static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
@@ -958,11 +1000,15 @@ HLE_FORCE("_ZN5movie7DecoderD0Ev", "movie decoder deleting destructor: frees the
 HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configure", int, h_movie_Configure, void *self, void *md) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
+        if (md) { for (int k = 0; k < 2; k++) { free(d->vhdr[k]); d->vhdr[k] = NULL; d->vhdr_n[k] = 0; } d->aac_out_rate = 0; }
         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
-            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); free(d->vhdr[k]); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
+            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
+        void *eb = NULL; const uint8_t *asc = NULL; int an = 0;   // AAC without csd-0: the configuration from "esds" (Pikmin 3 Deluxe passes its demuxer's format, which has only that)
+        if (d->type == MD_TYPE_AAC && md && !d->vhdr_n[0] && md_g_find_buf(md, "esds", &eb) && eb && md_g_data(eb) && md_g_size(eb)
+            && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; }
         int ch = 0, rate = 0; if (md) { md_g_find_i32(md, "channel-count", &ch); md_g_find_i32(md, "sample-rate", &rate); }
         if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
-        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1]);
+        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes%s", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1], an > 0 ? " (from esds)" : "");
         return 0;
     }
     if (d->type == MD_TYPE_AVC && md) {   // SPS / PPS: csd-0 / csd-1 (Annex B, as Android's MediaCodec takes them) or, from this SDK's MP4 demuxer (Super Mario Odyssey), "avcc" = the avcC box
@@ -1147,11 +1193,19 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
     return r;
 }
+// The rate of the PCM handed out: AAC's decoded rate (the SBR rate for HE-AAC, which may be known from the configuration before the decoder opens), else the stream's
+static int md_out_rate(const mdec_t *d) {
+    if (d->type == MD_TYPE_AAC) {
+        if (d->aac_out_rate > 0) return d->aac_out_rate;
+        int xr = 0; if (d->vhdr_n[0] && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr) && xr > 0) return xr;
+    }
+    return d->rate > 0 ? d->rate : 48000;
+}
 static void md_format(mdec_t *d, void *md) {
     // MediaCodec's decoded output identifies its media type. Halley uses
     // this key to select the fields that give the dimensions of its texture.
     if (G.set_str) md_g_set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
-    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
+    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", md_out_rate(d)); return; }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     md_g_set_i32(md, "width", w); md_g_set_i32(md, "height", h);
     md_g_set_rect(md, "crop", 0, 0, w - 1, h - 1);
@@ -1189,12 +1243,12 @@ HLE_FORCE("_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE", "movie de
 HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output buffer size (one NV12 frame)", int, h_movie_OutSize, void *self, int *size, int *mode) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!size || !mode) return 0x100b;
-    // AAC: one frame, 1024 samples per channel (2048 with SBR, object type 5 or 29 in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
+    // AAC: one frame, 1024 samples per channel (2048 with SBR: object type 5 or 29, or the backward-compatible extension, in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
     // (1.0.1) makes its AudioOut buffers this size, decodes into them and appends each whole, advancing its audio clock by size / 4 samples (main+0xe92a74): with the 128 KB
     // of a Vorbis bound every 4 KB AAC frame was played as 0.68 s, the clock crawled, the player stopped taking audio and the opening movie froze on its first second.
     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
     if (MD_AUDIO(d)) {
-        int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
+        int xr = 0, sbr = d->vhdr_n[0] > 0 && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr);   // explicit or backward-compatible signalling
         // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
         // Halley's movie player allocates half that capacity for one LC frame. Keep the
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the

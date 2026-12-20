@@ -85,25 +85,31 @@ int main(void) { @autoreleasepool {
     CHECK("rp_pd_reset clears all masks", g_rp_pd_cmask == 0 && g_rp_pd_d == 0 && g_rp_pd_s == 0 && g_rp_pd_extra == 0);
     assert_pd_equals_fresh(g_rp_pd, "rp_pd_reset equals fresh descriptor");
 
-    // 2. Verify ARC release on rp_end_at: transient texture must not be retained by g_rp_pd after rp_end().
-    __weak id<MTLTexture> weak_tex = nil;
+    // 2. Verify rp_end_at clears g_rp_pd (resident texture so Metal 4 GPU commit is valid)
+    // and rp_pd_reset releases ARC strong references to transient textures immediately.
     mtl_sub_begin();
+    g_rp_pd.colorAttachments[0].texture = ctex;
+    g_rp_pd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    g_rp_pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    g_rp_pd_cmask = 1u << 0;
+    g_enc = enc_r_begin_pass_ex(g_rp_pd, 0, 1u << 0);
+    CHECK("enc_r_begin_pass_ex opened encoder", g_enc != nil);
+    rp_end();
+    CHECK("rp_end_at cleared g_rp_pd and masks", g_rp_pd_cmask == 0 && g_rp_pd.colorAttachments[0].texture == nil && g_ad_pd == nil);
+    mtl_sub_commit();
+    mtl_finish();
+
+    __weak id<MTLTexture> weak_tex = nil;
     @autoreleasepool {
         MTLTextureDescriptor *ttd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
         ttd.storageMode = MTLStorageModePrivate; ttd.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> tmp = [g_dev newTextureWithDescriptor:ttd];
         weak_tex = tmp;
         g_rp_pd.colorAttachments[0].texture = tmp;
-        g_rp_pd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        g_rp_pd.colorAttachments[0].storeAction = MTLStoreActionStore;
         g_rp_pd_cmask = 1u << 0;
-        g_enc = enc_r_begin_pass_ex(g_rp_pd, 0, 1u << 0);
-        CHECK("enc_r_begin_pass_ex opened encoder", g_enc != nil);
-        rp_end();
+        rp_pd_reset();
     }
-    CHECK("rp_end_at cleared g_rp_pd and released transient texture", g_rp_pd_cmask == 0 && g_rp_pd.colorAttachments[0].texture == nil && weak_tex == nil);
-    mtl_sub_commit();
-    mtl_finish();
+    CHECK("rp_pd_reset released ARC strong reference to transient texture", g_rp_pd_cmask == 0 && g_rp_pd.colorAttachments[0].texture == nil && weak_tex == nil);
 
     // 3. Verify ad_pass_mask preserves ad_sync_ext() and ad_note_mask preserves g_rp_wrote_buf = 1.
     ad_clear();

@@ -11910,15 +11910,15 @@ static void rp_pd_reset(void) {
         MTLRenderPassColorAttachmentDescriptor *c = g_rp_pd.colorAttachments[i];
         c.texture = nil; c.level = 0; c.slice = 0; c.depthPlane = 0;
         c.resolveTexture = nil; c.resolveLevel = 0; c.resolveSlice = 0; c.resolveDepthPlane = 0;
-        c.loadAction = MTLLoadActionDontCare; c.storeAction = MTLStoreActionDontCare;
-        c.clearColor = MTLClearColorMake(0, 0, 0, 0);
+        c.loadAction = MTLLoadActionDontCare; c.storeAction = MTLStoreActionStore;
+        c.clearColor = MTLClearColorMake(0, 0, 0, 1);
     }
     g_rp_pd_cmask = 0;
     if (g_rp_pd_d) {
         MTLRenderPassDepthAttachmentDescriptor *da = g_rp_pd.depthAttachment;
         da.texture = nil; da.level = 0; da.slice = 0; da.depthPlane = 0;
         da.resolveTexture = nil; da.resolveLevel = 0; da.resolveSlice = 0; da.resolveDepthPlane = 0;
-        da.loadAction = MTLLoadActionDontCare; da.storeAction = MTLStoreActionDontCare;
+        da.loadAction = MTLLoadActionClear; da.storeAction = MTLStoreActionDontCare;
         da.clearDepth = 1.0;
         g_rp_pd_d = 0;
     }
@@ -11926,7 +11926,7 @@ static void rp_pd_reset(void) {
         MTLRenderPassStencilAttachmentDescriptor *sa = g_rp_pd.stencilAttachment;
         sa.texture = nil; sa.level = 0; sa.slice = 0; sa.depthPlane = 0;
         sa.resolveTexture = nil; sa.resolveLevel = 0; sa.resolveSlice = 0; sa.resolveDepthPlane = 0;
-        sa.loadAction = MTLLoadActionDontCare; sa.storeAction = MTLStoreActionDontCare;
+        sa.loadAction = MTLLoadActionClear; sa.storeAction = MTLStoreActionDontCare;
         sa.clearStencil = 0;
         g_rp_pd_s = 0;
     }

@@ -44,9 +44,10 @@ void front_picture_shape(int w, int h);
 void front_layer_hdr(int mode);
 void front_edr_poll(void);
 // Progress screen of the first-start prepare step (nvn_mtl.m warm_prepare: "Preparing shaders" while the pipelines of the prewarm lists are built before the game's first frame):
-// title and done of total shown over the game's view (a dark screen, the title, a bar and a count), updated on each call; title NULL hides it. Any thread; the front end switches to its main
-// thread and does not block. Nothing is shown without a window
-void front_progress(const char *title, long done, long total);
+// title and done of total shown over the game's view (a dark screen, the title, a bar and a count), updated on each call; title NULL hides it. `ahead` is how many more the bar counts as
+// done than the count says, for a step that only reports when a part of it ends (0 for the others): the bar shows done + ahead of total, the count stays done. Any thread; the front end
+// switches to its main thread and does not block. Nothing is shown without a window
+void front_progress(const char *title, long done, long total, long ahead);
 // An app that hosts the game view and has a look of its own (a launcher holding several games) can draw that progress itself: set before the game starts, with a window the hook gets each
 // front_progress call's values on the front end's main thread (title NULL when the step ends; the title is valid during the call) and the front end shows no screen of its own.
 // NULL (the default): the front end's screen above

@@ -16462,6 +16462,9 @@ static void arch_mark(int on) {
     os_unfair_lock_unlock(&g_mark_lock);
 }
 static dispatch_queue_t g_arch_q; static _Atomic int g_arch_new, g_arch_new_vd, g_arch_sched;   // bases captured and not written yet, those of them with a vertex layout
+static _Atomic int g_arch_wave;   // the pipelines of the periods being written now (one write call of Metal's serializer per period), 0 between writes
+static _Atomic uint64_t g_arch_wave_t0;   // when that write began
+static _Atomic double g_arch_rate;   // pipelines per second the last write took; 0 before the first
 // A flush period: a compiler of its own and the serializer it captures into. A compile the archive captures joins the current period (ep_enter) and leaves it when it returns; a
 // flush (arch_flush) hands the compiles after it to a new period and writes the old period's serializer once every compile in it has returned (arch_write), and that serializer is
 // never used again. In Metal (macOS 27.0) the write (-[_MTLBinaryArchive airntSerializeToURL:options:error:]) runs on the archive's _serializeQueue and then empties it (entries,
@@ -17799,6 +17802,9 @@ static void arch_write_batch(int gate_held) {
         if (ep->compacting) any_compact = 1;
     }
     uint64_t t0 = bp_now();
+    int wave = 0;
+    for (ArchEpoch *ep in work) wave += atomic_load(&ep->n);
+    atomic_store(&g_arch_wave_t0, t0); atomic_store(&g_arch_wave, wave);
     BOOL *oks = calloc(nw, sizeof(BOOL));
     uint64_t *durs = calloc(nw, sizeof(uint64_t));
     NSError *__strong *errs = (NSError *__strong *)calloc(nw, sizeof(NSError *));
@@ -17820,6 +17826,7 @@ static void arch_write_batch(int gate_held) {
     if (any_compact) arch_mark(0);
     ser_end();
     uint64_t ser_ns = bp_now() - t0;
+    if (wave > 0 && ser_ns > 0) atomic_store(&g_arch_rate, wave / (ser_ns / 1e9));
     unsigned long long wave_bytes = 0; int wave_ok = 0, wave_n = 0;
     for (NSUInteger i = 0; i < nw; i++) {
         ArchEpoch *ep = work[i];
@@ -17845,6 +17852,7 @@ static void arch_write_batch(int gate_held) {
                  (unsigned long long)atomic_load(&g_ser_holds), atomic_load(&g_ser_held_ns) / 1e6);
         }
     }
+    atomic_store(&g_arch_wave, 0);
     if (wave_ok) arch_compat_save();
     for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
     free(oks); free(durs); free(errs);
@@ -19604,12 +19612,21 @@ static int g_prepare_shown;
 // A compile-only prepare's pipelines go to the archive before the first frame (arch_flush_wait), and the files are opened from it. On a first start that write is long (Animal
 // Crossing: New Horizons on a Mac, 3,731 pipelines in two files of 368 MB, 24 s), so the prepare step's screen stays up for it as "Saving shaders", counting the pipelines written:
 // taken down when the compiles ended, it left the window black for those seconds. With no screen up yet it shows by the prepare step's own rule, once the write has run 0.5 s
-void front_progress(const char *title, long done, long total);   // the front ends' (front.h); the weak default is below
+void front_progress(const char *title, long done, long total, long ahead);   // the front ends' (front.h); the weak default is below
+// Metal's serializer writes a period in one call that reports nothing from inside it, so the count of pipelines written moves only when a write ends: 0, then 2,009 of 3,550 after 40 s.
+// The bar goes on between those moments (front_progress's `ahead`) at the rate the last write took, until 95% of the write in flight; the count stays the pipelines written
+enum { ARCH_WRITE_PRIOR_PER_S = 150 };   // before any write has ended: Animal Crossing: New Horizons on a Mac wrote 3,731 pipelines in 24 s
+static long arch_write_ahead(long wave, uint64_t ns, double rate) {
+    if (wave <= 0) return 0;
+    double est = (rate > 0 ? rate : ARCH_WRITE_PRIOR_PER_S) * (double)ns / 1e9;
+    return (long)fmin(est, 0.95 * (double)wave);
+}
 static void arch_save_shown(int shown) {
     uint64_t t0 = bp_now();
     __block long total = atomic_load(&g_arch_new);   // captured and not written yet; a capture still being harvested raises it, the timer's queue alone reads and writes it from here on
     __block int up = shown;
-    if (up && total > 0) front_progress("Saving shaders", 0, total);
+    __block long bar = 0;   // what the bar showed last: it only moves forward
+    if (up && total > 0) front_progress("Saving shaders", 0, total, 0);
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-save-progress", DISPATCH_QUEUE_SERIAL);
     dispatch_source_t tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
@@ -19617,7 +19634,13 @@ static void arch_save_shown(int shown) {
         long left = atomic_load(&g_arch_new);
         if (left > total) total = left;
         if (!up && left > 0 && bp_now() - t0 >= 500000000ull) { up = 1; MLOG("pipeline archive: %ld of %ld pipelines still to write after %.1f s, the progress screen shows", left, total, (bp_now() - t0) / 1e9); }
-        if (up && total > 0) front_progress("Saving shaders", total - left, total);
+        if (!up || total <= 0) return;
+        long done = total - left;
+        long ahead = arch_write_ahead(atomic_load(&g_arch_wave), bp_now() - atomic_load(&g_arch_wave_t0), atomic_load(&g_arch_rate));
+        if (done + ahead < bar) ahead = bar - done;
+        if (ahead > left) ahead = left;
+        bar = done + ahead;
+        front_progress("Saving shaders", done, total, ahead);
     });
     dispatch_resume(tick);
     arch_flush_wait();
@@ -19626,7 +19649,7 @@ static void arch_save_shown(int shown) {
     dispatch_sync(q, ^{});   // the last tick has returned: total and up are final
     if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
     if (total > 0) MLOG("pipeline archive: %ld pipelines of the prepare step written and opened in %.2f s before the first frame, progress screen %s", total, (bp_now() - t0) / 1e9, up ? "shown" : "not shown");
-    if (up) front_progress(NULL, total, total);
+    if (up) front_progress(NULL, total, total, 0);
 }
 static void warm_finish(void) {
     int shown = g_prepare_shown; g_prepare_shown = 0;
@@ -19658,7 +19681,7 @@ static void warm_finish(void) {
         // Flush any newly compiled or compacted periods synchronously and adopt the new archive files before frame 1
         // so draws in this same session find them in g_arch_ix without recompiling.
         arch_save_shown(shown);
-    } else { if (shown) front_progress(NULL, 0, 0); arch_flush(); }   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
+    } else { if (shown) front_progress(NULL, 0, 0, 0); arch_flush(); }   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
 }
 // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
@@ -19684,8 +19707,8 @@ int mtl_warm_wait(int timeout_ms) {
 // Each start runs it: when everything is in the Metal shader cache and the pipeline archive it takes well under a second, and only past 0.5 s (with 0.3 s or more still to go) does the front end show its screen
 // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
 // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
-void front_progress(const char *title, long done, long total);
-__attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
+void front_progress(const char *title, long done, long total, long ahead);
+__attribute__((weak)) void front_progress(const char *title, long done, long total, long ahead) { (void)title; (void)done; (void)total; (void)ahead; }   // the front ends' (front.h); none in the unit tests
 static int prepare_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_PSO_PREPARE");
@@ -19722,7 +19745,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
         uint64_t el = bp_now() - t0; long done = g_warm_done; double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
         if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
-        if (shown) front_progress("Preparing shaders", g_warm_done, lines);
+        if (shown) front_progress("Preparing shaders", g_warm_done, lines, 0);
     }
     atomic_store(&g_warm_defer_on, 0);
     warm_later_reset();
@@ -19849,7 +19872,7 @@ static void prepare_prebuild(void) {
         if (!atomic_load(&g_pre_running) || atomic_load(&g_warm_stop) || (atomic_load(&g_pre_next) >= n && !later)) break;
         usleep(50000);
         if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
-        if (shown) front_progress("Preparing pipelines", g_pre_done, n);
+        if (shown) front_progress("Preparing pipelines", g_pre_done, n, 0);
     }
     // Wait briefly for the last in-flight compiles so the final flush period can be opened before frame 0; once every worker has returned (g_pre_flushing), wait for the flush
     uint64_t tail0 = bp_now();
@@ -19857,13 +19880,13 @@ static void prepare_prebuild(void) {
         if (!atomic_load(&g_pre_flushing) && bp_now() - tail0 >= (uint64_t)g_pre_tail_ms * NSEC_PER_MSEC) break;
         usleep(50000);
         if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
-        if (shown) front_progress("Preparing pipelines", g_pre_done, n);
+        if (shown) front_progress("Preparing pipelines", g_pre_done, n, 0);
     }
     arch_batch_end();
     int left = atomic_load(&g_pre_running) ? n - (int)g_pre_done : 0;   // a worker's last compile can still be under way
     if (left > 0) MLOG("pipeline prepare: every shader pair handed out after %.1f s; %d compiles still under way finish in the background", (bp_now() - t0) / 1e9, left);
     if (!atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop)) arch_adopt_prebuilt();
-    if (shown) front_progress(NULL, n, n);
+    if (shown) front_progress(NULL, n, n, 0);
 }
 // ---- The prebuild tool: what a first start would build, made with no game ----
 // The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv.gz / pso_manifest.tsv (beside the shader map), any downloaded pso_manifest.tsv.gz
@@ -20465,7 +20488,7 @@ static void warm_start(void) {
             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         if (lines) warm_prepare(tasks, lines);
         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
-        if (atomic_load(&g_warm_stop)) { if (g_prepare_shown) front_progress(NULL, 0, 0); g_prepare_shown = 0; return; }   // the process is ending: what is left is built at the next start
+        if (atomic_load(&g_warm_stop)) { if (g_prepare_shown) front_progress(NULL, 0, 0, 0); g_prepare_shown = 0; return; }   // the process is ending: what is left is built at the next start
         warm_finish();
         @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
         return;

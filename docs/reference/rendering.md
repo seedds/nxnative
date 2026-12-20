@@ -2107,6 +2107,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `pipeline archive: N pipelines of the prepare step written and opened in … s before the first frame, progress screen shown` in the log of a first start; `t_pso_warm` runs the compile-only prepare through the same path.
 - **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md).
 
+### The "Saving shaders" bar stays at 0 and then jumps
+
+- **Symptom:** on a first start the "Saving shaders" screen shows `0 of 3,550` for tens of seconds and then `2,009 of 3,550`: the bar and the count move only when a write ends. The log has the `pipeline archive: N new pipeline bases … written to <file>.mtl4a` lines at those moments.
+- **Cause:** the count is the captured pipelines not yet written (`g_arch_new`), and it drops when `arch_write_batch` has written a wave of periods. A period is one call of Metal's `serializeAsArchiveAndFlushToURL`, which reports nothing from inside it, and a period is at most `ARCH_PERIOD_MAX` (2,000) pipelines because Metal's serializer state is a fixed 10 MB, so the steps cannot be made smaller.
+- **Fix:** the write in flight is published (`g_arch_wave`, `g_arch_wave_t0`) and the rate of the last write (`g_arch_rate`; 150 pipelines a second before the first write ended, from Animal Crossing: New Horizons on a Mac). The tick of `arch_save_shown` passes `front_progress` an `ahead`: the pipelines the write would have done by now at that rate, at most 95% of it, never taking the bar back. The bar shows `done + ahead`, the count only `done`, so the words never claim a pipeline that is not written. The write is as long as before.
+- **Check:** the log's `pipeline archive: … written and opened in … s` line against the bar on a first start of a game with more than 2,000 pipelines (it reaches 95% of a write and waits there when the write runs longer than the rate says, and moves on when it ends).
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md).
+
 ### An iPhone builds its prewarm lists' pipelines again after an iOS update
 
 - **Symptom:** after an iOS update, every start of the app logs one `[RED] pipeline archive file …/pso_archive/<file>.mtl4a not usable (deployment target for architecture applegpu_g18p found in archive … is not compatible with current OS)` per file of the device's archive (Ocarina of Time on an iPhone 17 after iOS 27.2.1: 121 files, at every start until [PR #2539](https://github.com/seedds/nxnative/pull/2539) removed them), and the device builds the prewarm lists' bases and mesh pipelines again: at the prepare step for the listed ones, at their first draw in play for the others (`pipelines up to frame N: … bases compiled 17 / 12872 ms`, and `4 / 45122 ms` in Castle Town, in windows that ran at 12-22 fps). The archive bundled with the app still opens.

@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <strings.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <math.h>
@@ -1591,41 +1592,41 @@ HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-ax
 // reports here: GetNmouseHandles finds none and the merged handle, which exists without a device on the console, has no states. The game skips its mouse code on those answers (main+0x112638c, +0x11262b4)
 static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm_joy_mouse_wanted, with InitializeJcms below)
 
-// Darksiders II camera drags are consumed on the guest camera-update thread through an Observation Gate.
-static pthread_mutex_t g_ds2_camera_touch_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic bool g_ds2_camera_touch_pending;
-static float g_ds2_camera_touch_dx, g_ds2_camera_touch_dy;
+// Darksiders II camera deltas are consumed by its native camera update observation gate.
+// This accumulator is independent of controller axes, so a physical pad remains unaffected.
+static pthread_mutex_t g_ds2_camera_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool g_ds2_camera_pending;
+static float g_ds2_camera_dx, g_ds2_camera_dy;
 
 void dm_camera_touch_push(float dx, float dy) {
-    pthread_mutex_lock(&g_ds2_camera_touch_mu);
-    g_ds2_camera_touch_dx += dx;
-    g_ds2_camera_touch_dy += dy;
-    atomic_store_explicit(&g_ds2_camera_touch_pending, true, memory_order_release);
-    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
+    if (!isfinite(dx) || !isfinite(dy)) return;
+    pthread_mutex_lock(&g_ds2_camera_mu);
+    g_ds2_camera_dx = fminf(fmaxf(g_ds2_camera_dx + dx, -2.0f), 2.0f);
+    g_ds2_camera_dy = fminf(fmaxf(g_ds2_camera_dy + dy, -2.0f), 2.0f);
+    atomic_store_explicit(&g_ds2_camera_pending, true, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_mu);
 }
 void dm_camera_touch_clear(void) {
-    pthread_mutex_lock(&g_ds2_camera_touch_mu);
-    g_ds2_camera_touch_dx = g_ds2_camera_touch_dy = 0.f;
-    atomic_store_explicit(&g_ds2_camera_touch_pending, false, memory_order_release);
-    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
-}
-static void dm_camera_touch_apply(void *state) {
-    if (!state || !atomic_load_explicit(&g_ds2_camera_touch_pending, memory_order_acquire)) return;
-    float dx, dy;
-    pthread_mutex_lock(&g_ds2_camera_touch_mu);
-    dx = g_ds2_camera_touch_dx;
-    dy = g_ds2_camera_touch_dy;
-    g_ds2_camera_touch_dx = g_ds2_camera_touch_dy = 0.f;
-    atomic_store_explicit(&g_ds2_camera_touch_pending, false, memory_order_release);
-    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
-    if (dx == 0.f && dy == 0.f) return;
-    float *angles = (float *)((char *)state + 0xA0);
-    angles[0] += dx * 2.6f;
-    angles[1] -= dy * 2.6f;
+    pthread_mutex_lock(&g_ds2_camera_mu);
+    g_ds2_camera_dx = g_ds2_camera_dy = 0.0f;
+    atomic_store_explicit(&g_ds2_camera_pending, false, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_mu);
 }
 static void ds2_camera_touch_observe(uint64_t *regs, int param) {
     (void)param;
-    dm_camera_touch_apply((void *)(uintptr_t)regs[20]);
+    void *state = (void *)(uintptr_t)regs[20];
+    if (!state || !atomic_load_explicit(&g_ds2_camera_pending, memory_order_acquire)) return;
+    float dx, dy;
+    pthread_mutex_lock(&g_ds2_camera_mu);
+    dx = g_ds2_camera_dx; dy = g_ds2_camera_dy;
+    g_ds2_camera_dx = g_ds2_camera_dy = 0.0f;
+    atomic_store_explicit(&g_ds2_camera_pending, false, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_mu);
+    if (dx == 0.0f && dy == 0.0f) return;
+    float *angles = (float *)((char *)state + 0xA0);
+    if (!isfinite(angles[0]) || !isfinite(angles[1])) return;
+    angles[0] += dx * 2.6f;
+    angles[1] -= dy * 2.6f;
 }
 __attribute__((constructor)) static void ds2_camera_touch_attach(void) {
     gate_obs_set(OBS_DS2_CAMERA_TOUCH, ds2_camera_touch_observe);

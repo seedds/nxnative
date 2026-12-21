@@ -220,19 +220,158 @@ LD=$("${DM_PYTHON:-python3}" -c 'import json, sys; print(next((s["default"] for 
 if [ -n "$LD" ] && [ "$LD" != "$DM_LANG" ]; then t "game language: the game has no $DM_LANG; packing $LD, its first"; export DM_LANG=$LD; fi
 # Diagnostic build: DM_ENV_FILE=file → dm/env.txt in the bundle (main.m sets one environment variable per line at boot)
 if [ -n "${DM_ENV_FILE:-}" ]; then cp "$DM_ENV_FILE" Gen/dm/env.txt || die "copy DM_ENV_FILE"; t "env: $(grep -v '^#' "$DM_ENV_FILE" | tr '\n' ' ')"; fi
-# Darksiders II native camera touch is enabled only for the exact main build whose camera state was reverse-engineered.
+# Enable the native Darksiders II camera path only for the exact main NSO build verified from the supplied IPA.
 mkdir -p Gen/dm || die "mkdir Gen/dm for Darksiders II camera flag"
 if [ -f Gen/dm/env.txt ]; then
   sed '/^DM_DS2_CAMERA_TOUCH=/d' Gen/dm/env.txt > Gen/dm/env.txt.tmp || die "filter Darksiders II camera flag"
   mv Gen/dm/env.txt.tmp Gen/dm/env.txt || die "install filtered environment"
 fi
-if [ "$GAME" = "010071800BA98000" ]; then
-  [ -f Gen/dm/env.txt ] || : > Gen/dm/env.txt
-  if grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422$' "$PATCHED/main.fixups.tsv"; then
-    printf '%s\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
+if [ "$GAME" = "010071800BA98000" ] && grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422
+if [ -n "${DM_IOS_VARIANT:-}" ]; then
+  mkdir Gen/dm/variant && cp "$DM_IOS_VARIANT/env.txt" Gen/dm/variant/ && cp -R "$DM_IOS_VARIANT/romfs" Gen/dm/variant/ \
+    || die "copy the embedded code variant's companion resources"
+fi
+# The shader libraries go into the archive as DmIOS.app/msl/<folder>, or an NVN game's as the file DmIOS.app/msl/<folder>.img (main.m sets DM_MSL_DIR to msl)
+MSLDIR=$(msl_dir)
+# Shared-font stand-ins, one per type (make_shared_fonts.py, about 7 s: unhinted cuts of STD_FONT, by default macOS's Arial Unicode, which iOS lacks, and the button icons; needs fontTools,
+# FONT_PY names a python that has it)
+mkdir -p Gen/dm/font && "${FONT_PY:-${DM_PYTHON:-python3}}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
+  || die "make_shared_fonts.py (pip install fonttools, or FONT_PY=python with fontTools; STD_FONT=a TTF)"
+# App icon: the game's own icon (icon.jpg saved from the control data by nx_extract, the English 256x256 one). DM_ICON can point at another image; by default the icon.jpg next to the RomFS is used.
+# It is scaled to a 1024x1024 PNG in the asset catalog Gen/Assets.xcassets (a single-size app icon; actool generates the other sizes); with neither, no icon is set and the home-screen icon is blank.
+# The catalog is always created (the project always lists it, see project.yml); without an icon it stays empty and DM_APPICON is not set
+ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
+mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
+if [ -f "$ICON" ]; then
+  AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
+  # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked.
+  # Cut a non-square image (such as box art passed as a fallback icon for a dump) to its centre square before scaling: sips -z alone stretches it, and sips applies -z before -c in one call.
+  SIDE=$(sips -g pixelWidth -g pixelHeight "$ICON" 2> /dev/null | awk '/pixelWidth:/ && $2 ~ /^[0-9]+$/ {w=$2+0} /pixelHeight:/ && $2 ~ /^[0-9]+$/ {h=$2+0} END {if (w>0 && h>0 && w!=h) print (w<h ? w : h)}')
+  if [ -n "$SIDE" ]; then
+    sips -s format png -c "$SIDE" "$SIDE" "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] && sips -z 1024 1024 "$AI/icon.png" > /dev/null
   else
-    t "Darksiders II native camera touch disabled: unsupported main build ID"
+    sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ]
+  fi || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
+  printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
+  echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
+  t "app icon: $ICON"
+else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
+# A prepared Xcode project is signed in Xcode, so it asks for the Increased Memory Limit capability the bigger games need (see the README); DM_ENTITLEMENTS=another plist, or empty for none.
+# The unsigned IPA carries the same request in its executable's ad-hoc signature below; the install tool replaces that signature.
+if [ "$PREPARE_XCODE" = YES ] && [ -n "${DM_ENTITLEMENTS-default}" ]; then
+  if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" Gen/DmIOS.entitlements || die "copy DM_ENTITLEMENTS"
+  else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > Gen/DmIOS.entitlements || die "entitlements"; fi
+  echo "CODE_SIGN_ENTITLEMENTS = Gen/DmIOS.entitlements" >> Gen/dm.xcconfig
+  t "entitlements: $(plutil -convert json -o - Gen/DmIOS.entitlements)"
+fi
+# DM_COPY_ROMFS=NO also for the prepared project: its Copy game resources phase (stage_resources.sh) then leaves the game files out and writes the image's identity; Gen/dm.xcconfig is made again by every run
+[ "${DM_COPY_ROMFS:-YES}" != NO ] || [ "$PREPARE_XCODE" != YES ] || echo "DM_COPY_ROMFS = NO" >> Gen/dm.xcconfig
+xcodegen generate -q > /dev/null || die "xcodegen"
+plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
+PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
+if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
+  PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")
+fi
+if [ "$GFXAPI" = nvn ] && [ -n "$PREWARM_URL" ]; then
+  plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info.plist || die "DMPrewarmUploadURL"
+fi
+# DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c).
+# plutil -replace inserts or overwrites (and sets the type), so a project.yml that already defines these keys does not abort the prepare.
+COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty; } || { [ -f "$DM/../.nxnative-commit" ] && COMMIT=$(tr -d ' \t\r\n' < "$DM/../.nxnative-commit"); }
+[ -z "${COMMIT:-}" ] || { plutil -replace DMCommit -string "$COMMIT" -- Gen/Info.plist || die "DMCommit"; t "source: $COMMIT"; }
+case "$MSLDIR" in b-*) plutil -replace DMChain -string "${MSLDIR#b-}" -- Gen/Info.plist || die "DMChain";; esac
+# DM_METAL_CAPTURE=1: a development build that may write GPU frame captures (MetalCaptureEnabled; the host's DM_GPU_CAPTURE switch writes them to Documents/gpu_captures)
+if [ "${DM_METAL_CAPTURE:-0}" = 1 ]; then plutil -replace MetalCaptureEnabled -bool true -- Gen/Info.plist || die "MetalCaptureEnabled"; t "Metal frame capture: enabled (DM_METAL_CAPTURE=1)"; fi
+RP=; if [ -n "${PROGRAMS_TSV:-}" ]; then   # a game of several programs: each program's files, which the Xcode build phase copies under p<index> as the IPA has them (stage_resources.sh)
+  RP=Gen/resources_programs.tsv; printf '# program\tRomFS\tmarker\tiOS shaders\tshader folder (build_ipa.sh)\n' > "$RP"
+  M0=$MSLDIR; while IFS= read -r row; do prog_set "$row"; printf '%s\t%s\t%s\t%s\t%s\n' "$PN" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" >> "$RP"; done < <(prog_rows); prog_back; MSLDIR=$M0; fi
+DM_RESOURCE_MODS=$(mod_maps | cut -d= -f2- | paste -sd: -) DM_RESOURCE_BUILD=${PKG:-} GAME=$GAME "${DM_PYTHON:-python3}" tools/gen_resources.py "$IOS" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" "$AOC" "$XCODE_DD" "$DM/gfx/nvn/dmsh_chain.h" "$PSO" $RP || die "generate Xcode resource paths"
+if [ "$PREPARE_XCODE" = YES ]; then
+  t "Xcode project: $IOS/DmIOS.xcodeproj"
+  t "Xcode derived data: $XCODE_DD"
+  t "scheme: $DM_SCHEME_NAME"
+  t "ready: select your Team in Signing & Capabilities, select a physical device, and Run (Release)"
+  exit 0
+fi
+
+t "xcodebuild (Release, unsigned, iPhone + iPad)"
+mkdir -p "$O"
+xcodebuild -project DmIOS.xcodeproj -scheme DmIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DM_COPY_GAME_RESOURCES=NO \
+  DM_XCODE_OUTPUT_ROOT="$DD" SYMROOT="$DD/Build/Products" OBJROOT="$DD/Build/Intermediates.noindex" build > "$O/build.log" 2>&1 \
+  || { grep -E 'error:' "$O/build.log" | head -20; die "xcodebuild, log $O/build.log"; }
+# SYMROOT and OBJROOT above keep the unsigned build separate from the interactive Xcode app.
+APP=$DD/Build/Products/Release-iphoneos/DmIOS.app
+[ -n "$APP" ] && [ -d "$APP" ] || die "no built app"; t "app: $APP"
+
+# Straight from the sources: the app without its signature, and without the folders an app built before pack_ipa.py still has (DerivedData keeps resources that left the project;
+# msl/ is also deleted there, it took 1.5 GB of the home disk), then the shader libraries, the add-on content (the RomFS extracted from the player's DLC NSPs, one folder per index:
+# the app sets DM_AOC_DIR at launch, the host reports them as owned and mounts them from it) and the RomFS
+rm -rf "$APP/msl" "$O/Payload"   # Payload/: what the copy-and-zip packing left behind, as was out.ipa (and its index) unless it is the IPA packed here, which a repeat pack reuses
+[ "$O/out.ipa" -ef "$OUT_IPA" ] || rm -f "$O/out.ipa"; [ "$O/out.ipa.idx" -ef "$OUT_IPA.idx" ] || rm -f "$O/out.ipa.idx"
+# The entitlements of an unsigned IPA: an unsigned build has no signature for a sideloader to read them from, so the Increased Memory Limit request would be lost (AltStore and others carry over
+# the entitlements of the signature they replace; the Xcode project gets them through CODE_SIGN_ENTITLEMENTS, above). The executable gets an ad-hoc signature that carries them: the sideloader
+# replaces the signature and keeps the entitlements. Only the executable is signed: the bundle's resources are packed from elsewhere and the signature is replaced anyway
+if [ -n "${DM_ENTITLEMENTS-default}" ]; then
+  ENT=$O/DmIOS.entitlements
+  if [ -n "${DM_ENTITLEMENTS:-}" ]; then cp "$DM_ENTITLEMENTS" "$ENT" || die "copy DM_ENTITLEMENTS"
+  else printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></plist>' > "$ENT" || die "entitlements"; fi
+  EXE=$APP/DmIOS; [ ! -f "$APP/Info.plist" ] || EXE=$APP/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist") || die "CFBundleExecutable of $APP"
+  xattr -cr "$EXE" 2> /dev/null   # codesign refuses a file with a resource fork, Finder information or quarantine attributes
+  codesign --force --sign - --entitlements "$ENT" "$EXE" || die "ad-hoc signature with the entitlements"
+  codesign -d --entitlements - "$EXE" > /dev/null 2>&1 || die "the executable's signature has no entitlements"
+  t "entitlements in the executable's ad-hoc signature (the install tool re-signs and keeps them)"
+fi
+P=Payload/DmIOS.app
+SKIP=(--skip $P/_CodeSignature --skip $P/embedded.mobileprovision --skip $P/msl --skip $P/aoc --skip $P/romfs --skip $P/romfs.img --skip $P/romfs.id --skip $P/html --skip $P/jit --skip $P/romfs_programs --skip $P/mods)
+if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's shader libraries, RomFS, offline HTML pages and nn::jit image under its own folder
+  [ "${DM_COPY_ROMFS:-YES}" != NO ] || die "DM_COPY_ROMFS=NO: a game of several programs keeps its programs' files in the app"
+  MAPS=("$P=$APP")
+  if [ -n "$AOC" ] && [ -d "$AOC" ]; then MAPS+=("$P/aoc=$AOC"); fi
+  while IFS= read -r row; do prog_set "$row"; SKIP+=(--skip "$P/p$PN")
+    if [ -f "$ROMFS" ]; then MAPS+=("$P/p$PN/romfs.img=$ROMFS"); else MAPS+=("$P/p$PN/romfs=$ROMFS"); fi
+    if [ "$MSLDIR" != none ]; then MAPS+=("$P/msl/p$PN/$MSLDIR=$MSL_IOS/$MSLDIR"); fi
+    if [ "$GFXAPI" = nvn ] && [ -s "$GD/gl_capture.tsv" ]; then MAPS+=("$P/msl/p$PN/gl=$MSL_IOS/gl"); fi
+    if [ -d "$(dirname "$ROMFS")/html" ]; then MAPS+=("$P/p$PN/html=$(dirname "$ROMFS")/html"); fi
+    if [ -d "$(dirname "$ROMFS")/jit" ]; then MAPS+=("$P/p$PN/jit=$(dirname "$ROMFS")/jit"); t "program $PN: nn::jit image $(dirname "$ROMFS")/jit"; fi   # beside its RomFS (loader.c dm_jit_serve_dir)
+    if [ -d "$(dirname "$ROMFS")/romfs_programs" ]; then MAPS+=("$P/p$PN/romfs_programs=$(dirname "$ROMFS")/romfs_programs"); fi   # the other programs' RomFS (hle_fs.c MountRom by program index)
+  done < <(prog_rows); prog_back
+else
+MAPS=()
+if [ "${DM_COPY_ROMFS:-YES}" = NO ]; then
+  t "no game files in the IPA (DM_COPY_ROMFS=NO): the app takes Documents/romfs.img (scripts/push_romfs.sh)"
+  # The image's identity (dm/host/romfs_identity.h) goes into the app as romfs.id: main.m then uses only a Documents/romfs.img with the same size and index hash, and says so when it is another version or missing.
+  # A RomFS folder has no image to name yet (push_romfs.sh packs it on the Mac), so such a build carries no identity and accepts any complete image
+  if [ -f "$ROMFS" ]; then
+    mkdir -p "$O" && "${DM_PYTHON:-python3}" -I "$DM/tools/romfs_image.py" --identity "$ROMFS" "$GAME" "$DM_APP_VERSION" "${PKG:-}" > "$O/romfs.id" || die "identity of $ROMFS"
+    MAPS=("$P/romfs.id=$O/romfs.id"); t "game files identity: $(cat "$O/romfs.id")"
   fi
+elif [ -f "$ROMFS" ]; then MAPS=("$P/romfs.img=$ROMFS"); else MAPS=("$P/romfs=$ROMFS"); fi
+if [ -n "$AOC" ] && [ -d "$AOC" ]; then MAPS+=("$P/aoc=$AOC"); t "add-on content: $(ls "$AOC" | tr '\n' ' ')"; fi
+if [ -n "${PSO:-}" ]; then MAPS+=("$P/pso=$PSO"); fi
+if [ "$MSLDIR" != none ]; then MAPS+=("$P/msl/$MSLDIR=$MSL_IOS/$MSLDIR"); fi
+MAPS+=("$P=$APP")
+if [ "$GFXAPI" = nvn ] && [ -s "$GD/gl_capture.tsv" ]; then MAPS+=("$P/msl/gl=$MSL_IOS/gl"); fi
+  if [ -d "$(dirname "$ROMFS")/html" ]; then MAPS+=("$P/html=$(dirname "$ROMFS")/html"); t "offline HTML pages: $(dirname "$ROMFS")/html"; fi   # beside its RomFS, where the host finds them (hle_web.c)
+  if [ -d "$(dirname "$ROMFS")/jit" ]; then MAPS+=("$P/jit=$(dirname "$ROMFS")/jit"); t "nn::jit image: $(dirname "$ROMFS")/jit"; fi
+  # the RomFS of the application's other programs (scripts/pack_nup.py: a Switch 2 Edition's Switch 1 program), which the game mounts by program index; in the app also with DM_COPY_ROMFS=NO (main.m)
+  if [ -d "$(dirname "$ROMFS")/romfs_programs" ]; then MAPS+=("$P/romfs_programs=$(dirname "$ROMFS")/romfs_programs"); t "other programs' RomFS: $(ls "$(dirname "$ROMFS")/romfs_programs" | grep '\.img$' | tr '\n' ' ')"; fi
+fi
+MOD_LINES=$(mod_maps) || exit 1
+while IFS= read -r m; do [ -n "$m" ] || continue; MAPS+=("$P/mods/$m"); t "mod folder: mods/$m"; done <<< "$MOD_LINES"
+t "pack IPA (already-compressed game files stored, everything else deflated)"
+# The device can enable Metal 4/prebuild at run time even when the profile defaults it off. Without an offline archive, its prebuild needs these pulling vertex libraries just as the hybrid pipelines do.
+# IOS_PULL=0 explicitly omits them; an IPA with an offline archive (pso/) always carries them, whatever IOS_PULL says (an Xcode build copies them always).
+# Keep this array nonempty: macOS Bash 3.2 treats an empty array as unset under set -u.
+ZS=$(gp zip_store); [ -z "${PROGRAMS_TSV:-}" ] || ZS=$(for g in $(prog_rows | cut -f2); do "${DM_PYTHON:-python3}" "$DM/games/game.py" "$g" zip_store; done | tr ':' '\n' | sort -u | paste -sd: -)   # every program's
+PACK_OPTS=(--store "$ZS"); [ -n "${PSO:-}" ] || [ "${IOS_PULL:-1}" = 1 ] || PACK_OPTS+=(--skip-suffix _bp.metallib)
+[ "${DM_SHADER_FILES:-0}" != 1 ] || PACK_OPTS+=(--shader-files)
+"${DM_PYTHON:-python3}" tools/pack_ipa.py "$OUT_IPA" "${PACK_OPTS[@]}" "${SKIP[@]}" "${MAPS[@]}" || die "pack_ipa"
+t "done: $OUT_IPA ($(du -h "$OUT_IPA" | cut -f1))"
+ "$PATCHED/main.fixups.tsv"; then
+  printf '%s\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
 fi
 if [ -n "${DM_IOS_VARIANT:-}" ]; then
   mkdir Gen/dm/variant && cp "$DM_IOS_VARIANT/env.txt" Gen/dm/variant/ && cp -R "$DM_IOS_VARIANT/romfs" Gen/dm/variant/ \

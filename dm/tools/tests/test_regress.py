@@ -1411,11 +1411,36 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             self.assertNotEqual(key2, key1)
 
             tree = NS(path=root)
-            syms = root / 'dm/tools/nso_syms.py'; syms.parent.mkdir(parents=True)
-            syms.write_text('v1\n')
+            for rel in (str(p.relative_to(REPO)) for p in regress.tool_inputs.rewriter_tool_files(REPO)):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((REPO / rel).read_bytes())
             rev1 = regress.rewriter_key(tree)
-            syms.write_text('v2\n')
-            self.assertNotEqual(regress.rewriter_key(tree), rev1)
+            for rel in ('dm/tools/nso_syms.py', 'dm/tools/exefs_patch.py', 'dm/tools/decomp.py', 'dm/tools/native_c.py'):
+                p = root / rel; old = p.read_bytes()
+                p.write_bytes(old + b'\n')
+                self.assertNotEqual(regress.rewriter_key(tree), rev1, rel)
+                p.write_bytes(old)
+                self.assertEqual(regress.rewriter_key(tree), rev1, rel)
+
+    def test_modules_for_strips_ambient_exefs_patches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); exefs = root / 'extract/v0/ExeFS'; exefs.mkdir(parents=True)
+            (exefs / 'main').write_bytes(b'main-nso')
+            (root / 'dm/games/0100000000000000').mkdir(parents=True)
+            (root / 'dm/games/0100000000000000/game.tsv').write_text('build\tmain\tdeadbeef\n')
+            g = NS(id='0100000000000000', folder=root, build=root, ver='v0', patched=root / 'patched_v0', derived=False,
+                   env=lambda t: {'DM_GAME': '0100000000000000', 'DM_EXEFS_PATCHES': str(root / 'ambient-mods')})
+            tree = NS(id='rev', path=root, py=lambda *a: 'main\n')
+            seen_env = {}
+            def fake_run(items, jobs, cmd_fn, log_fn, env, tool):
+                seen_env.update(env)
+                dst = Path(cmd_fn('main')[3])
+                for ext in ('patched.bin', 'fixups.tsv', 'gates.tsv'): (dst / f'main.{ext}').write_bytes(b'ok')
+            with patch.object(regress, 'rewriter_key', return_value='rev1'), patch.object(regress, 'say'), \
+                 patch.object(regress.proc_group, 'run_parallel', side_effect=fake_run):
+                regress.modules_for(tree, g, True, 1)
+            self.assertNotIn('DM_EXEFS_PATCHES', seen_env)
 
     def test_vk_build_records_failure_even_without_generated_shaders(self):
         with tempfile.TemporaryDirectory() as td:

@@ -21,8 +21,10 @@ class NroPack(unittest.TestCase):
         self.repo = self.tmp / 'repo'; self.exe = self.tmp / 'game/ExeFS'; self.rom = self.exe.parent / 'RomFS'
         self.exe.mkdir(parents=True); self.rom.mkdir(); (self.exe / 'main').write_bytes(b'NSO0' + bytes(0x50))
         (self.rom / 'game.nrr').write_bytes(b'registered')
-        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
-            p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
+        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
+            p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1\n')
+        (self.repo / 'dm/tools/patch_nso.py').write_text('import nso, nso_syms, nso_match\n')
+        (self.repo / 'dm/tools/nso.py').write_text('import decomp\n')
         self.out = self.tmp / 'patched_test'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.g = types.SimpleNamespace(words=lambda k: ['main'], modules_in=lambda folder: ['main'])
         self.row = 'refused\t' + 'ab' * 32 + '\t128\tgame.nrr\tloose sdk.nro\n'
@@ -59,10 +61,10 @@ class NroPack(unittest.TestCase):
         self.build()
         (self.repo / 'dm/gfx/tools/smash_arc.py').write_text('v2'); self.build()
         self.assertEqual((self.collections, self.rewrites), (2, 1))   # identical collected bytes can reuse the rewrite
-        (self.repo / 'dm/tools/decomp.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (3, 1))
-        (self.repo / 'dm/tools/nso_syms.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (4, 2))   # the rewriter also reads symbols directly
+        (self.repo / 'dm/tools/decomp.py').write_text('v2\n'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (3, 2))   # nso.py imports decomp.py for LZ4 NSO segments
+        (self.repo / 'dm/tools/nso_syms.py').write_text('v2\n'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (4, 3))   # the rewriter also reads symbols directly
 
     def test_removed_registration_drops_stale_manifest(self):
         self.build(); (self.rom / 'game.nrr').unlink(); self.build()
@@ -101,7 +103,7 @@ class NroPack(unittest.TestCase):
         build(); self.assertEqual(self.rewrites, 1)
         selected.write_text('MATCH_CUTS = {} # selected change')
         build(); self.assertEqual(self.rewrites, 2)
-        (self.repo / 'dm/tools/nso_match.py').write_text('matcher changed')
+        (self.repo / 'dm/tools/nso_match.py').write_text('# matcher changed\n')
         build(); self.assertEqual(self.rewrites, 3)
         env['DM_GAME'] = foreign.parent.name
         build(); self.assertEqual(self.rewrites, 4)

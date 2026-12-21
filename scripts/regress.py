@@ -99,7 +99,6 @@ rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/re_engine_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
 PY_EXE = r'(?:python|pypy)(?:\d+(?:\.\d+)*t?)?'
 HEAVY_PY = r'(?<![\w.-])(?:dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py(?![\w.-])'   # (the shared measuring rule)
@@ -1006,7 +1005,8 @@ def host_for(tree, g, jobs):
 
 
 def rewriter_key(tree):
-    return digest([tree.path / f for f in REWRITER] + sorted((tree.path / 'dm/games').glob('*/patches.py')))[:16]
+    patches = sorted((tree.path / 'dm/games').glob('*/patches.py'))
+    return digest(tool_inputs.rewriter_tool_files(tree.path, patches), root=tree.path)[:16]
 
 
 def build_modules_key(patched):
@@ -1023,6 +1023,7 @@ def modules_for(tree, g, rewrite, jobs):
     """The rewritten modules a run takes: the build's (rewrite False), or the tree's patch_nso.py on the build's extracted modules, cached by the rewriter and actual inputs"""
     if not rewrite: return g.patched, build_modules_key(g.patched)
     mods = g.env(tree)
+    mods.pop('DM_EXEFS_PATCHES', None)   # regression comparisons run stock modules; never bake ambient user ExeFS mod patches into cached outputs
     if not g.derived:
         # Registered builds rewrite with this revision's original profile. The
         # shader-table copy also contains patches.py; exposing both registers

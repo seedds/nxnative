@@ -166,6 +166,19 @@ static id<MTL4CommandQueue> g_q4;
 // On g_q4 that wait holds back every game command buffer committed after it (issue #2362, @gpu_q_ms). Snapshot presents read g_snap directly (g_snap_ev / g_pres_ev);
 // non-snapshot presents read a copy made on g_q4 into g_pring (g_pring_ev).
 static id<MTL4CommandQueue> g_pq4;
+// DM_NVN_MTLQ2 (Phase 1 async-compute second Metal 4 queue + T-211 sync fixes)
+static id<MTL4CommandQueue> g_q4b;
+static id<MTLSharedEvent> g_evq[2];
+static int g_q2_mode, g_q2_wa_m, g_q2_wa_v[2] = {5, 5};
+static int q2_wa_val(const char *s) { return !s || !*s || !strcmp(s, "q0all") ? 5 : !strcmp(s, "q0") ? 1 : !strcmp(s, "q1") ? 2 : atoi(s) == 1 ? 3 : 0; }
+static const char *q2_wa_str(int v) { return v == 5 ? "q0all" : v == 1 ? "q0" : v == 2 ? "q1" : v == 3 ? "1" : "0"; }
+static uint32_t g_sub_segs;
+static void q2_exit_log(void);
+static void q2_frame_log(uint64_t f);
+static void q2_gpu_lost_release(void);
+int mtl_fence_done(uint64_t fence);
+int mtl_fence_mq(uint64_t fence);
+uint64_t mtl_q2_last(int k);
 static _Atomic int g_classic_ok;   // mtl_device_classic permits fallback while initialization is in progress
 static int g_classic;   // the device has no Metal 4 and only the classic part started
 static dispatch_queue_t g_feedback_q;
@@ -378,6 +391,7 @@ static int gpu_err_only_victim(NSError *e, int include_ignored, int depth) {
 }
 static void gpu_lost_check(NSError *e, const char *where) {
     if (!e || atomic_load(&g_gpu_lost) || !gpu_err_has(e, MTL4CommandQueueErrorAccessRevoked, 0) || atomic_exchange(&g_gpu_lost, 1)) return;
+    q2_gpu_lost_release();
     gpu_keep_wake();
     MLOG("[RED] GPU access revoked: the %s command buffer was ignored (fences back %llu of %llu); macOS runs none of this process's GPU work any more, so the game stops", where,
          (unsigned long long)atomic_load(&g_done), (unsigned long long)atomic_load(&g_fence));
@@ -1487,6 +1501,29 @@ static void mtl_init_once(void) {
     // BC textures are created and uploaded as BC, with no decompression path (dm/gfx/tex/README.md); without BC the first one aborts in Metal's descriptor validation mid-game
     // (GitHub issue #704: an iPhone 15, A16). The iOS front end refuses such a device before the launcher (main.m); this stops every other route at the device, with the reason
     if (!g_dev.supportsBCTextureCompression) { dm_session_events_end_boot_failed(); MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String); }
+    g_q2_mode = sw_mode("DM_NVN_MTLQ2", 0);
+    if (g_q2_mode) {
+        static dispatch_queue_t g_feedback_qb;
+        g_feedback_qb = dispatch_queue_create_with_target("dm.nvn.mtl4-feedback-b", DISPATCH_QUEUE_SERIAL, g_feedback_q);
+        MTL4CommandQueueDescriptor *q4bd = [MTL4CommandQueueDescriptor new]; q4bd.feedbackQueue = g_feedback_qb; q4bd.label = @"nvn-mtl async compute";
+        g_q4b = [g_dev newMTL4CommandQueueWithDescriptor:q4bd error:&re];
+        if (!g_q4b) { MLOG("[RED] DM_NVN_MTLQ2: no second MTL4CommandQueue (%s): off", re ? re.localizedDescription.UTF8String : ""); g_q2_mode = 0; }
+        else {
+            g_evq[0] = [g_dev newSharedEvent]; g_evq[1] = [g_dev newSharedEvent];
+            atexit(q2_exit_log);
+            const char *wae = getenv("DM_NVN_MTLQ2_WAITALL");
+            if (wae && !strncmp(wae, "ab", 2)) {
+                g_q2_wa_m = sw_mode("DM_NVN_MTLQ2_WAITALL", 0);
+                g_q2_wa_v[0] = 5;
+                g_q2_wa_v[1] = (wae[2] == ':' && !strchr(wae, '/')) ? q2_wa_val(wae + 3) : 0;
+            } else {
+                g_q2_wa_m = 0;
+                g_q2_wa_v[0] = q2_wa_val(wae);
+            }
+            MLOG("DM_NVN_MTLQ2: async-compute NVN queues run on a second Metal 4 queue (%s; ENC_THREAD=%d; WAITALL=%s%s)",
+                 g_q2_mode == 1 ? "on" : "ab", rec_on(), g_q2_wa_m >= 2 ? "ab:" : "", q2_wa_str(g_q2_wa_v[g_q2_wa_m >= 2]));
+        }
+    }
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
     g_alloc_n = 3;
     for (int i = 0; i < 3; i++) {
@@ -2897,11 +2934,17 @@ static void rc_page_add(uint64_t page) {
     g_rc_page_order[at]=page; g_rc_page_n++;
 }
 static rc_report *g_rc_dirty;
-static uint64_t g_rc_gpu_epoch, g_rc_gpu_fence;
+static uint64_t g_rc_gpu_epoch, g_rc_gpu_fence[2];
 static int g_rc_gpu_dirty;
 // Published after the CPU post effects land, before an event can wake a CPU writer.
 // g_done is later than event publication and would briefly hide such a writer.
 static _Atomic uint64_t g_rc_complete;
+static _Atomic uint64_t g_rc_qcomplete[2];
+static inline int rc_fence_done(uint64_t f) {
+    return !f || f <= atomic_load_explicit(&g_rc_complete, memory_order_acquire)
+        || (g_q4b && f <= atomic_load_explicit(&g_rc_qcomplete[mtl_fence_mq(f)], memory_order_acquire));
+}
+static inline int rc_gpu_fences_done(void) { return rc_fence_done(g_rc_gpu_fence[0]) && rc_fence_done(g_rc_gpu_fence[1]); }
 static rc_report *rc_find(uint64_t addr) { return nvn_hm_get(&g_rc_reports,&addr); }
 static void rc_touch(rc_report *r) {
     r->fence=0; r->gpu_epoch=g_rc_gpu_epoch;
@@ -2913,11 +2956,11 @@ static void rc_commit(uint64_t fence) {
         if (r->report_dirty) { r->report_fence=fence; r->report_dirty=0; }
     }
     g_rc_dirty=NULL;
-    if (g_rc_gpu_dirty) { g_rc_gpu_fence=fence; g_rc_gpu_dirty=0; }
+    if (g_rc_gpu_dirty) { g_rc_gpu_fence[g_q4b ? mtl_fence_mq(fence) : 0]=fence; g_rc_gpu_dirty=0; }
 }
 static uint64_t g_rc_change_gen = 1;
 static void rc_forget(void) {
-    g_rc_dirty=NULL; g_rc_gpu_epoch=g_rc_gpu_fence=0; g_rc_gpu_dirty=0;
+    g_rc_dirty=NULL; g_rc_gpu_epoch=0; g_rc_gpu_fence[0]=g_rc_gpu_fence[1]=0; g_rc_gpu_dirty=0;
     nvn_hm_clear(&g_rc_pages,NULL); nvn_hm_clear(&g_rc_reports,free);
     free(g_rc_page_order); g_rc_page_order=NULL; g_rc_page_n=g_rc_page_cap=0;
     g_rc_change_gen++;
@@ -2955,22 +2998,21 @@ static void rc_note_val(uint64_t addr, int kind, uint64_t val) {
     g_rc_change_gen++;
 }
 static void rc_note(uint64_t addr, int kind) { rc_note_val(addr, kind, 0); }
-static int rc_gpu_unknown(rc_report *r, uint64_t done) {
+static int rc_gpu_unknown(rc_report *r) {
     if (!r->gpu_domain || r->gpu_epoch==g_rc_gpu_epoch) return 0;
     // An unbounded shader writer may race a CPU-landed query. A fresh report or
     // explicit full write can establish that counter again. Unreported reference
     // words have no deferred CPU report, so they become readable after the writer.
-    if (r->reported || g_rc_gpu_dirty || g_rc_gpu_fence>done) return 1;
+    if (r->reported || g_rc_gpu_dirty || !rc_gpu_fences_done()) return 1;
     r->gpu_epoch=g_rc_gpu_epoch; return 0;
 }
 static uint8_t rc_source(uint64_t a, unsigned n, uint8_t *out, int *unreliable);
 static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown at encode time
     rc_report *r=rc_find(addr);
-    uint64_t done=atomic_load_explicit(&g_rc_complete,memory_order_acquire);
     if (r) {
         if (r->conservative) return 0;
-        if (rc_gpu_unknown(r,done)) return 0;
-        if (r->dirty || r->fence>done) { *v=r->value; return r->known==255; }
+        if (rc_gpu_unknown(r)) return 0;
+        if (r->dirty || !rc_fence_done(r->fence)) { *v=r->value; return r->known==255; }
         if (!r->readable || r->unreliable) return 0;
         *v=*(const volatile uint64_t *)addr; return 1;
     }
@@ -2990,7 +3032,7 @@ static rc_report *rc_containing(uint64_t addr) {
             if (addr>=r->addr && addr-r->addr<8) return r;
     return NULL;
 }
-static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *data, unsigned period, uint64_t src, uint64_t done, int opaque) {
+static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *data, unsigned period, uint64_t src, int opaque) {
     uint64_t lo=MAX(dst,r->addr), hi=MIN(dst+n,r->addr+8);
     if (hi<=lo) return;
     if (opaque && !r->gpu_domain) {
@@ -2999,18 +3041,18 @@ static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *dat
         if (r->reported) r->opaque_unreliable=r->opaque_later=1;
         return;
     }
-    int report_pending=r->reported && (r->report_dirty || r->report_fence>done);
+    int report_pending=r->reported && (r->report_dirty || !rc_fence_done(r->report_fence));
     if (r->opaque_later) { r->known=0; r->opaque_later=0; }
     if (r->opaque_unreliable) r->unreliable=1;
-    if ((r->reported && r->gpu_epoch!=g_rc_gpu_epoch) || rc_gpu_unknown(r,done)) { r->known=0; if (r->reported) r->unreliable=1; }
+    if ((r->reported && r->gpu_epoch!=g_rc_gpu_epoch) || rc_gpu_unknown(r)) { r->known=0; if (r->reported) r->unreliable=1; }
     if (opaque) {
         if (report_pending) r->unreliable=1;
         r->known=0; rc_touch(r); return;
     }
     // The preceding writer has landed: keep unaffected bytes from the current CPU
     // value, including a legal CPU rewrite after that writer completed.
-    if (!r->dirty && r->fence<=done) {
-        if (r->readable && !r->unreliable && !rc_gpu_unknown(r,done)) { r->value=*(const volatile uint64_t *)r->addr; r->known=255; }
+    if (!r->dirty && rc_fence_done(r->fence)) {
+        if (r->readable && !r->unreliable && !rc_gpu_unknown(r)) { r->value=*(const volatile uint64_t *)r->addr; r->known=255; }
         else r->known=0;
     }
     int unreliable=report_pending;
@@ -3041,17 +3083,16 @@ static void rc_overwrite(rc_report *r, uint64_t dst, uint64_t n, const void *dat
 // shader-produced predicates and GPU reads of an unfinished report remain unsupported.
 static void rc_change(uint64_t dst, uint64_t n, const void *data, unsigned period, uint64_t src, int opaque) {
     if (!g_rc_reports.n || !n) return;
-    uint64_t done=atomic_load_explicit(&g_rc_complete,memory_order_acquire);
     uint64_t first=(dst>7 ? dst-7 : 0)>>12, last=(dst+n-1)>>12;
     // Large writable bindings are common on every draw. Search the recorded page
     // addresses, then visit only intersecting pages; scanning every report made
     // unrelated storage buffers cost several milliseconds per frame.
     if (last-first>=8) {
         for (uint32_t i=rc_page_lower(first);i<g_rc_page_n && g_rc_page_order[i]<=last;i++)
-            for (rc_report *r=nvn_hm_get(&g_rc_pages,&g_rc_page_order[i]);r;r=r->page_next) rc_overwrite(r,dst,n,data,period,src,done,opaque);
+            for (rc_report *r=nvn_hm_get(&g_rc_pages,&g_rc_page_order[i]);r;r=r->page_next) rc_overwrite(r,dst,n,data,period,src,opaque);
     } else {
         for (uint64_t page=first;page<=last;page++)
-            for (rc_report *r=nvn_hm_get(&g_rc_pages,&page);r;r=r->page_next) rc_overwrite(r,dst,n,data,period,src,done,opaque);
+            for (rc_report *r=nvn_hm_get(&g_rc_pages,&page);r;r=r->page_next) rc_overwrite(r,dst,n,data,period,src,opaque);
     }
 }
 static void rc_write(uint64_t dst, uint64_t n, const void *data, unsigned period) { rc_change(dst,n,data,period,0,0); g_rc_change_gen++; }
@@ -3066,7 +3107,6 @@ static void rc_gpu_write_ranges(const uint64_t *los, const uint64_t *his, int nr
         for (int i = 0; i < nr; i++) rc_change(los[i], his[i] - los[i], NULL, 0, 0, 1);
         return;
     }
-    uint64_t done = atomic_load_explicit(&g_rc_complete, memory_order_acquire);
     for (uint32_t j = 0; j < g_rc_page_n; j++) {
         uint64_t pg = g_rc_page_order[j], plo = pg << 12;
         uint64_t phi = plo > UINT64_MAX - 4103ull ? UINT64_MAX : plo + 4103ull;
@@ -3074,7 +3114,7 @@ static void rc_gpu_write_ranges(const uint64_t *los, const uint64_t *his, int nr
         while (a < b) { int m = (a + b) / 2; if (his[m] <= plo) a = m + 1; else b = m; }
         for (; a < nr && los[a] < phi; a++) {
             uint64_t d = los[a], n = his[a] - d;
-            for (rc_report *r = nvn_hm_get(&g_rc_pages, &pg); r; r = r->page_next) rc_overwrite(r, d, n, NULL, 0, 0, done, 1);
+            for (rc_report *r = nvn_hm_get(&g_rc_pages, &pg); r; r = r->page_next) rc_overwrite(r, d, n, NULL, 0, 0, 1);
         }
     }
 }
@@ -3385,8 +3425,20 @@ static void wt_drop_pool(const void *pool);
 static void bcp_img_seen_scan(void);
 static _Atomic int g_wt_pending;
 static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (placement-sparse, heap-backed), GPU-written, held (pin, sharing table, takeover)
+static int g_last_end_relaxed, g_game_barrier;   // the last encoder ended was a draw pass with the relaxed end barrier (nothing else since); the bits of the game's nvnCommandBufferBarrier calls since the last draw pass began
+static int g_prim_pend, g_rp_wrote_buf;   // deferred ORDER_PRIMITIVES pre-fragment barrier; any draw pass since the last full barrier wrote a storage buffer/image, global memory, transform feedback or buffer-backed/sparse attachment
+static int g_m0_rel, g_m0_gb, g_m0_wb, g_q2_force_full;   // DM_NVN_MTLQ2: Q0's committed draw-pass barrier state (updated only on Q0 commits)
+static uint64_t g_m0_serial, g_cur_serial;   // NVN queue serial last committed to g_q4; active NVN queue serial
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
+void mtl_q2_force_full_barrier(void) { g_q2_force_full = 1; }
 void mtl_sub_begin(void) {
+    if (g_q4b) {
+        g_last_end_relaxed = (g_cur_serial == g_m0_serial && !g_q2_force_full) ? g_m0_rel : 0;
+        g_game_barrier = g_m0_gb;
+        g_rp_wrote_buf = g_m0_wb;
+        g_q2_force_full = 0;
+    }
+    g_sub_segs = 0;
     mtl_init(); g_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); void nvn_shadow_sub_begin(uint64_t, uint64_t); uint64_t nvn_shadow_trim(uint64_t, uint64_t, uint64_t);
@@ -3477,8 +3529,7 @@ static int g_pass_late_res; // a draw of the open pass reads memory in a stage a
 static int g_pass_vdraws;   // draws of the open pass since its last vertex-stage barrier (bit 0 vertex, bit 1 task/mesh; order_draw): a vertex-stage write after them is ordered after their work
 static uint64_t g_order_vbar;   // ordering barriers kept inside the pass as a vertex-to-vertex barrier (prog_swrites)
 static void img_fit_upgrade(void); static int g_imfit_npend;   // textures an image slot needs a format view of (img_fit), upgraded before the next draw pass opens
-static int g_last_end_relaxed, g_game_barrier, g_enc_clear_relaxed;   // the last encoder ended was a draw pass with the relaxed end barrier (nothing else since); the bits of the game's nvnCommandBufferBarrier calls since the last draw pass began; whether the open clear-only pass began after a relaxed end
-static int g_prim_pend, g_rp_wrote_buf;   // deferred ORDER_PRIMITIVES pre-fragment barrier; any draw pass since the last full barrier wrote a storage buffer/image, global memory, transform feedback or buffer-backed/sparse attachment
+static int g_enc_clear_relaxed;   // whether the open clear-only pass began after a relaxed end (g_last_end_relaxed, g_game_barrier, g_prim_pend, g_rp_wrote_buf declared above)
 static uint64_t g_prim_mid;   // deferred ORDER_PRIMITIVES barriers flushed before a pre-fragment texture/image/write draw (ad_draw)
 #define GAME_BARRIER_FULL (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)   // the bits that order earlier work before later vertex or indirect fetch: the next draw pass takes the full barrier (barrier_game)
 static uint64_t g_bar_skip, g_bar_full;            // draw passes begun without / with the consumer barrier (DM_NVN_BARRIER=game)
@@ -5344,15 +5395,15 @@ int nvn_host_readable(uint64_t a, uint64_t n);   // hle_nvn.c: guest memory and 
 // Only read copy sources that the command stream proves, or memory with no
 // unfinished GPU writer. Never use stale mapped bytes to replace an unknown copy.
 static uint8_t rc_source(uint64_t a, unsigned n, uint8_t *out, int *unreliable) {
-    uint8_t known=0; uint64_t done=atomic_load_explicit(&g_rc_complete,memory_order_acquire);
+    uint8_t known=0;
     for (unsigned b=0;b<n;b++) {
         uint64_t p=a+b; rc_report *r=rc_containing(p);
         if (r) {
             unsigned off=(unsigned)(p-r->addr);
-            if (r->unreliable || r->opaque_unreliable || (r->reported && (r->report_dirty || r->report_fence>done))) *unreliable=1;
+            if (r->unreliable || r->opaque_unreliable || (r->reported && (r->report_dirty || !rc_fence_done(r->report_fence)))) *unreliable=1;
             if (r->opaque_later) continue;
-            if ((r->reported && r->gpu_epoch!=g_rc_gpu_epoch) || rc_gpu_unknown(r,done)) { *unreliable=1; continue; }
-            if (!r->dirty && r->fence<=done) {
+            if ((r->reported && r->gpu_epoch!=g_rc_gpu_epoch) || rc_gpu_unknown(r)) { *unreliable=1; continue; }
+            if (!r->dirty && rc_fence_done(r->fence)) {
                 if (r->readable && !r->unreliable && !r->opaque_unreliable) { out[b]=*(const volatile uint8_t *)p; known|=(uint8_t)(1u<<b); }
             } else if (r->known>>off&1) { out[b]=((const uint8_t *)&r->value)[off]; known|=(uint8_t)(1u<<b); }
             continue;
@@ -5693,14 +5744,14 @@ static void gpu_capture_frame(uint64_t f) {
         NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"dm_%s_f%llu.gputrace", ts, (unsigned long long)f]];
         // The device when the presents (g_pq4) or temporal MetalFX (dlss_queue_encode) have a queue of their own, so the trace has them too
         MTLCaptureDescriptor *d = [MTLCaptureDescriptor new];
-        d.captureObject = g_q4 && !g_pq4 && !atomic_load(&g_dlss_has_queue) ? (id)g_q4 : (id)g_dev;
+        d.captureObject = g_q4 && !g_pq4 && !g_q4b && !atomic_load(&g_dlss_has_queue) ? (id)g_q4 : (id)g_dev;
         d.destination = MTLCaptureDestinationGPUTraceDocument; d.outputURL = [NSURL fileURLWithPath:path];
         NSError *err = nil;
         if ([m startCaptureWithDescriptor:d error:&err]) { g_cap_on = 1; g_cap_f0 = (long)f; MLOG("DM_GPU_CAPTURE: capturing frames %llu to %llu into %s", (unsigned long long)f, (unsigned long long)(f + g_cap_n - 1), path.UTF8String); }
         else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
     } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
 }
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); }
+void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); if (g_q4b) q2_frame_log(f); }
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
 // last (release), so readers never observe a newly claimed slot with pending = 0.
@@ -5817,10 +5868,138 @@ static int post_claim(post_rec *r, uint64_t fence) {
 // first command buffer moves back. With no ready time (replay tools, tests), its first command buffer's feedback not arrived yet, or no GPU times, it stays where it is. Every submission,
 // moved or not, sets the timeline's end to its own end as its reports read it, so no later report reads earlier than one of it. A submission completed by a SyncWait that woke on the
 // GPU's signal before its feedback (post_early) is placed by the times post_complete estimates for it
+// ---------- DM_NVN_MTLQ2 (Phase 1 async-compute second Metal 4 queue + T-211 sync fixes) ----------
+enum { Q2S_ALL, Q2S_Q1, Q2S_KEPT, Q2S_KEPT_UP, Q2S_KEPT_SEG, Q2S_KEPT_REP, Q2S_WAIT_Q0, Q2S_WAIT_Q1, Q2S_DONE, Q2S_CHAIN, Q2S_HANDOFF, Q2S_UPLOAD, Q2S_PRESENT, Q2S_PRESENTQ1, Q2S_UPWAIT, Q2S_SEGWAIT, Q2S_OOO, Q2S_N };
+static int g_q2_want, g_q2_mq, g_q2_upl_dirty, g_up_gpu_read;
+static uint64_t g_q2_need[2], g_q2_pre[2], g_q2_up_fence0;
+static _Atomic uint8_t g_fmq[POST_RING];
+static _Atomic uint64_t g_fdone[POST_RING];
+static _Atomic uint64_t g_q2_stat[Q2S_N], g_qdone[2], g_q2_sig[2], g_q2_wait_cmt;
+static uint64_t g_q2_wait_seq;
+static unsigned g_q2_chk;
+static int q2_on(void) { return g_q4b && sw_on(g_q2_mode); }
+void mtl_sub_route(int want_b, const uint64_t need[2]) { g_q2_want = want_b; g_q2_need[0] = need[0]; g_q2_need[1] = need[1]; }
+void mtl_sub_preneed(const uint64_t n[2]) { g_q2_pre[0] = n[0]; g_q2_pre[1] = n[1]; }
+int mtl_sub_mq(void) { return g_q2_mq; }
+int mtl_fence_mq(uint64_t fence) {
+    if (!g_q4b || !fence) return 0;
+    uint64_t top = atomic_load_explicit(&g_fence, memory_order_acquire);
+    if (top > fence && top - fence >= POST_RING) return 0;
+    return (int)atomic_load_explicit(&g_fmq[fence % POST_RING], memory_order_acquire);
+}
+void mtl_q2_chain(unsigned mask) { g_q2_chk = mask; }
+void mtl_q2_note(int kind) { if (g_q4b) atomic_fetch_add(&g_q2_stat[kind == 0 ? Q2S_CHAIN : kind == 1 ? Q2S_HANDOFF : Q2S_PRESENT], 1); }
+int mtl_q2_on(void) { return q2_on(); }
+int mtl_q2_waitall(void) { return q2_on() ? g_q2_wa_v[sw_on(g_q2_wa_m)] : 0; }
+uint64_t mtl_q2_last(int k) { return atomic_load_explicit(&g_q2_sig[k], memory_order_acquire); }
+static uint64_t q2_done_through(uint64_t done) {
+    while (atomic_load_explicit(&g_fdone[(done + 1) % POST_RING], memory_order_acquire) == done + 1) done++;
+    return done;
+}
+static void q2_qdone_raise(int q, uint64_t f) {
+    uint64_t c = atomic_load_explicit(&g_qdone[q], memory_order_relaxed);
+    while (f > c && !atomic_compare_exchange_weak_explicit(&g_qdone[q], &c, f, memory_order_release, memory_order_relaxed)) {}
+}
+static void q2_ev_raise(int q, uint64_t f) {
+    if (!g_evq[q] || g_evq[q].signaledValue >= f) return;
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lk);
+    if (g_evq[q] && g_evq[q].signaledValue < f) g_evq[q].signaledValue = f;
+    os_unfair_lock_unlock(&lk);
+}
+static id<MTLSharedEvent> g_read_ev; static _Atomic uint64_t g_read_v;
+static void q2_gpu_lost_release(void) {
+    uint64_t rv = atomic_load(&g_read_v);
+    if (g_read_ev && rv && g_read_ev.signaledValue < rv) g_read_ev.signaledValue = rv;
+    if (!g_q4b) return;
+    uint64_t top = atomic_load(&g_fence);
+    q2_ev_raise(0, top);
+    q2_ev_raise(1, top);
+}
+// Post-present Q0->Q1 ordering: queue 0's first commit after a present waits on the GPU for the second queue's last commit before that present
+static uint64_t g_q2_pp;
+void mtl_q2_present_mark(void) { if (q2_on()) { uint64_t v = mtl_q2_last(1); if (v > g_q2_pp) g_q2_pp = v; } }
+static void q2_present_rule(void) {
+    if (!g_q2_pp || g_q2_mq != 0) return;
+    uint64_t v = g_q2_pp; g_q2_pp = 0;
+    if (mtl_fence_done(v)) return;
+    if (v > g_q2_need[1]) { g_q2_need[1] = v; atomic_fetch_add(&g_q2_stat[Q2S_PRESENTQ1], 1); }
+}
+static void q2_log_line(const char *tag, uint64_t f) {
+    uint64_t all = atomic_load(&g_q2_stat[Q2S_ALL]), q1 = atomic_load(&g_q2_stat[Q2S_Q1]);
+    uint64_t q0 = all >= q1 ? all - q1 : 0;
+    uint64_t kept = atomic_load(&g_q2_stat[Q2S_KEPT]), kept_up = atomic_load(&g_q2_stat[Q2S_KEPT_UP]);
+    uint64_t kept_seg = atomic_load(&g_q2_stat[Q2S_KEPT_SEG]), kept_rep = atomic_load(&g_q2_stat[Q2S_KEPT_REP]);
+    uint64_t q1w = atomic_load(&g_q2_stat[Q2S_WAIT_Q1]), q0w = atomic_load(&g_q2_stat[Q2S_WAIT_Q0]);
+    uint64_t pw = atomic_load(&g_q2_stat[Q2S_PRESENT]) + atomic_load(&g_q2_stat[Q2S_PRESENTQ1]);
+    uint64_t ooo = atomic_load(&g_q2_stat[Q2S_OOO]), segw = atomic_load(&g_q2_stat[Q2S_SEGWAIT]);
+    if (f) MLOG("[mtlq2] %s F%llu q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
+                tag, (unsigned long long)f, (unsigned long long)q1, (unsigned long long)q0, (unsigned long long)kept,
+                (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep,
+                (unsigned long long)q1w, (unsigned long long)q0w, (unsigned long long)pw, (unsigned long long)segw, (unsigned long long)ooo);
+    else MLOG("[mtlq2] %s q1_pieces=%llu q0_pieces=%llu kept=%llu (up=%llu seg=%llu rep=%llu) q1_waits=%llu q0_waits=%llu present_waits=%llu seg_waits=%llu ooo=%llu",
+              tag, (unsigned long long)q1, (unsigned long long)q0, (unsigned long long)kept,
+              (unsigned long long)kept_up, (unsigned long long)kept_seg, (unsigned long long)kept_rep,
+              (unsigned long long)q1w, (unsigned long long)q0w, (unsigned long long)pw, (unsigned long long)segw, (unsigned long long)ooo);
+}
+static void q2_frame_log(uint64_t f) {
+    static uint64_t last_f;
+    if (f && f / 300 != last_f / 300 && f > last_f) { last_f = f; q2_log_line("frame", f); }
+}
+static void q2_exit_log(void) { if (g_q4b) q2_log_line("exit", 0); }
+int mtl_fence_done(uint64_t fence) {
+    if (!fence || fence <= atomic_load_explicit(&g_done, memory_order_acquire)) return 1;
+    if (!g_q4b || fence > atomic_load_explicit(&g_fence, memory_order_acquire)) return 0;
+    return fence <= atomic_load_explicit(&g_qdone[mtl_fence_mq(fence)], memory_order_acquire);
+}
+void mtl_q2_wait_q0(uint64_t fence) {
+    if (!g_q4b || mtl_fence_done(fence) || mtl_fence_mq(fence) != 1) return;
+    if (rec_q2_wait(0, 1, fence)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+    if (rec_on() && g_rb_started) {
+        uint64_t seq = ++g_q2_wait_seq;
+        rec_t *r = rec_put(RO_NOTE, 0);
+        r->a[0] = (uint64_t)(uintptr_t)&g_q2_wait_cmt;
+        r->a[1] = seq;
+        rec_publish();
+    }
+}
+// T-211: an early segment commits to queue 0 before q2_commit; wait for pre-known Q1 hand-offs now
+static void q2_seg_waits(void) {
+    uint64_t v = g_q2_pre[1];
+    if (!v || mtl_fence_done(v)) return;
+    g_q2_pre[1] = 0;
+    if (rec_q2_wait(0, 1, v)) {
+        atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+        atomic_fetch_add(&g_q2_stat[Q2S_SEGWAIT], 1);
+    }
+}
+static int q2_route(void) {
+    g_q2_mq = 0;
+    if (!g_q4b) return 0;
+    int mq = 0;
+    if (g_q2_want && q2_on()) {
+        int hostpost = g_nvs != 0;
+        for (size_t i = 0; i < g_npost; i++)
+            if (g_post[i].kind != 1 && g_post[i].kind != 2 && g_post[i].kind != POST_BUFFER_COPY && g_post[i].kind != POST_SHADOW_WB && g_post[i].kind != POST_LOOP_HIT)
+                hostpost = 1;
+        if (g_q2_upl_dirty || hostpost || g_sub_segs) {
+            atomic_fetch_add(&g_q2_stat[Q2S_KEPT], 1);
+            if (g_q2_upl_dirty) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_UP], 1);
+            if (g_sub_segs) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_SEG], 1);
+            if (hostpost) atomic_fetch_add(&g_q2_stat[Q2S_KEPT_REP], 1);
+        } else mq = 1;
+    }
+    if (mq == 1 && g_q2_up_fence0 && !mtl_fence_done(g_q2_up_fence0) && g_q2_up_fence0 > g_q2_need[0]) {
+        g_q2_need[0] = g_q2_up_fence0; atomic_fetch_add(&g_q2_stat[Q2S_UPLOAD], 1);
+    }
+    for (int k = 0; k < 2; k++) if ((g_q2_chk >> k & 1) && k != mq) atomic_fetch_add(&g_q2_stat[Q2S_CHAIN], 1);
+    g_q2_chk = 0; g_q2_want = 0; g_q2_mq = mq;
+    return mq;
+}
 static uint64_t g_line_fence, g_line_end;   // the last submission placed, and the timeline's end (guest ns)
 static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
     uint64_t fence = atomic_load(&r->fence);
-    if (ts_mode() != 1 || fence <= g_line_fence) return 0;
+    if (ts_mode() != 1 || (g_q4b && mtl_fence_mq(fence) == 1) || fence <= g_line_fence) return 0;
     uint64_t s = c0, gaps = 0, off = 0;   // its first command buffer's real GPU start, and the gaps between its command buffers
     if (r->sc && r->sc->ncm) { s = atomic_load(&r->sc->t[r->sc->cm[0]][0]); gaps = seg_idle_before(r->sc, c1, c0); }
     uint64_t end = c1 ? c1 : guest_ns();   // its end as its last report reads it unmoved (rep_ticks: with no GPU end, the time of the write)
@@ -5879,8 +6058,15 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     }
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.
-    uint64_t completed=atomic_load_explicit(&g_rc_complete,memory_order_relaxed);
-    while(completed<r->fence && !atomic_compare_exchange_weak_explicit(&g_rc_complete,&completed,r->fence,memory_order_release,memory_order_relaxed)) {}
+    // With DM_NVN_MTLQ2, advance the per-queue watermark here (under g_post_mu, before event publication) while post_complete advances g_rc_complete to the both-queues-done watermark (through).
+    if (g_q4b) {
+        int q = mtl_fence_mq(r->fence);
+        uint64_t cur = atomic_load_explicit(&g_rc_qcomplete[q], memory_order_relaxed);
+        if (r->fence > cur) atomic_store_explicit(&g_rc_qcomplete[q], r->fence, memory_order_release);
+    } else {
+        uint64_t completed=atomic_load_explicit(&g_rc_complete,memory_order_relaxed);
+        while(completed<r->fence && !atomic_compare_exchange_weak_explicit(&g_rc_complete,&completed,r->fence,memory_order_release,memory_order_relaxed)) {}
+    }
     // Pass teardown can append mirror readbacks after the recorded signal. They are
     // preceding GPU writes, and must be CPU-visible before this prefix releases its event.
     for (size_t i = 0; i < n; i++) if (ops[i].kind == 1) { nvn_event_publish_gpu(ops[i].val,ops[i].mode,ops[i].v,r->fence); nvn_shadow_writeback((uint64_t)(uintptr_t)ops[i].val, 4); }
@@ -5900,18 +6086,43 @@ static void fence_ev_raise(uint64_t f) {
 }
 // Both GPU feedback and an early waiter complete records in submission order.
 // Delayed callbacks carry their fence, never the identity of a recyclable slot.
+static void post_one(uint64_t f, uint64_t fence, uint64_t now, uint64_t c0, uint64_t c1) {
+    post_rec *r = &g_postr[f % POST_RING];
+    if (!post_claim(r, f)) return;
+    uint64_t start = r->t_commit;
+    if (r->sc && r->sc->ncm) {   // nor before the command buffer committed before it ended
+        uint64_t pe = atomic_load(&r->sc->t[r->sc->cm[r->sc->ncm - 1]][1]); if (pe > start) start = pe;
+    }
+    if (start > now) start = now;
+    post_run(r, f == fence && c1 ? c0 : seg_ts() ? start : 0, f == fence && c1 ? c1 : seg_ts() ? now : 0);
+}
 static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
     uint64_t now = guest_ns();
-    for (uint64_t f = g_done + 1; f <= fence; f++) {
-        post_rec *r = &g_postr[f % POST_RING];
-        if (!post_claim(r, f)) continue;
-        uint64_t start = r->t_commit;
-        if (r->sc && r->sc->ncm) {   // nor before the command buffer committed before it ended
-            uint64_t pe = atomic_load(&r->sc->t[r->sc->cm[r->sc->ncm - 1]][1]); if (pe > start) start = pe;
+    if (g_q4b) {
+        int q = mtl_fence_mq(fence);
+        for (uint64_t f = atomic_load_explicit(&g_done, memory_order_acquire) + 1; f <= fence; f++) {
+            if (mtl_fence_mq(f) != q || atomic_load_explicit(&g_fdone[f % POST_RING], memory_order_acquire) == f) continue;
+            post_one(f, fence, now, c0, c1);
+            atomic_store_explicit(&g_fdone[f % POST_RING], f, memory_order_release);
         }
-        if (start > now) start = now;
-        post_run(r, f == fence && c1 ? c0 : seg_ts() ? start : 0, f == fence && c1 ? c1 : seg_ts() ? now : 0);
+        q2_qdone_raise(q, fence);
+        q2_ev_raise(q, fence);
+        pthread_mutex_lock(&g_done_mu);
+        uint64_t through = q2_done_through(g_done);
+        if (through < fence) atomic_fetch_add(&g_q2_stat[Q2S_OOO], 1);
+        if (through > g_done) {
+            uint64_t completed = atomic_load_explicit(&g_rc_complete, memory_order_relaxed);
+            while (completed < through && !atomic_compare_exchange_weak_explicit(&g_rc_complete, &completed, through, memory_order_release, memory_order_relaxed)) {}
+            g_done = through;
+        }
+        uint64_t done = g_done;
+        uint32_t *scr = atomic_load(&g_mesh_scr); if (scr) __atomic_store_n(scr + DMSH_MESH_SCRATCH_DONE, (uint32_t)done, __ATOMIC_RELAXED);
+        pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_done_mu);
+        fence_ev_raise(done);
+        nvn_queue_gpu_progress();
+        return;
     }
+    for (uint64_t f = g_done + 1; f <= fence; f++) post_one(f, fence, now, c0, c1);
     pthread_mutex_lock(&g_done_mu); if (fence > g_done) g_done = fence;
     uint64_t done = g_done;
     uint32_t *scr = atomic_load(&g_mesh_scr); if (scr) __atomic_store_n(scr + DMSH_MESH_SCRATCH_DONE, (uint32_t)done, __ATOMIC_RELAXED);   // the slices of groups this fence cut off are free again
@@ -5942,7 +6153,54 @@ static void cb_commit(DmCommitFB *o, int end) {   // end: the submission ends wi
     cb_seal();
     res_commit();
     cb_end(g_cb, nil);
+    if (!end && g_q4b) q2_seg_waits();
     rec_commit(g_cb, o, end); g_cbgen++;
+    if (!end) g_sub_segs++;
+}
+static void q2_commit(DmCommitFB *o, uint64_t fence, int lost_test) {
+    int mq = g_q2_mq, other = 1 - mq;
+    uint64_t wait_v = g_q2_need[other];
+    if (wait_v && mtl_fence_done(wait_v)) {
+        atomic_fetch_add(&g_q2_stat[Q2S_DONE], 1);
+        wait_v = 0;
+    }
+    if (mq == 0) {
+        // Preserve stock SUB_MERGE=1 batching on Q0 (both off and on arms of DM_NVN_MTLQ2):
+        // only flush held Q0 command buffers when a Q0->Q1 wait must precede this commit.
+        if (wait_v && rec_q2_wait(0, 1, wait_v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+        cb_commit(o, 1);
+        if (!lost_test) {
+            rec_signal(g_evq[0], fence);
+            atomic_store_explicit(&g_q2_sig[0], fence, memory_order_release);
+        }
+        g_q2_need[0] = g_q2_need[1] = 0; g_q2_pre[0] = g_q2_pre[1] = 0;
+        return;
+    }
+    id<MTL4CommandQueue> tq = g_q4b;
+    cb_seal(); res_commit();
+    cb_end(g_cb, nil);
+    if (wait_v) {
+        if (!q2_wait_claim(1, wait_v)) wait_v = 0;
+        else atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q1], 1);
+    }
+    if ([g_cb isKindOfClass:[DmRecCB class]]) {
+        atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
+        rec_t *r = rec_put(RO_Q2_COMMIT, 1);
+        r->a[0] = rec_obj(o); r->a[1] = fence; r->a[2] = ubc_head();
+        r->a[3] = 1; r->a[4] = wait_v; r->a[5] = (uint64_t)lost_test;
+        if (!lost_test) atomic_store_explicit(&g_q2_sig[1], fence, memory_order_release);
+    } else {
+        ubc_wait(ubc_head());
+        id<MTL4CommandBuffer> buffers[] = {g_cb}; MTL4CommitOptions *co = commit_opts(o);
+        os_unfair_lock_lock(&g_res_commit_mu);
+        if (wait_v) [tq waitForEvent:g_evq[0] value:wait_v];
+        if (o) gpu_tag_commit(o, commit_now());
+        if (co) [tq commit:buffers count:1 options:co]; else [tq commit:buffers count:1];
+        if (!lost_test) { [tq signalEvent:g_evq[1] value:fence]; atomic_store_explicit(&g_q2_sig[1], fence, memory_order_release); }
+        os_unfair_lock_unlock(&g_res_commit_mu);
+    }
+    g_cbgen++;
+    g_q2_need[0] = g_q2_need[1] = 0; g_q2_pre[0] = g_q2_pre[1] = 0;
 }
 static void treg_ghost_touch_sub(void);
 uint64_t mtl_sub_commit(void) {
@@ -5950,6 +6208,9 @@ uint64_t mtl_sub_commit(void) {
     lc_land();   // clears still waiting (the command list ends with them)
     rp_flush(); ubd_land();
     g_ts_pend = -1;   // nothing after it: the last segment's end is the command buffer's own (rep_ticks)
+    q2_route();
+    if (g_q2_mq == 1) { g_last_end_relaxed = g_m0_rel; g_game_barrier = g_m0_gb; g_rp_wrote_buf = g_m0_wb; }
+    else { g_m0_rel = g_last_end_relaxed; g_m0_gb = g_game_barrier; g_m0_wb = g_rp_wrote_buf; g_m0_serial = g_cur_serial; }
     cb_seal();   // before the fence and the writes it counts
     g_cut_copy = 0;
     treg_ghost_touch_sub();   // refresh ghost LRU for retired registrations directly bound in this submission before trimming
@@ -5960,7 +6221,14 @@ uint64_t mtl_sub_commit(void) {
     void dlss_retire_drain(void); dlss_retire_drain();   // finalized DLSS networks' scalers retire behind this submission's fence
     rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
     queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
+    if (g_q4b) atomic_store_explicit(&g_fmq[(g_fence + 1) % POST_RING], (uint8_t)g_q2_mq, memory_order_release);
     uint64_t fence = ++g_fence;
+    if (g_q4b) {
+        q2_present_rule();
+        atomic_fetch_add(&g_q2_stat[Q2S_ALL], 1);
+        if (g_q2_mq) atomic_fetch_add(&g_q2_stat[Q2S_Q1], 1);
+        if (g_q2_mq == 0 && g_q2_upl_dirty) { g_q2_up_fence0 = fence; g_q2_upl_dirty = 0; }
+    }
     if (g_nvs) vis_post(VIS_FOLD, 0);   // this submission's slots after its last report: read at its completion (Occlusion queries)
     gw_commit(fence); rc_commit(fence);
     if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
@@ -6002,8 +6270,9 @@ uint64_t mtl_sub_commit(void) {
         atomic_store_explicit(&g_gp_slots[slot].busy, 1, memory_order_release);
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; gp_report(slot, hu, gn, gd, gl, gf); }];
     }
-    cb_commit(o, 1);   // the stores it holds come before any later upload batch (gsb_held)
-    if (!lost_test) rec_signal(g_ev, fence);
+    if (g_q4b) q2_commit(o, fence, lost_test);
+    else { cb_commit(o, 1);   // the stores it holds come before any later upload batch (gsb_held)
+    if (!lost_test) rec_signal(g_ev, fence); }
     // With the encode thread the records go to it and the replay goes on with the next submission: what comes after it on the queue is a record too (the next submission's commits,
     // upload batches, snapshot copies), a CPU wait for the GPU waits for the fence's signal behind this commit, and a present of the game's own texture waits for this note
     // (sub_commit_wait). The replay used to wait for the encode thread here: Ocarina of Time makes about 30 submissions a frame (one at each event signal), and on the iPhone the GPU
@@ -6023,7 +6292,7 @@ uint64_t mtl_sub_commit(void) {
 }
 
 // A present of the game's own texture waits for the submissions before it (g_sub_cmt), as the display command buffer goes to the queue directly and must come after the work that drew the picture
-static void sub_commit_wait(uint64_t fence) { if (fence && rec_on()) rec_note_wait(&g_sub_cmt, fence); }
+static void sub_commit_wait(uint64_t fence) { if (fence && rec_on()) { rec_wake_for_fence(fence); rec_note_wait(&g_sub_cmt, fence); } }
 uint64_t mtl_completed_fence(void) { return atomic_load_explicit(&g_done,memory_order_acquire); }
 uint64_t mtl_last_fence(void) { return g_fence; }
 uint64_t mtl_active_fence(void) {
@@ -6056,17 +6325,19 @@ static int fast_wake(void) { static int v = -1; if (v < 0) { const char *e = get
 // A SyncWait woken by the GPU's signal: the CPU-side writes of every submission up to the fence that no feedback handler has run yet, run here. The fence's last segment ended
 // now (c1); it started at the later of its commit and the previous segment's end (c0), as near as the CPU can tell without its feedback
 static void post_early(uint64_t fence) {
-    if (atomic_load_explicit(&g_done, memory_order_acquire) >= fence) return;
+    if (mtl_fence_done(fence)) return;
     post_complete(fence, 0, 0);
 }
+static int wait_done(uint64_t fence, int site) { return site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_SYNC_POLL || site == WS_ACQ ? mtl_fence_done(fence) : atomic_load_explicit(&g_done, memory_order_acquire) >= fence; }
 static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
-    if (g_done >= fence) { if (ws_on()) ws_put(site, 0, 0); return 1; }
+    if (wait_done(fence, site)) { if (ws_on()) ws_put(site, 0, 0); return 1; }
     if (timeout_ns > 0 && fence <= g_fence) rec_wake_for_fence(fence);
     uint64_t w0 = ws_t0();
     if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
         uint64_t ms = timeout_ns / 1000000ull; if (ms > 3600000ull) ms = 3600000ull;
-        if ([g_ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
-        int ok = g_done >= fence;
+        id<MTLSharedEvent> ev = g_q4b ? g_evq[mtl_fence_mq(fence)] : g_ev;
+        if ([ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
+        int ok = wait_done(fence, site);
         if (ok || timeout_ns < 1000000ull) {
             if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
             return ok;
@@ -6088,7 +6359,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     int r = 0;
     // An unbounded wait still waiting after 10 s is a hang: said once, with what it waits for (PRAGMATA's queue worker stopped here at its first 3D scene, no GPU error)
     struct timespec said; clock_gettime(CLOCK_REALTIME, &said); said.tv_sec += 10; int told = timeout_ns != UINT64_MAX;
-    while (g_done < fence) {
+    while (!wait_done(fence, site)) {
         int late = !told && (dl.tv_sec > said.tv_sec || (dl.tv_sec == said.tv_sec && dl.tv_nsec > said.tv_nsec));
         if (!(r = pthread_cond_timedwait(&g_cv, &g_done_mu, late ? &said : &dl))) continue;
         if (!late) break;
@@ -6100,7 +6371,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
             pthread_mutex_unlock(&g_done_mu); cbs_fly_report(stuck); pthread_mutex_lock(&g_done_mu);   // the list's lock is not taken under g_done_mu
         }
     }
-    int ok = g_done >= fence;
+    int ok = wait_done(fence, site);
     pthread_mutex_unlock(&g_done_mu);
     if (ws_on()) { ws_put(site, w0, 1); if (site == WS_SYNC_NEWEST || site == WS_SYNC || site == WS_ACQ) ws_wake(fence); }
     return ok;
@@ -6116,16 +6387,33 @@ static void mtl_finish_gpu_at(int site) {
 }
 #define mtl_finish_gpu() mtl_finish_gpu_at(WS_DIAG)
 // A CPU read of GPU-written storage needs completion, not merely queue order. Shared by CPU texture uploads and indirect-count reads; GPU uploads stay asynchronous.
-static id<MTLSharedEvent> g_read_ev; static uint64_t g_read_v;
 static int gpu_read_wait(int site) {
     if (g_tf_enc) tf_pass_end();
     rp_end();
     if (g_nlc) { if (site == WS_DIAG) lc_land(); else lc_land_storage_backed(); }
-    ubd_land(); cb_commit(nil, 0);
+    ubd_land();
+    uint64_t q1v = g_q4b ? mtl_q2_last(1) : 0;
+    if (q1v && !mtl_fence_done(q1v) && q1v > g_q2_pre[1]) {
+        if (rec_q2_wait(0, 1, q1v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+        g_q2_pre[1] = 0;
+    }
+    cb_commit(nil, 0);
     if (!g_read_ev) g_read_ev = [g_dev newSharedEvent];
-    rec_signal(g_read_ev, ++g_read_v); rec_drain();
-    uint64_t w0 = ws_t0(); int ok = [g_read_ev waitUntilSignaledValue:g_read_v timeoutMS:10000];
+    uint64_t rv = atomic_fetch_add(&g_read_v, 1) + 1;
+    rec_signal(g_read_ev, rv); rec_drain();
+    uint64_t w0 = ws_t0(); int ok = [g_read_ev waitUntilSignaledValue:rv timeoutMS:10000];
+    if (ok && g_q4b && q1v && !mtl_fence_done(q1v))
+        ok = [g_evq[1] waitUntilSignaledValue:q1v timeoutMS:10000];
     if (ws_on()) ws_put(site, w0, 1);
+    if (!ok) {
+        if (g_q4b)
+            MLOG("[RED] gpu_read_wait(site=%d) timed out: read_ev=%llu/%llu q1v=%llu q1_ev=%llu",
+                 site, (unsigned long long)g_read_ev.signaledValue, (unsigned long long)rv,
+                 (unsigned long long)q1v, (unsigned long long)(g_evq[1] ? g_evq[1].signaledValue : 0));
+        else
+            MLOG("[RED] gpu_read_wait(site=%d) timed out: read_ev=%llu/%llu",
+                 site, (unsigned long long)g_read_ev.signaledValue, (unsigned long long)rv);
+    }
     if (ok) drw_drained();
     g_cb = rec_cb_new(); [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];
     return ok;
@@ -7173,7 +7461,15 @@ static void up_flush(void) {
     }];
     res_commit();
     cb_end(cb, nil);
+    if (g_q4b && g_up_gpu_read) {
+        uint64_t v = mtl_q2_last(1);
+        if (v && !mtl_fence_done(v) && rec_q2_wait(0, 1, v)) {
+            atomic_fetch_add(&g_q2_stat[Q2S_UPWAIT], 1); atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1);
+        }
+    }
+    g_up_gpu_read = 0;
     rec_commit_upload(cb, o);
+    if (g_q4b) g_q2_upl_dirty = 1;
     // Outside a submission nothing else hands the encode thread its current block until the next submission, so a batch flushed on the spot stayed a record and every wait for it
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
     if (!g_cb) rec_publish();
@@ -7355,7 +7651,7 @@ static id<MTLBuffer> up_shared_alloc(size_t n, size_t *off) {
     *off = g_up_pblock_off; g_up_pblock_off += need;
     return g_up_pblock;
 }
-static id<MTLBuffer> up_param_alloc(size_t *off) { return up_shared_alloc(64, off); }
+static id<MTLBuffer> up_param_alloc(size_t *off) { g_up_gpu_read = 1; return up_shared_alloc(64, off); }
 static void up_blit_add_at(id<MTLBuffer> src, size_t off, size_t row, size_t image, MTLSize size,
                            id<MTLTexture> dst, NSUInteger slice, NSUInteger level, MTLOrigin at) {
     if (g_nup_blits == g_up_blitcap) {
@@ -7368,13 +7664,13 @@ static void up_blit_add_at(id<MTLBuffer> src, size_t off, size_t row, size_t ima
 // behind one too (up_blit_add_at, then .bar). Compressed alias pairs fill a side from the other with these (bcp_up_blocks)
 static void up_t2b_add(id<MTLTexture> src, NSUInteger slice, NSUInteger level, MTLOrigin at, MTLSize size, id<MTLBuffer> dst, size_t off, size_t row, size_t image) {
     up_blit_add_at(dst, off, row, image, size, nil, slice, level, at);
-    up_blit *x = &g_up_blits[g_nup_blits - 1]; x->tsrc = src; x->t2b = 1; x->bar = 1;
+    up_blit *x = &g_up_blits[g_nup_blits - 1]; x->tsrc = src; x->t2b = 1; x->bar = 1; g_up_gpu_read = 1;
     if (!g_up_views) g_up_views = [NSMutableArray array];
     [g_up_views addObject:src];
 }
 static void up_copy_add(id<MTLTexture> src, MTLSize size, id<MTLTexture> dst, NSUInteger slice, NSUInteger level) {
     up_blit_add_at(nil, 0, 0, 0, size, dst, slice, level, MTLOriginMake(0, 0, 0));
-    g_up_blits[g_nup_blits - 1].tsrc = src;
+    g_up_blits[g_nup_blits - 1].tsrc = src; g_up_gpu_read = 1;
     if (!g_up_views) g_up_views = [NSMutableArray array];
     if (g_up_views.lastObject != src) [g_up_views addObject:src];
 }
@@ -8468,6 +8764,7 @@ static void sparse_sync_ex(NvSparse *s, const tex_t *t, int whole, const uint32_
         uint32_t h = k ? k - 1 : c.nheaps;
         if (!c.ops[h].n) continue;
         id<MTLHeap> heap = c.ops[h].heap; MTL4UpdateSparseTextureMappingOperation *op = c.ops[h].op; size_t n = c.ops[h].n;
+        if (g_q4b) { uint64_t v = mtl_q2_last(1); if (v && !mtl_fence_done(v) && rec_q2_wait(0, 1, v)) atomic_fetch_add(&g_q2_stat[Q2S_WAIT_Q0], 1); g_q2_upl_dirty = 1; }
         rec_queue_block(^{ [g_q4 updateTextureMappings:stex heap:heap operations:op count:n]; free(op); });
     }
     free(c.ops);
@@ -16906,7 +17203,9 @@ static void queue_program_preserve(void) {
 void mtl_queue_activate(uint64_t serial) {   // caller holds the submission lock
     if (g_active_queue && g_active_queue->serial == serial) return;
     // Another NVN queue's work begins here: the relaxed end barrier of the last draw pass (DM_NVN_BARRIER=game) orders only that queue's own next pass (up to its nvnCommandBufferBarrier bits); another queue's work after an event or sync wait must see all prior writes, vertex and indirect fetch included.
-    g_last_end_relaxed = 0; g_fb_tiled_bar = 0;
+    g_cur_serial = serial;
+    if (serial != g_m0_serial) g_last_end_relaxed = 0;
+    g_fb_tiled_bar = 0;
     if (g_active_queue) { g_active_queue->s = S; g_active_queue->r = R; g_active_queue->rc_skip=g_rc_skip; }
     queue_state *q = g_queue_states;
     while (q && q->serial != serial) q = q->next;
@@ -38986,7 +39285,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 // Swapchain texture return: before AcquireTexture gets a texture it waits for the ticket of that texture's previous present to be processed (mtl_present_wait), after which the commands the game draws into it
 // are necessarily ordered after that blit on the GPU queue.
 #define PQ 8
-typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags; } pq_item;   // src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
+typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, q2_wait_v, gen; void *gen_src; unsigned flags; } pq_item;   // src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); q2_wait_v: cross-queue Q0->Q1 wait recorded before this present; t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
 static void pq_drop_item(pq_item *it) {
     uint64_t ser = it->t.serial; void *src = it->src, *gsrc = it->gen_src; it->src = NULL; it->gen_src = NULL;
     if (ser && ser < EXT_SERIAL) mtl_tex_unpin(ser);
@@ -39254,7 +39553,7 @@ static struct timespec link_deadline(uint64_t ns);
         link_drain_note(cb, cb - it.t_in, tick_period, ticket > first, k < 0 || wk_cb[k] < 0 ? -1 : it.t_in - wk_cb[k], gl, k < 0 ? 0 : wk_room[k]);
     }
     int submitted; uint64_t s0 = now_ns();
-    ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
+    ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v); if (it.q2_wait_v && rec_on()) rec_note_wait(&g_q2_wait_cmt, it.q2_wait_v);
     uint64_t p0 = now_ns(), a0 = g_present_alloc_wait_ns;
     int gen = it.gen && it.gen_src && hold_ticks >= 2;
     @autoreleasepool {
@@ -39544,7 +39843,7 @@ static void *present_main(void *arg) {
         fg_owe_clear_locked();   // frame generation: a picture the display link owed before it fell silent is older than this one
         pthread_mutex_unlock(&g_pq_mu);
         int submitted;
-        ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
+        ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v); if (it.q2_wait_v && rec_on()) rec_note_wait(&g_q2_wait_cmt, it.q2_wait_v);
         @autoreleasepool {
             if (it.gen_src) { CFRelease(it.gen_src); it.gen_src = NULL; }
             id<MTLTexture> src = it.src ? CFBridgingRelease(it.src) : nil; it.src = NULL;
@@ -40134,7 +40433,7 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         if (t->serial < EXT_SERIAL) mtl_tex_unpin(t->serial);
         return 0;
     }
-    pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, 0, NULL, flags};
+    pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, !ss && !ev_val && on_sub_thread() ? g_q2_wait_seq : 0, 0, NULL, flags};
     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
     if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); }
     uint64_t tk = ++g_pq_in;

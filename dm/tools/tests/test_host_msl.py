@@ -248,6 +248,51 @@ class HostMSL(unittest.TestCase):
             self.assertIsNone(nsp.decoder_host_key(out))
             build(); self.assertEqual(nsp.decoder_host_key(out), before)
 
+    def test_build_mac_host_tracks_cpp_spirv_cross_header_bytes_and_clears_ccache_on_dry_run(self):
+        nsp = script('build_ipa_from_nsp')
+        self.host_dirs(nsp.HOST_DIRS)
+        out = self.root / 'packed/dmhost'; logs = self.root / 'logs'; logs.mkdir()
+        vk_cpp = self.root / 'dm/gfx/vk/vk_spirv.cpp'; vk_cpp.write_bytes(b'int a = 1;\n')
+        sc_cpp = self.root / 'dm/third_party/spirv-cross/spirv_msl.cpp'; sc_cpp.parent.mkdir(parents=True); sc_cpp.write_bytes(b'int b = 1;\n')
+        sc_hpp = self.root / 'dm/third_party/spirv-cross/spirv_msl.hpp'; sc_hpp.write_bytes(b'#define S 1\n')
+        vk_hdr = self.root / 'dm/third_party/vulkan-headers/include/vulkan/vulkan_core.h'; vk_hdr.parent.mkdir(parents=True); vk_hdr.write_bytes(b'#define V 1\n')
+        sc_lib = self.root / 'dm/host/gen/spirv_cross/libspirv_cross.a'
+        builds, dry_cmds = [], []
+
+        def run(cmd, log, env=None, cwd=None):
+            if f'gen/{GAME}/dmhost' in cmd:
+                builds.append(cmd)
+                built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True)
+                built.write_bytes(f'host {len(builds)}'.encode())
+            else:
+                self.assertIn('gen/spirv_cross/libspirv_cross.a', cmd)
+                sc_lib.parent.mkdir(parents=True, exist_ok=True)
+                sc_lib.write_bytes(sc_cpp.read_bytes() + sc_hpp.read_bytes())
+
+        def command(cmd, **kw):
+            if cmd[0] == 'make':
+                dry_cmds.append(cmd)
+                self.assertIn('CCACHE=', cmd)
+                return NS(returncode=0, stdout=DRY, stderr='')
+            return NS(returncode=0, stdout='test toolchain', stderr='')
+
+        env = dict(self.env, CCACHE='ccache')
+        with patch.object(nsp, 'apple_silicon', return_value=True), patch.object(nsp, 'run', side_effect=run), patch.object(nsp.subprocess, 'run', side_effect=command):
+            nsp.build_mac_host(self.root, out, env, logs, NS(id=GAME))
+            nsp.build_mac_host(self.root, out, env, logs, NS(id=GAME))
+            self.assertEqual(len(builds), 1, 'unchanged inputs should reuse')
+            for label, mutate in (
+                ('vk_spirv.cpp', lambda: vk_cpp.write_bytes(b'int a = 2;\n')),
+                ('spirv_msl.cpp via libspirv_cross.a', lambda: sc_cpp.write_bytes(b'int b = 2;\n')),
+                ('spirv_msl.hpp same-size edit', lambda: sc_hpp.write_bytes(b'#define S 2\n')),
+                ('vulkan_core.h same-size edit', lambda: vk_hdr.write_bytes(b'#define V 2\n')),
+            ):
+                before = len(builds)
+                mutate()
+                nsp.build_mac_host(self.root, out, env, logs, NS(id=GAME))
+                self.assertEqual(len(builds), before + 1, label)
+            self.assertTrue(dry_cmds)
+
 
 if __name__ == '__main__':
     unittest.main()

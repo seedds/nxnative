@@ -2343,6 +2343,29 @@ static void t_ds2_camera_touch(void) {
           "DS2 camera: sensitivity is clamped to 5x");
 
     angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(0.01f); // setter clamps to 0.5x
+    dm_camera_touch_push(0.1f, 0.1f);
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 0.05f) < 1e-5f && fabsf(angles[1] + 0.05f) < 1e-5f,
+          "DS2 camera: sensitivity is clamped to 0.5x");
+
+    angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(NAN); // invalid settings must not poison the multiplier
+    dm_camera_touch_push(NAN, 1.0f);
+    dm_camera_touch_push(0.1f, 0.0f);
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 0.26f) < 1e-5f && angles[1] == 0.0f,
+          "DS2 camera: non-finite sensitivity and touch samples are ignored");
+
+    angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(1.0f);
+    dm_camera_touch_push(8.0f, -8.0f); // queued deltas are bounded to +/-2 normalized units
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 2.0f) < 1e-5f && fabsf(angles[1] - 2.0f) < 1e-5f,
+          "DS2 camera: accumulated touch deltas are bounded");
+
+    angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(2.6f);
     dm_camera_touch_push(0.2f, 0.2f);
     dm_camera_touch_clear();
     g_test_obs(regs, 0);

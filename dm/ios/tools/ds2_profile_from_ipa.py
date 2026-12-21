@@ -56,7 +56,7 @@ def main():
         if manifest.get("chain") != "b-e35f77e5041d":
             raise SystemExit("unexpected original shader chain")
         runtime = rows_from_bytes(z.read(f"{fw}/profile.tsv"))
-        modules = runtime["modules"]
+        modules = one(runtime, "modules", "").split()
         if modules != ["main", "subsdk0", "sdk"]:
             raise SystemExit(f"unexpected module order: {modules}")
         profile = []

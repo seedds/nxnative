@@ -98,7 +98,8 @@ def main():
                 build_ids[module] = match.group(1).lower()
         if build_ids.get("main") != BUILD_ID:
             raise SystemExit("main build ID mismatch")
-        display = one(runtime, "display_version", "1.0.0").split("\t")[-1]
+        display_values = runtime.get("display_version", [BUILD_ID, "1.0.0"])
+        display = display_values[-1] if len(display_values) > 1 else "1.0.0"
         add("build", "\t".join([display, display] + [f"{m}={build_ids[m]}" for m in modules if m in build_ids]))
         add("app_category", "public.app-category.games")
         (args.profile_root / "game.tsv").write_text("\n".join(profile) + "\n", encoding="utf-8")

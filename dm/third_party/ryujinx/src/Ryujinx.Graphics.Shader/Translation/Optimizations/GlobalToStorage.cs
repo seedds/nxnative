@@ -1106,6 +1106,125 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         private const int GmemMapLog2 = 14;
         private const int GmemMapEntryWords = 8;
         private const int GmemRadixWord = (1 << GmemMapLog2) * GmemMapEntryWords;
+        // nxnative: Unified 2-level (1 MiB L1 / 4 KiB L2) header embedded in g_gmem_buf right after the 512-word L0 radix root (dmsh_abi.h DMSH_UMA_HDR_WORD)
+        private const int GmemUmaHdrWord = GmemRadixWord + 512;
+
+        private static Operand EmitGmemV2Mode(EmitterContext context)
+        {
+            return context.Add(Instruction.GmemV2Mode, StorageKind.None, Local());
+        }
+
+        private static Operand LoadMapWord(EmitterContext context, int mapBinding, Operand wordIndex)
+        {
+            return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), wordIndex);
+        }
+
+        // nxnative: branchless Unified 2-level (1 MiB L1 / 4 KiB L2) lookup in g_gmem_buf (FC=1).
+        // Returns (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi) with zero CFG branches.
+        private static (Operand Ok, Operand HostLo, Operand HostHi, Operand MapIdx, Operand ZbLo, Operand ZbHi, Operand HiLo, Operand HiHi)
+            EmitUnifiedLookup(EmitterContext context, int mapBinding, Operand addrLo, Operand addrHi, int accessBytes)
+        {
+            Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
+            Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
+            Operand l1BaseLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 2));
+            Operand l1BaseHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 3));
+            Operand l1SpanLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 4));
+            Operand l1SpanHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 5));
+            Operand l1Off = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 6));
+            Operand l2Off = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 7));
+
+            Operand relLo = context.ISubtract(addrLo, l1BaseLo);
+            Operand relBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(addrLo, l1BaseLo), Const(1), Const(0));
+            Operand relHi = context.ISubtract(context.ISubtract(addrHi, l1BaseHi), relBorrow);
+
+            Operand inSpan = context.BitwiseOr(
+                context.ICompareLessUnsigned(relHi, l1SpanHi),
+                context.BitwiseAnd(context.ICompareEqual(relHi, l1SpanHi), context.ICompareLessUnsigned(relLo, l1SpanLo)));
+
+            Operand l1Idx = context.BitwiseOr(context.ShiftLeft(relHi, Const(12)), context.ShiftRightU32(relLo, Const(20)));
+            Operand safeL1Idx = context.ConditionalSelect(inSpan, l1Idx, Const(0));
+            Operand l2Blk = context.ConditionalSelect(inSpan, LoadMapWord(context, mapBinding, context.IAdd(l1Off, safeL1Idx)), Const(0));
+
+            Operand l2Idx = context.BitwiseAnd(context.ShiftRightU32(addrLo, Const(12)), Const(255));
+            Operand leafIdx = context.BitwiseOr(context.ShiftLeft(l2Blk, Const(8)), l2Idx);
+            Operand leafBase = context.IAdd(l2Off, context.ShiftLeft(leafIdx, Const(2)));
+
+            Operand deltaLo = LoadMapWord(context, mapBinding, leafBase);
+            Operand deltaHi = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(1)));
+            Operand hiLo = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(2)));
+            Operand hiHiK = LoadMapWord(context, mapBinding, context.IAdd(leafBase, Const(3)));
+
+            Operand hiHi = context.BitwiseAnd(hiHiK, Const(0xffff));
+            Operand mapIdx = context.ShiftRightU32(hiHiK, Const(16));
+
+            Operand addrLtHi = context.BitwiseOr(
+                context.ICompareLessUnsigned(addrHi, hiHi),
+                context.BitwiseAnd(context.ICompareEqual(addrHi, hiHi), context.ICompareLessUnsigned(addrLo, hiLo)));
+
+            Operand ok;
+            if (accessBytes <= 1)
+            {
+                ok = addrLtHi;
+            }
+            else
+            {
+                Operand remLo = context.ISubtract(hiLo, addrLo);
+                Operand remBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(hiLo, addrLo), Const(1), Const(0));
+                Operand remHi = context.ISubtract(context.ISubtract(hiHi, addrHi), remBorrow);
+                Operand remGeSpan = context.BitwiseOr(
+                    context.ICompareNotEqual(remHi, Const(0)),
+                    context.ICompareGreaterOrEqualUnsigned(remLo, Const(accessBytes)));
+                ok = context.BitwiseAnd(addrLtHi, remGeSpan);
+            }
+
+            Operand hostLo = context.IAdd(addrLo, deltaLo);
+            Operand hostCarry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLo, addrLo), Const(1), Const(0));
+            Operand hostHi = context.IAdd(context.IAdd(addrHi, deltaHi), hostCarry);
+
+            return (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi);
+        }
+
+        // nxnative: branchless Mode 1 single-base lookup via m1_hook in g_gmem_buf (FC=2).
+        // Fails closed (ok=false) when m1_hi == 0 (sparse or multi-delta pools).
+        private static (Operand Ok, Operand HostLo, Operand HostHi, Operand MapIdx, Operand ZbLo, Operand ZbHi, Operand HiLo, Operand HiHi)
+            EmitMode1Lookup(EmitterContext context, int mapBinding, Operand addrLo, Operand addrHi, int accessBytes)
+        {
+            Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
+            Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
+            Operand deltaLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 8));
+            Operand deltaHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 9));
+            Operand loLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 10));
+            Operand loHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 11));
+            Operand hiLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 12));
+            Operand hiHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 13));
+            Operand flagsK = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 14));
+            Operand mapIdx = context.ShiftRightU32(flagsK, Const(16));
+
+            Operand geLo = context.BitwiseOr(
+                context.ICompareGreaterUnsigned(addrHi, loHi),
+                context.BitwiseAnd(context.ICompareEqual(addrHi, loHi), context.ICompareGreaterOrEqualUnsigned(addrLo, loLo)));
+            Operand ltHi = context.BitwiseOr(
+                context.ICompareLessUnsigned(addrHi, hiHi),
+                context.BitwiseAnd(context.ICompareEqual(addrHi, hiHi), context.ICompareLessUnsigned(addrLo, hiLo)));
+
+            Operand ok = context.BitwiseAnd(geLo, ltHi);
+            if (accessBytes > 1)
+            {
+                Operand remLo = context.ISubtract(hiLo, addrLo);
+                Operand remBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(hiLo, addrLo), Const(1), Const(0));
+                Operand remHi = context.ISubtract(context.ISubtract(hiHi, addrHi), remBorrow);
+                Operand remGeSpan = context.BitwiseOr(
+                    context.ICompareNotEqual(remHi, Const(0)),
+                    context.ICompareGreaterOrEqualUnsigned(remLo, Const(accessBytes)));
+                ok = context.BitwiseAnd(ok, remGeSpan);
+            }
+
+            Operand hostLo = context.IAdd(addrLo, deltaLo);
+            Operand hostCarry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLo, addrLo), Const(1), Const(0));
+            Operand hostHi = context.IAdd(context.IAdd(addrHi, deltaHi), hostCarry);
+
+            return (ok, hostLo, hostHi, mapIdx, zbLo, zbHi, hiLo, hiHi);
+        }
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
         // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
@@ -1171,14 +1290,80 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             Operand lblSkip = Label();
+            Operand lblV0 = Label();
+            Operand lblV2 = Label();
+            Operand lblEmitOp = Label();
 
-            // Look up the pool entry directly through the loop-free 4-level radix table (dmsh_raw_find, kept inline with zero software register cache).
-            Operand foundIdx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, addrLow, addrHigh);
-            context.BranchIfFalse(lblSkip, context.ICompareNotEqual(foundIdx, Const(0)));
-            Operand found = context.IMultiply(foundIdx, Const(GmemMapEntryWords));
-            Operand deltaLo = MapWord(found, 4);
-            Operand deltaHi = MapWord(found, 5);
-            Operand selected = writes ? foundIdx : null;
+            Operand wordLow = isSmall ? context.BitwiseAnd(addrLow, Const(~3)) : addrLow;
+            int accessBytes = isSmall ? 4 : RawAccessBytes(operation.StorageKind, vectorCount);
+
+            Operand hostLow = Local();
+            Operand hostHigh = Local();
+            Operand selected = writes ? Local() : null;
+
+            // Dispatch on DMSH_GMEM_V2_FC (236): constant-folded by Metal at pipeline compile time.
+            Operand gmemMode = EmitGmemV2Mode(context);
+            context.BranchIfTrue(lblV0, context.ICompareEqual(gmemMode, Const(0)));
+            context.BranchIfTrue(lblV2, context.ICompareEqual(gmemMode, Const(2)));
+
+            // FC=1: Unified 2-level 1 MiB / 4 KiB gmem_map in g_gmem_buf (0 CFG branches on reads, direct leaf.y>>48 gmem_log on writes)
+            {
+                var r1 = EmitUnifiedLookup(context, mapBinding, wordLow, addrHigh, accessBytes);
+                if (writes)
+                {
+                    context.BranchIfFalse(lblSkip, r1.Ok);
+                    context.Copy(hostLow, r1.HostLo);
+                    context.Copy(hostHigh, r1.HostHi);
+                    context.Copy(selected, r1.MapIdx);
+                }
+                else
+                {
+                    context.Copy(hostLow, context.ConditionalSelect(r1.Ok, r1.HostLo, r1.ZbLo));
+                    context.Copy(hostHigh, context.ConditionalSelect(r1.Ok, r1.HostHi, r1.ZbHi));
+                }
+                context.Branch(lblEmitOp);
+            }
+
+            // FC=2: Mode 1 single-base m1_hook in g_gmem_buf (fails closed on sparse / multi-delta pools)
+            context.MarkLabel(lblV2);
+            {
+                var r2 = EmitMode1Lookup(context, mapBinding, wordLow, addrHigh, accessBytes);
+                if (writes)
+                {
+                    context.BranchIfFalse(lblSkip, r2.Ok);
+                    context.Copy(hostLow, r2.HostLo);
+                    context.Copy(hostHigh, r2.HostHi);
+                    context.Copy(selected, r2.MapIdx);
+                }
+                else
+                {
+                    context.Copy(hostLow, context.ConditionalSelect(r2.Ok, r2.HostLo, r2.ZbLo));
+                    context.Copy(hostHigh, context.ConditionalSelect(r2.Ok, r2.HostHi, r2.ZbHi));
+                }
+                context.Branch(lblEmitOp);
+            }
+
+            // FC=0: origin/main 4-level radix directory (bit-exact)
+            context.MarkLabel(lblV0);
+            {
+                // Look up the pool entry directly through the loop-free 4-level radix table (dmsh_raw_find, kept inline with zero software register cache).
+                Operand foundIdx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, addrLow, addrHigh);
+                context.BranchIfFalse(lblSkip, context.ICompareNotEqual(foundIdx, Const(0)));
+                Operand found = context.IMultiply(foundIdx, Const(GmemMapEntryWords));
+                Operand deltaLo = MapWord(found, 4);
+                Operand deltaHi = MapWord(found, 5);
+                if (writes)
+                {
+                    context.Copy(selected, foundIdx);
+                }
+                Operand hLo = context.IAdd(wordLow, deltaLo);
+                Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(hLo, wordLow), Const(1), Const(0));
+                Operand hHi = context.IAdd(context.IAdd(addrHigh, deltaHi), carry);
+                context.Copy(hostLow, hLo);
+                context.Copy(hostHigh, hHi);
+            }
+
+            context.MarkLabel(lblEmitOp);
 
             if (writes)
             {
@@ -1190,12 +1375,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.AtomicOr(StorageKind.StorageBuffer, logBinding, Const(0), word, bit);
                 context.MarkLabel(lblLogged);
             }
-
-            // A small integer is read or written in its 32-bit word
-            Operand wordLow = isSmall ? context.BitwiseAnd(addrLow, Const(~3)) : addrLow;
-            Operand hostLow = context.IAdd(wordLow, deltaLo);
-            Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLow, wordLow), Const(1), Const(0));
-            Operand hostHigh = context.IAdd(context.IAdd(addrHigh, deltaHi), carry);
 
             Operand resultValue = null;
 
@@ -2459,6 +2638,107 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             int[] baseMem = resourceManager.GetRawBaseMemory();
 
+            Operand lblV0 = Label();
+            Operand lblV2 = Label();
+            Operand gmemMode = EmitGmemV2Mode(context);
+            context.BranchIfTrue(lblV0, context.ICompareEqual(gmemMode, Const(0)));
+            context.BranchIfTrue(lblV2, context.ICompareEqual(gmemMode, Const(2)));
+
+            // FC=1: 5-reg zero_bank page-split dmsh_raw_base (base0Lo, base0Hi, base1Lo, base1Hi, cut)
+            {
+                var r0 = EmitUnifiedLookup(context, mapBinding, startLo, startHi, 1);
+                Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
+                Operand ok0 = context.BitwiseAnd(r0.Ok, hasNeed);
+                Operand b0Lo = context.ConditionalSelect(ok0, r0.HostLo, r0.ZbLo);
+                Operand b0Hi = context.ConditionalSelect(ok0, r0.HostHi, r0.ZbHi);
+
+                Operand rem0Lo = context.ISubtract(r0.HiLo, startLo);
+                Operand rem0Borrow = context.ConditionalSelect(context.ICompareLessUnsigned(r0.HiLo, startLo), Const(1), Const(0));
+                Operand rem0Hi = context.ISubtract(context.ISubtract(r0.HiHi, startHi), rem0Borrow);
+                Operand rem0 = context.ConditionalSelect(context.ICompareNotEqual(rem0Hi, Const(0)), Const(-1), rem0Lo);
+
+                Operand pageSplit = context.ISubtract(Const(4096), context.BitwiseAnd(startLo, Const(4095)));
+                Operand spV1 = context.ConditionalSelect(ok0, rem0, pageSplit);
+                Operand needS1 = context.BitwiseAnd(hasNeed, context.ICompareLessUnsigned(spV1, maxNeed));
+
+                Operand lblV1Straddle = Label();
+                context.BranchIfTrue(lblV1Straddle, needS1);
+
+                context.Store(StorageKind.LocalMemory, baseMem[0], b0Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[1], b0Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[2], b0Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[3], b0Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[4], Const(4096));
+                context.Store(StorageKind.LocalMemory, baseMem[5], Const(0));
+                context.Return(Const(4096));
+
+                context.MarkLabel(lblV1Straddle);
+                Operand p1LoV1 = context.IAdd(startLo, spV1);
+                Operand p1CarryV1 = context.ConditionalSelect(context.ICompareLessUnsigned(p1LoV1, startLo), Const(1), Const(0));
+                Operand p1HiV1 = context.IAdd(startHi, p1CarryV1);
+                var r1 = EmitUnifiedLookup(context, mapBinding, p1LoV1, p1HiV1, 1);
+                // r1.Host = p1 + delta1 = start + spV1 + delta1 -> base1 = r1.Host - spV1 = start + delta1
+                Operand h1LoV1 = context.ISubtract(r1.HostLo, spV1);
+                Operand h1BorrowV1 = context.ConditionalSelect(context.ICompareLessUnsigned(r1.HostLo, spV1), Const(1), Const(0));
+                Operand h1HiV1 = context.ISubtract(r1.HostHi, h1BorrowV1);
+                Operand b1Lo = context.ConditionalSelect(r1.Ok, h1LoV1, r0.ZbLo);
+                Operand b1Hi = context.ConditionalSelect(r1.Ok, h1HiV1, r0.ZbHi);
+
+                context.Store(StorageKind.LocalMemory, baseMem[0], b0Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[1], b0Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[2], b1Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[3], b1Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[4], spV1);
+                context.Store(StorageKind.LocalMemory, baseMem[5], Const(0));
+                context.Return(spV1);
+            }
+
+            // FC=2: Mode 1 m1_hook dmsh_raw_base (handles both in-bounds and LCD-before-m1_lo straddles branchlessly)
+            context.MarkLabel(lblV2);
+            {
+                var r2 = EmitMode1Lookup(context, mapBinding, startLo, startHi, 1);
+                Operand m1LoLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 10));
+                Operand m1LoHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 11));
+                Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
+                Operand ok2 = context.BitwiseAnd(r2.Ok, hasNeed);
+
+                Operand rem2Lo = context.ISubtract(r2.HiLo, startLo);
+                Operand rem2Borrow = context.ConditionalSelect(context.ICompareLessUnsigned(r2.HiLo, startLo), Const(1), Const(0));
+                Operand rem2Hi = context.ISubtract(context.ISubtract(r2.HiHi, startHi), rem2Borrow);
+                Operand rem2 = context.ConditionalSelect(context.ICompareNotEqual(rem2Hi, Const(0)), Const(-1), rem2Lo);
+
+                // LCD-hoisted anchor before m1_lo straddling into [m1_lo, m1_hi): m1_lo < m1_hi fails closed when m1_hi == 0.
+                Operand m1NonEmpty = context.BitwiseOr(
+                    context.ICompareLessUnsigned(m1LoHi, r2.HiHi),
+                    context.BitwiseAnd(context.ICompareEqual(m1LoHi, r2.HiHi), context.ICompareLessUnsigned(m1LoLo, r2.HiLo)));
+                Operand ltLo = context.BitwiseOr(
+                    context.ICompareLessUnsigned(startHi, m1LoHi),
+                    context.BitwiseAnd(context.ICompareEqual(startHi, m1LoHi), context.ICompareLessUnsigned(startLo, m1LoLo)));
+                Operand gapLo = context.ISubtract(m1LoLo, startLo);
+                Operand gapBorrow = context.ConditionalSelect(context.ICompareLessUnsigned(m1LoLo, startLo), Const(1), Const(0));
+                Operand gapHi = context.ISubtract(context.ISubtract(m1LoHi, startHi), gapBorrow);
+                Operand gap = context.ConditionalSelect(context.ICompareNotEqual(gapHi, Const(0)), Const(-1), gapLo);
+                Operand straddleLo = context.BitwiseAnd(
+                    context.BitwiseAnd(hasNeed, context.BitwiseAnd(m1NonEmpty, ltLo)),
+                    context.ICompareLessUnsigned(gap, maxNeed));
+
+                Operand b0Lo = context.ConditionalSelect(ok2, r2.HostLo, r2.ZbLo);
+                Operand b0Hi = context.ConditionalSelect(ok2, r2.HostHi, r2.ZbHi);
+                Operand b1Lo = context.ConditionalSelect(straddleLo, r2.HostLo, r2.ZbLo);
+                Operand b1Hi = context.ConditionalSelect(straddleLo, r2.HostHi, r2.ZbHi);
+                Operand cut2 = context.ConditionalSelect(ok2, rem2, context.ConditionalSelect(straddleLo, gap, Const(4096)));
+
+                context.Store(StorageKind.LocalMemory, baseMem[0], b0Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[1], b0Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[2], b1Lo);
+                context.Store(StorageKind.LocalMemory, baseMem[3], b1Hi);
+                context.Store(StorageKind.LocalMemory, baseMem[4], cut2);
+                context.Store(StorageKind.LocalMemory, baseMem[5], Const(0));
+                context.Return(cut2);
+            }
+
+            // FC=0: origin/main 4-level radix dmsh_raw_base (bit-exact)
+            context.MarkLabel(lblV0);
             Operand r0Local = Local();
             Operand lblStraddle = Label();
             Operand lblUnmapped = Label();
@@ -2566,7 +2846,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // Zero-call inline load helper for coalesced raw loads: checks entry 0 (fast path), else entry 1 (4 KiB boundary straddle), else 0.
         // Takes no gmem_map binding and makes no noinline calls, so Metal/LLVM keeps all struct loads straight-line with zero register clobbers.
-        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, StorageKind kind, int vectorCount)
+        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, int mapBinding, StorageKind kind, int vectorCount)
         {
             var key = (kind, vectorCount);
             if (gtsContext.RawOffFunctions.TryGetValue(key, out int id))
@@ -2587,34 +2867,86 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand r1 = Argument(6);
             Operand delta = Argument(7);
 
-            Operand need = context.IAdd(delta, Const(accessBytes));
-            Operand in0 = context.ICompareLessOrEqualUnsigned(need, r0);
-            Operand in1 = context.BitwiseAnd(
+            Operand EmitLoadAt(Operand ptrLo, Operand ptrHi)
+            {
+                if (vectorCount > 1)
+                {
+                    return context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), ptrLo, ptrHi, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()), delta);
+                }
+                if (isSmall)
+                {
+                    Operand rawWord = context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), ptrLo, ptrHi, delta, Const(1));
+                    return EmitSmallIntExtract(context, kind, rawWord, context.IAdd(ptrLo, delta));
+                }
+                return context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), ptrLo, ptrHi, delta);
+            }
+
+            Operand lblV0 = Label();
+            Operand lblV2 = Label();
+            Operand gmemMode = EmitGmemV2Mode(context);
+            context.BranchIfTrue(lblV0, context.ICompareEqual(gmemMode, Const(0)));
+            context.BranchIfTrue(lblV2, context.ICompareEqual(gmemMode, Const(2)));
+
+            // FC=1: 0-diamond branchless 5-reg zero_bank LoadRawOff (uses only h0Lo, h0Hi, h1Lo, h1Hi, split; r0 & r1 dead)
+            {
+                Operand in0 = context.ICompareLessUnsigned(delta, split);
+                Operand useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
+                Operand useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
+                if (accessBytes > 1)
+                {
+                    Operand need = context.IAdd(delta, Const(accessBytes));
+                    Operand diffBase = context.BitwiseOr(
+                        context.ICompareNotEqual(h0Lo, h1Lo),
+                        context.ICompareNotEqual(h0Hi, h1Hi));
+                    Operand badStraddle = context.BitwiseAnd(
+                        context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
+                        diffBase);
+                    Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
+                    Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
+                    useLo = context.ConditionalSelect(badStraddle, zbLo, useLo);
+                    useHi = context.ConditionalSelect(badStraddle, zbHi, useHi);
+                }
+                context.Return(EmitLoadAt(useLo, useHi));
+            }
+
+            // FC=2: 0-diamond branchless Mode 1 LoadRawOff (handles both in-bounds tail and LCD-before-m1_lo straddles)
+            context.MarkLabel(lblV2);
+            {
+                Operand in0 = context.ICompareLessUnsigned(delta, split);
+                Operand useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
+                Operand useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
+                if (accessBytes > 1)
+                {
+                    Operand need = context.IAdd(delta, Const(accessBytes));
+                    Operand diffBase = context.BitwiseOr(
+                        context.ICompareNotEqual(h0Lo, h1Lo),
+                        context.ICompareNotEqual(h0Hi, h1Hi));
+                    Operand badStraddle = context.BitwiseAnd(
+                        context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
+                        diffBase);
+                    Operand zbLo = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 0));
+                    Operand zbHi = LoadMapWord(context, mapBinding, Const(GmemUmaHdrWord + 1));
+                    useLo = context.ConditionalSelect(badStraddle, zbLo, useLo);
+                    useHi = context.ConditionalSelect(badStraddle, zbHi, useHi);
+                }
+                context.Return(EmitLoadAt(useLo, useHi));
+            }
+
+            // FC=0: origin/main LoadRawOff (bit-exact)
+            context.MarkLabel(lblV0);
+            Operand need0 = context.IAdd(delta, Const(accessBytes));
+            Operand in0_v0 = context.ICompareLessOrEqualUnsigned(need0, r0);
+            Operand in1_v0 = context.BitwiseAnd(
                 context.ICompareGreaterOrEqualUnsigned(delta, split),
-                context.ICompareLessOrEqualUnsigned(need, r1));
-            Operand valid = context.BitwiseOr(in0, in1);
+                context.ICompareLessOrEqualUnsigned(need0, r1));
+            Operand valid = context.BitwiseOr(in0_v0, in1_v0);
 
             Operand lblZero = Label();
             context.BranchIfFalse(lblZero, valid);
 
-            Operand useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
-            Operand useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
-
-            Operand res;
-            if (vectorCount > 1)
-            {
-                res = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), useLo, useHi, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()), delta);
-            }
-            else if (isSmall)
-            {
-                Operand rawWord = context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), useLo, useHi, delta, Const(1));
-                res = EmitSmallIntExtract(context, kind, rawWord, context.IAdd(useLo, delta));
-            }
-            else
-            {
-                res = context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), useLo, useHi, delta);
-            }
-            context.Return(res);
+            Operand useLo0 = context.ConditionalSelect(in0_v0, h0Lo, h1Lo);
+            Operand useHi0 = context.ConditionalSelect(in0_v0, h0Hi, h1Hi);
+            context.Return(EmitLoadAt(useLo0, useHi0));
 
             context.MarkLabel(lblZero);
             for (int k = 0; k < vectorCount - 1; k++)
@@ -2736,6 +3068,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
 
                 int maxNeed = g.MaxEnd - g.MinOff;
+                Operand effMaxNeed = Const(maxNeed);
+                Operand noWrap = null;
+                if (effDyn != null && !DynOffCannotWrap(effDyn, g.MinOff, g.MaxOff))
+                {
+                    uint maxSpan = (uint)(g.MaxOff - g.MinOff);
+                    if (maxSpan > 0)
+                    {
+                        noWrap = Local();
+                        effMaxNeed = Local();
+                        EmitSetup(new Operation(Instruction.CompareLessOrEqualU32, noWrap, d0, Const(unchecked((int)(uint.MaxValue - maxSpan)))));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, effMaxNeed, noWrap, Const(maxNeed), Const(0)));
+                    }
+                }
+
                 int baseFn = GetRawBaseFunction(gtsContext, resourceManager, mapBinding);
                 int[] baseMem = resourceManager.GetRawBaseMemory();
                 Operand rawR0 = Local();
@@ -2745,7 +3091,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Operand h1Hi = Local();
                 Operand split = Local();
                 Operand rawR1 = Local();
-                EmitSetup(new Operation(Instruction.Call, rawR0, Const(baseFn), startLo, startHi, Const(maxNeed)));
+                EmitSetup(new Operation(Instruction.Call, rawR0, Const(baseFn), startLo, startHi, effMaxNeed));
                 EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h0Lo, Const(baseMem[0])));
                 EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h0Hi, Const(baseMem[1])));
                 EmitSetup(new Operation(Instruction.Load, StorageKind.LocalMemory, h1Lo, Const(baseMem[2])));
@@ -2755,18 +3101,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 Operand r0 = rawR0;
                 Operand r1 = rawR1;
-                if (effDyn != null && !DynOffCannotWrap(effDyn, g.MinOff, g.MaxOff))
+                if (noWrap != null)
                 {
-                    uint maxSpan = (uint)(g.MaxOff - g.MinOff);
-                    if (maxSpan > 0)
-                    {
-                        Operand noWrap = Local();
-                        r0 = Local();
-                        r1 = Local();
-                        EmitSetup(new Operation(Instruction.CompareLessOrEqualU32, noWrap, d0, Const(unchecked((int)(uint.MaxValue - maxSpan)))));
-                        EmitSetup(new Operation(Instruction.ConditionalSelect, r0, noWrap, rawR0, Const(0)));
-                        EmitSetup(new Operation(Instruction.ConditionalSelect, r1, noWrap, rawR1, Const(0)));
-                    }
+                    r0 = Local();
+                    r1 = Local();
+                    EmitSetup(new Operation(Instruction.ConditionalSelect, r0, noWrap, rawR0, Const(0)));
+                    EmitSetup(new Operation(Instruction.ConditionalSelect, r1, noWrap, rawR1, Const(0)));
                 }
 
                 g.H0Lo = h0Lo;
@@ -2781,7 +3121,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int vectorCount = (operation.StorageKind == StorageKind.GlobalMemory && operation.GlobalVectorCount > 1 && operation.GlobalVectorWord == 0)
                 ? operation.GlobalVectorCount
                 : 1;
-            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, operation.StorageKind, vectorCount);
+            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, mapBinding, operation.StorageKind, vectorCount);
 
             Operand ret = Local();
             Operation callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta));

@@ -28,6 +28,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
 #endif
 #include "nvn_aniso.h"
+#include "nvn_gmem_v2.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -13162,15 +13163,61 @@ enum {
     FN_OFF_BORDER = 1, FN_OFF_BIAS_Z0 = 2, FN_OFF_POOL_MARK = 4, FN_OFF_SPARSE = 8, FN_OFF_SB = 16,
     FN_OFF_MASK = FN_OFF_BORDER | FN_OFF_BIAS_Z0 | FN_OFF_POOL_MARK | FN_OFF_SPARSE | FN_OFF_SB,
     FN_SPEC_BZ = 32, FN_SPEC_ROP = 64,
+    FN_GMEM_V2_SHIFT = 48, FN_GMEM_V2_MASK = 3,   // bits 48..49: DMSH_GMEM_V2_FC (0=radix, 1=unified L1/L2, 2=mode1 m1_hook)
 };
+static inline uint32_t fn_off_gmem_v2(uint64_t off) { return (uint32_t)((off >> FN_GMEM_V2_SHIFT) & FN_GMEM_V2_MASK); }
+static inline uint64_t fn_off_with_gmem(uint64_t off, uint32_t v2) { return (off & ~((uint64_t)FN_GMEM_V2_MASK << FN_GMEM_V2_SHIFT)) | (((uint64_t)(v2 & FN_GMEM_V2_MASK)) << FN_GMEM_V2_SHIFT); }
 static inline uint64_t fn_off_blend(uint32_t mask, uint32_t bz, uint32_t rop) {
     return ((uint64_t)mask & FN_OFF_MASK) | FN_SPEC_BZ | FN_SPEC_ROP | ((uint64_t)(bz & 0xffffu) << 8) | ((uint64_t)(rop & 0xffffffu) << 24);
 }
 static inline uint64_t fn_off_canon(uint64_t off) {
-    uint64_t m = off & FN_OFF_MASK;
+    uint64_t m = (off & FN_OFF_MASK) | (off & ((uint64_t)FN_GMEM_V2_MASK << FN_GMEM_V2_SHIFT));
     if (off & FN_SPEC_BZ) m |= FN_SPEC_BZ | (off & (0xffffull << 8));
     if (off & FN_SPEC_ROP) m |= FN_SPEC_ROP | (off & (0xffffffull << 24));
     return m;
+}
+// Temporary A/B measurement switch for DMSH_GMEM_V2_FC (236): DM_NVN_GMEM_V2=0|1|2|ab|ab1 (default 0).
+// Pure atomic config read (never locks or calls gmem_map during draw encoding / pso_key_fill).
+// Encoded config: 0=FC0, 1=FC1, 2=FC2, >=3: sw_mode() encoding with bit 30 indicating target=2 (ab1) vs target=1 (ab).
+static _Atomic int g_gmem_v2_cfg = -1;
+static int gmem_v2_cfg_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_NVN_GMEM_V2");
+        int cfg = 0;
+        if (e && *e) {
+            if (!strcmp(e, "1")) cfg = 1;
+            else if (!strcmp(e, "2")) cfg = 2;
+            else if (!strcmp(e, "ab1")) {
+                int sm = sw_mode("DM_NVN_GMEM_V2", 0);
+                cfg = (sm >= 2) ? (sm | (1 << 30)) : (sm ? 2 : 0);
+            } else if (!strncmp(e, "ab", 2)) {
+                int sm = sw_mode("DM_NVN_GMEM_V2", 0);
+                cfg = (sm >= 2) ? sm : (sm ? 1 : 0);
+            }
+        }
+        atomic_store_explicit(&g_gmem_v2_cfg, cfg, memory_order_release);
+        if (cfg) MLOG("DM_NVN_GMEM_V2=%s: raw global memory FC=%s", e, cfg == 1 ? "1 (unified L1/L2)" : cfg == 2 ? "2 (mode1 m1_hook)" : (cfg & (1 << 30)) ? "ab1 (0/2)" : "ab (0/1)");
+    });
+    return atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
+}
+static inline int gmem_v2_want(void) {
+    int cfg = atomic_load_explicit(&g_gmem_v2_cfg, memory_order_acquire);
+    if (__builtin_expect(cfg < 0, 0)) cfg = gmem_v2_cfg_init();
+    if (cfg <= 2) return cfg;
+    int tgt = (cfg & (1 << 30)) ? 2 : 1;
+    int sm = cfg & ~(1 << 30);
+    return sw_on(sm) ? tgt : 0;
+}
+static inline int gmem_v2_has_raw(NvShader *sh) {
+    if (!sh) return 0;
+    for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_GMEM) return 1;
+    return 0;
+}
+static inline int gmem_v2_want3(NvShader *a, NvShader *b, NvShader *c) {
+    int v = gmem_v2_want();
+    if (!v) return 0;
+    return (gmem_v2_has_raw(a) || gmem_v2_has_raw(b) || gmem_v2_has_raw(c)) ? v : 0;
 }
 static inline uint32_t fn_off_bz(uint64_t off) { return (off & FN_SPEC_BZ) ? (uint32_t)((off >> 8) & 0xffffu) : DMSH_BLEND_FC_DYNAMIC; }
 static inline uint32_t fn_off_rop(uint64_t off) { return (off & FN_SPEC_ROP) ? (uint32_t)((off >> 24) & 0xffffffu) : DMSH_BLEND_FC_DYNAMIC; }
@@ -13580,6 +13627,7 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
     if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, NO);
+    if (fc[@"dm_gmem_v2_tmp"]) fc_set_uint(cv, DMSH_GMEM_V2_FC, 0);
     fc_set_mwa(cv, fc);
     return fn_spec(lib, name, cv, e);
 }
@@ -13621,7 +13669,7 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
     FnOffSet *set = objc_getAssociatedObject(fd, &g_fn_off_tag);
     if (!set) { set = [FnOffSet new]; objc_setAssociatedObject(fd, &g_fn_off_tag, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     FnOff *o = nil;
-    if (!(off & (FN_SPEC_BZ | FN_SPEC_ROP))) {
+    if (!(off & (FN_SPEC_BZ | FN_SPEC_ROP)) && !fn_off_gmem_v2(off)) {
         o = set->m[off & FN_OFF_MASK]; if (!o) o = set->m[off & FN_OFF_MASK] = [FnOff new];
     } else {
         if (!set->blend) set->blend = [NSMutableDictionary dictionary];
@@ -13646,7 +13694,9 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         NSDictionary *fc = ld ? [ld.library newFunctionWithName:ld.name].functionConstantsDictionary : nil;   // the entry's, not f's: a specialized f lists no constants
         int border = (off & FN_OFF_BORDER) && fc[@"dm_border_off"], bz0 = (off & FN_OFF_BIAS_Z0) && fc[@"dm_bc_z0"], pmark = (off & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (off & FN_OFF_SPARSE) && fc[@"dm_sparse_off"], sbf = (off & FN_OFF_SB) && fc[@"dm_sb_fits"];
         int bz_sp = (off & FN_SPEC_BZ) && fc[@"dm_bz_fc"], rop_sp = (off & FN_SPEC_ROP) && fc[@"dm_rop_fc"];
-        if (!border && !bz0 && !pmark && !sparse && !sbf && !bz_sp && !rop_sp) { o->none = 1; return nil; }
+        uint32_t gv2 = fn_off_gmem_v2(off);
+        int gv2_sp = gv2 && fc[@"dm_gmem_v2_tmp"];
+        if (!border && !bz0 && !pmark && !sparse && !sbf && !bz_sp && !rop_sp && !gv2_sp) { o->none = 1; return nil; }
         if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
         if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
         if (bz0) fc_set_bool(cv, DMSH_BIAS_Z0_FC, YES);
@@ -13655,6 +13705,7 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
         if (sbf) fc_set_bool(cv, DMSH_SB_FITS_FC, YES);
         if (bz_sp) fc_set_uint(cv, DMSH_BLEND_ZERO_FC, fn_off_bz(off));
         if (rop_sp) fc_set_uint(cv, DMSH_BLEND_ROUND_FC, fn_off_rop(off));
+        if (gv2_sp) fc_set_uint(cv, DMSH_GMEM_V2_FC, gv2);
         o->cv = cv; o->d4 = fn4_spec_desc(ld, cv);
         return o;
     }
@@ -20295,10 +20346,10 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
     // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
     NSDictionary *fc = [l.library newFunctionWithName:l.name].functionConstantsDictionary;
     if (!fc.count) return 0;
-    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_mwa3_fc"]) return 0;
+    for (NSString *k in fc) if (![k isEqualToString:@"dm_border_off"] && ![k isEqualToString:@"dm_bz_fc"] && ![k isEqualToString:@"dm_rop_fc"] && ![k isEqualToString:@"dm_pool_mark_off"] && ![k isEqualToString:@"dm_sparse_off"] && ![k isEqualToString:@"dm_sb_fits"] && ![k isEqualToString:@"dm_mwa3_fc"] && ![k isEqualToString:@"dm_gmem_v2_tmp"]) return 0;
     return 1;
 }
-static id<MTLComputePipelineState> cps_new_b_a(id<MTLFunction> f, int off, NSError **e, int *archived_out) {   // off: without the border corrections (fn_off), the common dispatch's
+static id<MTLComputePipelineState> cps_new_b_a(id<MTLFunction> f, uint64_t off, NSError **e, int *archived_out) {   // off: without the border corrections (fn_off), the common dispatch's
     if (archived_out) *archived_out = 0;
     pso4_init();
     MTL4FunctionDescriptor *fd = fn4_of_b(f, off); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
@@ -20355,7 +20406,7 @@ static id<MTLComputePipelineState> cps_new_b_a(id<MTLFunction> f, int off, NSErr
     if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d, 0); }
     return ps;
 }
-static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError **e) { return cps_new_b_a(f, off, e, NULL); }
+static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, uint64_t off, NSError **e) { return cps_new_b_a(f, off, e, NULL); }
 static id<MTLComputePipelineState> cps_new(id<MTLFunction> f, NSError **e) { return cps_new_b(f, 0, e); }
 // Writes one or a wave of completed flush periods as the next archive file(s), on g_arch_q once every compile in each period has returned
 static void arch_compact_finish(void);
@@ -20983,7 +21034,7 @@ static inline uint64_t pso_off(const pso_key *k, NvShader *fs, int merged) {
     __unsafe_unretained NvShader *vs = (__bridge NvShader *)k->vs;
     uint32_t mask = (k->border ? 0u : FN_OFF_BORDER) | (k->bias_clamp && vs && vs->depth_zero ? FN_OFF_BIAS_Z0 : 0u) |
                     (k->pool_mark_off ? FN_OFF_POOL_MARK : 0u) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB);
-    if (!fs || k->bias_clamp || !fs->has_bz) return mask;
+    if (!fs || k->bias_clamp || !fs->has_bz) return fn_off_with_gmem(mask, k->gmem_v2);
     const uint8_t *lm = merged ? k->lmap : NULL;
     uint32_t bz = bz_word_for(k->cfmt, lm, k->blend_en, k->blend);
     uint32_t rop = rop_word_for(k->cfmt, lm, k->blend_en, k->blend, k->logic != 0);
@@ -20995,7 +21046,7 @@ static inline uint64_t pso_off(const pso_key *k, NvShader *fs, int merged) {
         }
         bz &= bm; rop &= rm;
     }
-    return fn_off_blend(mask, bz, rop);
+    return fn_off_with_gmem(fn_off_blend(mask, bz, rop), k->gmem_v2);
 }
 // Bounded c[0] storage-buffer length-table tests (Ryujinx TranslationFlags.MetalStorageBounds) only change a result when a binding is not an aligned SBUFP / UBOP of known size
 // inside the Metal buffer that holds it (sblen_put_len). Shaders with bounded storage buffers (SBUFP / UBOP / SBUFU / SBUFQ; rf.sblen_fits) declare dm_sb_fits (DMSH_SB_FITS_FC = 223);
@@ -21013,8 +21064,9 @@ static inline int sb_checked_need3(NvShader *a, NvShader *b, NvShader *c) {
 static inline int sb_checked_need(NvShader *vs, NvShader *fs) {
     return sb_checked_need3(NULL, vs, fs);
 }
-static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
-    return (border ? 0 : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0) | (sparse ? 0 : FN_OFF_SPARSE) | (sb_checked_need(NULL, cs) ? 0 : FN_OFF_SB);
+static inline uint64_t cps_off(NvShader *cs, int border, int pmark, int sparse) {
+    uint64_t m = (border ? 0u : FN_OFF_BORDER) | (pmark && cs->rf.tex_pool ? FN_OFF_POOL_MARK : 0u) | (sparse ? 0u : FN_OFF_SPARSE) | (sb_checked_need(NULL, cs) ? 0u : FN_OFF_SB);
+    return fn_off_with_gmem(m, (uint32_t)gmem_v2_want3(NULL, NULL, cs));
 }
 // Early tests can count a discarded fragment or update its attachments before the discard.
 // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
@@ -21036,6 +21088,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
         k->pool_mark_off = vs->rf.pool && !vs->rf.img_pool_rw && pool_mark_off();
         k->sparse = sbuf_sparse_need_sh(vs, vs->stage);
         k->sb_checked = sb_checked_need(vs, NULL);
+        k->gmem_v2 = (uint8_t)gmem_v2_want3(NULL, vs, NULL);
         k->border = border_need(vs, vs->stage);
     } else {
         k->atest = atest_key(fs, cfmt, lmap ? g_pso_lmap : NULL);
@@ -21045,6 +21098,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
         k->pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && !(vs && vs->rf.img_pool_rw) && !(fs && fs->rf.img_pool_rw) && pool_mark_off();
         k->sparse = sbuf_sparse_need_sh(vs, vs ? vs->stage : 0) || sbuf_sparse_need_sh(fs, 1);
         k->sb_checked = sb_checked_need(vs, fs);
+        k->gmem_v2 = (uint8_t)gmem_v2_want3(NULL, vs, fs);
         k->border = border_need(vs, vs->stage) || border_need(fs, 1);   // as prog_border, which the draw compares
     }
     const nvn_refl *rf = &vs->rf;
@@ -21254,7 +21308,7 @@ static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvS
     if (h) return h;
     MTLRenderPipelineDescriptor *d = vs->has_pull ? pso_desc_pull(k, vs, fs) : nil;
     if (!d) return nil;
-    NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off and dm_sb_fits true for the common fast path
+    NSError *e = nil; uint64_t off = fn_off_with_gmem((k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB), k->gmem_v2);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off and dm_sb_fits true for the common fast path
     int arch = 0;
     id<MTLRenderPipelineState> ps = pso_build_ex_a(d, off, &e, 0, &arch);
     if (!ps) { hy_base_kick(d, off); g_hy_none++; return nil; }
@@ -21411,6 +21465,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
     if (fc[@"dm_sb_fits"]) fc_set_bool(cv, DMSH_SB_FITS_FC, sw_on(sb_fits_mode()) ? YES : NO);
+    if (fc[@"dm_gmem_v2_tmp"]) fc_set_uint(cv, DMSH_GMEM_V2_FC, (uint32_t)gmem_v2_want());
     fc_set_mwa(cv, fc);
     return fn4_spec_desc(ld, cv);
 }
@@ -22644,8 +22699,8 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
 static void warm_run_later(WarmLater *wl) {
     @autoreleasepool { warm_compile_capture_ex(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1, wl->count_done); }
 }
-static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
-    int base = FN_OFF_BORDER | FN_OFF_SPARSE | (sb_checked_need(NULL, cs) ? 0 : FN_OFF_SB);
+static int warm_compute_offs(NvShader *cs, int include_pm_off, uint64_t offs[2]) {
+    uint64_t base = fn_off_with_gmem(FN_OFF_BORDER | FN_OFF_SPARSE | (sb_checked_need(NULL, cs) ? 0u : FN_OFF_SB), (uint32_t)gmem_v2_want3(NULL, NULL, cs));
     offs[0] = base;
     if (cs && include_pm_off && fn_has_pool_mark(cs->fn)) {
         offs[1] = base | FN_OFF_POOL_MARK;
@@ -22661,7 +22716,7 @@ static void warm_task(WarmTask *t) {
         int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
-            int offs[2];
+            uint64_t offs[2];
             int noff = warm_compute_offs(cs, g_pre_tool || pool_mark_skip_mode() != 0, offs);
             if (compile_only) {
                 int done_counted = 0, non_arch = 0;
@@ -26382,7 +26437,7 @@ static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support
 // Layout (dmsh_abi.h DMSH_GMEM_MAP_*): sorted by start, entry 0 empty, then the pools as disjoint ranges (a pool overlapping an earlier one keeps only its part past that one's end: every
 // pool wraps the guest's own pages, so any pool holding an address gives its GPU address), unused entries starting at ~0. Rebuilt when the pools change; the replaced table goes through
 // deferred release, so submissions encoded with it keep it. Only pools something gave an address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
-static id<MTLBuffer> g_gmem_buf; static uint64_t g_gmem_gen;
+static id<MTLBuffer> g_gmem_buf, g_gmem_zero_buf; static uint64_t g_gmem_gen;
 static uint32_t gmem_radix_alloc(uint32_t **rad, size_t *len, size_t *cap) {
     if (*len + 512 > *cap) {
         *cap = *cap ? *cap * 2 : 4096;
@@ -26411,7 +26466,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     uint8_t *t = calloc(1, ent_bytes);
     if (!t) MDIE("raw global memory: out of memory for pool table entries");
     for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
-    int n = 1, over = 0; uint64_t end = 0;
+    int n = 1, over = 0, has_sparse = 0; uint64_t end = 0;
     os_unfair_lock_lock(&g_mu);
     g_gmem_active = 1;
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) big_full_locked(&g_big[k], "raw global memory's pool table");   // the pool table reaches all of a large pool
@@ -26426,6 +26481,7 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
             continue;
         }
         p->gmem_skip = 0;
+        if (p->reach != REACH_END || (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) has_sparse = 1;
         uint64_t lo = MAX((uint64_t)p->lo, end), hi = p->hi;
         if (lo >= hi) continue;
         if (!p->res) { pool_materialize(p); res_add(p->buf); p->res = 1; g_pool_res_n++; }
@@ -26451,7 +26507,15 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
     // L0 (512 GiB) -> L1 (1 GiB) -> L2 (2 MiB) -> L3 (4 KiB). Unshared 2 MiB chunks stay L2 leaves
     // (dmsh_raw_find checks exact entry [lo, hi)); colliding 2 MiB chunks split into L3 4 KiB pages.
     uint32_t *rad = NULL; size_t rlen = 0, rcap = 0;
-    (void)gmem_radix_alloc(&rad, &rlen, &rcap);   // L0 root at DMSH_GMEM_RADIX_WORD
+    (void)gmem_radix_alloc(&rad, &rlen, &rcap);   // L0 root at DMSH_GMEM_RADIX_WORD (words 131072..131583)
+    // Reserve DMSH_UMA_HDR_WORDS (16 words) at DMSH_UMA_HDR_WORD (131584..131599) for the Unified 2-level L1/L2 header + Mode 1 m1_hook.
+    // All dynamic L1/L2/L3 radix tables allocate after it so FC=0 stays bit-exact with origin/main.
+    if (rlen + DMSH_UMA_HDR_WORDS > rcap) {
+        rcap = rcap ? rcap * 2 : 4096;
+        rad = realloc_or_die(rad, rcap * sizeof(uint32_t), "raw global memory unified header");
+    }
+    memset(rad + rlen, 0, DMSH_UMA_HDR_WORDS * sizeof(uint32_t));
+    rlen += DMSH_UMA_HDR_WORDS;
     for (int k = 1; k < n; k++) {
         uint64_t lo, hi;
         memcpy(&lo, t + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof lo);
@@ -26485,16 +26549,36 @@ static id<MTLBuffer> gmem_map_ex(int commit_res) {
             }
         }
     }
-    id<MTLBuffer> b = [g_dev newBufferWithLength:ent_bytes + rlen * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    // Build the Unified 2-level 1 MiB / 4 KiB L1/L2 table + Mode 1 m1_hook directly inside the same g_gmem_buf (zero second buffer).
+    if (!g_gmem_zero_buf) {
+        g_gmem_zero_buf = [g_dev newBufferWithLength:NVN_GMEM_V2_ZERO_BANK_BYTES options:MTLResourceStorageModeShared];
+        memset(g_gmem_zero_buf.contents, 0, NVN_GMEM_V2_ZERO_BANK_BYTES);
+        res_add(g_gmem_zero_buf);
+    }
+    nvn_gmem_v2_range_t *v2_raw = (n > 1) ? malloc((size_t)(n - 1) * sizeof *v2_raw) : NULL;
+    nvn_gmem_v2_range_t *v2_rng = (n > 1) ? malloc((size_t)(n - 1) * sizeof *v2_rng) : NULL;
+    if (n > 1 && (!v2_raw || !v2_rng)) MDIE("raw global memory: out of memory for unified v2 ranges");
+    for (int k = 1; k < n; k++) {
+        uint64_t e[3];
+        memcpy(e, t + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof e);
+        v2_raw[k - 1] = (nvn_gmem_v2_range_t){e[0], e[1], e[2], (uint32_t)k};
+    }
+    size_t v2_nr = (n > 1) ? nvn_gmem_v2_coalesce(v2_raw, (size_t)(n - 1), v2_rng) : 0;
+    nvn_gmem_v2_plan_t v2_plan;
+    nvn_gmem_v2_plan(v2_rng, v2_nr, has_sparse, over, (uint32_t)(DMSH_GMEM_RADIX_WORD + rlen), &v2_plan);
+    size_t v2_tail_bytes = v2_plan.total_words * sizeof(uint32_t);
+    id<MTLBuffer> b = [g_dev newBufferWithLength:ent_bytes + rlen * sizeof(uint32_t) + v2_tail_bytes options:MTLResourceStorageModeShared];
     memcpy(b.contents, t, ent_bytes);
-    memcpy((uint8_t *)b.contents + ent_bytes, rad, rlen * sizeof(uint32_t));
-    free(t); free(rad);
+    uint32_t *b_rad = (uint32_t *)((uint8_t *)b.contents + ent_bytes);
+    memcpy(b_rad, rad, rlen * sizeof(uint32_t));
+    nvn_gmem_v2_fill(&v2_plan, v2_rng, v2_nr, g_gmem_zero_buf.gpuAddress, b_rad + 512, b_rad + rlen);
+    free(v2_raw); free(v2_rng); free(t); free(rad);
     if (over) RED_ONCE(140, "raw global memory: %d more memory pools than the %d entries of the pool table; addresses in them are not reached", over, DMSH_GMEM_MAP_ENTRIES - 1);
     res_add(b);
     if (commit_res) res_commit();
     if (g_gmem_buf) defer_obj_release(g_gmem_buf);
     g_gmem_buf = b; g_gmem_gen = gen;
-    { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (%zu KB radix, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, (unsigned long long)gen); }
+    { static int said; if (!said++) MLOG("raw global memory: pool table of %d ranges (%zu KB radix, %zu KB unified L1/L2, m1=%d, pool generation %llu), rebuilt whenever a pool comes or goes", n - 1, (rlen * sizeof(uint32_t)) >> 10, v2_tail_bytes >> 10, v2_plan.m1_valid, (unsigned long long)gen); }
     return b;
 }
 // Argument encoding reuses the current table when one exists; gmem_slot_note records the slot (and write log) and gmem_commit_patch rebuilds once at cb_seal before commit.
@@ -28859,7 +28943,7 @@ static void pso_predict_rest_(void) {
             if (hm_get_id(&g_pp_looked, &bk)) continue;   // its base is being looked up, or was: found it is made by now, missing its build was admitted or its draw waits
             hm_put_id(&g_pp_looked, &bk, NSNull.null);
             if (i >= na) qb_looked++;
-            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_checked ? 0u : FN_OFF_SB), i < na ? 2 : 1, budget);
+            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), fn_off_with_gmem((qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_checked ? 0u : FN_OFF_SB), qk->gmem_v2), i < na ? 2 : 1, budget);
             continue;
         }
         if (hy && hybrid_get(qk, qv, qf) != nil) continue;   // a whole pipeline (no base to look up): its stand-in, as before
@@ -33688,14 +33772,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (pm_split) pm_off = 1;
     int sparse = bc ? sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) : (sbuf_sparse_need_sh(pr->sh[0], pr->sh[0] ? pr->sh[0]->stage : 0) || sbuf_sparse_need_sh(pr->sh[1], 1));
     int sb_checked = bc ? sb_checked_need(pr->sh[0], NULL) : (g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : sb_checked_need(pr->sh[0], pr->sh[1]));
-    uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((sb_checked != 0) << 6));
-    static uint8_t cur_pso_flags;
+    int gmem_v2 = bc ? gmem_v2_want3(NULL, pr->sh[0], NULL) : (g_mtk.on ? gmem_v2_want3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : gmem_v2_want3(NULL, pr->sh[0], pr->sh[1]));
+    uint16_t pso_flags = (uint16_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((sb_checked != 0) << 6) | ((gmem_v2 & 3) << 7));
+    static uint16_t cur_pso_flags;
     static uint32_t cur_vbuf_bias;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
     if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; PSO_DIRTY(); }   // same-pass feedback read from the tile (fb_tile_plan)
     if (g_mtk.on) { cur_ps = mtk_pso(pr); cur_pull = 0; cur_pr = nil; if (!cur_ps) { g_mtk.miss = 1; return; } }   // a task / mesh draw (mesh_tasks_draw)
     else if (g_geo_mesh.on) {
-        static NvProg *mp_pr; static void *mp_fn, *mp_ps; static uint64_t mp_pass, mp_gen; static uint8_t mp_flags;
+        static NvProg *mp_pr; static void *mp_fn, *mp_ps; static uint64_t mp_pass, mp_gen; static uint16_t mp_flags;
         if (mp_ps && pr == mp_pr && (__bridge void *)g_geo_mesh.fn == mp_fn && mp_pass == g_pass.serial && mp_gen == g_mpso_sgen && mp_flags == pso_flags && pc_tp() == g_pc_rep_tp) {
             cur_ps = g_geo_mesh.ps = (__bridge id<MTLRenderPipelineState>)mp_ps;
         } else {
@@ -34292,7 +34377,7 @@ static uint64_t loop_state(NvShader *cs) {
 }
 enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
-    int off = cps_off(cs, border_need(cs, 5), cs->rf.tex_pool && !cs->rf.img_pool_rw && pool_mark_off(), sbuf_sparse_need_sh(cs, 5));
+    uint64_t off = cps_off(cs, border_need(cs, 5), cs->rf.tex_pool && !cs->rf.img_pool_rw && pool_mark_off(), sbuf_sparse_need_sh(cs, 5));
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
     id<MTLComputePipelineState> ps = (__bridge id<MTLComputePipelineState>)pso_gen_get(&g_cps, &g_cps_evict, &g_cps_warm, &k);
     if (!ps) {

@@ -146,6 +146,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         QuadSwap,
         // nxnative: Ampere TTU inline RayQuery step (InstEmitAmpereTtu): reads/writes private ttu_state memory and advances SPIR-V RayQueryKHR.
         TtuStep,
+        // nxnative: temporary A/B specialization constant (DMSH_GMEM_V2_FC = 236) selecting raw global memory lookup mode (0=radix, 1=unified L1/L2, 2=mode1 m1_hook).
+        GmemV2Mode,
 
         Count,
 

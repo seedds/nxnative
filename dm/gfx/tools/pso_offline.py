@@ -86,7 +86,8 @@ def rop_f16_for(platform):
 
 def host_constants(platform='ios', osmin=None):
     return {'dm_border_off': (abi.BORDER_FC, True), 'dm_bz_fc': (abi.BLEND_ZERO_FC, abi.BLEND_FC_DYNAMIC), 'dm_rop_fc': (abi.BLEND_ROUND_FC, abi.BLEND_FC_DYNAMIC),
-            'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_sb_fits': (abi.SB_FITS_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+            'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_sb_fits': (abi.SB_FITS_FC, True),
+            'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin)), 'dm_gmem_v2_tmp': (abi.GMEM_V2_FC, 0)}
 
 
 HOST_CONSTANTS = host_constants()

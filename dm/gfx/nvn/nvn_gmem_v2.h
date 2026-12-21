@@ -1,0 +1,206 @@
+// Unified 2-level (1 MiB L1 / 4 KiB L2) raw global memory table + Mode 1 m1_hook builder, embedded in the single g_gmem_buf (dmsh_abi.h DMSH_UMA_HDR_WORD).
+// Pure C so both nvn_mtl.m (gmem_map_ex) and dm/host/tests/t_gmem_v2.c compile and test the exact same planner, layout, and invariants.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "dmsh_abi.h"
+
+#define NVN_GMEM_V2_L1_SHIFT 20u
+#define NVN_GMEM_V2_L1_BYTES (1ull << NVN_GMEM_V2_L1_SHIFT)
+#define NVN_GMEM_V2_L2_SHIFT 12u
+#define NVN_GMEM_V2_L2_BYTES (1ull << NVN_GMEM_V2_L2_SHIFT)
+#define NVN_GMEM_V2_L2_PER_BLK 256u
+#define NVN_GMEM_V2_LEAF_WORDS 4u
+#define NVN_GMEM_V2_BLK_WORDS (NVN_GMEM_V2_L2_PER_BLK * NVN_GMEM_V2_LEAF_WORDS)
+#define NVN_GMEM_V2_MAX_SPAN (1ull << 40)        // 1 TiB max L1 span (1,048,576 L1 cells = 4 MiB)
+#define NVN_GMEM_V2_MAX_VA   ((1ull << 48) - NVN_GMEM_V2_L2_BYTES) // max 48-bit hi so (hi >> 32) & 0xFFFF never wraps to 0
+#define NVN_GMEM_V2_ZERO_BANK_BYTES 16384u       // 16 KiB shared zeroed MTLBuffer (>= 2 * 4 KiB window)
+
+#define NVN_GMEM_V2_FLAG_L1L2 1u
+#define NVN_GMEM_V2_FLAG_M1   2u
+
+typedef struct {
+    uint64_t lo;        // 4 KiB-aligned inclusive guest VA start
+    uint64_t hi;        // exclusive guest VA end (<= 2^48)
+    uint64_t delta;     // host_gpu_addr - guest_va
+    uint32_t map_idx;   // 1..16383 gmem_map entry index (for gmem_log)
+} nvn_gmem_v2_range_t;
+
+typedef struct {
+    uint64_t l1_base;
+    uint64_t l1_span;
+    uint32_t l1_ncells;
+    uint32_t l2_blocks;
+    uint32_t l1_word_off;    // 32-bit word offset inside g_gmem_buf
+    uint32_t l2_word_off;    // 16-byte-aligned (multiple of 4) 32-bit word offset inside g_gmem_buf
+    size_t   l1_words;       // >= 1 so l1[0] is always valid even when l1_ncells == 0
+    size_t   l2_pad_words;   // 0..3 padding words between l1 and l2
+    size_t   l2_words;       // (1 + l2_blocks) * 256 * 4
+    size_t   total_words;    // l1_words + l2_pad_words + l2_words
+    int      l1l2_valid;
+    int      m1_valid;
+    uint64_t m1_delta;
+    uint64_t m1_lo;
+    uint64_t m1_hi;
+    uint32_t m1_map_idx;
+    uint32_t active_flags;
+} nvn_gmem_v2_plan_t;
+
+// Coalesce sorted disjoint ranges sharing identical (delta, map_idx) and contiguous [prev.hi == cur.lo].
+static inline size_t nvn_gmem_v2_coalesce(const nvn_gmem_v2_range_t *in, size_t n, nvn_gmem_v2_range_t *out) {
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        nvn_gmem_v2_range_t r = in[i];
+        if (r.hi <= r.lo || r.lo >= NVN_GMEM_V2_MAX_VA) continue;
+        if (r.hi > NVN_GMEM_V2_MAX_VA) r.hi = NVN_GMEM_V2_MAX_VA;
+        if (m > 0 && out[m - 1].hi == r.lo && out[m - 1].delta == r.delta && out[m - 1].map_idx == r.map_idx) {
+            out[m - 1].hi = r.hi;
+        } else {
+            out[m++] = r;
+        }
+    }
+    return m;
+}
+
+// Plan the Unified 2-level L1/L2 tail appended after radix_end_word in g_gmem_buf, plus the Mode 1 m1_hook.
+// ranges must be sorted, disjoint, with lo < hi <= 2^48 (e.g. output of nvn_gmem_v2_coalesce).
+static inline void nvn_gmem_v2_plan(
+    const nvn_gmem_v2_range_t *ranges,
+    size_t nr,
+    int has_sparse,
+    int m1_outside,
+    uint32_t radix_end_word,
+    nvn_gmem_v2_plan_t *p)
+{
+    memset(p, 0, sizeof *p);
+    p->l1_word_off = radix_end_word;
+
+    if (nr > 0) {
+        uint64_t min_lo = ranges[0].lo;
+        uint64_t max_hi = ranges[nr - 1].hi;
+        uint64_t l1_base = min_lo & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+        uint64_t l1_end = (max_hi + (NVN_GMEM_V2_L1_BYTES - 1ull)) & ~(NVN_GMEM_V2_L1_BYTES - 1ull);
+        uint64_t span = (l1_end > l1_base) ? (l1_end - l1_base) : 0;
+
+        if (span > 0 && span <= NVN_GMEM_V2_MAX_SPAN) {
+            uint32_t ncells = (uint32_t)(span >> NVN_GMEM_V2_L1_SHIFT);
+            uint32_t blocks = 0;
+            uint64_t last_cell = UINT64_MAX;
+            for (size_t i = 0; i < nr; i++) {
+                uint64_t c0 = (ranges[i].lo - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                uint64_t c1 = ((ranges[i].hi - 1ull) - l1_base) >> NVN_GMEM_V2_L1_SHIFT;
+                if (last_cell != UINT64_MAX && c0 <= last_cell) c0 = last_cell + 1ull;
+                if (c0 <= c1) {
+                    blocks += (uint32_t)(c1 - c0 + 1ull);
+                    last_cell = c1;
+                }
+            }
+            p->l1_base = l1_base;
+            p->l1_span = span;
+            p->l1_ncells = ncells;
+            p->l2_blocks = blocks;
+            p->l1l2_valid = 1;
+            p->active_flags |= NVN_GMEM_V2_FLAG_L1L2;
+        }
+
+        // Mode 1 m1_hook: valid ONLY when no sparse pools, zero outside pools, and all ranges form
+        // one contiguous single-delta, single-map_idx span (zero unmapped holes and exact gmem_log). Fails closed otherwise.
+        if (!has_sparse && m1_outside == 0) {
+            int ok = 1;
+            uint64_t d0 = ranges[0].delta;
+            uint32_t k0 = ranges[0].map_idx;
+            for (size_t i = 1; i < nr; i++) {
+                if (ranges[i].delta != d0 || ranges[i].lo != ranges[i - 1].hi || ranges[i].map_idx != k0) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) {
+                p->m1_valid = 1;
+                p->m1_delta = d0;
+                p->m1_lo = ranges[0].lo;
+                p->m1_hi = ranges[nr - 1].hi;
+                p->m1_map_idx = ranges[0].map_idx;
+                p->active_flags |= NVN_GMEM_V2_FLAG_M1;
+            }
+        }
+    }
+
+    p->l1_words = p->l1_ncells ? (size_t)p->l1_ncells : 1u;
+    uint32_t after_l1 = (uint32_t)(p->l1_word_off + p->l1_words);
+    p->l2_pad_words = (4u - (after_l1 & 3u)) & 3u;
+    p->l2_word_off = after_l1 + (uint32_t)p->l2_pad_words;
+    p->l2_words = (size_t)(1u + p->l2_blocks) * NVN_GMEM_V2_BLK_WORDS;
+    p->total_words = p->l1_words + p->l2_pad_words + p->l2_words;
+}
+
+// Fill the 16-word Unified Header (at DMSH_UMA_HDR_WORD) and the L1/L2 tail (at p->l1_word_off).
+// hdr16 must point to 16 uint32_t words; tail must point to p->total_words zeroed (or uninitialized) uint32_t words.
+static inline void nvn_gmem_v2_fill(
+    const nvn_gmem_v2_plan_t *p,
+    const nvn_gmem_v2_range_t *ranges,
+    size_t nr,
+    uint64_t zero_bank_gpu,
+    uint32_t hdr16[DMSH_UMA_HDR_WORDS],
+    uint32_t *tail)
+{
+    memset(hdr16, 0, DMSH_UMA_HDR_WORDS * sizeof(uint32_t));
+    memset(tail, 0, p->total_words * sizeof(uint32_t));
+
+    hdr16[0] = (uint32_t)zero_bank_gpu;
+    hdr16[1] = (uint32_t)(zero_bank_gpu >> 32);
+    hdr16[2] = (uint32_t)p->l1_base;
+    hdr16[3] = (uint32_t)(p->l1_base >> 32);
+    hdr16[4] = (uint32_t)p->l1_span;
+    hdr16[5] = (uint32_t)(p->l1_span >> 32);
+    hdr16[6] = p->l1_word_off;
+    hdr16[7] = p->l2_word_off;
+    if (p->m1_valid) {
+        hdr16[8]  = (uint32_t)p->m1_delta;
+        hdr16[9]  = (uint32_t)(p->m1_delta >> 32);
+        hdr16[10] = (uint32_t)p->m1_lo;
+        hdr16[11] = (uint32_t)(p->m1_lo >> 32);
+        hdr16[12] = (uint32_t)p->m1_hi;
+        hdr16[13] = (uint32_t)(p->m1_hi >> 32);
+    }
+    hdr16[14] = (p->active_flags & 0xFFFFu) | ((p->m1_map_idx & 0x3FFFu) << 16);
+    hdr16[15] = 0;
+
+    if (!p->l1l2_valid || nr == 0) return;
+
+    uint32_t *l1 = tail;
+    uint32_t *l2 = tail + p->l1_words + p->l2_pad_words;
+    uint32_t next_blk = 0;
+
+    for (size_t i = 0; i < nr; i++) {
+        uint64_t lo = ranges[i].lo;
+        uint64_t hi = ranges[i].hi > NVN_GMEM_V2_MAX_VA ? NVN_GMEM_V2_MAX_VA : ranges[i].hi;
+        uint64_t delta = ranges[i].delta;
+        uint32_t map_idx = ranges[i].map_idx;
+        if (hi <= lo) continue;
+
+        uint32_t d_lo = (uint32_t)delta;
+        uint32_t d_hi = (uint32_t)(delta >> 32);
+        uint32_t h_lo = (uint32_t)hi;
+        uint32_t h_hi_k = (uint32_t)((hi >> 32) & 0xFFFFu) | ((map_idx & 0x3FFFu) << 16);
+
+        uint64_t p0 = lo >> NVN_GMEM_V2_L2_SHIFT;
+        uint64_t p1 = (hi - 1ull) >> NVN_GMEM_V2_L2_SHIFT;
+        for (uint64_t pg = p0; pg <= p1; pg++) {
+            uint32_t c = (uint32_t)(((pg << NVN_GMEM_V2_L2_SHIFT) - p->l1_base) >> NVN_GMEM_V2_L1_SHIFT);
+            uint32_t blk = l1[c];
+            if (!blk) {
+                blk = ++next_blk;
+                l1[c] = blk;
+            }
+            uint32_t idx = (uint32_t)(pg & (NVN_GMEM_V2_L2_PER_BLK - 1u));
+            uint32_t *leaf = l2 + ((size_t)blk * NVN_GMEM_V2_L2_PER_BLK + idx) * NVN_GMEM_V2_LEAF_WORDS;
+            leaf[0] = d_lo;
+            leaf[1] = d_hi;
+            leaf[2] = h_lo;
+            leaf[3] = h_hi_k;
+        }
+    }
+}

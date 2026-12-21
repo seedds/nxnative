@@ -206,6 +206,16 @@ namespace Spv.Generator
             _globals.Add(variable);
         }
 
+        public Instruction SpecConstantGlobal(Instruction resultType, LiteralInteger value)
+        {
+            Instruction result = NewInstruction(Op.OpSpecConstant, GetNewId(), resultType);
+
+            result.AddOperand(value);
+            _globals.Add(result);
+
+            return result;
+        }
+
         private void AddConstant(Instruction constant)
         {
             Debug.Assert(constant.Opcode is Op.OpConstant or

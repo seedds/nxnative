@@ -36,6 +36,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public Instruction RayQueryVariable { get; set; }
         public Dictionary<int, Instruction> AccelerationStructures { get; } = new();
 
+        private Instruction _gmemV2ModeSpecConst;
+
+        public Instruction GetGmemV2ModeSpecConst()
+        {
+            if (_gmemV2ModeSpecConst == null)
+            {
+                Instruction sc = SpecConstantGlobal(TypeU32(), 0u);
+                Decorate(sc, Spv.Specification.Decoration.SpecId, (LiteralInteger)236u);
+                Name(sc, "dm_gmem_v2");
+                _gmemV2ModeSpecConst = sc;
+            }
+            return _gmemV2ModeSpecConst;
+        }
+
         public Dictionary<SetBindingPair, SamplerType> SamplersTypes { get; } = new();
         public Dictionary<SetBindingPair, SamplerDeclaration> Samplers { get; } = new();
         public Dictionary<SetBindingPair, ImageDeclaration> Images { get; } = new();

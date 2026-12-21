@@ -56,6 +56,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Call,                     GenerateCall);
             Add(Instruction.RayQueryTrace,            GenerateRayQueryTrace);
             Add(Instruction.TtuStep,                  GenerateTtuStep);
+            Add(Instruction.GmemV2Mode,               GenerateGmemV2Mode);
             Add(Instruction.Ceiling,                  GenerateCeiling);
             Add(Instruction.Clamp,                    GenerateClamp);
             Add(Instruction.ClampU32,                 GenerateClampU32);
@@ -1032,6 +1033,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             return new OperationResult(AggregateType.Bool, result);
+        }
+
+        private static OperationResult GenerateGmemV2Mode(CodeGenContext context, AstOperation operation)
+        {
+            return new OperationResult(AggregateType.U32, context.GetGmemV2ModeSpecConst());
         }
 
         private static OperationResult GenerateLoad(CodeGenContext context, AstOperation operation)

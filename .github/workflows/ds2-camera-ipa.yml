@@ -54,10 +54,10 @@ jobs:
               if manifest.get("title_id", "").lower() != expected_title.lower():
                   raise SystemExit(f"Wrong title ID: {manifest.get('title_id')}")
               fixups = z.read(f"{base}/dm/main.fixups.tsv").decode()
-              if f"# BUILD_ID\\t{expected_build}" not in fixups:
+              if f"# BUILD_ID\t{expected_build}" not in fixups:
                   raise SystemExit("Main module build ID does not match the verified camera-patch target.")
               profile = z.read(f"{base}/profile.tsv").decode()
-              if f"display_version\\t{expected_build}" not in profile:
+              if f"display_version\t{expected_build}" not in profile:
                   raise SystemExit("Runtime profile does not match the verified main build.")
               print(f"Title: {manifest.get('name')}")
               print(f"Title ID: {manifest.get('title_id')}")

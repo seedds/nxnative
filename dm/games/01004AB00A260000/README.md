@@ -78,6 +78,7 @@ General host changes first needed here; each applies to every game:
 - **The real-time declaration covering the window thread's peak frames** (`rt_comp_tick` in `hle_nvn.c`): [Time-constraint computation declared below the thread's peaks](../../../docs/reference/frame-rate.md#time-constraint-computation-declared-below-the-threads-peaks).
 - **Display-link drain and latch using the screen's actual tick period on slower displays** (`nvn_link_tick_period` in `nvn_link_latch.h`, `nvn_mtl.m`): [Display-link drain and latch used the requested rate on slower screens](../../../docs/reference/frame-rate.md#display-link-drain-and-latch-used-the-requested-rate-on-slower-screens).
 - [The alpha test through a library of its own](../../../docs/reference/rendering.md#the-alpha-test-through-a-library-of-its-own): grass, ferns and tree leaves came out as solid quads (Firelink Shrine, Darkroot Garden, PR #32; rubble decals and courtyard foliage near the first bonfire, [#308](https://github.com/seedds/nxnative/issues/308), confirmed fixed live on M4 Pro).
+- **A `--romfs separate` image in Documents under any name ending in `.img`** (`romfs_document_images` in `dm/ios/Sources/main.m`): [An image named after its game is not found on iOS](../../../docs/reference/packing.md#an-image-named-after-its-game-is-not-found-on-ios).
 
 ## Open
 

@@ -654,6 +654,13 @@
 - **Fix:** `main.m` (`romfs_document_images`) lists Documents for `romfs.img` in any letter case, `romfs.img` itself first, and takes the first that is complete and passes the `romfs.id` check; a rejected or incomplete one falls through to the next spelling, then to the folders. The identity report, the backup exclusion and the log lines use the names found. Folder names (`Documents/romfs`) are still matched exactly.
 - **Found on:** [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) 1.05 on an iPhone 15 Pro Max. The Foundation startup test runs the locator on a case-sensitive APFS disk image. [Issue #582](https://github.com/seedds/nxnative/issues/582).
 
+### An image named after its game is not found on iOS
+
+- **Symptom:** a `--romfs separate` app whose image was copied into Documents under the game's name (`DarkSoulsRemastered.img`, to keep several games' images apart in the Files app) logs `boot: game files not found` and shows "There is no game file image on this device."; renaming it to `romfs.img` makes the game start.
+- **Cause:** `main.m` (`romfs_document_images`) took only `romfs.img`, in any letter case, though a build with `romfs.id` never needs the name to find its image: the identity tells its image from any other.
+- **Fix:** a build with `romfs.id` lists every `*.img` in Documents (extension in any letter case, skipping hidden files), `romfs.img` itself first and the rest in name order, and takes the first that is complete and has its identity; another game's image is skipped with the `[RED]` line naming it. A build without `romfs.id` still takes only `romfs.img`, since nothing would tell a stray image from its own. The identity report, the backup exclusion and the log lines use the names found.
+- **Found on:** [Dark Souls Remastered](../../dm/games/01004AB00A260000/README.md) 1.0.3, a `--romfs separate` build whose image was kept as `DarkSoulsRemastered.img` in the Files app and had to be renamed for the app to find it. The Foundation startup test (`dm/ios/tests/test_romfs_startup.py`) runs the locator with an image of another game beside one named after its own, and without `romfs.id`. [Issue #4276](https://github.com/seedds/nxnative/issues/4276).
+
 ### Building creates a full RomFS tree before packing its image
 
 - **Symptom:** reducing the iPhone transfer to one image still creates thousands of resource files on the Mac, and build scanners require the expanded folder.

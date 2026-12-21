@@ -92,6 +92,31 @@ class Startup(unittest.TestCase):
             shutil.copy(root / 'other.img', doc / 'romfs.img')
             self.assertEqual(locate().stdout.strip(), str(doc / 'romfs.img'))
 
+    def test_slim_build_takes_an_image_of_any_name_by_its_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); doc = root / 'Documents'; doc.mkdir()
+            tmp = root / 'temp'; tmp.mkdir(); bundle = root / 'App'; bundle.mkdir()
+            wanted, other = root / 'wanted', root / 'other'
+            for folder, name in ((wanted, 'a'), (other, 'b')): folder.mkdir(); (folder / 'marker').write_text('x'); (folder / name).write_text(name * 100)
+            image.pack(wanted, root / 'wanted.img'); image.pack(other, root / 'other.img')
+            (bundle / 'romfs.id').write_text(image.identity(root / 'wanted.img', 'T', '1.0', 'v0') + '\n')
+            def locate():
+                return subprocess.run([str(self.locator), str(doc), str(tmp), str(bundle)], capture_output=True, text=True)
+            shutil.copy(root / 'wanted.img', doc / '.hidden.img')       # hidden files are skipped
+            shutil.copy(root / 'wanted.img', doc / 'MyGame.img.part')   # partial transfers are skipped
+            self.assertEqual(locate().returncode, 1)
+            shutil.copy(root / 'other.img', doc / 'AnotherGame.img')    # a stray image of another game: skipped
+            shutil.copy(root / 'wanted.img', doc / 'MyGame.IMG')        # named after the game, extension in capitals
+            result = locate(); self.assertEqual(result.returncode, 0, result.stderr); self.assertEqual(result.stdout.strip(), str(doc / 'MyGame.IMG'))
+            self.assertIn('[RED] boot: Documents/AnotherGame.img is not', result.stderr)
+            shutil.copy(root / 'wanted.img', doc / 'romfs.img')         # romfs.img still comes first
+            self.assertEqual(locate().stdout.strip(), str(doc / 'romfs.img'))
+            (doc / 'romfs.img').unlink(); (doc / 'MyGame.IMG').unlink()
+            self.assertEqual(locate().returncode, 1)                    # only the other game's image is left
+            (bundle / 'romfs.id').unlink()                              # no identity to tell images apart: only romfs.img counts, as before
+            shutil.copy(root / 'wanted.img', doc / 'MyGame.img')
+            self.assertEqual(locate().returncode, 1)
+
     def test_image_name_in_any_letter_case_on_a_case_sensitive_volume(self):
         # iOS's file system is case-sensitive and the NSP script names its image RomFS.img: a copy through Finder or Files keeps that name
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)   # removed after the volume is detached (cleanups run last first)

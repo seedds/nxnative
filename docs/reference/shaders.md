@@ -1064,9 +1064,9 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 ### XOR-obfuscated UnityFS bundles
 
 - **Symptom:** The game boots into menus, but entering a scene or triggering an effect logs `[RED] shader … is not in the shader map` and `program has no vertex shader` while `StreamingAssets` holds `.bytes` bundles whose header begins `TnitxFS\0` instead of `UnityFS\0`.
-- **Cause:** Some Unity titles obfuscate loose `UnityFS` asset bundles with a repeating XOR mask (every fourth byte XOR `0x01` in RichMan 10). The splitter only matched plaintext `UnityFS\0` headers and skipped those bundles.
+- **Cause:** Some Unity titles obfuscate loose `UnityFS` asset bundles with a repeating XOR mask (every fourth byte XOR `0x01` in RichMan 10 and RichMan11). The splitter only matched plaintext `UnityFS\0` headers and skipped those bundles.
 - **Fix:** `unityfs.bundle_payload` derives a candidate 4-byte repeating XOR key from `d[:4] ^ b'Unit'` (which also covers 1- and 2-byte keys), verifies that `d[4:8]` unmasks to `b'yFS\0'`, and checks the unmasked bundle header format version, compression flags, block-info lengths, and exact file length before unmasking the whole buffer.
-- **Found on:** [RichMan 10](../../dm/games/0100C1E01666E000/README.md#found-on-this-game) (`374` `Data/StreamingAssets/*.bytes` bundles, `+108` unique shaders including `Projector/Multiply` and `JiuYiYuanMing/pc_dice`).
+- **Found on:** [RichMan 10](../../dm/games/0100C1E01666E000/README.md#found-on-this-game) (`374` `Data/StreamingAssets/*.bytes` bundles, `+108` unique shaders including `Projector/Multiply` and `JiuYiYuanMing/pc_dice`) and [RichMan11](../../dm/games/0100ACB0187C0000/README.md#found-on-this-game) (`252` `Data/StreamingAssets/*.bytes` bundles, `+2,682` unique shaders including `ddp/PC/FaceAnimction` and `ddp/PC/eventPoint`).
 - **Check:** `test_unity_text_glslc.py` tests shader extraction from 4-byte repeating XOR bundles and rejects truncated or extra-byte inputs.
 
 ### Unity ComputeShader objects

@@ -479,7 +479,7 @@ typedef struct { mavc *a; size_t len; int idr, picture; avc_slice slice; } au_ct
 static void au_add(void *ctx, const uint8_t *nal, size_t n) {
     au_ctx *c = ctx; mavc *a = c->a; int t = nal[0] & 31;
     if (t == 7 || t == 8) { keep_ps(a, nal, n); return; }
-    if (t == 9) return;   // access unit delimiter
+    if (t == 9 || t == 10 || t == 11) return;   // access unit delimiter, end of sequence, end of stream (no VCL picture; VideoToolbox rejects a sample holding only 0x0a / 0x0b with -12909)
     if (t >= 1 && t <= 5) {
         avc_slice s = avc_read_slice(a, nal, n);
         if (!c->picture) c->slice = s;

@@ -180,6 +180,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** for `D0` the host frees the object with the game's `operator delete` after its own state.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md).
 
+### H.264 end-of-sequence and end-of-stream NAL units
+
+- **Symptom:** An H.264 MP4 movie plays cleanly to the end, then logs `[RED] movie: AVC decode submission failed (-12909, first case)` right before `Flush` / `Stop`.
+- **Cause:** The movie ends with a sample holding only an H.264 End-of-Sequence NAL unit (`00 00 00 01 0a`, NAL type `10`, no VCL slice). `au_add` in `hle_movie_avc.c` skipped only Access Unit Delimiters (type `9`) and submitted the non-picture NAL unit to VideoToolbox, which returns `kVTVideoDecoderBadDataErr` (`-12909`).
+- **Fix:** `au_add` in `dm/host/hle_movie_avc.c` skips NAL types `10` (End of Sequence) and `11` (End of Stream) alongside type `9` (Access Unit Delimiter), so packets carrying only those delimiters return `0` without submitting an empty picture to VideoToolbox.
+- **Found on:** [RichMan11](../../dm/games/0100ACB0187C0000/README.md#found-on-this-game) (`Data/StreamingAssets/movie.mp4`, sample `1419`).
+- **Check:** `t_codec_video` (`dm/host/tests`) submits standalone NAL type `10` and `11` packets through real VideoToolbox after a decoded frame and verifies zero errors and zero `[RED]` logs.
+
 ### H.264 drain at the end of a stream goes on with released slots
 
 - **Symptom:** the game never leaves a movie that has played to its end; the last picture stays on screen.

@@ -481,6 +481,9 @@ int main(void) {
         // Direct NV12 plane view (mavc_take_picture): locked planes without an intermediate buffer, unlocked on next call or drop, refused in RGBA mode
         mavc *c = mavc_new(NULL); mavc_picture hp = {0};
         assert(!mavc_decode(c, h264, sizeof h264, 4242));
+        // End-of-sequence (NAL 10) and end-of-stream (NAL 11) packets carry no picture; VideoToolbox returns -12909 if submitted.
+        static const uint8_t eoseq[] = {0, 0, 0, 1, 10}, eostr[] = {0, 0, 0, 1, 11};
+        assert(!mavc_decode(c, eoseq, sizeof eoseq, 4242) && !mavc_decode(c, eostr, sizeof eostr, 4242) && !c->red);
         assert(mavc_take_picture(c, 1, &hp) == 1 && c->locked && hp.w == 64 && hp.h == 64 && hp.pts_us == 4242 && hp.matrix == 1);
         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) assert(abs(hp.y[(size_t)y * hp.ystride + x] - 81) <= 4);
         for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x += 2) { assert(abs(hp.uv[(size_t)y * hp.uvstride + x] - 90) <= 6); assert(abs(hp.uv[(size_t)y * hp.uvstride + x + 1] - 240) <= 6); }

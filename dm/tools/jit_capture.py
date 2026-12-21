@@ -145,26 +145,49 @@ def load(dirs, masks):
     return recs
 
 
+def load_spans(dirs, masks):
+    """Per-session (captured offset, size, rekeyed key) from spans_*.tsv, covering requests whose <key>.jit was already on disk from an earlier session."""
+    out = defaultdict(list)
+    for d in dirs:
+        for f in sorted(os.listdir(d)):
+            if not (f.startswith('spans_') and f.endswith('.tsv')): continue
+            with open(os.path.join(d, f), encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    parts = line.rstrip('\n').split('\t')
+                    if len(parts) != 8: continue
+                    try:
+                        sess = int(parts[0], 16); cmd = int(parts[1]); dsz = int(parts[2])
+                        data = bytes.fromhex(parts[3]); raw = bytes.fromhex(parts[4]); insha = bytes.fromhex(parts[5])
+                        off = int(parts[6], 16); size = int(parts[7], 16)
+                    except ValueError:
+                        continue
+                    if len(data) != 32 or len(raw) != 32 or len(insha) != 32: continue
+                    k = rekey({'cmd': cmd, 'dsize': dsz, 'data': data, 'raw': raw, 'insha': insha}, masks)
+                    out[sess].append((off, size, k))
+    return out
+
+
 class Unplaced(AssertionError):   # a session's code refers to code memory that none of its own records holds
     def __init__(self, session, off): super().__init__(f'code offset {off:#x} of session {session:#x} lies in no captured request'); self.session = session
 
 
 def build(dirs, out_dir=None, profile=None):
     masks = key_masks(profile); ocs = out_codes(profile)
-    recs = load(dirs, masks)
-    # The host skips a request already captured in the folder, so a session whose code memory is somewhere no earlier one had it (one that started after an in-process program
-    # switch, DM_PROGRAM_SWITCH=inproc) may hold only its later requests, whose code calls into boot code it did not capture itself: it is left out, and the rest builds
+    recs = load(dirs, masks); extra_spans = load_spans(dirs, masks)
+    # A legacy capture session without spans_*.tsv may hold only its later requests and reference non-fixed code memory that none of its own records holds:
+    # leave that session out and build from the rest
     while True:
         if not recs: sys.exit('[RED] no captures')
-        try: return build_from(recs, masks, ocs, out_dir)
+        try: return build_from(recs, masks, ocs, out_dir, extra_spans)
         except Unplaced as e:
             n = sum(r['session'] == e.session for rl in recs.values() for r in rl)
             only = sum(all(r['session'] == e.session for r in rl) for rl in recs.values())
             print(f'[RED] capture session {e.session:#x} left out ({e}): its {n} requests, {only} of them captured in no other session', file=sys.stderr)
             recs = {k: v for k, v in ((k, [r for r in rl if r['session'] != e.session]) for k, rl in recs.items()) if v}
+            extra_spans = {s: v for s, v in extra_spans.items() if s != e.session}
 
 
-def build_from(recs, masks, ocs, out_dir):
+def build_from(recs, masks, ocs, out_dir, extra_spans=None):
     any_r = next(iter(recs.values()))[0]
     rx_size = any_r['regs']['jit_rx'][1]; ro_size = any_r['regs']['jit_ro'][1]
     # Canonical layout: the code memory at 0, then every module in load order (the order of the capture's regions), 16 KB aligned, a front patch area in front of its base
@@ -176,26 +199,47 @@ def build_from(recs, masks, ocs, out_dir):
         for r in rl:
             for name, (base, size, pre) in r['regs'].items():
                 if not name.startswith('jit_') and (name not in mods or mods[name][1:] != (size, pre)): sys.exit(f"[RED] {r['key']}: module {name} is {size:#x} + {pre:#x} here, {mods.get(name)} elsewhere")
-    # Placement: requests that every capture made at the same offset keep it, first come first served; the rest go after the end
+    # Placement: requests that cannot move at serve time (commands without jit_out_code, or when no outcode is configured, requests present in every session at one offset)
+    # keep their captured offset first come first served; the rest go after the end
     placed = []   # (image offset, size)
     where = {}    # key → image offset
     def free(o, n): return all(o + n <= p or p + m <= o for p, m in placed)
     order = sorted(recs, key=lambda k: (-len(recs[k]), recs[k][0]['o0'][0], k))
+    max_seen = max(len(v) for v in recs.values())
     for k in order:
-        offs = {r['o0'][0] for r in recs[k]}; n = recs[k][0]['o0'][1]
-        if len(offs) == 1 and free(next(iter(offs)), n) and len(recs[k]) == max(len(v) for v in recs.values()): where[k] = next(iter(offs)); placed.append((where[k], n))
+        offs = {r['o0'][0] for r in recs[k]}; n = recs[k][0]['o0'][1]; cmd = recs[k][0]['cmd']
+        fixed = (cmd not in ocs) if ocs else (len(recs[k]) == max_seen)
+        if fixed and len(offs) == 1 and free(next(iter(offs)), n): where[k] = next(iter(offs)); placed.append((where[k], n))
+    fixed_keys = set(where)
     end = align(max((o + n for o, n in placed), default=0), 64)
     for k in order:
         if k in where: continue
         n = recs[k][0]['o0'][1]; where[k] = end; placed.append((end, n)); end = align(end + n, 64)
     if end > rx_size: sys.exit(f'[RED] the image ({end:#x} bytes) does not fit the code memory ({rx_size:#x})')
-    # Captured code offset → image offset, per session
-    spans = defaultdict(list)
+    # Captured code offset → image offset, per session (from .jit files and any spans_*.tsv written by hle_jit.c)
+    spans = defaultdict(list); seen_spans = defaultdict(set)
     for k, rl in recs.items():
-        for r in rl: spans[r['session']].append((r['o0'][0], r['o0'][1], where[k]))
+        for r in rl:
+            sp = (r['o0'][0], r['o0'][1], where[k])
+            if sp not in seen_spans[r['session']]: seen_spans[r['session']].add(sp); spans[r['session']].append(sp)
+    extra_spans = extra_spans or {}
+    for sess, items in extra_spans.items():
+        for off, size, k in items:
+            if k not in where: continue
+            sp = (off, size, where[k])
+            if sp not in seen_spans[sess]: seen_spans[sess].add(sp); spans[sess].append(sp)
+    # Unambiguous fixed spans (placed at their exact captured offset in >= 2 captures and never overlapped by another request): fallback for legacy captures without spans_*.tsv
+    fixed_spans = [
+        (where[k], recs[k][0]['o0'][1], where[k]) for k in fixed_keys
+        if len(recs[k]) >= 2 and all(r['o0'][0] + r['o0'][1] <= where[k] or where[k] + recs[k][0]['o0'][1] <= r['o0'][0]
+                                     for k2, rl2 in recs.items() if k2 != k for r in rl2)
+    ]
     def map_rx(session, off):
         for c, n, i in spans[session]:
             if c <= off < c + n or (n == 0 and off == c): return i + off - c
+        if session not in extra_spans:
+            for c, n, i in fixed_spans:
+                if c <= off < c + n or (n == 0 and off == c): return i + off - c
         raise Unplaced(session, off)
     def canon(r, v):   # canonical offset of a host address of record r, or None for a constant
         name, off = region_of(r['regs'], v)
@@ -239,7 +283,7 @@ def build_from(recs, masks, ocs, out_dir):
     for k, rl in recs.items():
         r = rl[0]; out = r['out']; rel = []
         if len(rl) > 1:
-            r2 = rl[1]; o2 = r2['out']
+            r2 = max(rl[1:], key=lambda x: sum(r['regs'][n][0] != x['regs'][n][0] for n in r['regs'] if not n.startswith('jit_t'))); o2 = r2['out']
             for i in range(0, len(out) - 7, 8):
                 a, b = struct.unpack_from('<Q', out, i)[0], struct.unpack_from('<Q', o2, i)[0]
                 if a == b: continue

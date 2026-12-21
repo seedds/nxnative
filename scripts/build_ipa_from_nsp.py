@@ -2992,6 +2992,28 @@ def jit_stamp(patched, g):   # what captures depend on: the size of every rewrit
     return json.dumps(stamp)
 
 
+def prepare_jit_capture(caps, patched, g):
+    """Ensure <version dir>/jit_capture matches the current rewritten modules and request keys.
+    Clears everything if modules or request keys changed; clears only boot1/boot2 or route when only their routes changed, preserving play captures."""
+    stamp = jit_stamp(patched, g); sf = caps / 'stamp.json'
+    if caps.exists():
+        old_txt = sf.read_text() if sf.exists() else None
+        if old_txt != stamp:
+            try: old, want = json.loads(old_txt) if old_txt is not None else None, json.loads(stamp)
+            except ValueError: old, want = None, None
+            base_keys = ('modules', 'jit_key_data', 'jit_out_code')
+            if not isinstance(old, dict) or not isinstance(want, dict) or any(old.get(k) != want.get(k) for k in base_keys):
+                say(f'[RED] {caps}: made with other rewritten modules or request keys; cleared (play captures included: play the game on the Mac again for them)')
+                rmtree(caps)
+            else:
+                if old.get('jit_boot_route', '') != want.get('jit_boot_route', ''):
+                    for name in ('boot1', 'boot2'): rmtree(caps / name)
+                if old.get('jit_route', '') != want.get('jit_route', ''):
+                    rmtree(caps / 'route')
+    caps.mkdir(parents=True, exist_ok=True); sf.write_text(stamp)
+    return caps
+
+
 def jit_boot_done(part):
     """boot_mac's done() for a JIT capture into the folder part: the boot code (the largest request) and nothing new for 10 s"""
     last = {'n': 0, 't': time.time()}
@@ -3010,10 +3032,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     request keys is cleared (jit_capture/stamp.json). The image goes beside the RomFS (<version dir>/jit), where build_ipa.sh takes it"""
     PROG.stage('JIT capture')
     caps, out = d / 'jit_capture', d / 'jit'
-    stamp = jit_stamp(patched, g); sf = caps / 'stamp.json'
-    if caps.exists() and (not sf.exists() or sf.read_text() != stamp):
-        say(f'[RED] {caps}: made with other rewritten modules or request keys; cleared (play captures included: play the game on the Mac again for them)'); rmtree(caps)
-    caps.mkdir(parents=True, exist_ok=True); sf.write_text(stamp)
+    prepare_jit_capture(caps, patched, g)
     host = None
     boot_route = g.get('jit_boot_route', '')
     route = g.get('jit_route', '')   # a third run plays this DM_KEYS route from a fresh save: what the game compiles past its boot (Super Mario 64: its file select's overlay blocks); a request the image lacks stops the iPhone
@@ -4200,7 +4219,9 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     if partial:
         renv['DM_PSO_ARCHIVE'] = rd / 'pso_archive_partial'
         (rd / 'pso_archive_partial/prebuilt.tsv').unlink(missing_ok=True)   # the keys may have grown: the prebuild walks the pairs again, and skips what the archive holds
-    if jit: (game / 'jit_capture/play').mkdir(parents=True, exist_ok=True); renv['DM_JIT_CAPTURE'] = game / 'jit_capture/play'
+    if jit:
+        play = prepare_jit_capture(game / 'jit_capture', patched, g) / 'play'
+        play.mkdir(parents=True, exist_ok=True); renv['DM_JIT_CAPTURE'] = play
     prog_idx = PROGRAM_INDEX if program_index is None else program_index
     if prog_idx and (program_index is not None or g.get('program_of', '')): renv['DM_PROGRAM'] = prog_idx   # the host over the application's programs runs this one (main.c dm_game_cur)
     renv.update(DM_LANG=lang, DM_WINDOW=1, DM_AUDIO=1)

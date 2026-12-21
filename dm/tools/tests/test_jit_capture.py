@@ -81,20 +81,90 @@ class JitCapture(unittest.TestCase):
             self.assertEqual(p + 16 + disp, 0, 'the branch back to the boot code')
             self.assertEqual(struct.unpack_from('<I', img, p + 20)[0], b(8), 'a branch inside the request is unchanged')
 
-    def test_session_without_its_boot(self):
-        # A session that started after an in-process program switch: its code memory elsewhere, its boot request skipped (already in the folder), only a play request
-        # of its own, which calls into boot code it did not capture. It is left out, and the image is the one the two whole sessions make
+    def test_legacy_session_without_boot_recovers_fixed_spans(self):
+        # A legacy play session (no spans_*.tsv) whose boot request was skipped because an earlier session in the same folder wrote it:
+        # references into unambiguous fixed boot code are still relocated instead of dropping the session.
         a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)
         b_ = self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)
         c = self.tmp / 'c'; c.mkdir(); rx = 0x20_1000_0000
         regs = [('main', 0x10_0800_0000, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
         record(c, 4, 0x100, mov64(17, rx + 0x10) + [b(-0x100 - 16), RET], struct.pack('<II', 3, 0), regs, data=struct.pack('<II', 0x80003000, 1), key='dyn80003000')
+        out = self.tmp / 'part'
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(a), str(b_), str(c)], str(out)), 0)
+        self.assertNotIn('left out', err.getvalue())
+        rows = [r.split('\t') for r in (out / 'jit.tsv').read_text().splitlines() if r.startswith('req\t')]
+        self.assertEqual(len([r for r in rows if r[2] == '4']), 3)
+
+    def test_session_with_unplaced_nonfixed_offset_left_out(self):
+        # Without spans_*.tsv, a session referencing a non-fixed offset that none of its own records holds is still left out with [RED]
+        a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)
+        b_ = self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)
+        c = self.tmp / 'c'; c.mkdir(); rx = 0x20_1000_0000
+        regs = [('main', 0x10_0800_0000, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
+        record(c, 4, 0x100, mov64(17, rx + 0x200) + [RET], struct.pack('<II', 3, 0), regs, data=struct.pack('<II', 0x80003000, 1), key='dyn80003000')
         whole, part = self.tmp / 'whole', self.tmp / 'part'
         self.assertEqual(jc.build([str(a), str(b_)], str(whole)), 0)
         err = io.StringIO()
         with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(a), str(b_), str(c)], str(part)), 0)
         self.assertIn(f'capture session {rx:#x} left out', err.getvalue())
         for f in ('jit.img', 'jit.out', 'jit.tsv'): self.assertEqual((part / f).read_bytes(), (whole / f).read_bytes(), f)
+
+    def test_session_with_spans_tsv(self):
+        # Play session 2 skips writing boot and dyn1 (already on disk) but records its layout in spans_<rx>.tsv; dyn3 calls both boot and dyn1
+        a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)
+        b_ = self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80002000)
+        c = self.tmp / 'c'; c.mkdir(); rx = 0x20_1000_0000
+        regs = [('main', 0x10_0800_0000, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
+        # dyn3 at 0x200 references boot (+0x10) and dyn1 (placed at 0x100 in session c, +0x108)
+        record(c, 4, 0x200, mov64(17, rx + 0x10) + mov64(19, rx + 0x108) + [b(-0x100 - 32), RET], struct.pack('<II', 3, 0), regs,
+               data=struct.pack('<II', 0x80003000, 1), key='dyn80003000')
+        d1 = struct.pack('<II', 0x80001000, 1).ljust(32, b'\0').hex(); z = (b'\0' * 32).hex()
+        (c / f'spans_{rx:x}.tsv').write_text(
+            f'{rx:x}\t1\t0\t{z}\t{z}\t{z}\t0\t20\n'
+            f'{rx:x}\t4\t8\t{d1}\t{d1}\t{z}\t100\t20\n'
+        )
+        out = self.tmp / 'spans_out'
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(a), str(b_), str(c)], str(out)), 0)
+        self.assertNotIn('left out', err.getvalue())
+        img = (out / 'jit.img').read_bytes()
+        rows = {r.split('\t')[1]: r.split('\t') for r in (out / 'jit.tsv').read_text().splitlines() if r.startswith('req\t')}
+        k1 = jc.rekey({'cmd': 4, 'dsize': 8, 'data': bytes.fromhex(d1), 'raw': bytes.fromhex(d1), 'insha': bytes(32)}, {})
+        d3 = struct.pack('<II', 0x80003000, 1).ljust(32, b'\0')
+        k3 = jc.rekey({'cmd': 4, 'dsize': 8, 'data': d3, 'raw': d3, 'insha': bytes(32)}, {})
+        p1, p3 = int(rows[k1][3], 16), int(rows[k3][3], 16)
+        self.assertEqual(decode_adrp_add(img, p3), 0x10)
+        self.assertEqual(decode_adrp_add(img, p3 + 16), p1 + 8)
+        w = struct.unpack_from('<I', img, p3 + 32)[0]; disp = (((w & 0x3ffffff) ^ 0x2000000) - 0x2000000) * 4
+        self.assertEqual(p3 + 32 + disp, p1)
+
+    def test_outcode_command_does_not_displace_fixed_boot(self):
+        # Even if a movable outcode command (4) is captured in more sessions than boot command 1, boot command 1 stays at offset 0
+        a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)
+        b_ = self.session('b', 0x10_0400_0000, 0x20_0800_0000, 0x80001000)
+        c = self.tmp / 'c'; c.mkdir(); rx = 0x20_1000_0000
+        regs = [('main', 0x10_0800_0000, MAIN), ('jit_rx', rx, RX), ('jit_ro', 0x7000000000, RO), ('jit_tmem', 0x7100000000, 0x4000)]
+        record(c, 4, 0x100, mov64(17, rx + 0x10) + [b(-0x100 - 16), b(8), RET, RET], struct.pack('<II', 3, 0), regs,
+               data=struct.pack('<II', 0x80001000, 1), key='dyn80001000_extra')
+        out = self.tmp / 'outcode_out'
+        recs = jc.load([str(a), str(b_), str(c)], {})
+        self.assertEqual(jc.build_from(recs, {}, {4: (4, 0x20004, 0x20000)}, str(out)), 0)
+        rows = [r.split('\t') for r in (out / 'jit.tsv').read_text().splitlines() if r.startswith('req\t')]
+        boot = next(r for r in rows if r[2] == '1')
+        dyn = next(r for r in rows if r[2] == '4')
+        self.assertEqual(int(boot[3], 16), 0)
+        self.assertGreaterEqual(int(dyn[3], 16), 64)
+
+    def test_output_relocation_picks_differing_base(self):
+        # If the first two sessions share main's base but a third differs, pick the third instead of warning [RED]
+        a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)
+        b_ = self.session('b', 0x10_0000_0000, 0x20_0800_0000, 0x80002000)
+        c = self.session('c', 0x10_0400_0000, 0x20_1000_0000, 0x80003000)
+        out = self.tmp / 'reloc_out'
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): self.assertEqual(jc.build([str(a), str(b_), str(c)], str(out)), 0)
+        self.assertNotIn('main was at the same base', err.getvalue())
 
     def test_output_needs_second_capture(self):
         a = self.session('a', 0x10_0000_0000, 0x20_0000_0000, 0x80001000)

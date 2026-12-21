@@ -168,11 +168,33 @@ static void jit_map_image(uint8_t *at, const char *dir) {
     sys_icache_invalidate(at, g_img_size);
 #endif
 }   // pre: a module's patch area in front of its base (patch_off < 0)
+static void hex_enc(char *out, const uint8_t *in, size_t n) {
+    static const char h[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) { out[2 * i] = h[in[i] >> 4]; out[2 * i + 1] = h[in[i] & 15]; }
+    out[2 * n] = 0;
+}
+// Every GenerateCode call in a capture session appends its (offset, size) span to spans_<rx>.tsv, even when <key>.jit already exists on disk from an earlier session:
+// dm/tools/jit_capture.py needs every session's code-memory layout to relocate references from later requests into earlier ones (e.g. boot code skipped on play session 2+).
+static void jit_capture_span(jit_env *e, uint64_t cmd, size_t data_size, const uint8_t md[32], const uint8_t d32[32], const uint8_t ish[32], const jit_range *o0) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    char p[1100], mdh[65], rawh[65], ishh[65];
+    snprintf(p, sizeof p, "%s/spans_%llx.tsv", jit_capture_dir(), (unsigned long long)e->rx);
+    hex_enc(mdh, md, 32); hex_enc(rawh, d32, 32); hex_enc(ishh, ish, 32);
+    pthread_mutex_lock(&mu);
+    FILE *f = fopen(p, "a");
+    if (f) {
+        fprintf(f, "%llx\t%llu\t%zu\t%s\t%s\t%s\t%llx\t%llx\n",
+                (unsigned long long)e->rx, (unsigned long long)cmd, data_size, mdh, rawh, ishh, (unsigned long long)o0->offset, (unsigned long long)o0->size);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&mu);
+}
 static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size, const void *out, size_t out_size,
                         int ret, const jit_range *o0, const jit_range *o1) {
     uint8_t ish[32]; in_sha(in, in_size, ish);
     char key[33]; jit_key(key, cmd, c0_in, in, in_size, d32, data_size, ish);
     uint8_t md[32]; data_mask(md, c0_in, in, in_size, d32, data_size);
+    jit_capture_span(e, cmd, data_size, md, d32, ish, o0);
     char p[1024], t[1100]; snprintf(p, sizeof p, "%s/%s.jit", jit_capture_dir(), key);
     if (access(p, F_OK) == 0) return;
     jit_region r[g_nmod + 3]; uint32_t nr = 0;

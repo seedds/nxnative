@@ -85,7 +85,9 @@ def main():
             mb = [int(x, 0) // (1024 * 1024) for x in pools]
             add("snowdrop_pools", " ".join(map(str, mb)))
         add("ue_texture_pool", one(runtime, "ue_texture_pool", "0"))
-        add("shader_key_skip", one(runtime, "shader_key_skip", "0x0+0x0"))
+        shader_skip = one(runtime, "shader_key_skip", "0x0+0x0")
+        if shader_skip != "0x0+0x0":
+            add("shader_key_skip", shader_skip)
 
         build_ids = {}
         for module in modules:

@@ -1,0 +1,67 @@
+name: Darksiders II IPA source validation
+
+on:
+  push:
+    branches:
+      - pr/ds2-native-camera-touch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ds2-ipa-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-source-ipa:
+    name: Validate uploaded Darksiders II IPA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download source IPA from Dropbox
+        env:
+          DS2_IPA_URL: ${{ secrets.DS2_IPA_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DS2_IPA_URL:-}" ]; then
+            echo "::error::Repository secret DS2_IPA_URL is missing or empty."
+            exit 1
+          fi
+          if ! curl --location --fail --silent --show-error \
+              --retry 3 --retry-all-errors --connect-timeout 30 --max-time 600 \
+              "$DS2_IPA_URL" --output "$RUNNER_TEMP/Darksiders2-source.ipa" 2>/dev/null; then
+            echo "::error::Dropbox download failed. Check that DS2_IPA_URL is a direct, accessible shared link."
+            exit 1
+          fi
+          test -s "$RUNNER_TEMP/Darksiders2-source.ipa"
+          echo "Downloaded IPA size: $(stat -c '%s' "$RUNNER_TEMP/Darksiders2-source.ipa") bytes"
+
+      - name: Verify IPA identity and camera-patch build
+        run: |
+          python3 - "$RUNNER_TEMP/Darksiders2-source.ipa" <<'PY'
+          import json, sys, zipfile
+          ipa = sys.argv[1]
+          expected_title = "010071800BA98000"
+          expected_build = "173e2edea9e5d9408b125f2cb3436422"
+          with zipfile.ZipFile(ipa) as z:
+              names = set(z.namelist())
+              manifests = [n for n in names if n.endswith("/game.manifest.json")]
+              if len(manifests) != 1:
+                  raise SystemExit(f"Expected one game.manifest.json, found {len(manifests)}")
+              base = manifests[0].rsplit("/", 1)[0]
+              manifest = json.loads(z.read(manifests[0]))
+              if manifest.get("title_id", "").lower() != expected_title.lower():
+                  raise SystemExit(f"Wrong title ID: {manifest.get('title_id')}")
+              fixups = z.read(f"{base}/dm/main.fixups.tsv").decode()
+              if f"# BUILD_ID\t{expected_build}" not in fixups:
+                  raise SystemExit("Main module build ID does not match the verified camera-patch target.")
+              profile = z.read(f"{base}/profile.tsv").decode()
+              if f"display_version\t{expected_build}" not in profile:
+                  raise SystemExit("Runtime profile does not match the verified main build.")
+              print(f"Title: {manifest.get('name')}")
+              print(f"Title ID: {manifest.get('title_id')}")
+              print(f"Main build: {expected_build}")
+              print(f"Shader chain: {manifest.get('chain')}")
+              print("IPA integrity and camera-patch target: OK")
+          PY

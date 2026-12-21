@@ -229,6 +229,7 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 - (void)menuOpen:(BOOL)open;
 - (BOOL)menuRevealedBy:(UIEvent *)e;
 - (BOOL)usesNativeCameraTouch;
+- (void)clearNativeCameraTouch;
 - (int)cameraSensitivity;
 - (void)setCameraSensitivity:(int)tenths;
 @end
@@ -317,6 +318,18 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     return YES;
 }
 
+- (void)clearNativeCameraTouch {
+    dm_camera_touch_clear();
+    _cameraTouchActive = NO;
+    // NSMapTable retains UITouch keys. Drop both the active camera finger and any
+    // secondary finger rejected while that gesture was in progress.
+    NSArray<UITouch *> *touches = _owner.keyEnumerator.allObjects;
+    for (UITouch *touch in touches) {
+        NSUInteger kind = [_owner objectForKey:touch].unsignedLongLongValue & 0xff;
+        if (kind == C_CAMERA || kind == C_CAMERA_IGNORE) [_owner removeObjectForKey:touch];
+    }
+}
+
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         _layout = dm_layout(self.bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);   // until the front end arranges it
@@ -399,8 +412,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     return self;
 }
 - (void)dealloc {
-    dm_camera_touch_clear();
-    _cameraTouchActive = NO;
+    [self clearNativeCameraTouch];
     if (g_kbd_owner == self) {
         _keyboard.keyboardInput.keyChangedHandler = nil;
         g_kbd_owner = nil;
@@ -556,8 +568,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     if (!newSuperview) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeMenu) object:nil];
         // The view may be detached while a finger is down or after its last sample was queued.
-        dm_camera_touch_clear();
-        _cameraTouchActive = NO;
+        [self clearNativeCameraTouch];
     }
 }
 - (void)showMenu {
@@ -1101,9 +1112,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     if (!note.object || note.object == self.window) {
         kbd_reset();
         // UIKit normally cancels active touches on focus loss; clear explicitly as well so
-        // a queued native camera delta can never be applied after returning to the game.
-        dm_camera_touch_clear();
-        _cameraTouchActive = NO;
+        // queued camera motion and retained touch owners cannot survive it.
+        [self clearNativeCameraTouch];
     }
 }
 

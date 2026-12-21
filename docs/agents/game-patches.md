@@ -56,7 +56,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ## Fingerprint watch list
 
-High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 80 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
+High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, [sdk_patches.py](../../dm/tools/sdk_patches.py) and [engine_patches.py](../../dm/tools/engine_patches.py), sorted by functions × variants. Across all patch files: 5 `fixed` (`build`-bound) patches, 48 `fingerprint` / `fingerprint + find` groups (20 already carrying multiple variants), and 82 `structural` groups. These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.
 
 | Locator | Functions | Variants | Patch | Where |
 |---|---:|---:|---|---|
@@ -154,8 +154,8 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [Undertale](#undertale) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [Valkyria Chronicles 4](#valkyria-chronicles-4) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
 | [Wargroove](#wargroove) | 1 | 0 | 0 | 0 | 0 | `build` → `engine` | `fixed` |
-| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
-| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` | `structural` |
+| [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 6 | 0 | 0 | `game` ×2 | `structural` |
+| [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 6 | 0 | 0 | `game` ×2 | `structural` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 0 | 0 | 2 | 1 | 0 | `game` ×2 | `structural` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 0 | 0 | 1 | 1 | 0 | `game` ×2 | `structural` |
 | [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` (2 variants) |
@@ -1071,16 +1071,20 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md), `0100E95004038000`, [patches.py](../../dm/games/0100E95004038000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
+- **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1; cross-checked against Switch 2 Edition 3.0.1: BF2 simulation, SceneView, cutscene and minigame timing follows the native interval. BF2 hardcodes FieldManager nominal fps to 30.0f and SceneView step multiplier to 1.0f, while its evt:: cutscene player advances by integer 30 Hz frames and Tiger! Tiger! runs once per update. Scale FieldManager and SceneView at a one-vsync interval, hold active EventManager scenes at two vsyncs (30 fps), and throttle Tiger! Tiger! to every second frame.
 
 - **anchored stub** (`structural`, `main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): BF2 simulation, SceneView, cutscene and minigame timing follows the native interval: BF2 FieldManager::preUpdate + SceneView::setTimeScale + EventManager + Monolith frame wait + Tiger! Tiger!, on the reviewed builds `+0x0`, `+0xc8` in it (BF2 SceneView setTimeScale: `+0x0`; Monolith frame wait: `+0x178`; BF2 Tiger! Tiger! update: `+0x0`)
 
 ### Xenoblade Chronicles 2: Torna - The Golden Country
 
 [Xenoblade Chronicles 2: Torna - The Golden Country](../../dm/games/0100C9F009F7A000/README.md), `0100C9F009F7A000`, [patches.py](../../dm/games/0100C9F009F7A000/patches.py).
 
 - **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1: player camera angular step follows the native interval. The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.
+- **`game`**, frame rate, at goal, checked: structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1; cross-checked against Switch 2 Edition 3.0.1: BF2 simulation, SceneView, cutscene and minigame timing follows the native interval. BF2 hardcodes FieldManager nominal fps to 30.0f and SceneView step multiplier to 1.0f, while its evt:: cutscene player advances by integer 30 Hz frames and Tiger! Tiger! runs once per update. Scale FieldManager and SceneView at a one-vsync interval, hold active EventManager scenes at two vsyncs (30 fps), and throttle Tiger! Tiger! to every second frame.
 
 - **anchored stub** (`structural`, `main` of builds without STUBS): player camera angular step follows the native interval: BF2 camera orbit gain + single caller + Monolith interval setter, on the reviewed builds `+0x8b4` in it
+- **anchored stub** (`structural`, `main` of builds without STUBS): BF2 simulation, SceneView, cutscene and minigame timing follows the native interval: BF2 FieldManager::preUpdate + SceneView::setTimeScale + EventManager + Monolith frame wait + Tiger! Tiger!, on the reviewed builds `+0x0`, `+0xc8` in it (BF2 SceneView setTimeScale: `+0x0`; Monolith frame wait: `+0x178`; BF2 Tiger! Tiger! update: `+0x0`)
 
 ### Xenoblade Chronicles 3
 

@@ -31,7 +31,7 @@ app_pool	0xCD500000
 # The NPDM declares no system resource; virtual address memory is disabled.
 sys_resource	0x0
 
-# The native engine interval controls both the frame wait and the nominal simulation step.
+# Monolith's interval paces the frame wait; matched BF2 stubs scale simulation, SceneView, camera, events and Tiger! Tiger! (patches.py).
 fps_target	60
 
 # ---- Shader split ----

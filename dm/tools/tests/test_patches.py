@@ -2291,6 +2291,115 @@ class Registry(unittest.TestCase):
             self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append), [])
             self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
+    def test_bf2_simulation_step_locator(self):
+        import struct
+        import engine_patches
+        from nso_asm import ADRP, BL, NOP
+        from nso_match import locate_stubs
+
+        rule = engine_patches.bf2_simulation_step
+        self.assertTrue(callable(rule.get('locate')))
+
+        def make_img(*, drop_pre=False, drop_sv_set=False, drop_sv_mul=False,
+                     drop_em_flag=False, drop_wait_got=False, drop_tora=False):
+            pre, sv_set, sv_mul, setter, em_bind, em_fn, wait_fn, tora_fn = (
+                0x200, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xb00
+            )
+            interval_addr, em_addr = 0x2400, 0x2420
+            got0, got1, got_em, tbl_slot = 0x2500, 0x2508, 0x2510, 0x2520
+            se_str, tora_str = 0x2600, 0x2620
+
+            pre_ws = [NOP] * (0x150 // 4)
+            pre_ws[0:5] = [0x39400028, 0x34000548, 0xbd401400, 0x1e2e1001, 0x1e201820]
+            pre_ws[0xac // 4:0xec // 4] = [
+                0xbd408c01, 0xbd408000, 0x1e203822,
+                ADRP(8, pre + 0xb8, 0x2000), 0xbd403103,
+                0x1e20c042, 0x1e232040,
+                NOP if drop_pre else 0x5400010d,
+                0xbd401400, 0x1e2e1002, 0x1e201840, 0x1e200822,
+                0xbd007800, 0x4ea11c20, 0x2d0f8402, 0xaa1f03e8,
+            ]
+            pre_ws[-1] = 0xd65f03c0
+
+            sv_set_ws = [NOP if drop_sv_set else 0xf9400808, 0xbd1c8500, 0xd65f03c0]
+            sv_mul_ws = [NOP if drop_sv_mul else 0xbd5c8660, 0xbd5c8a61, 0x1e210800, 0xd65f03c0]
+            set_ws = [
+                ADRP(8, setter, got0), 0xf9400108 | ((got0 & 0xfff) // 8 << 10),
+                ADRP(9, setter + 8, got1), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
+                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
+            ]
+            em_bind_ws = [
+                NOP, NOP, NOP,
+                ADRP(8, em_bind + 0xc, got_em), 0xf9400108 | ((got_em & 0xfff) // 8 << 10),
+                NOP, 0xf9400100, BL(em_bind + 0x1c, em_fn), 0xd65f03c0,
+            ]
+            em_fn_ws = [
+                NOP, NOP, NOP, NOP,
+                NOP if drop_em_flag else 0xb9401e68,
+                0x37080088, 0xd65f03c0,
+            ]
+            wait_ws = [NOP] * (0x90 // 4)
+            if not drop_wait_got:
+                wait_ws[0] = ADRP(19, wait_fn, got0)
+                wait_ws[1] = 0xf9400273 | ((got0 & 0xfff) // 8 << 10)
+            wait_ws[20:29] = [
+                0xd63f0100, 0x340000b6, 0xbd400261, 0x5e21d821,
+                0x1e210800, 0x14000002, 0x1e202800, 0x1e2a0800, 0x1e282000,
+            ]
+            wait_ws[-1] = 0xd65f03c0
+
+            tora_ws = [
+                0xa9bb67fc, NOP, 0xf9407a60, NOP,
+                NOP if drop_tora else 0xb9464d08, 0x7100291f, 0xd65f03c0,
+            ]
+
+            fns = {
+                pre: pre_ws, sv_set: sv_set_ws, sv_mul: sv_mul_ws,
+                setter: set_ws, em_bind: em_bind_ws, em_fn: em_fn_ws,
+                wait_fn: wait_ws, tora_fn: tora_ws,
+            }
+            out = self._make_fde_image(fns)
+            out[se_str:se_str + 14] = b'setupSceneEnd\x00'
+            out[tora_str:tora_str + 18] = b'minigame/tora.bin\x00'
+            relas = [
+                (got0, 1027, interval_addr),
+                (got1, 1027, interval_addr + 4),
+                (got_em, 1027, em_addr),
+                (tbl_slot, 1027, se_str),
+                (tbl_slot + 8, 1027, em_bind),
+            ]
+            struct.pack_into('<i', out, 0x24, 0x3500 - 0x20)
+            struct.pack_into('<qQqQqQ', out, 0x3500, 7, 0x3600, 8, len(relas) * 24, 0, 0)
+            for idx, r in enumerate(relas):
+                struct.pack_into('<QQq', out, 0x3600 + idx * 24, *r)
+            return out
+
+        img = make_img()
+        matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
+        self.assertEqual(len(matched), 1)
+        _, base, others, found = matched[0]
+        self.assertEqual(base, 0x200)
+        self.assertEqual(others, {
+            'Monolith interval setter': 0x600,
+            'BF2 EventManager binding': 0x700,
+            'BF2 SceneView setTimeScale': 0x400,
+            'Monolith frame wait': 0x900,
+            'BF2 Tiger! Tiger! update': 0xb00,
+        })
+        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+        self.assertEqual(sites, [(0x200, '28004039'), (0x2c8, '0d010054'), (0x400, '080840f9'), (0x954, 'b6000034'), (0xb00, 'fc67bba9')])
+        self.assertEqual(len(puts), 5)
+        for bad_kw in (
+            {'drop_pre': True}, {'drop_sv_set': True}, {'drop_sv_mul': True},
+            {'drop_em_flag': True}, {'drop_wait_got': True}, {'drop_tora': True},
+        ):
+            bad_logs = []
+            self.assertEqual(
+                locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append),
+                [],
+            )
+            self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
     def test_ffcc_cflat_timing_locator(self):
         from nso_asm import B, BL, NOP
         from nso_match import locate_stubs

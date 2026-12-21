@@ -2351,6 +2351,7 @@ static void t_ds2_camera_touch(void) {
           "DS2 camera: sensitivity is clamped to 0.5x");
 
     angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(2.6f); // restore the expected baseline before testing that NaN leaves it unchanged
     dm_camera_touch_sensitivity_set(NAN); // invalid settings must not poison the multiplier
     dm_camera_touch_push(NAN, 1.0f);
     dm_camera_touch_push(0.1f, 0.0f);

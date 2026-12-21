@@ -1597,6 +1597,14 @@ static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm
 static pthread_mutex_t g_ds2_camera_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic bool g_ds2_camera_pending;
 static float g_ds2_camera_dx, g_ds2_camera_dy;
+static _Atomic float g_ds2_camera_sensitivity = 2.6f;
+
+void dm_camera_touch_sensitivity_set(float multiplier) {
+    if (!isfinite(multiplier)) return;
+    if (multiplier < 0.5f) multiplier = 0.5f;
+    if (multiplier > 5.0f) multiplier = 5.0f;
+    atomic_store_explicit(&g_ds2_camera_sensitivity, multiplier, memory_order_release);
+}
 
 void dm_camera_touch_push(float dx, float dy) {
     if (!isfinite(dx) || !isfinite(dy)) return;
@@ -1628,8 +1636,9 @@ static void ds2_camera_touch_observe(uint64_t *regs, int param) {
     float *angles = (float *)(state + 0xA0);
     if (!isfinite(angles[0]) || !isfinite(angles[1])) return;
     dm_guest_write_prepare(angles, 2 * sizeof *angles);
-    angles[0] += dx * 2.6f;
-    angles[1] -= dy * 2.6f;
+    float sensitivity = atomic_load_explicit(&g_ds2_camera_sensitivity, memory_order_acquire);
+    angles[0] += dx * sensitivity;
+    angles[1] -= dy * sensitivity;
 }
 __attribute__((constructor)) static void ds2_camera_touch_attach(void) {
     gate_obs_set(OBS_DS2_CAMERA_TOUCH, ds2_camera_touch_observe);

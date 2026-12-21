@@ -1652,7 +1652,7 @@ def d11_pack_shaders(path, label, out):
 
 UBIART_IPK = bytes.fromhex('50ec12ba')
 def ipk_shaders(path, rel, out):
-    """A UbiArt IPK archive (Rayman Legends: Definitive Edition, version 7, 0x38-byte header, directory then name; Just Dance 2022, version 5, 0x30-byte header, name then directory).
+    """A UbiArt IPK archive (Rayman Legends: Definitive Edition, version 7, 0x38-byte header, directory then name; Just Dance 2022, version 5, 0x30-byte header, name then directory or directory then name).
     Big-endian: magic 0x50EC12BA, version, platform, +0xc base offset (the data start), +0x10 file count; entries from the header end: u32 offset count, u32 size, u32 compressed size
     (0: stored), u64 time, u64 offset × count (from the base), two u32+string fields, u32 CRC/path_id, u32 flags/0. Compressed entries are zlib. The shaders are whole GLSLC outputs in the
     engine's .fxb effect files (enginedata/shaders/compiled/nx: renderpct, afterfx, font, movie, …); shaders_dev/ holds a development build of the same effects with other keys, which
@@ -1683,7 +1683,9 @@ def ipk_shaders(path, rel, out):
                 l2 = struct.unpack_from('>I', t, p)[0]
                 if p + 4 + l2 + 8 > len(t): raise struct.error('entry string 2 or trailer truncated')
                 s2 = t[p + 4:p + 4 + l2].decode('latin1'); p += 4 + l2 + 8
-                d, fname = (s2, s1) if ver == 5 else (s1, s2)
+                # Version 5 archives can store either (name, directory) or (directory, name).
+                # Only .fxb entries are read, so check the suffix (works even for empty or slashless directories).
+                d, fname = (s2, s1) if ver == 5 and not s2.endswith('.fxb') else (s1, s2)
                 name = f'{d}/{fname}' if d and not d.endswith('/') else d + fname
             except struct.error: red(f'{label}: entry {i} of {n} runs past the IPK table ({len(t) + hdr_len:#x} bytes): not the layout of a version {ver} archive')
             if not name.endswith('.fxb') or '/shaders_dev/' in '/' + name: continue

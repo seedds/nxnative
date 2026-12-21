@@ -951,6 +951,9 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
 // its decoders are CPU-mode ones (mode 1), and its GetOutputBufferSize puts 0x20 in the second output (subsdk1+0x2dcde8: mov w8,#0x20; str w8,[x2]), where SDK 4 and later put the mode.
 // Its output formats are numbered one lower than later SDKs': ConvertDecoderOutputFormat (subsdk1+0x2dd16c) converts format 2 to ARGB and copies format 3 out as NV12 with stride = width
 // (the host's layout, md_nv12), and GetOutputBufferSize gives 3 width × height × 1.5 bytes; 1 is PCM16 as later
+// Its DecoderImpl::GetOutputBuffer never reads the Buffer's capacity: format 3 copies the Y rows and then the UV rows into Buffer::Base() (subsdk1+0x2dd4d8), format 2 converts into it.
+// GO VACATION's player (main+0xe7ed18) allocates each output by GetOutputBufferSize but gives the Buffer width × height as its capacity, and reads NV12 from it (the UV plane at
+// width × height); refused for the short capacity (h_movie_GetOut), every movie frame was dropped and its movies played black with their sound
 HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", "movie decoder (SDK 3, no mode or priority): host implementation", void, h_movie_Decoder3,
           void *self, int type, int fmt) {
     h_movie_Decoder(self, type, fmt == 3 ? MD_FMT_NV12 : fmt == 2 ? MD_FMT_ABGR : fmt, 1, 0);
@@ -1338,7 +1341,8 @@ HLE_FORCE("_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE", "movie decoder: ge
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     size_t need = (size_t)stride * slice * 3 / 2, cap = md_g_cap(buf);
     uint8_t *p = md_g_data(buf);
-    if (!p || cap < need) { LOG("[RED] movie: client output buffer is %zu bytes, a frame needs %zu", cap, need); md_g_set_range(buf, 0, 0); return 0x100b; }
+    // SDK 3 writes the whole frame whatever the capacity says (h_movie_Decoder3); a capacity short of even the Y plane is still refused
+    if (!p || (cap < need && !(d->out_align && cap >= (size_t)stride * slice))) { LOG("[RED] movie: client output buffer is %zu bytes, a frame needs %zu", cap, need); md_g_set_range(buf, 0, 0); return 0x100b; }
     if (d->out[i].pic && d->out[i].frm) memcpy(p, d->out[i].frm, need);
     else { memset(p, 16, (size_t)stride * slice); memset(p + (size_t)stride * slice, 128, need - (size_t)stride * slice); }
     md_g_set_range(buf, 0, (int)need);

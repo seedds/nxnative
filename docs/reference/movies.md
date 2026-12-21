@@ -109,6 +109,13 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** the two-argument constructor is taken over as a CPU-mode decoder (mode 1) with format 3 as NV12 and 2 as ABGR (`h_movie_Decoder3` in `hle_movie.c`), and its decoders report 0x20 as `GetOutputBufferSize`'s second output (`out_align`). The host's NV12 already has the SDK 3 layout (`md_nv12`).
 - **Found on:** [Hyrule Warriors: Definitive Edition](../../dm/games/0100AE00096EA000/README.md) (SDK 3.5.1, H.264 MP4 movies through its own player): the title's background and the opening movie play.
 
+### SDK 3's `GetOutputBuffer` ignores the buffer's capacity
+
+- **Symptom:** a movie plays black with its sound; the log repeats `[RED] movie: client output buffer is <w × h> bytes, a frame needs <w × h × 1.5>` for every frame.
+- **Cause:** SDK 3's `DecoderImpl::GetOutputBuffer` never reads the `movie::Buffer`'s capacity: for format 3 it copies the Y rows and then the UV rows into `Buffer::Base()` (`subsdk1+0x2dd4d8`), for format 2 it converts into it. GO VACATION's player (`main+0xe7ed18`) allocates each output by `GetOutputBufferSize` (w × h × 1.5) but gives the `Buffer` w × h as its capacity, and reads NV12 from it with the UV plane at w × h. The host's `h_movie_GetOut` refused any capacity short of a whole frame, so every frame was dropped.
+- **Fix:** for an [SDK 3 decoder](#sdk-3s-moviedecoder-constructor-takes-a-type-and-a-format-only) (`out_align` set), `h_movie_GetOut` writes the whole frame when the capacity holds at least the Y plane, as the SDK does; a capacity short of the Y plane is still refused, and later SDKs keep the full check.
+- **Found on:** GO VACATION (`010060000AD5E000` 1.0.0, NintendoSDK_movie in `subsdk1`): the opening movie plays with its picture on an iPhone 18 Pro Max.
+
 ### The base-object constructors of `movie::Decoder`
 
 - **Symptom:** `CRASH sig=11 addr=0 pc=0` with `lr=h_movie_Configure+…`, as the first movie starts.

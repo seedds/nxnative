@@ -323,6 +323,24 @@ static NSString *program_env(void) {
     NSString *sib = [(prog ? [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:prog] : NSBundle.mainBundle.resourcePath) stringByAppendingPathComponent:@"romfs_programs"];
     if ([fm fileExistsAtPath:sib]) setenv("DM_ROMFS_PROGRAMS", sib.fileSystemRepresentation, 0);
     setenv("DM_NVN_SHMAP", [dmdir stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 0);
+    // A slim IPA may keep its large NVN Metal library in Documents beside the player's RomFS.
+    // Prefer the bundled library; fall back only when this exact chain is absent from the app.
+    NSString *chain = [NSBundle.mainBundle objectForInfoDictionaryKey:@"DMChain"];
+    if (chain.length) {
+        NSString *library = [@"b-" stringByAppendingString:chain];
+        NSString *bundledImage = [[msl stringByAppendingPathComponent:library] stringByAppendingString:@".img"];
+        NSString *externalMSL = [doc stringByAppendingPathComponent:@"msl"];
+        NSString *externalLibrary = [externalMSL stringByAppendingPathComponent:library];
+        NSString *externalImage = [externalLibrary stringByAppendingString:@".img"];
+        BOOL bundledHasChain = [fm fileExistsAtPath:externalMSL] &&
+            ([fm fileExistsAtPath:[msl stringByAppendingPathComponent:library]] ||
+             [fm fileExistsAtPath:bundledImage]);
+        if (!bundledHasChain &&
+            ([fm fileExistsAtPath:externalLibrary] || [fm fileExistsAtPath:externalImage])) {
+            msl = externalMSL;
+            fprintf(stderr, "boot: using Documents/msl/%s (the bundled chain is absent)\\n", library.UTF8String);
+        }
+    }
     setenv("DM_MSL_DIR", msl.fileSystemRepresentation, 0);
     NSString *control = [dmdir stringByAppendingPathComponent:@"control.nacp"];   // the game's control data (build_ipa.sh program_tables; hle_fs.c control_read)
     if ([fm fileExistsAtPath:control]) setenv("DM_CONTROL_NACP", control.fileSystemRepresentation, 0);

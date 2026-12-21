@@ -1815,7 +1815,7 @@ int main(void) {
             P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
             P(nvnWindowFinalize)(&w3);
 
-            // (d1) Image-count change 3 -> 2: image 1 still waits on held present 2, and image 0 keeps its successor present (present 1) after image 1 is re-presented
+            // (d1) Image-count change 3 -> 2: oldest active image 0 is free immediately while inactive image 2's present is held, image 1 still waits on held present 2, and image 0 keeps its successor receipt after image 1 is re-presented
             EXPECT("3->2 window initializes", 1, P(nvnWindowInitialize)(&w3, &wb3));
             ev_mem[0] = 0;
             P(nvnWindowAcquireTexture)(&w3, &s_acq, &i0); P(nvnSyncWait)(&s_acq, UINT64_MAX);
@@ -1830,8 +1830,15 @@ int main(void) {
             P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
             P(nvnQueuePresentTexture)(&q, &w3, i2);
             ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w3, 2);
-            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // 3 % 2 == 1
-            EXPECT("3->2: next acquire returns image 1", 1, r1);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // oldest active image is 0 (successor present 1 is already done)
+            EXPECT("3->2: next acquire returns oldest image 0", 0, r0);
+            P(nvnQueueWaitSync)(&q2, &s_acq);
+            P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+            r_q2 = P(nvnSyncWait)(&s_q2, 2000000000ull);
+            r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
+            EXPECT("3->2: image 0 passes while inactive image 2's present is held", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r1);   // next oldest active image is 1 (still waiting on held present 2)
+            EXPECT("3->2: following acquire returns image 1", 1, r1);
             P(nvnQueueWaitSync)(&q2, &s_acq);
             P(nvnQueueFenceSync)(&q2, &s_q2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
             EXPECT("3->2: q2 parks on image 1 acquire sync while inactive image 2's present is held", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_q2, 200000000ull));
@@ -1841,7 +1848,10 @@ int main(void) {
             r_next = P(nvnSyncWait)(&s_acq, 5000000000ull);
             EXPECT("3->2: image 1 proceeds once image 2's present runs", 1, (r_q2 == 0 || r_q2 == 1) && (r_next == 0 || r_next == 1));
             P(nvnQueueFinish)(&q); P(nvnQueueFinish)(&q2);
-            // Re-present image 1 behind an unsignaled event; image 0's successor must still be present 1 (non-zero, already done), not lost or replaced by the new present of image 1
+            // Present 0 then 1 (done), then re-present 1 behind an unsignaled event; image 0's successor must stay the finished present of 1, not be lost or replaced by the held re-present
+            P(nvnQueuePresentTexture)(&q, &w3, r0);
+            P(nvnQueuePresentTexture)(&q, &w3, r1);
+            P(nvnQueueFinish)(&q);
             ev_mem[0] = 0;
             P(nvnCommandBufferBeginRecording)(&cb);
             P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
@@ -1849,8 +1859,8 @@ int main(void) {
             P(nvnQueueSubmitCommands)(&q, 1, &h_hold);
             P(nvnQueuePresentTexture)(&q, &w3, r1);
             EXPECT("3->2: image 0 retains its own successor receipt after image 1 is re-presented", 1, ((win_t *)&w3)->next_ticket[0] != 0);
-            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);   // 4 % 2 == 0
-            EXPECT("3->2: following acquire returns image 0", 0, r0);
+            P(nvnWindowAcquireTexture)(&w3, &s_acq, &r0);
+            EXPECT("3->2: re-acquire returns image 0", 0, r0);
             r_next = P(nvnSyncWait)(&s_acq, 2000000000ull);
             EXPECT("3->2: image 0 waits on original successor (present 1), not new held present of image 1", 1, r_next == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_next == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
             P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
@@ -2518,10 +2528,75 @@ int main(void) {
         EXPECT("2 of 3 active: textures 0 1 0 1", 101, seq);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
         int seen = 0;
-        for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
+        for (int k = 0; k < 3; k++) {
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (!k) EXPECT("2->3 after 0 1 0 1: pick unused texture 2", 2, ix);
+            seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
         EXPECT("3 active again: every texture handed out", 7, seen);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 4);
         EXPECT("4 of 3 (out of range): all stay active", 3, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        P(nvnWindowFinalize)(&w4);
+        ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb4, 3);
+        // 3->2 after 0 1 2: oldest active image is 0 (3 frames old), not 1 (2 frames old)
+        P(nvnWindowInitialize)(&w4, &wb4);
+        for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); P(nvnQueuePresentTexture)(&q, &w4, ix); }
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("3->2 after 0 1 2: pick oldest active image 0", 0, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        P(nvnWindowFinalize)(&w4);
+        // 3->2 after 0 1 2 0 1, then 1 active, then 1->2
+        P(nvnWindowInitialize)(&w4, &wb4);
+        for (int k = 0; k < 5; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); P(nvnQueuePresentTexture)(&q, &w4, ix); }
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("3->2 after 0 1 2 0 1: continue with 0", 0, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 1);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("one active image", 0, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("1->2: use the other image", 1, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        P(nvnWindowFinalize)(&w4);
+        // Recurring count changes never reuse an image earlier than the active count allows.
+        P(nvnWindowInitialize)(&w4, &wb4);
+        int early = 0, last = -1, prior = -1;
+        for (int k = 0; k < 30; k++) {
+            int count = k == 5 || (k >= 12 && k % 6 < 2) ? 2 : 3;
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, count);
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (k >= 12 && (ix == last || (count == 3 && ix == prior))) early++;
+            prior = last; last = ix;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("reactivation: no early reuse after a prior skip", 0, early);
+        P(nvnWindowFinalize)(&w4);
+        // Brief and sustained 2->3 expansions immediately use the oldest (unused) third image.
+        P(nvnWindowInitialize)(&w4, &wb4);
+        int brief_early = 0, used_at[3] = {-100, -100, -100};
+        for (int k = 0; k < 24; k++) {
+            int count = k >= 6 && k % 6 == 1 ? 3 : 2;
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, count);
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (k == 7) EXPECT("brief 2->3 after odd alternation: pick unused texture 2", 2, ix);
+            if (k - used_at[ix] < count) brief_early++;
+            used_at[ix] = k;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("brief 2->3 expansions maintain full age >= active count", 0, brief_early);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
+        seen = 0;
+        for (int k = 0; k < 3; k++) {
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            seen |= 1 << ix;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("sustained expansion after alternation uses all three images", 7, seen);
+        P(nvnWindowFinalize)(&w4);
         mtl_present_flush();
     }
 

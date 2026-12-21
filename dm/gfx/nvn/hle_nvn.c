@@ -2756,9 +2756,22 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 // The swap chain's textures AcquireTexture hands out: the first nactive (SetNumActiveTextures; the rest stay the game's, unused), or all of them. Super Mario Bros. Wonder sets 2 of its 3
 // (reported by the S2Arm project), which keeps one frame fewer queued than rotating through all three
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
+// Pick the least recently acquired active texture in [0, n) and move it to the back of lru.
+// Unlike a modular counter (next++ % n), changing n never collides with the just-presented image
+// and always yields the oldest active slot (minimum ticket / next_ticket / avail).
+static int window_image(win_t *o, int n) {
+    if (n <= 0) return 0;
+    int pos = 0;
+    while (pos < 3 && o->lru[pos] >= n) pos++;
+    int idx = o->lru[pos];
+    for (int i = pos; i < 3; i++) o->lru[i] = o->lru[i + 1];
+    o->lru[3] = (uint8_t)idx;
+    return idx;
+}
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    for (int i = 0; i < 4; i++) o->lru[i] = (uint8_t)i;
     // The SDK passes the device's current flip to NvWsiWindowCreate. Later changes to the device leave that window's transform alone.
     const dev_t_ *dev = (const dev_t_ *)s->dev;
     o->origin_ll = dev ? dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT : -1;
@@ -3072,8 +3085,7 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     if (o->offscreen) {   // nothing shows its frames, so nothing holds a texture: free once the commands before this point are done
-        int n = window_active(o);
-        *idx = n ? o->next++ % n : 0;
+        *idx = window_image(o, window_active(o));
         if (s) nvn_sync_set_acq_fence((sync_t *)s, mtl_last_fence());
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
@@ -3084,17 +3096,16 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     pthread_mutex_unlock(&acq_mu);
     if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy); acq_wait_unref(prev); }
 
-    int n = window_active(o);
-    *idx = n ? o->next++ % n : 0;
     if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         uint64_t period = present_period(o);
         rt_acquire(rt_period_ns(o, period));
     }
-    // Snapshot this slot's earliest display-release time and take ownership of its previous present receipt and successor-present receipt atomically,
+    // Select the least recently acquired active texture and snapshot its earliest display-release time and previous/successor present receipts atomically,
     // before a concurrent present thread can enqueue a new present for *idx. Horizon hands an image back once the compositor has taken the next present
     // in its place, so the GPU has finished that later frame: games pace their CPU-written per-frame data by the acquire's sync alone (Xenoblade DE/3/2).
     uint64_t at = 0, tk = 0, nx = 0;
     pthread_mutex_lock(&acq_mu);
+    *idx = window_image(o, window_active(o));
     if (*idx >= 0 && *idx < 4) {
         at = o->avail[*idx];
         tk = o->ticket[*idx]; o->ticket[*idx] = 0;

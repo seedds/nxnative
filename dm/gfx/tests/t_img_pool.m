@@ -621,11 +621,11 @@ int main(void) { @autoreleasepool {
 
     // 7. Default-on lazy ShaderWrite for non-IMAGE NVN2 textures (DM_NVN_LAZY_SW=1):
     // - Non-IMAGE NVN2 textures start without ShaderWrite (preserving Apple Silicon lossless compression).
-    // - Writable NVN_RB_IMGP latches only its (target, class, atom) class, sweeps materialized matching g_treg entries
-    //   and live compressed NvImageHeap families (including unregistered ones), and never materializes unmaterialized textures.
-    // - Pre-latch textures registered into g_treg after the latch are caught and upgraded via image_prepare_shader's REG_LOG delta.
+    // - Writable NVN_RB_IMGP latches its (target, class, atom) class, sweeps materialized matching g_treg entries
+    //   and g_alias entries (including unregistered standalone textures and NvImageHeap families), and never materializes unmaterialized textures.
+    // - Non-buffer NVN_DPF_FLOAT (SUST.P Unknown) latches cover FLOAT, UINT, and SINT formats (matching img_needs_class_view_pf),
+    //   while NVN_DPF_UINT/SINT latches keep ordinary FLOAT textures compressed and atomic latches stay scoped to pf_atomic formats.
     // - Direct NVN_RB_IMG writes to a non-IMAGE NvImageHeap family upgrade all siblings via fam_decompress without latching the class.
-    // - Atomic latches only match pf_atomic formats; RGB9E5Float (PixelFormatView) matches across pixel classes.
     if (lazy_sw_on()) {
         P(nvnQueueFinish)(&queue);
         atomic_store_explicit(&test_switch2, 1, memory_order_relaxed);
@@ -635,7 +635,7 @@ int main(void) { @autoreleasepool {
         for (int j = 0; j < IMG_POOLS; j++) g_iprep[j].valid = 0;
         os_unfair_lock_unlock(&g_rmu);
 
-        NVNtexture lz_f = {0}, lz_u = {0}, lz_r32u = {0}, lz_post = {0}, lz_unmat = {0};
+        NVNtexture lz_f = {0}, lz_u = {0}, lz_r32u = {0}, lz_post = {0}, lz_post_alias = {0}, lz_unmat = {0};
         NVNtexture fam_hi = {0}, fam_lo = {0}, dir_hi = {0}, dir_lo = {0};
         {
             NVNtextureBuilder tb = {0};
@@ -782,8 +782,10 @@ int main(void) { @autoreleasepool {
             CHECK(!(tex_made((const tex_t *)&lz_f).usage & MTLTextureUsageShaderWrite), "unrelated 2D/FLOAT texture stays compressed after direct NVN_RB_IMG");
         }
 
-        // 7b. End-to-end writable NVN_RB_IMGP (2D/FLOAT) dispatch latches 2D/FLOAT, upgrades materialized lz_f and
-        // unregistered fam_hi/fam_lo, writes lz_f on the GPU, leaves 2D/UINT unlatched, and does not eagerly resolve lz_unmat.
+        // 7b. End-to-end writable NVN_RB_IMGP (2D/FLOAT) dispatch latches 2D/FLOAT, upgrades materialized lz_f,
+        // integer textures lz_u/lz_r32u (img_needs_class_view_pf admits all non-buffer classes under NVN_DPF_FLOAT),
+        // unregistered fam_hi/fam_lo and lz_post in g_alias, writes lz_f on the GPU, and does not prematurely upgrade lz_unmat.
+        uint64_t up0 = g_pfv_upgrades;
         memory[READBACK_OFF + 0x8000] = 0;
         ssbo_words[0] = 346; ssbo_words[1] = 346;
         P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
@@ -796,19 +798,41 @@ int main(void) { @autoreleasepool {
         submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
         CHECK(memory[READBACK_OFF + 0x8000] == 255, "NVN_RB_IMGP latch sweep upgrades pre-materialized 2D/FLOAT texture and lands GPU store");
         CHECK((tex_made((const tex_t *)&lz_f).usage & MTLTextureUsageShaderWrite) != 0, "pre-materialized 2D/FLOAT texture now has ShaderWrite");
-        CHECK(!(tex_made((const tex_t *)&lz_u).usage & MTLTextureUsageShaderWrite), "2D/RGBA8UI stays compressed when only 2D/FLOAT is latched");
-        CHECK(!(tex_made((const tex_t *)&lz_r32u).usage & MTLTextureUsageShaderWrite), "2D/R32UI stays compressed when only 2D/FLOAT is latched");
+        CHECK((tex_made((const tex_t *)&lz_u).usage & MTLTextureUsageShaderWrite) != 0, "2D/RGBA8UI is upgraded when 2D/FLOAT (SUST.P Unknown) latches");
+        CHECK((tex_made((const tex_t *)&lz_r32u).usage & MTLTextureUsageShaderWrite) != 0, "2D/R32UI is upgraded when 2D/FLOAT (SUST.P Unknown) latches");
+        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_u, MTLPixelFormatRGBA8Uint), "post-latch 2D/UINT matches latched 2D/FLOAT class");
+        CHECK(nvn2_sw_tex_latched((const tex_t *)&lz_u, MTLPixelFormatRGBA8Sint), "post-latch 2D/SINT matches latched 2D/FLOAT class");
+        {
+            os_unfair_lock_lock(&g_rmu);
+            uint64_t u_rid = 0, r32_rid = 0; int fl = 0, dd = 0;
+            int u_ok = img_pool_elem(347, &float_pool, &u_rid, NULL, &fl, &dd);
+            int r32_ok = img_pool_elem(348, &float_pool, &r32_rid, NULL, &fl, &dd);
+            os_unfair_lock_unlock(&g_rmu);
+            CHECK(u_ok && u_rid != 0, "2D/FLOAT writable image pool admits upgraded 2D/RGBA8UI texture");
+            CHECK(r32_ok && r32_rid != 0, "2D/FLOAT writable image pool admits upgraded 2D/R32UI texture");
+        }
         {
             id<MTLTexture> up_hi = tex_made((const tex_t *)&fam_hi), up_lo = tex_made((const tex_t *)&fam_lo);
             CHECK(up_hi && up_lo && (up_hi.usage & MTLTextureUsageShaderWrite) && (up_lo.usage & MTLTextureUsageShaderWrite), "latch sweep upgrades unregistered compressed NvImageHeap siblings with ShaderWrite");
             NvImageHeap *fo_hi = fam_owner(up_hi, NULL), *fo_lo = fam_owner(up_lo, NULL);
             CHECK(fo_hi && fo_hi == fo_lo && !fo_hi->compressed && up_hi.heap == up_lo.heap && up_hi.heapOffset == 0 && up_lo.heapOffset == 0, "latch-upgraded family siblings alias offset 0 of the same MTLHeap");
         }
-        CHECK(!(tex_made((const tex_t *)&lz_post).usage & MTLTextureUsageShaderWrite), "unregistered pre-latch standalone texture stays untouched until registered");
+        CHECK((tex_made((const tex_t *)&lz_post).usage & MTLTextureUsageShaderWrite) != 0, "latch g_alias sweep upgrades unregistered pre-latch standalone GPU texture");
+        CHECK(g_pfv_upgrades - up0 == 4, "latch sweep upgrades only the 4 pre-materialized standalone textures (not lz_unmat)");
+        CHECK(tex_made((const tex_t *)&lz_unmat) && (tex_made((const tex_t *)&lz_unmat).usage & MTLTextureUsageShaderWrite) != 0, "lz_unmat receives ShaderWrite directly at post-latch materialization");
 
-        // 7c. Register pre-latch standalone texture lz_post AFTER the 2D/FLOAT latch and write to it via NVN_RB_IMGP:
-        // image_prepare_shader's incremental REG_LOG delta must catch and upgrade it so the GPU write lands.
-        P(nvnTexturePoolRegisterTexture)(&textures, 350, &lz_post, NULL);
+        // 7c. Initialize and register a brand-new NVNtexture aliasing pre-latch lz_post's storage AFTER the 2D/FLOAT latch:
+        // because g_alias was swept on latch, the very first NVN_RB_IMGP dispatch resolves to writable storage and lands the GPU store.
+        {
+            NVNtextureBuilder tb = {0};
+            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
+            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
+            P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
+            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
+            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1A6000);
+            require(P(nvnTextureInitialize)(&lz_post_alias, &tb), "post-latch alias of pre-latch storage initializes");
+        }
+        P(nvnTexturePoolRegisterTexture)(&textures, 350, &lz_post_alias, NULL);
         memory[READBACK_OFF + 0x9000] = 0;
         ssbo_words[0] = 350; ssbo_words[1] = 350;
         P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
@@ -817,10 +841,10 @@ int main(void) { @autoreleasepool {
         P(nvnCommandBufferBindProgram)(&command, &prog_r8, NVN_SHADER_STAGE_COMPUTE_BIT);
         P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
         P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
-        P(nvnCommandBufferCopyTextureToBuffer)(&command, &lz_post, NULL, &reg2d, base + READBACK_OFF + 0x9000, 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &lz_post_alias, NULL, &reg2d, base + READBACK_OFF + 0x9000, 0);
         submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
-        CHECK((tex_made((const tex_t *)&lz_post).usage & MTLTextureUsageShaderWrite) != 0, "post-latch registration of pre-latch texture is upgraded via REG_LOG delta");
-        CHECK(memory[READBACK_OFF + 0x9000] == 255, "GPU store lands on pre-latch texture registered after class latch");
+        CHECK((tex_made((const tex_t *)&lz_post_alias).usage & MTLTextureUsageShaderWrite) != 0, "post-latch alias over pre-latch storage resolves to upgraded writable texture");
+        CHECK(memory[READBACK_OFF + 0x9000] == 255, "GPU store lands on first dispatch for post-latch alias of pre-latch storage");
 
         // 7d. Atomic latch isolation and RGB9E5Float cross-class matching.
         atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_release);
@@ -844,7 +868,7 @@ int main(void) { @autoreleasepool {
         P(nvnTexturePoolRegisterTexture)(&textures, 352, NULL, NULL);
         P(nvnProgramFinalize)(&prog_dir_2d);
         P(nvnTextureFinalize)(&lz_f); P(nvnTextureFinalize)(&lz_u); P(nvnTextureFinalize)(&lz_r32u);
-        P(nvnTextureFinalize)(&lz_post); P(nvnTextureFinalize)(&lz_unmat);
+        P(nvnTextureFinalize)(&lz_post); P(nvnTextureFinalize)(&lz_post_alias); P(nvnTextureFinalize)(&lz_unmat);
         P(nvnTextureFinalize)(&fam_hi); P(nvnTextureFinalize)(&fam_lo);
         P(nvnTextureFinalize)(&dir_hi); P(nvnTextureFinalize)(&dir_lo);
     }

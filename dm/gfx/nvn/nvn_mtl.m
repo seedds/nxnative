@@ -6496,6 +6496,10 @@ static inline int nvn2_sw_tex_latched(const tex_t *t, MTLPixelFormat pf) {
                 if (b0 >= 0 && (m & (1ull << b0))) return 1;
             }
         } else {
+            // Formatted bindless image stores (SUST.P) emit TextureFormat.Unknown -> NVN_DPF_FLOAT; img_needs_class_view_pf
+            // returns 0 for NVN_DPF_FLOAT on all non-buffer formats, so a FLOAT latch covers FLOAT, UINT, and SINT alike.
+            int bf = nvn2_sw_class_bit(wd, NVN_DPF_FLOAT, 0);
+            if (bf >= 0 && (m & (1ull << bf))) return 1;
             int b0 = nvn2_sw_class_bit(wd, dpf, 0);
             if (b0 >= 0 && (m & (1ull << b0))) return 1;
         }
@@ -6643,7 +6647,7 @@ static void tex_zero_fill_rt(const tex_t *t, id<MTLTexture> mt);
 static id<MTLTexture> zp_take(id<MTLTexture> a);
 static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextureUsage add, MTLPixelFormat view_pf) {
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(t)) rt_mirror_drain();
-    id holder = tex_get(t->serial);
+    id holder = t->serial ? tex_get(t->serial) : nil;
     // A serial may hold a storage-sharing view of the asked texture, or the asked texture may be that view. Rebuild the view on the upgraded parent with its original mip range.
     id<MTLTexture> view = ![holder isKindOfClass:[NvPkg class]] && obj_is_tex(holder) && ((id<MTLTexture>)holder).parentTexture
         && (holder == asked || ((id<MTLTexture>)holder).parentTexture == asked) ? holder : nil;
@@ -6704,7 +6708,7 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
             static int nview; if (nview++ < 4) MLOG("storage-sharing view ser=%llu made again on its upgraded parent (%d so far)", (unsigned long long)t->serial, nview);
             if (!upgraded_view) RED_ONCE(151, "cannot make the storage-sharing view ser=%llu again on its upgraded parent: it keeps the old storage", (unsigned long long)t->serial);
         }
-        own_upgrade(base, upgraded, t->serial, view ? upgraded_view : upgraded);   // the serial tables, the pins and the sharing table, a new epoch (nvn_owner.m)
+        own_upgrade(base, upgraded, t->serial, view ? upgraded_view : (t->serial ? upgraded : nil));   // the serial tables, the pins and the sharing table, a new epoch (nvn_owner.m)
         ua_upgrade(base, upgraded);
         tu_upgrade(base, upgraded);
         defer_obj_release(base);
@@ -25242,7 +25246,7 @@ static int nvn2_sw_treg_needs_upgrade(const treg_t *r, const nvn_rbind *b) {
         if (!nvn_fmt_to_mtl(r->t.d.format, &base_pf, NULL)) return 0;
         if (r->has_v && r->v.set_format && !nvn_fmt_to_mtl(r->v.format, &view_pf, NULL)) return 0;
         MTLPixelFormat eff_pf = (MTLPixelFormat)(view_pf ? view_pf : base_pf);
-        if (mtl_pf_dpf(eff_pf) != b->dpf && !(base.usage & MTLTextureUsagePixelFormatView)) return 0;
+        if (img_needs_class_view_pf(base.textureType, eff_pf, b->dpf) && !(base.usage & MTLTextureUsagePixelFormatView)) return 0;
     }
     return 1;
 }
@@ -25273,49 +25277,77 @@ static void nvn2_sw_upgrade_ids(const int *ids, int nids, int *out_sa, int *out_
     if (out_sa) *out_sa += n_sa;
     if (out_fam) *out_fam += n_fam;
 }
-// Upgrade any live compressed resolution family matching this latched class even if none of its siblings are registered in g_treg yet,
-// so future siblings materialized after the latch always join the same upgraded NvImageHeap instead of splitting heaps.
-static void nvn2_sw_sweep_comp_fams(const nvn_rbind *b, int *out_fam) {
-    if (!atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed) ||
-        !(b->dtt == MTLTextureType2D || pool_bridge_pair(MTLTextureType2D, b->dtt))) return;
-    comp_fam_ent fams_stack[32], *fams = fams_stack;
-    uint32_t nfams = 0;
-    os_unfair_lock_lock(&g_comp_fam_lk);
-    nfams = g_comp_fams_n;
-    if (nfams > 32) fams = malloc(nfams * sizeof *fams);
-    if (nfams && fams) memcpy(fams, g_comp_fams, nfams * sizeof *fams);
-    else nfams = 0;
-    os_unfair_lock_unlock(&g_comp_fam_lk);
-    for (uint32_t fi = 0; fi < nfams; fi++) {
-        const comp_fam_ent *fe = &fams[fi];
-        if (fmt_compressed(fe->format) || fmt_depth(fe->format)) continue;
-        uint32_t base_pf = 0;
-        if (!nvn_fmt_to_mtl(fe->format, &base_pf, NULL)) continue;
-        MTLPixelFormat pf = (MTLPixelFormat)base_pf;
-        if (!img_pool_writable_format(pf, NVN_TEXTURE_TARGET_2D)) continue;
+// Upgrade any already-materialized GPU texture in g_alias matching this latched class (standalone or NvImageHeap, compressed or
+// uncompressed) even if not registered in g_treg yet, so post-latch serials aliasing the same storage or joining the same family
+// never receive un-upgraded storage or split a resolution-family heap.
+typedef struct { alias_key ak; tex_t t; } nvn2_sw_alias_ent;
+static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam) {
+    __block nvn2_sw_alias_ent *ents = NULL;
+    __block int nents = 0, cap = 0;
+    NSMutableArray<id<MTLTexture>> *bases = [NSMutableArray new];
+    NSMutableArray *owners = [NSMutableArray new];
+    pthread_mutex_lock(&g_smu);
+    own_alias_each_locked(^(const alias_key *k, id shared) {
+        if (![shared conformsToProtocol:@protocol(MTLTexture)]) return;
+        if (k->d.target == NVN_TEXTURE_TARGET_BUFFER || k->d.samples > 1 || (k->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) ||
+            fmt_compressed(k->d.format) || fmt_depth(k->d.format)) return;
+        int have = (int)ttype(k->d.target, MTLTextureType2D);
+        if (have != b->dtt && !pool_bridge_pair(have, b->dtt)) return;
+        id<MTLTexture> base = shared;
+        while (base.parentTexture) base = base.parentTexture;
+        if (base.isSparse || base.sampleCount > 1 || (base.usage & MTLTextureUsageShaderWrite)) return;
+        MTLPixelFormat pf = base.pixelFormat;
+        if (!img_pool_writable_format(pf, k->d.target)) return;
         if (b->atom) {
-            if (pf != img_atomic_pf(b->dpf, b->atom)) continue;
-        } else if (mtl_pf_dpf(pf) != b->dpf && pf != MTLPixelFormatRGB9E5Float) continue;
-        __block id<MTLTexture> mt = nil;
-        pthread_mutex_lock(&g_smu);
-        own_alias_at_locked(fe->pool, fe->off, ^(const alias_key *k, id shared) {
-            (void)k;
-            if (mt || ![shared conformsToProtocol:@protocol(MTLTexture)]) return;
-            id<MTLTexture> cand = shared;
-            while (cand.parentTexture) cand = cand.parentTexture;
-            if ((__bridge void *)objc_getAssociatedObject(cand, &g_image_heap_owner_key) == fe->owner_id && cand.sampleCount <= 1) mt = cand;
-        });
-        pthread_mutex_unlock(&g_smu);
-        if (!mt || (mt.usage & MTLTextureUsageShaderWrite)) continue;
-        tex_t fam_t = {0};
-        fam_t.pool = (pool_t *)fe->pool;
-        fam_t.off = fe->off;
-        fam_t.d.format = fe->format;
-        MTLTextureUsage add = MTLTextureUsageShaderWrite | (pf_atomic(mt.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
-        fam_decompress(&fam_t, mt, add);
-        if (out_fam) (*out_fam)++;
+            if (pf != img_atomic_pf(b->dpf, b->atom)) return;
+        } else if (img_needs_class_view_pf(base.textureType, pf, b->dpf) && !(base.usage & MTLTextureUsagePixelFormatView)) {
+            return;
+        }
+        NvImageHeap *owner = objc_getAssociatedObject(base, &g_image_heap_owner_key);
+        if (owner) {
+            if ([owners indexOfObjectIdenticalTo:owner] != NSNotFound) return;
+            [owners addObject:owner];
+        } else if ([bases indexOfObjectIdenticalTo:base] != NSNotFound) {
+            return;
+        }
+        if (nents == cap) {
+            cap = cap ? cap * 2 : 32;
+            ents = realloc_or_die(ents, (size_t)cap * sizeof *ents, "nvn2 lazy sw alias sweep");
+        }
+        nvn2_sw_alias_ent *e = &ents[nents++];
+        memset(e, 0, sizeof *e);
+        e->ak = *k;
+        e->t.pool = (pool_t *)(uintptr_t)k->pool;
+        e->t.off = k->off;
+        e->t.d = k->d;
+        if (e->t.pool && e->t.pool->mem) e->t.mem = (uint8_t *)e->t.pool->mem + k->off;
+        nvn_tex_layout(&e->t.d, &e->t.L);
+        [bases addObject:base];
+    });
+    pthread_mutex_unlock(&g_smu);
+    if (nents > 0) rp_end();
+    int n_sa = 0, n_fam = 0;
+    for (int i = 0; i < nents; i++) {
+        id<MTLTexture> base = bases[(NSUInteger)i];
+        if (base.usage & MTLTextureUsageShaderWrite) continue;
+        id cur = own_alias_peek(&ents[i].ak);
+        id<MTLTexture> cur_base = [cur conformsToProtocol:@protocol(MTLTexture)] ? cur : nil;
+        while (cur_base.parentTexture) cur_base = cur_base.parentTexture;
+        if (cur_base != base) continue;
+        MTLTextureUsage add = MTLTextureUsageShaderWrite | (pf_atomic(base.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
+        if (fam_owner(base, NULL)) {
+            fam_decompress(&ents[i].t, base, add);
+            n_fam++;
+        } else {
+            ents[i].t.pool = NULL;
+            tex_upgrade(&ents[i].t, base, add, base.pixelFormat);
+            args_dirty_all();
+            n_sa++;
+        }
     }
-    if (fams != fams_stack) free(fams);
+    free(ents);
+    if (out_sa) *out_sa += n_sa;
+    if (out_fam) *out_fam += n_fam;
 }
 static int nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
     if (!dm_sdk_ounce() || !lazy_sw_on() || (!b->rw && !b->atom) || b->dtt == MTLTextureTypeTextureBuffer) return 0;
@@ -25342,7 +25374,7 @@ static int nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
     os_unfair_lock_unlock(&g_rmu);
     int n_sa = 0, n_fam = 0;
     nvn2_sw_upgrade_ids(sweep_ids, sweep_n, &n_sa, &n_fam);
-    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) nvn2_sw_sweep_comp_fams(b, &n_fam);
+    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) nvn2_sw_sweep_alias(b, &n_sa, &n_fam);
     free(sweep_ids);
     MLOG("DM_NVN_LAZY_SW: latched class (dtt=%d dpf=%d atom=%d); swept %d materialized tex (%d standalone, %d family)",
          b->dtt, b->dpf, b->atom != 0, sweep_n, n_sa, n_fam);

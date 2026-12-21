@@ -493,6 +493,7 @@ static void q4_commit_slow(uint64_t dt, const char *site) {
     MLOG("[RED] slow queue commit: %.1f ms at %s on thread %s%s (#%llu)", dt / 1e6, site, th, on_feedback_q() ? ", on the feedback queue" : "", (unsigned long long)k);
 }
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
+#include "nvn_pool_heap.h"   // Track 3A: generalized placement MTLHeap aliasing (DM_NVN_POOL_HEAP)
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
 static void cb_end(id cb, id<MTLResidencySet> also) {
@@ -502,8 +503,8 @@ static void cb_end(id cb, id<MTLResidencySet> also) {
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
 static id<MTLCommandBuffer> cl_cb(void) { id<MTLCommandBuffer> cb = [g_q commandBuffer]; res_name(cb, nil); return cb; }
 static NSHashTable *g_res_objects;
-static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers
-static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n ? MTL4VisibilityOptionResourceAlias : 0); }
+static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_pool_heap_n, g_pool_heap_comp_n, g_big_n, g_pair_n, g_sparse_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers; g_pool_heap_n: generalized placement heaps (DM_NVN_POOL_HEAP)
+static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_pool_heap_n || g_big_n || g_pair_n || g_sparse_n ? MTL4VisibilityOptionResourceAlias : 0); }
 void mtl_sparse_alias_delta(int delta) {
     if (delta > 0) atomic_fetch_add(&g_sparse_n, (unsigned)delta);
     else if (delta < 0) atomic_fetch_sub(&g_sparse_n, (unsigned)(-delta));
@@ -687,7 +688,169 @@ static void comp_fam_del(void *owner_id) {
 @implementation NvImageHeap
 - (void)dealloc { free(pool_sers); rh_wait(heap); if (compressed) { comp_fam_del((__bridge void *)self); atomic_fetch_sub(&g_image_heap_comp_n, 1); } atomic_fetch_sub(&g_image_heap_n, 1); }
 @end
-static char g_image_heap_owner_key, g_rh_owner_key;
+static char g_image_heap_owner_key, g_rh_owner_key, g_pool_heap_tex_key, g_pool_heap_singleton_key;
+static os_unfair_lock g_ph_mu = OS_UNFAIR_LOCK_INIT;
+static ph_mgr_t g_ph_mgr;
+static int g_ph_inited;
+static _Atomic uint64_t g_ph_san_loads, g_ph_skip_meta, g_ph_skip_rh, g_ph_skip_desc;
+static void pool_heap_stat_dump(const char *tag);
+static void pool_heap_stat_atexit(void) { pool_heap_stat_dump("exit"); }
+static int pool_heap_mode(void) {
+    static dispatch_once_t once;
+    static int v = 0;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_NVN_POOL_HEAP");
+        if (!e || !*e || !strcmp(e, "0")) v = 0;
+        else if (!strcmp(e, "2") || !strcmp(e, "comp")) v = 2;
+        else v = 1;
+        if (v > 0) {
+            os_unfair_lock_lock(&g_ph_mu);
+            ph_mgr_init(&g_ph_mgr);
+            g_ph_inited = 1;
+            os_unfair_lock_unlock(&g_ph_mu);
+            atexit(pool_heap_stat_atexit);
+            MLOG("DM_NVN_POOL_HEAP=%d: generalized CPU_NO_ACCESS placement MTLHeap aliasing enabled (%s)", v, v == 2 ? "lossless-compressed + sanitize" : "uncompressed");
+        }
+    });
+    return v;
+}
+typedef struct { uint64_t serial, mtl_lo, mtl_hi; } ph_pool_ser;
+@interface NvPoolHeap : NSObject { @public id<MTLHeap> heap; ph_heap_t *core; uint8_t compressed; os_unfair_lock pool_lk; ph_pool_ser *pool_sers; uint32_t npool_sers, cappool_sers; } @end
+@implementation NvPoolHeap
+- (void)dealloc {
+    int counted = 0;
+    free(pool_sers);
+    os_unfair_lock_lock(&g_ph_mu);
+    if (core) { counted = 1; ph_mgr_note_heap_dealloc(&g_ph_mgr, core); ph_heap_destroy_core(core); core = NULL; }
+    os_unfair_lock_unlock(&g_ph_mu);
+    rh_wait(heap);
+    if (counted) {
+        if (compressed) atomic_fetch_sub(&g_pool_heap_comp_n, 1);
+        atomic_fetch_sub(&g_pool_heap_n, 1);
+    }
+}
+@end
+@interface NvPoolHeapTex : NSObject { @public NvPoolHeap *owner; uint64_t tex_id; uint64_t valid_key; uint64_t mtl_lo; uint64_t mtl_hi; } @end
+@implementation NvPoolHeapTex
+- (void)dealloc {
+    void *detached_ref = NULL;
+    os_unfair_lock_lock(&g_ph_mu);
+    if (owner && owner->core) ph_heap_free_ex(&g_ph_mgr, owner->core, tex_id, &detached_ref);
+    os_unfair_lock_unlock(&g_ph_mu);
+    if (detached_ref) { id tmp = CFBridgingRelease(detached_ref); (void)tmp; }
+}
+@end
+@interface NvPoolHeapSingleton : NSObject { @public uint64_t tex_id; } @end
+@implementation NvPoolHeapSingleton
+- (void)dealloc {
+    os_unfair_lock_lock(&g_ph_mu);
+    if (g_ph_inited && tex_id) ph_mgr_unregister_singleton(&g_ph_mgr, tex_id);
+    os_unfair_lock_unlock(&g_ph_mu);
+}
+@end
+static inline void pool_heap_attach_singleton(id<MTLTexture> mt, uint64_t sid) {
+    if (!mt || !sid) return;
+    NvPoolHeapSingleton *s = [NvPoolHeapSingleton new];
+    s->tex_id = sid;
+    objc_setAssociatedObject(mt, &g_pool_heap_singleton_key, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static inline void pool_heap_cancel_singleton(uint64_t sid) {
+    if (!sid) return;
+    os_unfair_lock_lock(&g_ph_mu);
+    if (g_ph_inited) ph_mgr_unregister_singleton(&g_ph_mgr, sid);
+    os_unfair_lock_unlock(&g_ph_mu);
+}
+static inline NvPoolHeapTex *pool_heap_tag(id<MTLTexture> t0) {
+    if (!t0 || !atomic_load_explicit(&g_pool_heap_n, memory_order_relaxed)) return nil;
+    id<MTLTexture> t = t0;
+    while (t.parentTexture) t = t.parentTexture;
+    return objc_getAssociatedObject(t, &g_pool_heap_tex_key);
+}
+static inline uint64_t pool_heap_valid_key(id<MTLTexture> t) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint64_t fields[8] = {
+        (uint64_t)t.pixelFormat,
+        (uint64_t)t.width,
+        (uint64_t)t.height,
+        (uint64_t)t.depth,
+        (uint64_t)t.mipmapLevelCount,
+        (uint64_t)t.arrayLength,
+        (uint64_t)t.textureType,
+        (uint64_t)t.sampleCount,
+    };
+    for (int i = 0; i < 8; i++) {
+        h ^= fields[i];
+        h *= 0x100000001b3ull;
+    }
+    return h ? h : 1ull;
+}
+static inline int pool_heap_is_valid_tag(__unsafe_unretained NvPoolHeapTex *tag) {
+    if (!tag || !tag->owner || !tag->owner->compressed) return 1;
+    os_unfair_lock_lock(&g_ph_mu);
+    int ok = !ph_heap_needs_sanitize(tag->owner->core, tag->mtl_lo, tag->mtl_hi, tag->valid_key);
+    os_unfair_lock_unlock(&g_ph_mu);
+    return ok;
+}
+static inline int pool_heap_is_valid(id<MTLTexture> t) {
+    if (!t || !atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed)) return 1;
+    return pool_heap_is_valid_tag(pool_heap_tag(t));
+}
+static void args_dirty_all(void);
+static void pool_heap_notify_pool_sers(__unsafe_unretained NvPoolHeap *o, uint64_t mtl_lo, uint64_t mtl_hi);
+static inline int pool_heap_same_bytes(id<MTLTexture> a, id<MTLTexture> b) {
+    if (!atomic_load_explicit(&g_pool_heap_n, memory_order_relaxed)) return 0;
+    NvPoolHeapTex *ta = pool_heap_tag(a), *tb = pool_heap_tag(b);
+    return ta && tb && ta->owner == tb->owner && ph_ranges_overlap(ta->mtl_lo, ta->mtl_hi, tb->mtl_lo, tb->mtl_hi);
+}
+static inline void pool_heap_mark_valid(id<MTLTexture> t) {
+    if (!t || !atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed)) return;
+    NvPoolHeapTex *tag = pool_heap_tag(t);
+    if (!tag || !tag->owner || !tag->owner->compressed) return;
+    int changed = 0;
+    os_unfair_lock_lock(&g_ph_mu);
+    if (tag->owner->core && !ph_heap_is_valid_range(tag->owner->core, tag->mtl_lo, tag->mtl_hi, tag->valid_key)) {
+        ph_heap_mark_valid(tag->owner->core, tag->mtl_lo, tag->mtl_hi, tag->valid_key);
+        changed = 1;
+    }
+    os_unfair_lock_unlock(&g_ph_mu);
+    if (changed) {
+        args_dirty_all();
+        pool_heap_notify_pool_sers(tag->owner, tag->mtl_lo, tag->mtl_hi);
+    }
+}
+static void pool_heap_on_detach(ph_heap_t *h, void *ctx) {
+    if (!h || !h->user_ctx) return;
+    NSMutableArray *arr = (__bridge NSMutableArray *)ctx;
+    id obj = CFBridgingRelease(h->user_ctx);
+    h->user_ctx = NULL;
+    if (obj) [arr addObject:obj];
+}
+static void pool_heap_pool_del(const void *pool) {
+    if (!pool || pool_heap_mode() <= 0) return;
+    NSMutableArray *drop = [NSMutableArray array];
+    os_unfair_lock_lock(&g_ph_mu);
+    if (g_ph_inited) ph_mgr_detach_pool(&g_ph_mgr, (uint64_t)(uintptr_t)pool, pool_heap_on_detach, (__bridge void *)drop);
+    os_unfair_lock_unlock(&g_ph_mu);
+    [drop removeAllObjects];
+}
+static void pool_heap_stat_dump(const char *tag) {
+    if (pool_heap_mode() <= 0) return;
+    os_unfair_lock_lock(&g_ph_mu);
+    ph_stats_t s = g_ph_mgr.stats;
+    os_unfair_lock_unlock(&g_ph_mu);
+    uint64_t san = atomic_load_explicit(&g_ph_san_loads, memory_order_relaxed);
+    uint64_t sm = atomic_load_explicit(&g_ph_skip_meta, memory_order_relaxed);
+    uint64_t sr = atomic_load_explicit(&g_ph_skip_rh, memory_order_relaxed);
+    uint64_t sd = atomic_load_explicit(&g_ph_skip_desc, memory_order_relaxed);
+    double heap_mb = (double)s.live_heap_bytes / 1048576.0;
+    double sum_mb = (double)s.live_tex_sum_bytes / 1048576.0;
+    double saved_mb = sum_mb > heap_mb ? (sum_mb - heap_mb) : 0.0;
+    MLOG("[POOLHEAP:%s] singletons=%llu (live=%llu) placed_n=%llu (live=%llu) fallback_n=%llu heaps=%llu heap_mb=%.1f tex_sum_mb=%.1f saved_mb=%.1f san_loads=%llu skip=%llu/%llu/%llu",
+         tag, (unsigned long long)s.singletons_total, (unsigned long long)s.live_singletons,
+         (unsigned long long)s.placed_total, (unsigned long long)s.live_placed, (unsigned long long)s.fallback_total,
+         (unsigned long long)s.live_heaps, heap_mb, sum_mb, saved_mb, (unsigned long long)san,
+         (unsigned long long)sm, (unsigned long long)sr, (unsigned long long)sd);
+}
 static void args_dirty_all(void);
 // Resolution-family lossless compression (image_texture): kept on by default with per-heap valid-geometry tracking so no size decodes another size's compressed blocks;
 // DM_NVN_FAMILY_NOCOMPRESS=1 forces uncompressed allocations (for A/B testing or diagnostics)
@@ -707,9 +870,13 @@ static inline NvImageHeap *fam_owner(id<MTLTexture> t0, uint64_t *wh_out) {
     return o;
 }
 static inline int fam_is_valid(id<MTLTexture> t) {
-    if (!t || !atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed)) return 1;
-    uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
-    return !o || !o->compressed || atomic_load_explicit(&o->valid_wh, memory_order_acquire) == wh;
+    if (!t) return 1;
+    if (atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed)) {
+        uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
+        if (o && o->compressed && atomic_load_explicit(&o->valid_wh, memory_order_acquire) != wh) return 0;
+    }
+    if (atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) && !pool_heap_is_valid(t)) return 0;
+    return 1;
 }
 // Leaf lock for g_treg_serial mutations (treg_unlink, mtl_reg_tex under g_rmu) and lock-free-of-g_rmu membership checks in fam_set_valid.
 // Lock order: g_rmu → o->pool_lk → g_treg_ser_lk (never taken before g_rmu or o->pool_lk), so rp_end_at reached under g_rmu
@@ -765,9 +932,59 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
     for (uint32_t i = 0; i < ns; i++) own_note(sers[i]);
     if (sers != stack_s) free(sers);
 }
+static void pool_heap_track_pool_serial(__unsafe_unretained NvPoolHeapTex *tag, uint64_t serial) {
+    if (!tag || !tag->owner || !serial) return;
+    __unsafe_unretained NvPoolHeap *o = tag->owner;
+    os_unfair_lock_lock(&o->pool_lk);
+    for (uint32_t i = 0; i < o->npool_sers; i++) {
+        if (o->pool_sers[i].serial == serial) {
+            o->pool_sers[i].mtl_lo = tag->mtl_lo;
+            o->pool_sers[i].mtl_hi = tag->mtl_hi;
+            os_unfair_lock_unlock(&o->pool_lk);
+            return;
+        }
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < o->npool_sers; i++) if (treg_serial_held(o->pool_sers[i].serial)) o->pool_sers[n++] = o->pool_sers[i];
+    o->npool_sers = n;
+    if (o->npool_sers == o->cappool_sers) {
+        o->cappool_sers = o->cappool_sers ? o->cappool_sers * 2 : 8;
+        o->pool_sers = realloc_or_die(o->pool_sers, o->cappool_sers * sizeof *o->pool_sers, "pool heap pool serials");
+    }
+    o->pool_sers[o->npool_sers++] = (ph_pool_ser){serial, tag->mtl_lo, tag->mtl_hi};
+    os_unfair_lock_unlock(&o->pool_lk);
+}
+static void pool_heap_notify_pool_sers(__unsafe_unretained NvPoolHeap *o, uint64_t mtl_lo, uint64_t mtl_hi) {
+    if (!o) return;
+    os_unfair_lock_lock(&o->pool_lk);
+    if (!o->npool_sers) { os_unfair_lock_unlock(&o->pool_lk); return; }
+    uint64_t stack_s[32], *sers = stack_s; uint32_t ns = 0, cap = 32;
+    os_unfair_lock_lock(&g_treg_ser_lk);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < o->npool_sers; i++) {
+        uint64_t ser = o->pool_sers[i].serial;
+        if (!treg_serial_held(ser)) continue;
+        o->pool_sers[keep++] = o->pool_sers[i];
+        if (mtl_hi > mtl_lo && !ph_ranges_overlap(o->pool_sers[i].mtl_lo, o->pool_sers[i].mtl_hi, mtl_lo, mtl_hi)) continue;
+        if (ns == cap) {
+            cap *= 2;
+            uint64_t *nb = sers == stack_s ? malloc(cap * sizeof *nb) : realloc(sers, cap * sizeof *nb);
+            if (!nb) break;
+            if (sers == stack_s) memcpy(nb, stack_s, ns * sizeof *nb);
+            sers = nb;
+        }
+        sers[ns++] = ser;
+    }
+    o->npool_sers = keep;
+    os_unfair_lock_unlock(&g_treg_ser_lk);
+    os_unfair_lock_unlock(&o->pool_lk);
+    for (uint32_t i = 0; i < ns; i++) own_note(sers[i]);
+    if (sers != stack_s) free(sers);
+}
 static inline void fam_mark_valid(id<MTLTexture> t) {
     uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
     if (o) fam_set_valid(o, wh);
+    pool_heap_mark_valid(t);
 }
 // A waiting heap can cover a nearby dynamic-resolution size (up to 1.5x larger). For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse;
 // on < 6 GB working-set devices (8 GB iPads/iPhones/Macs), skip creation-time slack so hundreds of live heaps do not wire ~100+ MB of unused padding (issue #4212).
@@ -846,10 +1063,16 @@ static void tu_stamp(id o, int wrote) {
     os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) { r->stamp.use = now; if (wrote) r->stamp.wr = now; } os_unfair_lock_unlock(&g_tu_lk);
 }
 static void tu_wrote(id o) { tu_stamp(o, 1); }
+static inline const void *shared_heap_storage(id<MTLTexture> t) {
+    NvImageHeap *fo = fam_owner(t, NULL);
+    if (fo) return (__bridge const void *)fo;
+    NvPoolHeapTex *pt = pool_heap_tag(t);
+    return pt ? (__bridge const void *)pt->owner : NULL;
+}
 static void tu_register(id<MTLTexture> t, uint64_t serial, int unheld_only) {
     uintptr_t k = (uintptr_t)(__bridge void *)t;
     // The texture retains this owner for its lifetime. Only compare its identity while the sharing table holds the texture.
-    const void *storage = (__bridge const void *)fam_owner(t, NULL);
+    const void *storage = shared_heap_storage(t);
     os_unfair_lock_lock(&g_tu_lk);
     tu_rec *r = nvn_hm_get(&g_tu, &k); if (!r) { r = malloc(sizeof *r); if (!r) MDIE("the render target use records"); nvn_hm_put(&g_tu, &k, r); }
     *r = (tu_rec){.stamp = {.use = g_tu_now, .shared_storage = storage, .unheld_only = (uint8_t)(unheld_only != 0)}, .pass = g_tu_pass_no};
@@ -859,7 +1082,7 @@ static void tu_register(id<MTLTexture> t, uint64_t serial, int unheld_only) {
 static void tu_upgrade(id old_t, id new_t) {
     if (!old_t || !new_t || old_t == new_t || !g_tu.n) return;
     uintptr_t ok = (uintptr_t)(__bridge void *)old_t, nk = (uintptr_t)(__bridge void *)new_t;
-    const void *storage = [new_t conformsToProtocol:@protocol(MTLTexture)] ? (__bridge const void *)fam_owner((id<MTLTexture>)new_t, NULL) : NULL;
+    const void *storage = [new_t conformsToProtocol:@protocol(MTLTexture)] ? shared_heap_storage((id<MTLTexture>)new_t) : NULL;
     os_unfair_lock_lock(&g_tu_lk);
     tu_rec *old_r = nvn_hm_del(&g_tu, &ok);
     if (old_r) {
@@ -6283,6 +6506,7 @@ void mtl_alias_drop_pool(const void *pool) {
     wt_drop_pool(pool);
     gws_drop_pool(pool);
     ua_drop_pool(pool);
+    pool_heap_pool_del(pool);
 }
 // Sparse virtual pool unmap/overwrite (nvnMemoryPoolMapVirtual): clear stale GPU-written storage marks and evict overlapping sharing-table textures (and their serial entries/views)
 // so unmapped render-target heaps do not stay stranded in g_alias across persistent virtual pools (GitHub issue #4063). Caller must NOT hold g_vp_mu, g_rmu, or g_smu.
@@ -6740,9 +6964,11 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
             static int nview; if (nview++ < 4) MLOG("storage-sharing view ser=%llu made again on its upgraded parent (%d so far)", (unsigned long long)t->serial, nview);
             if (!upgraded_view) RED_ONCE(151, "cannot make the storage-sharing view ser=%llu again on its upgraded parent: it keeps the old storage", (unsigned long long)t->serial);
         }
+        NvPoolHeapTex *old_ph = pool_heap_tag(base);
         own_upgrade(base, upgraded, t->serial, view ? upgraded_view : (t->serial ? upgraded : nil));   // the serial tables, the pins and the sharing table, a new epoch (nvn_owner.m)
         ua_upgrade(base, upgraded);
         tu_upgrade(base, upgraded);
+        if (old_ph && old_ph->owner && old_ph->owner->compressed) pool_heap_notify_pool_sers(old_ph->owner, old_ph->mtl_lo, old_ph->mtl_hi);
         defer_obj_release(base);
     }
     MLOG("texture upgraded to allow %s ser=%llu base format %lu → view format %lu (upgrades=%llu)", add & MTLTextureUsageShaderWrite ? "image writes" : add & MTLTextureUsageRenderTarget ? "render-target use" : "format views", t->serial, (unsigned long)base.pixelFormat, (unsigned long)view_pf, ++g_pfv_upgrades);
@@ -10180,12 +10406,19 @@ static void fam_clear_whole(id<MTLTexture> t0) {
         }
     }
     if (o) fam_set_valid(o, wh);
+    pool_heap_mark_valid(base);
 }
 static void fam_prepare_write(id<MTLTexture> t, int full) {
     uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
-    if (!o || !o->compressed || atomic_load_explicit(&o->valid_wh, memory_order_acquire) == wh) return;
-    if (full) fam_set_valid(o, wh);
-    else fam_clear_whole(t);
+    if (o && o->compressed && atomic_load_explicit(&o->valid_wh, memory_order_acquire) != wh) {
+        if (full) fam_set_valid(o, wh);
+        else fam_clear_whole(t);
+        return;
+    }
+    if (atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) && !pool_heap_is_valid(t)) {
+        if (full) pool_heap_mark_valid(t);
+        else fam_clear_whole(t);
+    }
 }
 // A resolution family exposed through a writable bindless image pool (NVN_RB_IMGP) lets the GPU select which resolution sibling to write at runtime.
 // The CPU cannot know that sibling ahead of dispatch to clear/transition Metal's lossless compression blocks or update valid_wh, so migrate the family
@@ -10360,6 +10593,165 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
         if (!zero) return nil;
         objc_setAssociatedObject(zero, &g_image_heap_owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC); tex_zero_fill(zero);
     }
+    return mt;
+}
+// Track 3A (DM_NVN_POOL_HEAP=1|2): lazy tight-span placement MTLHeap aliasing for CPU_NO_ACCESS private transient RTs.
+// Singleton textures (no live NVN overlap) take normal standalone MTLTextures (0 heap overhead);
+// 2nd+ overlapping textures share a tight-sized placement MTLHeap with conflict-graph neighbor safety.
+static id<MTLTexture> pool_heap_texture(const tex_t *t, MTLTextureDescriptor *d0, uint64_t *singleton_id_out) {
+    if (singleton_id_out) *singleton_id_out = 0;
+    int mode = pool_heap_mode();
+    if (mode <= 0) return nil;
+    if (!t || !t->pool || !t->pool->size || t->off < 0 || !t->L.size) {
+        atomic_fetch_add_explicit(&g_ph_skip_meta, 1, memory_order_relaxed);
+        return nil;
+    }
+    if (!rh_fits(t, d0.usage)) {
+        atomic_fetch_add_explicit(&g_ph_skip_rh, 1, memory_order_relaxed);
+        return nil;
+    }
+    if (d0.storageMode != MTLStorageModePrivate || d0.textureType == MTLTextureTypeTextureBuffer) {
+        atomic_fetch_add_explicit(&g_ph_skip_desc, 1, memory_order_relaxed);
+        return nil;
+    }
+    // Never mix uncompressed (ShaderWrite or PixelFormatView) and lossless-compressed textures in the same placement MTLHeap.
+    // Restrict comp=1 to single-subresource, single-plane 2D textures: multi-mip, array, cube, 3D, and combined D32S8
+    // textures can be written one slice/mip/plane at a time, which would falsely mark the entire heap range valid.
+    uint8_t comp = (mode == 2 && !fam_nocomp() && !g_ipool_rw_walk &&
+                    !(d0.usage & MTLTextureUsageShaderWrite) &&
+                    !(d0.usage & MTLTextureUsagePixelFormatView) &&
+                    d0.textureType == MTLTextureType2D &&
+                    d0.mipmapLevelCount == 1 &&
+                    d0.arrayLength == 1 &&
+                    d0.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) ? 1 : 0;
+    uint64_t pool_id = (uint64_t)(uintptr_t)t->pool;
+    uint64_t nvn_lo = (uint64_t)t->off, nvn_hi = nvn_lo + t->L.size;
+    MTLTextureDescriptor *d = d0;
+    if ((comp != 0) != (d0.allowGPUOptimizedContents != NO)) {
+        d = [d0 copy];
+        d.allowGPUOptimizedContents = comp ? YES : NO;
+    }
+    MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
+    if (!need.size) return nil;
+    MTLTextureDescriptor *d_uncomp = nil;
+    MTLSizeAndAlign need_uncomp = {0, 0};
+    if (comp) {
+        d_uncomp = d0.allowGPUOptimizedContents == NO ? d0 : [d0 copy];
+        if (d_uncomp != d0) d_uncomp.allowGPUOptimizedContents = NO;
+        need_uncomp = [g_dev heapTextureSizeAndAlignWithDescriptor:d_uncomp];
+    }
+    NvPoolHeap *owner = nil;
+    ph_heap_t *h = NULL;
+    ph_heap_plan_t plan = {0, 0, 0};
+    uint64_t mtl_off = 0, tid = 0;
+    int status = PH_ALLOC_FALLBACK;
+
+    // Fold the mode == 2 overlap check and ph_mgr_prepare into one g_ph_mu critical section so
+    // compressed vs uncompressed heaps at the same (pool, offset) cannot race:
+    // - If an uncompressed heap already covers this range, downgrade comp=1 -> comp=0 to join it.
+    // - If a compressed heap already covers this range and this texture requires comp=0, fall back safely to standalone uncompressed.
+    os_unfair_lock_lock(&g_ph_mu);
+    if (mode == 2) {
+        if (comp && ph_mgr_has_overlapping_heap(&g_ph_mgr, pool_id, nvn_lo, nvn_hi, 0)) {
+            if (!need_uncomp.size) {
+                g_ph_mgr.stats.fallback_total++;
+                os_unfair_lock_unlock(&g_ph_mu);
+                return nil;
+            }
+            comp = 0;
+            d = d_uncomp;
+            need = need_uncomp;
+        } else if (!comp && ph_mgr_has_overlapping_heap(&g_ph_mgr, pool_id, nvn_lo, nvn_hi, 1)) {
+            g_ph_mgr.stats.fallback_total++;
+            os_unfair_lock_unlock(&g_ph_mu);
+            return nil;
+        }
+    }
+    status = ph_mgr_prepare(&g_ph_mgr, pool_id, nvn_lo, t->L.size, (uint64_t)need.size, (uint64_t)need.align, comp, 0, &h, &mtl_off, &tid, &plan);
+    if (status == PH_ALLOC_PLACED && h && h->user_ctx) {
+        owner = (__bridge NvPoolHeap *)h->user_ctx;
+    }
+    os_unfair_lock_unlock(&g_ph_mu);
+
+    if (status == PH_ALLOC_SINGLETON) {
+        if (singleton_id_out) *singleton_id_out = tid;
+        return nil;
+    }
+    if (status == PH_ALLOC_FALLBACK) return nil;
+
+    if (status == PH_ALLOC_NEED_HEAP) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.size = (NSUInteger)plan.heap_cap;
+        hd.storageMode = d.storageMode;
+        hd.cpuCacheMode = d.cpuCacheMode;
+        hd.hazardTrackingMode = d.hazardTrackingMode;
+        id<MTLHeap> new_heap = [g_dev newHeapWithDescriptor:hd];
+        if (!new_heap) {
+            os_unfair_lock_lock(&g_ph_mu);
+            g_ph_mgr.stats.fallback_total++;
+            os_unfair_lock_unlock(&g_ph_mu);
+            return nil;
+        }
+        NvPoolHeap *cand = [NvPoolHeap new];
+        cand->heap = new_heap;
+        cand->compressed = comp;
+        os_unfair_lock_lock(&g_ph_mu);
+        if (mode == 2 && ph_mgr_has_overlapping_heap(&g_ph_mgr, pool_id, nvn_lo, nvn_hi, comp ? 0 : 1)) {
+            g_ph_mgr.stats.fallback_total++;
+            os_unfair_lock_unlock(&g_ph_mu);
+            return nil;
+        }
+        ph_heap_t *eh = NULL;
+        int retry = ph_mgr_prepare(&g_ph_mgr, pool_id, nvn_lo, t->L.size, (uint64_t)need.size, (uint64_t)need.align, comp, 1, &eh, &mtl_off, &tid, NULL);
+        if (retry == PH_ALLOC_PLACED && eh && eh->user_ctx) {
+            owner = (__bridge NvPoolHeap *)eh->user_ctx;
+            status = PH_ALLOC_PLACED;
+            os_unfair_lock_unlock(&g_ph_mu);
+            // Another thread created a suitable tight heap concurrently; cand releases cleanly via ARC (core == NULL).
+        } else {
+            ph_heap_t *nh = ph_mgr_create_heap(&g_ph_mgr, pool_id, plan.heap_base, plan.nvn_cap, plan.heap_cap, comp, (void *)CFBridgingRetain(cand));
+            if (nh) {
+                cand->core = nh;
+                atomic_fetch_add(&g_pool_heap_n, 1);
+                if (comp) atomic_fetch_add(&g_pool_heap_comp_n, 1);
+                owner = cand;
+                status = ph_heap_alloc(&g_ph_mgr, nh, nvn_lo, t->L.size, (uint64_t)need.size, (uint64_t)need.align, &mtl_off, &tid);
+                if (status != PH_ALLOC_PLACED) {
+                    void *dref = ph_mgr_detach_heap(&g_ph_mgr, nh, 0);
+                    os_unfair_lock_unlock(&g_ph_mu);
+                    if (dref) { id tmp = CFBridgingRelease(dref); (void)tmp; }
+                    return nil;
+                }
+            } else {
+                g_ph_mgr.stats.fallback_total++;
+            }
+            os_unfair_lock_unlock(&g_ph_mu);
+        }
+    }
+    if (status != PH_ALLOC_PLACED || !owner) return nil;
+    id<MTLTexture> mt = [owner->heap newTextureWithDescriptor:d offset:(NSUInteger)mtl_off];
+    if (!mt) {
+        void *detached_ref = NULL;
+        os_unfair_lock_lock(&g_ph_mu);
+        if (owner->core) ph_heap_free_ex(&g_ph_mgr, owner->core, tid, &detached_ref);
+        g_ph_mgr.stats.fallback_total++;
+        os_unfair_lock_unlock(&g_ph_mu);
+        if (detached_ref) { id tmp = CFBridgingRelease(detached_ref); (void)tmp; }
+        return nil;
+    }
+    uint64_t vkey = pool_heap_valid_key(mt);
+    os_unfair_lock_lock(&g_ph_mu);
+    if (owner->core) ph_heap_set_valid_key(owner->core, tid, vkey);
+    os_unfair_lock_unlock(&g_ph_mu);
+    NvPoolHeapTex *tag = [NvPoolHeapTex new];
+    tag->owner = owner;
+    tag->tex_id = tid;
+    tag->valid_key = vkey;
+    tag->mtl_lo = mtl_off;
+    tag->mtl_hi = mtl_off + (uint64_t)need.size;
+    objc_setAssociatedObject(mt, &g_pool_heap_tex_key, tag, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    res_add(mt);
     return mt;
 }
 // The host texture a texture already has, made and refreshed by nothing: for a texture whose storage is gone (a memory pool finalized, tex_mtl_ and tex_by_id). nil if it has none
@@ -10845,11 +11237,15 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         if (!d) return NULL;
         if (rh_fits(t, d.usage)) { tu = 1; tu_unheld = !(t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE); }   // a GPU-written target another one may draw over (tu_pass; non-COMPRESSIBLE and bindless IMAGE textures evicted only when unheld, since img_pool_elem eagerly remakes live IMAGE entries)
         mt = pair_texture(t, d);   // (neither filled: their storage is shared)
-        if (!mt) mt = image_texture(t, d);
+        if (!mt && pool_heap_mode() <= 0) mt = image_texture(t, d);
+        uint64_t ph_sid = 0;
+        if (!mt) mt = pool_heap_texture(t, d, &ph_sid);
         if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
         if (!mt) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
-            if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill_rt(t, mt); }
-                tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
+            if (mt) { if (ph_sid) pool_heap_attach_singleton(mt, ph_sid);
+                res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) tex_zero_fill_rt(t, mt); }
+                tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); }
+            else if (ph_sid) pool_heap_cancel_singleton(ph_sid); }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
         if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
     }
     if (mt.allocatedSize >= (256u << 20)) { static int nb; if (nb++ < 20)   // the textures that take most of the GPU's memory (a GPU out-of-memory error says nothing of which)
@@ -10892,6 +11288,7 @@ static msl_img_slot_t g_msl_slots[MSL_MAX_LIBS] = {
 static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
 #define g_msl_img_whole_state (g_msl_slots[0].whole_state)
 void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
+    if (__builtin_expect(pool_heap_mode() > 0, 0)) pool_heap_stat_dump("frame");
     static unsigned long long last_rss, last_gpu, last_frame, last_wired; static int lines; unsigned long long gpu = (unsigned long long)(g_dev.currentAllocatedSize >> 20);
     sys_mem_t sm = sys_mem();
     unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu, dw = sm.wired > last_wired ? sm.wired - last_wired : last_wired - sm.wired;
@@ -12070,12 +12467,15 @@ static void *rp_begin_ex_(int clear_only) {
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
         if (!c.texture || bcrt_is(c.texture) || c.loadAction != MTLLoadActionLoad || fam_is_valid(c.texture)) continue;
+        if (atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) && !pool_heap_is_valid(c.texture)) atomic_fetch_add(&g_ph_san_loads, 1);
         c.loadAction = MTLLoadActionClear; c.clearColor = MTLClearColorMake(0, 0, 0, 0); fam_san_c[i] = 1;
     }
     if (pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionLoad && !fam_is_valid(pd.depthAttachment.texture)) {
+        if (atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) && !pool_heap_is_valid(pd.depthAttachment.texture)) atomic_fetch_add(&g_ph_san_loads, 1);
         pd.depthAttachment.loadAction = MTLLoadActionClear; pd.depthAttachment.clearDepth = 0; fam_san_d = 1;
     }
     if (pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad && !fam_is_valid(pd.stencilAttachment.texture)) {
+        if (atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) && !pool_heap_is_valid(pd.stencilAttachment.texture)) atomic_fetch_add(&g_ph_san_loads, 1);
         pd.stencilAttachment.loadAction = MTLLoadActionClear; pd.stencilAttachment.clearStencil = 0; fam_san_s = 1;
     }
     g_rp_aw = g_rp_ah = 0;
@@ -15301,11 +15701,20 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void
 static inline __attribute__((always_inline)) int treg_fam_valid(int tid, __unsafe_unretained id<MTLTexture> t) {
     if (tid >= 0 && tid < g_ntreg && (g_treg[tid].view == (__bridge void *)t || (g_treg[tid].im == (__bridge void *)t && g_treg[tid].im_of == g_treg[tid].view))) {
         void *fam = g_treg[tid].view_fam;
-        return __builtin_expect(!fam, 1) || atomic_load_explicit(&((__bridge NvImageHeap *)fam)->valid_wh, memory_order_acquire) == g_treg[tid].view_fam_wh;
+        if (__builtin_expect(fam != NULL, 0) && atomic_load_explicit(&((__bridge NvImageHeap *)fam)->valid_wh, memory_order_acquire) != g_treg[tid].view_fam_wh) return 0;
+        if (__builtin_expect(atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) != 0, 0) && !pool_heap_is_valid(t)) return 0;
+        return 1;
     }
     return fam_is_valid(t);
 }
 static inline __attribute__((always_inline)) int treg_fam_pool_ok(int tid, __unsafe_unretained id<MTLTexture> t, uint64_t serial) {
+    if (__builtin_expect(atomic_load_explicit(&g_pool_heap_comp_n, memory_order_relaxed) != 0, 0)) {
+        NvPoolHeapTex *tag = pool_heap_tag(t);
+        if (tag && tag->owner && tag->owner->compressed) {
+            pool_heap_track_pool_serial(tag, serial);
+            if (!pool_heap_is_valid_tag(tag)) return 0;
+        }
+    }
     if (tid >= 0 && tid < g_ntreg && g_treg[tid].view == (__bridge void *)t) {
         void *fam = g_treg[tid].view_fam;
         if (__builtin_expect(!fam, 1)) return 1;
@@ -25360,7 +25769,7 @@ static void nvn2_sw_upgrade_ids(const int *ids, int nids, int *out_sa, int *out_
 // uncompressed) even if not registered in g_treg yet, so post-latch serials aliasing the same storage or joining the same family
 // never receive un-upgraded storage or split a resolution-family heap.
 typedef struct { alias_key ak; tex_t t; } nvn2_sw_alias_ent;
-static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam) {
+static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam, int *out_ph) {
     __block nvn2_sw_alias_ent *ents = NULL;
     __block int nents = 0, cap = 0;
     NSMutableArray<id<MTLTexture>> *bases = [NSMutableArray new];
@@ -25405,7 +25814,7 @@ static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam) {
     });
     pthread_mutex_unlock(&g_smu);
     if (nents > 0) rp_end();
-    int n_sa = 0, n_fam = 0;
+    int n_sa = 0, n_fam = 0, n_ph = 0;
     for (int i = 0; i < nents; i++) {
         id<MTLTexture> base = bases[(NSUInteger)i];
         if (base.usage & MTLTextureUsageShaderWrite) continue;
@@ -25418,15 +25827,18 @@ static void nvn2_sw_sweep_alias(const nvn_rbind *b, int *out_sa, int *out_fam) {
             fam_decompress(&ents[i].t, base, add);
             n_fam++;
         } else {
+            int is_ph = pool_heap_tag(base) != nil;
             ents[i].t.pool = NULL;
             tex_upgrade(&ents[i].t, base, add, base.pixelFormat);
             args_dirty_all();
-            n_sa++;
+            if (is_ph) n_ph++;
+            else n_sa++;
         }
     }
     free(ents);
     if (out_sa) *out_sa += n_sa;
     if (out_fam) *out_fam += n_fam;
+    if (out_ph) *out_ph += n_ph;
 }
 static int nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
     if (!dm_sdk_ounce() || !lazy_sw_on() || (!b->rw && !b->atom) || b->dtt == MTLTextureTypeTextureBuffer) return 0;
@@ -25451,12 +25863,12 @@ static int nvn2_sw_latch_and_sweep(const nvn_rbind *b) {
         }
     }
     os_unfair_lock_unlock(&g_rmu);
-    int n_sa = 0, n_fam = 0;
+    int n_sa = 0, n_fam = 0, n_ph = 0;
     nvn2_sw_upgrade_ids(sweep_ids, sweep_n, &n_sa, &n_fam);
-    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) nvn2_sw_sweep_alias(b, &n_sa, &n_fam);
+    if (atomic_load_explicit(&g_nvn2_sw_unlatched_made, memory_order_acquire)) nvn2_sw_sweep_alias(b, &n_sa, &n_fam, &n_ph);
     free(sweep_ids);
-    MLOG("DM_NVN_LAZY_SW: latched class (dtt=%d dpf=%d atom=%d); swept %d materialized tex (%d standalone, %d family)",
-         b->dtt, b->dpf, b->atom != 0, sweep_n, n_sa, n_fam);
+    MLOG("DM_NVN_LAZY_SW: latched class (dtt=%d dpf=%d atom=%d); swept %d materialized tex (%d standalone, %d family, %d pool_heap)",
+         b->dtt, b->dpf, b->atom != 0, sweep_n, n_sa, n_fam, n_ph);
     return 1;
 }
 static void image_prepare_shader(NvShader *sh, int st) {
@@ -35087,7 +35499,11 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         }
         return d;
     }
-    if (!fam_full_d && fam_owner(s, NULL) != fam_owner(d, NULL)) fam_prepare_write(d, 0);
+    {
+        NvImageHeap *dfam = fam_owner(d, NULL);
+        int same_storage = (dfam && dfam == fam_owner(s, NULL)) || pool_heap_same_bytes(s, d);
+        if (!fam_full_d && !same_storage) fam_prepare_write(d, 0);
+    }
     if (c->flags & DM_COPY_RESOLVE) {   // Downsample: multisample resolve into the single-sample destination (depth takes sample 0); with equal sample counts it is a plain whole copy
         NSUInteger sw = MAX(s.width >> sl, 1ul), sh = MAX(s.height >> sl, 1ul), dw = MAX(d.width >> dl, 1ul), dh = MAX(d.height >> dl, 1ul);
         if (s.sampleCount == d.sampleCount && s.pixelFormat == d.pixelFormat && sw == dw && sh == dh) {

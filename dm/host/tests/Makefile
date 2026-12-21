@@ -37,6 +37,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_uecvar
 	$(B)/t_oodle
 	$(B)/t_ue_heap_span
+	$(B)/t_pool_heap
 	$(B)/t_audren_work
 	$(B)/t_audren_layout
 	$(B)/t_swkbd
@@ -302,6 +303,9 @@ $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h $(GAME_H) | $(B)
 run: $(B)/t_ue_heap_span
 $(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_span.c
+run: $(B)/t_pool_heap
+$(B)/t_pool_heap: t_pool_heap.c ../../gfx/nvn/nvn_pool_heap.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -o $@ t_pool_heap.c
 run: $(B)/t_uecvar
 $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c
@@ -700,6 +704,7 @@ tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $
 	$(B)/t_sync_wait
 	$(B)/t_arbitrate_lock
 	$(B)/t_ue_heap_span
+	$(B)/t_pool_heap
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
 tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched

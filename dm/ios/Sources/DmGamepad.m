@@ -219,6 +219,7 @@ static NSString *const k_swap_face_key = @"DmPadSwapFace";   // NSUserDefaults: 
 static NSString *const k_show_key = @"DmPadShow";            // NSUserDefaults: 4 ints [ls, dpad, rs, l3r3], 1 = shown (default), 0 = hidden
 static NSString *const k_scale_key = @"DmPadScale";          // NSUserDefaults: 80, 100 (absent), or 120 (percent)
 static NSString *const k_opacity_key = @"DmPadOpacity";      // NSUserDefaults: 25, 50, 75, or 100 (absent) (percent)
+static NSString *const k_camera_sensitivity_key = @"DmCameraTouchSensitivity"; // tenths, 5..50; default 26 (2.6×)
 enum { P_LSTICK = 0, P_DPAD, P_RSTICK, P_L3R3, P_N };        // toggleable touch controls (all on by default)
 int dm_opmode(void);   // hle_oe.c: 0 = handheld
 
@@ -227,6 +228,9 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 - (BOOL)menuTakes:(CGPoint)p;
 - (void)menuOpen:(BOOL)open;
 - (BOOL)menuRevealedBy:(UIEvent *)e;
+- (BOOL)usesNativeCameraTouch;
+- (int)cameraSensitivity;
+- (void)setCameraSensitivity:(int)tenths;
 @end
 // The menu button: a UIButton whose menu is the in-game menu (UIKit draws it and takes the touches while it is open). Its hit circle is larger than the drawn one, and a key nearer
 // to the touch wins (− / + sit beside it), so it asks the pad
@@ -279,6 +283,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     BOOL _swapFace;                                // A/B and X/Y swapped on the touch diamond
     BOOL _hidden[P_N];                             // hidden touch controls (all shown by default)
     int _padScale, _padOpacity;                    // controls size (80/100/120 %) and opacity (25/50/75/100 %)
+    int _cameraSensitivity;                       // native DS2 camera multiplier in tenths; default 26 = 2.6×
     UIColor *_cIdle, *_cOn, *_cLine, *_cRingFill, *_cText, *_cTextOn;   // opacity-scaled leaf layer colors (keeps _controls.opacity == 1)
 }
 
@@ -348,13 +353,14 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         _menu.tintColor = k_text; _menu.accessibilityLabel = @"Menu";
         const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
         _ignoreSaved = ignoreSaved && !strcmp(ignoreSaved, "0");
-        _padScale = 100; _padOpacity = 100;
+        _padScale = 100; _padOpacity = 100; _cameraSensitivity = 26;
         CGPoint savedPos = CGPointZero;
         if (!_ignoreSaved && parseMenuPosition([NSUserDefaults.standardUserDefaults stringForKey:k_menu_position_key], &savedPos)) {
             _menuPosition = savedPos;
             _menuMoved = YES;
         }
         [self loadCustomPrefs];
+        dm_camera_touch_sensitivity_set((float)_cameraSensitivity / 10.0f);
         _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenu:)];
         pan.maximumNumberOfTouches = 1;
@@ -409,7 +415,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (int)padScale { return _padScale; }
 - (int)padOpacity { return _padOpacity; }
 - (BOOL)customChanged {
-    if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;
+    if (_swapFace || _padScale != 100 || _padOpacity != 100 || _cameraSensitivity != 26) return YES;
     for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
     return NO;
 }
@@ -424,6 +430,9 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     id op = [d objectForKey:k_opacity_key];
     int opi = 0;
     if (isExactInt(op, &opi) && validOpacity(opi)) _padOpacity = opi;
+    id sensitivity = [d objectForKey:k_camera_sensitivity_key];
+    int si = 0;
+    if (isExactInt(sensitivity, &si) && (si == 26 || (si >= 5 && si <= 50 && si % 5 == 0))) _cameraSensitivity = si;
     NSArray *show = [d arrayForKey:k_show_key];
     if (show.count == P_N) {
         BOOL h[P_N] = {NO};
@@ -499,14 +508,26 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     }
     [self applyOpacity];
 }
+- (int)cameraSensitivity { return _cameraSensitivity; }
+- (void)setCameraSensitivity:(int)tenths {
+    if (!(tenths == 26 || (tenths >= 5 && tenths <= 50 && tenths % 5 == 0)) || _cameraSensitivity == tenths) return;
+    _cameraSensitivity = tenths;
+    dm_camera_touch_sensitivity_set((float)tenths / 10.0f);
+    if (!_ignoreSaved) {
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        if (tenths == 26) [d removeObjectForKey:k_camera_sensitivity_key];
+        else [d setInteger:tenths forKey:k_camera_sensitivity_key];
+    }
+}
 - (void)resetCustomPrefs {
     [self reset];
     _swapFace = NO;
     memset(_hidden, 0, sizeof _hidden);
-    _padScale = 100; _padOpacity = 100;
+    _padScale = 100; _padOpacity = 100; _cameraSensitivity = 26;
+    dm_camera_touch_sensitivity_set(2.6f);
     if (!_ignoreSaved) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key]) [d removeObjectForKey:k];
+        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key, k_camera_sensitivity_key]) [d removeObjectForKey:k];
     }
     [self applyOpacity]; [self applyLayout]; [self setNeedsLayout];
 }
@@ -1482,6 +1503,9 @@ int dm_pad_scale(void) { return g_view ? [g_view padScale] : 100; }
 void dm_pad_scale_set(int pct) { [g_view setPadScale:pct]; }
 int dm_pad_opacity(void) { return g_view ? [g_view padOpacity] : 100; }
 void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
+int dm_pad_camera_sensitivity(void) { return g_view ? [g_view cameraSensitivity] : 26; }
+void dm_pad_camera_sensitivity_set(int tenths) { [g_view setCameraSensitivity:tenths]; }
+bool dm_pad_camera_touch_offered(void) { return g_view && [g_view usesNativeCameraTouch]; }
 bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
 void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
 void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport

@@ -226,7 +226,11 @@ if [ -f Gen/dm/env.txt ]; then
   sed '/^DM_DS2_CAMERA_TOUCH=/d' Gen/dm/env.txt > Gen/dm/env.txt.tmp || die "filter Darksiders II camera flag"
   mv Gen/dm/env.txt.tmp Gen/dm/env.txt || die "install filtered environment"
 fi
-if [ "$GAME" = "010071800BA98000" ] && grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422
+if [ "$GAME" = "010071800BA98000" ] && grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422$' "$PATCHED/main.fixups.tsv"; then
+  printf '%s\\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
+else
+  t "Darksiders II native camera touch: disabled (not the verified game/build)"
+fi
 if [ -n "${DM_IOS_VARIANT:-}" ]; then
   mkdir Gen/dm/variant && cp "$DM_IOS_VARIANT/env.txt" Gen/dm/variant/ && cp -R "$DM_IOS_VARIANT/romfs" Gen/dm/variant/ \
     || die "copy the embedded code variant's companion resources"

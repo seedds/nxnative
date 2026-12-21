@@ -242,6 +242,14 @@ def load_map(path=REPO / 'dm/tools/impact_map.tsv'):
 
 
 BROAD = re.compile(r'^(\*:\*|api:.*|shader:stage:\*|svc:\*|hle:\*|present:\*|\*:.*)$')   # patterns every game of an API matches
+FALLBACK_RE = re.compile(r'^fallback(?:\(([^)]+)\))?(?::|$)')
+
+
+def _fallback_scopes(why):
+    """None for normal rules; [] for per-file fallback rules; [glob, ...] for source-scoped binary fallbacks."""
+    m = FALLBACK_RE.match(why)
+    if not m: return None
+    return [g.strip() for g in m.group(1).split(',') if g.strip()] if m.group(1) else []
 
 
 def rules_for(f, fns, rules):
@@ -269,12 +277,18 @@ def impact(rng, manifests, root=REPO, rules=None):
         rs, mapped = rules_for(f, fns, rules)
         if not mapped and not any(names.get(k) for k in names if names[k].startswith(f + ':')): unmapped.append(f)
         hits += [(f, r) for r in rs]
-    strong = [(f, r) for f, r in hits if not r[3].startswith('fallback')]
-    use = strong + ([(f, r) for f, r in hits if r[3].startswith('fallback')] if not strong else [])
+    use = [(f, r) for f, r in hits if _fallback_scopes(r[3]) is None]
+    strong_files = {f for f, _ in use}
+    use += [(f, r) for f, r in hits if _fallback_scopes(r[3]) == [] and f not in strong_files]
+    covered_files = {f for f, _ in use}
+    for f, r in hits:
+        scopes = _fallback_scopes(r[3])
+        if scopes and f not in covered_files and not any(fnmatch.fnmatch(cf, pat) for cf in covered_files for pat in scopes):
+            use.append((f, r))
     patterns = sorted({(r[2], f'{f}{":" + r[1].pattern if r[1] else ""}: {r[3]}') for f, r in use})
     games = {}
     for gid, rows in manifests.items():
-        if rows is None: games[gid] = {'status': 'unknown', 'matches': []}; continue
+        if rows is None: games[gid] = {'status': 'unknown', 'reason': 'no manifest', 'matches': []}; continue
         m = {}
         for (k, n), why in names.items():
             if (k, n) in rows: m[k, n] = why
@@ -286,7 +300,10 @@ def impact(rng, manifests, root=REPO, rules=None):
             for (rk, rn) in rows:
                 if (k == '*' or rk == k) and fnmatch.fnmatchcase(rn, n or '*'): m.setdefault((rk, rn), why)
         narrow = {k: w for k, w in m.items() if not any(BROAD.match(pt) and w == pw for pt, pw in patterns)}
-        games[gid] = {'status': 'affected' if narrow else 'broad' if m else 'not affected', 'narrow': sorted(((k, n, rows.get((k, n), 1), w) for (k, n), w in narrow.items()), key=lambda x: ('calls reach' in x[3], -x[2], x[0], x[1])),   # feature rows first, then the entry points the call graph reaches
-                      'matches': sorted(((k, n, rows.get((k, n), 1), why) for (k, n), why in m.items()), key=lambda x: (-x[2], x[0], x[1]))}
+        status = 'affected' if narrow else 'broad' if m else 'unknown' if unmapped else 'not affected'
+        entry = {'status': status, 'narrow': sorted(((k, n, rows.get((k, n), 1), w) for (k, n), w in narrow.items()), key=lambda x: ('calls reach' in x[3], -x[2], x[0], x[1])),   # feature rows first, then the entry points the call graph reaches
+                 'matches': sorted(((k, n, rows.get((k, n), 1), why) for (k, n), why in m.items()), key=lambda x: (-x[2], x[0], x[1]))}
+        if status == 'unknown' and unmapped: entry['reason'] = 'unmapped'
+        games[gid] = entry
     return {'changed': {f: sorted(x for x in v if x) for f, v in ch.items()}, 'names': sorted((k, n, w) for (k, n), w in names.items()), 'patterns': patterns,
             'unmapped': unmapped, 'games': games}

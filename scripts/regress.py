@@ -2022,16 +2022,20 @@ def cmd_impact(a):
     r = usage.impact(rng, manifests)
     names = {d.name: (d / 'README.md').read_text(errors='replace').split('\n', 1)[0].lstrip('# ').split(' (`')[0] if (d / 'README.md').is_file() else d.name for d in (REPO / 'dm/games').iterdir() if d.is_dir()}
     st = collections.Counter(v['status'] for v in r['games'].values())
-    L = [f"## regress.py impact `{rng}`", '', f"{st['affected']} games use what the change touches, {st['broad']} only through a broad rule (every game of its API), {st['not affected']} not affected, {st['unknown']} unknown (no usage manifest); "
+    no_manifest = sum(1 for v in r['games'].values() if v['status'] == 'unknown' and v.get('reason') != 'unmapped')
+    unmapped_unknown = sum(1 for v in r['games'].values() if v['status'] == 'unknown' and v.get('reason') == 'unmapped')
+    unk_note = f'{no_manifest} no usage manifest' + (f', {unmapped_unknown} unmapped changes' if unmapped_unknown else '')
+    L = [f"## regress.py impact `{rng}`", '', f"{st['affected']} games use what the change touches, {st['broad']} only through a broad rule (every game of its API), {st['not affected']} not affected, {st['unknown']} unknown ({unk_note}); "
          f"{len(r['changed'])} files changed, {len(r['names'])} NVN / HLE entry points reached through the host's callers, {len(r['patterns'])} rules of dm/tools/impact_map.tsv", '',
          '| game | status | what it uses of the change (kind: name ×count; for broad, the broad rows) |', '|---|---|---|']
     order = {'affected': 0, 'broad': 1, 'not affected': 2, 'unknown': 3}
     for gid, v in sorted(r['games'].items(), key=lambda x: (order[x[1]['status']], x[0])):
-        if v['status'] == 'unknown' and not a.all: continue
+        if v['status'] == 'unknown' and v.get('reason') != 'unmapped' and not a.all: continue
         ms = v.get('narrow') or v['matches']
         top = ', '.join(f'{k}: {n} ×{c}' for k, n, c, _ in ms[:6]) + (f' … ({len(ms)} in all)' if len(ms) > 6 else '')
+        if not top and v.get('reason') == 'unmapped': top = 'unmapped changed files'
         L.append(f"| {names.get(gid, gid)} `{gid}` | {v['status']} | {top} |")
-    if st['unknown'] and not a.all: L += ['', f"Unknown (no usage.tsv): {st['unknown']} profiles (--all lists them)."]
+    if no_manifest and not a.all: L += ['', f"Unknown (no usage.tsv): {no_manifest} profiles (--all lists them)."]
     L += ['', '### Why', ''] + [f'- `{p}` ← {w}' for p, w in r['patterns']] + [f'- `{k}:{n}` ← {w}' for k, n, w in r['names'][:30]] + (['- … more entry points'] if len(r['names']) > 30 else [])
     if r['unmapped']: L += ['', 'Changed files no rule maps (add them to dm/tools/impact_map.tsv): ' + ', '.join(f'`{f}`' for f in r['unmapped'])]
     md = '\n'.join(L) + '\n'

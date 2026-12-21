@@ -3,6 +3,7 @@
 # function scanner, the rule precedence and the manifests' format
 import fnmatch, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -62,6 +63,60 @@ class Usage(unittest.TestCase):
         for p in (REPO / 'dm/games').glob('*/usage.tsv'):
             for k, n in usage.read_manifest(p):
                 self.assertIn(k, KINDS - {'*'}, p); self.assertNotIn('/', n if k != 'shader' else n.replace('/', ''), p)
+
+    def test_impact_shared_game_files_scoped_fallbacks_and_unmapped_status(self):
+        manifests = {
+            '0100000000000001': {('api', 'vulkan'): 1},
+            '0100000000000002': {('api', 'nvn'): 1, ('shader', 'stage:vs'): 1, ('shader', 'image_atomic'): 1},
+            '0100000000000003': {('api', 'nvn'): 1, ('shader', 'stage:vs'): 1},
+            '0100000000000004': None,
+        }
+        def run_impact(files):
+            with mock.patch.object(usage, 'host_graph', return_value=({}, {}, {})), \
+                 mock.patch.object(usage, 'changed_functions', return_value={f: {''} for f in files}):
+                return usage.impact('A..B', manifests)
+
+        # Shared top-level dm/games/*.py files must hit every manifested game, not an unattributed profile rule.
+        for f in ('dm/games/game.py', 'dm/games/profile_guess.py', 'dm/games/settings.py', 'dm/games/settings.tsv'):
+            rep = run_impact([f])
+            self.assertEqual(rep['unmapped'], [], f)
+            self.assertEqual({k: v['status'] for k, v in rep['games'].items()},
+                             {'0100000000000001': 'broad', '0100000000000002': 'broad', '0100000000000003': 'broad', '0100000000000004': 'unknown'}, f)
+
+        # Per-game profile files still target only that game.
+        rep = run_impact(['dm/games/0100000000000002/game.tsv'])
+        self.assertEqual({k: v['status'] for k, v in rep['games'].items()},
+                         {'0100000000000001': 'not affected', '0100000000000002': 'affected', '0100000000000003': 'not affected', '0100000000000004': 'unknown'})
+
+        # Unrelated strong rule (vk_shaders.py) must not suppress dmsh_xlate_bin's NVN fallback.
+        rep = run_impact(['dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate', 'dm/gfx/tools/vk_shaders.py'])
+        self.assertEqual({k: v['status'] for k, v in rep['games'].items()},
+                         {'0100000000000001': 'broad', '0100000000000002': 'broad', '0100000000000003': 'broad', '0100000000000004': 'unknown'})
+
+        # Translator source + prebuilt translator binary suppresses the binary fallback to stay narrow.
+        rep = run_impact(['dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate', 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Emit/InstEmitSurface.cs'])
+        self.assertEqual({k: v['status'] for k, v in rep['games'].items()},
+                         {'0100000000000001': 'not affected', '0100000000000002': 'affected', '0100000000000003': 'not affected', '0100000000000004': 'unknown'})
+
+        # A narrow Ryujinx file + another Ryujinx file still keeps the second file's per-file fallback.
+        rep = run_impact(['dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Emit/InstEmitSurface.cs',
+                          'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/EmitterContext.cs'])
+        self.assertEqual({k: v['status'] for k, v in rep['games'].items()},
+                         {'0100000000000001': 'not affected', '0100000000000002': 'affected', '0100000000000003': 'broad', '0100000000000004': 'unknown'})
+
+        # Previously unmapped build tools now map cleanly.
+        for f in ('dm/gfx/tools/vk_geom.py', 'dm/gfx/tools/vk_gro.py', 'dm/gfx/tools/smolv/decode.cpp'):
+            rep = run_impact([f])
+            self.assertEqual(rep['unmapped'], [], f)
+            self.assertEqual(rep['games']['0100000000000001']['status'], 'broad', f)
+            self.assertEqual(rep['games']['0100000000000002']['status'], 'not affected', f)
+
+        # Genuinely unmapped files yield 'unknown' (reason='unmapped'), never false 'not affected'.
+        rep = run_impact(['dm/gfx/tools/unmapped_future_tool.py'])
+        self.assertEqual(rep['unmapped'], ['dm/gfx/tools/unmapped_future_tool.py'])
+        self.assertEqual(rep['games']['0100000000000001']['status'], 'unknown')
+        self.assertEqual(rep['games']['0100000000000001']['reason'], 'unmapped')
+        self.assertEqual(rep['games']['0100000000000004']['reason'], 'no manifest')
 
 
 if __name__ == '__main__':

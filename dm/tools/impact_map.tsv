@@ -1,7 +1,7 @@
 # kind: rules  The coarse change → usage map of scripts/regress.py impact (dm/tools/usage.py): which rows of a game's usage manifest (dm/games/<id>/usage.tsv) a change can reach.
 # Columns: file glob[:function regex] <TAB> usage pattern <TAB> why
 #   A rule with a function regex applies to the changed functions it matches (the function around each changed hunk); the file's rules without one apply to the other changed
-#   lines of that file. A rule whose why starts with "fallback" applies only when no other rule of the range matched (a translator binary that changed with its sources).
+#   lines of that file. A rule whose why starts with "fallback:" applies only when that file matched no other rule; "fallback(glob, ...):" applies only when no changed file matching those globs produced a rule (a prebuilt binary whose sources are not in the range).
 #   Usage pattern: <kind>:<name glob> (kind * = any; *:* = every game with a manifest), "-" = no game (tests, docs), "profile" = the game whose profile folder it is.
 #   Host code is also followed through its callers to the NVN entry points and HLE functions that reach it (usage.py host_graph); these rules add what a call graph cannot see
 #   A pattern that every game of an API matches (*:*, api:*, shader:stage:*, svc:*, hle:*, present:*) is broad: the report lists the games it reaches apart from those a
@@ -31,7 +31,11 @@ dm/games/*/README.md	-	a game's note
 dm/games/*/smoke.tsv	-	a harness route
 dm/games/*/bench.tsv	-	a benchmark route
 dm/games/*/usage.tsv	-	a usage manifest
-dm/games/*	profile	one game's profile
+dm/games/game.py	*:*	profile loader and header generator shared by every game
+dm/games/profile_guess.py	*:*	provisional profile guesser and graphics source detection shared by packing
+dm/games/settings.py	*:*	profile setting schema shared by every game
+dm/games/settings.tsv	*:*	profile setting definitions shared by every game
+dm/games/*/*	profile	one game's profile
 scripts/build_ipa_from_nsp.py	*:*	packing: every game's build
 scripts/pack_nup.py	*:*	NUP packing: games built from NUP containers
 scripts/bench.py	-	the benchmark
@@ -109,7 +113,7 @@ dm/gfx/tools/tool_lock.py	shader:stage:*	the tool lock check every NVN shader bu
 dm/gfx/tools/dmsh_dryrun.py	shader:stage:*	the standalone shader conversion check
 dm/gfx/tools/spirv_cross_bin/*	api:*	the pinned SPIRV-Cross used by every graphics API
 dm/gfx/tools/dmsh_xlate/*	shader:stage:*	the translator's driver
-dm/gfx/tools/dmsh_xlate_bin/*	shader:stage:*	fallback: the translator binary, when its sources are not in the range
+dm/gfx/tools/dmsh_xlate_bin/*	shader:stage:*	fallback(dm/gfx/tools/dmsh_xlate/*, dm/third_party/ryujinx/*): the translator binary, when its sources are not in the range
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:image_atomic*	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:texture_write	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:binding:img	surface instructions: image loads, stores and atomics
@@ -125,6 +129,9 @@ dm/third_party/ryujinx/*/InstEmitTexture*.cs	shader:binding:tex	texture instruct
 dm/third_party/ryujinx/*/InstEmitMemory.cs	shader:buffer_atomic	global and shared memory, buffer atomics
 dm/third_party/ryujinx/*	shader:stage:*	fallback: any other translator change
 dm/gfx/tools/vk_shaders.py	api:vulkan	Vulkan shaders
+dm/gfx/tools/vk_geom.py	api:vulkan	Vulkan geometry shader lowering to Metal mesh shaders
+dm/gfx/tools/vk_gro.py	api:vulkan	Vulkan GRO shader cache reader
+dm/gfx/tools/smolv/*	api:vulkan	SMOL-V SPIR-V decoder used by Vulkan shader packing
 dm/gfx/tools/gl_shaders.py	api:gl	OpenGL shaders and resource-binding ABI
 dm/gfx/tools/pso_offline.py	present:pipeline_prebuild	the offline pipeline archive of the Mac app and the iPhone
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
@@ -141,6 +148,9 @@ dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
 dm/tools/romfs_image.py	*:*	RomFS image packing: every game's files
 dm/tools/romfs.py	*:*	RomFS image input: every game's build tools
 dm/tools/decomp.py	*:*	zstd and LZ4 decompression helpers shared by archive and module build tools
+dm/tools/exefs_patch.py	*:*	ExeFS code patches (IPS, IPS32, pchtxt) baked in before rewriting
+dm/tools/native_c.py	*:*	on-demand native C/C++ helper compiler shared by build tools
+dm/tools/tool_inputs.py	-	build and regression cache dependency discovery; runs no game code
 dm/gfx/nvn/msl_image.h	*:*	reads each shader from the one-file library: every NVN game
 dm/tools/shader_lib.py	*:*	the shader libraries as one file: every NVN game build and regress chain
 dm/tools/shader_cache.py	*:*	the compile cache as one file: every NVN game build and regress chain
@@ -148,7 +158,8 @@ dm/tools/tree_tar.py	*:*	one tar in place of Xcode's derived data and quiet work
 dm/tools/vol_space.py	*:*	free-space checks and the file systems a build's scratch avoids: every game build
 dm/tools/nro_collect.py	*:*	NRO discovery from game resources during packing
 dm/tools/nx_extract/*	*:*	NSP extraction: every game's resource inputs
-dm/tools/nx_extract_bin/*	*:*	fallback: the extractor binary, when its sources are not in the range
+dm/tools/nx_extract_bin/*	*:*	fallback(dm/tools/nx_extract/*): the extractor binary, when its sources are not in the range
+dm/mac/min_os.mk	*:*	Mac minimum OS target flags shared by host and shader builds
 dm/mac/launcher.c	*:*	Mac app resource discovery and host launch
 dm/mac/Launcher.swift	*:*	the Mac settings window, linked into every Mac app
 dm/mac/pack_app.py	*:*	Mac app packaging: every game's bundled resources

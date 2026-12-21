@@ -12,10 +12,14 @@ static int unexpected, checks, fails, g_net_on;
 int dm_net_enabled(void) { return g_net_on; }
 void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
 module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
-static void *expect_ev, *bound_ev; static int bound_ac = -1, bound_n;
+static void *expect_ev, *bound_ev, *sig_ev; static int bound_ac = -1, bound_n, sig_n;
 void hle_bind_system_event(void *g, int autoclear) {
     if (expect_ev && g == expect_ev) { bound_ev = g; bound_ac = autoclear; bound_n++; return; }
     (void)g; (void)autoclear; unexpected++;
+}
+void hle_signal_system_event(void *g) {
+    if (expect_ev && g == expect_ev) { sig_ev = g; sig_n++; return; }
+    (void)g; unexpected++;
 }
 // hle_codec_video.c: GameChat's camera images, recorded
 static int blanks_live, blank_w, blank_h; static uint32_t blank_next = 0x80000000u;
@@ -197,6 +201,61 @@ int main(void) {
     if (stop_audio) stop_audio(member);
     if (audio_buf_end) audio_buf_end();
     aoc_checks();
+    // ShopServiceAccessor: local nim:eca handle initialization succeeds offline, Request fails with nn::ec::ResultInternetRequestNotAccepted (0x70a4),
+    // and the full accessor / AsyncResponse surface stays host-handled so no caller reaches uninitialized SDK mutexes or handles.
+    Result (*ssa_lib_init)(void *, size_t) = hook("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm");
+    void (*ssa_lib_fini)(void) = hook("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv");
+    void (*ssa_ctor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessorC1Ev");
+    void (*ssa_dtor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessorD1Ev");
+    Result (*ssa_init)(void *, const void *) = hook("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE");
+    Result (*ssa_fini)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor8FinalizeEv");
+    unsigned (*ssa_avail)(const void *) = hook("_ZNK2nn2ec19ShopServiceAccessor11IsAvailableEv");
+    Result (*ssa_req)(void *, void *, const void *, int, const char *, const void *, int64_t) =
+        hook("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE");
+    void (*ar_ctor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseC1Ev");
+    void (*ar_dtor)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseD1Ev");
+    void (*ar_fini)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8FinalizeEv");
+    void (*ar_wait)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse4WaitEv");
+    unsigned (*ar_trywait)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7TryWaitEv");
+    void *(*ar_getev)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8GetEventEv");
+    Result (*ar_getsize)(void *, size_t *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm");
+    Result (*ar_get)(void *, void *, size_t) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm");
+    void (*ar_cancel)(void *) = hook("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse6CancelEv");
+    uint64_t (*ar_err)(const void *) = hook("_ZNK2nn2ec19ShopServiceAccessor13AsyncResponse12GetErrorCodeEv");
+    if (ssa_lib_init && ssa_lib_fini && ssa_ctor && ssa_dtor && ssa_init && ssa_fini && ssa_avail && ssa_req &&
+        ar_ctor && ar_dtor && ar_fini && ar_wait && ar_trywait && ar_getev && ar_getsize && ar_get && ar_cancel && ar_err) {
+        uint8_t ssa_a[0x48], ssa_b[0x48], ar[0x50];
+        memset(ssa_a, 0xaa, sizeof ssa_a); memset(ssa_b, 0xbb, sizeof ssa_b); memset(ar, 0xcc, sizeof ar);
+        int svc = 1; uint64_t uid[2] = {1, 2}; uint8_t post[16] = {0}; uint8_t buf[16] = {0};
+        CHECK(ssa_lib_init(NULL, 0) == RES_OK, "shop accessor library init succeeds offline");
+        ssa_ctor(ssa_a); ssa_ctor(ssa_b);
+        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 0 && ssa_avail(NULL) == 0, "uninitialized accessors report unavailable");
+        CHECK(ssa_init(NULL, &svc) == RES_FAIL, "null accessor init fails");
+        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_avail(ssa_a) == 1 && ssa_avail(ssa_b) == 0, "Initialize succeeds offline and marks only that accessor available");
+        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_init(ssa_b, &svc) == RES_OK && ssa_avail(ssa_a) == 1 && ssa_avail(ssa_b) == 1, "re-init is idempotent and multiple accessors track independently");
+        CHECK(ssa_req(ssa_a, ar, uid, 0, "/v1/catalog", post, 0) == 0x70a4u, "Request fails offline with nn::ec::ResultInternetRequestNotAccepted (0x70a4)");
+        CHECK(ssa_fini(ssa_a) == RES_OK && ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 1, "Finalize clears only that accessor");
+        ssa_dtor(ssa_b);
+        CHECK(ssa_avail(ssa_b) == 0, "destructor clears availability");
+        CHECK(ssa_init(ssa_a, &svc) == RES_OK && ssa_init(ssa_b, &svc) == RES_OK, "accessors can re-initialize");
+        ssa_ctor(ssa_a);
+        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 1, "constructor clears stale availability on reused storage");
+        CHECK(ssa_init(ssa_a, &svc) == RES_OK, "re-initialize before library finalize");
+        ssa_lib_fini();
+        CHECK(ssa_avail(ssa_a) == 0 && ssa_avail(ssa_b) == 0, "FinalizeForShopServiceAccessors clears all live accessors");
+        ar_ctor(ar); ar_wait(ar);
+        CHECK(ar_trywait(ar) == 1, "AsyncResponse::TryWait completes at once");
+        expect_ev = g_ec_ar_event; sig_ev = NULL; sig_n = 0;
+        CHECK(ar_getev(ar) == g_ec_ar_event && sig_n == 1 && sig_ev == g_ec_ar_event, "AsyncResponse::GetEvent returns signalled host event");
+        expect_ev = NULL;
+        size_t sz = 99;
+        CHECK(ar_getsize(ar, &sz) == 0x190a4u && sz == 0, "AsyncResponse::GetSize zeroes size and returns unattached result 0x190a4");
+        CHECK(ar_getsize(ar, NULL) == 0x190a4u && ar_get(ar, buf, sizeof buf) == 0x190a4u, "AsyncResponse::GetSize(NULL) and Get return 0x190a4");
+        ar_cancel(ar);
+        CHECK(ar_err(ar) == 0, "AsyncResponse::GetErrorCode returns 0");
+        ar_fini(ar); ar_dtor(ar);
+        CHECK(ssa_a[0] == 0xaa && ssa_b[0] == 0xbb && ar[0] == 0xcc, "guest accessor and response storage bytes stay untouched");
+    }
     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
     printf("pctl: %d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -92,24 +92,78 @@ HLE_FORCE("_ZN2nn2ec26ShowShopConsumableItemListERKNS_7account10UserHandleE", "s
 HLE_FORCE("_ZN2nn2ec28ShowShopConsumableItemDetailERKNS0_12ConsumableIdENS0_5NsUidE", "shop applet, out of scope; cut: no-op", void, h_ec_ConsDet3, void) { DM_APPLET("shop"); LOG("ec::ShowShopConsumableItemDetail (cut): the host has no shop"); }
 HLE_FORCE("_ZN2nn2ec28ShowShopConsumableItemDetailERKNS0_12ConsumableIdENS0_5NsUidERKNS_7account10UserHandleE", "shop applet, out of scope; cut: no-op", void, h_ec_ConsDet4, void) { DM_APPLET("shop"); LOG("ec::ShowShopConsumableItemDetail (cut): the host has no shop"); }
 HLE_FORCE("_ZN2nn2ec27ShowShopSubscriptionDetailsERKNS0_8CourseIdENS0_5NsUidERKNS_7account10UserHandleE", "shop applet, out of scope; cut: no-op", void, h_ec_SubDet, void) { DM_APPLET("shop"); LOG("ec::ShowShopSubscriptionDetails (cut): the host has no shop"); }
-// The shop service accessor (Unreal's online subsystem, DRAGON QUEST XI S: FOnlineSubsystemSwitch::Init calls InitializeForShopServiceAccessors, whose SDK version connects to the ec service:
-// an abort in sm::Initialize at the start of nnMain). The library init succeeds with nothing to set up; an accessor never initializes, so no request is ever sent. The accessor and its async
-// response are stubbed whole: the SDK's destructor calls Finalize and aborts unless it succeeds. A response is complete at once and holds nothing
-HLE_FORCE("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm", "shop service accessors' library init (ec service); offline, nothing to set up", Result, h_ec_InitSsa, void *mem, size_t n) { (void)mem; (void)n; return RES_OK; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorC1Ev", "shop service accessor: no session (cut)", void, h_ec_SsaCtor, void *self) { (void)self; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorD1Ev", "shop service accessor: no session to close (cut)", void, h_ec_SsaDtor, void *self) { (void)self; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE", "shop service accessor: the shop is unavailable offline (cut)", Result, h_ec_SsaInit, void *self, const void *svc) { (void)self; (void)svc; return RES_FAIL; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE", "shop request: never sent (cut)",
+// The shop service accessor (Unreal's online subsystem, DRAGON QUEST XI S: FOnlineSubsystemSwitch::Init calls InitializeForShopServiceAccessors, whose SDK version connects to nim:eca:
+// an abort in sm::Initialize at the start of nnMain). On Horizon OS, both library init and ShopServiceAccessor::Initialize only open local IPC handles on nim:eca and succeed offline
+// (Minecraft Dungeons II 1.2.2.0 SpicewoodNintendoStore.cpp aborts fatally if Initialize fails). Network access is checked only in Request, where the SDK returns ResultInternetRequestNotAccepted
+// (0x70a4: module 164, description 56) when no internet request is accepted. The accessor and async response are stubbed whole (off-struct availability tracking; SDK destructors and Finalize
+// expect initialized internal mutexes and handles), and an unattached async response is complete at once and returns module 164 description 200 (0x190a4) on GetSize / Get.
+enum {
+    EC_RES_INTERNET_REQUEST_NOT_ACCEPTED = 0x70a4u,   // nn::ec::ResultInternetRequestNotAccepted (module 164, desc 56)
+    EC_RES_ASYNC_INVALID_STATE = 0x190a4u,            // nn::ec unattached AsyncResponse result (module 164, desc 200)
+};
+static pthread_mutex_t g_ssa_mu = PTHREAD_MUTEX_INITIALIZER;
+static const void **g_ssa_live;
+static size_t g_ssa_n, g_ssa_cap;
+static void ssa_set(const void *self, int on) {
+    if (!self) return;
+    pthread_mutex_lock(&g_ssa_mu);
+    for (size_t i = 0; i < g_ssa_n; i++) if (g_ssa_live[i] == self) {
+        if (!on) g_ssa_live[i] = g_ssa_live[--g_ssa_n];
+        pthread_mutex_unlock(&g_ssa_mu); return;
+    }
+    if (on) {
+        if (g_ssa_n == g_ssa_cap) {
+            size_t nc = g_ssa_cap ? g_ssa_cap * 2 : 16;
+            const void **p = realloc(g_ssa_live, nc * sizeof *p);
+            if (p) { g_ssa_live = p; g_ssa_cap = nc; }
+        }
+        if (g_ssa_n < g_ssa_cap) g_ssa_live[g_ssa_n++] = self;
+    }
+    pthread_mutex_unlock(&g_ssa_mu);
+}
+static unsigned ssa_has(const void *self) {
+    if (!self) return 0;
+    pthread_mutex_lock(&g_ssa_mu);
+    unsigned ok = 0;
+    for (size_t i = 0; i < g_ssa_n; i++) if (g_ssa_live[i] == self) { ok = 1; break; }
+    pthread_mutex_unlock(&g_ssa_mu);
+    return ok;
+}
+static void ssa_clear_all(void) {
+    pthread_mutex_lock(&g_ssa_mu);
+    g_ssa_n = 0;
+    pthread_mutex_unlock(&g_ssa_mu);
+}
+static _Alignas(16) uint8_t g_ec_ar_event[0x80];
+HLE_FORCE("_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm", "shop service accessors' library init (nim:eca); succeeds offline", Result, h_ec_InitSsa, void *mem, size_t n) { (void)mem; (void)n; return RES_OK; }
+HLE_FORCE("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv", "shop service accessors' library finalize: clears live accessors", void, h_ec_FinSsa, void) { ssa_clear_all(); }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorC1Ev", "shop service accessor constructor: tracks availability off-struct", void, h_ec_SsaCtor, void *self) { ssa_set(self, 0); }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessorD1Ev", "shop service accessor destructor: clears availability", void, h_ec_SsaDtor, void *self) { ssa_set(self, 0); }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor10InitializeERKNS0_11ShopServiceE", "shop service accessor init: local nim:eca handle creation succeeds offline", Result, h_ec_SsaInit, void *self, const void *svc) {
+    (void)svc;
+    if (!self) return RES_FAIL;
+    ssa_set(self, 1);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor8FinalizeEv", "shop service accessor finalize: clears availability", Result, h_ec_SsaFini, void *self) { ssa_set(self, 0); return RES_OK; }
+HLE_FORCE("_ZNK2nn2ec19ShopServiceAccessor11IsAvailableEv", "shop service accessor availability: true between Initialize and Finalize", unsigned, h_ec_SsaIsAvail, const void *self) { return ssa_has(self); }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor7RequestEPNS1_13AsyncResponseERKNS_7account3UidENS0_11ShopService6MethodEPKcRKNS1_8PostDataENS_8TimeSpanE", "shop request: offline (ResultInternetRequestNotAccepted)",
           Result, h_ec_SsaRequest, void *self, void *resp, const void *uid, int method, const char *path, const void *post, int64_t timeout) {
-    (void)self; (void)resp; (void)uid; (void)method; (void)path; (void)post; (void)timeout; return RES_FAIL;
+    (void)self; (void)resp; (void)uid; (void)method; (void)path; (void)post; (void)timeout;
+    return EC_RES_INTERNET_REQUEST_NOT_ACCEPTED;
 }
 HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseC1Ev", "shop async response: no request (cut)", void, h_ec_ArCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponseD1Ev", "shop async response: nothing to detach (cut)", void, h_ec_ArDtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8FinalizeEv", "shop async response: nothing to finalize (cut)", void, h_ec_ArFini, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse4WaitEv", "shop async response: already complete (cut)", void, h_ec_ArWait, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7TryWaitEv", "shop async response: complete at once (cut)", unsigned, h_ec_ArTryWait, void *self) { (void)self; return 1; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm", "shop async response: no data (cut)", Result, h_ec_ArGetSize, void *self, size_t *n) { (void)self; if (n) *n = 0; return RES_FAIL; }
-HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", "shop async response: no data (cut)", Result, h_ec_ArGet, void *self, void *buf, size_t n) { (void)self; (void)buf; (void)n; return RES_FAIL; }
-// DRAGON QUEST VII Reimagined (Unreal Engine 4.27) also imports these three: the library's finalize (its SDK version closes the ec session the init never opened) and two response calls
-HLE_FORCE("_ZN2nn2ec31FinalizeForShopServiceAccessorsEv", "shop service accessors' library finalize: nothing was set up", void, h_ec_FinSsa, void) {}
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse8GetEventEv", "shop async response: completion event already signalled (cut)", void *, h_ec_ArGetEvent, void *self) {
+    (void)self;
+    hle_signal_system_event(g_ec_ar_event);
+    return g_ec_ar_event;
+}
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse7GetSizeEPm", "shop async response: no attached request (cut)", Result, h_ec_ArGetSize, void *self, size_t *n) { (void)self; if (n) *n = 0; return EC_RES_ASYNC_INVALID_STATE; }
+HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", "shop async response: no attached request (cut)", Result, h_ec_ArGet, void *self, void *buf, size_t n) { (void)self; (void)buf; (void)n; return EC_RES_ASYNC_INVALID_STATE; }
 HLE_FORCE("_ZN2nn2ec19ShopServiceAccessor13AsyncResponse6CancelEv", "shop async response: nothing to cancel (cut)", void, h_ec_ArCancel, void *self) { (void)self; }
 HLE_FORCE("_ZNK2nn2ec19ShopServiceAccessor13AsyncResponse12GetErrorCodeEv", "shop async response: no error code (cut)", uint64_t, h_ec_ArErr, const void *self) { (void)self; return 0; }
 // The "add-on content lost" error screen is an applet too: logged only

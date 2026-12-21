@@ -102,6 +102,7 @@ typedef struct { uint32_t id; float x, y; } dm_touch;
 void dm_touch_set(const dm_touch *t, int n);
 void dm_camera_touch_push(float dx, float dy);  // normalized Darksiders II camera-drag deltas
 void dm_camera_touch_clear(void);
+void dm_camera_touch_sensitivity_set(float multiplier);  // Darksiders II native camera drag, clamped to 0.5×..5.0×
 void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, DM_CTL; hle_hid.c): as dm_touch_set, but never recorded by DM_REC
 
 // Save not written (called by the host's hle_fs.c; the iOS front end provides a strong implementation of the same name that shows the native prompt "Not enough storage. Progress was not saved"; the default weak implementation only logs).

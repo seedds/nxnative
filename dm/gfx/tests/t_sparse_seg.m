@@ -957,6 +957,77 @@ int main(void) { @autoreleasepool {
         [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
         CHECK("direct instanced pv_mesh draw renders instance 1 under encode thread (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
 
+        // 5g. Truncated cross-segment explicit-size REACH_SPAN must NOT satisfy MTL_LEN_UNKNOWN for indirect index buffers:
+        //     3 contiguous 4 MiB segments (12 MiB total), explicit 6 MiB lookup builds a 6 MiB REACH_SPAN and caches it in t_pc,
+        //     then indirect pv_mesh_draw at seg0 with firstIndex in seg2 (+8 MiB + 0x1000) must widen to 12 MiB instead of reading OOB.
+        {
+            uint8_t *sm0 = pages(SEG), *sm1 = pages(SEG), *sm2 = pages(SEG);
+            pool_t sp0, sp1, sp2, svirt;
+            pool_init_sz(&sp0, sm0, SEG, PHYS);
+            pool_init_sz(&sp1, sm1, SEG, PHYS);
+            pool_init_sz(&sp2, sm2, SEG, PHYS);
+            pool_init_sz(&svirt, NULL, 3 * SEG, VIRT_GPU);
+            CHECK("map 12 MiB 3-segment sparse pool for 5g", map_req1(&svirt, &sp0, 0, 0, SEG) && map_req1(&svirt, &sp1, SEG, 0, SEG) && map_req1(&svirt, &sp2, 2 * SEG, 0, SEG));
+            uint64_t sva = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&svirt);
+            memcpy(sm0 + 0x1000, verts, sizeof(PvVert) * 3);
+            uint16_t *sidx = (uint16_t *)(sm2 + 0x1000);
+            sidx[0] = 0; sidx[1] = 1; sidx[2] = 2;
+            uint32_t *srec = (uint32_t *)(sm0 + 0x2000);
+            srec[0] = 3u; srec[1] = 1u; srec[2] = (uint32_t)((2 * SEG + 0x1000u) / 2u); srec[3] = 0u; srec[4] = 0u;
+            void *smb = NULL; uint64_t smo = 0, sgpu = 0;
+            CHECK("explicit 6 MiB cross-segment lookup succeeds and caches REACH_SPAN", mtl_gpu_addr(sva, 6 * MB, &smb, &smo, &sgpu) && smb);
+            uint64_t ib_g = 0, ib_rem = 0;
+            CHECK("MTL_LEN_UNKNOWN does not reuse truncated 6 MiB REACH_SPAN (widens to 12 MiB)", ib_gpu_addr_why(sva, MTL_LEN_UNKNOWN, &ib_g, &ib_rem, "test 5g") && ib_rem >= 3 * SEG);
+            S.vbuf[0] = (NVNbufferRange){.address = sva + 0x1000, .size = 96};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            p_draw_idx d5g = {.prim = 4, .itype = 1, .instances = 1, .ibuf = sva, .ind = sva + 0x2000};
+            CHECK("pv_mesh_draw handles indirect index buffer in seg2 after 6 MiB REACH_SPAN", pv_mesh_draw(npr, NULL, &d5g) == 1);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh_draw reads seg2 indices past prior 6 MiB REACH_SPAN (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&svirt);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp0);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp1);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp2);
+            mtl_drain(); munmap(sm0, SEG); munmap(sm1, SEG); munmap(sm2, SEG);
+        }
+
+        // 5h. Mid-pass mdx_run_core whose rp_end() bumps g_mdx_epoch (via rt_mirror_defer on a CPU-readable render target):
+        //     previously g_mdx_ep stayed at the pre-rp_end() epoch, so mdx_find_ex() immediately failed and logged
+        //     [RED] pre-Apple10 LDTRAM fallback unavailable: indirect draw arguments not in GPU memory.
+        {
+            uint8_t *rtm = pages(65536);
+            pool_t rtp; pool_init_sz(&rtp, rtm, 65536, PHYS);
+            tex_t rt_cpu = rt;
+            rt_cpu.serial = nvn_new_serial();
+            rt_cpu.mem = rtm; rt_cpu.L.size = 1024; rt_cpu.pool = &rtp;
+            serial_put(rt_cpu.serial, rtTex);
+            S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x1000, .size = 96};
+            R.rt.color[0] = &rt_cpu; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            void *enc5h = rp_begin_ex_ref(0);
+            CHECK("open render pass with CPU-readable RT for 5h", enc5h != NULL);
+            // Register rt_cpu in g_rtm so rp_end() triggers rt_mirror_defer() -> g_mdx_epoch++
+            g_rtm[g_nrtm++] = (typeof(g_rtm[0])){rt_cpu, (void *)CFBridgingRetain(rtTex), 0, 0, 1};
+            uint64_t ep_before = g_mdx_epoch;
+            p_draw_idx d5h = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2000};
+            CHECK("pv_mesh_draw succeeds when mid-pass rp_end() bumps g_mdx_epoch", pv_mesh_draw(npr, NULL, &d5h) == 1);
+            CHECK("rp_end() bumped g_mdx_epoch and mdx_live() stayed valid", g_mdx_epoch > ep_before && mdx_live());
+            // Also verify mtl_sub_coalesce_step() invalidates cached mdx entries and g_mdx_stop
+            g_mdx_stop = (const uint8_t *)0x1234;
+            mtl_sub_coalesce_step();
+            CHECK("mtl_sub_coalesce_step invalidates mdx_live and clears g_mdx_stop", !mdx_live() && g_mdx_stop == NULL);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("mid-pass rp_end() pv_mesh indirect draw renders cleanly (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            R.rt.color[0] = &rt;
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&rtp);
+            mtl_drain(); munmap(rtm, 65536);
+        }
+
         g_pv_hw = save_pv_hw;
         memset(&R, 0, sizeof R); state_reset();
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);

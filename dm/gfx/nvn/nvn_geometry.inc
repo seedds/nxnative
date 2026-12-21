@@ -946,8 +946,8 @@ static void mesh_tasks_draw(const p_draw *dw) {
         uint64_t site = is3d && g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0;
         uint32_t mwords = is3d ? 3u : 0u;
         if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
-            mdx_run(dw, NULL);
-            if (!mdx_find_ex(dw->ind, mkey, mwords, &ind)) ind = 0;
+            uint64_t r = mdx_run(dw, NULL);
+            if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) && r) ind = r;
             if (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu)) c0_cpu = NULL;
         }
         if (!ind || (!is3d && !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec))) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }

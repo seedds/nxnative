@@ -74,6 +74,8 @@ int hle_signal_bound_system_event(void *g) { g_signalled = g; g_signals++; retur
 void dm_gfx_texlist(int target) { (void)target; }
 // the guest address space (hle_svc.c): the unit test has none, so every stack is a host stack and the big-stack take-overs (the controller applet) run on it directly (hle_bigstack.c)
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
+// hle_hid.c registers a game-specific observation at load time; this isolated HID test has no gate runtime.
+void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) { (void)id; (void)fn; }
 void dm_gfx_restop(void) {}
 void dm_gfx_memtrim(void) {}
 void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }

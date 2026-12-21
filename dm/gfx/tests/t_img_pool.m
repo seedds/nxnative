@@ -722,10 +722,10 @@ int main(void) { @autoreleasepool {
             alias_key ak_hi = tex_alias_key(t_hi), ak_lo = tex_alias_key(t_lo);
             tex_put(t_hi->serial, mt_hi);
             tex_put(t_lo->serial, mt_lo);
-            pthread_mutex_lock(&g_smu);
+            os_unfair_lock_lock(&g_smu);
             own_alias_put_locked(&ak_hi, mt_hi, 0);
             own_alias_put_locked(&ak_lo, mt_lo, 0);
-            pthread_mutex_unlock(&g_smu);
+            os_unfair_lock_unlock(&g_smu);
             CHECK(!(mt_hi.usage & MTLTextureUsageShaderWrite) && !(mt_lo.usage & MTLTextureUsageShaderWrite), "unregistered compressed family starts without ShaderWrite");
         }
 
@@ -761,10 +761,10 @@ int main(void) { @autoreleasepool {
             alias_key ak_dhi = tex_alias_key(t_dhi), ak_dlo = tex_alias_key(t_dlo);
             tex_put(t_dhi->serial, mt_dhi);
             tex_put(t_dlo->serial, mt_dlo);
-            pthread_mutex_lock(&g_smu);
+            os_unfair_lock_lock(&g_smu);
             own_alias_put_locked(&ak_dhi, mt_dhi, 0);
             own_alias_put_locked(&ak_dlo, mt_dlo, 0);
-            pthread_mutex_unlock(&g_smu);
+            os_unfair_lock_unlock(&g_smu);
 
             NVNimageHandle ih_dir = P(nvnDeviceGetImageHandle)(&device, 351);
             P(nvnCommandBufferBeginRecording)(&command);

@@ -38,6 +38,7 @@
 // g_pkg_share, the image descriptions), and calls the _locked functions under it.
 #pragma once
 #import <Foundation/Foundation.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -59,7 +60,7 @@ static inline void hm_put_id(nvn_hmap *m, const void *k, id o) {   // the map ow
 }
 static inline void hm_del_id(nvn_hmap *m, const void *k) { void *old = nvn_hm_del(m, k); if (old) CFRelease(old); }
 
-extern pthread_mutex_t g_smu;
+extern os_unfair_lock g_smu;
 enum { NGHOST = 512,             // ghost entries kept once idle
        GHOST_IDLE = 16,          // frames without a use that make a ghost entry idle (frames: a game makes many submissions a frame, Ocarina of Time about 25)
        GHOST_IDLE_SUBS = 1024,   // or submissions without one, so a stretch with no present (the frame stands still) does not keep every entry

@@ -109,18 +109,18 @@ int main(void) { @autoreleasepool {
     CHECK(tex_mtl(&a) == old && tex_mtl(&b) == old && tex_mtl(&ghost) == old, "IMAGE usage does not split storage across existing descriptors");
     // Exercise replacement at the hash table's growth threshold: reinserting while iterating would resize and reshuffle it.
     uint64_t extra = 99400;
-    pthread_mutex_lock(&g_smu); own_stats st = own_stats_locked(); pthread_mutex_unlock(&g_smu);
-    while ((st.live + 1) * 4 <= st.live_cap * 3) { tex_put((1ull << 62) + extra, old); extra++; pthread_mutex_lock(&g_smu); st = own_stats_locked(); pthread_mutex_unlock(&g_smu); }   // live entries (external serials), counted as the owner counts them
+    os_unfair_lock_lock(&g_smu); own_stats st = own_stats_locked(); os_unfair_lock_unlock(&g_smu);
+    while ((st.live + 1) * 4 <= st.live_cap * 3) { tex_put((1ull << 62) + extra, old); extra++; os_unfair_lock_lock(&g_smu); st = own_stats_locked(); os_unfair_lock_unlock(&g_smu); }   // live entries (external serials), counted as the owner counts them
     uint32_t capacity = st.live_cap, count = st.live;
     id<MTLTexture> upgraded = tex_upgrade_pfv(&a, old, MTLPixelFormatR32Uint);
     CHECK(upgraded && upgraded != old, "usage upgrade creates a replacement");
-    pthread_mutex_lock(&g_smu); st = own_stats_locked(); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); st = own_stats_locked(); os_unfair_lock_unlock(&g_smu);
     CHECK(st.live_cap == capacity && st.live == count, "replacement does not grow or reshape the serial table");
     int all = 1; for (uint64_t serial = 99400; serial < extra; serial++) all &= tex_get((1ull << 62) + serial) == upgraded;
     CHECK(all, "every shared serial at the growth threshold sees the replacement");
     CHECK(tex_get(b.serial) == upgraded, "other live serial sees the replacement");
     CHECK(tex_get(ghost.serial) == upgraded, "finalized serial sees the replacement");
-    pthread_mutex_lock(&g_smu); int moved = !own_shared_locked(old) && own_shared_locked(upgraded); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); int moved = !own_shared_locked(old) && own_shared_locked(upgraded); os_unfair_lock_unlock(&g_smu);
     CHECK(moved, "sharing membership follows the replacement");
     uint32_t pixels[16]; for (int i = 0; i < 16; i++) pixels[i] = 0x44332211u;
     id<MTLBuffer> src = [g_dev newBufferWithBytes:pixels length:sizeof pixels options:MTLResourceStorageModeShared]; res_add(src);
@@ -243,7 +243,7 @@ int main(void) { @autoreleasepool {
         tex_t rep = r1; rep.serial = 99813; rep.d.width = 8; rep.d.height = 8; nvn_tex_layout(&rep.d, &rep.L);
         mtl_tex_init(&rep);
         id<MTLTexture> rep_tex = tex_mtl(&rep);
-        pthread_mutex_lock(&g_smu); int rep_ok = !own_shared_locked(r1_tex) && own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); int rep_ok = !own_shared_locked(r1_tex) && own_shared_locked(rep_tex); os_unfair_lock_unlock(&g_smu);
         CHECK(rep_tex != nil && rep_tex != r1_tex && rep_ok, "replacement texture takes over storage from the retired one");
         os_unfair_lock_lock(&g_rmu);
         uint64_t spent_before = g_walk_spent;
@@ -254,7 +254,7 @@ int main(void) { @autoreleasepool {
         CHECK(gpu != 0 && pe && pe[967] == dummy && g_walk_spent == spent_before, "pool_gpu leaves retired taken-over descriptor dummy without spending walk budget");
         CHECK(tex_by_id(967) == nil && !g_treg[967].view && !tex_get(r2.serial), "tex_by_id on retired taken-over descriptor returns nil without allocating or ghosting");
         os_unfair_lock_unlock(&g_rmu);
-        pthread_mutex_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); os_unfair_lock_unlock(&g_smu);
         CHECK(still_rep, "retired descriptor lookup does not evict the live replacement from g_alias");
 
         // If an exact-matching description later reclaims the storage in g_alias, the retired ID can resolve to it again (not permanently marked gone).

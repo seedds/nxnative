@@ -20,7 +20,7 @@ static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
 enum { LEN = 1 << 20, IDS = 10 };
-static uint64_t alias_taken(void) { pthread_mutex_lock(&g_smu); uint64_t n = own_alias_stats_locked().taken; pthread_mutex_unlock(&g_smu); return n; }   // shared textures a takeover evicted, in total
+static uint64_t alias_taken(void) { os_unfair_lock_lock(&g_smu); uint64_t n = own_alias_stats_locked().taken; os_unfair_lock_unlock(&g_smu); return n; }   // shared textures a takeover evicted, in total
 static uint8_t *pages(void) { uint8_t *m = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m == MAP_FAILED) abort(); return m; }
 // The 2D float texture table at base 0, as a draw that reads it would ask for it
 static id<MTLBuffer> table_current(void) {
@@ -121,9 +121,9 @@ int main(void) { @autoreleasepool {
     // Run a replay between removal from the live serial table and retirement of the descriptor.
     tex_t *ending = (tex_t *)&t3;
     const uint64_t serial = ending->serial;
-    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_smu);
     int was_live = own_tex_end_locked(ending);
-    pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_unlock(&g_smu);
     CHECK(was_live == 1, "the texture had a live owner before finalization");
     serial_del(serial);
     mtl_sub_begin();
@@ -234,7 +234,7 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(9, (const tex_t *)&t9, NULL);
     builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
     id<MTLBuffer> b16 = table();
-    pthread_mutex_lock(&g_smu); id<MTLTexture> now8 = (__bridge id)own_live_ref_locked(s8); int base_shared = own_shared_locked(base8), base_held = serial_table_holds((__bridge void *)base8); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); id<MTLTexture> now8 = (__bridge id)own_live_ref_locked(s8); int base_shared = own_shared_locked(base8), base_held = serial_table_holds((__bridge void *)base8); os_unfair_lock_unlock(&g_smu);
     CHECK(base_held && alias_taken() == taken && base_shared, "the twin's entry holds its view's parent, and texture 9 over the same storage leaves it shared");
     CHECK(now8 == v8 && g_treg_ep == ep, "ID 8's serial keeps its view, and no ID went down the slow path");
     CHECK(g_stat_pool_builds == builds && entry(b16, 8) == entry(b15, 8) && entry(b16, 9) != dummy_of(b16), "no table is built: the patch keeps ID 8's view and gives ID 9 its texture");
@@ -252,7 +252,7 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(7, (const tex_t *)&t10, NULL);
     builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
     id<MTLBuffer> b18 = table();
-    pthread_mutex_lock(&g_smu); base_shared = own_shared_locked(base8); base_held = serial_table_holds((__bridge void *)base8); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); base_shared = own_shared_locked(base8); base_held = serial_table_holds((__bridge void *)base8); os_unfair_lock_unlock(&g_smu);
     CHECK(!base_held && alias_taken() > taken && !base_shared, "with the twin finalized, texture 10 took the storage over and evicted the base");
     CHECK(g_stat_pool_builds == builds && g_treg_ep == ep && entry(b18, 8) == dummy_of(b18) && entry(b18, 7) != dummy_of(b18) && entry(b18, 9) != dummy_of(b18),
           "no table is built and no ID went down the slow path: the takeover's note names no ID");
@@ -324,7 +324,7 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&bt2);
         builds = g_stat_pool_builds; patched = g_stat_pool_patched; taken = alias_taken(); ep = g_treg_ep;
         id<MTLBuffer> tb2 = tbuf_table();
-        pthread_mutex_lock(&g_smu); int bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); int bm1_shared = own_shared_locked(bm1); os_unfair_lock_unlock(&g_smu);
         CHECK(bm1_shared && alias_taken() == taken && g_treg_ep == ep, "overlapping buffer texture spares still-registered retired buffer texture");
         CHECK(g_stat_pool_builds == builds && g_stat_pool_patched == patched + 1, "buffer pool table patches incrementally instead of rebuilding whole");
         CHECK(entry(tb2, 8) == entry(tb0, 8) && entry(tb2, 9) != dummy_of(tb2) && tbuf_lead_of(tb2, 8) == 0 && tbuf_lead_of(tb2, 9) == 1,
@@ -345,7 +345,7 @@ int main(void) { @autoreleasepool {
         h_nvnTextureFinalize(&bt3);
         builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
         id<MTLBuffer> tb3 = tbuf_table();
-        pthread_mutex_lock(&g_smu); bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); bm1_shared = own_shared_locked(bm1); os_unfair_lock_unlock(&g_smu);
         CHECK(!bm1_shared && alias_taken() > taken && g_treg_ep == ep && g_stat_pool_builds == builds,
               "unregistered dead buffer texture is reclaimed by buffer takeover without an epoch reset or full rebuild");
         CHECK(entry(tb3, 8) != dummy_of(tb3) && tbuf_lead_of(tb3, 8) == 2 && entry(tb3, 9) == entry(tb2, 9),
@@ -360,7 +360,7 @@ int main(void) { @autoreleasepool {
         mtl_reg_tex(7, (const tex_t *)&bt4, NULL);
         ep = g_treg_ep;
         table();   // materializes bt4 -> alias_take_over evicts bm2 and emits own_epoch()
-        pthread_mutex_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); os_unfair_lock_unlock(&g_smu);
         CHECK(!bm2_shared && g_treg_ep > ep, "non-buffer texture overlapping a registered retired buffer texture evicts it with own_epoch()");
 
         // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost

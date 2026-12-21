@@ -62,7 +62,7 @@ int main(void) { @autoreleasepool {
     // and a texture over that storage then gets a texture and views of its own
     uint64_t ba = vc_addr(base);
     alias_key ak = tex_alias_key(&c);
-    pthread_mutex_lock(&g_smu); int gone = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); int gone = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);
     CHECK(gone, "the shared texture leaves the sharing table");
     vc_commit();
     os_unfair_lock_lock(&g_rmu); int kept = nvn_hm_get(&g_vc, &ba) != NULL; os_unfair_lock_unlock(&g_rmu);

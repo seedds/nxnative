@@ -453,7 +453,7 @@ int main(void) { @autoreleasepool {
         CHECK("newly resident REACH_SPAN reclaims covered gmem_map-only seg1", i1_post >= 0 && !g_pools[i1_post].buf && !g_pools[i1_post].res);
         pthread_mutex_unlock(&g_mu);
         CHECK("gmem_map still covers seg1 through REACH_SPAN", in_table(va + SEG + 4096));
-        pthread_mutex_lock(&g_smu); char why[256] = ""; int inv_ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+        os_unfair_lock_lock(&g_smu); char why[256] = ""; int inv_ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
         CHECK("resource owner invariants hold after sparse eviction and virtual unmaps", inv_ok);
         if (!inv_ok) fprintf(stderr, "own_check_locked: %s\n", why);
         h_nvnBufferFinalize(&span_buf);

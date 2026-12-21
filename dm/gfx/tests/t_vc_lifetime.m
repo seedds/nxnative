@@ -24,7 +24,7 @@ static id<MTLTexture> read_id(int tid) {   // one submission that reads the ID; 
     return v;
 }
 static int cached(id<MTLTexture> t) { uint64_t a = vc_addr(t); os_unfair_lock_lock(&g_rmu); int r = nvn_hm_get(&g_vc, &a) != NULL; os_unfair_lock_unlock(&g_rmu); return r; }
-static int holds(id<MTLTexture> t) { pthread_mutex_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); pthread_mutex_unlock(&g_smu); return r; }
+static int holds(id<MTLTexture> t) { os_unfair_lock_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); os_unfair_lock_unlock(&g_smu); return r; }
 
 int main(void) { @autoreleasepool {
     mtl_init();
@@ -59,7 +59,7 @@ int main(void) { @autoreleasepool {
     CHECK(again == live && g_vc_new == made, "and the next submission reuses the cached view without making a new one");
 
     // The sharing table lets the texture go (a takeover of its storage): the ghost table still holds it, so its views stay
-    pthread_mutex_lock(&g_smu); int left = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); int left = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);
     CHECK(left, "the texture leaves the sharing table");
     id<MTLTexture> ghosted = read_id(1);
     CHECK(holds(base) && cached(base) && ghosted == live && g_vc_new == made, "the ghost table alone holds it, and its view is still read");

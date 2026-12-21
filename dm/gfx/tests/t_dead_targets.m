@@ -16,7 +16,7 @@ static tex_t target(pool_t *pool, uint64_t serial, int64_t off, NVNformat format
     t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = w, .height = w, .depth = 1, .levels = 1, .samples = 1};
     nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t); return t;
 }
-static int shared(id o) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(o); pthread_mutex_unlock(&g_smu); return r; }
+static int shared(id o) { os_unfair_lock_lock(&g_smu); int r = own_shared_locked(o); os_unfair_lock_unlock(&g_smu); return r; }
 static int covered(id o) { own_use u; return tu_use_of(o, &u); }
 static void at(uint32_t now) { g_tu_now = now; }
 static void submissions(void) { atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); }   // past ALIAS_IDLE frames: no lookup found them lately
@@ -66,7 +66,7 @@ int main(void) { @autoreleasepool {
     pass(175);
     CHECK(!shared(tb) && shared(ta2), "b goes in turn: a2 drew over its bytes after its last use");
     CHECK(!shared(tf) && shared(tg), "unpinned, the target drawn over goes");
-    pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+    os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
     CHECK(ok, why);
     {   // An overwrite within a resolution family reuses the same heap. An independent writer can still replace its backing.
         const int64_t off = 5 << 20;

@@ -251,7 +251,7 @@ class Regress(unittest.TestCase):
             self.assertIsNone(r['hang_at_s'])
             self.assertGreaterEqual(r['max_frame'], 1200)
 
-    def _run_synthetic_watched(self, first_at, limit, start_limit=None, shots=(1,), kind='nvn', hang=30):
+    def _run_synthetic_watched(self, first_at, limit, start_limit=None, shots=(1,), kind='nvn', hang=30, say=None):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             now = [0.0]; log = Path(td) / 'log.txt'; ctl = Path(td) / 'ctl'; frames = Path(td) / 'frames.tsv'
             stopped = [False]
@@ -274,6 +274,7 @@ class Regress(unittest.TestCase):
                 if not first_shot and ctl.exists() and 'shot ' in ctl.read_text(): first_shot.append(now[0])
             for name, value in (('check_disk', None), ('wait_idle', True), ('take_lock', None), ('footprint', None), ('hang_evidence', None)):
                 stack.enter_context(patch.object(regress, name, return_value=value))
+            stack.enter_context(patch.object(regress, 'say', say if say is not None else (lambda *_: None)))
             stack.enter_context(patch.object(regress.subprocess, 'Popen', side_effect=popen))
             stack.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: now[0]))
             stack.enter_context(patch.object(regress.time, 'sleep', side_effect=sleep))
@@ -865,6 +866,164 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 '407 /opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python /local/own_compilers.py /pkg /out',
                 '408 /opt/homebrew/bin/python3.15 -c sys.argv=["/trees/dm/gfx/tools/vk_shaders.py"]',
             ])
+
+    def test_format_dmsh_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'progress.json'
+            self.assertIsNone(regress.format_dmsh_progress(p, '0100 shader build', 40))
+            p.write_text('null')
+            self.assertIsNone(regress.format_dmsh_progress(p, '0100 shader build', 40))
+            p.write_text(json.dumps({'step': 'compiling', 'done': 12400, 'total': 19592, 'misses': 3200}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 130),
+                '    0100 shader build · compiling: 63%, 12,400/19,592 shaders, 3,200 not cached, 2m 10s',
+            )
+            p.write_text(json.dumps({'step': 'cache check', 'done': 500, 'total': 1000, 'cached': 480}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 30),
+                '    0100 shader build · cache check: 50%, 500/1,000 shaders, 480 cached, 30s',
+            )
+            p.write_text(json.dumps({'step': 'cache check', 'done': 100, 'total': 1000, 'cached': 0}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 30),
+                '    0100 shader build · cache check: 10%, 100/1,000 shaders, 0 cached, 30s',
+            )
+            p.write_text(json.dumps({'step': 'writing the library image', 'done': 50, 'total': 100, 'unit': 'files', 'bytes': 2097152}))
+            self.assertEqual(
+                regress.format_dmsh_progress(p, '0100 shader build', 30),
+                '    0100 shader build · writing the library image: 50%, 50/100 files, 2.0 MB, 30s',
+            )
+
+    def test_run_heavy_reports_dmsh_progress_excluding_paused_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); log = td / 'build.log'; prog = td / 'progress.json'
+            prog.write_text(json.dumps({'step': 'compiling', 'done': 50, 'total': 100, 'misses': 10}))
+            mono = [0.0]; wall = [100.0]; spoken = []
+            # Steps: (1) t=0 unpaused, (2) t=10 paused, (3) t=50 resumed (40s paused, active=10s),
+            # (4) t=75 active=35s -> emits progress with elapsed=35s, (5) exits.
+            holders = iter([None, 4242, None, None])
+            steps = iter([10.0, 40.0, 25.0, 5.0])
+            class FakeGroup:
+                def __init__(self, *a, **k):
+                    self.stragglers = []; self.drain = 1.0
+                    self.p = NS(poll=self._poll, wait=self._wait)
+                    self.done = False
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def _poll(self): return 0 if self.done else None
+                def _wait(self, _):
+                    dt = next(steps, None)
+                    if dt is None: self.done = True; return 0
+                    mono[0] += dt; wall[0] += dt
+                    raise subprocess.TimeoutExpired('cmd', _)
+                def pause(self): pass
+                def resume(self): pass
+                def finish(self): return 0
+            a = NS(pause_lock=td / 'lock')
+            with ExitStack() as es:
+                es.enter_context(patch.object(regress.proc_group, 'Group', FakeGroup))
+                es.enter_context(patch.object(regress.bench, 'lock_holder', side_effect=lambda _: next(holders, None)))
+                es.enter_context(patch.object(regress, 'say', spoken.append))
+                es.enter_context(patch.object(regress, 'PROGRESS_BEAT', 30))
+                es.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: mono[0]))
+                es.enter_context(patch.object(regress.time, 'time', side_effect=lambda: wall[0]))
+                rc, paused = regress.run_heavy(['dmsh'], log, td, {'DMSH_PROGRESS': str(prog)}, a, '0100 shader build')
+            self.assertEqual((rc, paused), (0, 40))
+            self.assertTrue(any('0100 shader build · compiling: 50%, 50/100 shaders, 10 not cached, 35s' in s for s in spoken), spoken)
+
+    def test_chain_build_scopes_dmsh_progress_and_does_not_leak_to_gl(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); tree = root / 'tree'; build = root / 'build'
+            (tree / 'dm/gfx/tools').mkdir(parents=True)
+            (tree / 'dm/gfx/tools/dmsh_build.py').write_text('')
+            (build / 'shader/pkg').mkdir(parents=True)
+            (build / 'shader/cache').mkdir(parents=True)
+            prof = root / 'profile'; prof.mkdir()
+            gl_cap = root / 'gl_cap'; gl_cap.mkdir()
+            g = NS(id='0100', kind='nvn', folder=root, build=build,
+                   env=lambda t: dict(os.environ, DMSH_PROGRESS='/stale/from/outer.json'),
+                   profile_dir=lambda t: prof)
+            a = NS(jobs=1, tools_fp='', shader_cache_gb=None)
+            seen_envs = []
+            def fake_heavy(cmd, log, cwd, env, args, what):
+                seen_envs.append(env.get('DMSH_PROGRESS'))
+                if env.get('DMSH_PROGRESS'):
+                    Path(env['DMSH_PROGRESS']).write_text(json.dumps({'step': 'compiling', 'done': 1, 'total': 1}))
+                lib = Path(cmd[-1]) / 'b-v'; lib.mkdir(parents=True, exist_ok=True)
+                (lib / '_b_build.json').write_text('[]')
+                return 0, 0
+            def fake_gl(t, game, args, roots, out, env, log, **kw):
+                seen_envs.append(env.get('DMSH_PROGRESS'))
+                return {}, True, 0
+            with ExitStack() as es:
+                es.enter_context(patch.object(regress, 'chain_key', return_value=('v', 'i', 'key1')))
+                es.enter_context(patch.object(regress, 'supplemental_gl_root', return_value=gl_cap))
+                es.enter_context(patch.object(regress, 'interface_check', return_value={'bad': []}))
+                es.enter_context(patch.object(regress, 'run_heavy', side_effect=fake_heavy))
+                es.enter_context(patch.object(regress, 'build_gl_chain', side_effect=fake_gl))
+                es.enter_context(patch.object(regress, 'say'))
+                regress.chain_build(NS(path=tree, id='rev'), g, a)
+            self.assertEqual(len(seen_envs), 2)
+            self.assertIsNotNone(seen_envs[0])
+            self.assertIn('progress-key1-', seen_envs[0])
+            self.assertFalse(Path(seen_envs[0]).exists())
+            self.assertIsNone(seen_envs[1])
+
+    def test_wait_idle_emits_heartbeat(self):
+        clock = [0.0]; spoken = []
+        def tick(dt): clock[0] += dt
+        with ExitStack() as es:
+            es.enter_context(patch.object(regress, 'heavy_jobs', side_effect=lambda: ['123 metal build.metal'] if clock[0] < 70 else []))
+            es.enter_context(patch.object(regress, 'say', spoken.append))
+            es.enter_context(patch.object(regress, 'PROGRESS_BEAT', 30))
+            es.enter_context(patch.object(regress.time, 'time', side_effect=lambda: clock[0]))
+            es.enter_context(patch.object(regress.time, 'sleep', side_effect=tick))
+            self.assertTrue(regress.wait_idle(120))
+        self.assertTrue(any('waiting for other jobs to end (' in s for s in spoken), spoken)
+        self.assertTrue(any('waiting for other jobs to end: 1m 00s/2m 00s' in s for s in spoken), spoken)
+
+    def test_run_watched_reports_prebuild_and_route_progress(self):
+        spoken = []
+        with patch.object(regress, 'PROGRESS_BEAT', 30):
+            self._run_synthetic_watched(first_at=2.0, limit=35, start_limit=40, shots=(), kind='nvn', say=spoken.append)
+        self.assertTrue(any('synthetic: ' in s and '/35s' in s and 'frame ' in s for s in spoken), spoken)
+
+        def run_prebuild(line):
+            spoken.clear()
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td); log = out / 'prebuild.log'; clock = [0.0]
+                class FakeProc:
+                    pid = 999
+                    returncode = 0
+                    def poll(self): return None if clock[0] < 35.0 else 0
+                    def send_signal(self, sig): pass
+                    def wait(self, timeout=None): return 0
+                def tick(dt):
+                    clock[0] += dt
+                    if clock[0] >= 10.0 and not log.read_text():
+                        log.write_text(line)
+                a = NS(min_free_gb=0, wait_idle=0, lock=None)
+                with ExitStack() as es:
+                    es.enter_context(patch.object(regress, 'check_disk'))
+                    es.enter_context(patch.object(regress, 'wait_idle', return_value=True))
+                    es.enter_context(patch.object(regress, 'take_lock'))
+                    es.enter_context(patch.object(regress, 'footprint', return_value=None))
+                    es.enter_context(patch.object(regress, 'say', spoken.append))
+                    es.enter_context(patch.object(regress, 'PROGRESS_BEAT', 30))
+                    es.enter_context(patch.object(regress.subprocess, 'Popen', return_value=FakeProc()))
+                    es.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: clock[0]))
+                    es.enter_context(patch.object(regress.time, 'sleep', side_effect=tick))
+                    regress.run_watched(['host'], {}, out, log, a, limit=60, hang=120, kind='prebuild', what='0100 prebuild')
+            return list(spoken)
+
+        for line, expected in (
+            ('[dm] [nvn-mtl] pipeline prebuild: 2000 of 4000 prewarm lines, 1800 bases compiled, 0 already archived, 0 failed, 10 s\n',
+             '0100 prebuild: 50%, 2,000/4,000 pipelines, 1,800 compiled, 30s'),
+            ('[dm] [nvn-mtl] pipeline prebuild: 100 of 400 pairs, 80 built, 15 already archived, 5 left to the draws, 2 failed, 10 s\n',
+             '0100 prebuild: 25%, 100/400 pipelines, 80 compiled, 2 failed, 30s'),
+        ):
+            lines = run_prebuild(line)
+            self.assertTrue(any(expected in s for s in lines), lines)
 
     def test_build_profile_runs_only_when_derived_or_unported(self):
         # A provisional profile the NSP script left from before the game's profile was added must not shadow dm/games' (it lacked OCTOPATH TRAVELER 0's tex_dyn_slots and fps_target)

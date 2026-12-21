@@ -689,7 +689,7 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
         if g.kind == 'nvn': m['interface'] = interface_check(tree, g, out); pack_chain(tree, out / f'b-{v}')
         return m, out
     out.mkdir(parents=True, exist_ok=True); tmp = game_root(g) / 'tmp'; tmp.mkdir(exist_ok=True)
-    env = dotnet_env(g.env(tree)); env.update(WORK=str(tmp), TMPDIR=str(tmp) + '/', J=str(jobs))
+    env = dotnet_env(g.env(tree)); env.pop('DMSH_PROGRESS', None); env.update(WORK=str(tmp), TMPDIR=str(tmp) + '/', J=str(jobs))
     t0 = time.time(); log = out / 'build.log'
     done = (out / 'built.ok').is_file()   # a build whose outputs are complete (a run stopped while hashing, or a build made by hand); its manifest is made again
     gl_ok = None
@@ -702,14 +702,19 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
         lib = out / f'b-{v}'
         if not done:
             pkg = g.pkg_dir(tree) if hasattr(g, 'pkg_dir') else g.build / 'shader/pkg'
+            prog = tmp / f'progress-{key}-{os.getpid()}.json'; prog.unlink(missing_ok=True)
+            build_env = dict(env, DMSH_PROGRESS=str(prog))
             say(f'  {g.id}: chain {v} (inputs {inp}) of {tree.id}: translating the shaders ({jobs} workers) → {out}')
             command = [sys.executable, entry, pkg, out]
-            if cas.suffix == '.db':
-                command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, pkg, out]
-                rc, paused = run_heavy(command, log, tree.path, env, a, f'{g.id} shader build')
-            else:
-                tree_tar.unpack(cas, say)
-                rc, paused = run_heavy(command, log, tree.path, env, a, f'{g.id} shader build')
+            try:
+                if cas.suffix == '.db':
+                    command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, pkg, out]
+                    rc, paused = run_heavy(command, log, tree.path, build_env, a, f'{g.id} shader build')
+                else:
+                    tree_tar.unpack(cas, say)
+                    rc, paused = run_heavy(command, log, tree.path, build_env, a, f'{g.id} shader build')
+            finally:
+                prog.unlink(missing_ok=True)
             t0 += paused
             if rc or not (shader_lib.view(lib) / '_b_build.json').is_file():   # a folder (an older revision's dmsh_build.py) or the image a newer one writes
                 raise HarnessError(f'{g.id}: dmsh_build.py of {tree.id} failed (exit {rc}); last lines of {log}:\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=8)))
@@ -1114,12 +1119,57 @@ def heavy_jobs():   # other builds now running: not this process's, not stopped,
     return out
 
 
+PROGRESS_BEAT = 30   # seconds between progress lines (matches build_ipa_from_nsp.py's lines mode)
+
+
+def fmt_hms(s):
+    s = max(0, int(s))
+    if s < 60: return f'{s}s'
+    m, sec = divmod(s, 60)
+    if m < 60: return f'{m}m {sec:02d}s'
+    h, m = divmod(m, 60)
+    return f'{h}h {m:02d}m'
+
+
+def _fmt_bytes(n):
+    for u, d in (('GB', 2**30), ('MB', 2**20)):
+        if n >= d: return f'{n / d:.1f} {u}'
+    return f'{n / 2**10:.1f} KB'
+
+
+def format_dmsh_progress(path, what, elapsed):   # reads dmsh_build.py's DMSH_PROGRESS JSON (same fields as build_ipa_from_nsp.py ShaderWatch)
+    try: p = json.loads(Path(path).read_text())
+    except (OSError, ValueError): return None
+    if not isinstance(p, dict): return None
+    step = p.get('step') or 'compiling'
+    done, total = p.get('done'), p.get('total')
+    unit = 'shaders' if step in ('cache check', 'compiling') else (p.get('unit') or '')
+    pct = f'{min(done / total, 0.99) * 100:.0f}%' if total and done is not None else ''
+    count = (f'{done:,}/{total:,}' if total else f'{done:,}') + (f' {unit}' if unit else '') if done is not None else ''
+    if step == 'cache check':
+        note = f'{p["cached"]:,} cached' if p.get('cached') is not None else ''
+    elif step == 'compiling':
+        note = f'{p["misses"]:,} not cached' if p.get('misses') else ''
+    elif p.get('bytes'):
+        note = _fmt_bytes(p['bytes'])
+    else:
+        note = p.get('note') or ''
+    parts = [x for x in (pct, count, note, fmt_hms(elapsed)) if x]
+    return f'    {what} · {step}: ' + ', '.join(parts)
+
+
 def wait_idle(limit):   # the shared rule: measure only while no build or other heavy job runs
-    t0, said = time.time(), False
-    while time.time() - t0 < limit:
+    t0, said, last_beat = time.time(), False, 0.0
+    while True:
+        el = time.time() - t0
+        if el >= limit: break
         jobs = heavy_jobs()
         if not jobs: return True
-        if not said: say(f'    waiting for other jobs to end ({len(jobs)}: {", ".join(j.split(None, 1)[1][:40] for j in jobs[:3])})'); said = True
+        summary = ', '.join(j.split(None, 1)[1][:40] for j in jobs[:3])
+        if not said:
+            say(f'    waiting for other jobs to end ({len(jobs)}: {summary})'); said = True; last_beat = el
+        elif el - last_beat >= PROGRESS_BEAT * 2:
+            say(f'    waiting for other jobs to end: {fmt_hms(el)}/{fmt_hms(limit)} ({len(jobs)}: {summary})'); last_beat = el
         time.sleep(5)
     say('    other jobs still run: measuring anyway (marked busy)'); return False
 
@@ -1139,13 +1189,22 @@ def run_heavy(cmd, log, cwd, env, a, what):
     it, resumed first; a process of the group still running proc_group.DRAIN s after the job's own exit is stopped and fails the job (exit status 1 when the job's own was 0;
     its line ends the log: what it writes may be incomplete). → (exit status, seconds paused)"""
     paused, t_pause = 0.0, None
+    progress = env.get('DMSH_PROGRESS') if env else None
+    t0, mpaused, mt_pause, last_prog = (time.monotonic(), 0.0, None, 0.0) if progress is not None else (0.0, 0.0, None, 0.0)
     with open(log, 'w') as f, proc_group.Group(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT) as g:
         while g.p.poll() is None:
             held = bench.lock_holder(a.pause_lock) if a.pause_lock else None
             if held is not None and t_pause is None:
                 g.pause(); t_pause = time.time(); say(f'    {what}: paused while process {held} holds the measuring lock')
+                if progress is not None: mt_pause = time.monotonic()
             elif held is None and t_pause is not None:
                 g.resume(); paused += time.time() - t_pause; t_pause = None; say(f'    {what}: resumed')
+                if mt_pause is not None: mpaused += time.monotonic() - mt_pause; mt_pause = None
+            if progress is not None and t_pause is None:
+                el = time.monotonic() - t0 - mpaused
+                if el - last_prog >= PROGRESS_BEAT:
+                    line = format_dmsh_progress(progress, what, el)
+                    if line: say(line); last_prog = el
             try: g.p.wait(HEAVY_POLL)
             except subprocess.TimeoutExpired: pass
         if t_pause is not None: paused += time.time() - t_pause   # it ended while stopped (killed from outside)
@@ -1387,18 +1446,22 @@ def hang_evidence(p, cwd):
     return out.name if r.returncode == 0 and out.is_file() else None
 
 
+PREBUILD_PROG_RE = re.compile(
+    r'pipeline prebuild: (\d+) of (\d+) (?:prewarm lines|pairs), (\d+) (?:bases compiled|built), \d+ already archived(?:, \d+ left to the draws)?, (\d+) failed')
+
+
 def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None, start_limit=None):
     """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops after limit seconds (play seconds from the first frame for games, with startup bounded by start_limit, default limit), or once its log has a line matching until"""
     check_disk(a.min_free_gb)
     busy = not wait_idle(a.wait_idle)
     take_lock(a.lock, what)
     p = caf = None; t0w = time.time(); t0 = time.monotonic()
-    st = {'max_frame': -1, 'first': None, 'last_new': None, 'hang': None, 'peak': 0, 'presents': [], 'pos': 0, 'logpos': 0, 'frame_t': [], 'upos': 0, 'until': None, 'sample': None}
+    st = {'max_frame': -1, 'first': None, 'last_new': None, 'hang': None, 'peak': 0, 'presents': [], 'pos': 0, 'logpos': 0, 'frame_t': [], 'upos': 0, 'until': None, 'sample': None, 'pb': None, 'pb_sz': 0}
     try:
         (cwd / 'ctl').write_text('')
         with open(log, 'w') as lf: p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         caf = subprocess.Popen(['caffeinate', '-d', '-i', '-w', str(p.pid)])
-        todo = list(shots); last_fp = 0
+        todo = list(shots); last_fp = 0; last_prog = 0.0
         start_cap = limit if start_limit is None else start_limit
         while p.poll() is None:
             el = time.monotonic() - t0
@@ -1432,10 +1495,33 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
                     if n > st['max_frame']: st['max_frame'] = n; new = True; st['presents'].append((el, n))
             elif kind == 'prebuild':
                 sz = log.stat().st_size if log.is_file() else 0
-                if sz != st['logpos']: st['logpos'] = sz; new = True
+                if sz != st['pb_sz']:
+                    st['pb_sz'] = sz; new = True
+                    with open(log, errors='replace') as fh:
+                        fh.seek(st['logpos']); chunk = fh.read(); cut = chunk.rfind('\n') + 1; st['logpos'] += len(chunk[:cut].encode())
+                    for m in PREBUILD_PROG_RE.finditer(chunk[:cut]):
+                        st['pb'] = tuple(int(x) for x in m.groups())
             if new:
                 st['last_new'] = el; st['frame_t'].append((el, st['max_frame']))
                 if st['first'] is None and kind != 'prebuild': st['first'] = el
+            if el - last_prog >= PROGRESS_BEAT:
+                last_prog = el
+                if kind == 'prebuild':
+                    if st['pb']:
+                        done, total, built, failed = st['pb']
+                        pct = f'{min(done / total, 0.99) * 100:.0f}%' if total else ''
+                        parts = [x for x in (pct, f'{done:,}/{total:,} pipelines', f'{built:,} compiled', f'{failed:,} failed' if failed else '', fmt_hms(el)) if x]
+                        say(f'    {what}: ' + ', '.join(parts))
+                    else:
+                        say(f'    {what}: {fmt_hms(el)}')
+                elif st['first'] is None:
+                    say(f'    {what}: starting, {fmt_hms(el)}/{fmt_hms(start_cap)}')
+                else:
+                    play = el - st['first']
+                    pct = f'{min(play / limit, 0.99) * 100:.0f}%' if limit else ''
+                    fr = f'frame {st["max_frame"]:,}' if st['max_frame'] >= 0 else ''
+                    parts = [x for x in (pct, f'{fmt_hms(play)}/{fmt_hms(limit)}', fr) if x]
+                    say(f'    {what}: ' + ', '.join(parts))
             # A shot's seconds count from the frame the game presents first, not from the process: a cold start
             # that prepares pipelines for minutes before frame 1 would otherwise land every shot on a different
             # point of a moving title screen, and check would report a regression that is not one (#3513).
@@ -1729,7 +1815,7 @@ def replayer_for(tree, g, a):
     dst = game_root(g) / 'replayer' / tree.id / 'nvn_replay'
     if dst.is_file(): return dst
     say(f'  {g.id}: building the replayer of {tree.id}')
-    logs = game_root(g) / 'tmp'; logs.mkdir(parents=True, exist_ok=True); env = g.env(tree)
+    logs = game_root(g) / 'tmp'; logs.mkdir(parents=True, exist_ok=True); env = g.env(tree); env.pop('DMSH_PROGRESS', None)
     (tree.path / 'dm/gfx/tests/nvn_replay').unlink(missing_ok=True)   # one binary per tree but one header per game: make would keep another game's binary, newer than this game's header
     for d, target in (('dm/host', 'game_profile'), ('dm/gfx/tests', 'nvn_replay')):   # the profile header first: the tests' rule keeps a stale one
         log = logs / f'replayer-{tree.id}-{g.id}-{target}.log'

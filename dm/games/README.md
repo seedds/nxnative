@@ -519,6 +519,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Return of the Obra Dinn](010032E00E6E2000/README.md) | `010032E00E6E2000` | 1.0.1 | 8.2.0 | Unity 2017.4.28f1 IL2CPP | NVN | — |
 | [Return to Monkey Island](010021101831E000/README.md) | `010021101831E000` | 1.1.1a (Mac opening verified) | 14.3.0 | Terrible Toybox's engine (Zipline), FMOD | Vulkan | — |
 | [Rhythm Heaven Groove](0100D9F01D474000/README.md) | `0100D9F01D474000` | 1.0.0 (base) | 21.4.0 | Nintendo's own 2D engine | NVN | — |
+| [RichMan 10](0100C1E01666E000/README.md) | `0100C1E01666E000` | 1.0.0 (base, Mac opening verified) | 10.4.1 | Unity 2019.4.3f1 IL2CPP, FMOD | NVN | — |
 | [Richman 4 Fun](010068B0185E8000/README.md) | `010068B0185E8000` | 1.8 (Mac opening verified) | 14.3.0 | Unity 2021.3.11f1 IL2CPP, FMOD | NVN | — |
 | [Ring Fit Adventure](01002FF008C24000/README.md) | `01002FF008C24000` | 1.2.0 (Mac boot only) | 9.3.0 | Nintendo's sead / agl / gsys | NVN | — |
 | [Risk of Rain](0100AAA00ACBE000/README.md) | `0100AAA00ACBE000` | 1.0.3 | 4.5.0 | — | NVN | — |

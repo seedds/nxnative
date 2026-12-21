@@ -42,9 +42,26 @@ def _bundle_header(d):
     if fmt >= 7: p = (p + 15) & ~15
     return fmt, size, csz, usz, flags, p
 
+def _xor4(d, key):
+    buf = bytearray(d)
+    for off, kb in enumerate(key):
+        if kb:
+            buf[off::4] = buf[off::4].translate(bytes(i ^ kb for i in range(256)))
+    return bytes(buf)
+
 def bundle_payload(d):
-    """Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes."""
+    """Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes or a 4-byte repeating XOR mask."""
     if d[:8] == UNITYFS: return d
+    # RichMan 10 XORs every fourth byte of its StreamingAssets UnityFS bundles with 0x01 ('TnitxFS\0').
+    # A repeating 4-byte XOR mask (which also covers 1- and 2-byte keys) maps d[:8] to UNITYFS and validates the bundle header and exact length.
+    if len(d) >= 48:
+        key = bytes(a ^ b for a, b in zip(d[:4], UNITYFS[:4]))
+        if any(key) and bytes(a ^ b for a, b in zip(d[4:8], key)) == UNITYFS[4:8]:
+            try: fmt, size, csz, usz, flags, p = _bundle_header(_xor4(d[:128], key))
+            except (ValueError, struct.error): pass
+            else:
+                if 6 <= fmt <= 8 and size == len(d) and 0 < csz <= size - p and usz >= 24 and (flags & 0x3f) <= 3:
+                    return _xor4(d, key)
     # PARANORMASIGHT: The Mermaid's Curse ships whole UnityFS bundles with 64–190 prefix bytes.
     # Bound the search and require the declared bundle to account for the file through its padding.
     start = d.find(UNITYFS, 1, 256)

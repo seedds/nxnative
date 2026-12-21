@@ -332,13 +332,13 @@ static NSString *program_env(void) {
         NSString *externalMSL = [doc stringByAppendingPathComponent:@"msl"];
         NSString *externalLibrary = [externalMSL stringByAppendingPathComponent:library];
         NSString *externalImage = [externalLibrary stringByAppendingString:@".img"];
-        BOOL bundledHasChain = [fm fileExistsAtPath:externalMSL] &&
+        BOOL bundledHasChain = [fm fileExistsAtPath:msl] &&
             ([fm fileExistsAtPath:[msl stringByAppendingPathComponent:library]] ||
              [fm fileExistsAtPath:bundledImage]);
         if (!bundledHasChain &&
             ([fm fileExistsAtPath:externalLibrary] || [fm fileExistsAtPath:externalImage])) {
             msl = externalMSL;
-            fprintf(stderr, "boot: using Documents/msl/%s (the bundled chain is absent)\\n", library.UTF8String);
+            fprintf(stderr, "boot: using Documents/msl/%s (the bundled chain is absent)\n", library.UTF8String);
         }
     }
     setenv("DM_MSL_DIR", msl.fileSystemRepresentation, 0);

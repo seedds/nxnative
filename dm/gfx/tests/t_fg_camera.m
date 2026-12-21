@@ -1,7 +1,7 @@
 // The frame-generation camera must match the queued GPU-visible uniform bytes.
 // Like t_ubp_running, this uses the actual uniform/shadow machinery. It creates
 // a Metal device and records work but never submits a frame or launches a game.
-// Build with t_ubp_running's MTL_T_SRC/frameworks, substituting this source.
+// Build and run via check_t_fg_camera.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -33,8 +33,8 @@ static void begin_case(long frame,uint64_t offset) {
     FG.cam_frame=-1;
 }
 static uint64_t capture(void) {
-    nvn_rbind b={.kind=NVN_RB_CBUF,.reg=0,.fixw=96}; id<MTLBuffer> use=nil;
-    return cbuf_slot(shader,0,&b,&use);
+    nvn_rbind b={.kind=NVN_RB_CBUF,.reg=0,.fixw=96}; __unsafe_unretained id<MTLBuffer> use=nil;
+    return cbuf_slot_u(shader,0,&b,pool_gen_cur(),&use);
 }
 static void inline_float(unsigned index,float value) {
     mtl_sub_update(&value,S.ubo[0][0].addr+index*sizeof(float),sizeof value);
@@ -52,8 +52,15 @@ int main(void) { @autoreleasepool {
     running=g_done+1000; g_fence=running; // synthetic uncompleted submissions, never sent to GPU
     shader=[NvShader new]; shader->cb_ext[0]=CAMERA_BYTES;
     strlcpy(shader->key,"framegen-camera-fixture",sizeof shader->key);
-    atomic_store(&g_fg_mode,1); // test the contract independently of hardware/build capability gates
 
+    atomic_store(&g_asc_fg_mode,0);
+    atomic_store(&g_asc_temporal,1);
+    begin_case(99,0);
+    CHECK(capture()!=0 && FG.cam_frame==99,"temporal AA sees the live camera on a clean binding");
+    atomic_store(&g_cur_frame,100);
+    CHECK(capture()!=0 && FG.cam_frame==100,"camera binding reused on the next frame");
+    atomic_store(&g_asc_temporal,0);
+    atomic_store(&g_asc_fg_mode,1);
     begin_case(100,0);
     CHECK(capture()!=0 && FG.cam_frame==100 && FG.cam[15]==0,"clean bound camera is captured");
     CHECK(g_ubp_ready==0,"384-byte camera snapshot is synchronous");
@@ -106,8 +113,8 @@ int main(void) { @autoreleasepool {
     CHECK(FG.last_frame==-2 && FG.last_encoded_frame==-2,"returning to 16:9 cannot inherit tall scene history");
     CHECK(atomic_load(&FG.made)==made && !FG.fi,"unverified tall scene performs no interpolation or resource setup");
     CHECK(atomic_load(&g_fg_fallback)==101,"actual tall scene reports its camera-contract limitation");
-    atomic_store(&g_fg_mode,-1); setenv("DM_FRAMEGEN","1",1); mtl_present_screen(1920,1200);
-    CHECK(!fg_on(),"tall screen blocks requested frame generation at startup");
+    atomic_store(&g_asc_fg_mode,-1); setenv("DM_FRAMEGEN","1",1); mtl_present_screen(1920,1200);
+    CHECK(!asc_fg_on(),"tall screen blocks requested frame generation at startup");
     CHECK(strstr(mtl_framegen_status(),"expanded aspect camera metadata")!=NULL,"Diagnostics names the actual inactive reason");
     mtl_present_screen(0,0);
 

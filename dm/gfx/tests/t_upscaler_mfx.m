@@ -346,8 +346,12 @@ int main(int argc, char **argv) { @autoreleasepool {
                     rp.depthAttachment.clearDepth=.5;
                     rp.depthAttachment.storeAction=MTLStoreActionStore;
                     enc_r_end(enc_r_begin(rp));
-                    FG.cam_frame=f; FG.depth_seen[0]=dep; FG.depth_frame[0]=f;
-                    for (int j=0;j<16;j++) FG.cam[12+j]=(j%5==0);
+                    fg_depth_note(rp);
+                    float cam[96]={0};
+                    for (int j=0;j<16;j++) cam[12+j]=(j%5==0);
+                    cam[56]=.1f; cam[57]=25000; cam[62]=16.0f/9; cam[70]=1;
+                    fg_cam_note(cam);
+                    CHECK(FG.cam_frame==f && FG.depth_frame[0]==f,"observed camera and depth agree");
                     taa.stamp=now_ns();
                 }
                 CHECK(up_mfx_encode(named), "scene submitted");

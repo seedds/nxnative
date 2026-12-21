@@ -679,6 +679,11 @@ t_sbw: $(OBJ_DIR)/t/t_sbw.m.o $(MTL_T_OBJ)
 .PHONY: check_t_sbw
 check_t_sbw: t_sbw
 	./t_sbw
+t_fg_camera: $(OBJ_DIR)/t/t_fg_camera.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_fg_camera
+check_t_fg_camera: t_fg_camera
+	./t_fg_camera
 t_ubp_running: $(OBJ_DIR)/t/t_ubp_running.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_ubp_running

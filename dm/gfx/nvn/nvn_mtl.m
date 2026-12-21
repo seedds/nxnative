@@ -24814,6 +24814,10 @@ static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained N
 }
 static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, uint64_t pgen, __unsafe_unretained id<MTLBuffer> *use) {
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL; void *mb; uint64_t gpu;
+    // A cache hit on the uniform's address is not a cache hit on its camera.
+    // Let the checked path read the ordered binding, including inline updates.
+    if (nvn_stage == 0 && reg == 0 && u && u->size == 13568 && (g_asc_temporal || g_asc_fg_mode > 0))
+        return cbuf_slot_u_slow(sh, nvn_stage, b, use);
     if (u && u->addr && u->size && __builtin_expect(ub_bound(u->size) >= 4u * b->fixw, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size, pgen, &mb, &gpu)
         && (!g_nubd || !ubd_hits(u->addr, u->addr + cb_len(sh, reg, u->size)))) {
         *use = (__bridge id<MTLBuffer>)mb;

@@ -144,6 +144,9 @@ fragment float4 ascMotion(V in [[stage_in]], texture2d<float> scene [[texture(0)
             if (any(q<px*.5f)||any(q>1-px*.5f)) continue;
             float4 h=history.sample(s,q,level(0));
             float cost=ascDiff(patch[0],ascTone(h.rgb))*.4f + min(.36f,abs(h.a-target)*1.5f);
+            // The four patch contributions and displacement penalty are nonnegative.
+            // Score the original camera seed fully for the confidence calculation.
+            if ((pass || j) && cost>=best) continue;
             for (int k=1;k<5;k++)
                 cost+=.15f*ascDiff(patch[k],ascTone(history.sample(s,q+offsets[k]*px,level(0)).rgb));
             cost+=.00045f*length(v-cam);
@@ -167,17 +170,19 @@ fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[tex
     float3 luma=float3(.2126f,.7152f,.0722f);
     float z = depth.read(uint2(uv*float2(depth.get_width(),depth.get_height())));
     float4 clip = float4x4(p[3],p[4],p[5],p[6]) * float4(uv*float2(2,-2)+float2(-1,1),z*2-1,1);
-    if (p[7].x > 0 && z < 1 && clip.w > 1e-6f) {
+    if (edge>0 && p[7].x > 0 && z < 1 && clip.w > 1e-6f) {
         float3 ndc = clip.xyz/clip.w;
         float2 prev = ndc.xy*float2(.5f,-.5f)+.5f;
         // Resolve dense backward motion per pixel. Re-score nearby candidates
         // at silhouettes rather than interpolating across unrelated surfaces.
         float2 camera=prev;
         float weight=1;
-        if (edge>0 && abs(ndc.z)<=1 && all(prev>=0) && all(prev<=1)) {
+        float4 chosen=float4(0);
+        if (abs(ndc.z)<=1 && all(prev>=0) && all(prev<=1)) {
             float expected=ascDepth(ndc.z*.5f+.5f);
             float3 ref=ascTone(result.rgb);
             float4 hc=history.sample(s,camera,level(0));
+            chosen=hc;
             float cost=ascDiff(ref,ascTone(hc.rgb))+min(.4f,abs(hc.a-expected)*2);
             if (cost>.025f) {
                 int2 cell=int2(in.p.xy)/4;
@@ -191,13 +196,13 @@ fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[tex
                     if (any(q<px*.5f) || any(q>1-px*.5f)) continue;
                     float4 cand=history.sample(s,q,level(0));
                     float err=ascDiff(ref,ascTone(cand.rgb))+min(.4f,abs(cand.a-expected)*2)+.012f+.035f*(1-v.z);
-                    if (err<cost) { cost=err; prev=q; weight=v.z; }
+                    if (err<cost) { cost=err; prev=q; weight=v.z; chosen=cand; }
                 }
             }
         }
         float motion = length((prev-uv)/px);
         if (all(prev>=px*.5f) && all(prev<=1-px*.5f) && abs(ndc.z)<=1 && motion<96) {
-            float4 h = history.sample(s,prev,level(0));
+            float4 h = chosen;
             float dz = abs(h.a-ascDepth(ndc.z*.5f+.5f));
             float trust = weight*(1-smoothstep(.018f,.09f,dz));
             float3 delta = abs(result.rgb-h.rgb);

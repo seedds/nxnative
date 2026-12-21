@@ -18,6 +18,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) — Animus Hub and opening Kyoto sequence tested with the Mac development build
 - [Back to the Dawn](dm/games/040055202608A000/README.md) — title, character setup and opening sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
+- [Cronos: The New Dawn](dm/games/040023502410A000/README.md) — opening sequence and third-person gameplay tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)

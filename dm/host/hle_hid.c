@@ -1590,6 +1590,46 @@ HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-ax
 // Merged mouse pointer (Nmouse, Switch 2 SDKs; Pokemon Pokopia, main+0x11251dc). The SDK opens the hid service itself in InitializeNmouse, which the host does not serve (abort 0xe15). No device
 // reports here: GetNmouseHandles finds none and the merged handle, which exists without a device on the console, has no states. The game skips its mouse code on those answers (main+0x112638c, +0x11262b4)
 static _Atomic uint32_t g_jcms_wanted;   // the game reads the mouse sensors (dm_joy_mouse_wanted, with InitializeJcms below)
+
+// Darksiders II camera drags are consumed on the guest camera-update thread through an Observation Gate.
+static pthread_mutex_t g_ds2_camera_touch_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool g_ds2_camera_touch_pending;
+static float g_ds2_camera_touch_dx, g_ds2_camera_touch_dy;
+
+void dm_camera_touch_push(float dx, float dy) {
+    pthread_mutex_lock(&g_ds2_camera_touch_mu);
+    g_ds2_camera_touch_dx += dx;
+    g_ds2_camera_touch_dy += dy;
+    atomic_store_explicit(&g_ds2_camera_touch_pending, true, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
+}
+void dm_camera_touch_clear(void) {
+    pthread_mutex_lock(&g_ds2_camera_touch_mu);
+    g_ds2_camera_touch_dx = g_ds2_camera_touch_dy = 0.f;
+    atomic_store_explicit(&g_ds2_camera_touch_pending, false, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
+}
+static void dm_camera_touch_apply(void *state) {
+    if (!state || !atomic_load_explicit(&g_ds2_camera_touch_pending, memory_order_acquire)) return;
+    float dx, dy;
+    pthread_mutex_lock(&g_ds2_camera_touch_mu);
+    dx = g_ds2_camera_touch_dx;
+    dy = g_ds2_camera_touch_dy;
+    g_ds2_camera_touch_dx = g_ds2_camera_touch_dy = 0.f;
+    atomic_store_explicit(&g_ds2_camera_touch_pending, false, memory_order_release);
+    pthread_mutex_unlock(&g_ds2_camera_touch_mu);
+    if (dx == 0.f && dy == 0.f) return;
+    float *angles = (float *)((char *)state + 0xA0);
+    angles[0] += dx * 2.6f;
+    angles[1] -= dy * 2.6f;
+}
+static void ds2_camera_touch_observe(uint64_t *regs, int param) {
+    (void)param;
+    dm_camera_touch_apply((void *)(uintptr_t)regs[20]);
+}
+__attribute__((constructor)) static void ds2_camera_touch_attach(void) {
+    gate_obs_set(OBS_DS2_CAMERA_TOUCH, ds2_camera_touch_observe);
+}
 HLE_FORCE("_ZN2nn3hid14FinalizeNmouseEv", "merged mouse: nothing to release", void, h_hid_NmouseFini, void) { atomic_fetch_and(&g_jcms_wanted, ~2u); }
 HLE_FORCE("_ZN2nn3hid26SetMergedNmouseSourceTypesENS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEE", "merged mouse sources: no device", void, h_hid_NmouseSources, uint32_t types) { (void)types; }
 HLE_FORCE("_ZN2nn3hid21GetMergedNmouseHandleEPNS0_12NmouseHandleE", "merged mouse handle: 0, with no states", int, h_hid_NmouseMerged, uint64_t *out) { *out = 0; return 1; }

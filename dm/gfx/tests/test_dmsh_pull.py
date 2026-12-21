@@ -39,10 +39,10 @@ class PullingInputs(unittest.TestCase):
 
     def test_inputs_through_the_layout_block(self):
         v, info = dmsh_pull.variant(shader(['float4', 'uint4', 'int4']))
-        self.assertEqual(info, {'entry': 'main0', 'entry_z': 'main0_z', 'slot': 16, 'inputs': [0, 1, 2], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'})
+        self.assertEqual(info, {'entry': 'main0', 'entry_z': 'main0_z', 'slot': 16, 'inputs': [0, 1, 2], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'})
         self.assertNotIn('[[stage_in]]', v)
         self.assertNotIn('[[attribute(', v)
-        self.assertEqual(v.count('constant dm_vlayout& dm_lay [[buffer(16)]]'), 4)   # main0 and main0_z, and their wide-line entries
+        self.assertEqual(v.count('constant dm_vlayout& dm_lay [[buffer(16)]]'), 6)   # main0 and main0_z, and their wide-line and conservative-raster entries
         self.assertEqual(v.count('    in.m_1 = as_type<uint4>(dm_fetch(dm_lay, 1u, dm_vid, dm_iid, dm_bi));'), 2)
         self.assertEqual(v.count('    in.m_2 = as_type<int4>(dm_fetch(dm_lay, 2u, dm_vid, dm_iid, dm_bi));'), 2)
         self.assertEqual(v.count('    in.m_2 = as_type<int4>(dm_fetch(dm_lay, 2u, dm_v, dm_i, dm_b));'), 1)   # dm_wl_in, which both wide-line entries call
@@ -58,7 +58,7 @@ class PullingInputs(unittest.TestCase):
 
     def test_wide_line_entry(self):
         v, info = dmsh_pull.variant(shader(['float4', 'uint4'], ret=True))
-        self.assertEqual((info['entry_wl'], info['entry_z_wl']), ('main0_wl', 'main0_z_wl'))
+        self.assertEqual((info['entry_wl'], info['entry_z_wl'], info['entry_cr'], info['entry_z_cr']), ('main0_wl', 'main0_z_wl', 'main0_cr', 'main0_z_cr'))
         for e in ('main0', 'main0_z'):
             f = v[v.index(f'vertex main0_out {e}_wl('):]; f = f[:f.index('\n}\n')]
             self.assertIn('uint dm_wcorner [[vertex_id]]', f); self.assertEqual(f.count('[[vertex_id]]'), 1)   # the corner, not the endpoint
@@ -82,7 +82,7 @@ class PullingInputs(unittest.TestCase):
 
     def test_no_wide_line_entry(self):
         v, info = dmsh_pull.variant(shader(['float4'], ids=', uint gl_ViewIndex [[amplification_id]]'))   # a parameter the entry cannot pass on
-        self.assertEqual(info['entry'], 'main0'); self.assertNotIn('entry_wl', info); self.assertNotIn('_wl(', v)
+        self.assertEqual(info['entry'], 'main0'); self.assertNotIn('entry_wl', info); self.assertNotIn('_wl(', v); self.assertNotIn('entry_cr', info); self.assertNotIn('_cr(', v)
         self.compiles(v)
 
     def test_other_entry_points_left_out(self):

@@ -29,4 +29,4 @@ On an M4 Pro with the windowed Mac host and Metal HUD, the “Look around” int
 
 ## Open
 
-The host reported `nvnDeviceApplyDeferredFinalizes` at startup and [conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented) in the mission (`nvnCommandBufferSetConservativeRasterDilate`). Neither blocked the opening. Their effect on later rendering and resource lifetime is unknown. Later missions and iOS remain untested.
+The host reported `nvnDeviceApplyDeferredFinalizes` at startup and [conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization) in the mission (`nvnCommandBufferSetConservativeRasterDilate`, now implemented on the host; retest open). Neither blocked the opening. Their effect on later rendering and resource lifetime is unknown. Later missions and iOS remain untested.

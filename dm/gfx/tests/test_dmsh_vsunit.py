@@ -48,14 +48,14 @@ class Unit(unittest.TestCase):
         self.assertEqual((full.count(BODY), pv.count(BODY), vv.count(BODY)), (3, 4, 3))   # the three sources: main0, main0_z, main0_gs; the pulling pair and a body function for each wide-line entry; the shadow-input library's three
         u, pn, vn = dmsh_side.vs_unit(full, pv, vv)
         self.assertEqual(u.count(BODY), 1)   # dm_vs_body
-        self.assertEqual(pn, {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'})
+        self.assertEqual(pn, {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'})
         self.assertEqual(vn, {'entry': 'main0_v', 'entry_z': 'main0_zv'})
         self.assertEqual(set(pn), {k for k in pinfo if k.startswith('entry')})   # the keys of the reflection's `pull` that name entry points
         self.assertEqual(u.count('static __attribute__((always_inline)) main0_out dm_vs_body(main0_in in, constant float4& u)\n{\n'), 1)
         self.assertEqual(u.count('static main0_out dm_vs_body_o(main0_in in, constant float4& u)\n{\n    return dm_vs_body(in, u);\n}\n'), 1)
         self.assertNotIn('noinline', u)   # a noinline body changed the capture entry's results: the out-of-line copy is a plain static function
         es = dmsh_side.vs_entries(u)
-        self.assertEqual(sorted(es), ['main0', 'main0_gs', 'main0_p', 'main0_v', 'main0_wl', 'main0_z', 'main0_z_wl', 'main0_zp', 'main0_zv'])
+        self.assertEqual(sorted(es), ['main0', 'main0_cr', 'main0_gs', 'main0_p', 'main0_v', 'main0_wl', 'main0_z', 'main0_z_cr', 'main0_z_wl', 'main0_zp', 'main0_zv'])
         body = lambda n: u[es[n]['body']:es[n]['end']]
         self.assertEqual(body('main0'), CALL_GL)   # the depth line once, after the call, where the copy had it before each of its two returns
         self.assertEqual(body('main0_z'), CALL_Z)
@@ -92,7 +92,7 @@ class Unit(unittest.TestCase):
             self.assertEqual(es[n]['params'], 'constant float4& u [[buffer(0)]], constant dm_vlayout& dm_lay [[buffer(16)]], uint dm_vid [[vertex_id]], uint dm_iid [[instance_id]], uint dm_bi [[base_instance]]')
             self.assertTrue(body(n).startswith('    main0_in in;\n    in.m_0 = as_type<float4>(dm_fetch(dm_lay, 0u, dm_vid, dm_iid, dm_bi));\n    in.m_1 = as_type<uint4>(dm_fetch(dm_lay, 1u, dm_vid, dm_iid, dm_bi));\n'))
         self.assertTrue(body('main0_p').endswith('dm_bi));\n' + CALL_GL)); self.assertTrue(body('main0_zp').endswith('dm_bi));\n' + CALL_Z))
-        self.assertEqual(u.count('struct dm_vlayout'), 1); self.assertEqual(u.count('struct dm_wline'), 1)
+        self.assertEqual(u.count('struct dm_vlayout'), 1); self.assertEqual(u.count('struct dm_wline'), 1); self.assertEqual(u.count('struct dm_cr_draw'), 1)
         # each wide-line entry runs the body for both endpoints of its segment: through the out-of-line copy, which the two share
         self.assertIn('static inline main0_out dm_wlb_main0(main0_in in, constant float4& u, constant dm_vlayout& dm_lay, uint dm_vid, uint dm_iid, uint dm_bi)\n{\n'
                       '    main0_out out = dm_vs_body_o(in, u);\n    ' + dmsh_side.VS_DEPTH + '\n    return out;\n}\n', u)
@@ -157,7 +157,7 @@ class Unit(unittest.TestCase):
         self.assertEqual(u[ue['main0_gs']['start']:ue['main0_gs']['end']], full[fe['main0_gs']['start']:fe['main0_gs']['end']])
         self.assertNotIn('dm_vertex_viewport_mask & 1u', u[ue['main0_gs']['body']:ue['main0_gs']['end']])
         self.assertIn('dm_vertex_viewport_mask & 1u', u[:ue['main0_gs']['start']])
-        self.assertEqual(pn, {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'})
+        self.assertEqual(pn, {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'})
         # Without wide-line entries either, dm_vs_body_o is not emitted unused
         src_nw = single(['float4'], ids=', constant uint& mask [[buffer(1)]], uint gl_ViewIndex [[amplification_id]]').replace('    float4 acc = u;\n', '    float4 acc = u;\n    gl_ViewportMask[0] = as_type<int>(mask);\n')
         r_nw, u_nw = dmsh_entry.vs_viewport_mask(src_nw)
@@ -212,7 +212,7 @@ class Libraries(unittest.TestCase):
                     got = []
                     for name, data in zip(('b', 'bp', 'bv'), pieces): (d / f'{name}.metallib').write_bytes(data); got.append(pso_offline.functions(d / f'{name}.metallib'))
                     self.assertEqual(got, [{'main0': False, 'main0_z': False, 'main0_gs': False, 'main0_tf': False},
-                                           {'main0_p': False, 'main0_zp': False, 'main0_wl': False, 'main0_z_wl': False}, {'main0_v': False, 'main0_zv': False}])
+                                           {'main0_p': False, 'main0_zp': False, 'main0_wl': False, 'main0_z_wl': False, 'main0_cr': False, 'main0_z_cr': False}, {'main0_v': False, 'main0_zv': False}])
 
     def test_a_rarer_entry_point_is_the_plain_sources_code(self):   # a whole copy still: byte for byte the function the plain source compiles to. main0 and main0_gs are not
         full = source(['float4', 'uint4', 'int4'], tail=TF)
@@ -233,7 +233,7 @@ class Libraries(unittest.TestCase):
             d = pathlib.Path(t)
             for name, (u, pn, vn), want in (('nopull', unit(source(['float4', 'uint4']), pull=False), [{'main0': False, 'main0_z': False, 'main0_gs': False}, {'main0_v': False, 'main0_zv': False}]),
                                             ('nowide', unit(source(['float4'], ids=', uint gl_ViewIndex [[amplification_id]]')), [{'main0': False, 'main0_z': False, 'main0_gs': False}, {'main0_p': False, 'main0_zp': False}]),
-                                            ('vpmask', unit(vpm_full), [{'main0': False, 'main0_z': False, 'main0_gs': False}, {'main0_p': False, 'main0_zp': False, 'main0_wl': False, 'main0_z_wl': False}])):
+                                            ('vpmask', unit(vpm_full), [{'main0': False, 'main0_z': False, 'main0_gs': False}, {'main0_p': False, 'main0_zp': False, 'main0_wl': False, 'main0_z_wl': False, 'main0_cr': False, 'main0_z_cr': False}])):
                 for sdk, flags in self.FLAGS:
                     with self.subTest(unit=name, sdk=sdk):
                         _, lib = self.compile(d, name, u, sdk, flags)
@@ -263,7 +263,7 @@ class FakeMetal:
 
 
 class BuildStep(unittest.TestCase):
-    PULLED, SHADOWED, BIAS, BIAS_V = {'main0_p', 'main0_zp', 'main0_wl', 'main0_z_wl'}, {'main0_v', 'main0_zv'}, {'main0_bc'}, {'main0_bc', 'main0_v_bc'}
+    PULLED, SHADOWED, BIAS, BIAS_V = {'main0_p', 'main0_zp', 'main0_wl', 'main0_z_wl', 'main0_cr', 'main0_z_cr'}, {'main0_v', 'main0_zv'}, {'main0_bc'}, {'main0_bc', 'main0_v_bc'}
 
     def setUp(self):
         tree = ast.parse((pathlib.Path(__file__).resolve().parents[1] / 'tools/dmsh_build.py').read_text())
@@ -293,7 +293,7 @@ class BuildStep(unittest.TestCase):
         got, mtl, lines, ns = self.run_step(source(['float4', 'uint4']))
         self.assertEqual(mtl.calls, [(t, ['_b', '_bp', '_bv', '_bd'], [self.PULLED, self.SHADOWED, self.BIAS_V]) for t in ('mac', 'ios')])   # where there were three compiles a target
         self.assertEqual(mtl.units['mac'], mtl.units['ios'])
-        self.assertEqual(got, {'pull': {'entry': 'main0_p', 'entry_z': 'main0_zp', 'slot': 16, 'inputs': [0, 1], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'},
+        self.assertEqual(got, {'pull': {'entry': 'main0_p', 'entry_z': 'main0_zp', 'slot': 16, 'inputs': [0, 1], 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'},
                                'vin': {'entry': 'main0_v', 'entry_z': 'main0_zv', 'shadow': [{'location': 1, 'float': 16, 'sint': 17}]},
                                'bias_depth': {'entry': 'main0_bc', 'entry_v': 'main0_v_bc'}})
         self.assertEqual(lines, [])

@@ -1491,6 +1491,8 @@ int main(void) {
             P(nvnCommandBufferSetScissor)(&ce, 0, 0, 1280, 720);                         // compact
             P(nvnCommandBufferSetDepthBounds)(&ce, 1, 0.1f, 0.9f);                      // plain op 64 (>= 64)
             P(nvnCommandBufferSetLineWidth)(&ce, 2.0f);                                 // plain op < 64
+            P(nvnCommandBufferSetConservativeRasterEnable)(&ce, 1);                     // plain op 66 (>= 64)
+            P(nvnCommandBufferSetConservativeRasterDilate)(&ce, 0.75f);                 // plain op 66 (>= 64)
             P(nvnCommandBufferBindUniformBuffer)(&ce, NVN_SHADER_STAGE_FRAGMENT, 2, 0x30000, 0x100); // compact OPC_UBO
             P(nvnCommandBufferBindColorState)(&ce, &cs);                                // compact OPC_STATE
             P(nvnCommandBufferSignalEvent)(&ce, &ev, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 7); // special

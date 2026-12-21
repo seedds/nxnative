@@ -30,4 +30,4 @@ The opening advanced at the same speed. The first burst above 3,500 draws in the
 
 ## Open
 
-The host reported two unimplemented NVN calls, `nvnDeviceApplyDeferredFinalizes` and [`nvnCommandBufferSetConservativeRasterDilate`](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented). Neither blocked the opening. No missing shaders were logged with the compiled libraries. Later resource lifetime, rendering in the levels with tile warnings, and iOS remain unverified.
+The host reported two unimplemented NVN calls, `nvnDeviceApplyDeferredFinalizes` and [`nvnCommandBufferSetConservativeRasterDilate`](../../../docs/reference/rendering.md#conservative-rasterization) (now implemented on the host; retest open). Neither blocked the opening. No missing shaders were logged with the compiled libraries. Later resource lifetime, rendering in the levels with tile warnings, and iOS remain unverified.

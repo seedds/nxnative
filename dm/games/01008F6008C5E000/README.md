@@ -147,8 +147,8 @@ adjusting the script's frame-time value. [PokeV-Recomp #48](https://github.com/d
   was reported here too, by its return addresses only. The rewriter finds one
   matching completer in each supplied build. A longer playtest of the fix is
   still open.
-- [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented)
-  is unimplemented, as on Scarlet.
+- [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization)
+  was unimplemented at the time of testing (now implemented on the host; retest open, as on Scarlet).
 
 ## Found on this game
 

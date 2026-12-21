@@ -25,7 +25,7 @@
 #   · the rarer entry points (main0_discard, main0_tf, the layer ones) stay whole copies.
 # docs/reference/shaders.md, One compile for a vertex shader's libraries, has the measurements.
 # Usage: vs_unit(source with every entry point, dmsh_pull.variant's source or None, dmsh_vin.variant's source or None) → (the compile unit, the reflection's names of the pulling
-# entry points {'entry', 'entry_z', 'entry_wl', 'entry_z_wl'}, of the shadow-input ones {'entry', 'entry_z'}); raises ValueError on a source of another shape
+# entry points {'entry', 'entry_z', 'entry_wl', 'entry_z_wl', 'entry_cr', 'entry_z_cr'}, of the shadow-input ones {'entry', 'entry_z'}); raises ValueError on a source of another shape
 import re, struct
 import dmsh_abi, dmsh_alpha, dmsh_logic, dmsh_pull
 
@@ -237,9 +237,10 @@ def vs_unit(full, pulled=None, shadowed=None, with_bias=False):
         bn['entry'] = VS_BIAS['main0']
     if pulled:
         text, pn = renamed(pulled, VS_PULLED); src += text
-        if wide:   # dm_wl_in, dm_wl_mix, then each entry's body function dm_wlb_<entry> and its wide-line entry <entry>_wl: the pulling variant's last text
+        if wide:   # dm_wl_in, dm_wl_mix, then each entry's body function dm_wlb_<entry> and its wide-line / conservative-raster entries <entry>_wl / <entry>_cr: the pulling variant's last text
             wl = pulled[pulled.index('\nstatic inline main0_in dm_wl_in('):]
             pn.update({k: n + '_wl' for n, k in (('main0', 'entry_wl'), ('main0_z', 'entry_z_wl')) if f'\nvertex main0_out {n}_wl(' in wl})
+            pn.update({k: n + '_cr' for n, k in (('main0', 'entry_cr'), ('main0_z', 'entry_z_cr')) if f'\nvertex main0_out {n}_cr(' in wl})
             src += calling(wl, 'dm_vs_body_o', 'entry_wl' in pn, 'entry_z_wl' in pn)
     if shadowed:
         st = re.search(r'\nstruct main0_in_v\n\{\n.*?\n\};', shadowed, re.S)

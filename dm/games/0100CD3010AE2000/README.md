@@ -31,4 +31,4 @@ The tutorial warning ran at comparable speed. From the return to 25 draws after 
 ## Open
 
 - One fresh save stopped at frame 1098 on confirming English. The main thread waited for a renderer flush (`main+0x14329cc` via `main+0x1354fe0`) while RenderThread waited at `main+0x12690dc` on a mutex owned by the main thread. Two further fresh saves reached training, including one with confirmation at frame 1095. The trigger remains unknown.
-- The host reported `nvnDeviceApplyDeferredFinalizes` at startup and [conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented) (`nvnCommandBufferSetConservativeRasterDilate`) in training. Neither blocked that run. Later missions, including the Canyon tile, and iOS remain untested.
+- The host reported `nvnDeviceApplyDeferredFinalizes` at startup and [conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization) (`nvnCommandBufferSetConservativeRasterDilate`, now implemented on the host; retest open) in training. Neither blocked that run. Later missions, including the Canyon tile, and iOS remain untested.

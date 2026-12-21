@@ -34,7 +34,7 @@ static NSString *k_py =
 "full = dmsh_entry.vs_depth(src)[1] + dmsh_geometry.capture(src)\n"
 "pv, pinfo = dmsh_pull.variant(full); vv, shadows = dmsh_vin.variant(full)\n"
 "unit, pn, vn = dmsh_side.vs_unit(full, pv, vv)\n"
-"assert pn == {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl'} and vn == {'entry': 'main0_v', 'entry_z': 'main0_zv'}, (pn, vn)\n"
+"assert pn == {'entry': 'main0_p', 'entry_z': 'main0_zp', 'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl', 'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr'} and vn == {'entry': 'main0_v', 'entry_z': 'main0_zv'}, (pn, vn)\n"
 "assert shadows == [{'location': 2, 'float': 16, 'sint': 17}], shadows\n"
 "strict = [f for f in dmsh_chain.MAC_METAL if not f.startswith('-fmetal-math-mode=')] + ['-fmetal-math-mode=safe', '-ffp-contract=off']\n"
 "def lib(name, text, flags=dmsh_chain.MAC_METAL):\n"
@@ -53,10 +53,11 @@ static NSString *k_py =
 typedef struct { uint64_t base; uint32_t stride, divisor; } dm_vstream_c;
 typedef struct { dm_vstream_c s[16]; uint32_t attr[32]; } dm_vlayout_c;   // dmsh_pull.metal dm_vlayout
 typedef struct { uint64_t ib; float vp[2]; float width; uint32_t prim, count; int32_t base; uint32_t isz, restart, ri, zclip, rect, pad; } wl_block;   // dmsh_pull.py dm_wline
+typedef struct { uint64_t ib; float vp[2]; float dilate; uint32_t prim, count; int32_t base; uint32_t isz, restart, ri, pad0; } cr_block;   // dmsh_pull.py dm_cr_draw
 enum { CAPW = 144 };
 typedef struct { uint64_t dst, pad; uint32_t info[4]; uint32_t stride; int16_t slot[CAPW]; uint8_t end[12]; } capture_block;   // dmsh_geometry.py dm_geometry_capture
-_Static_assert(sizeof(capture_block) == 336 && sizeof(wl_block) == 56, "the blocks as the shader declares them");
-enum { NT = 2000, NV = NT * 3, W = 256, NSEG = 600, PLAIN = 0, PULL = 1, SHADOW = 2, WIDE = 3 };
+_Static_assert(sizeof(capture_block) == 336 && sizeof(wl_block) == 56 && sizeof(cr_block) == 48, "the blocks as the shader declares them");
+enum { NT = 2000, NV = NT * 3, W = 256, NSEG = 600, PLAIN = 0, PULL = 1, SHADOW = 2, WIDE = 3, CONS = 4 };
 static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLFunction> g_fs;
 static id<MTLBuffer> g_vb, g_lay, g_zero; static id<MTLDepthStencilState> g_less, g_equal; static float g_m[16];
 typedef struct { __unsafe_unretained id<MTLRenderPipelineState> ps; int kind; } pipe_t;
@@ -93,6 +94,7 @@ static void pair(pipe_t first, pipe_t second, int *covered, int *passed, int *sa
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:W mipmapped:NO]; dd.usage = MTLTextureUsageRenderTarget; dd.storageMode = MTLStorageModePrivate;
     id<MTLTexture> c[2] = { [dev newTextureWithDescriptor:td], [dev newTextureWithDescriptor:td] }, depth = [dev newTextureWithDescriptor:dd];
     wl_block wl = { 0, { W / 2.0f, W / 2.0f }, 3.0f, 1, NSEG * 2, 0, 0, 0, 0, 1, 0, 0 };   // a list of NSEG lines, 3 pixels wide
+    cr_block cr = { 0, { W / 2.0f, W / 2.0f }, 0.75f, 4, NV, 0, 0, 0, 0, 0 };   // NT triangles with conservative raster dilate 0.75
     id<MTLCommandBuffer> cb = [q commandBuffer];
     for (int pass = 0; pass < 2; pass++) {
         pipe_t p = pass ? second : first;
@@ -101,9 +103,10 @@ static void pair(pipe_t first, pipe_t second, int *covered, int *passed, int *sa
         rp.depthAttachment.texture = depth; rp.depthAttachment.loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear; rp.depthAttachment.clearDepth = 1; rp.depthAttachment.storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
         [en setRenderPipelineState:p.ps]; [en setDepthStencilState:pass ? g_equal : g_less]; [en setVertexBytes:g_m length:64 atIndex:0];
-        if (p.kind == PULL || p.kind == WIDE) { [en setVertexBuffer:g_lay offset:0 atIndex:16]; [en useResource:g_vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; } else [en setVertexBuffer:g_vb offset:0 atIndex:16];
+        if (p.kind == PULL || p.kind == WIDE || p.kind == CONS) { [en setVertexBuffer:g_lay offset:0 atIndex:16]; [en useResource:g_vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; } else [en setVertexBuffer:g_vb offset:0 atIndex:16];
         if (p.kind == SHADOW) [en setVertexBuffer:g_zero offset:0 atIndex:29];
         if (p.kind == WIDE) [en setVertexBytes:&wl length:sizeof wl atIndex:15];
+        if (p.kind == CONS) [en setVertexBytes:&cr length:sizeof cr atIndex:15];
         [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:p.kind == WIDE ? NSEG * 6 : NV]; [en endEncoding];
     }
     [cb commit]; [cb waitUntilCompleted];
@@ -184,6 +187,12 @@ int main(void) { @autoreleasepool {
         EXPECT(name, covered, passed);
         snprintf(name, sizeof name, "%s: the same colour image", wide.UTF8String); EXPECT(name, 1, same);
         checks++; if (covered < W * W / 20) { fprintf(stderr, "%s: only %d pixels covered: the test draws too little\n", wide.UTF8String, covered); failed++; }
+        NSString *cons = z ? @"main0_z_cr" : @"main0_cr";   // conservative-raster entries also run the out-of-line copy of the body
+        pair(pipe_of(abp, cons, CONS), pipe_of(ubp, cons, CONS), &covered, &passed, &same);
+        snprintf(name, sizeof name, "%s: the unit's after the pulling library's own: covered pixels that pass (of %d)", cons.UTF8String, covered);
+        EXPECT(name, covered, passed);
+        snprintf(name, sizeof name, "%s: the same colour image", cons.UTF8String); EXPECT(name, 1, same);
+        checks++; if (covered < W * W / 2) { fprintf(stderr, "%s: only %d pixels covered: the test draws too little\n", cons.UTF8String, covered); failed++; }
     }
     pair(pipe_of(ab, @"main0", PLAIN), pipe_of(cbl, @"main0", PLAIN), &covered, &passed, &same);   // the control: another depth
     checks++; if (covered - passed < covered / 20 || same) { fprintf(stderr, "control: %d of %d pixels pass with another depth line (same image: %d): the comparison does not tell depths apart\n", passed, covered, same); failed++; }   // a unit in the last place of 0.5 moves the depth of about four pixels in ten

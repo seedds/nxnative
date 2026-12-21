@@ -4,7 +4,7 @@
 # NVN attribute format at run time into the 32-bit register words Maxwell's fetch gives the shader, bit-identical to Metal's vertex-descriptor fetch (t_pull.m), and the input
 # takes them with as_type, so the body runs unchanged. Entry points main0 / main0_z (the depth modes); the others (transform feedback, geometry capture, layer) are left out, and
 # their pipelines keep the vertex descriptor. Built offline into a library of its own beside <key>_b, with the same argument buffer and the same compile flags (-fpreserve-invariance:
-# the position is [[invariant]] there, so both pipelines of a draw compute it alike). Usage: variant(msl) → (new MSL, {'entry', 'entry_z', 'slot', 'inputs'[, 'entry_wl', 'entry_z_wl']}) or (None, reason)
+# the position is [[invariant]] there, so both pipelines of a draw compute it alike). Usage: variant(msl) → (new MSL, {'entry', 'entry_z', 'slot', 'inputs'[, 'entry_wl', 'entry_z_wl', 'entry_cr', 'entry_z_cr']}) or (None, reason)
 import os, re
 
 SLOT = 16   # the layout block's buffer index: the vertex buffers' first slot (nvn_mtl.m VB_SLOT), which a pipeline with no vertex descriptor does not use
@@ -60,6 +60,34 @@ static inline float4 dm_wl_offset(float4 p, float4 q, constant dm_wline& L, uint
     p.xy += o / L.vp * p.w;
     return p;
 }
+struct dm_cr_draw { device const uchar* ib; float2 vp; float dilate; uint prim; uint count; int base; uint isz; uint restart; uint ri; uint pad0; };   // nvn_cons_rast.inc cr_block
+static inline uint dm_cr_vid(constant dm_cr_draw& L, uint i, thread bool& cut)
+{
+    if (L.isz == 0u) return uint(L.base) + i;
+    uint v = L.isz == 1u ? uint(L.ib[i]) : L.isz == 2u ? uint(((device const ushort*)L.ib)[i]) : ((device const uint*)L.ib)[i];
+    cut = cut || (L.restart != 0u && v == L.ri);
+    return v + uint(L.base);
+}
+static inline uint3 dm_cr_tri(constant dm_cr_draw& L, uint t, thread bool& cut)   // triangle t: (v0, v1, v2) with strip/quad winding preserved
+{
+    uint i0, i1, i2;
+    if (L.prim == 4u) { i0 = 3u * t; i1 = i0 + 1u; i2 = i0 + 2u; }
+    else if (L.prim == 5u) { bool odd = (t & 1u) != 0u; i0 = t; i1 = odd ? t + 2u : t + 1u; i2 = odd ? t + 1u : t + 2u; }
+    else if (L.prim == 6u) { i0 = 0u; i1 = t + 1u; i2 = t + 2u; }
+    else if (L.prim == 7u) { uint q = t >> 1u; bool s = (t & 1u) != 0u; i0 = 4u * q; i1 = i0 + (s ? 2u : 1u); i2 = i0 + (s ? 3u : 2u); }
+    else { uint q = t >> 1u; bool s = (t & 1u) != 0u; i0 = 2u * q; i1 = i0 + (s ? 3u : 1u); i2 = i0 + (s ? 2u : 3u); }
+    return uint3(dm_cr_vid(L, i0, cut), dm_cr_vid(L, i1, cut), dm_cr_vid(L, i2, cut));
+}
+static inline float2 dm_cr_corner(float2 q, float2 np, float hp, float2 nc, float hc, float r)
+{
+    float det = np.x * nc.y - np.y * nc.x;
+    float2 d;
+    if (abs(det) > 1e-5f) d = float2(hp * nc.y - hc * np.y, -hp * nc.x + hc * np.x) / det;
+    else { float2 b = np + nc; float bl = length(b); d = (bl > 1e-5f ? b / bl : nc) * (r * 1.41421356f); }
+    float lim = r * 8.0f, dl = length(d);
+    if (dl > lim) d *= lim / dl;
+    return q + d;
+}
 '''
 WL_ATTRS = ('buffer', 'texture', 'sampler', 'vertex_id', 'instance_id', 'base_instance', 'base_vertex')   # the parameters a wide-line entry can pass on to the body
 
@@ -75,7 +103,7 @@ def _params(rest):
     return out
 
 def _wl_mix(msl):
-    """dm_wl_mix: main0_out at t between two endpoints' outputs (floating-point members, arrays element by element; flat and integer ones keep the first's), or None"""
+    """dm_wl_mix: interpolate floating-point members of main0_out (flat and integer ones keep the first vertex's), or None"""
     m = re.search(r'\nstruct main0_out\n\{\n(.*?)\n\};', msl, re.S)
     if not m: return None
     body = ''
@@ -88,15 +116,19 @@ def _wl_mix(msl):
     return '\nstatic inline main0_out dm_wl_mix(main0_out a, main0_out b, float t)\n{\n    main0_out r = a;\n' + body + '    return r;\n}\n'
 
 def _wide_line(entry, params, fbody, pos, inn, bn):
-    """The wide-line entry of entry and its body function, or None when a parameter is not one it can pass on"""
+    """The wide-line and conservative-raster entries of entry and their shared body function, or None when a parameter is not one they can pass on"""
     decl, args = [], []
     for p in params:
         m = re.fullmatch(r'(.*?)(\w+) \[\[(\w+)(?:\(\d+\))?\]\]', p)
         if not m or m.group(3) not in WL_ATTRS: return None
         decl.append(m.group(1) + m.group(2))
         args.append({'vertex_id': '{v}', 'base_vertex': 'uint(dm_wl.base)'}.get(m.group(3), m.group(2)))
-    wparams = [p for p in params if not p.endswith(('[[vertex_id]]', '[[base_vertex]]'))] + ['uint dm_wcorner [[vertex_id]]', f'constant dm_wline& dm_wl [[buffer({WL_LINE})]]']
+    base_params = [p for p in params if not p.endswith(('[[vertex_id]]', '[[base_vertex]]'))]
+    wparams = base_params + ['uint dm_wcorner [[vertex_id]]', f'constant dm_wline& dm_wl [[buffer({WL_LINE})]]']
+    cparams = base_params + ['uint dm_ccorner [[vertex_id]]', f'constant dm_cr_draw& dm_cr [[buffer({WL_LINE})]]']
+    cargs = [a.replace('dm_wl.base', 'dm_cr.base') for a in args]
     call = lambda v: f'dm_wlb_{entry}(dm_wl_in(dm_lay, {v}, {inn}, {bn}), ' + ', '.join(a.replace('{v}', v) for a in args) + ')'
+    ccall = lambda v: f'dm_wlb_{entry}(dm_wl_in(dm_lay, {v}, {inn}, {bn}), ' + ', '.join(a.replace('{v}', v) for a in cargs) + ')'
     return (f'\nstatic inline main0_out dm_wlb_{entry}(main0_in in, ' + ', '.join(decl) + ')\n{\n' + fbody +
             f'\nvertex main0_out {entry}_wl(' + ', '.join(wparams) + ')\n{\n'
             '    bool dm_cut = false; uint3 dm_e = dm_wl_ends(dm_wl, dm_wcorner, dm_cut);\n'
@@ -107,6 +139,33 @@ def _wide_line(entry, params, fbody, pos, inn, bn):
             '    if (dm_t.x > 1.0f) return main0_out{};   // the segment is wholly behind the eye (or the near plane)\n'
             '    if (dm_t.x > 0.0f) out = dm_wl_mix(out, dm_o, dm_t.x);\n'
             f'    out.{pos} = dm_wl_offset(out.{pos}, mix(dm_q, dm_p, dm_t.y), dm_wl, dm_e.z);\n'
+            '    return out;\n}\n'
+            f'\nvertex main0_out {entry}_cr(' + ', '.join(cparams) + ')\n{\n'
+            '    uint dm_t = dm_ccorner / 3u, dm_k = dm_ccorner - 3u * dm_t;\n'
+            '    bool dm_cut = false; uint3 dm_v = dm_cr_tri(dm_cr, dm_t, dm_cut);\n'
+            '    if (dm_cut) return main0_out{};\n'
+            f'    main0_out dm_o0 = {ccall("dm_v.x")}, dm_o1 = {ccall("dm_v.y")}, dm_o2 = {ccall("dm_v.z")};\n'
+            f'    float4 dm_p0 = dm_o0.{pos}, dm_p1 = dm_o1.{pos}, dm_p2 = dm_o2.{pos};\n'
+            '    if (min(dm_p0.w, min(dm_p1.w, dm_p2.w)) <= 1e-6f) return dm_k == 0u ? dm_o0 : dm_k == 1u ? dm_o1 : dm_o2;\n'
+            '    float2 dm_q0 = (dm_p0.xy / dm_p0.w) * dm_cr.vp, dm_q1 = (dm_p1.xy / dm_p1.w) * dm_cr.vp, dm_q2 = (dm_p2.xy / dm_p2.w) * dm_cr.vp;\n'
+            '    float2 dm_e0 = dm_q1 - dm_q0, dm_e1 = dm_q2 - dm_q1, dm_e2 = dm_q0 - dm_q2;\n'
+            '    float dm_l0 = length(dm_e0), dm_l1 = length(dm_e1), dm_l2 = length(dm_e2);\n'
+            '    float dm_a2 = dm_e0.x * (dm_q2.y - dm_q0.y) - dm_e0.y * (dm_q2.x - dm_q0.x);\n'
+            '    if (abs(dm_a2) <= 1e-6f || min(dm_l0, min(dm_l1, dm_l2)) <= 1e-6f) return main0_out{};\n'
+            '    float dm_s = dm_a2 > 0.0f ? 1.0f : -1.0f, dm_r = 0.5f + dm_cr.dilate;\n'
+            '    float2 dm_n0 = dm_s * float2(dm_e0.y, -dm_e0.x) / dm_l0, dm_n1 = dm_s * float2(dm_e1.y, -dm_e1.x) / dm_l1, dm_n2 = dm_s * float2(dm_e2.y, -dm_e2.x) / dm_l2;\n'
+            '    float dm_h0 = dm_r * (abs(dm_n0.x) + abs(dm_n0.y)), dm_h1 = dm_r * (abs(dm_n1.x) + abs(dm_n1.y)), dm_h2 = dm_r * (abs(dm_n2.x) + abs(dm_n2.y));\n'
+            '    float2 dm_ck = dm_k == 0u ? dm_cr_corner(dm_q0, dm_n2, dm_h2, dm_n0, dm_h0, dm_r)\n'
+            '                 : dm_k == 1u ? dm_cr_corner(dm_q1, dm_n0, dm_h0, dm_n1, dm_h1, dm_r)\n'
+            '                 :              dm_cr_corner(dm_q2, dm_n1, dm_h1, dm_n2, dm_h2, dm_r);\n'
+            '    float dm_ia = 1.0f / dm_a2;\n'
+            '    float dm_b0 = ((dm_q1.x - dm_ck.x) * (dm_q2.y - dm_ck.y) - (dm_q1.y - dm_ck.y) * (dm_q2.x - dm_ck.x)) * dm_ia;\n'
+            '    float dm_b1 = ((dm_q2.x - dm_ck.x) * (dm_q0.y - dm_ck.y) - (dm_q2.y - dm_ck.y) * (dm_q0.x - dm_ck.x)) * dm_ia;\n'
+            '    float dm_z0 = dm_p0.z / dm_p0.w, dm_z1 = dm_p1.z / dm_p1.w, dm_z2 = dm_p2.z / dm_p2.w;\n'
+            '    float dm_zc = clamp(dm_b0 * dm_z0 + dm_b1 * dm_z1 + (1.0f - dm_b0 - dm_b1) * dm_z2, min(0.0f, min(dm_z0, min(dm_z1, dm_z2))), max(1.0f, max(dm_z0, max(dm_z1, dm_z2))));\n'
+            '    main0_out out = dm_k == 0u ? dm_o0 : dm_k == 1u ? dm_o1 : dm_o2;\n'
+            '    float dm_wk = dm_k == 0u ? dm_p0.w : dm_k == 1u ? dm_p1.w : dm_p2.w;\n'
+            f'    out.{pos} = float4((dm_ck / dm_cr.vp) * dm_wk, dm_zc * dm_wk, dm_wk);\n'
             '    return out;\n}\n')
 
 FETCH = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dmsh_pull.metal')).read()
@@ -169,4 +228,5 @@ def variant(msl) -> 'tuple[str, dict] | tuple[None, str]':
         wl.insert(0, '\nstatic inline main0_in dm_wl_in(constant dm_vlayout& dm_lay, uint dm_v, uint dm_i, uint dm_b)\n{\n    main0_in in;\n'
                   + ''.join(f'    in.{n} = as_type<{t}>(dm_fetch(dm_lay, {l}u, dm_v, dm_i, dm_b));\n' for t, n, l in members) + '    return in;\n}\n' + mix)
     return head + body + ''.join(wl), {'entry': 'main0', 'entry_z': 'main0_z' if 'main0_z' in entries else None, 'slot': SLOT, 'inputs': [l for _, _, l in members],
-                                       **({'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl' if 'main0_z' in wle else None} if 'main0' in wle else {})}
+                                       **({'entry_wl': 'main0_wl', 'entry_z_wl': 'main0_z_wl' if 'main0_z' in wle else None,
+                                           'entry_cr': 'main0_cr', 'entry_z_cr': 'main0_z_cr' if 'main0_z' in wle else None} if 'main0' in wle else {})}

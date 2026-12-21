@@ -815,13 +815,16 @@ int front_web_touch(void);
     _cameraTouchActive = NO;
 }
 - (BOOL)controlAt:(CGPoint)p {
-    if (!_tap && [self usesNativeCameraTouch] && [self inNativeCameraTouchArea:p]) return YES;
-    if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
+    if (_padOff) return !_tap && [self usesNativeCameraTouch] && [self inNativeCameraTouchArea:p];
+    if (_layout.separated && !CGRectContainsPoint(_layout.controls, p) &&
+        !(!_tap && [self usesNativeCameraTouch] && [self inNativeCameraTouchArea:p])) return NO;
     if (_tap) return NO;
+    // Physical touch controls always win over the camera gesture when their hit regions overlap.
     if ([self btnAt:p] >= 0) return YES;
     if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
     if (self.dpadOn && dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
     if (self.leftStickOn && !_stick[0] && dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+    if (!_tap && [self usesNativeCameraTouch] && [self inNativeCameraTouchArea:p]) return YES;
     return ![self usesNativeCameraTouch] && self.rightStickOn && !_stick[1] && [self inRightArea:p];
 }
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {

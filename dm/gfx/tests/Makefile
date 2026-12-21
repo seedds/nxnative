@@ -1428,6 +1428,17 @@ check_t_invalidate_sync: t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
 
+# Wall #1 pool_gpu optimizations: in-place p->trans/p->dead and pool_entry pre-filter + ids[] dedup (DM_NVN_POOL_TRANS_INPLACE, DM_NVN_POOL_ENTRY_FAST)
+t_pool_fast: $(OBJ_DIR)/t/t_pool_fast.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_pool_fast
+check_t_pool_fast: t_pool_fast
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 ./t_pool_fast
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_POOL_TRANS_INPLACE=1 DM_NVN_POOL_ENTRY_FAST=0 ./t_pool_fast
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_POOL_TRANS_INPLACE=0 DM_NVN_POOL_ENTRY_FAST=1 ./t_pool_fast
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_POOL_TRANS_INPLACE=1 DM_NVN_POOL_ENTRY_FAST=1 ./t_pool_fast
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_POOL_TRANS_INPLACE=ab DM_NVN_POOL_ENTRY_FAST=ab DM_AB=60 ./t_pool_fast
+
 # Pre-Apple10 LDTRAM per-vertex mesh fallback: dmsh_pvm + per_vertex_prim + mdx.metal indirect grid on Metal 3 and Metal 4 (issues #3102, #4199)
 t_pv_mesh: t_pv_mesh.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.metal
 	clang -O1 $(DEBUG) -Wall -Wno-unused-function -fobjc-arc -o $@ t_pv_mesh.m -framework Metal -framework Foundation

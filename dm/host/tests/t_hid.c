@@ -2314,12 +2314,12 @@ static void t_resort_split(void) {
     CHECK(atomic_load(&g_seats) == SEATS_HOME, "every player on their own npad at the end");
 }
 
-
 static void t_ds2_camera_touch(void) {
     CHECK(g_test_obs != NULL, "DS2 camera: observation registered");
     if (!g_test_obs) return;
 
-    uint8_t camera[0xB0] = {0};
+    uint64_t camera_words[0xB0 / sizeof(uint64_t)] = {0};
+    uint8_t *camera = (uint8_t *)camera_words;
     float *angles = (float *)(camera + 0xA0);
     uint64_t regs[31] = {0};
     regs[20] = (uintptr_t)camera;

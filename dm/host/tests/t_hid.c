@@ -72,10 +72,15 @@ void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { g_signalled = g; g_signals++; }
 int hle_signal_bound_system_event(void *g) { g_signalled = g; g_signals++; return 1; }
 void dm_gfx_texlist(int target) { (void)target; }
-// the guest address space (hle_svc.c): the unit test has none, so every stack is a host stack and the big-stack take-overs (the controller applet) run on it directly (hle_bigstack.c)
-int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
-// hle_hid.c registers a game-specific observation at load time; this isolated HID test has no gate runtime.
-void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) { (void)id; (void)fn; }
+// The normal HID tests have no guest address space. The Darksiders II camera test exposes one
+// small host buffer as a fake guest range so it can exercise the observation's bounds checks.
+static uintptr_t g_test_guest_lo, g_test_guest_hi;
+int dm_guest_as_contains(uintptr_t a) { return a >= g_test_guest_lo && a < g_test_guest_hi; }
+// hle_hid.c registers its observation at load time; retain that callback for the isolated test.
+static void (*g_test_obs)(uint64_t *regs, int param);
+void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) {
+    if (id == OBS_DS2_CAMERA_TOUCH) g_test_obs = fn;
+}
 void dm_gfx_restop(void) {}
 void dm_gfx_memtrim(void) {}
 void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }
@@ -2309,12 +2314,60 @@ static void t_resort_split(void) {
     CHECK(atomic_load(&g_seats) == SEATS_HOME, "every player on their own npad at the end");
 }
 
+
+static void t_ds2_camera_touch(void) {
+    CHECK(g_test_obs != NULL, "DS2 camera: observation registered");
+    if (!g_test_obs) return;
+
+    uint8_t camera[0xB0] = {0};
+    float *angles = (float *)(camera + 0xA0);
+    uint64_t regs[31] = {0};
+    regs[20] = (uintptr_t)camera;
+    g_test_guest_lo = (uintptr_t)(camera + 0xA0);
+    g_test_guest_hi = (uintptr_t)(camera + 0xA8);
+
+    angles[0] = 1.0f; angles[1] = -0.5f;
+    dm_camera_touch_sensitivity_set(2.6f);
+    dm_camera_touch_push(0.1f, -0.2f);
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 1.26f) < 1e-5f && fabsf(angles[1] - 0.02f) < 1e-5f,
+          "DS2 camera: normalized drag changes native yaw and pitch at the default 2.6x");
+
+    angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_sensitivity_set(99.0f); // setter clamps to 5x
+    dm_camera_touch_push(0.1f, 0.1f);
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 0.5f) < 1e-5f && fabsf(angles[1] + 0.5f) < 1e-5f,
+          "DS2 camera: sensitivity is clamped to 5x");
+
+    angles[0] = angles[1] = 0.0f;
+    dm_camera_touch_push(0.2f, 0.2f);
+    dm_camera_touch_clear();
+    g_test_obs(regs, 0);
+    CHECK(angles[0] == 0.0f && angles[1] == 0.0f,
+          "DS2 camera: cancelling a gesture clears queued deltas");
+
+    dm_camera_touch_sensitivity_set(2.6f);
+    dm_camera_touch_push(0.1f, 0.0f);
+    g_test_guest_lo = g_test_guest_hi = 0; // invalid camera pointer must not be dereferenced or consume the gesture
+    g_test_obs(regs, 0);
+    CHECK(angles[0] == 0.0f, "DS2 camera: out-of-range guest memory is ignored");
+    g_test_guest_lo = (uintptr_t)(camera + 0xA0);
+    g_test_guest_hi = (uintptr_t)(camera + 0xA8);
+    g_test_obs(regs, 0);
+    CHECK(fabsf(angles[0] - 0.26f) < 1e-5f,
+          "DS2 camera: pending drag survives an invalid observation and applies on the next valid one");
+    dm_camera_touch_clear();
+    g_test_guest_lo = g_test_guest_hi = 0;
+}
+
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
     // The plumbing tests (streams, interpolation, dither, pairs) were written with the samples negated: they keep that (DM_IMU_*_SIGN=-1); t_npad_imu_samples and
     // t_imu_conversion check the host's own signs
     setenv("DM_IMU_ACC_SIGN", "-1", 1); setenv("DM_IMU_GYRO_SIGN", "-1", 1);
+    t_ds2_camera_touch();
     t_npad_imu();
     t_icon_decoration();
     t_slots();

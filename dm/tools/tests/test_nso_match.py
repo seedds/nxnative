@@ -562,19 +562,23 @@ class Matching(unittest.TestCase):
 
     def test_totk_screen_pick_finalization(self):
         # Tears of the Kingdom's structural screen-pick finalization stub matches both default and reallocated registers and fails closed on broken assumptions.
-        from nso_asm import ADRP, ADDI, LDRX, STRX
+        from nso_asm import ADRP, ADDI, BL, BLR, LDRX, MOVX, STRX
         from nso_match import locate_stubs
         spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
         totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
         rule, = totk.MATCH_STUBS['main']
 
-        def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, gmc_s=0, gmc_d=8, mu_global=0x3020, mc_branch_bhs=False, drop_mu=False, bad_gmc_skip=False, dup_mc=False):
-            mc_at, mu_at, gmc_at = 0x100, 0x300, 0x500
-            mc_global = 0x3020
+        def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, im_m=8, im_f=9, im_r=21, im_use_got=True,
+                  spr_s=21, gmc_s=0, gmc_d=8, gmc_mgr=20, ren_off=0x128, spm_off=0xb00,
+                  mu_global=0x3820, mc_branch_bhs=False, drop_mu=False, drop_im=False,
+                  drop_spr=False, bad_spu_layout=False, bad_spm_off=False,
+                  bad_gmc_skip=False, bad_gmc_prefix=False, dup_mc=False):
+            mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
+            spu_at, spm_upd_at, ren_upd_at, lock_at, unlock_at = 0xb00, 0xd00, 0xe00, 0xf00, 0xf20
+            mc_global, im_got = 0x3820, 0x2800
 
             def make_mc(at):
                 a, b_reg, c_reg = 11, 10, 12
-                # loop at +0..+24 (6 insns + b.ne -24), adrp+add+ldr+ldr+cmp+b.hs+mov w0,#1+ret, wait_bb at +60
                 loop = [
                     0xf8408400 | (b_reg << 5) | a,                       # ldr xA, [xB], #8
                     0xf9400000 | (a << 5) | a,                           # ldr xA, [xA]
@@ -585,19 +589,18 @@ class Matching(unittest.TestCase):
                     0x54ffff41,                                          # b.ne -24
                 ]
                 adrp_pc = at + len(loop) * 4
-                tail = [
+                return loop + [
                     ADRP(mc_f, adrp_pc, mc_global),
                     ADDI(mc_f, mc_f, mc_global & 0xfff),
-                    LDRX(mc_f, mc_f, 0),                                 # ldr xF, [xF]
+                    LDRX(mc_f, mc_f, 0),
                     0xb9400c00 | (mc_f << 5) | mc_f,                     # ldr wF, [xF, #0xc]
                     0x6b00001f | (mc_f << 16) | (mc_m << 5),             # cmp wM, wF  (+44)
                     0x54000062,                                          # b.hs +12 -> wait_bb (+48 -> +60)
                     0x52800020,                                          # mov w0, #1 (+52)
                     RET,                                                 # ret (+56)
                     0x2a1f03e0,                                          # wait_bb: mov w0, wzr (+60)
-                    B(at + 64, at + 48) if mc_branch_bhs else RET,       # optional bad branch onto b.hs
+                    B(at + 64, at + 48) if mc_branch_bhs else RET,
                 ]
-                return loop + tail
 
             def make_mu(at):
                 if drop_mu: return [NOP, RET]
@@ -610,8 +613,8 @@ class Matching(unittest.TestCase):
                     0x1a808000 | (a << 16) | (mu_m << 5) | mu_m,
                     0xf1002000 | (c_reg << 5) | c_reg,
                     0x54ffff41,
-                    B(at + 28, at + 36),                                 # internal b over zero-case
-                    0x2a1f03e0 | mu_m,                                   # mov wM, wzr
+                    B(at + 28, at + 36),
+                    0x2a1f03e0 | mu_m,
                 ]
                 adrp_pc = at + len(loop) * 4
                 return loop + [
@@ -619,45 +622,109 @@ class Matching(unittest.TestCase):
                     ADDI(mu_f, mu_f, mu_global & 0xfff),
                     LDRX(mu_f, mu_f, 0),
                     0xb9400c00 | (mu_f << 5) | mu_f,
-                    0x6b00001f | (mu_f << 16) | (mu_m << 5),             # cmp wM, wF
+                    0x6b00001f | (mu_f << 16) | (mu_m << 5),
                     0x1a9f27e0,                                          # cset w0, lo
                     RET,
                 ]
 
-            def make_gmc(at):
-                g_reg, a_reg, b_reg = 7, 9, 10
-                # skip target at +0: ldr xD, [xS, #0x18]; ret; guard at +8..+48
-                cbz_imm = -3                                             # +12 -> +0
-                bne_imm = (-8 if bad_gmc_skip else -9)                   # +36 -> +0 (or +4 when bad)
+            def make_im(at):
+                if drop_im: return [NOP, RET]
                 return [
-                    LDRX(gmc_d, gmc_s, 3),                               # +0 skip: ldr xD, [xS, #0x18]
-                    RET,                                                 # +4
-                    0xf9400400 | (g_reg << 5) | a_reg,                   # +8  ldr xA, [xG, #8]
-                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +12 cbz xA, skip (+0)
-                    0xf9400000 | (a_reg << 5) | a_reg,                   # +16 ldr xA, [xA]
-                    0xf240001f | (a_reg << 5),                           # +20 tst xA, #1
-                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +24 ldr xB, [xS, #0x18]
-                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +28 csel xA, xA, xzr, eq
-                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +32 cmp xB, xA
-                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +36 b.ne skip (+0)
-                    0x2a1f03e0,                                          # +40 mov w0, wzr
-                    0x3900001f | (g_reg << 5),                           # +44 strb wzr, [xG]
-                    RET,                                                 # +48
+                    ADRP(im_f, at, im_got if im_use_got else mc_global),
+                    NOP,
+                    LDRX(im_f, im_f, (im_got & 0xfff) // 8) if im_use_got else ADDI(im_f, im_f, mc_global & 0xfff),
+                    LDRX(im_f, im_f, 0),
+                    0xb9400c00 | (im_f << 5) | im_f,
+                    0x6b00001f | (im_f << 16) | (im_m << 5),
+                    0x1a9f27e0 | im_r,                                   # cset wR, lo
+                    RET,
                 ]
 
-            fns = {mc_at: make_mc(mc_at), mu_at: make_mu(mu_at), gmc_at: make_gmc(gmc_at)}
-            if dup_mc: fns[0x700] = make_mc(0x700)
-            return image(fns)
+            def make_spr(at):
+                if drop_spr: return [NOP, RET]
+                a_reg, c_reg = 8, 22
+                return [
+                    LDRX(a_reg, c_reg, 0),
+                    MOVX(0, c_reg),
+                    LDRX(1, spr_s, 2),                                   # ldr x1, [xS, #0x10]
+                    LDRX(a_reg, a_reg, 3),                               # ldr xA, [xA, #0x18]
+                    BLR(a_reg),
+                    0x39402000 | (c_reg << 5) | 8,                       # ldrb w8, [xC, #8]
+                    B(at + 24, at + 28),
+                    RET,
+                ]
 
-        for img, want_words in (
-            (build(), (0x34000069, 0x31000929, 0x340000a8, 0x31000908, LDRX(8, 0, 4), STRX(31, 8, 0))),
-            (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, gmc_s=19, gmc_d=20),
-             (0x3400006d, 0x310009ad, 0x340000af, 0x310009ef, LDRX(20, 19, 4), STRX(31, 20, 0))),
+            def make_spu(at):
+                return [
+                    ADDI(19, 0, 0x28),
+                    BL(at + 4, lock_at),
+                    0x52802b00 | 10,                                     # mov w10, #0x158
+                    0xf9409400 | (10 << 5) | 12,                         # ldr x12, [x10, #0x128]
+                    0x91048000 | (10 << 5) | 11,                         # add x11, x10, #0x120
+                    NOP if bad_spu_layout else (0xb9813400 | (10 << 5) | 13),  # ldrsw x13, [x10, #0x134]
+                    0xb9400800 | (21 << 5) | 9,                          # ldr w9, [x21, #8]
+                    0xf9400800 | (21 << 5) | 8,                          # ldr x8, [x21, #0x10]
+                    BL(at + 32, spr_at),
+                    B(at + 36, unlock_at),
+                ]
+
+            def make_gmc(at):
+                g_reg, a_reg, b_reg = 7, 9, 10
+                cbz_imm = -3                                             # +36 -> +24
+                bne_imm = (-8 if bad_gmc_skip else -9)                   # +60 -> +24 (or +28 when bad)
+                return [
+                    NOP if drop_im else BL(at, im_at),                   # +0  call InstancedModel::isRenderFinished
+                    LDRX(g_reg, gmc_mgr, 0),                             # +4  ldr xG, [xMgr]
+                    LDRX(g_reg, g_reg, 0 if bad_gmc_prefix else ren_off // 8),  # +8  ldr xG, [xG, #ren_off]
+                    0xb4000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +12 cbz xG, skip (+24)
+                    LDRX(g_reg, g_reg, 0xb70 // 8),                      # +16 ldr xG, [xG, #0xb70]
+                    0xb5000000 | ((3 & 0x7ffff) << 5) | g_reg,           # +20 cbnz xG, guard (+32)
+                    LDRX(gmc_d, gmc_s, 3),                               # +24 skip: ldr xD, [xS, #0x18]
+                    RET,                                                 # +28
+                    0xf9400400 | (g_reg << 5) | a_reg,                   # +32 guard: ldr xA, [xG, #8]
+                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +36 cbz xA, skip (+24)
+                    0xf9400000 | (a_reg << 5) | a_reg,                   # +40 ldr xA, [xA]
+                    0xf240001f | (a_reg << 5),                           # +44 tst xA, #1
+                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +48 ldr xB, [xS, #0x18]
+                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +52 csel xA, xA, xzr, eq
+                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +56 cmp xB, xA
+                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +60 b.ne skip (+24)
+                    0x2a1f03e0,                                          # +64 mov w0, wzr
+                    0x3900001f | (g_reg << 5),                           # +68 strb wzr, [xG]
+                    RET,                                                 # +72
+                ]
+
+            fns = {
+                mc_at: make_mc(mc_at), mu_at: make_mu(mu_at), gmc_at: make_gmc(gmc_at),
+                im_at: make_im(im_at), spr_at: make_spr(spr_at), spu_at: make_spu(spu_at),
+                spm_upd_at: [LDRX(0, 0, 1), BL(spm_upd_at + 4, spu_at), RET],
+                ren_upd_at: [LDRX(0, 19, 0 if bad_spm_off else spm_off // 8), BL(ren_upd_at + 4, spm_upd_at), RET],
+                lock_at: [RET], unlock_at: [RET],
+            }
+            if dup_mc: fns[0x1100] = make_mc(0x1100)
+            out = image(fns)
+            struct.pack_into('<Q', out, im_got, mc_global)
+            return out
+
+        for img, want_words, want_restore in (
+            (build(),
+             (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08, 0x1a9f27f5, STRX(31, 21, 2),
+              LDRX(11, 0, 4), STRX(31, 11, 0), LDRX(12, 20, 0), LDRX(12, 12, 0x128 // 8), LDRX(12, 12, 0xb00 // 8), BLR(8)),
+             True),
+            (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, im_m=10, im_f=11, im_r=22, im_use_got=False,
+                   spr_s=23, gmc_s=19, gmc_d=20, gmc_mgr=24, ren_off=0x130, spm_off=0xb10),
+             (0x3400006d, 0x31000dad, 0x340000af, 0x31000def, 0x31000d4a, 0x1a9f27f6, STRX(31, 23, 2),
+              LDRX(11, 19, 4), STRX(31, 11, 0), LDRX(12, 24, 0), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8), BLR(8)),
+             False),
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
             _, start, others, found = matches[0]
-            self.assertEqual((start, others['model unit render finished'], others['game model controller try finalize']), (0x100, 0x300, 0x500))
+            self.assertEqual(
+                (start, others['model unit render finished'], others['instanced model render finished'],
+                 others['screen picker read'], others['game model controller try finalize']),
+                (0x100, 0x300, 0x700, 0x900, 0x500),
+            )
             emitted, puts, pos = [], [], [0x10000]
             def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
             def _site(off, orig, img=img): self.assertEqual(img[off:off + len(bytes.fromhex(orig))].hex(), orig)
@@ -665,14 +732,20 @@ class Matching(unittest.TestCase):
             def _here(pos=pos): return pos[0]
             ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, base=start, others=others, found=found)
             totk.stub_screen_pick_finalization(ctx)
-            self.assertEqual(len(puts), 3)
+            self.assertEqual(len(puts), 5)
             for w in want_words: self.assertIn(w, emitted)
+            self.assertEqual(MOVX(0, 19) in emitted, want_restore)
 
         for bad_img, why in (
-            (build(mu_global=0x3040), 'gsys frame counter global mismatch'),
+            (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
             (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
             (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
+            (build(drop_im=True), 'InstancedModel::isRenderFinished'),
+            (build(drop_spr=True), 'ScreenPicker::read'),
+            (build(bad_spu_layout=True), 'ScreenPicker::update'),
+            (build(bad_spm_off=True), 'ScreenPickerMgr'),
             (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),
+            (build(bad_gmc_prefix=True), 'GameModelController::tryFinalize'),
             (build(dup_mc=True), 'ModelComponent::tryFinalize'),
         ):
             messages = []

@@ -71,5 +71,35 @@ int main(void) {
     assert(late_frames == 2);
     assert(late_max < 2000);
     puts("PASS: a shorter period costs two late waits, then the waits end on time again");
+
+    // A timed poll loop that keeps live guest_ticks() values in callee-saved registers (x23, x24) across YieldThread:
+    // the changing tick values must be masked so the poll backs off immediately without entering clock_wait prediction.
+    other_svc(); b0 = self()->nbackoff; p0 = self()->ncwpred;
+    for (int k = 0; k < 20; k++) {
+        uint64_t t1 = test_now_ns() / 52, t2 = t1 + 1;
+        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
+        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t2;
+        uint64_t r[32] = {0};
+        for (int i = 19; i <= 28; i++) r[i] = 0x2000 + (uint64_t)i;
+        r[23] = t1; r[24] = t2;
+        svc_thread(0x0B, r);
+    }
+    assert(self()->nbackoff >= b0 + 18);
+    assert(self()->ncwpred == p0);
+    puts("PASS: a poll loop holding live clock ticks in x19-x28 backs off without clock_wait prediction");
+
+    // A work loop that reads the clock AND advances a non-tick counter in x21 must NOT be backed off.
+    other_svc(); b0 = self()->nbackoff;
+    for (int k = 0; k < 20; k++) {
+        uint64_t t1 = test_now_ns() / 52 + (uint64_t)k;
+        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
+        uint64_t r[32] = {0};
+        for (int i = 19; i <= 28; i++) r[i] = 0x3000 + (uint64_t)i;
+        r[21] = 0x100 + (uint64_t)k;
+        r[23] = t1;
+        svc_thread(0x0B, r);
+    }
+    assert(self()->nbackoff == b0);
+    puts("PASS: a clock-reading work loop with a changing non-tick register does not back off");
     return 0;
 }

@@ -86,6 +86,64 @@ int main(void) { @autoreleasepool {
         CHECK(!shared(large_view) && shared(small_view), "an independent write in a later cell reclaims only the overlapping descriptor");
         mtl_tex_release(&big); mtl_tex_release(&small); mtl_tex_release(&other);
     }
+    {   // Non-COMPRESSIBLE GPU-only writable textures: tracked by tu_pass (their writes evict overwritten targets,
+        // and they themselves are evicted once unheld + overwritten), plus tu_upgrade across tex_upgrade and NvPkg range takeover.
+        const int64_t off = 6 << 20;
+        at(280);
+        tex_t nc_a = target(&pool, 97020, off, NVN_FORMAT_RGBA8, 64);
+        nc_a.d.flags = 0;   // non-COMPRESSIBLE
+        tex_t nc_b = target(&pool, 97021, off, NVN_FORMAT_R32F, 64);
+        nc_b.d.flags = 0;   // non-COMPRESSIBLE writer
+        id<MTLTexture> t_nca = tex_mtl(&nc_a); drawn(t_nca);
+        CHECK(t_nca && covered(t_nca), "non-COMPRESSIBLE writable GPU-only texture is tracked by tu_pass");
+        at(285);
+        id<MTLTexture> t_ncb = tex_mtl(&nc_b); drawn(t_ncb);
+        pass(320);
+        CHECK(shared(t_nca), "overwritten non-COMPRESSIBLE texture stays while still held by its live serial");
+        mtl_tex_release(&nc_a);
+        pass(330);
+        CHECK(!shared(t_nca) && shared(t_ncb), "once finalized (unheld), overwritten non-COMPRESSIBLE texture is evicted by tu_pass");
+        // Upgraded texture retains tu_pass coverage via tu_upgrade
+        id<MTLTexture> t_up = tex_upgrade_pfv(&nc_b, t_ncb, MTLPixelFormatR32Uint);
+        CHECK(t_up && t_up != t_ncb && covered(t_up), "tex_upgrade transfers tu_pass coverage to the upgraded texture");
+        mtl_tex_release(&nc_b);
+        // NvPkg upload over an idle unheld g_alias texture's pool range evicts the dead g_alias texture
+        void *cmem = NULL; posix_memalign(&cmem, 16384, 1 << 20); memset(cmem, 0, 1 << 20);
+        pool_t cpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = cmem, .size = 1 << 20};
+        mtl_pool_add(cmem, cpool.size); nvn_dirty_add_range(cmem, cpool.size);
+        tex_t ga = {.magic = MAGIC('T','E','X',0), .serial = 97022, .pool = &cpool, .mem = cmem, .off = 0};
+        ga.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&ga.d, &ga.L); mtl_tex_init(&ga);
+        id<MTLTexture> t_ga = tex_mtl(&ga);
+        CHECK(t_ga && shared(t_ga), "GPU texture in CPU-visible pool published to sharing table");
+        mtl_tex_release(&ga);
+        submissions();   // advance ALIAS_IDLE frames so t_ga is idle and unheld
+        tex_t pk_over = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 97023, .pool = &cpool, .mem = cmem, .off = 0};
+        pk_over.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&pk_over.d, &pk_over.L); mtl_tex_init(&pk_over);
+        id<MTLTexture> t_pk = tex_mtl(&pk_over);
+        CHECK(t_pk && !shared(t_ga), "NvPkg upload over the same storage evicts idle unheld g_alias texture");
+        mtl_tex_release(&pk_over);
+        mtl_alias_drop_pool(&cpool); nvn_dirty_remove_range(cmem); mtl_pool_del(cmem); free(cmem);
+        // Live COMPRESSIBLE ShaderWrite target is spared by tu_pass while bindless image pools are active (preventing an img_pool_elem 3 s churn loop),
+        // and evicted cleanly once finalized (unheld).
+        at(290);
+        tex_t ip_a = target(&pool, 97024, 7 << 20, NVN_FORMAT_RGBA8, 64);
+        ip_a.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE;
+        tex_t ip_b = target(&pool, 97025, 7 << 20, NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_ipa = tex_mtl(&ip_a); drawn(t_ipa);
+        at(295);
+        id<MTLTexture> t_ipb = tex_mtl(&ip_b); drawn(t_ipb);
+        uint64_t saved_ipool_builds = g_stat_ipool_builds;
+        g_stat_ipool_builds = 1;
+        pass(330);
+        CHECK(shared(t_ipa), "live COMPRESSIBLE ShaderWrite target stays while bindless image pools are active");
+        mtl_tex_release(&ip_a);
+        pass(340);
+        CHECK(!shared(t_ipa) && shared(t_ipb), "finalized (unheld) COMPRESSIBLE ShaderWrite target is still evicted by tu_pass");
+        g_stat_ipool_builds = saved_ipool_builds;
+        mtl_tex_release(&ip_b);
+    }
     {   // The cost: 4,000 covered targets in 2,000 overlapping pairs, half of them released
         enum { N = 2000 }; static tex_t ts[2 * N];
         at(300);

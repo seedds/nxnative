@@ -168,6 +168,12 @@ def magic_back(f):
         if m == PAK_MAGIC and (back != SHORT_V8_MAGIC_BACK or ver == 8): return back, ver
     raise ValueError('no pak footer')
 
+def magic_in_tail(f, span=0x100):
+    """Whether the pak magic lies in the last span bytes: an Unreal pak, even with a footer magic_back / footer do not read (GitHub issue #2134: a version 9 footer at
+    0xcd, before that layout was read, left the pak out with no word, and the split of a game that keeps its shaders there ended with none)"""
+    size = f.seek(0, 2); f.seek(max(0, size - span))
+    return struct.pack('<I', PAK_MAGIC) in f.read()
+
 def pak_version(f):
     return magic_back(f)[1]
 

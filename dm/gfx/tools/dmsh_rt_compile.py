@@ -118,7 +118,7 @@ def bindings(msl: str, resources: dict, descriptor_offset: int, *, key: str = KE
             binding.pop('tbx', None)
         if binding['kind'] == abi.KIND_UNKNOWN:
             raise ValueError(f'{key}: unrecognized RT resource {name}')
-        if binding['kind'] in (abi.KIND_CBUF, abi.KIND_IMG_UBO, abi.KIND_DRVCB,
+        if binding['kind'] in (abi.KIND_CBUF, abi.KIND_IMG_UBO, abi.KIND_IMG_PUSH, abi.KIND_DRVCB,
                                 abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_TBUF_UBO,
                                 abi.KIND_SBUF_UBO, abi.KIND_SBUF_PUSH, abi.KIND_UBO_PTR):
             raise ValueError(f'{key}: unsupported ordinary bank resource in RT library: {name}')

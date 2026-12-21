@@ -57,16 +57,26 @@ class BufferImageOffsets(unittest.TestCase):
                   '    texture2d<uint, access::write> cp_i_tcb_4A_r32ui [[id(2)]];\n'
                   '    texture_buffer<uint, access::write> cp_i_cb3_A_r32ui [[id(3)]];\n'
                   '    texture_buffer<uint, access::write> cp_i_tcb_4C_r32ui [[id(4)]];\n'
-                  '};\n')
+                  '    texture2d<float, access::write> cp_i_cb24_44_ [[id(5)]];\n'
+                  '    texture_buffer<uint, access::read_write> cp_i_cb24_48_r32ui [[id(6)]];\n'
+                  '    texture2d<float, access::write> cp_i_cb24_200_ [[id(7)]];\n'
+                  '};\n'
+                  'void f() { cp_i_cb24_48_r32ui.atomic_fetch_add(0, 1u); }\n')
         res = {'sbufs': [], 'images': [
             {'binding': 1, 'cbuf_slot': -1, 'handle': 0x48, 'tbx': 0},
             {'binding': 2, 'cbuf_slot': -1, 'handle': 0x4A},
             {'binding': 3, 'cbuf_slot': 3, 'handle': 0xA, 'tbx': 1},
-            {'binding': 4, 'cbuf_slot': -1, 'handle': 0x4C}]}   # past the table: no index
+            {'binding': 4, 'cbuf_slot': -1, 'handle': 0x4C},   # past the table: no index
+            {'binding': 5, 'cbuf_slot': 24, 'handle': 0x44},
+            {'binding': 6, 'cbuf_slot': 24, 'handle': 0x48, 'tbx': 2}]}
         got = REFLECT('synthetic', 'cs', source, res)
         self.assertEqual([(b['kind'], b.get('tbx')) for b in got],
-                         [(dmsh_abi.KIND_TBIAS, None), (dmsh_abi.KIND_IMG, 0), (dmsh_abi.KIND_IMG, None), (dmsh_abi.KIND_IMG_UBO, 1), (dmsh_abi.KIND_IMG, None)])
-        self.assertEqual([b.get('reg') for b in got[1:]], [0, 1, 0, 2])
+                         [(dmsh_abi.KIND_TBIAS, None), (dmsh_abi.KIND_IMG, 0), (dmsh_abi.KIND_IMG, None), (dmsh_abi.KIND_IMG_UBO, 1), (dmsh_abi.KIND_IMG, None),
+                          (dmsh_abi.KIND_IMG_PUSH, None), (dmsh_abi.KIND_IMG_PUSH, 2), (dmsh_abi.KIND_IMG, None)])
+        self.assertEqual([b.get('reg') for b in got[1:5]], [0, 1, 0, 2])
+        self.assertEqual((got[5]['off'], got[5].get('reg'), got[5].get('atomic')), (0x110, None, None))
+        self.assertEqual((got[6]['off'], got[6].get('reg'), got[6].get('atomic')), (0x120, None, True))
+        self.assertIsNone(got[7].get('reg'))   # past DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE stays unresolved
 
     def test_slot_must_match(self):   # the same handle word in another constant buffer is another image
         res = {'images': [{'binding': 1, 'cbuf_slot': 3, 'handle': 0x48, 'tbx': 0}]}
@@ -323,6 +333,26 @@ class DomainStorageBuffers(unittest.TestCase):
         }
         binds = dmsh_reflect.reflect('test_ds', 'ds', src, res)
         self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
+
+
+class ImagePoolMarks(unittest.TestCase):
+    def test_writable_non_buffer_image_pool_is_marked(self):
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000 [[id(0)]];\n'
+            '    array<texture2d<float, access::read>, 1048576> cp_i2dr_cb0_40000000 [[id(1048576)]];\n'
+            '    array<texture_buffer<uint, access::write>, 1048576> cp_ib_cb0_40000000 [[id(2097152)]];\n'
+            '};\n'
+            'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+            '    spvDescriptorSet0.cp_i2d_cb0_40000000[1u].write(float4(1.0), uint2(0u));\n'
+            '    float4 a = spvDescriptorSet0.cp_i2dr_cb0_40000000[2u].read(uint2(0u));\n'
+            '    spvDescriptorSet0.cp_ib_cb0_40000000[3u].write(uint4(1u), 0u);\n'
+            '}\n'
+        )
+        out = dmsh_reflect.pool_arrays(src)
+        self.assertIn('dm_pool_mark(spvDescriptorSet0.cp_i2d_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_i2dr_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,298 @@
+#include "../vk/hle_vk.m"
+#include <assert.h>
+
+int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
+void *front_metal_layer(void) { return NULL; }
+module_t *module_of(const void *p) { (void)p; return NULL; }
+module_t *g_mod; int g_nmod;
+void svc_thread_dump(void) {}
+uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }
+int dm_opmode(void) { return 1; }
+
+static const uint32_t W = 16, H = 16;
+static VkCommandPool g_pool;
+
+static VkCommandBuffer begin_cb(void) {
+    VkCommandBuffer cb;
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .commandBufferCount = 1};
+    assert(h_vkAllocateCommandBuffers(&g_device, &ai, &cb) == VK_SUCCESS);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    assert(h_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+    return cb;
+}
+
+static VkBuffer make_buf(const void *data, VkDeviceSize size, VkBufferUsageFlags usage) {
+    VkBuffer b;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
+    assert(h_vkCreateBuffer(&g_device, &bi, NULL, &b) == VK_SUCCESS);
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size < 256 ? 256 : size, .memoryTypeIndex = 1};
+    VkDeviceMemory m;
+    assert(h_vkAllocateMemory(&g_device, &ai, NULL, &m) == VK_SUCCESS);
+    assert(h_vkBindBufferMemory(&g_device, b, m, 0) == VK_SUCCESS);
+    if (data) {
+        void *p = NULL;
+        assert(h_vkMapMemory(&g_device, m, 0, size, 0, &p) == VK_SUCCESS);
+        memcpy(p, data, size);
+        h_vkUnmapMemory(&g_device, m);
+    }
+    return b;
+}
+
+static void free_buf(VkBuffer b) {
+    VkDeviceMemory m = b->mem;
+    h_vkDestroyBuffer(&g_device, b, NULL);
+    h_vkFreeMemory(&g_device, m, NULL);
+}
+
+static void check_table_parse(void) {
+    const char *tsv =
+        "# test\n"
+        "0000000000000001\tvert:g:32,20,0=4\t\t/v.spv\n"
+        "0000000000000002\tgeom:1,3,4,2,1\tp:0.0=0\t/g.spv\n"
+        "0000000000000003\tvert:32,0123456789abcdef;g:32,20,0=4\t\t/vt.spv\n"
+        "0000000000000004\tgeom:4,3,4,2,1\t\t/bad_in.spv\n"
+        "0000000000000005\tvert:g:18,20\t\t/bad_stride.spv\n";
+    FILE *f = tmpfile();
+    assert(f);
+    fwrite(tsv, 1, strlen(tsv), f);
+    assert(fseek(f, 0, SEEK_SET) == 0);
+    sh_read_table(f);
+    fclose(f);
+
+    const shinfo *v = sh_find("0000000000000001");
+    assert(v && v->geom_vtx.stride == 32 && v->geom_vtx.pos_desc == 20 && v->geom_vtx.loc_desc[0] == 4 && v->geom_vtx.loc_desc[1] == 0);
+    const shinfo *g = sh_find("0000000000000002");
+    assert(g && g->geom_in == 1 && g->geom_out_prim == 3 && g->geom_max_v == 4 && g->geom_max_p == 2 && g->geom_inv == 1 && g->nres == 1 && g->res[0].kind == 'p');
+    const shinfo *vt = sh_find("0000000000000003");
+    assert(vt && vt->tess_input.stride == 32 && vt->geom_vtx.stride == 32 && vt->geom_vtx.pos_desc == 20);
+    assert(!sh_find("0000000000000004"));
+    assert(!sh_find("0000000000000005"));
+    free(g_sh); g_sh = NULL; g_nsh = 0;
+}
+
+static id<MTLBuffer> run_and_readback(VkCommandBuffer cb, VkImage im) {
+    assert(h_vkEndCommandBuffer(cb) == VK_SUCCESS);
+    subq_t sq = {0};
+    rs_t rs = {.cb = [g_q commandBuffer], .sq = &sq};
+    replay(&rs, cb);
+    NSUInteger row = W * sizeof(uint32_t);
+    id<MTLBuffer> out = [g_dev newBufferWithLength:row * H options:MTLResourceStorageModeShared];
+    assert(out);
+    id<MTLBlitCommandEncoder> be = [rs.cb blitCommandEncoder];
+    [be copyFromTexture:im->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+              sourceSize:MTLSizeMake(W, H, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:0];
+    [be endEncoding]; [rs.cb commit]; [rs.cb waitUntilCompleted];
+    assert(rs.cb.status == MTLCommandBufferStatusCompleted);
+    h_vkFreeCommandBuffers(&g_device, g_pool, 1, &cb);
+    return out;
+}
+
+// End-to-end GPU test of lowered point-to-quad and line-to-quad geometry mesh pipelines.
+static void check_gpu_geometry_draws(void) {
+    NSString *msl =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct VIn { float4 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+        "struct VOut { float4 col; float4 gl_Position; };\n"
+        "struct PC { float2 half_ext; };\n"
+        "struct Params { uint prim_count, verts_per_inst, prims_per_inst, topology, vtx_stride, pos_desc; uint loc_desc[32]; };\n"
+        "struct MOut { float4 gl_Position [[position]]; float4 col [[user(locn0)]]; };\n"
+        "using MeshT = mesh<MOut, void, 4, 2, topology::triangle>;\n"
+        "vertex MOut vk_1111111111111111(VIn in [[stage_in]]) { return {float4(in.pos.x, -in.pos.y, in.pos.z, in.pos.w), in.col}; }\n"
+        "kernel void vk_1111111111111111_tv(VIn in [[stage_in]], uint3 gid [[thread_position_in_grid]], uint3 gsz [[grid_size]], device VOut *out [[buffer(28)]]) {\n"
+        "  device VOut &o = out[gid.y * gsz.x + gid.x]; o.col = in.col; o.gl_Position = in.pos;\n"
+        "}\n"
+        "static float4 load_v4(const device uint *words, uint base, uint desc) {\n"
+        "  uint off = desc >> 4, nw = desc & 15;\n"
+        "  float4 r(0.0);\n"
+        "  if (0 < nw) r.x = as_type<float>(words[base + off + 0]);\n"
+        "  if (1 < nw) r.y = as_type<float>(words[base + off + 1]);\n"
+        "  if (2 < nw) r.z = as_type<float>(words[base + off + 2]);\n"
+        "  if (3 < nw) r.w = as_type<float>(words[base + off + 3]);\n"
+        "  return r;\n"
+        "}\n"
+        // Point -> 4-vertex quad with push-constant half extent; also reads missing loc 1 to verify zero-safe guard.
+        "[[mesh]] void vk_2222222222222222(constant PC &pc [[buffer(0)]], const device uint *inw [[buffer(28)]], const device Params &gp [[buffer(29)]], uint3 wg [[threadgroup_position_in_grid]], MeshT m) {\n"
+        "  if (wg.x >= gp.prim_count) { m.set_primitive_count(0); return; }\n"
+        "  uint base = wg.x * gp.vtx_stride;\n"
+        "  float4 p = load_v4(inw, base, gp.pos_desc);\n"
+        "  float4 c = load_v4(inw, base, gp.loc_desc[0]) + load_v4(inw, base, gp.loc_desc[1]);\n"
+        "  float2 h = pc.half_ext;\n"
+        "  float4 v[4] = { p + float4(-h.x,-h.y,0,0), p + float4(-h.x,h.y,0,0), p + float4(h.x,-h.y,0,0), p + float4(h.x,h.y,0,0) };\n"
+        "  m.set_primitive_count(2);\n"
+        "  for (uint i = 0; i < 4; i++) { v[i].y = -v[i].y; m.set_vertex(i, {v[i], c}); }\n"
+        "  m.set_index(0,0); m.set_index(1,1); m.set_index(2,2);\n"
+        "  m.set_index(3,2); m.set_index(4,1); m.set_index(5,3);\n"
+        "}\n"
+        // Line -> 4-vertex horizontal/vertical band (handles both line list and line strip).
+        "[[mesh]] void vk_3333333333333333(constant PC &pc [[buffer(0)]], const device uint *inw [[buffer(28)]], const device Params &gp [[buffer(29)]], uint3 wg [[threadgroup_position_in_grid]], MeshT m) {\n"
+        "  if (wg.x >= gp.prim_count) { m.set_primitive_count(0); return; }\n"
+        "  uint inst = wg.x / gp.prims_per_inst, pid = wg.x % gp.prims_per_inst;\n"
+        "  uint vi0 = inst * gp.verts_per_inst + (gp.topology == 2 ? pid : pid * 2);\n"
+        "  uint vi1 = vi0 + 1;\n"
+        "  float4 p0 = load_v4(inw, vi0 * gp.vtx_stride, gp.pos_desc);\n"
+        "  float4 p1 = load_v4(inw, vi1 * gp.vtx_stride, gp.pos_desc);\n"
+        "  float4 c0 = load_v4(inw, vi0 * gp.vtx_stride, gp.loc_desc[0]);\n"
+        "  float4 c1 = load_v4(inw, vi1 * gp.vtx_stride, gp.loc_desc[0]);\n"
+        "  float2 h = pc.half_ext;\n"
+        "  float4 v[4] = { p0 + float4(0,-h.y,0,0), p0 + float4(0,h.y,0,0), p1 + float4(0,-h.y,0,0), p1 + float4(0,h.y,0,0) };\n"
+        "  float4 cs[4] = { c0, c0, c1, c1 };\n"
+        "  m.set_primitive_count(2);\n"
+        "  for (uint i = 0; i < 4; i++) { v[i].y = -v[i].y; m.set_vertex(i, {v[i], cs[i]}); }\n"
+        "  m.set_index(0,0); m.set_index(1,1); m.set_index(2,2);\n"
+        "  m.set_index(3,2); m.set_index(4,1); m.set_index(5,3);\n"
+        "}\n"
+        "fragment float4 vk_4444444444444444(MOut in [[stage_in]]) { return in.col; }\n";
+
+    NSError *err = nil;
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_0;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:msl options:opts error:&err];
+    assert(lib && !err);
+    g_lib = lib;
+
+    const char *tsv =
+        "1111111111111111\tvert:g:32,68,0=4\t\t/v.spv\n"
+        "2222222222222222\tgeom:1,3,4,2,1\tp:0.0=0\t/gp.spv\n"
+        "3333333333333333\tgeom:2,3,4,2,1\tp:0.0=0\t/gl.spv\n"
+        "4444444444444444\tfrag\t\t/f.spv\n";
+    FILE *f = tmpfile();
+    assert(f);
+    fwrite(tsv, 1, strlen(tsv), f);
+    assert(fseek(f, 0, SEEK_SET) == 0);
+    sh_read_table(f);
+    fclose(f);
+
+    struct VkShaderModule_T vs = {.si = sh_find("1111111111111111"), .fn = [lib newFunctionWithName:@"vk_1111111111111111"]};
+    struct VkShaderModule_T gp = {.si = sh_find("2222222222222222"), .fn = [lib newFunctionWithName:@"vk_2222222222222222"]};
+    struct VkShaderModule_T gl = {.si = sh_find("3333333333333333"), .fn = [lib newFunctionWithName:@"vk_3333333333333333"]};
+    struct VkShaderModule_T fs = {.si = sh_find("4444444444444444"), .fn = [lib newFunctionWithName:@"vk_4444444444444444"]};
+    memcpy(vs.key, "1111111111111111", 17);
+    memcpy(gp.key, "2222222222222222", 17);
+    memcpy(gl.key, "3333333333333333", 17);
+    memcpy(fs.key, "4444444444444444", 17);
+
+    VkImage im;
+    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    assert(h_vkCreateImage(&g_device, &ici, NULL, &im) == VK_SUCCESS);
+
+    struct VkImageView_T iv = {.tex = im->tex};
+    struct VkRenderPass_T rp = {.natt = 1, .ncol = 1, .depth = -1, .col = {0}, .res = {-1},
+        .att = {{.fmt = VK_FORMAT_R8G8B8A8_UNORM, .load = VK_ATTACHMENT_LOAD_OP_CLEAR, .store = VK_ATTACHMENT_STORE_OP_STORE}}};
+    struct VkFramebuffer_T fb = {.w = W, .h = H, .layers = 1, .n = 1, .v = {&iv}};
+    struct VkPipelineLayout_T pl = {.pc_size = 16};
+
+    VkVertexInputAttributeDescription attrs[2] = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+    };
+    VkVertexInputBindingDescription bind = {0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkPipelineVertexInputStateCreateInfo vi = {.vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &bind,
+        .vertexAttributeDescriptionCount = 2, .pVertexAttributeDescriptions = attrs};
+    VkViewport vp = {0, 0, (float)W, (float)H, 0, 1};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vps = {.viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc};
+    VkPipelineRasterizationStateCreateInfo rs = {.cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE};
+    VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb_st = {.attachmentCount = 1, .pAttachments = &ba};
+
+    // 1. Point-to-quad pipeline (POINT_LIST, non-indexed)
+    VkPipelineShaderStageCreateInfo pt_stages[3] = {
+        {.stage = VK_SHADER_STAGE_VERTEX_BIT, .module = &vs},
+        {.stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = &gp},
+        {.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = &fs},
+    };
+    VkPipelineInputAssemblyStateCreateInfo pt_ia = {.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
+    VkGraphicsPipelineCreateInfo pt_gi = {.stageCount = 3, .pStages = pt_stages, .pVertexInputState = &vi,
+        .pInputAssemblyState = &pt_ia, .pViewportState = &vps, .pRasterizationState = &rs,
+        .pColorBlendState = &cb_st, .layout = &pl, .renderPass = &rp};
+    VkPipeline pt_pipe = pipe_make(&pt_gi);
+    assert(pt_pipe && pt_pipe->pso && pt_pipe->geom);
+
+    // 2. Line-to-quad pipeline (LINE_LIST, indexed with vertexOffset)
+    VkPipelineShaderStageCreateInfo ln_stages[3] = {
+        {.stage = VK_SHADER_STAGE_VERTEX_BIT, .module = &vs},
+        {.stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = &gl},
+        {.stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = &fs},
+    };
+    VkPipelineInputAssemblyStateCreateInfo ln_ia = {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST};
+    VkGraphicsPipelineCreateInfo ln_gi = {.stageCount = 3, .pStages = ln_stages, .pVertexInputState = &vi,
+        .pInputAssemblyState = &ln_ia, .pViewportState = &vps, .pRasterizationState = &rs,
+        .pColorBlendState = &cb_st, .layout = &pl, .renderPass = &rp};
+    VkPipeline ln_pipe = pipe_make(&ln_gi);
+    assert(ln_pipe && ln_pipe->pso && ln_pipe->geom);
+
+    // Vertices: [0] = center point (red); [1] = dummy; [2..3] = horizontal line near bottom (green, y = -0.5)
+    float verts[4][8] = {
+        { 0.0f,  0.5f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f, 1.0f},  // top-center red point (NDC y=+0.5 -> Vulkan y=4)
+        { 0.0f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 0.0f, 1.0f},  // padding for vertexOffset=1
+        {-0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f},  // line start (NDC y=-0.5 -> y=12)
+        { 0.5f, -0.5f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f},  // line end
+    };
+    uint16_t indices[2] = {1, 2};  // + vertexOffset 1 => vertices 2 and 3
+    VkBuffer vb = make_buf(verts, sizeof verts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    VkBuffer ib = make_buf(indices, sizeof indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+
+    VkCommandBuffer cmd = begin_cb();
+    VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
+    VkRenderPassBeginInfo rbi = {.renderPass = &rp, .framebuffer = &fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = 1, .pClearValues = &clear};
+    h_vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkDeviceSize off0 = 0;
+    h_vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &off0);
+    // Point quad at (x=8, y=4): half_ext = (0.25, 0.25) -> covers 4x4 pixels x=[6..9], y=[2..5]
+    float pt_pc[4] = {0.25f, 0.25f, 0, 0};
+    h_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pt_pipe);
+    h_vkCmdPushConstants(cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, pt_pc);
+    h_vkCmdDraw(cmd, 1, 1, 0, 0);
+
+    // Horizontal line band at y=12, x=[4..11]: half_ext.y = 0.25 -> covers 4 rows y=[10..13], x=[4..11]
+    float ln_pc[4] = {0.0f, 0.25f, 0, 0};
+    h_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ln_pipe);
+    h_vkCmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
+    h_vkCmdPushConstants(cmd, &pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, ln_pc);
+    h_vkCmdDrawIndexed(cmd, 2, 1, 0, 1, 0);
+
+    h_vkCmdEndRenderPass(cmd);
+    id<MTLBuffer> out = run_and_readback(cmd, im);
+    const uint32_t *px = out.contents;
+
+    // Verify expanded point quad (red 0xff0000ff) spans multiple pixels around (8,4)
+    int red_count = 0, green_count = 0;
+    for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+        uint32_t p = px[y * W + x];
+        if (p == 0xff0000ff) red_count++;
+        else if (p == 0xff00ff00) green_count++;
+        else if (p != 0xff000000) {
+            fprintf(stderr, "unexpected pixel (%u,%u) = %#010x\n", x, y, p);
+            assert(p == 0xff000000);
+        }
+    }
+    assert(px[0] == 0xff000000);                // corner untouched
+    assert(px[11 * W + 7] == 0xff0000ff);       // inside 4x4 red point quad (Vulkan NDC y=+0.5 -> bottom half y=[10..13])
+    assert(px[12 * W + 8] == 0xff0000ff);
+    assert(red_count == 16);                    // exact 4x4 expanded point
+    assert(px[3 * W + 6] == 0xff00ff00);        // inside 8x4 green line quad (Vulkan NDC y=-0.5 -> top half y=[2..5])
+    assert(px[4 * W + 9] == 0xff00ff00);
+    assert(green_count == 32);                  // exact 8x4 expanded line
+
+    h_vkDestroyPipeline(&g_device, pt_pipe, NULL);
+    h_vkDestroyPipeline(&g_device, ln_pipe, NULL);
+    free_buf(vb); free_buf(ib);
+    h_vkDestroyImage(&g_device, im, NULL);
+    g_lib = nil;
+    free(g_sh); g_sh = NULL; g_nsh = 0;
+}
+
+int main(void) {
+    dev_init();
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    assert(h_vkCreateCommandPool(&g_device, &pci, NULL, &g_pool) == VK_SUCCESS);
+    check_table_parse();
+    check_gpu_geometry_draws();
+    h_vkDestroyCommandPool(&g_device, g_pool, NULL);
+    printf("t_vk_geom: PASS\n");
+    return 0;
+}

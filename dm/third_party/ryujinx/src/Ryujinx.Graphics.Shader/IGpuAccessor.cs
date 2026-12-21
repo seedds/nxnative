@@ -99,6 +99,13 @@ namespace Ryujinx.Graphics.Shader
         SetBindingPair CreateTextureBinding(int count, bool isBuffer);
 
         /// <summary>
+        /// Gets the binding number of an acceleration structure slot (NVN2 Ampere inline RayQuery).
+        /// </summary>
+        /// <param name="slot">Stage acceleration structure slot index</param>
+        /// <returns>Binding number</returns>
+        SetBindingPair CreateAccelerationStructureBinding(int slot) => new(0, 0);
+
+        /// <summary>
         /// Gets the set index for an additional set, or -1 if there's no extra set available.
         /// </summary>
         /// <returns>Extra set index, or -1 if not available</returns>

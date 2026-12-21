@@ -1,5 +1,6 @@
 #import "nvn_gpuarchiver.h"
 
+#include <TargetConditionals.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -124,6 +125,11 @@ int nvn_gpuarchiver_remove(NSString *dir, NSArray<NVNGPUArchiverFolder *> *old) 
 NSArray<NVNGPUArchiverFolder *> *nvn_gpuarchiver_claim(NSString *dir, int *fd) {
     *fd = -1;
     if (!dir || ![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
+#if TARGET_OS_IPHONE
+    // iOS runs one process per app container and terminates a suspended app holding a file lock (RunningBoard 0xdead10cc):
+    // snapshot earlier runs' folders before the first serializer without opening or holding gpuarchiver.lock.
+    return ga_list(dir);
+#else
     int f = open([dir.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpuarchiver.lock"].fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (f < 0) return nil;
     NSArray<NVNGPUArchiverFolder *> *old = flock(f, LOCK_EX | LOCK_NB) ? nil : ga_list(dir);
@@ -131,4 +137,5 @@ NSArray<NVNGPUArchiverFolder *> *nvn_gpuarchiver_claim(NSString *dir, int *fd) {
     if (r) { close(f); return nil; }
     *fd = f;
     return old;
+#endif
 }

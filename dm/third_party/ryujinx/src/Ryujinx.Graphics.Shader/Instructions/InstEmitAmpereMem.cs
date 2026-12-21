@@ -26,6 +26,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             x(0x981, InstName.Ldg, ALdg, N);
             x(0x381, InstName.Ldg, ALdg, N);
+            x(0x8b8, InstName.Ldg, AUldg, N, uniform: true);
             x(0xf8c, InstName.Atoms, AAtoms, N);
             x(0x986, InstName.Stg, AStg, N, writesRd: false);
             x(0x386, InstName.Stg, AStg, N, writesRd: false);
@@ -484,6 +485,102 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
 
                 context.Copy(Register(x.Rd + index, RegisterType.Gpr), value);
+            }
+
+            if (lblSkip != null)
+            {
+                context.MarkLabel(lblSkip);
+            }
+        }
+
+        // ULDG URd, [URa + imm32], !UPs (0x8b8): uniform global load through a 64-bit uniform address pair {URa + 1:URa} + signed 32-bit offset,
+        // size 73..76 (LsSize), zero-out uniform predicate at 87..90 when bit 91 is set (true = zero URd and skip load; false = load into URd).
+        // Assassin's Creed Shadows compute shaders (122 shaders, 496 sites) emit this for bounds-checked uniform buffer/SSBO loads where UPs holds
+        // the out-of-bounds test (size < offset + 4, or offset < 0 || ANY(offset + 4 > size)) and URd == URa.
+        public static void AUldg(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (!x.Bit(91) || x.Bits(64, 73) != 0 || x.Bits(76, 87) != 0 || x.Bits(92, 96) != 0)
+            {
+                throw AFail(context, $"ULDG form {x.Bits(64, 96):x8}");
+            }
+
+            LsSize size = (LsSize)x.Bits(73, 76);
+            int count = GetVectorCount(size);
+            StorageKind storageKind = GetStorageKind(size);
+
+            int urd = ARd(x, uniform: true);
+            int ura = x.Bits(24, 30);
+            int baseOffset = (int)x.Imm32;
+
+            // Read the 64-bit address before zeroing or writing URd: in all observed sites URd == URa.
+            Operand addrLo = ura == RegisterConsts.UniformZeroIndex ? Const(0) : Register(ura, RegisterType.Uniform);
+            Operand addrHi = ura + 1 >= RegisterConsts.UniformZeroIndex ? Const(0) : Register(ura + 1, RegisterType.Uniform);
+            (Operand[] los, Operand[] his) = (new Operand[count], new Operand[count]);
+
+            for (int index = 0; index < count; index++)
+            {
+                int offset = baseOffset + index * 4;
+                Operand lo = addrLo;
+                Operand hi = addrHi;
+
+                if (offset != 0)
+                {
+                    Operand sum = context.IAdd(lo, Const(offset));
+                    Operand carry = offset > 0
+                        ? context.ConditionalSelect(context.ICompareLessUnsigned(sum, lo), Const(1), Const(0))
+                        : context.ConditionalSelect(context.ICompareGreaterUnsigned(sum, lo), Const(-1), Const(0));
+
+                    hi = context.IAdd(hi, carry);
+                    lo = sum;
+                }
+
+                (los[index], his[index]) = (context.Copy(lo), context.Copy(hi));
+            }
+
+            Operand zeroPred = null;
+            int up = x.Bits(87, 90);
+            bool upInv = x.Bit(90);
+
+            if (up != RegisterConsts.PredicateTrueIndex || !upInv)
+            {
+                zeroPred = APred(context, x, 87, 90, uniform: true);
+            }
+
+            Operand lblSkip = null;
+
+            if (zeroPred != null)
+            {
+                for (int index = 0; index < count && urd + index < RegisterConsts.UniformZeroIndex; index++)
+                {
+                    context.Copy(ADestReg(urd + index, uniform: true), Const(0));
+                }
+
+                lblSkip = Label();
+                context.BranchIfTrue(lblSkip, zeroPred);
+            }
+
+            bool vector = count > 1 && storageKind == StorageKind.GlobalMemory && urd + count <= RegisterConsts.UniformZeroIndex;
+            int group = vector ? ++context.GlobalVectorGroups : 0;
+
+            for (int index = 0; index < count; index++)
+            {
+                if (urd + index >= RegisterConsts.UniformZeroIndex)
+                {
+                    break;
+                }
+
+                Operand value = context.Load(storageKind, los[index], his[index]);
+
+                if (vector && value.AsgOp is Operation load)
+                {
+                    load.GlobalVectorCount = count;
+                    load.GlobalVectorWord = index;
+                    load.GlobalVectorGroup = group;
+                }
+
+                context.Copy(ADestReg(urd + index, uniform: true), value);
             }
 
             if (lblSkip != null)
@@ -1123,9 +1220,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         if (plainFetch)
                         {
-                            Operand fetchX = sources[^1];
-                            sources[^1] = context.BitwiseAnd(fetchX, Const(0x3FFF));
-                            sources.Add(context.ShiftRightU32(fetchX, Const(14)));
+                            sources.Add(Const(0));
                             flags |= TextureFlags.RowWrap;
                             context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(handle);
                         }

@@ -12,6 +12,9 @@
   templates hold NVN control sections (+0x20 its length, 0x880) each followed directly by its code area (length at control +0x704).
 · Version 27 (Assassin's Creed III Remastered and The Rebel Collection): the Scimitar chained tables, with the first table pointer at data header +0x24, 20-byte index rows {u64 offset, u64 ID, u32 full size},
   and 0xc0-byte name records. Type 0 (LZO1X) blocks have a u16 chunk count and either u16 (block v1) or u32 (block v2) sizes. Material templates contain complete BNSH files.
+· Version 42 (Anvil, Assassin's Creed Shadows, Switch 2): 'scimitar\\0', u32 42, u64 data header offset; the data header holds u32 count at +0 and u64 first index header at +0x1c; each chained
+  index header {u32 count, u64 index table offset, u64 next or -1} points at 24-byte rows {u64 offset, u64 file ID, u32 size, u32 type ID}. Entries use the same Oodle container blocks as v28;
+  entries with type ID 0x7af98a66 (in *_nvn.forge) hold 'NVN2' single-stage shader records (shader_split.py anvil_nvn2_shaders).
 Used by shader_split.py (forge_jobs, forge_shaders)."""
 import ctypes
 import ctypes.util
@@ -23,7 +26,9 @@ import sys
 MAGIC, BLOCK = b'scimitar\0', bytes.fromhex('33aafb5799fa0410')
 SCIMITAR_LZO_VERSION = 27
 SCIMITAR_VERSIONS = frozenset((25, SCIMITAR_LZO_VERSION, 31))
-ANVIL_VERSIONS = frozenset((28,))
+ANVIL_V42_VERSION = 42
+ANVIL_V42_SHADER_TYPE = 0x7af98a66
+ANVIL_VERSIONS = frozenset((28, ANVIL_V42_VERSION))
 KNOWN_VERSIONS = SCIMITAR_VERSIONS | ANVIL_VERSIONS
 OODLE = {4: 'Mermaid', 6: 'Leviathan'}   # v25/v31 block types: Oodle compressors (stored chunks in either)
 LZO = {0: 'LZO1X'}
@@ -47,6 +52,7 @@ def entries(d, what='forge'):
     """A .forge file's entries in index order:
     · versions 25 / 27 / 31: [(offset, full entry size, name)]
     · version 28: [(offset, size, file ID)]
+    · version 42: [(offset, size, file ID, type ID)]
     Raises ValueError on any unknown version or out-of-bounds table/entry."""
     ver = version(d, what)
     if len(d) < 0x15: raise ValueError(f'{what}: the header runs past the end')
@@ -74,19 +80,27 @@ def entries(d, what='forge'):
         if len(out) != count: raise ValueError(f'{what}: {len(out)} entries in the tables, the header counts {count}')
         return out
     if ver in ANVIL_VERSIONS:
+        v42 = ver == ANVIL_V42_VERSION
+        hdr_off, ih_size, row_size = (0x1c, 0x14, 24) if v42 else (0x24, 0x18, 20)
         hdr = struct.unpack_from('<Q', d, 13)[0]
-        if not 0x15 <= hdr <= len(d) - 0x2c: raise ValueError(f'{what}: the data header at {hdr:#x} is outside the file')
-        count, ih = struct.unpack_from('<I', d, hdr)[0], struct.unpack_from('<Q', d, hdr + 0x24)[0]
+        if not 0x15 <= hdr <= len(d) - hdr_off - 8: raise ValueError(f'{what}: the data header at {hdr:#x} is outside the file')
+        count, ih = struct.unpack_from('<I', d, hdr)[0], struct.unpack_from('<Q', d, hdr + hdr_off)[0]
         out, seen = [], set()
         while ih != 0xffffffffffffffff:
-            if ih in seen or not 0 <= ih <= len(d) - 0x18: raise ValueError(f'{what}: index header {ih:#x} is outside the file or chained twice')
+            if ih in seen or not 0 <= ih <= len(d) - ih_size: raise ValueError(f'{what}: index header {ih:#x} is outside the file or chained twice')
             seen.add(ih)
-            cnt, _, tab, nxt = struct.unpack_from('<IIQQ', d, ih)
-            if not (0 <= tab and tab + 20 * cnt <= len(d)): raise ValueError(f'{what}: index table at {tab:#x} runs past the end')
+            if v42: cnt, tab, nxt = struct.unpack_from('<IQQ', d, ih)
+            else: cnt, _, tab, nxt = struct.unpack_from('<IIQQ', d, ih)
+            if not (0 <= tab and tab + row_size * cnt <= len(d)): raise ValueError(f'{what}: index table at {tab:#x} runs past the end')
             for i in range(cnt):
-                off, fid, size = struct.unpack_from('<QQI', d, tab + 20 * i)
-                if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
-                out.append((off, size, fid))
+                if v42:
+                    off, fid, size, tid = struct.unpack_from('<QQII', d, tab + 24 * i)
+                    if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
+                    out.append((off, size, fid, tid))
+                else:
+                    off, fid, size = struct.unpack_from('<QQI', d, tab + 20 * i)
+                    if not (0 <= off and size <= len(d) - off): raise ValueError(f'{what}: entry {len(out)} ({off:#x}, {size:#x} bytes) is outside the file')
+                    out.append((off, size, fid))
             ih = nxt
         if len(out) != count: raise ValueError(f'{what}: the index tables list {len(out)} files, the data header {count}')
         return out

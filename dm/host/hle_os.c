@@ -73,7 +73,11 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
 // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+uint64_t guest_ticks(void) {
+    uint64_t t = dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625;
+    dm_clock_ticks[dm_clock_reads & 3] = t;
+    return t;
+}
 __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
@@ -115,6 +119,7 @@ static void guest_wait_for(unsigned mask) {
 }
 // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
 __thread uint64_t dm_clock_reads;
+__thread uint64_t dm_clock_ticks[4];
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
     if (!atomic_load(&g_gfz_wait)) return;

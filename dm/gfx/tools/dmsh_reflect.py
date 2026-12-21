@@ -163,6 +163,13 @@ def decode_ubo_img(name):
     m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
     return (int(m.group(1)) - 3, int(m.group(2), 16) * 4) if m and 3 <= int(m.group(1)) <= 16 else None
 
+def decode_push_img(name):
+    """An image whose handle the game pushed into NVN2 push constants (<stage>_i_cb24_<word>_<format>: Capcom RE Engine Switch 2 compute shaders). Returns byte offset in c[24]"""
+    m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
+    if not m or int(m.group(1)) != abi.PUSH_BANK: return None
+    off = int(m.group(2), 16) * 4
+    return off if off + 4 <= abi.PUSH_BLOCKS * abi.PUSH_SIZE else None
+
 def buffer_image_bias(name, res):
     """A buffer image's or buffer texture's index in the offset table (dmsh_abi.h DMSH_TBIAS_BANK), which the translator gives it as "tbx" (TranslationFlags.MetalBufferImageBias),
     found by the constant buffer slot and the handle its name carries (<stage>_i_cb<slots>_<handle>_<format> for an image, <stage>_t_cb<slots>_<handle> for a texture, <stage>_tb_...
@@ -408,13 +415,26 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_buffer
 
 ROW_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod)
 {
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
     constant auto* b = p->buffers;
     uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
     if (lead != uint(-1)) {
         uint c = xy.x | (xy.y << 14);
-        return (&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1));
+        return as_type<R>((&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
     }
-    constant auto* r = p->rows;
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&ub->e[0])[dm_pool_mark(ub, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&sb->e[0])[dm_pool_mark(sb, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
     return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);
 }
 
@@ -461,9 +481,11 @@ def pool_arrays(src):
     def to_pointer(m):
         if int(m.group(3)) < POOL_MIN or not (pool_fallback(m.group(4)) or decode_ubo_tex(m.group(4).removesuffix('Smplr'))): return m.group(0)
         if pool_image(m.group(4)) and not pool_fallback(m.group(4)): raise ValueError(f'{m.group(4)}: a table of images from a uniform buffer')
-        # element, length, marked (a texture pool's reads; an image pool's are not: the host fills it with every image-flagged texture, nvn_mtl.m img_pool_gpu)
+        # element, length, marked (texture pools and writable non-buffer image pools: image pool marks track GPU writes to compressed-alias textures without copying every unrelated dispatch)
         name = m.group(4)
-        pools[name] = (m.group(2), int(m.group(3)), m.group(2) != 'sampler' and not pool_image(name) and pool_fallback(name) and not pool_row_fetch(name))
+        el_ty = m.group(2)
+        is_rw_img = pool_image(name) and ('access::write' in el_ty or 'access::read_write' in el_ty) and 'texture_buffer<' not in el_ty
+        pools[name] = (el_ty, int(m.group(3)), ((el_ty != 'sampler' and not pool_image(name)) or is_rw_img) and pool_fallback(name) and not pool_row_fetch(name))
         return f'{m.group(1)}constant spvPool_{m.group(4)}* {m.group(4)} [[id('
     members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body.group(1), flags=re.M)
     if not pools: return src
@@ -488,8 +510,10 @@ def pool_arrays(src):
             if not element:
                 raise ValueError(f'{nm}: unexpected wrapped 1D texture type {el}')
             structs += f'struct spvPoolRows_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
-            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<{element[1]}>, 1> e;\n}};\n\n'
-            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n}};\n\n'
+            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolUBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<uint>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolSBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<int>, 1> e;\n}};\n\n'
+            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n    constant spvPoolUBuffers_{nm}* ubuffers;\n    constant spvPoolSBuffers_{nm}* sbuffers;\n}};\n\n'
         else:
             bias = '    uint bias;\n' if 'texture_buffer<' in el else ''
             structs += f'struct spvPool_{nm}\n{{\n    uint n;\n{bias}    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
@@ -573,6 +597,8 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, bank=n)
         elif sb := re.fullmatch(r'[a-z]+_s(\d+)', nm):
             e.update(kind=abi.KIND_SBUF, index=int(sb.group(1)))
+        elif acc := re.fullmatch(r'[a-z]+_as_(\d+)', nm):
+            e.update(kind=abi.KIND_AS, reg=int(acc.group(1)))
         elif not ty.startswith('array<') and (sep := decode_ubo_samp_id(nm.removesuffix('Smplr'))) and (ty == 'sampler' or sep[0] is not None):
             texture, sampler = sep
             if ty == 'sampler':
@@ -593,6 +619,10 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_TEX_UBO, reg=ut[0], off=ut[1], **({'soff': us[1], 'sreg': us[0]} if other else {}))
         elif decode_ubo_img(nm):
             e.update(kind=abi.KIND_IMG_UBO, reg=decode_ubo_img(nm)[0], off=decode_ubo_img(nm)[1])   # pyright: ignore[reportOptionalSubscript]  (not None: tested above)
+            if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
+            if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif (po := decode_push_img(nm)) is not None:
+            e.update(kind=abi.KIND_IMG_PUSH, off=po)
             if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
             if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
         elif c2d := c2_slot_array(nm, ty, res):   # proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)

@@ -115,6 +115,20 @@ static void blk_cb(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent ev, size_t m
     (void)data; (void)minsz; if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;
     P(nvnCommandBufferAddCommandMemory)(c, &g_blkpool, (ptrdiff_t)g_blkoff, 64); g_blkoff += 64;
 }
+typedef struct { NVNmemoryPool *pool; NVNsync *sync; size_t off, cap, seg_off; int calls, wraps; } ring_cb_ctx;
+static void ring_fence_cb(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent ev, size_t minsz, void *data) {
+    (void)minsz;
+    ring_cb_ctx *ctx = (ring_cb_ctx *)data;
+    if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;
+    ctx->calls++;
+    size_t used = P(nvnCommandBufferGetCommandMemoryUsed)(c);
+    size_t pos = ctx->seg_off + used;
+    if (ctx->sync) P(nvnCommandBufferFenceSync)(c, ctx->sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    size_t rem = pos < ctx->cap ? ctx->cap - pos : 0;
+    if (rem < 512) { pos = 0; rem = ctx->cap; ctx->wraps++; }
+    ctx->seg_off = pos;
+    P(nvnCommandBufferAddCommandMemory)(c, ctx->pool, (ptrdiff_t)pos, rem);
+}
 // A list of an optional bind first (lead), a 400-byte SetViewports (larger than 64 bytes), then VP_NB binds of fragment UBO i & 15 at 0x10000 × (i + 1) + tag; and how many of those binds it replays
 enum { VP_NB = 40 };
 static NVNcommandHandle rec_vp_binds(NVNcommandBuffer *c, int lead, uint64_t tag) {
@@ -1547,6 +1561,70 @@ int main(void) {
         uint64_t sum = 0; for (int i = 0; i < g_nhostseg; i++) sum += g_hostseg[i].n;
         EXPECT("the cap counts every segment's bytes", sum, g_hostseg_bytes);
         P(nvnCommandBufferFinalize)(&c4); P(nvnCommandBufferFinalize)(&c5); P(nvnMemoryPoolFinalize)(&dp);
+    }
+
+    // 5b'''. FenceSync / WaitSync record as CTL_SYNC control entries (no command memory): a game whose OUT_OF_COMMAND_MEMORY callback calls
+    //        nvnCommandBufferFenceSync before AddCommandMemory (Cars 3: Driven to Win) must not recurse, and CallCommands / CopyCommands /
+    //        nvn_rec_linear / queue replay must preserve the sync tokens in order.
+    {
+        static uint8_t rmem[16384] __attribute__((aligned(4096))), rctl[4096], rctl2[4096], rctl3[4096], dst_b[4096] __attribute__((aligned(4096)));
+        NVNmemoryPoolBuilder mb; NVNmemoryPool rp, dp;
+        P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, rmem, sizeof rmem); P(nvnMemoryPoolInitialize)(&rp, &mb);
+        P(nvnMemoryPoolBuilderSetStorage)(&mb, dst_b, sizeof dst_b); P(nvnMemoryPoolInitialize)(&dp, &mb);
+        NVNsync sf, sw; P(nvnSyncInitialize)(&sf, &dev); P(nvnSyncInitialize)(&sw, &dev);
+        ring_cb_ctx rctx = { &rp, &sf, 0, sizeof rmem, sizeof rmem - 832, 0, 0 };
+        NVNcommandBuffer cr, ccall, ccopy;
+        P(nvnCommandBufferInitialize)(&cr, &dev); P(nvnCommandBufferAddControlMemory)(&cr, rctl, sizeof rctl);
+        P(nvnCommandBufferSetMemoryCallback)(&cr, ring_fence_cb); P(nvnCommandBufferSetMemoryCallbackData)(&cr, &rctx);
+        // Grant an 832 B (0x340) tail (>= 512 B MIN_COMMAND_SIZE), then issue a 1,856 B UpdateUniformBuffer (Cars 3's exact pattern):
+        // UpdateUniformBuffer must split within MIN_COMMAND_SIZE so the callback sees remaining < 512, fences without recursing, and wraps cleanly with 0 host segments.
+        size_t hostseg_before = g_nhostseg;
+        P(nvnCommandBufferAddCommandMemory)(&cr, &rp, (ptrdiff_t)rctx.seg_off, 832);
+        P(nvnCommandBufferBeginRecording)(&cr);
+        P(nvnCommandBufferWaitSync)(&cr, &sw);
+        EXPECT("WaitSync takes no command memory", 0, P(nvnCommandBufferGetCommandMemoryUsed)(&cr));
+        uint8_t pat[1856]; for (size_t i = 0; i < sizeof pat; i++) pat[i] = (uint8_t)((i * 37 + 13) & 0xff);
+        memset(dst_b, 0, sizeof dst_b);
+        P(nvnCommandBufferUpdateUniformBuffer)(&cr, (NVNbufferAddress)(uintptr_t)dst_b, sizeof dst_b, 0, sizeof pat, pat);
+        NVNcommandHandle hr = P(nvnCommandBufferEndRecording)(&cr);
+        EXPECT("ring callback ran once without recursing on FenceSync", 1, rctx.calls);
+        EXPECT("ring callback wrapped cleanly once remaining < 512 B", 1, rctx.wraps);
+        EXPECT("splitting UpdateUniformBuffer lent no host segment", hostseg_before, g_nhostseg);
+        // Verify nvn_rec_linear preserves OP_WAIT_SYNC, OP_FENCE_SYNC, and OP_UPDATE_UB
+        size_t lsz = 0; uint8_t *lin = nvn_rec_linear(hr, &lsz);
+        int saw_wait = 0, saw_fence = 0, saw_ub = 0;
+        for (size_t off = 0; off + 8 <= lsz; ) {
+            op_hdr h; memcpy(&h, lin + off, 8);
+            if (h.op == OP_END) break;
+            if (h.op == OP_WAIT_SYNC) saw_wait++;
+            if (h.op == OP_FENCE_SYNC) saw_fence++;
+            if (h.op == OP_UPDATE_UB) saw_ub++;
+            off += h.size;
+        }
+        free(lin);
+        EXPECT("linearized list has 1 WaitSync", 1, saw_wait);
+        EXPECT("linearized list has 1 FenceSync", 1, saw_fence);
+        EXPECT("linearized list split UpdateUniformBuffer into >= 2 chunks", 1, saw_ub >= 2);
+        // Verify CallCommands and CopyCommands both preserve CTL_SYNC and replay writes all 1,856 bytes
+        P(nvnCommandBufferInitialize)(&ccall, &dev); P(nvnCommandBufferAddControlMemory)(&ccall, rctl2, sizeof rctl2);
+        P(nvnCommandBufferBeginRecording)(&ccall); P(nvnCommandBufferCallCommands)(&ccall, 1, &hr);
+        NVNcommandHandle hcall = P(nvnCommandBufferEndRecording)(&ccall);
+        P(nvnQueueSubmitCommands)(&q, 1, &hcall); P(nvnQueueFinish)(&q);
+        EXPECT("CallCommands + split UpdateUniformBuffer copied all 1,856 bytes", 0, memcmp(dst_b, pat, sizeof pat));
+        EXPECT("FenceSync in CTL_SYNC signaled the sync object", 0, P(nvnSyncWait)(&sf, 0));
+        memset(dst_b, 0, sizeof dst_b);
+        NVNsync sf2; P(nvnSyncInitialize)(&sf2, &dev);
+        P(nvnCommandBufferInitialize)(&ccopy, &dev); P(nvnCommandBufferAddControlMemory)(&ccopy, rctl3, sizeof rctl3);
+        P(nvnCommandBufferAddCommandMemory)(&ccopy, &rp, 4096, 4096);
+        P(nvnCommandBufferBeginRecording)(&ccopy); P(nvnCommandBufferCopyCommands)(&ccopy, 1, &hr);
+        P(nvnCommandBufferFenceSync)(&ccopy, &sf2, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle hcopy = P(nvnCommandBufferEndRecording)(&ccopy);
+        P(nvnQueueSubmitCommands)(&q, 1, &hcopy); P(nvnQueueFinish)(&q);
+        EXPECT("CopyCommands preserved split UpdateUniformBuffer bytes", 0, memcmp(dst_b, pat, sizeof pat));
+        EXPECT("FenceSync after CopyCommands signaled sf2", 0, P(nvnSyncWait)(&sf2, 0));
+        P(nvnCommandBufferFinalize)(&cr); P(nvnCommandBufferFinalize)(&ccall); P(nvnCommandBufferFinalize)(&ccopy);
+        P(nvnSyncFinalize)(&sf); P(nvnSyncFinalize)(&sf2); P(nvnSyncFinalize)(&sw);
+        P(nvnMemoryPoolFinalize)(&rp); P(nvnMemoryPoolFinalize)(&dp);
     }
 
     // 5b. Sync must hold the CPU back: first queue 24 copies of 64 MiB to keep the GPU busy, with the last one copying src to dst;

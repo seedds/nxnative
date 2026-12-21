@@ -498,10 +498,23 @@ static void bindless_image_pool_decompress_ounce(void) {
     mtl_reg_tex(ID_N1,&tn1,NULL); mtl_reg_tex(ID_N2,&tn2,NULL);
     nvn_rbind rb={.kind=NVN_RB_IMGP, .dtt=(uint8_t)MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .rw=1};
     NvShader *sh=[NvShader new]; sh->rf.nb=1; sh->rf.b[0]=rb;
+    // Also create a compressed depth resolution family (non-writable by image pools) so g_image_heap_comp_n stays > 0,
+    // and verify image_prepare_shader never calls img_pool_ids() to scan g_treg.
+    tex_t td1=image(&pool,999214,64,64), td2=image(&pool,999215,128,128);
+    td1.off = 8<<20; td1.mem = (uint8_t *)pool.mem + td1.off; td1.d.format = NVN_FORMAT_DEPTH32F; td1.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    td2.off = 8<<20; td2.mem = (uint8_t *)pool.mem + td2.off; td2.d.format = NVN_FORMAT_DEPTH32F; td2.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    nvn_tex_layout(&td1.d, &td1.L); nvn_tex_layout(&td2.d, &td2.L);
+    mtl_tex_init(&td1); mtl_tex_init(&td2);
+    id<MTLTexture> md1=tex_mtl(&td1);
+    NvImageHeap *od0=fam_owner(md1,NULL);
+    CHECK(od0 && od0->compressed,"ounce depth family starts compressed");
+    uint64_t ipool_rg_before = g_ipool_ids_rg;
     image_prepare_shader(sh, 5);
+    CHECK(g_ipool_ids_rg == ipool_rg_before, "ounce image_prepare_shader inspects live compressed families without calling img_pool_ids()");
     id<MTLTexture> ms1=tex_mtl(&ts), mb1=tex_mtl(&tb);
     NvImageHeap *o1=fam_owner(ms1,NULL);
     CHECK(o1 && !o1->compressed && fam_owner(mb1,NULL)==o1,"ounce image_prepare_shader decompresses implicit compressed family");
+    CHECK(od0->compressed, "ounce image_prepare_shader leaves non-writable depth compressed family untouched");
     CHECK(!ms1.allowGPUOptimizedContents && !mb1.allowGPUOptimizedContents,"ounce migrated family textures are uncompressed");
     CHECK(!tex_made(&tn1) && !tex_made(&tn2),"ounce image_prepare_shader does not materialize unused implicit textures");
     id<MTLBuffer> out=read_image(ms1); uint32_t *p=out.contents; int intact=1;
@@ -525,6 +538,7 @@ static void bindless_image_pool_decompress_ounce(void) {
     mtl_reg_tex(ID_S,NULL,NULL); mtl_reg_tex(ID_B,NULL,NULL);
     mtl_reg_tex(ID_N1,NULL,NULL); mtl_reg_tex(ID_N2,NULL,NULL);
     mtl_tex_release(&ts); mtl_tex_release(&tb); mtl_tex_release(&tn1); mtl_tex_release(&tn2);
+    mtl_tex_release(&td1); mtl_tex_release(&td2);
     mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
     g_test_ounce = prev_ounce;
 }

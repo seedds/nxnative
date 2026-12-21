@@ -634,9 +634,9 @@ static int geo_mesh_take(id<MTL4RenderCommandEncoder> en) {
 // The geometry stage's block of the last mesh draw (geo_mesh_encode) and the stage's non-UBO/SSBO binding generation when that draw ended (geo_mesh_draw):
 // the next mesh draw of the same lean shader with that generation unchanged patches that block (g_args_geo_only) instead of encoding it in full.
 static struct { const void *sh, *ab; size_t off; uint64_t gen; } g_gme;
-// The draw itself (draw() calls it with its pipeline, the vertex and fragment arguments and the pulling layout bound): the kernel's arguments, with vb_info
-// m0 = (0, 1 instance) and m1.x = the draw's triangles, and the draw's index source
-static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
+// Bind the geometry stage's arguments before draw_body()'s pass-end check so a texture upgrade in encode_args
+// re-encodes the draw in a fresh render pass instead of drawing onto the ended pass / active blit compute encoder.
+static void geo_mesh_bind(id<MTLRenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
     uint32_t tris = g_geo_mesh.a.count / 3;
     __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u(64, &b); (void)b;
@@ -650,9 +650,13 @@ static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     int geo_patch = !g_res_check_on && g_gme.sh == (__bridge const void *)lean && g_gme.gen == g_args_ngen[2] && sblen_ok && lean->ab_buf && (__bridge const void *)lean->ab_buf == g_gme.ab && lean->ab_off == g_gme.off;
     if (!geo_patch) args_dirty(2);
     g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty(2);
-    ad_draw_stage(lean, 2);
-    g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0;
+    if ((id)g_enc == (id)en) { g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0; }
     memcpy(g_geo_bind, save, sizeof save);
+}
+// The draw itself (draw_body() calls it with its pipeline, vertex/geometry/fragment arguments and pulling layout bound)
+static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
+    id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
+    uint32_t tris = g_geo_mesh.a.count / 3;
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
     enc_r_mesh_table(en);
     uint32_t pg = g_geo_mesh.prims;
@@ -674,6 +678,7 @@ static NSUInteger mtk_payload_len(const NvShader *ts) { return !ts ? 16 : mtk_sp
 static void draw_(const p_draw *dw, const p_draw_idx *di);
 static uint64_t g_mtk_n, g_mtk_wait;
 static nvn_hmap g_pso_mtk = {.klen = sizeof(pso_key)};   // only the submit thread uses it: prewarm workers build pipelines (mtk_build) and the submit thread claims them (warm_claim)
+static nvn_hmap g_pso_mtk_evict = {.klen = sizeof(pso_key)}, g_pso_mtk_warm = {.klen = sizeof(pso_key)};
 // A mesh pipeline must have a fragment function, where a vertex one need not (validateWithDevice). A task / mesh program with no pixel shader draws depth only (Ocarina of Time's foliage shadows).
 // Noted for Metal 4 (fn4_note) and tagged with lib_tag so depth-only mesh pipelines get a stable archive key (arch_key), enter indexed archives, and do not invalidate warm_keys.bin (#4007)
 static id<MTLFunction> mtk_nop_fragment(void) {
@@ -775,22 +780,27 @@ static void mtk_bind_key(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs) {
     k->vs = (__bridge void *)ms; k->fs = (__bridge void *)fs;
     k->fsfn = (__bridge void *)(ts ? ts->fn : ms ? ms->fn : nil);   // the third function, distinct from a specialized fragment
 }
-static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps) {
+static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<MTLRenderPipelineState> ps, int archived) {
     if (!ms || !ms->fn || !ps) return;
     mtk_bind_key(k, ts, ms, fs);
-    id current = hm_get_id(&g_pso_mtk, k);
-    if (!current || current == NSNull.null) hm_put_id(&g_pso_mtk, k, ps);
+    id current = (__bridge id)pso_gen_peek(&g_pso_mtk, &g_pso_mtk_warm, k);
+    if (!current || current == NSNull.null) pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, k, ps, archived && !g_compact_enabled);
 }
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
+    if (fs && fs->rf.pv_mask && !pv_hw()) {
+        static int pv_mtk_red;
+        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+)", ms->key, fs->key);
+    }
     pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     k.border |= border_need(ts, 3);
     if (ts && ts->rf.pool && pool_mark_off()) k.pool_mark_off = 1;
     k.sparse |= sbuf_sparse_need_sh(ts, 3);
+    k.sb_checked = sb_checked_need3(ts, ms, fs);
     memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);
     mtk_bind_key(&k, ts, ms, fs);
-    id ps = hm_get_id(&g_pso_mtk, &k);
+    id ps = (__bridge id)pso_gen_get(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k);
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
@@ -800,9 +810,10 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
              error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats");
-        hm_put_id(&g_pso_mtk, &k, NSNull.null); return nil;
+        pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, NSNull.null, 0); return nil;
     }
-    hm_put_id(&g_pso_mtk, &k, ps);
+    int evictable = archived && !(g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed));
+    pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &k, ps, evictable);
     k.fsfn = NULL;   // The third function has its own key column; this is not a specialized fragment.
     pso_skey sk; char hex[sizeof sk * 2 + 1];
     pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
@@ -861,11 +872,8 @@ static void mtk_encode(id<MTLRenderCommandEncoder> en_) {
     uint64_t draw_gpu = g_mtk.ind_rec;
     if (!g_mtk.ind) { id<MTLBuffer> b; size_t o = arena_alloc(16, &b); uint32_t rec[2] = {g_mtk.count, g_mtk.first}; memcpy((uint8_t *)b.contents + o, rec, 8); draw_gpu = b.gpuAddress + o; }
     [en setArgumentTable:g_ot atStages:MTLRenderStageObject];
-    if (ts) { encode_args(en, ts, 3, 0); ad_draw_stage(ts, 3); }
     za_check(draw_gpu, "object table slot", DMSH_MESH_DRAW_SLOT);
     if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, draw_gpu, DMSH_MESH_DRAW_SLOT); else [g_ot setAddress:draw_gpu atIndex:DMSH_MESH_DRAW_SLOT];
-    encode_args(en, ms, 4, 1);
-    ad_draw_stage(ms, 4);
     if (mtk_spill(ts)) {   // the task's payload slices: word 0 their count, the slices from word 4 (mesh_tasks_draw drained indirect draws, so g_mtk.count is exact)
         uint64_t slice = ((uint64_t)ts->mesh_payload + 15u) & ~15ull;
         uint32_t cap = g_mtk.count;
@@ -936,9 +944,10 @@ static void mesh_tasks_draw(const p_draw *dw) {
     } else if (dw->ind) { void *mb; uint64_t mo;
         uint64_t mkey = is3d ? dw->ind + 1 : dw->ind;
         uint64_t site = is3d && g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0;
-        if (!mdx_find(dw->ind, mkey, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
-            mdx_run(dw, NULL);
-            if (!mdx_find(dw->ind, mkey, &ind)) ind = 0;
+        uint32_t mwords = is3d ? 3u : 0u;
+        if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
+            uint64_t r = mdx_run(dw, NULL);
+            if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) && r) ind = r;
             if (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu)) c0_cpu = NULL;
         }
         if (!ind || (!is3d && !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec))) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }
@@ -1176,6 +1185,8 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
         #define GEO_BIG(N, G) do { b0 = (b0 + 255) & ~255ull; (G) = b0; b0 += (N); } while (0)
         GEO_BIG(input_size, j->input); GEO_BIG(output_size, j->output); GEO_BIG(raw_size, j->raw); GEO_BIG(packed_size, j->packed); GEO_BIG(count_size, j->cnt);
         #undef GEO_BIG
+        // Hoisting saves encoder switches on small draws; stop hoisting instead of allocating another large private scratch block (and wiring it in res_commit) for a draw that can reuse the submission's existing block after geo_big_reset.
+        if (!may_wait && !geo_big_fits(b0)) { free(order); free(ids); return 0; }
         uint64_t big = geo_big_take(b0); j->input += big; j->output += big; j->raw += big; j->packed += big; j->cnt += big; }
     total -= input_size + output_size + raw_size + packed_size + count_size;
     id<MTLBuffer> scratch; size_t off = arena_alloc((size_t)total, &scratch);

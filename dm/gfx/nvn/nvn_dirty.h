@@ -11,13 +11,15 @@ void nvn_dirty_close(void);                                        // Protect th
 void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative: pages nvn_dirty_open opened, and those of them that changed while open
 int nvn_dirty_tracked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
-void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile: a later write to one moves nvn_dirty_sparse_writes
+void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a later write to one moves nvn_dirty_sparse_writes
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
+void nvn_dirty_note_sparse_write(void);                            // Record a write to sparse-backed storage that did not fault on a watched page (shadow copy update)
 void nvn_dirty_protect_shadow(const void *addr, size_t len);       // The same, for physical pages behind a misaligned sparse shadow copy: a later write moves nvn_dirty_shadow_writes
 uint64_t nvn_dirty_shadow_writes(void);                            // Writes so far to pages protected for shadow copies
 uint64_t nvn_dirty_log_now(void);                                  // Current sequence number of the dirty-page ring
 int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages);   // Host-page-aligned addresses stamped since *cursor; 0 = none, >0 = count, -1 = overflow/in-flight (caller falls back to full scan)
 uint64_t nvn_dirty_adds(void);                                     // Total tracked-range registrations so far (detects new pools / range reuse)
+int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_ranges);   // Newly registered [base, end) ranges since *cursor; 0 = none, >0 = count, -1 = overflow (caller falls back to full scan)
 void nvn_dirty_own_thread(void);                                   // The calling thread is the one that replays submissions
 uint64_t nvn_dirty_own_writes(void);                               // CPU and GPU writes noted by the replay thread: the ones in order with what it replays
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len);             // Replayed or completed buffer writes bypass CPU page protection

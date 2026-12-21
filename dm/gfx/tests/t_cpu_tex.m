@@ -414,7 +414,7 @@ static void gpu_owned_interior_only(void) {
     h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
     defer_drain(); munmap(mem, len);
 }
-// Depth/stencil formats and uncompressed IMAGE textures stay out of g_ft; block-compressed IMAGE textures stay tracked.
+// Depth/stencil formats stay out of g_ft; IMAGE textures, block-compressed or not, are tracked.
 // Large (>16 MB, g_ft_large) textures are picked up by nvn_ft_poll via the dirty-page log ring.
 static void excluded_and_large_dlog(void) {
     const size_t len = 24u << 20;
@@ -431,7 +431,7 @@ static void excluded_and_large_dlog(void) {
     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
     h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_IMAGE);
     h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10000);
-    CHECK(h_nvnTextureInitialize(&t_img, &tb) && !nvn_ft_tracked(((tex_t *)&t_img)->serial), "excluded_and_large: uncompressed IMAGE not tracked");
+    CHECK(h_nvnTextureInitialize(&t_img, &tb) && nvn_ft_tracked(((tex_t *)&t_img)->serial), "excluded_and_large: uncompressed IMAGE is tracked until its first use");
     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_DXT1);
     h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x20000);
     CHECK(h_nvnTextureInitialize(&t_bc_img, &tb) && nvn_ft_tracked(((tex_t *)&t_bc_img)->serial), "excluded_and_large: compressed IMAGE is tracked");
@@ -978,6 +978,46 @@ static void sibling_write_texels_clears_gws(void) {
     free(px);
     h_nvnTextureFinalize(&stage); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
 }
+// An uncompressed IMAGE texture (2D or 3D) the CPU fills after Initialize, with no flush, is uploaded at its first use (Tears of the Kingdom's rain streaks: 32x64 R8, flags IMAGE, only ever sampled).
+// A later GPU write makes it a GPU texture again (cpu_unc_drop); once a zero-initialized IMAGE texture resolves as a GPU texture, a later CPU write leaves it to the GPU and drops it from g_ft.
+static void image_first_use(void) {
+    const size_t len = 524288;
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    pool_t pool = {0}; pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pool, (const NVNmemoryPoolBuilder *)&pb), "image_first_use: pool initialized");
+    NVNtextureBuilder tb; NVNtexture filled = {0}, zero = {0}, img3d = {0};
+    h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_IMAGE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x20000); CHECK(h_nvnTextureInitialize(&zero, &tb), "image_first_use: zero texture initialized");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pool, 0x10000); CHECK(h_nvnTextureInitialize(&filled, &tb), "image_first_use: filled texture initialized");
+    const tex_t *tf = (const tex_t *)&filled, *tz = (const tex_t *)&zero;
+    uint8_t px[64]; for (int i = 0; i < 64; i++) px[i] = (uint8_t)(i + 10);
+    CHECK(nvn_swizzle(&((const tex_builder_t *)&tb)->d, 0, 0, px, 16, mem + 0x10000) == 0, "image_first_use: pixels written into the storage, no flush");
+    NVNtextureBuilder tb3; h_nvnTextureBuilderSetDefaults(&tb3);
+    h_nvnTextureBuilderSetTarget(&tb3, NVN_TEXTURE_TARGET_3D); h_nvnTextureBuilderSetSize3D(&tb3, 4, 4, 2);
+    h_nvnTextureBuilderSetFormat(&tb3, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb3, NVN_TEXTURE_FLAGS_IMAGE);
+    h_nvnTextureBuilderSetStorage(&tb3, (NVNmemoryPool *)&pool, 0x30000); CHECK(h_nvnTextureInitialize(&img3d, &tb3), "image_first_use: 3D IMAGE texture initialized");
+    const tex_t *t3 = (const tex_t *)&img3d;
+    memset(mem + 0x30000, 0x3c, t3->L.size < 64 ? t3->L.size : 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    id<MTLTexture> im = tex_mtl(tf), iz = tex_mtl(tz), i3 = tex_mtl(t3);
+    CHECK(im && iz && i3 && mtl_wait(mtl_sub_commit(), 5000000000ull), "image_first_use: textures resolve");
+    CHECK(tex_cpu_written(tf), "image_first_use: the filled IMAGE texture is taken from its storage");
+    CHECK(tex_cpu_written(t3), "image_first_use: the filled 3D IMAGE texture is taken from its storage");
+    CHECK(!tex_cpu_written(tz), "image_first_use: an IMAGE texture over zeros stays a GPU texture");
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    { id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+      [e copyFromTexture:im sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
+      [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+    CHECK(!memcmp(rb.contents, px, 64), "image_first_use: the GPU reads the pixels the CPU wrote");
+    mtl_tex_gpu_written(tf); mtl_tex_gpu_written(t3); mtl_sub_begin(); id<MTLTexture> ig = tex_mtl(tf), ig3 = tex_mtl(t3);
+    CHECK(ig && ig3 && mtl_wait(mtl_sub_commit(), 5000000000ull) && !tex_cpu_written(tf) && !tex_cpu_written(t3), "image_first_use: a GPU store makes filled 2D and 3D IMAGE textures GPU textures again");
+    memset(mem + 0x20000, 0x55, tz->L.size); nvn_ft_poll();
+    CHECK(!tex_cpu_written(tz) && !nvn_ft_tracked(tz->serial), "image_first_use: a resolved IMAGE texture keeps its GPU content and leaves g_ft when the CPU writes its storage");
+    h_nvnTextureFinalize(&img3d); h_nvnTextureFinalize(&filled); h_nvnTextureFinalize(&zero); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    defer_drain(); munmap(mem, len);
+}
 // Host flush upload (DM_NVN_FLUSH_UPLOAD=1 default):
 // 1. A non-IMAGE texture resolved as zeros first uploads later when written and flushed (any profile, no tex_flush_upload key needed).
 // 2. A GPU-written uncompressed texture does not get overwritten when its pool offset is flushed.
@@ -1100,7 +1140,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
+        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
     }
     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -219,7 +219,42 @@ int main(void) { @autoreleasepool {
         next_sub();
         CHECK(gpu_read_tex(t1) == F, "tex_fast uploads the in-place CPU write to the mapped sparse page");
 
-        // Mid-submission write from another thread: kept during the open submission, picked up on the next.
+        // Unrelated non-sparse pool write during an open submission must NOT set g_pkg_kept when the sparse texture is looked up twice.
+        void *other_mem = NULL; CHECK(!posix_memalign(&other_mem, 16384, 65536), "unrelated pool memory allocated");
+        memset(other_mem, 0x11, 65536);
+        pool_t other_pool = {0};
+        pool_builder_t opb = {.mem = other_mem, .size = 65536, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&other_pool, (const NVNmemoryPoolBuilder *)&opb), "unrelated non-sparse pool initialized");
+        NVNtexture other_tex = {0}; NVNtextureBuilder otb = {0};
+        h_nvnTextureBuilderSetDefaults(&otb); h_nvnTextureBuilderSetTarget(&otb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&otb, 16); h_nvnTextureBuilderSetHeight(&otb, 16);
+        h_nvnTextureBuilderSetFormat(&otb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetStorage(&otb, (NVNmemoryPool *)&other_pool, 0);
+        CHECK(h_nvnTextureInitialize(&other_tex, &otb), "unrelated non-sparse texture initialized");
+        uint8_t opx[16 * 16 * 4]; memset(opx, 0x22, sizeof opx);
+        NVNcopyRegion or16 = {0, 0, 0, 16, 16, 1};
+        h_nvnTextureWriteTexels(&other_tex, NULL, &or16, opx);
+        mtl_reg_tex(6, (const tex_t *)&other_tex, NULL);
+        next_sub();
+        os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> t_sp_a = (__bridge id<MTLTexture>)tex_fast(1);
+        id<MTLTexture> t_ot_a = (__bridge id<MTLTexture>)tex_fast(6);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(t_sp_a != nil && t_ot_a != nil && g_treg[6].view_span != NULL, "sparse and unrelated non-sparse textures both resolved");
+        // Write to an unrelated protected range (moves global nvn_dirty_now(), NOT nvn_dirty_sparse_writes())
+        void *noise_mem = NULL; CHECK(!posix_memalign(&noise_mem, 16384, 65536), "noise pool allocated");
+        memset(noise_mem, 0x33, 65536);
+        nvn_dirty_add_range(noise_mem, 65536);
+        nvn_dirty_protect(noise_mem, 65536);
+        dm_guest_write_prepare(noise_mem, 16384);
+        ((uint8_t *)noise_mem)[0] = 0x44;
+        os_unfair_lock_lock(&g_rmu);
+        id<MTLTexture> t_sp_b = (__bridge id<MTLTexture>)tex_fast(1);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(t_sp_b == t_sp_a && !g_pkg_kept, "unrelated non-sparse write does not falsely trigger g_pkg_kept on sparse lookup");
+
+        // Mid-submission write from another thread to the sparse texture's mapped page: kept during the open submission,
+        // picked up on the next via targeted serial note WITHOUT invalidating unrelated non-sparse view_rgen.
         os_unfair_lock_lock(&g_rmu);
         id<MTLTexture> t2 = (__bridge id<MTLTexture>)tex_fast(1);
         os_unfair_lock_unlock(&g_rmu);
@@ -232,11 +267,18 @@ int main(void) { @autoreleasepool {
         CHECK(t3 == t2 && g_pkg_kept, "mid-submission background write keeps the current texture and marks g_pkg_kept");
         next_sub();
         os_unfair_lock_lock(&g_rmu);
+        int other_still_fresh = treg_view_fresh(&g_treg[6]);
         id<MTLTexture> t4 = (__bridge id<MTLTexture>)tex_fast(1);
         os_unfair_lock_unlock(&g_rmu);
+        CHECK(other_still_fresh, "targeted pkg_kept flush preserves unrelated non-sparse view_rgen freshness");
         CHECK(t4 != nil && t4 != t3, "deferred mid-submission CPU write to sparse page invalidates on the next submission");
         next_sub();
         CHECK(gpu_read_tex(t4) == G, "next submission reads the deferred background CPU write");
+        mtl_reg_tex(6, NULL, NULL);
+        h_nvnTextureFinalize(&other_tex);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&other_pool);
+        nvn_dirty_remove_range(noise_mem);
+        free(other_mem); free(noise_mem);
     }
 
     // A scene change finalizes a pool while its descriptor stays registered.

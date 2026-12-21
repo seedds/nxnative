@@ -66,6 +66,11 @@ int main(void) { @autoreleasepool {
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
     CHECK(rh_cap_bytes(5ull << 30) == RH_CAP_SMALL && rh_cap_bytes(6ull << 30) == RH_CAP && rh_cap_bytes(0) == RH_CAP,
           "recycled heap cap uses 64 MiB under 6 GiB working set and 256 MiB otherwise");
+    CHECK(rh_new_heap_size(8u << 20, 1, 5ull << 30) == (8u << 20) &&
+          rh_new_heap_size(8u << 20, 1, 6ull << 30) == (9u << 20) &&
+          rh_new_heap_size(64u << 20, 1, 6ull << 30) == (68u << 20) &&
+          rh_new_heap_size(8u << 20, 0, 6ull << 30) == (8u << 20),
+          "new recycled heap size skips slack under 6 GiB working set and caps slack at RH_SLACK otherwise");
     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
     mtl_sub_begin();
     {   // the census with no texture of its own in the residency set: its formats line says so (it printed the unwritten buffer)
@@ -88,7 +93,7 @@ int main(void) { @autoreleasepool {
         CHECK(resident(ta.heap) && resident(ta), "both the placed texture and its heap are resident");
         CHECK(g_rh_made == 1 && g_rh_reused == 0, "a new heap is counted as made");
         MTLSizeAndAlign need = [g_dev heapTextureSizeAndAlignWithDescriptor:tex_desc(&a, 0)];
-        CHECK(ta.heap.size >= need.size + need.size / 8, "the heap is made an eighth larger than its first target");
+        CHECK(ta.heap.size >= rh_new_heap_size(need.size, 1, g_dev.recommendedMaxWorkingSetSize), "the heap meets the working-set-appropriate size");
         fill(ta, 0x5a);
         first_heap = ta.heap; first_tex = ta;
         ta = nil; mtl_tex_release(&a); mtl_alias_drop_pool(&pool);   // the pool goes: the sharing table lets its texture go (deferred)

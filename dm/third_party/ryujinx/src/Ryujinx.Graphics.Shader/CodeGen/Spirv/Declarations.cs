@@ -67,6 +67,27 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 context.Name(context.RayQueryScene, "rt_scene");
                 context.AddGlobalVariable(context.RayQueryScene);
             }
+            if (context.Properties.AccelerationStructures.Count > 0)
+            {
+                context.AddCapability(Capability.RayQueryKHR);
+                context.AddExtension("SPV_KHR_ray_query");
+                context.RayQueryVariable = context.Variable(
+                    context.TypePointer(StorageClass.Private, context.TypeRayQueryKHR()),
+                    StorageClass.Private);
+                context.Name(context.RayQueryVariable, "ttu_rq");
+                context.AddGlobalVariable(context.RayQueryVariable);
+                foreach ((int slot, (SetBindingPair asBinding, string name)) in context.Properties.AccelerationStructures)
+                {
+                    SpvInstruction variable = context.Variable(
+                        context.TypePointer(StorageClass.UniformConstant, context.TypeAccelerationStructureKHR()),
+                        StorageClass.UniformConstant);
+                    context.Decorate(variable, Decoration.DescriptorSet, (LiteralInteger)asBinding.SetIndex);
+                    context.Decorate(variable, Decoration.Binding, (LiteralInteger)asBinding.Binding);
+                    context.Name(variable, name);
+                    context.AddGlobalVariable(variable);
+                    context.AccelerationStructures[slot] = variable;
+                }
+            }
             DeclareConstantBuffers(context, context.Properties.ConstantBuffers.Values);
             DeclareStorageBuffers(context, context.Properties.StorageBuffers.Values);
             DeclareMemories(context, context.Properties.LocalMemories, context.LocalMemories, StorageClass.Private);

@@ -5,8 +5,9 @@
 #include <stddef.h>
 
 // Bezel selects bit0 for its update path and bit1 for the path that requests a
-// compacted-size report then compacts. Bits2/3 vary with mesh size; their precise
-// quality preference is not established, so Metal uses its default build policy.
+// compacted-size report then compacts. Bits2/3 select trace/build speed preference;
+// bits4/5 (e.g. Star Wars Outlaws' BLAS flag 0x22 in PrepareRTBuildInfo, main+0x11824b8)
+// are NVIDIA RTCore build flags that require no separate Metal usage flag.
 enum { NVN_AS_ALLOW_UPDATE = 1, NVN_AS_ALLOW_COMPACTION = 2 };
 typedef struct {
     uint32_t type, _pad;

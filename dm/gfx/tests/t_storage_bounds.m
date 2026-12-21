@@ -132,6 +132,16 @@ int main(void) { @autoreleasepool {
         CHECK("an atomic inside gives the old word and adds to it", ok);
         CHECK("an atomic outside gives 0", zero);
         CHECK("and changes nothing", !memcmp(keep, mem, POOL)); }
+    {   // Ordinary whole pool: mtl_lookup_why_ex reports whole_ord == 1 and sb_note_addr keeps dm_sb_fits fast.
+        void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int whole_ord = 0;
+        int hit = mtl_lookup_why_ex((uint64_t)(uintptr_t)mem + AT, MTL_LEN_UNKNOWN, "t_storage_bounds ord", &mb, &mo, &gpu, &blen, &whole_ord);
+        NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq, (uint64_t)(uintptr_t)mem + AT, hit, whole_ord);
+        CHECK("ordinary whole pool sets whole_ord and keeps sb_live == 0", hit && whole_ord == 1 && !sh->sb_live && !g_sb_flip);
+        sb_note_addr(sh, &rbq, (uint64_t)(uintptr_t)mem + AT + 2, hit, whole_ord);
+        CHECK("unaligned SBUFQ in ordinary pool latches sb_live", sh->sb_live && g_sb_flip);
+    }
     mtl_pool_del(mem); free(mem);
 
     // 2. PRAGMATA's R53 hangar: a storage buffer at the base of a sparse pool with one run mapped there, read further than the run
@@ -149,6 +159,14 @@ int main(void) { @autoreleasepool {
     binding s = bind_addr(base);
     CHECK("the run's buffer, from its start", s.buf && s.off == 0 && s.buf.length == RUN);
     CHECK("nothing before; the run's words in all", s.before == 0 && s.total == RUN / 4);
+    {   // Sparse virtual pool (PRAGMATA): mtl_lookup_why_ex reports whole_ord == 0 and sb_note_addr latches sb_live.
+        void *mb = NULL; uint64_t mo = 0, gpu = 0, blen = 0; int whole_ord = 1;
+        int hit = mtl_lookup_why_ex(base, MTL_LEN_UNKNOWN, "t_storage_bounds sparse", &mb, &mo, &gpu, &blen, &whole_ord);
+        NvShader *sh = [NvShader new]; sh->rf.sblen = 1; sh->rf.sblen_fits = 1;
+        nvn_rbind rbq = {.kind = NVN_RB_SBUFQ, .reg = 0, .sbx = 1};
+        g_sb_flip = 0; sb_note_addr(sh, &rbq, base, hit, whole_ord);
+        CHECK("sparse virtual pool clears whole_ord and latches sb_live", hit && whole_ord == 0 && sh->sb_live && g_sb_flip);
+    }
     {   int first = -4; uint32_t n = READ / 4 + 4;
         id<MTLBuffer> out = run_kernel(@"rd", &s, &first, sizeof first, n, n * 4);
         const uint32_t *o = out.contents; int run_ok = 1, zeros = 1;

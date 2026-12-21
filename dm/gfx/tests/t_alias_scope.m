@@ -269,7 +269,7 @@ int main(void) { @autoreleasepool {
     CHECK("Domain shader (pr->sh[0], stage 4) slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     rp_end();
 
-    // Pass 12 (relaxed): task shader late-resolved texture (unresolved at ad_draw, resolved before ad_draw_stage) triggers mid-pass flush.
+    // Pass 12 (relaxed): unresolved task shader slot texture does not poison g_ad_seen; once resolved, ad_draw flushes.
     ad_clear(); ad_note(d1);
     S.tex[3][0] = 6;   // host tid 70 (not in g_treg yet)
     NvShader *ts_tex = [NvShader new]; ts_tex->stage = 3;
@@ -279,10 +279,10 @@ int main(void) { @autoreleasepool {
     g_enc = enc_r_begin_pass(d_own);
     mid0 = g_ad_mid;
     ad_draw(p_raster);
-    CHECK("Unresolved task slot texture does not poison seen cache before encode_args", g_ad_mid == mid0 && g_ad_flushed == 0);
+    CHECK("Unresolved task slot texture does not poison seen cache", g_ad_mid == mid0 && g_ad_flushed == 0);
     reg_view(64 + 6, t2_view);
-    ad_draw_stage(ts_tex, 3);
-    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw_stage once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
+    ad_draw(p_raster);
+    CHECK("Task shader slot texture triggers mid-pass flush via ad_draw once resolved", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     g_mtk.on = 0; g_mtk.ts = nil;
     rp_end();
 
@@ -299,6 +299,28 @@ int main(void) { @autoreleasepool {
     CHECK("Lean geometry slot texture triggers mid-pass flush", g_ad_mid == mid0 + 1 && g_ad_flushed == 1);
     g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
     rp_end();
+
+    // Pass 14 (relaxed): single-tenant NvRecycledHeap does not dirty g_ad[]; pairing (aliased=1) or external reuse dirties it.
+    {
+        ad_clear();
+        id<MTLTexture> rht = rh_place(td);
+        CHECK("rh_place allocates single-tenant recycled texture", rht != nil);
+        if (rht) {
+            res_add(rht);
+            MTL4RenderPassDescriptor *drh = [MTL4RenderPassDescriptor new];
+            drh.colorAttachments[0].texture = rht; drh.colorAttachments[0].loadAction = MTLLoadActionClear; drh.colorAttachments[0].storeAction = MTLStoreActionStore;
+            ad_note(drh);
+            CHECK("Single-tenant NvRecycledHeap does not dirty g_ad", g_ad_n == 0 && !g_ad_all);
+            NvRecycledHeap *rh_owner = objc_getAssociatedObject(rht, &g_rh_owner_key);
+            CHECK("NvRecycledHeap starts unaliased", rh_owner != nil && !atomic_load_explicit(&rh_owner->aliased, memory_order_acquire));
+            atomic_store_explicit(&rh_owner->aliased, 1, memory_order_release);
+            atomic_store_explicit(&g_ad_ext_dirty, 1, memory_order_release);
+            CHECK("External dirty flag triggers entry flush via ad_pass", ad_pass(d_own) == 1 && g_ad_all == 1);
+            ad_clear();
+            ad_note(drh);
+            CHECK("Aliased NvRecycledHeap dirties g_ad", g_ad_n == 1 && !g_ad_all);
+        }
+    }
 
     mtl_sub_commit();
     mtl_finish();

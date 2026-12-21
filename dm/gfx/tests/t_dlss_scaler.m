@@ -79,10 +79,19 @@ int main(void) { @autoreleasepool {
     @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
 
     // A network made again in the same memory, with the same sizes: another serial, so another scaler, which starts a new history
+    void (*b_def)(dlss_builder_t *) = (void (*)(dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderSetDefaults");
+    void (*b_set_m)(dlss_builder_t *, int) = (void (*)(dlss_builder_t *, int))nvn_entry("nvnDlssNetworkBuilderSetMethod");
+    int (*b_get_m)(const dlss_builder_t *) = (int (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetMethod");
+    void (*b_set_f)(dlss_builder_t *, uint32_t) = (void (*)(dlss_builder_t *, uint32_t))nvn_entry("nvnDlssNetworkBuilderSetFlags");
+    uint32_t (*b_get_f)(const dlss_builder_t *) = (uint32_t (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetFlags");
     int (*net_init)(dlss_net_t *, const dlss_builder_t *) = (int (*)(dlss_net_t *, const dlss_builder_t *))nvn_entry("nvnDlssNetworkInitialize");
     int (*net_resize)(dlss_net_t *, int, int) = (int (*)(dlss_net_t *, int, int))nvn_entry("nvnDlssNetworkResize");
     void (*net_fin)(dlss_net_t *) = (void (*)(dlss_net_t *))nvn_entry("nvnDlssNetworkFinalize");
-    if (!net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkInitialize / Resize / Finalize are entry points"); return 1; }
+    if (!b_def || !b_set_m || !b_get_m || !b_set_f || !b_get_f || !net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkBuilder / Network entry points exist"); return 1; }
+    dlss_builder_t qb; b_def(&qb);
+    check(b_get_m(&qb) == 0 && b_get_f(&qb) == 0, "nvnDlssNetworkBuilder defaults method and flags to 0");
+    b_set_m(&qb, 2); b_set_f(&qb, 0x4au);
+    check(b_get_m(&qb) == 2 && b_get_f(&qb) == 0x4au, "nvnDlssNetworkBuilderGetMethod / GetFlags return configured values");
     static uint8_t mem[0x800]; dlss_net_t *n = (dlss_net_t *)mem; const dlss_builder_t b = {.w = 1920, .h = 1080};
     net_init(n, &b); const uint64_t s1 = n->serial; net_init(n, &b); const uint64_t s2 = n->serial;
     check(s1 && s2 && s1 != s2 && n->b.w == 1920, "a network made again in the same memory has a serial of its own");

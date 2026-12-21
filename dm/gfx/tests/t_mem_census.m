@@ -11,9 +11,9 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
-static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_restop_line[1024], g_restop_bufs[4096];
+static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_census_rp[1024], g_census_gm[1024], g_restop_line[1024], g_restop_bufs[4096];
 static int census_capture(const char *why, void (^action)(void)) {
-    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
+    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_census_rp[0] = g_census_gm[0] = g_restop_line[0] = g_restop_bufs[0] = 0;
     if (fflush(stderr)) return -1;
     int saved = dup(2); if (saved < 0) return -1;
     FILE *tmp = tmpfile(); if (!tmp) { close(saved); return -1; }
@@ -39,6 +39,7 @@ static int census_capture(const char *why, void (^action)(void)) {
         const char *ss = strstr(at, "single-stored textures: "); if (ss) snprintf(g_census_ss, sizeof g_census_ss, "%s", ss + strlen("single-stored textures: "));
         const char *he = strstr(at, "host extras: "); if (he) snprintf(g_census_he, sizeof g_census_he, "%s", he + strlen("host extras: "));
         const char *rp = strstr(at, "resident memory pools: "); if (rp) snprintf(g_census_rp, sizeof g_census_rp, "%s", rp + strlen("resident memory pools: "));
+        const char *gm = strstr(at, "gmem_map-only pools: "); if (gm) snprintf(g_census_gm, sizeof g_census_gm, "%s", gm + strlen("gmem_map-only pools: "));
     }
     if (ferror(tmp)) n = -1;
     if (fclose(tmp)) n = -1;
@@ -264,30 +265,50 @@ int main(void) { @autoreleasepool {
     settle();
     rh_trim_n(1, NULL); settle();
 
-    // 6. Per-pool residency breakdown: direct vs gmem_map-only vs non-resident pools and res_top buffer annotations
+    // 6. Per-pool residency breakdown: lazy ordinary-pool materialization, direct vs gmem_map-only vs non-resident pools, gmem_map-only breakdown, and res_top annotations
     void *p_dir = NULL, *p_gm = NULL, *p_nr = NULL;
     if (posix_memalign(&p_dir, 16384, 8 << 20) || posix_memalign(&p_gm, 16384, 12 << 20) || posix_memalign(&p_nr, 16384, 4 << 20)) abort();
     memset(p_dir, 0, 8 << 20); memset(p_gm, 0, 12 << 20); memset(p_nr, 0, 4 << 20);
     mtl_pool_add_flags(p_dir, 8 << 20, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     mtl_pool_add_flags(p_gm, 12 << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     mtl_pool_add_flags(p_nr, 4 << 20, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    {
+        pthread_mutex_lock(&g_mu);
+        int idir = pool_held_base((uint64_t)(uintptr_t)p_dir, 1), igm = pool_held_base((uint64_t)(uintptr_t)p_gm, 1), inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
+        int all_lazy = idir >= 0 && !g_pools[idir].buf && igm >= 0 && !g_pools[igm].buf && inr >= 0 && !g_pools[inr].buf;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(all_lazy, "ordinary pools defer zero-copy MTLBuffer allocation until first residency");
+    }
     CHECK(mtl_addr((uint64_t)(uintptr_t)p_dir, 4096, &mb, &mo), "direct pool wires on mtl_addr");
     mtl_pool_addressed(p_gm, 12 << 20);
     CHECK(gmem_map() != nil, "gmem_map wires addressed pool without direct lookup");
+    {
+        pthread_mutex_lock(&g_mu);
+        int inr = pool_held_base((uint64_t)(uintptr_t)p_nr, 1);
+        int nr_lazy = inr >= 0 && !g_pools[inr].buf && !g_pools[inr].res;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(nr_lazy, "non-resident ordinary pool stays unmaterialized after gmem_map");
+    }
 
     nlines = census_capture("t_pool_use", ^{ res_top("t_pool_use"); mem_census("t_pool_use"); });
     unsigned long long rp_dn = 0, rp_db = 0, rp_gn = 0, rp_gb = 0, rp_on = 0, rp_ob = 0, rp_nn = 0, rp_nb = 0;
     int parsed_rp = sscanf(g_census_rp,
         "direct %llu (%llu MB); gmem_map-only %llu (%llu MB); other %llu (%llu MB); non-resident %llu (%llu MB)",
         &rp_dn, &rp_db, &rp_gn, &rp_gb, &rp_on, &rp_ob, &rp_nn, &rp_nb);
-    CHECK(nlines >= 8 && parsed_rp == 8, "resident memory pools census line parses cleanly");
+    CHECK(nlines >= 9 && parsed_rp == 8, "resident memory pools census line parses cleanly");
     CHECK(rp_dn == 1 && rp_db == 8 && rp_gn == 1 && rp_gb == 12 && rp_on == 0 && rp_nn == 1 && rp_nb == 4,
           "resident memory pools census separates direct, gmem_map-only, and non-resident pools");
+    unsigned long long gmv_n = 0, gmv_b = 0, gmo_n = 0, gmo_b = 0, gmb_n = 0, gmb_b = 0, gmt_n = 0, gmt_b = 0, gmx_n = 0, gmx_b = 0, gme_n = 0, gme_b = 0, gmc_n = 0, gmc_b = 0, gmp_n = 0, gmp_b = 0;
+    int parsed_gm = sscanf(g_census_gm,
+        "virtual %llu (%llu MB), ordinary %llu (%llu MB); by reason: vbuf %llu (%llu MB), vtouch %llu (%llu MB), partial-vtex %llu (%llu MB), no-vtex %llu (%llu MB); flags: CPU_NO_ACCESS %llu (%llu MB), COMPRESSIBLE %llu (%llu MB)",
+        &gmv_n, &gmv_b, &gmo_n, &gmo_b, &gmb_n, &gmb_b, &gmt_n, &gmt_b, &gmx_n, &gmx_b, &gme_n, &gme_b, &gmc_n, &gmc_b, &gmp_n, &gmp_b);
+    CHECK(parsed_gm == 16 && gmv_n == 0 && gmo_n == 1 && gmo_b == 12 && gme_n == 1 && gme_b == 12 && gmc_n == 0 && gmp_n == 0,
+          "gmem_map-only breakdown classifies ordinary no-vtex pool cleanly");
     CHECK(strstr(g_restop_bufs, "[pool flags 0x24, direct, other 1, tex 0]") != NULL,
           "res_top annotates directly looked-up shared pool with flags and counts");
     CHECK(strstr(g_restop_bufs, "[pool flags 0x22, gmem_map-only, other 0, tex 0]") != NULL,
           "res_top annotates gmem_map-only shared pool with flags and zero direct lookups");
-    if (failed) { fprintf(stderr, "  rp: %s", g_census_rp); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
+    if (failed) { fprintf(stderr, "  rp: %s", g_census_rp); fprintf(stderr, "  gm: %s", g_census_gm); fprintf(stderr, "  bufs:\n%s", g_restop_bufs); }
 
     mtl_pool_del(p_dir); mtl_pool_del(p_gm); mtl_pool_del(p_nr);
     settle();

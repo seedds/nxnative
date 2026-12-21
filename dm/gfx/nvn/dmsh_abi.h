@@ -31,6 +31,7 @@
 #define DMSH_C0_SSBO_TS 0x670            // NVN2 task stage storage buffer table: Mario Kart World's task shaders read c0 0x670 and 0x680, and the game binds their buffers at slots 0 and 1
 #define DMSH_C0_SSBO_MS 0x770            // NVN2 mesh stage storage buffer table: its mesh shaders read c0 0x770, 0x780, 0x790 and 0x7b0, and it binds slots from 0
 #define DMSH_MESH_DRAW_SLOT 29           // a task or object function's buffer: the draw's {count, first} workgroups, NVN's DrawMeshTasksIndirect record (dmsh_meshstage.py, nvn_geometry.inc mtk_encode)
+#define DMSH_PVM_DRAW_SLOT 12            // pre-Apple10 LDTRAM mesh fallback: draw descriptor dm_pv_draw (dmsh_pvm.py, nvn_pv_mesh.inc), beside the pulling layout at slot 16
 #define DMSH_MESH_GRID 1024              // Metal's limit of threadgroups in a mesh grid: a mesh shader with no task shader is drawn by an object function launching blocks of this many (dmsh_meshstage.py)
 #define DMSH_MESH_PAYLOAD_MAX 16384      // Metal's limit of an object function's payload: a task shader's larger payload goes through a device buffer (dmsh_meshstage.py payload_spill)
 #define DMSH_MESH_SPILL_SLOT 11          // that buffer, at this index of the object and vertex (mesh) tables: word 0 its slice count, then one slice of the payload's words rounded to 4 per task workgroup (nvn_geometry.inc mtk_encode)
@@ -58,6 +59,8 @@
 #define DMSH_C0_DISPATCH 0x200           // compute: the dispatch's workgroup counts x, y, z (32 bits each; Link's Awakening's light culling)
 #define DMSH_C0_DISPATCH_NVN2 4          // NVN2 compute keeps them here, below its per-shader layout at 0x10 (x and y read by Fire Emblem Fortune's Weave's light culling; z by their order)
 #define DMSH_C0_MESH_DIM 0x8e0           // NVN2 mesh stage: draw grid dimensions x, y, z (32 bits each; FINAL FANTASY VII REBIRTH's mesh shaders compute linear_id % c0[0x8e0] for gl_WorkGroupID.x)
+#define DMSH_C0_AS 0x900                 // NVN2 acceleration structure address table in c0: slot r at 0x900 + 8 r (32 slots, 0x100 bytes; Ampere TTU inline RayQuery)
+#define DMSH_C0_AS_SLOTS 32              // acceleration structure slots per stage (nvnCommandBufferBindAccelerationStructure)
 #define DMSH_C0_CS_UBO 0x210             // compute: uniform slot r's address and size at 0x210 + 0x10 r, read through global memory (the build's ubo_ptr bindings); it ends where the storage buffer table starts
 #define DMSH_C0_CS_UBO_SLOTS 16          // uniform slots of that table
 
@@ -119,6 +122,7 @@
 #define DMSH_KIND_TEX_UBO "tex_ubo"      // bindless: the texture handle is in uniform slot reg at byte off
 #define DMSH_KIND_SAMP_UBO "samp_ubo"    // bindless: the sampler handle is in uniform slot reg at byte off
 #define DMSH_KIND_IMG_UBO "img_ubo"      // bindless: the image handle is in uniform slot reg at byte off
+#define DMSH_KIND_IMG_PUSH "img_push"    // bindless: the image handle is in NVN2 push constants (c[24], DMSH_PUSH_BLOCKS) at byte off
 #define DMSH_KIND_TBUF_UBO "tbuf_ubo"    // bindless: the handle of a buffer texture is in uniform slot reg at byte off
 #define DMSH_SREG_C2 255                 // a samp_ubo's sreg: its other word, the sampler's, is the driver table's at c2 byte soff, not in a uniform buffer
 #define DMSH_KIND_TEX_C2A "tex_c2a"      // an array of c2 handles the shader indexes at run time: element k = the texture whose c2 word lies at off + 8 k
@@ -136,6 +140,7 @@
 #define DMSH_KIND_BORDER "border"        // the shader's border colour block (dmsh_rewrite.py border_emu): a mask of the samplers to correct, then each one's factors
 
 #define DMSH_KIND_GMEM_MAP "gmem_map"    // the memory pool table for global memory the translator traced to no storage buffer (an address the shader loaded from memory): the host binds its table (nvn_mtl.m gmem_map)
+#define DMSH_KIND_AS "as_slot"           // stage acceleration structure slot reg (nvnCommandBufferBindAccelerationStructure): NVN_RB_AS
 
 // Native RT kernels use their own descriptor arena and scheduler resources;
 // these are not ordinary game UBO slots. Handles remain opaque16-byte tokens.
@@ -158,12 +163,12 @@
 #define DMSH_RT_MEMBERSHIP 24
 
 // Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot), finds the pool
-// holding an address by a binary search over the table's starts and accesses the address plus the pool's delta through a physical storage buffer pointer
+// holding an address through a 4-level (9+9+9+9) page-table radix directory appended after the entries and accesses the address plus the pool's delta through a physical storage buffer pointer
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF
 #define DMSH_GMEM_MAP_LOG2 14
 #define DMSH_GMEM_MAP_ENTRIES 16384      // entries of the table (GlobalToStorage.GmemMapLog2 = 14), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
-#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then a 32-bit lookup hint and the byte span if the range fits in one 4 GiB window (0 otherwise)
-#define DMSH_GMEM_HINT_SHIFT 22          // the hint in entry (chunk & (entries - 1)) names the entry that holds all of this 4 MiB guest chunk: chunk in the high bits, entry index in the low 14, 0 = none. Tagged, so a colliding chunk searches
+#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then reserved word and byte span if the range fits in one 4 GiB window (0 otherwise)
+#define DMSH_GMEM_RADIX_WORD 131072      // word offset (entries * 8) of the 4-level 512-way radix directory (L0: 512 GiB, L1: 1 GiB, L2: 2 MiB, L3: 4 KiB; covers 0..256 TiB): 0 = unmapped, bit 31 set = leaf entry index, else child table word offset
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also sets the bit of its table entry in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset): a bitmap of the entries of the table bound beside it, bit i in 32-bit word i / 32. The host learns the pools from it
 #define DMSH_KIND_GMEM_LOG "gmem_log"    // that write log: the host gives each draw or dispatch its own, cleared (nvn_mtl.m gml_take)
@@ -175,9 +180,12 @@
 // A pool binding points at a buffer the host keeps (nvn_mtl.m pool_gpu): a 32-bit bound n (the highest index the shader may read), then from DMSH_POOL_HEAD one 8-byte resource ID per ID
 #define DMSH_POOL_HEAD 16                // bytes before element 0 of a pool buffer: the bound n, 4 bytes of padding, and the 64-bit GPU address of the read bitmap: bit i in 32-bit word i / 32 is set by a shader that reads texture ID i (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_seen_scan); 0 in a table of a uniform buffer's handles (htab_gpu), whose reads are not marked
 #define DMSH_POOL_BIAS 4                 // BUFFER tables: header word containing the byte offset of n+1 u32 element leads after the n+1 resource IDs; 0 for other tables
-#define DMSH_POOL_ROW_WORDS 3            // a wrapped 1D fetch binding: bound (low 32 bits), GPU addresses of the 2D and sampled BUFFER tables
+#define DMSH_POOL_ROW_WORDS 5            // a wrapped 1D fetch binding: bound (low 32 bits), GPU addresses of the 2D table and the float / uint / sint sampled BUFFER tables
 #define DMSH_POOL_BUFFER_ABSENT 0xffffffff  // sampled BUFFER table: this ID does not name a compatible buffer texture
 #define DMSH_KIND_UNKNOWN "?"            // a binding the build could not place: the host refuses the shader
+
+// Software polygon-offset-before-clamp parameters (dm/gfx/msl/bias_clamp.metal, nvn_mtl.m bc_bind): z_near, z_scale, z_lo, z_hi, units, factor, clamp, r_fixed
+#define DMSH_BIAS_BUFFER 27
 
 // The alpha test's state (dm/gfx/tools/dmsh_alpha.py, the _a entry points of the <key>_bx libraries): uint function (NVN_ALPHA_FUNC_*), float reference, at this fragment buffer index (nvn_mtl.m at_bind)
 #define DMSH_ALPHA_BUFFER 30             // the fragment argument table's last binding; translated shaders use only buffer 0 there
@@ -211,6 +219,9 @@
 #define DMSH_BLEND_ZERO_FC 217
 #define DMSH_BLEND_ROUND_FC 221
 #define DMSH_BLEND_FC_DYNAMIC 0x80000000
+// Software polygon-offset-before-clamp depth-convention function constant (bool, <key>_bd entries in dmsh_side.py): false (default) applies the GL [-1,1]->[0,1] depth remap (VS_DEPTH);
+// true keeps NVN ZERO_TO_ONE depth unchanged (nvn_mtl.m FN_OFF_BIAS_Z0). Sharing one entry point across both conventions halves <key>_bd bitcode size.
+#define DMSH_BIAS_Z0_FC 222
 // Texture-pool read-tracking function constant (bool, shaders with dm_pool_mark, dmsh_reflect.py POOL_MARK): true compiles out the bitmap load and atomic OR when the host does not need
 // GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
 // on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)
@@ -221,6 +232,9 @@
 // Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
 // and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220
+// Bounded c[0] storage-buffer length-table elision (bool, shaders whose bounded storage buffers are all c[0] SBUFP / UBOP, dmsh_rewrite.py sb_fits): true compiles out the
+// DMSH_SBLEN_BANK length-table tests when every bounded binding fits inside its direct Metal buffer (nvn_mtl.m sb_note, FN_OFF_SB). False or undefined keeps every test.
+#define DMSH_SB_FITS_FC 223
 // The logic operation's state (dm/gfx/tools/dmsh_logic.py, the _l entry points of the <key>_bx libraries): uint operation (NVN_LOGIC_OP_*), 12 bytes of padding, a uint4 channel mask per colour target, at this fragment buffer index (nvn_mtl.m lo_bind)
 #define DMSH_LOGIC_BUFFER 29
 // Its function constants: bool, colour target n is attached (the variant reads it only then), at this index + n (nvn_mtl.m lo_fn specializes the entry point per pass's targets)

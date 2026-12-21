@@ -271,6 +271,26 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     if (instances < 1) instances = 1;   // instances 0 counts as 1 (p_draw)
     if (ps < 1 || ps > 32 || count < ps) { tess_refuse(pr, dw, di, "patch size"); return; }
     uint32_t np1 = (uint32_t)(count / ps), ncp = np1 * (uint32_t)ps, ni = (uint32_t)instances, np = np1 * ni, K = hs->tess_out_cp;
+    // Large multi-instance tessellation draws (e.g. 16384 patches x 4 instances = 316 MiB scratch) exceed a single 64 MiB
+    // private scratch block; replay one instance at a time so each instance reuses the same private block via geo_big_reset().
+    // Skip splitting if any stage reads c0 (which carries gl_BaseInstance at 0x644).
+    if (ni > 1 && K && K <= 32 && !vs->rf.drv_read[0] && !hs->rf.drv_read[0] && !ds->rf.drv_read[0]) {
+        uint64_t est_cap = (uint64_t)ncp * ni * GEO_CAPTURE_WORDS * 4;
+        uint64_t est_out = (uint64_t)np * (K * TESS_CP_SLOTS * 16ull + TESS_PATCH_SLOTS * 16ull + 12ull);
+        if (est_cap + est_out > (64ull << 20)) {
+            uint32_t bi0 = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+            for (uint32_t inst = 0; inst < ni; inst++) {
+                if (dw) {
+                    p_draw sub = *dw; sub.ind = 0; sub.instances = 1; sub.base_instance = (int32_t)(bi0 + inst);
+                    tess_draw(pr, &sub, NULL);
+                } else {
+                    p_draw_idx sub = *di; sub.ind = 0; sub.instances = 1; sub.base_instance = (int32_t)(bi0 + inst);
+                    tess_draw(pr, NULL, &sub);
+                }
+            }
+            return;
+        }
+    }
     if (!g_tess_kpso && !g_tess_kfail) {
         NSError *e = nil; id<MTLLibrary> lib = dev_lib(@(k_tess_msl), &e);
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dm_tess_expand"] : nil;
@@ -359,10 +379,13 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
     uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
     if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || !K || K > 32) { free(cpi); tess_refuse(pr, dw, di, "too large"); return; }
-    if (ggs || gpu_idx) geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry / GPU-indexed tess draws are done
-    id<MTLBuffer> b_cap, b_idx, b_out, b_par, b_ka;
-    size_t o_cap = arena_alloc(gpu_idx ? 512 : 512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
-    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = gpu_idx ? geo_big_take(cap_bytes) : (g_cap + 512), g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
+    // Both cap_bytes (vertex capture) and out_bytes (hull outputs, factors, cell list) are GPU-only; place them in the reusable
+    // private geometry scratch pool so large terrain draws (e.g. 65536 patches: ~317 MiB) do not bloat the shared per-frame arena.
+    // enc_r_begin opens behind MTLStageAll -> MTLStageAll, so earlier geometry / tessellation draws in this submission are done.
+    geo_big_reset();
+    id<MTLBuffer> b_cap, b_idx, b_par, b_ka;
+    size_t o_cap = arena_alloc(512, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
+    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = geo_big_take(cap_bytes), g_idx = b_idx.gpuAddress + o_idx, g_out = geo_big_take(out_bytes), g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
     if (!gpu_idx) {
         uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);   // instance i's control point = its own record block (the capture writes (instance - base) * span + vertex - first)
         for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];

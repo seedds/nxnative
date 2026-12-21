@@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
     CHECK("the idle texture's serial no longer resolves to its copy", tex_get(t[0].serial) == nil);
     CHECK("the used, GPU-written and pinned ones stay", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
     CHECK("its texture ID is marked", g_treg[ID0].evicted && !g_treg[ID0].view && !pool_seen(ID0));
-    mtl_sub_begin(); finish(); mtl_drain();
+    mtl_drain(); defer_drain_wait(); res_commit();
     @autoreleasepool { id<MTLTexture> c = copy[0]; CHECK("the freed copy left the residency set", !c || !resident(c)); }
     @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
     // The walk leaves it the dummy (it would make a texture this small up front), the others keep theirs

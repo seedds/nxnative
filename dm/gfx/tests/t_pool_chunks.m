@@ -92,26 +92,30 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); CHECK("pool table made again", gmem_map_gpu() != 0); finish();
     CHECK("the whole pool has an entry", g_big[0].full > 0 && g_pools[g_big[0].full - 1].end == base + GB);
     CHECK("lookups take it", look(base + 900 * MB, 4096).length == GB);
-    // The lookup hint of a 2 MiB chunk: tagged with the chunk, names the entry holding all of it, and a chunk only partly inside has none of its own
+    // The 4-level (9+9+9+9) radix directory: a 2 MiB chunk inside the big pool resolves directly at an L2 leaf
     {
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
-        uint64_t chunk = (base + 900 * MB) >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t hint; memcpy(&hint, map + (chunk % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof hint);
-        unsigned entry = hint % DMSH_GMEM_MAP_ENTRIES;
-        CHECK("the hint names its chunk and an entry", entry && hint / DMSH_GMEM_MAP_ENTRIES == chunk);
+        const uint32_t *w = (const uint32_t *)map;
+        uint64_t a = base + 900 * MB;
+        uint32_t l1 = w[DMSH_GMEM_RADIX_WORD + ((a >> 39) & 511u)];
+        uint32_t l2 = l1 ? w[l1 + ((a >> 30) & 511u)] : 0;
+        uint32_t e2 = l2 ? w[l2 + ((a >> 21) & 511u)] : 0;
+        unsigned entry = (e2 & 0x80000000u) ? (e2 & (DMSH_GMEM_MAP_ENTRIES - 1)) : 0;
+        CHECK("big pool chunk resolves at L2 leaf", entry != 0);
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
-        CHECK("the entry holds the whole chunk", r[0] <= chunk << DMSH_GMEM_HINT_SHIFT && r[1] >= (chunk + 1) << DMSH_GMEM_HINT_SHIFT);
+        uint64_t c2 = a & ~((1ull << 21) - 1);
+        CHECK("the L2 leaf entry holds the whole 2 MiB chunk", r[0] <= c2 && r[1] >= c2 + (1ull << 21));
     }
-    // Single-entry < chunk sparse pools get a chunk hint, multi-entry chunks stay unhinted, and a 4 GiB-straddling pool splits so every entry has span > 0
+    // Single-entry < 2 MiB sparse pool gets an L2 leaf, two pools sharing a 2 MiB chunk split cleanly into L3 4 KiB pages, and a 4 GiB-straddling pool splits so every entry has span > 0
     {
         size_t pg = (size_t)getpagesize();
-        const size_t chunk = (size_t)1 << DMSH_GMEM_HINT_SHIFT;
-        // Allocate a 3-chunk region aligned to chunk so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
+        const size_t chunk = (size_t)1 << 21;
+        // Allocate a 3-chunk region aligned to 2 MiB so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
         uint8_t *reg = mmap(NULL, 3 * chunk, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (reg == MAP_FAILED) abort();
         uintptr_t a2 = ((uintptr_t)reg + (chunk - 1)) & ~(uintptr_t)(chunk - 1);
-        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in chunk a2 (not chunk-aligned!)
-        uint8_t *sh0 = (uint8_t *)(a2 + chunk);                  // two pools sharing chunk a2 + chunk
+        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in 2 MiB chunk a2 (not 2 MiB-aligned!)
+        uint8_t *sh0 = (uint8_t *)(a2 + chunk);                  // two pools sharing 2 MiB chunk a2 + chunk
         uint8_t *sh1 = (uint8_t *)(a2 + chunk + 256 * 1024);
         mtl_pool_add(lone, 64 * 1024); mtl_pool_add(sh0, 64 * 1024); mtl_pool_add(sh1, 64 * 1024);
         mtl_pool_addressed(lone, 64 * 1024); mtl_pool_addressed(sh0, 64 * 1024); mtl_pool_addressed(sh1, 64 * 1024);
@@ -122,19 +126,35 @@ int main(void) { @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
         int li = pool_peek((uint64_t)(uintptr_t)lone);
+        pool_materialize(&g_pools[li]);
         g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
         s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
         pthread_mutex_unlock(&g_mu);
         mtl_sub_begin();
         const uint8_t *map = (const uint8_t *)gmem_map().contents;
-        uint64_t c_lone = (uint64_t)(uintptr_t)lone >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h_lone; memcpy(&h_lone, map + (c_lone % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_lone);
-        unsigned e_lone = h_lone % DMSH_GMEM_MAP_ENTRIES;
+        const uint32_t *w = (const uint32_t *)map;
+        unsigned (^walk_raw)(uint64_t, int *) = ^unsigned(uint64_t addr, int *lvl_out) {
+            uint32_t v = w[DMSH_GMEM_RADIX_WORD + ((addr >> 39) & 511u)];
+            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 30) & 511u)];
+            if (v > 0 && !(v & 0x80000000u)) v = w[v + ((addr >> 21) & 511u)];
+            int lvl = 2;
+            if (v > 0 && !(v & 0x80000000u)) { v = w[v + ((addr >> 12) & 511u)]; lvl = 3; }
+            if (lvl_out) *lvl_out = lvl;
+            return (v & 0x80000000u) ? (v & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1)) : 0u;
+        };
+        int lv_lone = 0; unsigned e_lone = walk_raw((uint64_t)(uintptr_t)lone, &lv_lone);
         uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
-        CHECK("lone <chunk pool gets a chunk hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
-        uint64_t c_sh = (uint64_t)(uintptr_t)sh0 >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h_sh; memcpy(&h_sh, map + (c_sh % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_sh);
-        CHECK("multi-pool chunk stays unhinted", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
+        CHECK("lone <2 MiB pool gets an L2 leaf", e_lone && lv_lone == 2 && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        int lv_sh0 = 0, lv_sh1 = 0, lv_gap = 0;
+        unsigned e_sh0 = walk_raw((uint64_t)(uintptr_t)sh0, &lv_sh0);
+        unsigned e_sh1 = walk_raw((uint64_t)(uintptr_t)sh1, &lv_sh1);
+        unsigned e_gap = walk_raw((uint64_t)(uintptr_t)sh0 + 128 * 1024, &lv_gap);
+        uint64_t r_sh0[2], r_sh1[2];
+        memcpy(r_sh0, map + (size_t)e_sh0 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh0);
+        memcpy(r_sh1, map + (size_t)e_sh1 * DMSH_GMEM_MAP_ENTRY, sizeof r_sh1);
+        CHECK("multi-pool 2 MiB chunk splits to L3 4 KiB pages",
+              lv_sh0 == 3 && lv_sh1 == 3 && lv_gap == 3 && e_sh0 && e_sh1 && e_sh0 != e_sh1 && !e_gap &&
+              r_sh0[0] == (uintptr_t)sh0 && r_sh1[0] == (uintptr_t)sh1);
         int split_lo_ok = 0, split_hi_ok = 0;
         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
             uint64_t r[2]; uint32_t sp;
@@ -143,7 +163,9 @@ int main(void) { @autoreleasepool {
             if (r[0] == s_lo && r[1] == 0x4000000000ull && sp == 0x10000u) split_lo_ok = 1;
             if (r[0] == 0x4000000000ull && r[1] == s_hi && sp == 0x10000u) split_hi_ok = 1;
         }
-        CHECK("4 GiB-straddling pool splits into two non-zero-span entries", split_lo_ok && split_hi_ok);
+        unsigned e_slo = walk_raw(s_lo, NULL), e_shi = walk_raw(0x4000000000ull, NULL);
+        CHECK("4 GiB-straddling pool splits into two non-zero-span entries reachable via radix",
+              split_lo_ok && split_hi_ok && e_slo && e_shi && e_slo != e_shi);
         finish();
         pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
         mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
@@ -381,6 +403,145 @@ int main(void) { @autoreleasepool {
         mtl_pool_del(um); mtl_drain();
         CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
         munmap(um, GB);
+    }
+    // Issue #4250: DrawElementsIndirect on a BIG_MIN chunked pool must stay chunked without promoting the whole multi-GB pool:
+    // (1) Tier 1: a live NVNbuffer in g_bbuf bounds MTL_LEN_UNKNOWN on all devices with zero GPU waits;
+    // (2) Tier 2: on small_working_set (< 6 GiB) devices, raw-address or giant mega-buffer indirect indexed draws resolve their exact
+    //     extent from the 20-byte indirect argument record (draining at most once per GPU write epoch) and draw via a bounded chunk.
+    {
+        uint8_t *im = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (im == MAP_FAILED) abort();
+        uint64_t ib = (uint64_t)(uintptr_t)im;
+        mtl_pool_add(im, GB);
+        int bpool_token = 0, bobj_small = 0, bobj_mega = 0, bobj_whole = 0;
+
+        // Render target + shader that writes vertex_id and base_instance into the single-pixel RGBA32Uint attachment so we can verify
+        // GPU-written indirect arguments (count, instances, firstIndex, baseVertex, baseInstance) rendered the exact expected vertex.
+        tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99920};
+        rt.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA32UI, .width = 1, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&rt.d, &rt.L);
+        NSError *ierr = nil;
+        id<MTLLibrary> ilib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct VOut { float4 pos [[position]]; uint4 val [[flat]]; float ps [[point_size]]; };\n"
+            "vertex VOut v(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+            "    VOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); o.ps = 1.0; o.val = uint4(vid, iid, 0x4250u, 1u); return o;\n"
+            "}\n"
+            "fragment uint4 f(VOut in [[stage_in]]) { return in.val; }\n"
+            options:nil error:&ierr];
+        prog_t ipg = {.serial = 99921};
+        NvProg *ipr = [NvProg new]; ipr->sh[0] = [NvShader new]; ipr->sh[1] = [NvShader new];
+        ipr->sh[0]->fn = [ilib newFunctionWithName:@"v"]; ipr->sh[0]->stage = 0;
+        ipr->sh[1]->fn = [ilib newFunctionWithName:@"f"]; ipr->sh[1]->stage = 1;
+        ipr->sh[1]->rf.color_known = 1; ipr->sh[1]->rf.color_mask = 1;
+        serial_put(ipg.serial, ipr);
+        CHECK("indirect test shaders compile", ipr->sh[0]->fn != nil && ipr->sh[1]->fn != nil);
+
+        // Seed an earlier chunk so big_pool has has_chunks == 1 (realistic mid-gameplay state).
+        (void)look(ib + 32 * MB, 4096);
+        uint64_t idx_addr = ib + 100 * MB;
+        uint64_t ind_addr = ib + 120 * MB;
+        uint64_t src_addr = ib + 124 * MB;
+        uint16_t *ix = (uint16_t *)(uintptr_t)idx_addr;
+        for (int k = 0; k < 16; k++) ix[k] = (uint16_t)(10 + k);   // ix[4] == 14
+
+        // --- Tier 1: live bounded NVNbuffer in g_bbuf bounds MTL_LEN_UNKNOWN on all devices without GPU waits ---
+        g_big_ind_resolve_force = 0;
+        mtl_bbuf_add(&bobj_small, &bpool_token, im + 100 * MB, 64 * 1024);
+        big_prepare_addr(idx_addr, "indirect index buffer");
+        CHECK("Tier 1: big_prepare_addr skips promotion when g_bbuf bounds addr", !g_big[big_of(idx_addr)].full);
+        void *mb1 = NULL; uint64_t mo1 = 0, g1 = 0;
+        CHECK("Tier 1: MTL_LEN_UNKNOWN resolves a bounded chunk instead of whole pool",
+              mtl_gpu_addr(idx_addr, MTL_LEN_UNKNOWN, &mb1, &mo1, &g1) &&
+              ((__bridge id<MTLBuffer>)mb1).length < GB && !g_big[big_of(idx_addr)].full);
+        CHECK("Tier 1: bounded MTL_LEN_UNKNOWN hits pc_get inside NVNbuffer and misses outside it",
+              pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) != NULL && pc_get(idx_addr + 128 * 1024, MTL_LEN_UNKNOWN) == NULL);
+
+        // DrawElementsIndirect on the g_bbuf-bounded index buffer must emit with zero promotion and zero mdi_wait().
+        uint32_t rec1[5] = {1, 1, 4, 3, 2};   // 1 point at ix[4]=14 + base_vertex 3 = vid 17, instance 2
+        memcpy((void *)(uintptr_t)ind_addr, rec1, sizeof rec1);
+        state_reset(); memset(&R, 0, sizeof R);
+        S.prog = &ipg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
+        mtl_sub_begin();
+        uint64_t waits0 = g_mdi_waits, mdraws0 = g_cm_mdraws;
+        p_draw_idx di1 = {.prim = NVN_DRAW_PRIMITIVE_POINTS, .itype = 1, .ibuf = idx_addr, .ind = ind_addr};
+        draw(NULL, &di1);
+        CHECK("Tier 1: DrawElementsIndirect stays chunked with zero GPU waits",
+              g_cm_mdraws == mdraws0 + 1 && g_mdi_waits == waits0 && !g_big[big_of(idx_addr)].full);
+        finish();
+        {
+            id<MTLTexture> rtex = tex_mtl(&rt);
+            uint32_t px[4] = {0};
+            id<MTLBuffer> rbuf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> rcb = q_cb(); id<MTLBlitCommandEncoder> rce = [rcb blitCommandEncoder];
+            [rce copyFromTexture:rtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rbuf destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:16];
+            [rce endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+            memcpy(px, rbuf.contents, sizeof px);
+            CHECK("Tier 1: DrawElementsIndirect rendered expected vertex_id and base_instance", px[0] == 17 && px[1] == 2 && px[2] == 0x4250u);
+        }
+        // Finalizing bobj_small invalidates its cached MTL_LEN_UNKNOWN entry.
+        mtl_bbuf_del(&bobj_small);
+        CHECK("Tier 1: mtl_bbuf_del invalidates cached MTL_LEN_UNKNOWN entry", pc_get(idx_addr + 16, MTL_LEN_UNKNOWN) == NULL);
+
+        // Whole-pool NVNbuffer must not pretend to bound below the whole pool.
+        mtl_bbuf_add(&bobj_whole, &bpool_token, im, GB);
+        uintptr_t tlo = 0, thi = 0;
+        CHECK("Tier 1: whole-pool NVNbuffer does not narrow big_bbuf_bound", !big_bbuf_bound(idx_addr, ib, ib + GB, &tlo, &thi));
+        mtl_bbuf_drop_pool(&bpool_token);
+        CHECK("Tier 1: mtl_bbuf_drop_pool removes pool entries", atomic_load(&g_bbuf_n) == 0);
+
+        // --- Tier 2: small_working_set (< 6 GiB) resolves raw-address & giant-NVNbuffer DrawElementsIndirect from di->ind ---
+        g_big_ind_resolve_force = 1;
+        // Also test with a giant > BIG_IND_BBUF_MAX (128 MB) mega-buffer: Tier 2 must still resolve from di->ind instead of wiring 128+ MB.
+        mtl_bbuf_add(&bobj_mega, &bpool_token, im + 100 * MB, 128 * MB);
+        CHECK("Tier 2: giant mega-buffer (> 64 MB) triggers indirect-record resolution", big_ind_should_resolve(idx_addr));
+
+        // 2a: GPU-written empty indirect record (count=0) skips draw and makes no new chunk or promotion.
+        state_reset(); memset(&R, 0, sizeof R);
+        S.prog = &ipg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
+        mtl_sub_begin();
+        uint64_t idx_far = ib + 500 * MB;
+        uint16_t *ix_far = (uint16_t *)(uintptr_t)idx_far;
+        for (int k = 0; k < 16; k++) ix_far[k] = (uint16_t)(30 + k);
+        mtl_sub_fill(ind_addr, 20, 0);   // GPU clears indirect record to zeros
+        int np_before_empty = g_npool;
+        uint64_t mdraws_e = g_cm_mdraws;
+        p_draw_idx di_empty = {.prim = NVN_DRAW_PRIMITIVE_POINTS, .itype = 1, .ibuf = idx_far, .ind = ind_addr};
+        draw(NULL, &di_empty);
+        CHECK("Tier 2: GPU-written count=0 indirect draw skips without creating chunk or promoting",
+              g_cm_mdraws == mdraws_e && g_npool == np_before_empty && !g_big[big_of(idx_far)].full);
+
+        // 2b: GPU copy writes non-empty indirect record {1, 1, 5, 2, 7} -> ix_far[5]=35 + bv 2 = vid 37, bi 7;
+        //     second indirect draw in the same GPU write epoch reuses the drain with zero extra mdi_wait().
+        uint32_t rec2[5] = {1, 1, 5, 2, 7};
+        memcpy((void *)(uintptr_t)src_addr, rec2, sizeof rec2);
+        memset((void *)(uintptr_t)ind_addr, 0, 20);   // stale zeros on CPU before GPU copy runs
+        mtl_sub_copy(src_addr, ind_addr, 20);
+        uint64_t waits_before = g_mdi_waits, mdraws_b = g_cm_mdraws;
+        draw(NULL, &di_empty);
+        uint64_t waits_after1 = g_mdi_waits;
+        CHECK("Tier 2: GPU-written non-empty indirect draw emits via bounded chunk without promoting",
+              g_cm_mdraws == mdraws_b + 1 && waits_after1 == waits_before + 1 && !g_big[big_of(idx_far)].full);
+        draw(NULL, &di_empty);
+        CHECK("Tier 2: second indirect draw in same GPU write epoch performs zero extra GPU waits",
+              g_cm_mdraws == mdraws_b + 2 && g_mdi_waits == waits_after1 && !g_big[big_of(idx_far)].full);
+        finish();
+        {
+            id<MTLTexture> rtex = tex_mtl(&rt);
+            uint32_t px[4] = {0};
+            id<MTLBuffer> rbuf = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> rcb = q_cb(); id<MTLBlitCommandEncoder> rce = [rcb blitCommandEncoder];
+            [rce copyFromTexture:rtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rbuf destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:16];
+            [rce endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+            memcpy(px, rbuf.contents, sizeof px);
+            CHECK("Tier 2: GPU-written indirect draw rendered expected vertex_id and base_instance", px[0] == 37 && px[1] == 7 && px[2] == 0x4250u);
+        }
+
+        // Cleanup + verify pool teardown drops remaining g_bbuf entries cleanly.
+        g_big_ind_resolve_force = -1;
+        state_reset(); memset(&R, 0, sizeof R); mtl_tex_release(&rt);
+        mtl_pool_del(im); mtl_drain();
+        CHECK("Tier 1/2 cleanup: pool removal drops g_bbuf entries", atomic_load(&g_bbuf_n) == 0 && g_nbig == 0);
+        munmap(im, GB);
     }
     // NVN size=0 storage buffers (NVN_RB_SBUFP) bind as live unbounded storage buffers across both encode_args_slow and encode_args_full,
     // while size=0 uniform buffers (NVN_RB_UBOP) bind dummy_buf() without promoting chunked pools (issue #4003).

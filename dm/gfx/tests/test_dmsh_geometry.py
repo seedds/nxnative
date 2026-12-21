@@ -527,10 +527,39 @@ class MeshPassthrough(unittest.TestCase):
         self.assertIn('[[mesh]] void dm_mesh(', src)
         self.assertNotIn('dm_mesh_run', src.replace('struct dm_mesh_rec', ''))
 
-    def test_compose_rejects_clip_z(self):
+    def test_compose_clip_z(self):
         lean, _ = dmsh_geometry.lean(LEAN_KERNEL, 134)
-        with self.assertRaisesRegex(ValueError, 'clip z'):
-            dmsh_mesh.compose(MESH_VS, MESH_HEAD + lean, [2])
+        src = dmsh_mesh.compose(MESH_VS, MESH_HEAD + '\n' + lean, [2])
+        # Extract each composed mesh entry body to check ordering of raw clip-z capture vs GL depth remap
+        def entry_body(name):
+            m = re.search(rf'\[\[mesh\]\] void {name}\(.*?\n\{{(.*?)\n\}}', src, re.S)
+            self.assertIsNotNone(m, name)
+            return m[1]
+        for gl_name in ('dm_mesh', 'dm_mesh_run'):
+            body = entry_body(gl_name)
+            self.assertIn('main0_out dm_o = dm_vs_main0_z(', body)
+            store_at = body.index('dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);')
+            fma_at = body.index('dm_o.gl_Position.z = fma(dm_o.gl_Position.z, 0.5, dm_o.gl_Position.w * 0.5);')
+            set_at = body.index('dm_m.set_vertex(dm_t, dm_o);')
+            self.assertLess(store_at, fma_at)
+            self.assertLess(fma_at, set_at)
+        for z_name in ('dm_mesh_z', 'dm_mesh_run_z'):
+            body = entry_body(z_name)
+            self.assertIn('main0_out dm_o = dm_vs_main0_z(', body)
+            self.assertIn('dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);', body)
+            self.assertNotIn('fma(dm_o.gl_Position.z', body)
+        with self.assertRaisesRegex(ValueError, 'reads nothing'):
+            dmsh_mesh.compose(MESH_VS, MESH_HEAD + '\n' + lean, [])
+        no_z = MESH_VS[:MESH_VS.index('vertex main0_out main0_z(')]
+        with self.assertRaisesRegex(ValueError, 'main0_z'):
+            dmsh_mesh.compose(no_z, MESH_HEAD + '\n' + lean, [2])
+        if shutil.which('xcrun') and sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, 'm.metal').write_text(src)
+                for sdk in ('macosx', 'iphoneos'):
+                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
+                                        str(Path(d, 'm.metal')), '-o', str(Path(d, sdk + '.air'))], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and shutil.which('xcrun'), 'requires the offline translator and Metal compiler')
     def test_translated_primitive_id_crosses_mesh_groups(self):

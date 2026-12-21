@@ -145,6 +145,96 @@ class GuardedWrites(Translated):
         msl = self.translate(b''.join(inst(*c) for c in code))
         self.assertIn('.gather(', msl)
         self.assertIn('cp_t_cb262147_10068006', msl)
+        self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_bra_not_guard_and_nested_dominator_resolve_statically(self):
+        # Resident Evil Village 72fcce04571d9973: R49 holds a push-constant float c[24][0x1c] on the untaken path; under P6 it loads
+        # c[2][0x1b0] (separate texture slot 137) and ORs constant sampler 0x104, then BRA.!P6 guards the texture read (both directly
+        # and inside a nested P0 guard). Utils.FindLastOperation must match the BitwiseNot branch polarity and walk dominators so
+        # TryConvertBindless resolves the single static binding without synthesizing an unresolvable cb65560 push-constant texture.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        bra_not_p6_3 = (0x000fea0003800000, 0x000000300000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        for label, code in (
+            ('direct_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_2, tld4_pt, use, EXIT)),
+            ('nested_under_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_3, isetp_p0, tld4_p0, use, EXIT)),
+        ):
+            with self.subTest(label=label):
+                msl = self.translate(b''.join(inst(*c) for c in code))
+                self.assertEqual(msl.count('.gather('), 1)
+                self.assertIn('cp_t_cb65538_3041006C', msl)
+                self.assertNotIn('cb65560', msl)
+                self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_try_table_handle_ignores_non_handle_cbuf_banks(self):
+        # When guards genuinely differ so TryTableHandle runs on a phi carrying c[24][0x1c] alongside c[2][0x1b0] | 0x10400000,
+        # TryTableHandle must ignore non-handle banks (c[0], c[1], c[24]) and resolve only the valid c[2] texture handle.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (mov_r49_c24, isetp_p6, isetp_p0, mov_r49_c2_p6, or_r49_samp_p6, tld4_p0, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 1)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertNotIn('cb65560', msl)
+        self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_outer_guard_default_not_matched_past_inner_override(self):
+        # Resident Evil Requiem #4213: an outer guarded block (past BRA.!P6) initializes R49 to handle A (c[2][0x1b0]),
+        # then an inner @P0 branch overrides R49 with handle B (c[2][0x1b8]) before a downstream read still inside the outer
+        # block. Ssa.InsertPhi records the outer defining block (def.Block) in the inner phi; Utils.BlockConditionsMatch must
+        # not match a dominating outer block against itself and discard the inner override.
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_7 = (0x000fea0003800000, 0x000000700000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        mov_r49_b_p0 = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x0a02)
+        or_r49_samp_p0 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x0812)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            isetp_p6, bra_not_p6_7, mov_r49_a, or_r49_samp, isetp_p0, mov_r49_b_p0, or_r49_samp_p0, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+
+    def test_matched_arm_not_selected_past_nested_override(self):
+        # Under BRA.!P6 (a non-dominating arm), R49 is set to handle A (c[2][0x1b0]) and then a nested BRA.!P0 arm inside
+        # that branch overrides R49 to handle B (c[2][0x1b8]) before merging at the same phi. A later BRA.!P6 read must not
+        # collapse the phi to handle A alone because the P6 arm can reach the competing P0 override before the merge.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_5 = (0x000fea0003800000, 0x000000500000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        bra_not_p0_2 = (0x000fea0003800000, 0x0000002000008947)
+        mov_r49_b = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x7a02)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            mov_r49_c24, isetp_p6, isetp_p0, bra_not_p6_5, mov_r49_a, or_r49_samp, bra_not_p0_2, mov_r49_b, or_r49_samp,
+            bra_not_p6_2, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+        self.assertNotIn('cb65560', msl)
 
 
 class GatherOffsets(Translated):
@@ -380,6 +470,13 @@ class IpaAtOffset(unittest.TestCase):
         self.assertIsNotNone(msl, log)
         self.assertIn('[[barycentric_coord', msl)
         self.assertNotIn('dfdx(', msl)
+
+    def test_fragcoord_xy_omits_render_scale_divide(self):   # static support_buffer sets render_scale[0] = 1.0f immutably (nvn_mtl.m)
+        pos_x = (0x000ee200000e0000 | (0x70 >> 2), 0x000000ff00007326)
+        msl, log = self.run_job(pos_x)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('gl_FragCoord.x', msl)
+        self.assertNotIn('support_buffer', msl)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -756,7 +853,9 @@ class Pokopia(Translated):
     def test_1d_fetch_wraps_into_rows(self):   # a texture buffer in the slot is bound as rows of 16384 texels (nvn_mtl.m tbuf_as_2d); a 1D texture, one row, reads the same texel
         msl = self.msl(self.MERGE_FIRST, self.TLD_1D)
         self.assertRegex(msl, r'& 16383')
-        self.assertRegex(msl, r'>> uint\(14\)')
+        self.assertRegex(msl, r'>> 14u')
+        self.assertNotIn('<< 14u', msl)   # single 1D->2D split after c26 bias/width, no repack round-trip
+        self.assertNotIn('support_buffer', msl)   # static render_scale = 1.0f omitted
         self.assertRegex(msl, r'cp_t_tcb_8\.read\(uint2\(')   # slot 0's handle, c2 word 8, as a 2D texture
         self.assertNotIn('texture1d', msl)
 
@@ -933,6 +1032,37 @@ class WideAtomics(unittest.TestCase):
         sys.path.insert(0, str(TOOLS)); import dmsh_atomic
         src = self.DECL.replace('rg32ui', 'r32ui') + '        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_r32ui.atomic_fetch_max(uint2(_29), 1u).x;\n'
         self.assertEqual(dmsh_atomic.wide_atomics(src), src)
+
+    def test_bindless_array_pair(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<uint, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui [[id(0)]];\n'
+            '};\n'
+            '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_width(), spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_height())))\n    {\n'
+            '        uint _40 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_13)).x;\n'
+            '    }\n'
+        )
+        out = dmsh_atomic.wide_atomics(src)
+        self.assertIn('array<texture2d<ulong, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), uint(_13)))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+
+class Uldg(Translated):
+    """Ampere ULDG (0x8b8): uniform 64-bit global load with zero-out uniform predicate and URd == URa (Assassin's Creed Shadows)."""
+    def test_zero_predicated_load_reads_address_before_zeroing_urd(self):
+        # ULDC.64 UR4, c[3][0x10] (storage buffer base address pair); ULDG.U32 UR4, [UR4 + 0x10], !UP0 (bit 91 set, size=U32=4 at 73..76, !UP0 at 87..90);
+        # IADD3 R12, RZ, UR4, RZ; SUATOM.ADD.U32 R12, [R3], R12 so DCE keeps the load and zeroing branch.
+        uldc64 = (0x000fe20000000a00, 0x00c0040000047ab9)
+        uldg_lo = 0x78b8 | (4 << 16) | (4 << 24) | (0x10 << 32)
+        uldg_hi = 0x000fe20000000000 | (4 << 9) | (1 << 27) | (8 << 23)
+        iadd_ur4 = (0x000fe20007ffe0ff, 0x00000004ff0c7c10)
+        use_r12 = (SUATOM[0], 0x00000c0c030c7593)
+        msl = self.translate(inst(*uldc64) + inst(uldg_hi, uldg_lo) + inst(*iadd_ur4) + inst(*use_r12) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
 
 
 if __name__ == '__main__':

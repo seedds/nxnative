@@ -14,12 +14,12 @@ static void fill(pso_key *k, unsigned seed) {
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
     k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
     k->early_read_only = 0; k->pool_mark_off = 0; k->sparse = 0;
-    k->pso_pad = 0;
+    k->bias_clamp = 0; k->sb_checked = 0; k->pso_pad[0] = 0; k->pso_pad[1] = 0;
 }
 
 int main(void) {
     for (unsigned seed = 1; seed <= 3; seed++) {
-        pso_key k; fill(&k, seed); k.early_read_only = seed == 2; k.pool_mark_off = seed == 3; k.sparse = seed == 1; pso_key_norm(&k, seed & 1);   // keys are made normalized (pso_key_fill), and a parse normalizes
+        pso_key k; fill(&k, seed); k.early_read_only = seed == 2; k.pool_mark_off = seed == 3; k.sparse = seed == 1; k.sb_checked = seed == 2; pso_key_norm(&k, seed & 1);   // keys are made normalized (pso_key_fill), and a parse normalizes
         NvShader *vs = [NvShader new], *fs = [NvShader new];
         vs->stage = (int)seed; fs->stage = (int)(seed + 1);
         snprintf(vs->key, sizeof vs->key, "vs-%u", seed); snprintf(fs->key, sizeof fs->key, "fs-%u", seed);
@@ -115,8 +115,12 @@ int main(void) {
         pso_skey_from(&k, ms, nil, 0, NULL, &stable); pso_skey_hex(&stable, hex);
         assert(pso_mesh_skey_parse(hex, &parsed) == 0 && !parsed.fs[0]);
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
-        stable.k.pso_pad = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
-        stable.k.pso_pad = 0;
+        stable.k.bias_clamp = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.bias_clamp = 0;
+        stable.k.sb_checked = 2; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.sb_checked = 0;
+        stable.k.pso_pad[0] = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.pso_pad[0] = 0;
     }
     // Non-zero struct padding and unknown flag values are rejected; dirty blend_st upper padding bits are cleared by normalization.
     {
@@ -125,7 +129,20 @@ int main(void) {
         k.blend[0].src_rgb = 1; k.blend[0].dst_rgb = 2;
         pso_skey base, bad, parsed; char hex[sizeof base * 2 + 1];
         pso_skey_from(&k, vs, nil, 0, NULL, &base);
-        bad = base; bad.k.pso_pad = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        for (uint8_t bc = 1; bc <= 3; bc++) {
+            pso_skey ok = base; ok.k.bias_clamp = bc; pso_skey_hex(&ok, hex);
+            assert(pso_skey_parse(hex, &parsed) == 0 && parsed.k.bias_clamp == bc);
+        }
+        {
+            NvShader *fs = [NvShader new]; snprintf(fs->key, sizeof fs->key, "fs-noop"); fs->stage = 1;
+            pso_key kb = k; kb.bias_clamp = 1;
+            pso_skey skb; pso_skey_from(&kb, vs, fs, 0, NULL, &skb);
+            assert(skb.fs[0] == 0 && skb.fs_stage == 0 && skb.k.bias_clamp == 1);
+        }
+        bad = base; bad.k.bias_clamp = 4; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.sb_checked = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.pso_pad[0] = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.pso_pad[1] = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.sparse = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.early_read_only = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
         bad = base; bad.k.pool_mark_off = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);

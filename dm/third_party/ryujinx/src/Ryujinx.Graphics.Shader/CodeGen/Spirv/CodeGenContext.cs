@@ -34,6 +34,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public Instruction RayQueryScene { get; set; }
         public Instruction RayQueryVariable { get; set; }
+        public Dictionary<int, Instruction> AccelerationStructures { get; } = new();
 
         public Dictionary<SetBindingPair, SamplerType> SamplersTypes { get; } = new();
         public Dictionary<SetBindingPair, SamplerDeclaration> Samplers { get; } = new();

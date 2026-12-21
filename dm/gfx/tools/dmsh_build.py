@@ -13,11 +13,11 @@
 # Final summary: success / failure counts and the distribution of reasons; distribution of driver segment read offsets (those outside the range the replay layer can fill are listed separately);
 # a [RED] line per shader that built but lost something (shader_regressions.report_losses), which does not change the exit status
 import atexit, errno, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
-import dmsh_alpha, dmsh_logic, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
+import c1_guard, dmsh_alpha, dmsh_logic, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HOME = os.path.expanduser('~')
 dm_dir, out = sys.argv[1:3]; want = set(sys.argv[3:]); cache_root = out
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import dmsh_chain, dmsh_fetch, dmsh_facts, dmsh_mtlcache, dmsh_pch, dmsh_vin, dmsh_pull, dmsh_side, dmsh_mesh, dmsh_ampere, shader_regressions, shader_cache, tool_lock   # translation chain version: verify the tools against the lock file first; build output goes into b-<V>/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import dmsh_chain, dmsh_fetch, dmsh_facts, dmsh_mtlcache, dmsh_pch, dmsh_vin, dmsh_pull, dmsh_side, dmsh_mesh, dmsh_pvm, dmsh_ampere, shader_regressions, shader_cache, tool_lock   # translation chain version: verify the tools against the lock file first; build output goes into b-<V>/
 SOURCE_ONLY = os.environ.get('DMSH_SOURCE_ONLY') == '1'
 if SOURCE_ONLY and not want:
     sys.exit('[RED] source-only translation requires explicit stage keys')
@@ -328,7 +328,7 @@ def publish_cache(key, digest, rule_fp, code_fp):
                 src = os.path.join(stage_dir(label), name)
                 if name.endswith('.json'):
                     with open(src) as f: value = json.load(f)
-                    for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut'):
+                    for field in ('fetch', 'vin', 'pull', 'bias_depth', 'alpha', 'logic', 'entry_u_side', 'chain_metal_cut', 'per_vertex', 'per_vertex_lib', 'pvm'):
                         value.pop(field, None)   # fin regenerates the side libraries and records how the base was built for each target
                     STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
@@ -343,8 +343,10 @@ def write_refl(key, refl, cut_targets=()):
 
 VIN_STATS = collections.Counter()
 PULL_STATS = collections.Counter()
+BC_STATS = collections.Counter()
 SIDE_STATS = collections.Counter()
 BF_STATS = collections.Counter()
+PV_STATS = collections.Counter()
 
 def pull_finish(key, full, refl):
     """The pulling library <key>_bp of a vertex shader with stage inputs (dmsh_pull.py: no [[stage_in]], the inputs read through the per-draw layout block), compiled through the
@@ -417,29 +419,40 @@ def vs_libraries(key, msl, full):
     targets = [(t, stage_dir(t)) for t in ('mac', 'ios') if stage_dir(t) and t in TARGETS]
     cut_targets = set()
     pv, pinfo = dmsh_pull.variant(full); why = None
-    if pv and isinstance(pinfo, dict):
+    has_pull = bool(pv and isinstance(pinfo, dict))
+    if has_pull or pinfo == 'no stage input':
         vv, shadows = dmsh_vin.variant(full)
         vu = None if re.search(r'^vertex \S+ main0_l\(', full, re.M) else vv
         try:
-            whole = dmsh_side.vs_unit(full, pv, vu); rest = dmsh_side.vs_unit(full, None, vu) if vu else None   # rest: for a target without the pulling library
+            whole = dmsh_side.vs_unit(full, pv if has_pull else None, vu, with_bias=True)
+            rest = dmsh_side.vs_unit(full, None, vu, with_bias=True) if has_pull and (vu or whole[3]) else None   # rest: for a target without the pulling library
             for t, d in targets:
-                src, pn, vn = whole if t == 'mac' or IOS_PULL else rest or (None, None, None)
-                if not src: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib')); continue
-                names = ['_b'] + (['_bp'] if pn else []) + (['_bv'] if vn else []); groups = [set(n.values()) for n in (pn, vn) if n]
+                src, pn, vn, bn = whole if t == 'mac' or IOS_PULL or not has_pull else rest or (None, None, None, None)
+                if not src or (not pn and not vn and not bn): MTL.compile(t, msl, os.path.join(d, key + '_b.metallib')); continue
+                names = ['_b'] + (['_bp'] if pn else []) + (['_bv'] if vn else []) + (['_bd'] if bn else [])
+                groups = [set(n.values()) for n in (pn, vn, bn) if n]
                 u = os.path.join(w, f'{key}_bu_{t}.metal'); open(u, 'w').write(src)
                 try: MTL.compile_split(t, u, [os.path.join(d, key + n + '.metallib') for n in names], lambda lib, groups=groups: dmsh_side.cut(lib, *groups))
                 finally: os.unlink(u)
                 cut_targets.add(t)
         except (subprocess.CalledProcessError, ValueError) as e: why = str(e)[:120]
         else:
-            PULL_STATS['generated'] += 1; PULL_STATS['unit'] += bool(cut_targets)
-            refl = {'stage': 'vs', 'pull': {k: v for k, v in {**pinfo, **whole[1]}.items() if v is not None}}
+            if has_pull: PULL_STATS['generated'] += 1
+            else: PULL_STATS['no stage input'] += 1
+            PULL_STATS['unit'] += bool(cut_targets)
+            refl: dict[str, object] = {'stage': 'vs'}
+            if has_pull and isinstance(pinfo, dict): refl['pull'] = {k: v for k, v in {**pinfo, **whole[1]}.items() if v is not None}
+            if whole[3]: refl['bias_depth'] = whole[3]; BC_STATS['generated'] += 1
+            else: BC_STATS['not generated'] += 1
             if not vu: vin_finish(key, full, refl)   # none, or the layer shader's own compile
             else:
                 refl['vin'] = {'entry': 'main0', 'entry_z': 'main0_z', **whole[2], 'shadow': shadows}
                 VIN_STATS['generated'] += 1; VIN_STATS['inputs'] += len(shadows); VIN_STATS['float only'] += sum(1 for s in shadows if 'sint' not in s and 'uint' not in s)
-            return {k: refl[k] for k in ('pull', 'vin') if k in refl}, cut_targets
-    for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
+            return {k: refl[k] for k in ('pull', 'vin', 'bias_depth') if k in refl}, cut_targets
+    for t, d in targets:
+        try: os.unlink(os.path.join(d, key + '_bd.metallib'))
+        except FileNotFoundError: pass
+        MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
     if why: PULL_STATS['unit failed'] += 1; print(f'[RED] {key}: its libraries do not build from one compile ({why}): each is compiled from its own source', flush=True)   # after the plain source built: a source that does not compile at all is the caller's failure, not the unit's
     refl = pull_finish(key, full, vin_finish(key, full, {'stage': 'vs'}))
     return {k: refl[k] for k in ('pull', 'vin') if k in refl}, set()
@@ -458,6 +471,30 @@ def ps_libraries(key, msl, full, bindings):
             for s in suffixes:
                 try: os.unlink(os.path.join(d, key + s + '.metallib'))
                 except FileNotFoundError: pass
+    def pv_finish():
+        if dmsh_rewrite.METAL4 not in full:
+            drop('_bpv')
+            return {}
+        try: pv_src, pv_locs = dmsh_rewrite.per_vertex_prim(full)
+        except ValueError as e:
+            PV_STATS['failed'] += 1; drop('_bpv')
+            print(f'[RED] {key}: pre-Apple10 per-vertex side library rewrite failed ({str(e)[:120]})', flush=True)
+            return {}
+        if not pv_src:
+            drop('_bpv')
+            return {}
+        u = os.path.join(w, key + '_bpv.metal'); open(u, 'w').write(pv_src)
+        try:
+            for t, d in targets: MTL.compile(t, u, os.path.join(d, key + '_bpv.metallib'))
+        except subprocess.CalledProcessError as e:
+            PV_STATS['failed'] += 1; drop('_bpv')
+            print(f'[RED] {key}: pre-Apple10 per-vertex side library (<key>_bpv) does not build ({str(e)[:120]})', flush=True)
+            return {'per_vertex': pv_locs}
+        finally:
+            try: os.unlink(u)
+            except FileNotFoundError: pass
+        PV_STATS['generated'] += 1
+        return {'per_vertex': pv_locs, 'per_vertex_lib': True}
     src, info = dmsh_side.unit(full)
     typed = {'main0_u'} if re.search(r'\bfragment\s+main0_out_u\s+main0_u\s*\(', full) else set()
     side = (set(info['alpha'] + info['logic']) if src else set()) | typed
@@ -477,11 +514,11 @@ def ps_libraries(key, msl, full, bindings):
             except FileNotFoundError: pass
         drop(*{'_bx', '_bf'} - set(names))
         SIDE_STATS['generated'] += bool(side - typed); BF_STATS['generated'] += bool(fetch)
-        return {**{f: {'entries': info[f]} for f in ('alpha', 'logic') if src and side and info[f]}, **({'fetch': fetch} if fetch else {}), **({'entry_u_side': True} if typed else {})}
+        return {**{f: {'entries': info[f]} for f in ('alpha', 'logic') if src and side and info[f]}, **({'fetch': fetch} if fetch else {}), **({'entry_u_side': True} if typed else {}), **pv_finish()}
     SIDE_STATS['not generated'] += not src
     drop('_bx', '_bf')
     for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
-    return {}
+    return pv_finish()
 
 pc_of, loc, RT_KEYS = {}, {}, set()
 MAP_ROWS, MAP_CONFLICT_ROWS = {}, {}
@@ -599,7 +636,9 @@ def job_for(key, name, rec, w):
         if stage == 'cs':
             push = [4 * words for words in rec[ci + 0xa9:ci + 0xb1]]
             extra['nvn2_cs'] = [*rec[ci + 0xb1:ci + 0xb4], struct.unpack_from('<H', rec, ci + 0xba)[0],
-                                push[0], *rec[ci + 0xb4:ci + 0xb6], *push[1:]]
+                                push[0], *rec[ci + 0xb4:ci + 0xb6], *push[1:], rec[ci + 0xb6], rec[ci + 0xb7]]
+            if lmem := dmsh_ampere.compute_local_memory(rec[ci:]):
+                extra['lmem'] = lmem
         if stage in ('ts', 'ms'):
             # A task or mesh shader: translated as compute, its SPH taken off and its stage memory in shared memory, then wrapped as the Metal stage function (dmsh_meshstage.py).
             # Graphics stages' c[0] and c[2] tables stay: the translator reads their addresses out of the code as for a vertex shader
@@ -607,6 +646,8 @@ def job_for(key, name, rec, w):
             lay, size = dmsh_meshstage.memory(mesh)
             if dmsh_meshstage.own_shared(code[0x80:]) or size > dmsh_meshstage.METAL_MAX_SHARED: mesh['refused'] = 'shared memory of its own, or stage memory past Metal\'s limit'
             if mesh['kind'] == 'ms' and mesh['task'] and dmsh_meshstage.payload_spill(mesh): extra['stage_input_words'] = dmsh_meshstage.payload_words(mesh)
+            if lmem := dmsh_ampere.sph_local_memory(code):
+                extra['lmem'] = lmem
             extra.update(mesh_stage=mesh, stage_memory=lay, local=[mesh['threads'], 1, 1], shared=size); code = code[0x80:]; stage = 'cs'
     else:
         c1o, c1t = struct.unpack_from('<2I', rec, ci + 0x700)   # control segment +0x700: c1 relative to the start of the instruction area, +0x704: total length of the instruction area (c1 = what lies between the two; lengths across the whole library are 0 / 256 / 512 / 768)
@@ -689,7 +730,7 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # It covers what runs only when a shader misses the cache, since a hit restores the output and skips it: the MSL rewrites (dmsh_rewrite.py), the reflection (dmsh_reflect.py) and the entry points (dmsh_entry.py) too.
 # fs_uint embeds dmsh_side's shared body and the alpha and logic helpers in the cached MSL. The cached reflection includes
 # screen_varyings and depends on its helpers in dmsh_fetch too. A hit can come from an older chain (test_dmsh_code_fp.py).
-CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_alpha, dmsh_logic, dmsh_fetch, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
+CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, c1_guard, dmsh_alpha, dmsh_logic, dmsh_fetch, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_pvm, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
@@ -967,6 +1008,9 @@ def finish(key, w, j, c1):
     except ValueError as e: return 'pool rewrite failed', str(e)[:160], None
     src = dmsh_wide.wide_loads(src)   # storage words the translator split, read whole again (see dmsh_wide.py)
     res = json.load(open(os.path.join(w, key + '.res.json')))
+    src, cb_fixed = dmsh_rewrite.bounded_uniform_reads(src)   # statically-bounded computed uniform reads promoted into fixed (ub_padded covers short bindings)
+    for b in res['cbufs']:
+        if b['slot'] in cb_fixed: b['fixed'] = max(b['fixed'], cb_fixed[b['slot']])
     # The MSL s<n> number indexes the buffers in binding order, as in dmsh_reflect.reflect. The raw pool table is host data.
     read_only = {i for i, b in enumerate(sorted(res['sbufs'], key=lambda b: b['binding']))
                  if not b['flags'] & 1 and b['cb_slot'] != abi.GMEM_MAP_CB_SLOT}   # BufferUsageFlags.Write (includes atomics)
@@ -976,10 +1020,15 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ps': src = dmsh_rewrite.frag_z_snap(src)[0]   # gl_FragCoord.z against a depth of its own surface (see frag_z_snap)
     try: src = dmsh_rewrite.uniform_tests(src)   # a uniform word tested against constants read by a volatile load per test, so the front end folds no switch (see uniform_tests)
     except ValueError as e: return 'uniform tests rewrite failed', str(e)[:160], None
+    bounded_sbufs = [b for b in res['sbufs'] if b['flags'] & 2]
+    if bounded_sbufs:   # all bounded storage buffers (c[0] SBUFP/UBOP and unsized SBUFU/SBUFQ); host keeps tests via sb_note/sb_note_addr on sparse/chunked/non-fitting bindings
+        try: src = dmsh_rewrite.sb_fits(src)   # length-table tests behind dm_sb_fits, which the host sets while every bounded binding fits (see sb_fits)
+        except ValueError as e: return 'storage bounds specialization failed', str(e)[:160], None
     blend0 = 0
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)
+    if j['stage'] == 'ps': src = dmsh_rewrite.discard_late(src)[0]   # a discard the shader runs on from to its outputs: made once, at the end (see discard_late)
     open(msl, 'w').write(src)
     spill, loop_sites = 0, []
     mesh = j.get('mesh_stage')
@@ -1298,7 +1347,7 @@ def finished(*_):   # one more shader finished, for the progress
 # in the batch's order, so the results, the summary and every file written are those of the threads (DMSH_PROCS=0). The precompiled Metal headers (dmsh_pch.py) are made here before the
 # fork: a worker would make its own (three compiles for each target in each worker) in a folder that nothing removes, as a worker process ends without atexit. A worker that dies
 # (killed, out of memory) stops the build with one line
-COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, SIDE_STATS, BF_STATS, MTL.stats)
+COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, BC_STATS, SIDE_STATS, BF_STATS, PV_STATS, MTL.stats)
 def worker_start():
     global PROGRESS, STORE
     assert SERVED is not None and isinstance(MTL, dmsh_mtlcache.Cache)
@@ -1453,6 +1502,49 @@ if _mesh:
         for _i, _f in enumerate(cf.as_completed([ex.submit(mesh_finish, p) for p in _mesh]), 1):
             _f.result()
             progress('compiling mesh libraries', _i, len(_mesh), force=_i == len(_mesh), unit='pairs')
+# Pre-Apple10 LDTRAM fallback mesh libraries (<vertex key>_bm, dmsh_pvm.py): built only in games that have LDTRAM pixel shaders.
+PVM_STATS = collections.Counter()
+_ps_pv = {k: r['per_vertex'] for k, st, _, r in res if st == 'ok' and r and r.get('per_vertex')}
+_game_pv_locs = sorted({l for locs in _ps_pv.values() for l in locs})
+if _game_pv_locs and not SOURCE_ONLY:
+    _pvm_vs = [(k, r) for k, st, _, r in res if st == 'ok' and r and r.get('stage') == 'vs']
+    def pvm_finish(item):
+        vk, r = item
+        raw = output('mac', vk + '_b.metal')
+        if raw is None: PVM_STATS['missing source'] += 1; return
+        vs_src = raw.decode()
+        pair_locs = sorted({l for ps in PAIRS.get(vk, ()) for l in _ps_pv.get(ps, ())})
+        try: locs = dmsh_pvm.select_locs(vs_src, _game_pv_locs, pair_locs)
+        except ValueError: PVM_STATS['not generated'] += 1; return
+        if not locs: PVM_STATS['no scalar budget'] += 1; return
+        msl_pvm, pinfo = dmsh_pvm.variant(vs_src, locs)
+        if not msl_pvm or not isinstance(pinfo, dict): PVM_STATS['not generated'] += 1; return
+        path = os.path.join(w, f'{vk}_bm.metal'); open(path, 'w').write(msl_pvm)
+        name = vk + '_bm.metallib'
+        try:
+            if 'mac' in TARGETS: MTL.compile('mac', path, os.path.join(stage_dir('mac'), name))
+            if 'ios' in TARGETS and IOSOUT: MTL.compile('ios', path, os.path.join(stage_dir('ios'), name))
+        except subprocess.CalledProcessError as e:
+            PVM_STATS['failed'] += 1
+            print(f'[RED] {vk}: pre-Apple10 per-vertex mesh library (<key>_bm) does not build ({str(e)[:120]})', flush=True)
+            return
+        finally:
+            try: os.unlink(path)
+            except FileNotFoundError: pass
+        r['pvm'] = pinfo
+        for label in ('mac',) + (('ios',) if IOSOUT else ()):
+            jraw = output(label, vk + '_b.json')
+            if jraw is None: continue
+            jobj = json.loads(jraw)
+            jobj['pvm'] = pinfo
+            atomic_json(os.path.join(stage_dir(label), vk + '_b.json'), jobj)
+        commit(names=[name, vk + '_b.json'])
+        PVM_STATS['built'] += 1
+    progress('compiling per-vertex mesh libraries', 0, len(_pvm_vs), force=True, unit='shaders')
+    with cf.ThreadPoolExecutor(NJ) as ex:
+        for _i, _f in enumerate(cf.as_completed([ex.submit(pvm_finish, it) for it in _pvm_vs]), 1):
+            _f.result()
+            progress('compiling per-vertex mesh libraries', _i, len(_pvm_vs), force=_i == len(_pvm_vs), unit='shaders')
 st = collections.Counter(r[1] for r in res)
 print(f'shaders {len(res)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
 print(f'shader cache: hit {PRE_STATS["hit"]}, rebuilt {PRE_STATS["miss"]}')
@@ -1465,7 +1557,11 @@ print(f'alpha test and logic operation libraries (<key>_bx, dmsh_side.py): {SIDE
 print(f'pulling libraries (<key>_bp, dmsh_pull.py): {PULL_STATS["generated"]} generated, {PULL_STATS["failed"]} failed to compile, {PULL_STATS["not generated"]} not generated, '
       f'{PULL_STATS["no stage input"]} vertex shaders without stage inputs (none needed); '
       f'{PULL_STATS["unit"]} vertex shaders\' libraries cut from one compile (dmsh_side.vs_unit), {PULL_STATS["unit failed"]} compiled each from its own source instead')
+print(f'bias-clamp depth libraries (<key>_bd, dmsh_side.py): {BC_STATS["generated"]} generated, {BC_STATS["not generated"]} not generated')
 print('mesh libraries (<vertex>_<geometry>_m3, dmsh_mesh.py): ' + (', '.join(f'{k} {v}' for k, v in MESH_STATS.items()) or 'none'))
+if PV_STATS or PVM_STATS:
+    print(f'pre-Apple10 per-vertex libraries (<key>_bpv / <key>_bm, dmsh_pvm.py): pixel {PV_STATS["generated"]} generated, {PV_STATS["failed"]} failed; '
+          f'vertex mesh ' + (', '.join(f'{k} {v}' for k, v in PVM_STATS.items()) or 'none'))
 print(MTL.summary())
 for lvl in [k for k in st if k != 'ok']:
     for e, n in collections.Counter(r[2] for r in res if r[1] == lvl).most_common(10): print(f'  [{lvl}] {n:5d}  {e}')
@@ -1476,7 +1572,7 @@ for e, n in collections.Counter(u for x in ok for u in x['drv_unfillable']).most
 f1 = [b for x in ok for b in x['bindings'] if b.get('fetch1d')]
 print(f'1D integer fetches read as 2D rows of 16384 texels (a texture buffer there is bound as rows, nvn_mtl.m tbuf_as_2d): {len(f1)} bindings in {sum(any(b.get("fetch1d") for b in x["bindings"]) for x in ok)} shaders, '
       f'{sum(1 for b in f1 if b.get("fetch1d_size"))} of them also size-queried')
-SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO}
+SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO, abi.KIND_AS}
 noreg = [x for x in ok if any(b['kind'] in SLOTK and b.get('reg') is None for b in x['bindings'])]
 unk = [x for x in ok if any(b['kind'] == abi.KIND_UNKNOWN for b in x['bindings'])]
 print(f'shaders with a binding whose slot was not decoded {len(noreg)}, with an unrecognized binding kind {len(unk)} (loading them at run time prints [RED] lines)')

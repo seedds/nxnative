@@ -335,6 +335,203 @@ static void selective_cubemap_subresources(void) {
     munmap(mem, 0x100000); munmap(other_mem, 0x10000);
 }
 
+static void clear_only_barrier_transparency(void) {
+    if (!barrier_game()) return;
+    tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99895,
+        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+    tex_t t = a, out = a; t.serial = 99896; out.serial = 99897;
+    MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> ma = [g_dev newTextureWithDescriptor:d], mt = [g_dev newTextureWithDescriptor:d], mo = [g_dev newTextureWithDescriptor:d];
+    CHECK(ma && mt && mo, "barrier transparency targets allocate");
+    if (!ma || !mt || !mo) return;
+    res_add(ma); res_add(mt); res_add(mo);
+    mtl_tex_init(&a); mtl_tex_init(&t); mtl_tex_init(&out);
+    serial_put(a.serial, ma); serial_put(t.serial, mt); serial_put(out.serial, mo);
+    const int tid_t = 712;
+    mtl_reg_tex(tid_t, &t, NULL);
+    NvProg *pr_vs = [NvProg new]; pr_vs->sh[0] = [NvShader new]; pr_vs->sh[0]->stage = 0;
+    pr_vs->sh[0]->rf.nb = 1; pr_vs->sh[0]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2D};
+
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    p_set_rt rt_a = {.n = 1, .color = {&a}}, rt_t = {.n = 1, .color = {&t}}, rt_o = {.n = 1, .color = {&out}};
+
+    // 1a. Relaxed pass on A, queued lazy clear on T, pending ORDER_PRIMITIVES | INVALIDATE_TEXTURE,
+    //     then lc_take for a vertex shader sampling T: lc_land_group must preserve GAME_BARRIER_FULL for Out.
+    R.rt = rt_a; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
+    rp_begin(); rp_end();
+    CHECK(g_last_end_relaxed == 1 && g_game_barrier == 0, "prior draw pass ends relaxed with no pending barrier");
+    R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+    lc_push();
+    g_game_barrier |= NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+    g_fb_bar++;
+    uint64_t full0 = g_bar_full, skip0 = g_bar_skip, mid0 = g_prim_mid, t0, l0, t1, l1;
+    int prim_defer = barrier_prim_on();
+    int entry_alias_flush = (resource_vis() & MTL4VisibilityOptionResourceAlias) && !(alias_scope() && sw_on(alias_scope()));
+    mtl_lc_stats(&t0, &l0);
+    R.rt = rt_o; R.has_rt = 1;
+    S.tex[0][0] = tid_t;
+    lc_take(pr_vs);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(l1 - l0 == 1 && g_bar_full == full0 && g_bar_skip == skip0 + 1, "lc_land_group lands T relaxed without burning the full barrier");
+    CHECK((g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT && g_last_end_relaxed == 1, "lc_land_group preserves GAME_BARRIER_FULL for the next draw pass");
+    rp_begin();
+    if (prim_defer) {
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2 && g_game_barrier == 0 && g_prim_pend == !entry_alias_flush,
+              "draw pass after lc_land_group defers ORDER_PRIMITIVES into g_prim_pend and clears g_game_barrier");
+        ad_draw(pr_vs);
+        CHECK(g_prim_mid == mid0 + (uint64_t)!entry_alias_flush && g_prim_pend == 0,
+              "vertex shader draw after lc_land_group flushes the deferred ORDER_PRIMITIVES barrier");
+    } else {
+        CHECK(g_bar_full == full0 + 1 && g_bar_skip == skip0 + 1 && g_game_barrier == 0 && g_prim_pend == 0,
+              "draw pass after lc_land_group takes the full consumer barrier and clears g_game_barrier");
+    }
+    rp_end();
+
+    // 1b. OP_BARRIER(ORDER_PRIMITIVES | INVALIDATE_TEXTURE) followed by OP_END landing a queued clear
+    //     must preserve GAME_BARRIER_FULL for the next command list's draw pass.
+    R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0.5, 1);
+    lc_push();
+    full0 = g_bar_full; skip0 = g_bar_skip; mid0 = g_prim_mid; mtl_lc_stats(&t0, &l0);
+    nops = 0;
+    *(int32_t *)op(OP_BARRIER, 4) = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+    op(OP_END, 0);
+    mtl_exec(ops);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(l1 - l0 == 1 && g_bar_full == full0 && g_bar_skip == skip0 + 1 && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT,
+          "OP_END lc_land after OP_BARRIER preserves GAME_BARRIER_FULL");
+    R.rt = rt_o; R.has_rt = 1;
+    rp_begin();
+    if (prim_defer) {
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2 && g_game_barrier == 0 && g_prim_pend == !entry_alias_flush,
+              "next command list draw pass defers ORDER_PRIMITIVES into g_prim_pend");
+        ad_draw(pr_vs);
+        CHECK(g_prim_mid == mid0 + (uint64_t)!entry_alias_flush && g_prim_pend == 0,
+              "next command list vertex shader draw flushes the deferred ORDER_PRIMITIVES barrier");
+    } else {
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_prim_pend == 0,
+              "next command list draw pass takes the full consumer barrier");
+    }
+    rp_end();
+
+    // 1c. When a prior relaxed pass wrote a buffer/storage (g_rp_wrote_buf), lc_land_group preserves both
+    //     ORDER_PRIMITIVES and g_rp_wrote_buf so the follow-up draw pass still takes an immediate full entry barrier.
+    if (!entry_alias_flush) {
+        g_rp_wrote_buf = 1;
+        R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.2, 0.8, 0.2, 1);
+        lc_push();
+        g_game_barrier |= NVN_BARRIER_ORDER_PRIMITIVES_BIT;
+        full0 = g_bar_full; skip0 = g_bar_skip;
+        lc_land();
+        CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 1 && g_rp_wrote_buf == 1 && (g_game_barrier & GAME_BARRIER_FULL) == NVN_BARRIER_ORDER_PRIMITIVES_BIT,
+              "lc_land preserves g_rp_wrote_buf and ORDER_PRIMITIVES across clear-only pass");
+        R.rt = rt_o; R.has_rt = 1;
+        rp_begin(); rp_end();
+        CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0 && g_rp_wrote_buf == 0 && g_prim_pend == 0,
+              "draw pass after buffer write + lc_land takes immediate full entry barrier even with DM_NVN_BARRIER_PRIM");
+    }
+
+    // 2. rp_flush (rp_begin_ex(1)) with ORDER_INDIRECT_DATA pending must also preserve GAME_BARRIER_FULL.
+    R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+    g_game_barrier = NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
+    full0 = g_bar_full; skip0 = g_bar_skip;
+    rp_flush();
+    CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 1 && g_game_barrier == NVN_BARRIER_ORDER_INDIRECT_DATA_BIT, "rp_flush preserves ORDER_INDIRECT_DATA");
+    R.rt = rt_o; R.has_rt = 1;
+    rp_begin(); rp_end();
+    CHECK(g_bar_full == full0 + 1 && g_game_barrier == 0, "draw pass after rp_flush takes the full consumer barrier");
+
+    // 3. Relaxed clear-only pass with no GAME_BARRIER_FULL adds zero extra full barriers.
+    R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.5, 0.5, 0, 1);
+    lc_push();
+    full0 = g_bar_full; skip0 = g_bar_skip;
+    lc_land();
+    R.rt = rt_o; R.has_rt = 1;
+    rp_begin(); rp_end();
+    CHECK(g_bar_full == full0 && g_bar_skip == skip0 + 2, "clear-only pass without GAME_BARRIER_FULL stays relaxed with no extra full barrier");
+
+    // 4. Clear-only pass after g_last_end_relaxed == 0 (e.g. MetalFX or queue switch) must leave g_last_end_relaxed == 0
+    //    so the next draw pass still takes its full consumer barrier.
+    g_last_end_relaxed = 0; g_game_barrier = 0;
+    R.rt = rt_t; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0.5, 0.5, 1);
+    lc_push();
+    full0 = g_bar_full; skip0 = g_bar_skip;
+    lc_land();
+    CHECK(g_bar_full == full0 + 1 && g_bar_skip == skip0 && g_last_end_relaxed == 0, "clear-only pass after unrelaxed work ends full and keeps g_last_end_relaxed == 0");
+    R.rt = rt_o; R.has_rt = 1;
+    rp_begin(); rp_end();
+    CHECK(g_bar_full == full0 + 2 && g_last_end_relaxed == 1, "draw pass after unrelaxed clear-only pass still takes its full consumer barrier");
+
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "barrier transparency submission completes cleanly");
+    mtl_tex_release(&a); mtl_tex_release(&t); mtl_tex_release(&out);
+}
+
+static void selective_img_ubo_and_pool_take(void) {
+    if (!lc_sel_on()) return;
+    tex_t a = {.magic = MAGIC('T','E','X',0), .serial = 99890, .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+    tex_t b = a, buf_img = a; b.serial = 99891; buf_img.serial = 99892; buf_img.d.target = NVN_TEXTURE_TARGET_BUFFER; buf_img.d.height = 1;
+    MTLTextureDescriptor *d = tex_desc(&a, 0); d.usage |= MTLTextureUsageRenderTarget;
+    id<MTLTexture> ma = [g_dev newTextureWithDescriptor:d], mb = [g_dev newTextureWithDescriptor:d];
+    CHECK(ma && mb, "img_ubo/pool_take targets allocate"); if (!ma || !mb) return;
+    res_add(ma); res_add(mb);
+    mtl_tex_init(&a); mtl_tex_init(&b);
+    serial_put(a.serial, ma); serial_put(b.serial, mb);
+    const int tid_a = 720, tid_buf = 721;
+    mtl_reg_tex(tid_a, &a, NULL);
+    mtl_reg_tex(tid_buf, &buf_img, NULL);
+    uint8_t *ub_mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(ub_mem != MAP_FAILED, "ubo backing allocates"); if (ub_mem == MAP_FAILED) return;
+    mtl_pool_add(ub_mem, 4096);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    // Queue A and B, then cross a barrier.
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1); lc_push();
+    R.rt = (p_set_rt){.n = 1, .color = {&b}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1); lc_push();
+    g_fb_bar++;
+    // Compute with NVN_RB_IMGU pointing at unrelated buffer image tid_buf + buffer NVN_RB_IMGP must not land A or B.
+    uint32_t h_buf = (uint32_t)tid_buf; memcpy(ub_mem, &h_buf, 4);
+    S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)ub_mem, .size = 256};
+    NvShader *cs = [NvShader new]; cs->stage = 5; cs->rf.nb = 2;
+    cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGU, .reg = 0, .off = 0, .dtt = MTLTextureTypeTextureBuffer};
+    cs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_IMGP, .reg = 0, .dtt = MTLTextureTypeTextureBuffer};
+    uint64_t t0, l0, t1, l1, t2, l2; mtl_lc_stats(&t0, &l0);
+    CHECK(!lc_stage_conflicts(cs, 5), "unrelated IMGU + buffer IMGP does not conflict with 2D waiting clears");
+    lc_resolve_stage(cs, 5);
+    mtl_lc_stats(&t1, &l1);
+    CHECK(l1 == l0 && g_nlc == 2, "unrelated IMGU + buffer IMGP leaves A and B waiting");
+    // IMGQ pointing at A lands only A and keeps B waiting.
+    NvShader *cs_q = [NvShader new]; cs_q->stage = 5; cs_q->rf.nb = 1;
+    cs_q->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMGQ, .off = 0, .dtt = MTLTextureType2D};
+    uint32_t h_a = (uint32_t)tid_a; memcpy(S.push[1], &h_a, 4);
+    CHECK(lc_stage_conflicts(cs_q, 5), "overlapping IMGQ reports conflict");
+    lc_resolve_stage(cs_q, 5);
+    mtl_lc_stats(&t2, &l2);
+    CHECK(l2 - l1 == 1 && g_nlc == 1, "overlapping IMGQ lands only A and keeps B waiting");
+    // Re-queue A before barrier, then open a pass on B with a bindless tex_pool FS (unknown_tex):
+    // B (writable in chmask) is taken as MTLLoadActionClear, while unrelated A lands before the barrier.
+    R.rt = (p_set_rt){.n = 1, .color = {&a}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1); lc_push();
+    g_fb_bar++;
+    NvProg *pr_pool = [NvProg new]; pr_pool->sh[1] = [NvShader new]; pr_pool->sh[1]->stage = 1;
+    pr_pool->sh[1]->rf.nb = 1; pr_pool->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D};
+    R.rt = (p_set_rt){.n = 1, .color = {&b}}; R.has_rt = 1; R.clear_c[0] = 0;
+    S.chmask.mask = 0xfu;
+    uint64_t t3, l3; mtl_lc_stats(&t2, &l2);
+    lc_take(pr_pool);
+    mtl_lc_stats(&t3, &l3);
+    CHECK(R.clear_c[0] == 1 && t3 - t2 == 1 && l3 - l2 == 1 && g_nlc == 0, "lc_take with tex_pool adopts writable target B and lands unrelated A");
+    // With color write mask disabled on slot 0, lc_take must NOT adopt B before unknown_tex lands it.
+    R.clear_c[0] = 0;
+    R.rt = (p_set_rt){.n = 1, .color = {&b}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1); lc_push();
+    g_fb_bar++;
+    R.rt = (p_set_rt){.n = 1, .color = {&b}}; R.has_rt = 1; R.clear_c[0] = 0;
+    S.chmask.mask = 0u;
+    uint64_t t4, l4; mtl_lc_stats(&t3, &l3);
+    lc_take(pr_pool);
+    mtl_lc_stats(&t4, &l4);
+    CHECK(R.clear_c[0] == 0 && t4 == t3 && l4 - l3 == 1 && g_nlc == 0, "lc_take with tex_pool lands read-only color attachment B instead of adopting");
+    mtl_sub_commit(); mtl_drain();
+    mtl_pool_del(ub_mem); munmap(ub_mem, 4096);
+    mtl_tex_release(&a); mtl_tex_release(&b);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -397,18 +594,21 @@ int main(void) { @autoreleasepool {
     }
     CHECK(zero_buf(1).length == (4u << 20), "the large rectangle keeps the zero buffer at 4 MiB");
     adjacent_texture_clears();
-    // Bindless/pool shader adopts a barrier-free waiting clear via lc_take, but lands it first once a barrier intervenes.
+    // Bindless/pool shader adopts a waiting clear for its own writable target via lc_take even after a barrier,
+    // while landing an unrelated target's waiting clear once a barrier intervenes.
     {
         tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99830,
             .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        tex_t other = t; other.serial = 99832;
         MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
-        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "bindless lazy clear target allocates");
-        if (mt) {
-            res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d], mo = [g_dev newTextureWithDescriptor:d];
+        CHECK(mt != nil && mo != nil, "bindless lazy clear target allocates");
+        if (mt && mo) {
+            res_add(mt); res_add(mo); mtl_tex_init(&t); mtl_tex_init(&other); serial_put(t.serial, mt); serial_put(other.serial, mo);
             NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->rf.bindless = 1; pr->sh[1]->rf.pool = 1;
             for (int with_bar = 0; with_bar < 2; with_bar++) {
                 state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-                p_set_rt rt = {.n = 1, .color = {&t}}, rt_view = rt, empty = {0};
+                p_set_rt rt = {.n = 1, .color = {&t}}, rt_view = rt, rt_other = {.n = 1, .color = {&other}}, empty = {0};
                 rt_view.has_cview[0] = 1; rt_view.cview[0] = (view_t){.set_format = 1, .format = NVN_FORMAT_RGBA8, .set_levels = 1, .base_level = 0, .nlevels = 1};
                 R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
                 lc_push(); R.rt = empty;
@@ -417,11 +617,27 @@ int main(void) { @autoreleasepool {
                 uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
                 lc_take(pr);
                 mtl_lc_stats(&t1, &l1);
-                CHECK((t1 - t0) == (uint64_t)!with_bar && (l1 - l0) == (uint64_t)with_bar,
-                      with_bar ? "bindless draw lands waiting clear after barrier" : "bindless draw adopts barrier-free waiting clear");
+                if (lc_sel_on() || !with_bar)
+                    CHECK((t1 - t0) == 1 && (l1 - l0) == 0,
+                          with_bar ? "bindless draw adopts writable target clear even after barrier" : "bindless draw adopts barrier-free waiting clear");
+                else
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands bindless waiting clear after barrier");
+                R.clear_c[0] = 0;
+                R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+                lc_push(); R.rt = empty;
+                if (with_bar) g_fb_bar++;
+                R.rt = rt_other; R.has_rt = 1;
+                mtl_lc_stats(&t0, &l0);
+                lc_take(pr);
+                mtl_lc_stats(&t1, &l1);
+                if (lc_sel_on())
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == (uint64_t)with_bar,
+                          with_bar ? "bindless draw lands unrelated waiting clear after barrier" : "bindless draw keeps unrelated barrier-free waiting clear");
+                else
+                    CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "legacy mode lands unrelated waiting clear on target switch");
                 mtl_sub_commit(); mtl_drain();
             }
-            mtl_tex_release(&t);
+            mtl_tex_release(&t); mtl_tex_release(&other);
         }
     }
     // A waiting clear covering multiple layers must not be adopted by a single-layer view of layer 0.
@@ -454,7 +670,9 @@ int main(void) { @autoreleasepool {
     selective_dispatch_and_copy();
     selective_partial_overlap_order();
     selective_cubemap_subresources();
+    selective_img_ubo_and_pool_take();
     pass_split_tail_lookahead();
+    clear_only_barrier_transparency();
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

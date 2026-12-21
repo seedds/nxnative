@@ -29,6 +29,17 @@ def c1_segment(ctl, code):   # the c1 constant segment at the end of the code ar
     return code[a:e] if a <= e <= len(code) else b''
 
 
+def compute_local_memory(ctl):   # NVN2 compute per-thread local memory in bytes (control +0x68; +0x50 is 32x)
+    return struct.unpack_from('<I', ctl, 0x68)[0] if len(ctl) >= 0x6c else 0
+
+
+def sph_local_memory(code):   # NVN2 task/mesh per-thread local memory in bytes from the 0x80-byte SPH (words 1..3)
+    if len(code) < 0x10:
+        return 0
+    w1, w2, w3 = struct.unpack_from('<3I', code, 4)
+    return (w1 & 0xffffff) + (w2 & 0xffffff) + (w3 & 0xffffff) // 32
+
+
 EARLY_FRAGMENT_TESTS = 0x5b   # a pixel shader's early fragment tests byte (see early_fragment_tests)
 STREAM_OUT_RAW = 0xa7         # nonzero: raw scalar varying bytes (Z-A, XC3); zero: vec4 attribute + start component + width (Scarlet S2; SDK 19.3.9 sdk+0x5c1e1c / sdk+0x5f7964)
 

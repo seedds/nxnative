@@ -18,6 +18,7 @@ typedef struct nq_node {
     mtl_ubq *ubq;     // NQ_COMMANDS: submit-time uniform snapshots in pooled GPU buffers (mtl_ubq_take)
     mtl_b2tq *b2tq;   // NQ_COMMANDS: submit-time buffer-to-texture upload snapshots in pooled GPU buffers (mtl_b2tq_take)
     mtl_sbq *sbq;     // NQ_COMMANDS: submit-time read-only compute storage snapshots in pooled GPU buffers (mtl_sbq_take)
+    uint64_t submit_rg;   // NQ_COMMANDS: g_reg_gen at publish time so replay does not re-fork pool tables for future frames' concurrent registrations
     nq_receipt *wreceipt;   // NQ_COMMANDS with tracked GPU writes: published with this node's own fence when it is committed (nvn_queue_wait_range)
 } nq_node;
 // Compute program and storage bindings tracked per queue at submit for mtl_sbq_take and pending GPU write ranges.
@@ -313,6 +314,7 @@ static void *nq_worker(void *unused) {
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
                 mtl_sub_begin(); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); nvn_ft_poll();
+                uint64_t sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg);
                 mtl_exec_rest(NULL,0);
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
@@ -336,9 +338,11 @@ static void *nq_worker(void *unused) {
                     pthread_mutex_unlock(&nq_mu);
                     if (!nx) break;
                     mtl_sub_coalesce_step();
+                    if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
                     cur = nx;
                 }
                 fence=mtl_sub_commit();
+                mtl_sub_set_reg_gen(0);
             } else {
                 nvn_cap_present(&n->texture,n->crop);
                 present=mtl_present(&n->texture,n->period,n->crop,n->present_flags,&copy); mtl_tex_unpin(n->texture.serial);
@@ -392,7 +396,9 @@ static nq_node *nq_append(nq_job *j,unsigned kind) {
 // command order before the worker can take any of these completed nodes.
 static void nq_publish_staged(nq_job *j) {
     if(!j->staged_first) return;
+    uint64_t pub_rg = mtl_reg_gen_now();
     for(nq_node *n=j->staged_first;n;n=n->next) {
+        if(n->kind==NQ_COMMANDS) n->submit_rg=pub_rg;
         if(n->sync_source) {
             if(n->kind==NQ_FENCE) nq_set_sync((sync_t *)n->sync_source,n->receipt);
             else nq_snapshot_sync(n,n->sync_source);
@@ -630,6 +636,14 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
     for(const uint8_t *e=list;;e+=8) {
         uint64_t v; memcpy(&v,e,8); unsigned k=ctl_kind(v);
         if(k==CTL_LINK) { e=ctl_addr(v)-8; continue; }
+        if(k==CTL_SYNC) {
+            uint8_t rec[16]; op_hdr h={ctl_len(v)==CTL_SYNC_WAIT ? OP_WAIT_SYNC : OP_FENCE_SYNC, 16};
+            const void *s=ctl_addr(v);
+            memcpy(rec,&h,8); memcpy(rec+8,&s,8);
+            nq_record_one(j,rec,h);
+            if(v&CTL_LAST) return;
+            continue;
+        }
         if(k!=CTL_CHUNK) die("NVN command list %p: corrupt control entry %#llx at %p",(const void *)list,(unsigned long long)v,(const void *)e);
         const uint8_t *p=ctl_addr(v),*pe=p+ctl_chunk_bytes(v); op_hdr h;
         nq_node *cur = (j->staged_last && j->staged_last->kind == NQ_COMMANDS && !j->staged_last->closed) ? j->staged_last : NULL;

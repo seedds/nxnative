@@ -120,6 +120,65 @@ class AnvilForgeTests(unittest.TestCase):
         self.assertTrue(src['oodle_packs'][0])
         self.assertIn('Anvil forge', src['oodle_packs'][1])
 
+    def test_forge_v42_nvn2_and_type_filter(self):
+        def make_nvn2_blob(stage='ps', seed=1, scratch=0x40):
+            if stage == 'cs':
+                code = bytes([seed]) * 0x40
+                ctl = bytearray(0xd8)
+                ctl[0x56] = 5
+            else:
+                sph_stage = {'vs': 1, 'ps': 5}[stage]
+                code = struct.pack('<I', 1 | (4 << 5) | (sph_stage << 10)) + bytes([seed]) * 0x8c
+                ctl = bytearray(0xd8)
+            ctl[0:4] = shader_split.CTL_MAGIC
+            ctl[4:8] = b'\xc9\0\0\0'
+            struct.pack_into('<I', ctl, 0x30, len(ctl))
+            struct.pack_into('<I', ctl, 0x44, len(code))
+            return b'NVN2' + struct.pack('<III', len(ctl), len(code), scratch) + code + bytes(ctl)
+
+        def make_forge_v42(entries_list):
+            # Layout: 0x15 forge header | 0x24 data header (u32 count at +0, u64 first_ih at +0x1c) | index header (0x14) | 24-byte rows | payloads
+            buf = bytearray(0x15 + 0x24)
+            buf[0:9] = shader_split.FORGE
+            struct.pack_into('<IQ', buf, 9, 42, 0x15)
+            ih_off = len(buf)
+            buf += bytearray(0x14)
+            tab_off = len(buf)
+            buf += bytearray(24 * len(entries_list))
+            struct.pack_into('<IQQ', buf, ih_off, len(entries_list), tab_off, 0xffffffffffffffff)
+            for i, (fid, tid, payload) in enumerate(entries_list):
+                off = len(buf)
+                buf += payload
+                struct.pack_into('<QQII', buf, tab_off + 24 * i, off, fid, len(payload), tid)
+            struct.pack_into('<I', buf, 0x15, len(entries_list))
+            struct.pack_into('<Q', buf, 0x15 + 0x1c, ih_off)
+            return bytes(buf)
+
+        rec_ps = make_nvn2_blob('ps', 7, scratch=0x80)
+        rec_cs = make_nvn2_blob('cs', 9, scratch=0)
+        # Shader entry (type 0x7af98a66) + non-shader entry (different type ID that must be ignored)
+        f_shader = make_container([(len(rec_ps), rec_ps)])
+        f_other = make_container([(len(rec_cs), rec_cs)])
+        forge_bytes = make_forge_v42([(0xaaa, 0x7af98a66, f_shader), (0xbbb, 0x12345678, f_other)])
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'DataOunce_nvn.forge')
+            Path(p).write_bytes(forge_bytes)
+            jobs, taken = shader_split.forge_jobs([(p, 'DataOunce_nvn.forge')], parts=2)
+            self.assertEqual(taken, {p})
+            found = []
+            for job in jobs:
+                _, keys, _, _ = shader_split.scan_file_in(job)
+                found.extend(keys.values())
+            self.assertEqual([st for _, st, _, _ in found], ['ps'])
+
+            # Loose ShaderData.bin ('SBIN' v0x71): count at +8 followed by NVN2 records
+            sbin = b'SBIN' + struct.pack('<II', 0x71, 2) + rec_ps + rec_cs
+            sp = os.path.join(d, 'ShaderData.bin')
+            Path(sp).write_bytes(sbin)
+            _, skeys, _, _ = shader_split.scan_file_in((sp, 'ShaderData.bin'))
+            self.assertEqual(sorted(st for _, st, _, _ in skeys.values()), ['cs', 'ps'])
+
 
 if __name__ == '__main__':
     unittest.main()

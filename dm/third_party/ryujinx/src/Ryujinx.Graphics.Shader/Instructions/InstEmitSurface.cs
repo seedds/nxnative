@@ -217,7 +217,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool wide = metalAtomics && size == SuatomSize.U64;
             if (wide &&
                 (compareAndSwap || hasPredicateResult || dest != RegisterConsts.RegisterZeroIndex || atomicOp is not (SuatomOp.Max or SuatomOp.Min) ||
-                 isBindless || (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
+                 (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
             {
                 throw new NotSupportedException($"Metal 64-bit image atomics: only a 2D / 2D-array / 3D U64 max or min with no result ({atomicOp}, {dimensions}).");
             }

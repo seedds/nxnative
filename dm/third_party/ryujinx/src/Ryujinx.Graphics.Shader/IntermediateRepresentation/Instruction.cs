@@ -144,6 +144,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // QuadSwap(value, direction 0 horizontal = xor 1, 1 vertical = xor 2, 2 diagonal = xor 3). Appended so earlier values keep their numbers.
         QuadBroadcast,
         QuadSwap,
+        // nxnative: Ampere TTU inline RayQuery step (InstEmitAmpereTtu): reads/writes private ttu_state memory and advances SPIR-V RayQueryKHR.
+        TtuStep,
 
         Count,
 

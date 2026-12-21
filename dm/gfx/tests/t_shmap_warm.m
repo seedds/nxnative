@@ -312,16 +312,17 @@ int main(void) { @autoreleasepool {
     pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
-    pad_bad = pad_ok; pad_bad.k.pso_pad = 1;
-    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
-    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
-    pso_skey msk_bad = msk; msk_bad.k.pso_pad = 1; pso_skey_hex(&msk_bad, h_mbad);
+    pad_bad = pad_ok; pad_bad.k.bias_clamp = 4;
+    pso_skey pad_bad_sb = pad_ok; pad_bad_sb.k.sb_checked = 2;
+    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_bad_sb[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
+    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad); pso_skey_hex(&pad_bad_sb, h_bad_sb);
+    pso_skey msk_bad = msk; msk_bad.k.bias_clamp = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
-        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
+        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_bad_sb, h_mbad]);
     cap_lines = cap_skipped = 0;
     cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
-    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
+    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects invalid bias_clamp/sb_checked R and M rows", 1, cap_lines);
 
     // Pair-grouping boundaries (#3561): live launches reset same-pair R bucketing at file boundaries and every WARM_PAIR_WINDOW
     // accepted rows so late community-manifest state variants cannot hoist ahead of pso_user.tsv or early-game shaders.
@@ -652,6 +653,182 @@ int main(void) { @autoreleasepool {
         msl_image_reset();
         EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
         g_sib_libs = nil; g_shlib = nil;
+    }
+
+    // Two-generation (hot / warm) pipeline cache rotation (#4223): policy parsing, warm promotion,
+    // pinned preservation, weak-ref deallocation, g_pbase_trimmed recording, in-flight GPU deferral,
+    // watermark + cooldown + hard-cap triggers, and critical memory-pressure warm drain.
+    {
+        EXPECT_EQ("pso_cache_cap_for defaults to 2000 on >= 6 GB working set", 2000, pso_cache_cap_for(8ull << 30, NULL));
+        EXPECT_EQ("pso_cache_cap_for defaults to 1000 on < 6 GB working set", 1000, pso_cache_cap_for(4ull << 30, NULL));
+        EXPECT_EQ("pso_cache_cap_for allows 0 to disable rotation", 0, pso_cache_cap_for(8ull << 30, "0"));
+        EXPECT_EQ("pso_cache_cap_for parses positive override", 3500, pso_cache_cap_for(4ull << 30, "3500"));
+        EXPECT_EQ("pso_cache_cap_for falls back on invalid string", 2000, pso_cache_cap_for(8ull << 30, "abc"));
+
+        // 1. Two-generation lifecycle across g_pso, g_pso_hy, g_pso_mtk, g_cps, and g_pbase.
+        uint64_t f0 = g_fence, d0 = atomic_load(&g_done);
+        g_fence = 0; atomic_store(&g_done, 0);
+        pso_key rk_cold = {0}, rk_hot = {0}, rk_pin = {0};
+        rk_cold.samples = 1; rk_hot.samples = 2; rk_pin.samples = 4;
+        pso_key hk_cold = {0}, mk_cold = {0}, mk_pin = {0};
+        hk_cold.samples = 1; mk_cold.samples = 1; mk_pin.samples = 2;
+        cps_key ck_cold = {(const void *)0x1001, 0}, ck_pin = {(const void *)0x1002, 0};
+        pbase_key bk_cold = {0}, bk_hot = {0}, bk_pin = {0};
+        bk_cold.samples = 1; bk_hot.samples = 2; bk_pin.samples = 4;
+
+        NSHashTable *weak_cold = [NSHashTable weakObjectsHashTable];
+        NSHashTable *weak_hot = [NSHashTable weakObjectsHashTable];
+        NSHashTable *weak_pin = [NSHashTable weakObjectsHashTable];
+        @autoreleasepool {
+            NSObject *r_cold = [NSObject new], *r_hot = [NSObject new], *r_pin = [NSObject new];
+            NSObject *h_cold = [NSObject new], *m_cold = [NSObject new], *m_pin = [NSObject new];
+            NSObject *c_cold = [NSObject new], *c_pin = [NSObject new];
+            NSObject *b_cold = [NSObject new], *b_hot = [NSObject new], *b_pin = [NSObject new];
+            [weak_cold addObject:r_cold]; [weak_cold addObject:h_cold]; [weak_cold addObject:m_cold];
+            [weak_cold addObject:c_cold]; [weak_cold addObject:b_cold];
+            [weak_hot addObject:r_hot]; [weak_hot addObject:b_hot];
+            [weak_pin addObject:r_pin]; [weak_pin addObject:m_pin]; [weak_pin addObject:c_pin]; [weak_pin addObject:b_pin];
+
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_cold, r_cold, 1);
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_hot, r_hot, 1);
+            pso_gen_put(&g_pso, &g_pso_evict, &g_pso_warm, &rk_pin, r_pin, 0);
+            pso_gen_put(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, &hk_cold, h_cold, 1);
+            pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &mk_cold, m_cold, 1);
+            pso_gen_put(&g_pso_mtk, &g_pso_mtk_evict, &g_pso_mtk_warm, &mk_pin, m_pin, 0);
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck_cold, c_cold, 1);
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck_pin, c_pin, 0);
+            os_unfair_lock_lock(&g_pbase_lock);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_cold, b_cold, 1);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_hot, b_hot, 1);
+            pso_gen_put(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_pin, b_pin, 0);
+            atomic_store_explicit(&g_pbase_arch_n, g_pbase_arch.n, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_pbase_lock);
+        }
+
+        uint64_t st0 = g_pso_st_sgen, mp0 = g_mpso_sgen;
+        g_pso_dirty = 0;
+        uint32_t ret1 = pso_cache_rotate_all("unit-1", 0);
+        EXPECT_EQ("rotate 1 retires 0 entries when warm was empty", 0, ret1);
+        EXPECT_EQ("rotate 1 bumps PSO_DIRTY() state generations", 1,
+                  g_pso_dirty == 1 && g_pso_st_sgen == st0 + 1 && g_mpso_sgen == mp0 + 1);
+        EXPECT_EQ("rotate 1 keeps pinned entries in hot and moves evictable to warm", 1,
+                  g_pso.n == 1 && g_pso_warm.n == 2 && g_pso_evict.n == 0 &&
+                  g_pso_mtk.n == 1 && g_pso_mtk_warm.n == 1 &&
+                  g_cps.n == 1 && g_cps_warm.n == 1 &&
+                  atomic_load(&g_pbase_arch_n) == 0);
+        mtl_res_count snap;
+        mtl_res_snapshot(&snap);
+        EXPECT_EQ("mtl_res_snapshot counts hot + warm across g_pso and g_cps", 1, snap.pso == 3 && snap.cps == 2);
+
+        // Peek finds warm entries without promoting them.
+        EXPECT_EQ("pso_gen_peek sees warm entry without promoting", 1,
+                  pso_gen_peek(&g_pso, &g_pso_warm, &rk_cold) != NULL && g_pso_warm.n == 2 && g_pso_evict.n == 0);
+
+        // Promote active entries from warm -> hot.
+        int ev_hot = 0;
+        EXPECT_EQ("pso_gen_get promotes active render pipeline from warm to hot", 1,
+                  pso_gen_get_ex(&g_pso, &g_pso_evict, &g_pso_warm, &rk_hot, &ev_hot) != NULL &&
+                  ev_hot == 1 && g_pso.n == 2 && g_pso_warm.n == 1 && g_pso_evict.n == 1);
+        os_unfair_lock_lock(&g_pbase_lock);
+        int ev_bhot = 0;
+        void *pb_hit = pso_gen_get_ex(&g_pbase, &g_pbase_arch, &g_pbase_warm, &bk_hot, &ev_bhot);
+        atomic_store_explicit(&g_pbase_arch_n, g_pbase_arch.n, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("pso_gen_get promotes active base from warm to hot", 1,
+                  pb_hit != NULL && ev_bhot == 1 && atomic_load(&g_pbase_arch_n) == 1);
+
+        // Rotate 2: cold warm entries retire & deallocate; promoted entries survive in warm; pinned stay in hot.
+        uint32_t ret2 = pso_cache_rotate_all("unit-2", 0);
+        EXPECT_EQ("rotate 2 retires all 5 untouched warm entries", 5, ret2);
+        @autoreleasepool {
+            EXPECT_EQ("rotate 2 deallocates all 5 retired cold objects when GPU idle", 0, (long long)weak_cold.allObjects.count);
+            EXPECT_EQ("rotate 2 keeps promoted active objects alive in warm", 2, (long long)weak_hot.allObjects.count);
+            EXPECT_EQ("rotate 2 keeps pinned objects alive in hot", 4, (long long)weak_pin.allObjects.count);
+        }
+        os_unfair_lock_lock(&g_pbase_lock);
+        int cold_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_cold) != NULL;
+        int hot_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_hot) != NULL;
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("rotate 2 records retired base in g_pbase_trimmed and spares active base", 1, cold_trimmed && !hot_trimmed);
+
+        // 2. In-flight Metal 4 GPU submission defers release until g_done reaches g_fence.
+        g_fence = 42; atomic_store(&g_done, 41);
+        uint32_t ret3 = pso_cache_rotate_all("unit-inflight", 0);
+        EXPECT_EQ("rotate 3 retires the 2 remaining warm entries", 2, ret3);
+        @autoreleasepool {
+            EXPECT_EQ("in-flight GPU fence keeps retired pipelines alive before g_done advances", 2, (long long)weak_hot.allObjects.count);
+        }
+        atomic_store(&g_done, 42);
+        defer_drain();
+        @autoreleasepool {
+            EXPECT_EQ("defer_drain releases retired pipelines once g_done reaches g_fence", 0, (long long)weak_hot.allObjects.count);
+        }
+
+        // 3. Watermark trigger, 5 s cooldown, hard-cap bypass, critical pressure warm drain, and DM_PSO_CACHE_CAP=0.
+        g_fence = 0; atomic_store(&g_done, 0);
+        id saved_comp4 = g_comp4;
+        g_comp4 = (id)[NSObject new];   // non-nil sentinel so pso_cache_tick / pso_cache_pressure_trim run without Metal device
+        setenv("DM_PSO_CACHE_CAP", "4", 1);
+        g_pso_rot_last = 0;
+        uint64_t rot0 = g_pso_rot_count;
+        for (uint32_t i = 0; i < 3; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2000 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick stays idle below cap", (long long)rot0, (long long)g_pso_rot_count);
+
+        { cps_key ck = {(const void *)(uintptr_t)0x2003, 0}; pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1); }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick rotates when gpu_hot reaches cap", (long long)(rot0 + 1), (long long)g_pso_rot_count);
+        EXPECT_EQ("pso_cache_tick moved 4 compute entries to warm", 4, g_cps_warm.n);
+
+        // Immediately refilling to cap within 5 s cooldown does not thrash.
+        for (uint32_t i = 0; i < 4; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2100 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick honors 5 s anti-thrash cooldown at 1x cap", (long long)(rot0 + 1), (long long)g_pso_rot_count);
+
+        // Critical pressure drains already-cold warm entries without disturbing hot.
+        uint32_t drained = pso_cache_pressure_trim(1);
+        EXPECT_EQ("critical pressure drains warm entries first without rotating hot", 1,
+                  drained == 4 && g_cps_warm.n == 0 && g_cps_evict.n == 4 && g_pso_rot_count == rot0 + 1);
+
+        // Second critical pressure with warm empty and hot >= cap/2 rotates hot -> warm.
+        uint32_t rot_crit = pso_cache_pressure_trim(1);
+        EXPECT_EQ("critical pressure rotates hot -> warm when warm is empty and hot >= cap/2", 1,
+                  rot_crit == 0 && g_cps_warm.n == 4 && g_cps_evict.n == 0 && g_pso_rot_count == rot0 + 2);
+
+        // Reaching 2x cap bypasses the 5 s cooldown.
+        for (uint32_t i = 0; i < 8; i++) {
+            cps_key ck = {(const void *)(uintptr_t)(0x2200 + i), 0};
+            pso_gen_put(&g_cps, &g_cps_evict, &g_cps_warm, &ck, [NSObject new], 1);
+        }
+        pso_cache_tick();
+        EXPECT_EQ("pso_cache_tick bypasses cooldown at 2x hard cap", (long long)(rot0 + 3), (long long)g_pso_rot_count);
+
+        // DM_PSO_CACHE_CAP=0 disables both tick and pressure trim.
+        setenv("DM_PSO_CACHE_CAP", "0", 1);
+        uint32_t dis_drain = pso_cache_pressure_trim(1);
+        pso_cache_tick();
+        EXPECT_EQ("DM_PSO_CACHE_CAP=0 disables rotation and pressure drain", 1,
+                  dis_drain == 0 && g_pso_rot_count == rot0 + 3);
+
+        // Clean up test state.
+        unsetenv("DM_PSO_CACHE_CAP");
+        g_comp4 = saved_comp4;
+        g_pso_rot_last = 0;
+        nvn_hm_clear(&g_pso, hm_rel); nvn_hm_clear(&g_pso_evict, NULL); nvn_hm_clear(&g_pso_warm, hm_rel);
+        nvn_hm_clear(&g_pso_hy, hm_rel); nvn_hm_clear(&g_pso_hy_evict, NULL); nvn_hm_clear(&g_pso_hy_warm, hm_rel);
+        nvn_hm_clear(&g_pso_mtk, hm_rel); nvn_hm_clear(&g_pso_mtk_evict, NULL); nvn_hm_clear(&g_pso_mtk_warm, hm_rel);
+        nvn_hm_clear(&g_cps, hm_rel); nvn_hm_clear(&g_cps_evict, NULL); nvn_hm_clear(&g_cps_warm, hm_rel);
+        os_unfair_lock_lock(&g_pbase_lock);
+        nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_arch, NULL); nvn_hm_clear(&g_pbase_warm, hm_rel); nvn_hm_clear(&g_pbase_trimmed, NULL);
+        atomic_store_explicit(&g_pbase_arch_n, 0, memory_order_relaxed);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        g_fence = f0; atomic_store(&g_done, d0);
     }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

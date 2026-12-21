@@ -10,14 +10,16 @@
 
 static const char *k_msl =
     "#include <metal_stdlib>\nusing namespace metal;\n"
-    "struct main0_in { uint4 m_a [[attribute(0)]]; int4 m_b [[attribute(1)]]; };\n"
-    "struct main0_in_v { uint4 m_a [[attribute(0)]]; int4 m_b [[attribute(1)]];\n"
-    "    float4 m_a_vf [[attribute(16)]]; float4 m_b_vf [[attribute(17)]]; int4 m_a_vo [[attribute(18)]]; uint4 m_b_vo [[attribute(19)]]; };\n"
+    "struct main0_in { uint4 m_a [[attribute(0)]]; int4 m_b [[attribute(1)]]; float4 m_c [[attribute(2)]]; };\n"
+    "struct main0_in_v { uint4 m_a [[attribute(0)]]; int4 m_b [[attribute(1)]]; float4 m_c [[attribute(2)]];\n"
+    "    float4 m_a_vf [[attribute(16)]]; float4 m_b_vf [[attribute(17)]]; int4 m_a_vo [[attribute(18)]]; uint4 m_b_vo [[attribute(19)]];\n"
+    "    uint4 m_c_vu [[attribute(20)]]; int4 m_c_vs [[attribute(21)]]; };\n"
     "vertex void vs(main0_in_v dm_in [[stage_in]], uint vid [[vertex_id]], device uint4 *o [[buffer(1)]])\n{\n"
     "    main0_in in = {};\n"
     "    in.m_a = dm_in.m_a | as_type<uint4>(dm_in.m_a_vf) | as_type<uint4>(dm_in.m_a_vo);\n"
     "    in.m_b = dm_in.m_b | as_type<int4>(dm_in.m_b_vf) | as_type<int4>(dm_in.m_b_vo);\n"
-    "    o[2 * vid] = in.m_a; o[2 * vid + 1] = as_type<uint4>(in.m_b);\n}\n";
+    "    in.m_c = as_type<float4>(as_type<uint4>(dm_in.m_c) | dm_in.m_c_vu | as_type<uint4>(dm_in.m_c_vs));\n"
+    "    o[3 * vid] = in.m_a; o[3 * vid + 1] = as_type<uint4>(in.m_b); o[3 * vid + 2] = as_type<uint4>(in.m_c);\n}\n";
 
 enum { NV = 64, CF = 0, CU = 1, CI = 2 };   // vertices; format classes: float-type, unsigned, signed
 typedef struct { const char *name; MTLVertexFormat mf; int cls, n, size, kind; } fmt_t;   // kind: how the reference converts (below)
@@ -58,45 +60,53 @@ int main(void) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(k_msl) options:nil error:&err];
     if (!lib) { printf("MSL compile failed: %s\n", err.localizedDescription.UTF8String); return 1; }
     id<MTLFunction> fn = [lib newFunctionWithName:@"vs"]; id<MTLCommandQueue> q = [dev newCommandQueue];
-    id<MTLBuffer> zero = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared], out = [dev newBufferWithLength:NV * 32 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> zero = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared], out = [dev newBufferWithLength:NV * 48 options:MTLResourceStorageModeShared];
     memset(zero.contents, 0, 64);
     const int nf = (int)(sizeof F / sizeof *F);
-    // input a (uint) gets every format, input b (int) the next one in the list: each pipeline mixes two classes, as Age of Calamity's soldiers do
+    // input a (uint), input b (int), input c (float4) each get a format from F: every pipeline mixes three classes, including 8/16-bit int into float4
     for (int ia = 0; ia < nf; ia++) {
-        const fmt_t *fa = &F[ia], *fb = &F[(ia + 1) % nf];
-        uint8_t da[NV * 8], db[NV * 8];
-        for (int i = 0; i < NV * 8; i++) { da[i] = (uint8_t)(i * 37 + 11 ^ i >> 3); db[i] = (uint8_t)(i * 91 + 5 ^ 0xA5); }
-        for (int i = 0; i < NV * 8; i += 2) { if (fa->kind == K_HALF && (da[i + 1] & 0x7c) == 0x7c) da[i + 1] &= 0xbb; if (fb->kind == K_HALF && (db[i + 1] & 0x7c) == 0x7c) db[i + 1] &= 0xbb; }   // no half NaN / inf
-        id<MTLBuffer> ba = [dev newBufferWithBytes:da length:sizeof da options:MTLResourceStorageModeShared], bb = [dev newBufferWithBytes:db length:sizeof db options:MTLResourceStorageModeShared];
+        const fmt_t *fa = &F[ia], *fb = &F[(ia + 1) % nf], *fc = &F[(ia + 2) % nf];
+        uint8_t da[NV * 8], db[NV * 8], dc[NV * 8];
+        for (int i = 0; i < NV * 8; i++) { da[i] = (uint8_t)(i * 37 + 11 ^ i >> 3); db[i] = (uint8_t)(i * 91 + 5 ^ 0xA5); dc[i] = (uint8_t)(i * 53 + 17 ^ 0x5A); }
+        for (int i = 0; i < NV * 8; i += 2) {
+            if (fa->kind == K_HALF && (da[i + 1] & 0x7c) == 0x7c) da[i + 1] &= 0xbb;
+            if (fb->kind == K_HALF && (db[i + 1] & 0x7c) == 0x7c) db[i + 1] &= 0xbb;
+            if (fc->kind == K_HALF && (dc[i + 1] & 0x7c) == 0x7c) dc[i + 1] &= 0xbb;
+        }   // no half NaN / inf
+        id<MTLBuffer> ba = [dev newBufferWithBytes:da length:sizeof da options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [dev newBufferWithBytes:db length:sizeof db options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bc = [dev newBufferWithBytes:dc length:sizeof dc options:MTLResourceStorageModeShared];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         // the routing vin_ct makes: own class → the input's declaration, else the shadow of the format's class; every other declaration reads the zero buffer
-        const int idx_a[3] = { 16, 0, 18 }, idx_b[3] = { 17, 19, 1 };   // by class CF / CU / CI
+        const int idx_a[3] = { 16, 0, 18 }, idx_b[3] = { 17, 19, 1 }, idx_c[3] = { 2, 20, 21 };   // by class CF / CU / CI
         const MTLVertexFormat zf[3] = { MTLVertexFormatFloat4, MTLVertexFormatUInt4, MTLVertexFormatInt4 };
         for (int c = 0; c < 3; c++) {
-            int ia_ = idx_a[c], ib_ = idx_b[c];
+            int ia_ = idx_a[c], ib_ = idx_b[c], ic_ = idx_c[c];
             if (c == fa->cls) { vd.attributes[ia_].format = fa->mf; vd.attributes[ia_].bufferIndex = 2; } else { vd.attributes[ia_].format = zf[c]; vd.attributes[ia_].bufferIndex = 30; }
             if (c == fb->cls) { vd.attributes[ib_].format = fb->mf; vd.attributes[ib_].bufferIndex = 3; } else { vd.attributes[ib_].format = zf[c]; vd.attributes[ib_].bufferIndex = 30; }
-            vd.attributes[ia_].offset = vd.attributes[ib_].offset = 0;
+            if (c == fc->cls) { vd.attributes[ic_].format = fc->mf; vd.attributes[ic_].bufferIndex = 4; } else { vd.attributes[ic_].format = zf[c]; vd.attributes[ic_].bufferIndex = 30; }
+            vd.attributes[ia_].offset = vd.attributes[ib_].offset = vd.attributes[ic_].offset = 0;
         }
-        vd.layouts[2].stride = 8; vd.layouts[3].stride = 8;
+        vd.layouts[2].stride = 8; vd.layouts[3].stride = 8; vd.layouts[4].stride = 8;
         vd.layouts[30].stride = 16; vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0;
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = fn; pd.rasterizationEnabled = NO; pd.vertexDescriptor = vd;
         id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        char name[96]; snprintf(name, sizeof name, "%s into uint, %s into int", fa->name, fb->name);
+        char name[128]; snprintf(name, sizeof name, "%s->u, %s->i, %s->f", fa->name, fb->name, fc->name);
         if (!ps) { check(name, 0, err.localizedDescription.UTF8String); continue; }
-        memset(out.contents, 0xEE, NV * 32);
+        memset(out.contents, 0xEE, NV * 48);
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.renderTargetWidth = 1; rp.renderTargetHeight = 1; rp.defaultRasterSampleCount = 1;
         id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
-        [en setRenderPipelineState:ps]; [en setVertexBuffer:out offset:0 atIndex:1]; [en setVertexBuffer:ba offset:0 atIndex:2]; [en setVertexBuffer:bb offset:0 atIndex:3]; [en setVertexBuffer:zero offset:0 atIndex:30];
+        [en setRenderPipelineState:ps]; [en setVertexBuffer:out offset:0 atIndex:1]; [en setVertexBuffer:ba offset:0 atIndex:2]; [en setVertexBuffer:bb offset:0 atIndex:3]; [en setVertexBuffer:bc offset:0 atIndex:4]; [en setVertexBuffer:zero offset:0 atIndex:30];
         [en drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:NV]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
         const uint32_t *o = out.contents; uint32_t worst = 0; char detail[160] = "";
-        for (int v = 0; v < NV; v++) for (int s = 0; s < 2; s++) {
-            const fmt_t *f = s ? fb : fa; uint32_t e[4]; ref(f, (s ? db : da) + 8 * v, e);
-            for (int c = 0; c < 4; c++) { uint32_t d = ulps(o[8 * v + 4 * s + c], e[c]);
-                if (d > worst) { worst = d; snprintf(detail, sizeof detail, "vertex %d %s component %d: got %#x, expected %#x (%u ULP)", v, f->name, c, o[8 * v + 4 * s + c], e[c], d); } }
+        const fmt_t *fs[3] = { fa, fb, fc }; const uint8_t *ds[3] = { da, db, dc };
+        for (int v = 0; v < NV; v++) for (int s = 0; s < 3; s++) {
+            const fmt_t *f = fs[s]; uint32_t e[4]; ref(f, ds[s] + 8 * v, e);
+            for (int c = 0; c < 4; c++) { uint32_t d = ulps(o[12 * v + 4 * s + c], e[c]);
+                if (d > worst) { worst = d; snprintf(detail, sizeof detail, "vertex %d %s component %d: got %#x, expected %#x (%u ULP)", v, f->name, c, o[12 * v + 4 * s + c], e[c], d); } }
         }
-        int exact = (fa->kind == K_HALF || fa->cls != CF) && (fb->kind == K_HALF || fb->cls != CF);
-        char what[128]; snprintf(what, sizeof what, "%s: %s", name, exact ? "bit-exact" : "within 1 ULP");
+        int exact = (fa->kind == K_HALF || fa->cls != CF) && (fb->kind == K_HALF || fb->cls != CF) && (fc->kind == K_HALF || fc->cls != CF);
+        char what[160]; snprintf(what, sizeof what, "%s: %s", name, exact ? "bit-exact" : "within 1 ULP");
         check(what, exact ? worst == 0 : worst <= 1, detail);
     }
     // negative control: Half2 straight into the uint input (no shadow) is refused by Metal, which is why the shadows exist
@@ -104,7 +114,8 @@ int main(void) {
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         vd.attributes[0].format = MTLVertexFormatHalf2; vd.attributes[0].bufferIndex = 2;
         vd.attributes[1].format = MTLVertexFormatShort2; vd.attributes[1].bufferIndex = 3;
-        for (int i = 16; i < 20; i++) { vd.attributes[i].format = i == 18 ? MTLVertexFormatInt4 : i == 19 ? MTLVertexFormatUInt4 : MTLVertexFormatFloat4; vd.attributes[i].bufferIndex = 30; }
+        vd.attributes[2].format = MTLVertexFormatFloat4; vd.attributes[2].bufferIndex = 30;
+        for (int i = 16; i < 22; i++) { vd.attributes[i].format = (i == 18 || i == 21) ? MTLVertexFormatInt4 : (i == 19 || i == 20) ? MTLVertexFormatUInt4 : MTLVertexFormatFloat4; vd.attributes[i].bufferIndex = 30; }
         vd.layouts[2].stride = 8; vd.layouts[3].stride = 8; vd.layouts[30].stride = 16; vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0;
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = fn; pd.rasterizationEnabled = NO; pd.vertexDescriptor = vd;
         id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];

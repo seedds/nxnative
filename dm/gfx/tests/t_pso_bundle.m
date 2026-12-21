@@ -545,6 +545,52 @@ int main(void) { @autoreleasepool {
             }
         }
     }
+    // Pool read-mark specialization (dm_pool_mark_off) in compute shaders (#4162): pso_offline.py bundles both marks-on (false) and steady-frame marks-off (true)
+    // variants for C rows listed in --manifest, while keeping map-only shaders single-variant (marks-on only) so undispatched kernels are not doubled.
+    NSString *cs_pm_m = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_pool_mark_off [[function_constant(%d)]];\n"
+        "kernel void main0(device uint *out [[buffer(0)]]) { out[0] = (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off) ? 1u : 2u; }\n", DMSH_POOL_MARK_FC];
+    NSString *cs_pm_u = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_pool_mark_off [[function_constant(%d)]];\n"
+        "kernel void main0(device uint *out [[buffer(0)]]) { out[0] = (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off) ? 3u : 4u; }\n", DMSH_POOL_MARK_FC];
+    if (!lib(msl, @"cpm_m_b", cs_pm_m) && !lib(msl, @"cpm_u_b", cs_pm_u)) {
+        put([msl stringByAppendingPathComponent:@"cpm_m_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"stage\": \"cs\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([msl stringByAppendingPathComponent:@"cpm_u_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"stage\": \"cs\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([tables stringByAppendingPathComponent:@"pm_pairs.tsv"], @"v1\tf1\n");
+        put([tables stringByAppendingPathComponent:@"pm_map.tsv"], @"p\t0\tcompute\tcpm_m\ts\np\t1\tcompute\tcpm_u\ts\n");
+        put([tables stringByAppendingPathComponent:@"pm_manifest.tsv"], @"C\tcpm_m_b\n");
+        NSString *pmOut = [root stringByAppendingPathComponent:@"pm_compute"];
+        int rc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/pm_pairs.tsv --shader-map %@/pm_map.tsv --manifest %@/pm_manifest.tsv --out %@ --work %@/pm-work --depth gl > %@/pso_pm.log 2>&1",
+                     tool, gpu, msl, tables, tables, tables, pmOut, root, root]);
+        EXPECT("pool-mark compute: pso_offline.py made the archive", 0, rc);
+        if (rc) fprintf(stderr, "%s\n", [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_pm.log"] encoding:NSUTF8StringEncoding error:nil].UTF8String);
+        NSString *pmPath = [pmOut stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        id<MTL4Archive> pmArchive = arch_file_ok(pmPath) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:pmPath] error:nil] : nil;
+        EXPECT("pool-mark compute: archive opened", 1, pmArchive != nil);
+        id<MTLLibrary> ml = lib_from_file([msl stringByAppendingPathComponent:@"cpm_m_b.metallib"], NULL);
+        id<MTLLibrary> ul = lib_from_file([msl stringByAppendingPathComponent:@"cpm_u_b.metallib"], NULL);
+        id<MTLFunction> mf = fn_load(ml, @"main0", NULL), uf = fn_load(ul, @"main0", NULL);
+        MTL4ComputePipelineDescriptor *mOn = [MTL4ComputePipelineDescriptor new]; mOn.computeFunctionDescriptor = fn4_of_b(mf, FN_OFF_BORDER | FN_OFF_SPARSE);
+        MTL4ComputePipelineDescriptor *mOff = [MTL4ComputePipelineDescriptor new]; mOff.computeFunctionDescriptor = fn4_of_b(mf, FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE);
+        MTL4ComputePipelineDescriptor *uOn = [MTL4ComputePipelineDescriptor new]; uOn.computeFunctionDescriptor = fn4_of_b(uf, FN_OFF_BORDER | FN_OFF_SPARSE);
+        MTL4ComputePipelineDescriptor *uOff = [MTL4ComputePipelineDescriptor new]; uOff.computeFunctionDescriptor = fn4_of_b(uf, FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE);
+        EXPECT("pool-mark compute: manifest kernel hits both marks-on and steady marks-off in archive",
+               1, pmArchive && [pmArchive newComputePipelineStateWithDescriptor:mOn error:nil] != nil && [pmArchive newComputePipelineStateWithDescriptor:mOff error:nil] != nil);
+        EXPECT("pool-mark compute: map-only kernel has marks-on only (not doubled)",
+               1, pmArchive && [pmArchive newComputePipelineStateWithDescriptor:uOn error:nil] != nil && [pmArchive newComputePipelineStateWithDescriptor:uOff error:nil] == nil);
+        int pc = 0, pv = 0; NSData *pk = arch_keys_read_ver(arch_keys_path(pmPath), &pc, &pv);
+        uint64_t km_on = arch_key3(mOn), km_off = arch_key3(mOff), ku_on = arch_key3(uOn), ku_off = arch_key3(uOff);
+        int has_m_on = 0, has_m_off = 0, has_u_on = 0, has_u_off = 0;
+        if (pk) {
+            const uint64_t *kv = pk.bytes;
+            for (NSUInteger i = 0; i < pk.length / sizeof(uint64_t); i++) {
+                if (kv[i] == km_on) has_m_on = 1;
+                if (kv[i] == km_off) has_m_off = 1;
+                if (kv[i] == ku_on) has_u_on = 1;
+                if (kv[i] == ku_off) has_u_off = 1;
+            }
+        }
+        EXPECT("pool-mark compute: DMPSOIX3 keys include manifest marks-on/off and map-only marks-on (excluding map-only marks-off)",
+               1, pc == 1 && pv == 3 && km_on && km_off && ku_on && ku_off && km_on != km_off && has_m_on && has_m_off && has_u_on && !has_u_off);
+    }
     EXPECT("batched archive: full coverage stamp preserved", 1, [[NSString stringWithContentsOfFile:[batched stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]
             isEqualToString:[NSString stringWithContentsOfFile:[bundle stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]]);
     // its stamp matches: only the pair with function constants is built here

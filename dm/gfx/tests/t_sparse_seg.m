@@ -122,6 +122,15 @@ int main(void) { @autoreleasepool {
         const pc_ent *pc = pc_get(va + 0x2000, MTL_LEN_UNKNOWN);
         CHECK("small NVNbuffer MTL_LEN_UNKNOWN caches REACH_END in t_pc", pc && pc->buf == (__bridge id<MTLBuffer>)b0_before && pc->reach == REACH_END);
 
+        // RE4 binds the indirect indices in the last segment before the vertex data at the start.
+        CHECK("indirect indices in the last segment", mtl_gpu_addr_len_why(va + 9 * MB, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-indices"));
+        const pc_ent *vb = pc_get(va + 2 * MB, 8 * MB);
+        CHECK("index lookup never advertises vertices outside the cached Metal buffer",
+              !vb || (vb->base <= va + 2 * MB && va + 10 * MB - vb->base <= vb->blen));
+        CHECK("vertex stream after tail indices fits the backing buffer",
+              mtl_gpu_addr_len_why(va + 2 * MB, 8 * MB, &ub, &uo, &ug, &ulen, "test-vertices")
+              && uo <= ulen && 8 * MB <= ulen - uo);
+
         // MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates an 8 MiB REACH_SPAN (not 12 MiB!)
         CHECK("MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates bounded REACH_SPAN", mtl_gpu_addr_len_why(va + 2 * MB + 0x1000, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-8m") && ulen == 8 * MB && uo == 0x1000 && count_span_entries() == 1);
         void *span_b = ub;
@@ -151,11 +160,19 @@ int main(void) { @autoreleasepool {
         i1_mid = pool_peek(va + SEG);
         CHECK("seg1 remains unmaterialized after interior direct lookup", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
         pthread_mutex_unlock(&g_mu);
-        uint64_t c0 = va >> DMSH_GMEM_HINT_SHIFT, c2 = (va + SEG) >> DMSH_GMEM_HINT_SHIFT;
-        uint32_t h0, h2;
-        memcpy(&h0, gmt + (c0 % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h0);
-        memcpy(&h2, gmt + (c2 % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h2);
-        CHECK("4 MiB aligned segments and interior REACH_SPAN get exact O(1) 2 MiB gmem_map hints", (h0 / DMSH_GMEM_MAP_ENTRIES) == c0 && (h2 / DMSH_GMEM_MAP_ENTRIES) == c2);
+        const uint32_t *gmw = (const uint32_t *)gmt;
+        uint32_t v0 = gmw[DMSH_GMEM_RADIX_WORD + ((va >> 39) & 511u)];
+        v0 = v0 ? gmw[v0 + ((va >> 30) & 511u)] : 0;
+        v0 = v0 ? gmw[v0 + ((va >> 21) & 511u)] : 0;
+        uint64_t a2 = va + SEG;
+        uint32_t v2 = gmw[DMSH_GMEM_RADIX_WORD + ((a2 >> 39) & 511u)];
+        v2 = v2 ? gmw[v2 + ((a2 >> 30) & 511u)] : 0;
+        v2 = v2 ? gmw[v2 + ((a2 >> 21) & 511u)] : 0;
+        uint64_t r0[2] = {0, 0}, r2[2] = {0, 0};
+        if (v0 & 0x80000000u) memcpy(r0, gmt + (size_t)(v0 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r0);
+        if (v2 & 0x80000000u) memcpy(r2, gmt + (size_t)(v2 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r2);
+        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve directly at L2 radix leaves",
+              (v0 & 0x80000000u) && (v2 & 0x80000000u) && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
 
         // Unmapping seg1 invalidates overlapping REACH_SPAN while preserving seg0 and seg2
         CHECK("unmap seg1", map_req1(&virt, NULL, SEG, 0, SEG));
@@ -264,6 +281,7 @@ int main(void) { @autoreleasepool {
         uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
         g_tu_now = 2400;
         g_treg[501].used = 2000; { NvPkg *pk = tex_get(tx.serial); if (pk) pk->used_tu = 2000; }
+        dispatch_sync(g_feedback_q, ^{}); defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         uint64_t ev0 = g_evict_n;
         mtl_sub_begin(); finish();
@@ -338,7 +356,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); finish();
         CHECK("idle sparse NvPkgs (full and sparse_view) are evicted on trim",
               g_evict_n == ev0 + 2 && tex_get(txf->serial) == nil && tex_get(txv->serial) == nil && g_treg[510].evicted && g_treg[511].evicted);
-        mtl_sub_begin(); finish(); mtl_drain();
+        mtl_drain(); defer_drain_wait(); res_commit();
         @autoreleasepool {
             id<MTLTexture> cf = texf_w, cv = texv_w;
             pthread_mutex_lock(&g_res_mu);
@@ -398,7 +416,7 @@ int main(void) { @autoreleasepool {
         m0 = m1 = mo = nil;
         // Unmap seg0: rt0 (finalized) and rt1 (live) must leave g_alias and residency, gws cleared, rt_other untouched
         CHECK("unmap seg0", map_req1(&virt, NULL, 0, 0, SEG));
-        mtl_sub_begin(); finish(); mtl_drain();
+        mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait(); res_commit();
         CHECK("unmapping seg0 evicts finalized rt0 and live rt1 from g_alias and clears gws",
               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 0, .d = t0->d}) == nil &&
               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 2 * MB, .d = t1->d}) == nil &&
@@ -592,6 +610,432 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
         mtl_drain(); munmap(pm0, SEG); munmap(pm1, SEG); munmap(pm2, SEG);
+    }
+
+    // 10. Ordinary non-virtual pools fully covered by live block-linear textures are excluded from gmem_map,
+    // while partially covered pools stay admitted (preserving sub-allocated raw buffers such as UE 4.27 GPUScene).
+    {
+        const uint32_t UE_FLAGS = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED |
+                                  NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+        uint8_t *m_full = pages(MB), *m_part = pages(2 * MB), *m_late = pages(MB);
+        pool_t p_full, p_part, p_late;
+        pool_init_sz(&p_full, m_full, MB, UE_FLAGS);
+        pool_init_sz(&p_part, m_part, 2 * MB, UE_FLAGS);
+        pool_init_sz(&p_late, m_late, MB, UE_FLAGS);
+        uint64_t va_full = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_full);
+        uint64_t va_part = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_part);
+        uint64_t va_late = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_late);
+
+        NVNtextureBuilder tb; NVNtexture t_full, t_part, t_late;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);   // 512x512 RGBA8 block-linear = exactly 1 MiB
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_full, 0);
+        CHECK("init full-coverage block-linear tex in ordinary pool", h_nvnTextureInitialize(&t_full, &tb));
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_part, 0);
+        CHECK("init partial-coverage block-linear tex in 2 MiB ordinary pool", h_nvnTextureInitialize(&t_part, &tb));
+
+        CHECK("fully-covered ordinary pool excluded from gmem_map; partial & empty pools admitted",
+              !in_table(va_full + 4096) && in_table(va_part + 4096) && in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        int ifull = pool_peek(va_full), ipart = pool_peek(va_part), ilate = pool_peek(va_late);
+        CHECK("fully-covered ordinary pool not resident and marked gmem_skip", ifull >= 0 && !g_pools[ifull].res && g_pools[ifull].gmem_skip);
+        CHECK("partially-covered ordinary pool stays resident in gmem_map", ipart >= 0 && g_pools[ipart].res && !g_pools[ipart].gmem_skip);
+        CHECK("empty ordinary pool wired before late texture init", ilate >= 0 && g_pools[ilate].res && !g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Late full-coverage texture init on already-wired ordinary pool reclaims its gmem_map-only buffer
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_late, 0);
+        CHECK("init full-coverage tex in already-wired ordinary pool", h_nvnTextureInitialize(&t_late, &tb));
+        CHECK("late full-coverage ordinary pool removed from gmem_map and reclaimed", !in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        ilate = pool_peek(va_late);
+        CHECK("late ordinary pool buffer defer-reclaimed", ilate >= 0 && !g_pools[ilate].buf && !g_pools[ilate].res && g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Finalizing the texture in p_full immediately re-admits p_full
+        h_nvnTextureFinalize(&t_full);
+        CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
+
+        // Adding an NVNbuffer in p_late immediately re-admits p_late via a one-shot pool touch without entering g_vbuf (issue #4217)
+        uint64_t vbuf_gen0 = atomic_load(&g_vbuf_gen);
+        size_t vbuf_n0 = atomic_load(&g_vbuf_n);
+        NVNbuffer b_late, b_late2; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
+        CHECK("init NVNbuffer in skipped ordinary pool", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
+        CHECK("NVNbuffer re-admits ordinary pool to gmem_map", in_table(va_late + 4096));
+        CHECK("ordinary NVNbuffer marks pool once without entering g_vbuf",
+              p_late.has_buf == 1 && p_late.addr_whole == 1 && ((const buf_t *)&b_late)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
+        // Subsequent ordinary buffer init/finalize on the marked pool takes neither g_mu nor g_vbuf
+        bb.off = 4096;
+        CHECK("second ordinary NVNbuffer init succeeds without touching g_vbuf",
+              h_nvnBufferInitialize(&b_late2, (const NVNbufferBuilder *)&bb) &&
+              ((const buf_t *)&b_late2)->in_vbuf == 0 &&
+              atomic_load(&g_vbuf_n) == vbuf_n0 && atomic_load(&g_vbuf_gen) == vbuf_gen0);
+
+        // BIG_MIN ordinary pool routes NVNbuffer into g_bbuf (in_vbuf == 2) without touching g_vbuf, and cleans up on Finalize.
+        {
+            uint8_t *m_big = mmap(NULL, MTL_BIG_POOL_MIN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            CHECK("alloc BIG_MIN ordinary pool memory", m_big != MAP_FAILED);
+            pool_t p_big; pool_init_sz(&p_big, m_big, MTL_BIG_POOL_MIN, UE_FLAGS);
+            NVNbuffer b_big; buf_builder_t bbb = {.pool = &p_big, .off = 4096, .size = 65536};
+            size_t bbuf_n0 = atomic_load(&g_bbuf_n), vbuf_n1 = atomic_load(&g_vbuf_n);
+            CHECK("BIG_MIN NVNbuffer tracks in g_bbuf (in_vbuf=2) without entering g_vbuf",
+                  h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb) &&
+                  ((const buf_t *)&b_big)->in_vbuf == 2 &&
+                  atomic_load(&g_bbuf_n) == bbuf_n0 + 1 && atomic_load(&g_vbuf_n) == vbuf_n1);
+            h_nvnBufferFinalize(&b_big);
+            CHECK("BIG_MIN NVNbuffer finalize removes g_bbuf entry", atomic_load(&g_bbuf_n) == bbuf_n0);
+            CHECK("BIG_MIN NVNbuffer re-init before pool finalize", h_nvnBufferInitialize(&b_big, (const NVNbufferBuilder *)&bbb));
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_big);
+            CHECK("BIG_MIN pool finalize drops remaining g_bbuf entries", atomic_load(&g_bbuf_n) == bbuf_n0);
+            munmap(m_big, MTL_BIG_POOL_MIN);
+        }
+
+        h_nvnBufferFinalize(&b_late2);
+        h_nvnBufferFinalize(&b_late);
+        h_nvnTextureFinalize(&t_part);
+        h_nvnTextureFinalize(&t_late);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_full);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_part);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
+
+        // Finalizing p_late drops its g_vtouch range so a new texture-only ordinary pool reusing m_late is skippable again
+        pool_t p_reuse;
+        pool_init_sz(&p_reuse, m_late, MB, UE_FLAGS);
+        (void)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_reuse);
+        NVNtexture t_reuse;
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_reuse, 0);
+        CHECK("reused ordinary pool memory has cleared flags and init succeeds", p_reuse.has_buf == 0 && h_nvnTextureInitialize(&t_reuse, &tb));
+        CHECK("reused ordinary pool is excluded from gmem_map after prior pool finalize", !in_table(va_late + 4096));
+        h_nvnTextureFinalize(&t_reuse);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_reuse);
+        mtl_drain(); munmap(m_full, MB); munmap(m_part, 2 * MB); munmap(m_late, MB);
+    }
+
+    // 5. pv_mesh_draw indirect indexed draw on a multi-segment sparse virtual pool, 32-bit restart index on 16-bit draw,
+    //    in-pass vertex barrier (g_pass_vbar) pass split, and chunked big pool promotion (GitHub issue #4199).
+    {
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        NSError *err = nil;
+        NSString *pvmSrc =
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct dm_vstream { device const uchar *base; uint stride; uint divisor; };\n"
+             "struct dm_vlayout { dm_vstream s[16]; uint attr[32]; };\n"
+             "struct dm_pv_draw { device const uchar *ib; device const uint *ind; uint itype, prim, first, count; int base_vertex; uint base_instance, restart, ri; };\n"
+             "struct dm_pv_vout { float4 pos [[position]]; };\n"
+             "struct dm_pv_prim { bool culled [[primitive_culled]]; float4 pv0 [[user(locn70)]]; float4 pv1 [[user(locn71)]]; float4 pv2 [[user(locn72)]]; };\n"
+             "[[mesh]] void dm_pvm(metal::mesh<dm_pv_vout, dm_pv_prim, 96, 32, metal::topology::triangle> m,\n"
+             "                     constant dm_vlayout &lay [[buffer(16)]], constant dm_pv_draw &d [[buffer(12)]],\n"
+             "                     uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+             "    threadgroup uint4 s[96]; threadgroup uchar cut[96];\n"
+             "    uint cnt = d.ind ? d.ind[0] : d.count;\n"
+             "    uint first = d.ind ? d.ind[2] : d.first;\n"
+             "    int bv = d.ind ? int(d.ind[3]) : d.base_vertex;\n"
+             "    uint np = min(32u, cnt / 3u - tg.x * 32u);\n"
+             "    if (t < np * 3u) {\n"
+             "        uint raw = uint(((device const ushort *)d.ib)[first + tg.x * 96u + t]);\n"
+             "        bool r = d.restart != 0u && raw == d.ri;\n"
+             "        cut[t] = uchar(r);\n"
+             "        uint vid = r ? 0u : (raw + uint(bv) + tg.y * 3u);\n"
+             "        device const uint *v = (device const uint *)(lay.s[0].base + vid * 32u);\n"
+             "        m.set_vertex(t, dm_pv_vout{float4(as_type<float>(v[0]), as_type<float>(v[1]), as_type<float>(v[2]), as_type<float>(v[3]))});\n"
+             "        s[t] = uint4(v[4], v[5], v[6], v[7]);\n"
+             "    }\n"
+             "    if (t == 0u) m.set_primitive_count(np);\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (t < np) {\n"
+             "        uint b = t * 3u;\n"
+             "        bool c0 = (cut[b] | cut[b + 1u] | cut[b + 2u]) != 0u;\n"
+             "        m.set_index(b, b); m.set_index(b + 1u, b + 1u); m.set_index(b + 2u, b + 2u);\n"
+             "        m.set_primitive(t, dm_pv_prim{c0, as_type<float4>(s[b]), as_type<float4>(s[b + 1u]), as_type<float4>(s[b + 2u])});\n"
+             "    }\n"
+             "}\n"
+             "struct fs_in { float4 pos [[position]]; float4 pv0 [[user(locn70), flat]]; float4 pv1 [[user(locn71), flat]]; float4 pv2 [[user(locn72), flat]]; };\n"
+             "fragment float4 main0(fs_in in [[stage_in]]) {\n"
+             "    bool ok = as_type<uint4>(in.pv0).x == 0x00123456u && as_type<uint4>(in.pv1).x == 0x007fffffu && as_type<uint4>(in.pv2).x == 0x80123456u;\n"
+             "    return ok ? float4(0.0f, 1.0f, 0.0f, 1.0f) : float4(1.0f, 0.0f, 0.0f, 1.0f);\n"
+             "}\n";
+        id<MTLLibrary> pvLib = [g_dev newLibraryWithSource:pvmSrc options:opts error:&err];
+        id<MTLFunction> mfn = pvLib ? [pvLib newFunctionWithName:@"dm_pvm"] : nil;
+        id<MTLFunction> ffn = pvLib ? [pvLib newFunctionWithName:@"main0"] : nil;
+        CHECK("pv_mesh synthetic MSL 3.2 library compiles", pvLib != nil && mfn != nil && ffn != nil);
+
+        NvShader *vs = [NvShader new]; vs->stage = 0; strlcpy(vs->key, "pvm_vs_test", sizeof vs->key);
+        vs->rf.pvm_prims = 32; vs->rf.pvm_mask = 1u << 2; vs->rf.pvm_pull = 1; vs->rf.nv = 1; vs->rf.v[0].nvn = 0;
+        vs->pvm_lib = pvLib; vs->pvm_fn = mfn; vs->pvm_state = 1;
+        NvShader *fs = [NvShader new]; fs->stage = 1; strlcpy(fs->key, "pvm_fs_test", sizeof fs->key);
+        fs->rf.pv_mask = 1u << 2; fs->rf.color_known = 1; fs->rf.color_mask = 1;
+        fs->fn = ffn; fs->pv_lib = pvLib; fs->pv_lib_state = 1;
+        NvProg *npr = [NvProg new]; npr->sh[0] = vs; npr->sh[1] = fs; npr->stages = 3;
+        prog_t prog = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = nvn_new_serial()};
+        prog_serial_put(prog.serial, npr);
+
+        MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        rtd.storageMode = MTLStorageModeShared; rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> rtTex = [g_dev newTextureWithDescriptor:rtd];
+        res_add(rtTex);
+        tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(),
+                    .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 16, .height = 16, .depth = 1, .levels = 1, .samples = 1}};
+        serial_put(rt.serial, rtTex);
+
+        // 5a. Multi-segment 8 MiB sparse virtual pool index buffer (indices live in seg1 at 4 MiB + 0x1000)
+        uint8_t *pm0 = pages(SEG), *pm1 = pages(SEG);
+        pool_t p0, p1, virt;
+        pool_init_sz(&p0, pm0, SEG, PHYS);
+        pool_init_sz(&p1, pm1, SEG, PHYS);
+        pool_init_sz(&virt, NULL, 2 * SEG, VIRT_GPU);
+        CHECK("map pv_mesh sparse seg0 and seg1", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG));
+        NVNbuffer ibBuf; buf_builder_t ibb = {.pool = &virt, .off = 0, .size = 2 * SEG};
+        CHECK("init 8 MiB sparse NVNbuffer for indirect index buffer", h_nvnBufferInitialize(&ibBuf, (const NVNbufferBuilder *)&ibb));
+        uint64_t ibVa = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
+        // Fullscreen CCW triangle vertices in p0 at +0x1000
+        typedef struct { float pos[4]; uint32_t pv[4]; } PvVert;
+        PvVert *verts = (PvVert *)(pm0 + 0x1000);
+        verts[0] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0x00123456u, 0, 0, 0}};
+        verts[1] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0x007fffffu, 0, 0, 0}};
+        verts[2] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0x80123456u, 0, 0, 0}};
+        // Indices in seg1 (p1 + 0x1000): first draw {0, 1, 2}, second draw {65533, 65534, 65535} with baseVertex=-65533
+        uint16_t *idx1 = (uint16_t *)(pm1 + 0x1000);
+        idx1[0] = 0; idx1[1] = 1; idx1[2] = 2;
+        idx1[3] = 65533u; idx1[4] = 65534u; idx1[5] = 65535u;
+        // Indirect records in p0 at +0x2000 and +0x2020
+        uint32_t *rec0 = (uint32_t *)(pm0 + 0x2000);
+        rec0[0] = 3u; rec0[1] = 1u; rec0[2] = (uint32_t)((SEG + 0x1000u) / 2u); rec0[3] = 0u; rec0[4] = 0u;
+        uint32_t *rec1 = (uint32_t *)(pm0 + 0x2020);
+        rec1[0] = 3u; rec1[1] = 1u; rec1[2] = (uint32_t)((SEG + 0x1000u) / 2u) + 3u; rec1[3] = (uint32_t)(int32_t)-65533; rec1[4] = 0u;
+
+        int save_pv_hw = g_pv_hw; g_pv_hw = 0;
+        state_reset(); memset(&R, 0, sizeof R);
+        S.prog = &prog; S.bst[0] = &prog; S.bst[1] = &prog;
+        S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x2e, .offset = 0, .stream = 0};
+        S.stream[0].stride = 32; S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x1000, .size = 96};
+        R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+
+        mtl_sub_begin();
+        p_draw_idx di0 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2000};
+        CHECK("pv_mesh_draw handles multi-segment sparse indirect indexed draw", pv_mesh_draw(npr, NULL, &di0) == 1);
+        CHECK("pv_mesh_draw builds 8 MiB REACH_SPAN for indirect index buffer", count_span_entries() == 1);
+        finish();
+        uint8_t px[4] = {0};
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("pv_mesh_draw reads indices past 4 MiB segment boundary (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5b. 32-bit restart index 0xffffffff on 16-bit indirect draw must NOT cull vertex 0xffff,
+        //     and an open render pass with g_pass_vbar=1 must split before MTLStageMesh draws.
+        S.restart = (p_prim_restart){.on = 1, .index = 0xffffffffu};
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        void *open_enc = rp_begin_ex_ref(0);
+        CHECK("open render pass before g_pass_vbar test", open_enc != NULL);
+        uint64_t pass_before = g_stat_pass;
+        g_pass_vbar = 1;
+        p_draw_idx di1 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2020};
+        CHECK("pv_mesh_draw handles 16-bit draw with 0xffffffff restart and g_pass_vbar", pv_mesh_draw(npr, NULL, &di1) == 1);
+        CHECK("pv_mesh_draw splits render pass after in-pass vertex barrier", g_stat_pass > pass_before);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("0xffffffff restart index does not mask to 0xffff on 16-bit draw (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+        S.restart.on = 0;
+
+        // 5c. Chunked 256 MiB big pool: pv_mesh_draw must promote via big_prepare_draw before resolving di->ibuf,
+        //     so indices at +48 MiB (past the 16-32 MiB stride-0 chunk) draw cleanly instead of reading out-of-bounds/retired chunks.
+        uint8_t *bigMem = pages(BIG_MIN);
+        pool_t bigPool; pool_init_sz(&bigPool, bigMem, BIG_MIN, PHYS);
+        uint64_t bigVa = (uint64_t)(uintptr_t)bigMem;
+        // Touch stride 0 with a small lookup so bigPool starts chunked (g_big_chunked_n > 0)
+        void *cb = NULL; uint64_t co = 0, cg = 0;
+        CHECK("small lookup creates stride-0 chunk on 256 MiB pool", mtl_gpu_addr(bigVa, 4096, &cb, &co, &cg) && atomic_load(&g_big_chunked_n) > 0);
+        memcpy(bigMem + 0x1000, verts, sizeof(PvVert) * 3);
+        uint16_t *bigIdx = (uint16_t *)(bigMem + 48 * MB);
+        bigIdx[0] = 0; bigIdx[1] = 1; bigIdx[2] = 2;
+        uint32_t *bigRec = (uint32_t *)(bigMem + 0x2000);
+        bigRec[0] = 3u; bigRec[1] = 1u; bigRec[2] = (uint32_t)((48 * MB) / 2u); bigRec[3] = 0u; bigRec[4] = 0u;
+        S.vbuf[0] = (NVNbufferRange){.address = bigVa + 0x1000, .size = 96};
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        p_draw_idx di2 = {.prim = 4, .itype = 1, .instances = 1, .ibuf = bigVa, .ind = bigVa + 0x2000};
+        CHECK("pv_mesh_draw handles chunked 256 MiB big pool indirect index buffer", pv_mesh_draw(npr, NULL, &di2) == 1);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("pv_mesh_draw reads indices at +48 MiB after big-pool promotion (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5d. mdx_run_core / mdx_prescan across OP_UPDATE_UB:
+        //     Draw 1 (indirect at recA) triggers mdx_run_core lookahead past OP_UPDATE_UB writing recB (a different address)
+        //     before Draw 2 (indirect at recB). Previously mdx_run_core skipped OP_UPDATE_UB because recB was not yet in q[],
+        //     pre-masked stale red bytes of recB, and never set g_mdx_stop, so Draw 2 drew stale red instead of fresh green.
+        //     Also verify a subsequent OP_UPDATE_UB overwriting recB again (now cached in g_mdx) invalidates g_mdx_epoch.
+        PvVert *v6 = (PvVert *)(pm0 + 0x3000);
+        // Verts 0..2: red (bad pv0) fullscreen; Verts 3..5: green (good pv0) fullscreen; Verts 6..8: offscreen
+        v6[0] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+        v6[1] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+        v6[2] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+        v6[3] = verts[0]; v6[4] = verts[1]; v6[5] = verts[2];
+        v6[6] = (PvVert){{-10.0f, -10.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
+        v6[7] = (PvVert){{ -9.0f, -10.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
+        v6[8] = (PvVert){{-10.0f,  -9.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
+        uint16_t *idxU = (uint16_t *)(pm0 + 0x4000);
+        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;   // red
+        idxU[3] = 3; idxU[4] = 4; idxU[5] = 5;   // green
+        idxU[6] = 6; idxU[7] = 7; idxU[8] = 8;   // offscreen
+        uint32_t *recA = (uint32_t *)(pm0 + 0x5000);
+        uint32_t *recB = (uint32_t *)(pm0 + 0x5100);
+        recA[0] = 3u; recA[1] = 1u; recA[2] = 6u; recA[3] = 0u; recA[4] = 0u;   // offscreen
+        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;   // STALE: points to RED!
+        uint32_t freshGreen[5] = {3u, 1u, 3u, 0u, 0u};                          // FRESH: points to GREEN!
+        uint8_t cmdBuf[512]; size_t co2 = 0;
+        #define EMIT_OP(OP, PTR, SZ) do { op_hdr h_ = {(OP), (uint32_t)(8 + (SZ))}; memcpy(cmdBuf + co2, &h_, 8); if (SZ) memcpy(cmdBuf + co2 + 8, (PTR), (SZ)); co2 += 8 + (SZ); } while (0)
+        p_draw_idx dA = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5000};
+        p_draw_idx dB = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5100};
+        struct { uint64_t dst, n; uint32_t data[5]; } updB = {ibVa + 0x5100, sizeof freshGreen, {3u, 1u, 3u, 0u, 0u}};
+        EMIT_OP(OP_DRAW_IDX, &dA, sizeof dA);
+        EMIT_OP(OP_UPDATE_UB, &updB, sizeof updB);
+        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
+        EMIT_OP(OP_END, NULL, 0);
+        S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x3000, .size = sizeof(PvVert) * 9};
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        mtl_exec(cmdBuf);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("mdx_run_core does not pre-mask pv_mesh indirect draw past intervening OP_UPDATE_UB (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5d-2. mdx_prescan() (non-indirect draw opens pass with nq==0) -> OP_UPDATE_UB(recB) -> indirect pv_mesh(recB):
+        //       g_mdx_runs > 0 from earlier draws, so the leading direct draw invokes mdx_prescan() before OP_UPDATE_UB.
+        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;   // STALE: points to RED!
+        co2 = 0;
+        p_draw_idx dDir = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = ibVa + 0x4000 + 12};   // offscreen direct draw
+        EMIT_OP(OP_DRAW_IDX, &dDir, sizeof dDir);
+        EMIT_OP(OP_UPDATE_UB, &updB, sizeof updB);
+        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
+        EMIT_OP(OP_END, NULL, 0);
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        mtl_exec(cmdBuf);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("mdx_prescan does not pre-mask pv_mesh indirect draw past intervening OP_UPDATE_UB (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5e. Same-address reuse across OP_UPDATE_UB + deferred OP_UPDATE_UB into indirect index buffer:
+        //     Draw 1 (recB -> red), OP_UPDATE_UB overwrites idxU[0..2] from {0,1,2} (red) to {3,4,5} (green),
+        //     OP_UPDATE_UB rewrites recB -> {first=0}, Draw 2 (recB) must see BOTH updates (green pixel).
+        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;
+        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;   // red initially
+        co2 = 0;
+        struct { uint64_t dst, n; uint16_t idx[4]; } updIdx = {ibVa + 0x4000, 6, {3, 4, 5, 0}};
+        struct { uint64_t dst, n; uint32_t data[5]; } updB2 = {ibVa + 0x5100, 20, {3u, 1u, 0u, 0u, 0u}};
+        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
+        EMIT_OP(OP_UPDATE_UB, &updIdx, sizeof updIdx);
+        EMIT_OP(OP_UPDATE_UB, &updB2, sizeof updB2);
+        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
+        EMIT_OP(OP_END, NULL, 0);
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        mtl_exec(cmdBuf);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("OP_UPDATE_UB invalidates cached mdx entry and lands before indirect index read (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+        #undef EMIT_OP
+
+        // 5f. Direct instanced pv_mesh draw (instances=2) verifies RO_R_MESH preserves grid height under DM_NVN_ENC_THREAD=1:
+        //     with idx={0,1,2}, instance 0 (tg.y=0) draws offscreen verts 0..2 and instance 1 (tg.y=1) draws green verts 3..5.
+        v6[0] = v6[6]; v6[1] = v6[7]; v6[2] = v6[8];
+        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;
+        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+        mtl_sub_begin();
+        p_draw_idx dInst = {.prim = 4, .itype = 1, .count = 3, .instances = 2, .ibuf = ibVa + 0x4000};
+        CHECK("pv_mesh_draw handles direct instanced draw (instances=2)", pv_mesh_draw(npr, NULL, &dInst) == 1);
+        finish();
+        memset(px, 0, sizeof px);
+        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+        CHECK("direct instanced pv_mesh draw renders instance 1 under encode thread (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+        // 5g. Truncated cross-segment explicit-size REACH_SPAN must NOT satisfy MTL_LEN_UNKNOWN for indirect index buffers:
+        //     3 contiguous 4 MiB segments (12 MiB total), explicit 6 MiB lookup builds a 6 MiB REACH_SPAN and caches it in t_pc,
+        //     then indirect pv_mesh_draw at seg0 with firstIndex in seg2 (+8 MiB + 0x1000) must widen to 12 MiB instead of reading OOB.
+        {
+            uint8_t *sm0 = pages(SEG), *sm1 = pages(SEG), *sm2 = pages(SEG);
+            pool_t sp0, sp1, sp2, svirt;
+            pool_init_sz(&sp0, sm0, SEG, PHYS);
+            pool_init_sz(&sp1, sm1, SEG, PHYS);
+            pool_init_sz(&sp2, sm2, SEG, PHYS);
+            pool_init_sz(&svirt, NULL, 3 * SEG, VIRT_GPU);
+            CHECK("map 12 MiB 3-segment sparse pool for 5g", map_req1(&svirt, &sp0, 0, 0, SEG) && map_req1(&svirt, &sp1, SEG, 0, SEG) && map_req1(&svirt, &sp2, 2 * SEG, 0, SEG));
+            uint64_t sva = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&svirt);
+            memcpy(sm0 + 0x1000, verts, sizeof(PvVert) * 3);
+            uint16_t *sidx = (uint16_t *)(sm2 + 0x1000);
+            sidx[0] = 0; sidx[1] = 1; sidx[2] = 2;
+            uint32_t *srec = (uint32_t *)(sm0 + 0x2000);
+            srec[0] = 3u; srec[1] = 1u; srec[2] = (uint32_t)((2 * SEG + 0x1000u) / 2u); srec[3] = 0u; srec[4] = 0u;
+            void *smb = NULL; uint64_t smo = 0, sgpu = 0;
+            CHECK("explicit 6 MiB cross-segment lookup succeeds and caches REACH_SPAN", mtl_gpu_addr(sva, 6 * MB, &smb, &smo, &sgpu) && smb);
+            uint64_t ib_g = 0, ib_rem = 0;
+            CHECK("MTL_LEN_UNKNOWN does not reuse truncated 6 MiB REACH_SPAN (widens to 12 MiB)", ib_gpu_addr_why(sva, MTL_LEN_UNKNOWN, &ib_g, &ib_rem, "test 5g") && ib_rem >= 3 * SEG);
+            S.vbuf[0] = (NVNbufferRange){.address = sva + 0x1000, .size = 96};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            p_draw_idx d5g = {.prim = 4, .itype = 1, .instances = 1, .ibuf = sva, .ind = sva + 0x2000};
+            CHECK("pv_mesh_draw handles indirect index buffer in seg2 after 6 MiB REACH_SPAN", pv_mesh_draw(npr, NULL, &d5g) == 1);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh_draw reads seg2 indices past prior 6 MiB REACH_SPAN (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&svirt);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp0);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp1);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp2);
+            mtl_drain(); munmap(sm0, SEG); munmap(sm1, SEG); munmap(sm2, SEG);
+        }
+
+        // 5h. Mid-pass mdx_run_core whose rp_end() bumps g_mdx_epoch (via rt_mirror_defer on a CPU-readable render target):
+        //     previously g_mdx_ep stayed at the pre-rp_end() epoch, so mdx_find_ex() immediately failed and logged
+        //     [RED] pre-Apple10 LDTRAM fallback unavailable: indirect draw arguments not in GPU memory.
+        {
+            uint8_t *rtm = pages(65536);
+            pool_t rtp; pool_init_sz(&rtp, rtm, 65536, PHYS);
+            tex_t rt_cpu = rt;
+            rt_cpu.serial = nvn_new_serial();
+            rt_cpu.mem = rtm; rt_cpu.L.size = 1024; rt_cpu.pool = &rtp;
+            serial_put(rt_cpu.serial, rtTex);
+            S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x1000, .size = 96};
+            R.rt.color[0] = &rt_cpu; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            void *enc5h = rp_begin_ex_ref(0);
+            CHECK("open render pass with CPU-readable RT for 5h", enc5h != NULL);
+            // Register rt_cpu in g_rtm so rp_end() triggers rt_mirror_defer() -> g_mdx_epoch++
+            g_rtm[g_nrtm++] = (typeof(g_rtm[0])){rt_cpu, (void *)CFBridgingRetain(rtTex), 0, 0, 1};
+            uint64_t ep_before = g_mdx_epoch;
+            p_draw_idx d5h = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2000};
+            CHECK("pv_mesh_draw succeeds when mid-pass rp_end() bumps g_mdx_epoch", pv_mesh_draw(npr, NULL, &d5h) == 1);
+            CHECK("rp_end() bumped g_mdx_epoch and mdx_live() stayed valid", g_mdx_epoch > ep_before && mdx_live());
+            // Also verify mtl_sub_coalesce_step() invalidates cached mdx entries and g_mdx_stop
+            g_mdx_stop = (const uint8_t *)0x1234;
+            mtl_sub_coalesce_step();
+            CHECK("mtl_sub_coalesce_step invalidates mdx_live and clears g_mdx_stop", !mdx_live() && g_mdx_stop == NULL);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("mid-pass rp_end() pv_mesh indirect draw renders cleanly (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            R.rt.color[0] = &rt;
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&rtp);
+            mtl_drain(); munmap(rtm, 65536);
+        }
+
+        g_pv_hw = save_pv_hw;
+        memset(&R, 0, sizeof R); state_reset();
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);
+        h_nvnBufferFinalize(&ibBuf);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
+        mtl_drain(); munmap(bigMem, BIG_MIN); munmap(pm0, SEG); munmap(pm1, SEG);
     }
 
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);

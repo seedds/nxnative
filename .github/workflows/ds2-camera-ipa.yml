@@ -1,4 +1,4 @@
-name: Darksiders II IPA source validation
+name: Darksiders II IPA source validation and framework inspection
 
 on:
   push:
@@ -54,10 +54,10 @@ jobs:
               if manifest.get("title_id", "").lower() != expected_title.lower():
                   raise SystemExit(f"Wrong title ID: {manifest.get('title_id')}")
               fixups = z.read(f"{base}/dm/main.fixups.tsv").decode()
-              if f"# BUILD_ID\t{expected_build}" not in fixups:
+              if f"# BUILD_ID\\t{expected_build}" not in fixups:
                   raise SystemExit("Main module build ID does not match the verified camera-patch target.")
               profile = z.read(f"{base}/profile.tsv").decode()
-              if f"display_version\t{expected_build}" not in profile:
+              if f"display_version\\t{expected_build}" not in profile:
                   raise SystemExit("Runtime profile does not match the verified main build.")
               print(f"Title: {manifest.get('name')}")
               print(f"Title ID: {manifest.get('title_id')}")
@@ -65,3 +65,71 @@ jobs:
               print(f"Shader chain: {manifest.get('chain')}")
               print("IPA integrity and camera-patch target: OK")
           PY
+
+  inspect-original-framework:
+    name: Inspect original DmShell and DmGame ABI
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Download source IPA from Dropbox
+        env:
+          DS2_IPA_URL: ${{ secrets.DS2_IPA_URL }}
+        run: |
+          set -euo pipefail
+          test -n "${DS2_IPA_URL:-}" || { echo "::error::DS2_IPA_URL is missing"; exit 1; }
+          curl --location --fail --silent --show-error --retry 3 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 "$DS2_IPA_URL" -o "$RUNNER_TEMP/Darksiders2-source.ipa"
+          test -s "$RUNNER_TEMP/Darksiders2-source.ipa"
+          unzip -tq "$RUNNER_TEMP/Darksiders2-source.ipa"
+
+      - name: Inspect app bundle, framework metadata and Mach-O linkage
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/ds2-inspect"
+          REPORT="$RUNNER_TEMP/ds2-framework-report"
+          mkdir -p "$ROOT" "$REPORT"
+          ditto -x -k "$RUNNER_TEMP/Darksiders2-source.ipa" "$ROOT"
+          APP=$(find "$ROOT/Payload" -maxdepth 2 -name '*.app' -type d -print -quit)
+          test -n "$APP"
+          {
+            echo "APP=$APP"
+            echo "=== app Info.plist ==="
+            plutil -p "$APP/Info.plist"
+            echo "=== app executable ==="
+            APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+            echo "$APP_EXEC"
+            file "$APP/$APP_EXEC"
+            otool -L "$APP/$APP_EXEC"
+            echo "=== app load commands ==="
+            otool -l "$APP/$APP_EXEC"
+            echo "=== embedded frameworks ==="
+            find "$APP/Frameworks" -maxdepth 3 -type f -perm -111 -print 2>/dev/null || true
+            while IFS= read -r PLIST; do
+              [ -n "$PLIST" ] || continue
+              FW=$(dirname "$PLIST")
+              echo "=== FRAMEWORK $FW ==="
+              plutil -p "$PLIST"
+              EXE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+              echo "--- executable $EXE ---"
+              file "$FW/$EXE"
+              otool -D "$FW/$EXE" || true
+              otool -L "$FW/$EXE"
+              otool -l "$FW/$EXE"
+              codesign -dvvv "$FW" 2>&1 || true
+            done < <(find "$APP/Frameworks" -name Info.plist -type f | sort)
+            echo "=== app code signature ==="
+            codesign -dvvv "$APP" 2>&1 || true
+            echo "=== bundle tree ==="
+            find "$APP" -maxdepth 4 -type f | sed "s#^$APP/##" | sort
+          } > "$REPORT/framework-linkage.txt" 2>&1
+          cat "$REPORT/framework-linkage.txt"
+          cp "$RUNNER_TEMP/Darksiders2-source.ipa" "$REPORT/source-ipa-reference.bin"
+          rm "$REPORT/source-ipa-reference.bin"
+
+      - name: Upload framework inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds2-original-framework-inspection
+          path: ${{ runner.temp }}/ds2-framework-report/
+          if-no-files-found: error
+          retention-days: 7

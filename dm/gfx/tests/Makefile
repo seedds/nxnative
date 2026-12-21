@@ -684,6 +684,11 @@ t_ubp_running: $(OBJ_DIR)/t/t_ubp_running.m.o $(MTL_T_OBJ)
 .PHONY: check_t_ubp_running
 check_t_ubp_running: t_ubp_running
 	./t_ubp_running
+t_ubd_pf: $(OBJ_DIR)/t/t_ubd_pf.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_ubd_pf
+check_t_ubd_pf: t_ubd_pf
+	./t_ubd_pf
 # CPU only (no Metal device), with AddressSanitizer and UBSan: lookups fill g_ubp_idx up to the bound pend_room keeps (CI runs it). Globals are not instrumented: hle_nvn.c walks its entry table across neighbouring globals
 t_pend_index: $(OBJ_DIR)/asan-ng/t/t_pend_index.m.o $(MTL_T_ASAN_NG_OBJ)
 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -o $@ $^ $(FW)

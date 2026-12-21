@@ -4124,42 +4124,80 @@ void mtl_ubd_stats(uint64_t *deferred, uint64_t *conflicts) { *deferred = g_ubd_
 // 10-50 µs of idle GPU before and after it: GPU time 9.3 → 8.0 ms a frame, frame 11.9 → 10.7 ms at the 120 fps cap (M2 Max), for about 0.8 ms more translation (more shadows).
 // The list can then hold hundreds of updates: a page filter answers most lookups without the scan
 static int ubd_lazy(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_LAZY"); v = e ? atoi(e) : 160; if (v < 0) v = 0; } return v; }   // the most updates kept across a pass end (0 = off)
-enum { UBD_PF = 1024 };
-static uint64_t g_ubd_pf[UBD_PF];   // pages (address >> 12, +1) the deferred updates touch, open addressing; cleared when the list is landed
+enum { UBD_PF = 1024, UBD_PF_MAX = UBD_PF / 2 };   // keep load factor <= 50% so open-addressing probes stay short and always terminate
+static uint64_t g_ubd_pf[UBD_PF];   // out-of-window pages (address >> 12, +1) the deferred updates touch, open addressing; cleared when the list is landed
+static int g_ubd_pf_n;              // occupied slots in g_ubd_pf
+static int g_ubd_pf_full;           // g_ubd_pf reached UBD_PF_MAX: out-of-window lookups fall back to exact scan while the bitmap stays active
 static int g_ubd_wide;              // an update spans more than 16 pages: the filter is skipped
 static uint64_t g_ubd_env_lo = UINT64_MAX, g_ubd_env_hi;   // the span of every update listed since the list was last emptied: a range outside it hits none (vertex, index and
                                                           // storage buffers in other pools, most of each draw's lookups), answered before the page filter
 static inline unsigned ubd_pf_slot(uint64_t pg) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> 54) & (UBD_PF - 1); }
-// Pages inside the guest address space (0x70_0000_0000, 8 GB here on the Mac and on iOS) are kept in a bitmap as well: one load per page instead of probing the table, which was
-// most of the filter's cost (each draw asks for every buffer it binds). Pages outside it use the table only
-enum { UBD_BM_SHIFT = 21 };   // pages in the window
+// Pages inside the guest address space (0x70_0000_0000, 8 GB here on the Mac and on iOS) live in the bitmap alone: one load per page instead of probing the table, which was
+// most of the filter's cost (each draw asks for every buffer it binds). Pages outside it use g_ubd_pf only, so in-window updates cannot saturate the hash table.
+enum { UBD_BM_SHIFT = 21, UBD_BM_DIRTY_MAX = 2048 };   // pages in the window; dirty-word log so subsumed updates never leak set bits across ubd_flush
 static const uint64_t UBD_BM_BASE = 0x7000000000ull;
 static uint64_t g_ubd_bm[(1u << UBD_BM_SHIFT) / 64];
+static uint32_t g_ubd_bm_dirty[UBD_BM_DIRTY_MAX];
+static int g_ubd_bm_n, g_ubd_bm_over;
 static void ubd_pf_add(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
     if (lo < g_ubd_env_lo) g_ubd_env_lo = lo; if (hi > g_ubd_env_hi) g_ubd_env_hi = hi;
+    if (g_ubd_wide) return;
     if (((hi - 1) >> 12) - (lo >> 12) > 16) { g_ubd_wide = 1; return; }
-    for (uint64_t a = lo >> 12; a <= (hi - 1) >> 12; a++) if (a >= UBD_BM_BASE >> 12 && a - (UBD_BM_BASE >> 12) < (1u << UBD_BM_SHIFT)) { uint64_t pg = a - (UBD_BM_BASE >> 12); g_ubd_bm[pg >> 6] |= 1ull << (pg & 63); }   // a range across the window's edge too: a lookup inside the window asks only the bitmap
-    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) { unsigned k = ubd_pf_slot(pg);
-        while (g_ubd_pf[k] && g_ubd_pf[k] != pg + 1) k = (k + 1) & (UBD_PF - 1);
-        g_ubd_pf[k] = pg + 1; }
+    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+        uint64_t b = pg - (UBD_BM_BASE >> 12);
+        if (b < (1u << UBD_BM_SHIFT)) {
+            uint32_t w = (uint32_t)(b >> 6);
+            uint64_t bit = 1ull << (b & 63);
+            if (!(g_ubd_bm[w] & bit)) {
+                if (!g_ubd_bm[w]) {
+                    if (g_ubd_bm_n < UBD_BM_DIRTY_MAX) g_ubd_bm_dirty[g_ubd_bm_n++] = w;
+                    else g_ubd_bm_over = 1;
+                }
+                g_ubd_bm[w] |= bit;
+            }
+        } else if (!g_ubd_pf_full) {
+            unsigned k = ubd_pf_slot(pg);
+            while (g_ubd_pf[k] && g_ubd_pf[k] != pg + 1) k = (k + 1) & (UBD_PF - 1);
+            if (!g_ubd_pf[k]) {
+                if (g_ubd_pf_n >= UBD_PF_MAX) g_ubd_pf_full = 1;
+                else { g_ubd_pf[k] = pg + 1; g_ubd_pf_n++; }
+            }
+        }
+    }
 }
 static inline int ubd_pf_hit(uint64_t lo, uint64_t hi) {
-    if (hi <= g_ubd_env_lo || lo >= g_ubd_env_hi) return 0;
+    if (hi <= lo || hi <= g_ubd_env_lo || lo >= g_ubd_env_hi) return 0;
     if (g_ubd_wide || ((hi - 1) >> 12) - (lo >> 12) > 16) return 1;
-    if (lo >= UBD_BM_BASE && hi > lo) {
+    if (lo >= UBD_BM_BASE) {
         uint64_t p0 = (lo - UBD_BM_BASE) >> 12, p1 = (hi - 1 - UBD_BM_BASE) >> 12;
         if (p1 < (1u << UBD_BM_SHIFT)) {
-            for (uint64_t pg = p0; pg <= p1; pg++) if (g_ubd_bm[pg >> 6] >> (pg & 63) & 1) return 1;
+            for (uint64_t pg = p0; pg <= p1; pg++) if ((g_ubd_bm[pg >> 6] >> (pg & 63)) & 1) return 1;
             return 0;
         }
     }
-    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) { unsigned k = ubd_pf_slot(pg);
-        while (g_ubd_pf[k]) { if (g_ubd_pf[k] == pg + 1) return 1; k = (k + 1) & (UBD_PF - 1); } }
+    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+        uint64_t b = pg - (UBD_BM_BASE >> 12);
+        if (b < (1u << UBD_BM_SHIFT)) {
+            if ((g_ubd_bm[b >> 6] >> (b & 63)) & 1) return 1;
+        } else {
+            if (g_ubd_pf_full) return 1;
+            unsigned k = ubd_pf_slot(pg);
+            for (unsigned step = 0; step < UBD_PF && g_ubd_pf[k]; step++, k = (k + 1) & (UBD_PF - 1))
+                if (g_ubd_pf[k] == pg + 1) return 1;
+        }
+    }
     return 0;
 }
-static void ubd_bm_clear(void) {   // the pages of the listed updates (an update a later one replaced lies inside it): before the list is emptied
-    for (int i = 0; i < g_nubd; i++) { uint64_t lo = g_ubd[i].lo, hi = g_ubd[i].hi;
-        if (hi > lo && ((hi - 1) >> 12) - (lo >> 12) <= 16) for (uint64_t a = lo >> 12; a <= (hi - 1) >> 12; a++) if (a >= UBD_BM_BASE >> 12 && a - (UBD_BM_BASE >> 12) < (1u << UBD_BM_SHIFT)) { uint64_t pg = a - (UBD_BM_BASE >> 12); g_ubd_bm[pg >> 6] &= ~(1ull << (pg & 63)); } }
+static void ubd_bm_clear(void) {
+    if (g_ubd_bm_over) { memset(g_ubd_bm, 0, sizeof g_ubd_bm); g_ubd_bm_over = 0; g_ubd_bm_n = 0; return; }
+    for (int i = 0; i < g_ubd_bm_n; i++) g_ubd_bm[g_ubd_bm_dirty[i]] = 0;
+    g_ubd_bm_n = 0;
+}
+static void ubd_pf_reset(void) {
+    ubd_bm_clear();
+    if (g_ubd_pf_n) { memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_pf_n = 0; }
+    g_ubd_pf_full = 0; g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
 }
 static int ubd_hits_scan(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !ubd_pf_hit(lo, hi)) return 0;
@@ -4213,7 +4251,7 @@ static uint64_t ubd_shadow_(uint64_t lo, uint64_t hi) {
 }
 // Encode the deferred copies in order (rp_end, once the pass has ended)
 static void ubd_flush(void) {
-    ubd_bm_clear(); int n = g_nubd; g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
+    ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++;
     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }

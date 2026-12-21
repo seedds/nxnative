@@ -17,7 +17,7 @@ static uint8_t *mem;
 static uint64_t running;   // the fence of the submission that stays unfinished
 
 // What the open submission has queued goes into the running one
-static void commit_as_running(void) { gw_commit(running); g_nubd = 0; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
+static void commit_as_running(void) { gw_commit(running); ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
 static void update(uint64_t off, uint32_t value, uint64_t n) { uint32_t v[16]; for (int i = 0; i < 16; i++) v[i] = value; mtl_sub_update(v, (uint64_t)mem + off, n); }
 static const uint32_t *made_shadow(uint64_t off, uint64_t n) {
     uint64_t g; const uint8_t *c; if (!ubp_get((uint64_t)mem + off, (uint64_t)mem + off + n, &g, &c)) return NULL;
@@ -134,7 +134,7 @@ int main(void) { @autoreleasepool {
 
     // ub_padded on a >= 512-byte short binding with a partial deferred update must wait for dm-ub-copy before reading ubp_get's shadow
     if (ubc_on()) {
-        ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
         memset(mem + 0x10000, 0x33, 512);
         update(0x10008, 0x77777777u, 4);
         if (!g_cur_arena || g_cur_arena->used + 4096 > g_cur_arena->len) { id<MTLBuffer> tmp; arena_alloc(4096, &tmp); }
@@ -160,7 +160,7 @@ int main(void) { @autoreleasepool {
             ubc_wait(ubc_head());
         }
         free(ss); free(sd);
-        ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
     }
 
     // A counter report of a running submission: the host writes its 16 bytes when the submission completes, so they refuse a shadow over them and nothing else on their page

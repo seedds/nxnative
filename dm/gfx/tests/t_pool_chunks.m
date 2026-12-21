@@ -313,7 +313,7 @@ int main(void) { @autoreleasepool {
                       ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[2]) && !g_big[big_of(at)].full);
                 CHECK("ubd_conflict_b ignores size=0 UBOP without promoting",
                       !ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[1]) && !g_big[big_of(at)].full);
-                ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
+                ubd_pf_reset(); g_nubd = 0; g_ubd_ver++;
                 g_rtmd[0] = (rtmd_ent){.lo = ub + 400 * MB, .hi = ub + 400 * MB + 64}; g_nrtmd = 1;
                 g_rtmd_env_lo = g_rtmd[0].lo; g_rtmd_env_hi = g_rtmd[0].hi;
                 CHECK("rtmd_conflict_sh detects write past size=0 SBUFP without promoting",

@@ -499,7 +499,7 @@ def supplemental_gl_root(g, tree):
 def gl_chain_parts(tree, roots, fixed=False):
     """(translator digest, side digest, sources digest) of a GL shader build on roots."""
     v = digest([tree.path / 'dm/gfx/tools/gl_shaders.py'])[:12]
-    side = digest([tree.path / p for p in ('dm/gfx/tools/mvgl.py', 'dm/gfx/tools/dmsh_chain.py', 'dm/ios/tools/ios_metal.py')])
+    side = digest(tool_inputs.layer_tool_files(tree.path, 'gl'), root=tree.path)
     if fixed:
         side += ':fixed-function'
     else:
@@ -527,7 +527,7 @@ def chain_key(tree, g, tools):
             sources += ':gl:' + gsources
     elif g.kind == 'vk':
         v, inp = digest([tree.path / 'dm/gfx/tools/vk_shaders.py'])[:12], g.ver
-        side = ''
+        side = digest(tool_inputs.layer_tool_files(tree.path, 'vk'), root=tree.path)
         vk = load_module('regress_vk_sources', REPO / 'dm/gfx/tools/vk_shaders.py')
         sources = digest(sorted(Path(p) for root in g.shader_roots() for p in vk.spirv_files(root)), root=g.build)
     elif g.kind == 'gl':

@@ -2520,10 +2520,62 @@ int main(void) {
         EXPECT("2 of 3 active: textures 0 1 0 1", 101, seq);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
         int seen = 0;
-        for (int k = 0; k < 3; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix); }
+        for (int k = 0; k < 3; k++) {
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (!k) EXPECT("2->3 after 0 1 0 1: do not repeat the last image", 1, ix != 1);
+            seen |= 1 << ix; P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
         EXPECT("3 active again: every texture handed out", 7, seen);
         ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 4);
         EXPECT("4 of 3 (out of range): all stay active", 3, ((get_w)proc("nvnWindowGetNumActiveTextures"))(&w4));
+        P(nvnWindowFinalize)(&w4);
+        ((set_b)proc("nvnWindowBuilderSetNumActiveTextures"))(&wb4, 3);
+        P(nvnWindowInitialize)(&w4, &wb4);
+        for (int k = 0; k < 5; k++) { P(nvnWindowAcquireTexture)(&w4, NULL, &ix); P(nvnQueuePresentTexture)(&q, &w4, ix); }
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("3->2 after 0 1 2 0 1: continue with 0", 0, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 1);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("one active image", 0, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 2);
+        P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+        EXPECT("1->2: use the other image", 1, ix);
+        P(nvnQueuePresentTexture)(&q, &w4, ix);
+        P(nvnWindowFinalize)(&w4);
+        // An earlier 3->2 collision must not shift a later 2,2,3,3,3,3 cycle.
+        P(nvnWindowInitialize)(&w4, &wb4);
+        int early = 0, last = -1, prior = -1;
+        for (int k = 0; k < 30; k++) {
+            int count = k == 5 || (k >= 12 && k % 6 < 2) ? 2 : 3;
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, count);
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (k >= 12 && (ix == last || (count == 3 && ix == prior))) early++;
+            prior = last; last = ix;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("reactivation: no early reuse after a prior skip", 0, early);
+        P(nvnWindowFinalize)(&w4);
+        P(nvnWindowInitialize)(&w4, &wb4);
+        int broken = 0;
+        for (int k = 0; k < 24; k++) {
+            ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, k >= 6 && k % 6 == 1 ? 3 : 2);
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            if (ix != k % 2) broken++;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("brief expansion preserves a continuing alternating pair", 0, broken);
+        ((set_w)proc("nvnWindowSetNumActiveTextures"))(&w4, 3);
+        seen = 0;
+        for (int k = 0; k < 3; k++) {
+            P(nvnWindowAcquireTexture)(&w4, NULL, &ix);
+            seen |= 1 << ix;
+            P(nvnQueuePresentTexture)(&q, &w4, ix);
+        }
+        EXPECT("sustained expansion after alternation uses all three images", 7, seen);
+        P(nvnWindowFinalize)(&w4);
         mtl_present_flush();
     }
 

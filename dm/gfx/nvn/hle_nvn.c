@@ -2756,6 +2756,22 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 // The swap chain's textures AcquireTexture hands out: the first nactive (SetNumActiveTextures; the rest stay the game's, unused), or all of them. Super Mario Bros. Wonder sets 2 of its 3
 // (reported by the S2Arm project), which keeps one frame fewer queued than rotating through all three
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
+// Changing the active count can map the next counter value back to a texture
+// we just gave out. With n active images skip the last n-1 acquisitions, as
+// a fixed rotation would. At least one image remains. Keep the counter in
+// step with the number of acquires even when skipping an image.
+static int window_image(win_t *o, int n) {
+    if (!n) return 0;
+    int used = 0;
+    for (int i = 0; i < n - 1; i++) used |= o->recent[i];
+    int idx = o->next++ % n;
+    // If the counter continues a two-image rotation (A B A -> B), let it.
+    // A brief expansion should not by itself break an alternating pair.
+    if (n == 3 && o->recent[0] == o->recent[2] && o->recent[1] == (1 << idx)) used = o->recent[0];
+    while (used & (1 << idx)) idx = (idx + 1) % n;
+    o->recent[2] = o->recent[1]; o->recent[1] = o->recent[0]; o->recent[0] = 1 << idx;
+    return idx;
+}
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
@@ -3084,8 +3100,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     pthread_mutex_unlock(&acq_mu);
     if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy); acq_wait_unref(prev); }
 
-    int n = window_active(o);
-    *idx = n ? o->next++ % n : 0;
+    *idx = window_image(o, window_active(o));
     if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         uint64_t period = present_period(o);
         rt_acquire(rt_period_ns(o, period));

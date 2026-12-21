@@ -650,8 +650,16 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Symptom:** a game that asks NVN for fewer active swap chain textures than it gave the window gets one frame more queued between its rendering and the screen than it chose (input latency), with a log line `WindowBuilderSetNumActiveTextures n (the host rotates through the SetTextures count)`.
 - **Cause:** `nvnWindowBuilderSetNumActiveTextures` / `nvnWindowSetNumActiveTextures` limit `nvnWindowAcquireTexture` to the first n textures of the swap chain. The host only logged them and rotated through all of them, and their getters were unimplemented (a red line and 0).
 - **Fix:** the window keeps the count (`nactive` in `win_t` and `win_builder_t`) and the acquire rotates through `window_active` textures; the getters answer it. A count outside 1 to the swap chain's own is a red line and keeps all of them. `WindowInitialize`'s log line names the active count.
-- **Found on:** no game on the Mac's drives: every one that calls it (Mario vs. Donkey Kong 2 of 2; 11 others, among them Fire Emblem Engage, Super Mario RPG and Super Monkey Ball Banana Rumble, 3 of 3) asks for its whole swap chain. The S2Arm project reports that [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) sets 2 of its 3; not run here.
+- **Found on:** Mario vs. Donkey Kong requested both images on Mac. Eleven other games, including Fire Emblem Engage, Super Mario RPG and Super Monkey Ball Banana Rumble, requested all three. Ocarina of Time and Mario Kart World [change the active count during play](#acquiring-the-same-image-twice-when-the-active-count-changes). The S2Arm project reports that [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) sets 2 of its 3; not run here.
 - **Check:** `t_nvn` (`2 of 3 active: textures 0 1 0 1`, the window's own call, a count out of range).
+
+### Acquiring the same image twice when the active count changes
+
+- **Symptom:** after a drop to 30 fps, a game that changes the number of active swap chain images can take seconds to return to 60. A long GPU frame can recur every sixth frame.
+- **Cause:** reducing the active count from three to two after handing out `0 1 2 0 1` makes the acquisition counter pick `5 % 2 = 1`, the image just used. Expanding from two to three can do the same after `0 1 0 1`. Repeated late frames can interrupt the run of frames the host needs to step back up.
+- **Fix:** `nvnWindowAcquireTexture` starts at the counter's usual index and skips recent acquisitions within the active set. With three active images after `A B A`, the selector allows `B` if the counter picks it. This preserves alternation during a brief expansion. If the count stays at three, the next three acquisitions from the change use all three images. Each window keeps its own history. The per-image waits, the frame step and the off-screen path are unchanged.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on Mac during recovery from 30 fps. [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) also acquired the same image twice in a row when entering four-player split screen.
+- **Check:** `t_nvn` covers both transitions, a recurring change after an earlier skip, a brief expansion that keeps alternating and a sustained expansion that returns to all three images.
 
 ### Odd present intervals on the 30 Hz display link
 

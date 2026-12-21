@@ -520,21 +520,48 @@ typedef struct {
     samp_p sp; GLint maxlv, swz[4]; int smp_dirty, gen_mip;
     GLint ifmt;   // GL base image format, including RGB images expanded to RGBA in Metal
     buf_t *buffer;   // for GL_TEXTURE_BUFFER, the object survives until the texture is detached
-    unsigned refs;   // 1 for g_texs slot plus one per framebuffer attachment (OpenGL §5.1.3)
+    unsigned refs;   // 1 for g_texs slot plus one per live context texture-unit binding or framebuffer attachment (OpenGL §5.1.3)
 } tex_t;
+typedef struct { GLuint name; tex_t *obj; } tex_bind_t;
 NAMES(tex_t, g_texs, g_ntexs, g_captexs)
 static tex_t *tex_of(GLuint n) { return n && n < g_ntexs ? g_texs[n] : NULL; }
+static void tex_release(tex_t *t);
+static void tex_bind_set(tex_bind_t *slot, GLuint name, tex_t *obj) {
+    if (obj) obj->refs++;
+    tex_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
 static GLuint tex_new(void) { GLuint n = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t)); g_texs[n]->refs = 1; return n; }
 static tex_t *tex_at(GLuint n) { tex_t *t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, n, sizeof(tex_t)); if (!t->refs) t->refs = 1; return t; }
 // A sampler object (glGenSamplers): its parameters only; glBindSampler puts it on a unit (Mega Man Legacy Collection sets its filters and wraps on one per unit, none on its textures)
-typedef struct { samp_p sp; } so_t;
+// refs: 1 for g_sos slot plus one per live context sampler-unit binding (OpenGL §5.1.3)
+typedef struct { samp_p sp; unsigned refs; } so_t;
+typedef struct { GLuint name; so_t *obj; } so_bind_t;
 NAMES(so_t, g_sos, g_nsos, g_capsos)
 static so_t *so_of(GLuint n) { return n && n < g_nsos ? g_sos[n] : NULL; }
+static void so_release(so_t *s) { if (s && --s->refs == 0) free(s); }
+static void so_bind_set(so_bind_t *slot, GLuint name, so_t *obj) {
+    if (obj) obj->refs++;
+    so_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
+static GLuint so_new(void) { GLuint n = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[n]->sp = SAMP_P0; g_sos[n]->refs = 1; return n; }
 
 // ifmt: the internal format glRenderbufferStorage was given, which GL_RENDERBUFFER_INTERNAL_FORMAT reports (0 before any storage: GL's initial value, GL_RGBA, or GL_RGBA4 in OpenGL ES)
+// refs: 1 for g_rbs slot plus one per live context GL_RENDERBUFFER binding or framebuffer attachment (OpenGL §5.1.3)
 typedef struct { int fmt; GLint ifmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; uint8_t bound; unsigned refs; } rb_t;
+typedef struct { GLuint name; rb_t *obj; } rb_bind_t;
 NAMES(rb_t, g_rbs, g_nrbs, g_caprbs)
 static rb_t *rb_of(GLuint n) { return n && n < g_nrbs ? g_rbs[n] : NULL; }
+static void rb_release(rb_t *r);
+static void rb_bind_set(rb_bind_t *slot, GLuint name, rb_t *obj) {
+    if (obj) obj->refs++;
+    rb_release(slot->obj);
+    slot->name = name;
+    slot->obj = obj;
+}
 static GLuint rb_new(void) { GLuint n = name_new((void ***)&g_rbs, &g_nrbs, &g_caprbs, sizeof(rb_t)); g_rbs[n]->refs = 1; return n; }
 static rb_t *rb_at(GLuint n) { rb_t *r = name_at((void ***)&g_rbs, &g_nrbs, &g_caprbs, n, sizeof(rb_t)); if (!r->refs) r->refs = 1; return r; }
 
@@ -625,9 +652,10 @@ typedef struct { GLenum func, fail, zfail, pass; GLint ref; GLuint mask, wmask; 
 #define NCLIP 8
 typedef struct {
     buf_bind_t array_buf, uniform_buf, texture_buf, pack_buf, unpack_buf;
-    GLuint rb, fb, read_fb, prog, vao; int unit;
+    rb_bind_t rb;
+    GLuint fb, read_fb, prog, vao; int unit;
     struct { buf_bind_t buf; GLintptr off; GLsizeiptr size; } ubo[NUBO];   // glBindBufferRange / Base (size 0: the whole buffer)
-    struct { GLuint t2d, tcube, t3d, t2da, tbuf, samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
+    struct { tex_bind_t t2d, tcube, t3d, t2da, tbuf; so_bind_t samp; } units[NUNITS];   // samp: the sampler object bound to the unit (glBindSampler), 0 for the texture's own parameters
     float clear_c[4], blend_c[4]; double clear_d; int clear_s;
     uint8_t cmask[NGL_COLORS], default_read;
     GLenum default_draw;
@@ -649,7 +677,7 @@ typedef struct {
        .swap_interval = 1, .psize = 1, .dfar = 1, .sample_mask = UINT32_MAX, \
        .va = {{0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, \
               {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}}}
-static void state_release_buffers(gl_state *s) {
+static void state_release_objects(gl_state *s) {
     buf_bind_set(&s->array_buf, 0, NULL);
     buf_bind_set(&s->uniform_buf, 0, NULL);
     buf_bind_set(&s->texture_buf, 0, NULL);
@@ -659,10 +687,19 @@ static void state_release_buffers(gl_state *s) {
         buf_bind_set(&s->ubo[i].buf, 0, NULL);
         s->ubo[i].off = 0; s->ubo[i].size = 0;
     }
+    rb_bind_set(&s->rb, 0, NULL);
+    for (int u = 0; u < NUNITS; u++) {
+        tex_bind_set(&s->units[u].t2d, 0, NULL);
+        tex_bind_set(&s->units[u].tcube, 0, NULL);
+        tex_bind_set(&s->units[u].t3d, 0, NULL);
+        tex_bind_set(&s->units[u].t2da, 0, NULL);
+        tex_bind_set(&s->units[u].tbuf, 0, NULL);
+        so_bind_set(&s->units[u].samp, 0, NULL);
+    }
 }
 static gl_state S = GL_STATE_DEFAULT;
 static vao_t *cur_vao(void) { return S.vao && S.vao < g_nvaos && g_vaos[S.vao] ? g_vaos[S.vao] : &g_vao0; }
-static GLuint *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
+static tex_bind_t *unit_slot(int unit, GLenum target) {   // a unit's binding of a texture target (a cube face names the cube); NULL for a target this layer does not have
     if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) target = GL_TEXTURE_CUBE_MAP;
     if (unit < 0 || unit >= NUNITS) return NULL;
     switch (target) {
@@ -672,7 +709,7 @@ static GLuint *unit_slot(int unit, GLenum target) {   // a unit's binding of a t
     }
     return NULL;
 }
-static tex_t *bound_tex(GLenum target) { GLuint *s = unit_slot(S.unit, target); return s ? tex_of(*s) : NULL; }
+static tex_t *bound_tex(GLenum target) { tex_bind_t *s = unit_slot(S.unit, target); return s ? s->obj : NULL; }
 
 // ---------- The window surface ----------
 #define NWIN 3
@@ -994,8 +1031,7 @@ static id<MTLSamplerState> samp_state(const samp_p *p, const tex_t *t) {
     return s;
 }
 // The Metal sampler a draw uses for texture t on a unit: the bound sampler object's parameters when there is one, else the texture's own (kept on the texture until they change)
-static id<MTLSamplerState> tex_sampler(tex_t *t, GLuint samp) {
-    so_t *so = so_of(samp);
+static id<MTLSamplerState> tex_sampler(tex_t *t, so_t *so) {
     if (so) return samp_state(&so->sp, t);
     if (t->smp_dirty || !t->smp) { t->smp = samp_state(&t->sp, t); t->smp_dirty = 0; }
     return t->smp;
@@ -1552,15 +1588,15 @@ static void ff_bind(void) {
     ff_fu f = {0};
     id<MTLTexture> texture = g_tex0;
     id<MTLSamplerState> sampler = g_samp0;
-    tex_t *t = tex_of(S.units[0].t2d);
-    so_t *so = so_of(S.units[0].samp);
+    tex_t *t = S.units[0].t2d.obj;
+    so_t *so = S.units[0].samp.obj;
     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && t->tex) {
         GLenum mode = F.env[0];
         f.tex = 1; f.env = mode == GL_REPLACE ? 1 : mode == GL_DECAL ? 2 : mode == GL_BLEND ? 3 : mode == GL_ADD ? 4 : 0;
         f.has_c = t->fmt != F_A8;
         f.has_a = t->fmt != F_L8 && t->fmt != F_BC1_RGB && t->ifmt != GL_RGB && t->ifmt != GL_RGB8 && t->ifmt != GL_RGB565 && t->ifmt != 3;
         memcpy(f.envc, F.envc[0], sizeof f.envc);
-        texture = t->tex; sampler = tex_sampler(t, S.units[0].samp); t->use = g_serial;
+        texture = t->tex; sampler = tex_sampler(t, so); t->use = g_serial;
     }
     if (F.tex2d & ~1u) RED1("GL_TEXTURE_2D enabled on texture unit %d: the fixed pipeline textures from unit 0 only", __builtin_ctz(F.tex2d & ~1u));
     if (F.atest) { f.atest = 1; f.afunc = (int32_t)(F.afunc - GL_NEVER); f.aref = F.aref; }
@@ -1584,8 +1620,8 @@ static prog_t *ff_prog(void) {
         g_ffp.linked = 1;
         GLOG("fixed pipeline: the first draw with no program current");
     }
-    tex_t *t = tex_of(S.units[0].t2d);
-    so_t *so = so_of(S.units[0].samp);
+    tex_t *t = S.units[0].t2d.obj;
+    so_t *so = S.units[0].samp.obj;
     if ((F.tex2d & 1) && t && ff_texture_complete(t, so ? so->sp.minf : t->sp.minf) && !t->made) tex_make(t, 0);
     return &g_ffp;
 }
@@ -1678,10 +1714,11 @@ static void bind_uniforms_textures(prog_t *p) {
             if (unit < 0 || unit >= NUNITS) unit = 0;
             GLenum target = u->type == T_SAMPCUBE ? GL_TEXTURE_CUBE_MAP : u->type == T_SAMP3D ? GL_TEXTURE_3D :
                             u->type == T_SAMP2DARR ? GL_TEXTURE_2D_ARRAY : u->type == T_SAMPBUF ? GL_TEXTURE_BUFFER : GL_TEXTURE_2D;
-            tex_t *t = tex_of(*unit_slot(unit, target));
+            tex_bind_t *slot = unit_slot(unit, target);
+            tex_t *t = slot ? slot->obj : NULL;
             id<MTLTexture> tx = nil; id<MTLSamplerState> sm = g_samp0;
             if (target == GL_TEXTURE_BUFFER) tx = texture_buffer(t);
-            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp); t->use = g_serial; }
+            else if (t && (t->made || tex_make(t, 0)) && t->tex) { tx = t->tex; sm = tex_sampler(t, S.units[unit].samp.obj); t->use = g_serial; }
             if (!tx) tx = u->type == T_SAMPCUBE ? g_cube0 : u->type == T_SAMP3D ? g_tex3d0 :
                           u->type == T_SAMP2DARR ? g_arr0 : u->type == T_USAMP2D ? g_uint0 : g_tex0;
             static int dl = -1; if (dl < 0) dl = getenv("DM_GL_DRAWLOG") != NULL;
@@ -1798,7 +1835,7 @@ static int draw_setup(void) {
                 for (int k = 0; k < p->nu; k++) GLOG("   uniform %s type %u count %u unit %d (offset vertex %d fragment %d)", p->u[k].name, p->u[k].type, p->u[k].count, p->u[k].unit, p->u[k].off[0], p->u[k].off[1]); } }
           // The textures the samplers point at: a full-screen composite of a 1280x720 surface must show that size in unit 0
           { char line[512]; size_t o = 0;
-            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d; tex_t *t = tex_of(tn); if (!t || !t->tex) continue;
+            for (int i = 0; i < 16; i++) { GLuint tn = S.units[i].t2d.name; tex_t *t = S.units[i].t2d.obj; if (!t || !t->tex) continue;
               o += snprintf(line + o, sizeof line - o, "%s%d: tex %u %ux%u fmt %lu", o ? ", " : "", i, tn, (unsigned)t->tex.width, (unsigned)t->tex.height, (unsigned long)t->tex.pixelFormat); }
             GLOG("   samplers %s", line); }
           // The first three vertices of every active attribute: where a black frame's quads actually are and which part of a texture they read
@@ -2325,7 +2362,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_MAX_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *v = 16384; return;
         case GL_MAX_3D_TEXTURE_SIZE: case GL_MAX_ARRAY_TEXTURE_LAYERS: *v = 2048; return;
         case GL_MAX_TEXTURE_BUFFER_SIZE: *v = (GLint)texture_buffer_limit(); return;
-        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf; return;
+        case GL_TEXTURE_BINDING_BUFFER: *v = (GLint)S.units[S.unit].tbuf.name; return;
         case GL_MAX_VIEWPORT_DIMS: v[0] = v[1] = 16384; return;
         case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: *v = NGL_COLORS; return;
         case 0x0c01: case 0x8825: {   // GL_DRAW_BUFFER and GL_DRAW_BUFFER0
@@ -2374,7 +2411,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case 0x0b98: case 0x8ca5: *v = (GLint)S.st[p != 0x0b98].wmask; return;   // STENCIL_WRITEMASK, STENCIL_BACK_WRITEMASK
         case GL_FRAMEBUFFER_BINDING: *v = S.fb; return;   // and DRAW_FRAMEBUFFER_BINDING
         case GL_READ_FRAMEBUFFER_BINDING: *v = S.read_fb; return;
-        case GL_RENDERBUFFER_BINDING: *v = S.rb; return;
+        case GL_RENDERBUFFER_BINDING: *v = S.rb.name; return;
         case GL_CURRENT_PROGRAM: *v = S.prog; return;
         case 0x8894: *v = S.array_buf.name; return;   // ARRAY_BUFFER_BINDING
         case 0x8895: *v = cur_vao()->ebo.name; return;   // ELEMENT_ARRAY_BUFFER_BINDING
@@ -2382,10 +2419,10 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_PIXEL_PACK_BUFFER_BINDING: *v = S.pack_buf.name; return;
         case GL_PIXEL_UNPACK_BUFFER_BINDING: *v = S.unpack_buf.name; return;
         case 0x85b5: *v = S.vao; return;   // VERTEX_ARRAY_BINDING
-        case 0x8069: *v = S.units[S.unit].t2d; return;   // TEXTURE_BINDING_2D
-        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube; return;
-        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d; return;
-        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da; return;
+        case 0x8069: *v = S.units[S.unit].t2d.name; return;   // TEXTURE_BINDING_2D
+        case GL_TEXTURE_BINDING_CUBE_MAP: *v = S.units[S.unit].tcube.name; return;
+        case GL_TEXTURE_BINDING_3D: *v = S.units[S.unit].t3d.name; return;
+        case GL_TEXTURE_BINDING_2D_ARRAY: *v = S.units[S.unit].t2da.name; return;
         case 0x84e0: *v = GL_TEXTURE0 + S.unit; return;   // ACTIVE_TEXTURE
         case GL_MAX_TEXTURE_MAX_ANISOTROPY: *v = 16; return;
         case GL_UNPACK_ALIGNMENT: *v = S.unpack_align; return;
@@ -2454,7 +2491,7 @@ GL(glDeleteBuffers, void, GLsizei n, const GLuint *b) {
         buf_t *x = buf_of(b[i]); if (!x) continue;
         g_bufs[b[i]] = NULL;
         for (int j = 0; j < NUNITS; j++) {
-            tex_t *t = tex_of(S.units[j].tbuf);
+            tex_t *t = S.units[j].tbuf.obj;
             if (t && t->buffer == x) texture_buffer_attach(t, NULL);
         }
         vao_t *v = cur_vao();
@@ -2959,14 +2996,16 @@ GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
 }
 GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
     // OpenGL §5.1.2–3 / §9.2.3: unbind from current context's texture units and detach from currently bound draw/read FBOs;
-    // unbound FBOs (and other contexts' FBOs) retain the texture until replaced or destroyed.
+    // other shared contexts and unbound FBOs retain the texture until replaced or destroyed.
     for (GLsizei i = 0; i < n; i++) {
         tex_t *x = tex_of(t[i]); if (!x) continue;
         g_texs[t[i]] = NULL;
         for (int u = 0; u < NUNITS; u++) {
-            if (S.units[u].t2d == t[i]) S.units[u].t2d = 0; if (S.units[u].tcube == t[i]) S.units[u].tcube = 0;
-            if (S.units[u].t3d == t[i]) S.units[u].t3d = 0; if (S.units[u].t2da == t[i]) S.units[u].t2da = 0;
-            if (S.units[u].tbuf == t[i]) S.units[u].tbuf = 0;
+            if (S.units[u].t2d.obj == x) tex_bind_set(&S.units[u].t2d, 0, NULL);
+            if (S.units[u].tcube.obj == x) tex_bind_set(&S.units[u].tcube, 0, NULL);
+            if (S.units[u].t3d.obj == x) tex_bind_set(&S.units[u].t3d, 0, NULL);
+            if (S.units[u].t2da.obj == x) tex_bind_set(&S.units[u].t2da, 0, NULL);
+            if (S.units[u].tbuf.obj == x) tex_bind_set(&S.units[u].tbuf, 0, NULL);
         }
         if (S.fb) fb_detach_obj(S.fb, 1, x);
         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 1, x);
@@ -2975,7 +3014,7 @@ GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
 }
 GL(glActiveTexture, void, GLenum u) { if (u >= GL_TEXTURE0 && u < GL_TEXTURE0 + NUNITS) S.unit = u - GL_TEXTURE0; }
 GL(glBindTexture, void, GLenum target, GLuint t) {
-    GLuint *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
+    tex_bind_t *slot = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER ? unit_slot(S.unit, target) : NULL;
     if (!slot) { RED1("texture target %#x not implemented", target); return; }
     tex_t *x = tex_of(t);
     if (t && !x) {   // a name glGenTextures never gave: GL makes the texture on its first bind
@@ -2983,7 +3022,7 @@ GL(glBindTexture, void, GLenum target, GLuint t) {
         x = tex_at(t);
     }
     if (x && !x->target) tex_init_params(x, target);
-    *slot = t;
+    tex_bind_set(slot, t, x);
 }
 // OpenGL 4.4 multi-bind: bind textures[0..count-1] to units first..first+count-1 by each texture's own target; NULL or 0 unbinds every target on that unit
 GL(glBindTextures, void, GLuint first, GLsizei count, const GLuint *textures) {
@@ -2992,14 +3031,16 @@ GL(glBindTextures, void, GLuint first, GLsizei count, const GLuint *textures) {
     for (GLsizei i = 0; i < count; i++) {
         GLuint u = first + (GLuint)i, name = textures ? textures[i] : 0;
         if (!name) {
-            S.units[u].t2d = S.units[u].tcube = S.units[u].t3d = S.units[u].t2da = S.units[u].tbuf = 0;
+            tex_bind_set(&S.units[u].t2d, 0, NULL); tex_bind_set(&S.units[u].tcube, 0, NULL);
+            tex_bind_set(&S.units[u].t3d, 0, NULL); tex_bind_set(&S.units[u].t2da, 0, NULL);
+            tex_bind_set(&S.units[u].tbuf, 0, NULL);
             continue;
         }
         tex_t *x = tex_of(name);
         if (!x || !x->target) { gl_error(GL_INVALID_OPERATION); continue; }
-        GLuint *slot = unit_slot((int)u, x->target);
+        tex_bind_t *slot = unit_slot((int)u, x->target);
         if (!slot) { RED1("glBindTextures: texture target %#x not implemented", x->target); continue; }
-        *slot = name;
+        tex_bind_set(slot, name, x);
     }
 }
 static void tex_buffer_set(tex_t *t, GLenum internal_format, GLuint name) {
@@ -3088,20 +3129,23 @@ GL(glTextureParameterfv, void, GLuint name, GLenum p, const GLfloat *v) {
 
 // ---------- Sampler objects ----------
 GL(glGenSamplers, void, GLsizei n, GLuint *out) {
-    for (GLsizei i = 0; i < n; i++) { out[i] = name_new((void ***)&g_sos, &g_nsos, &g_capsos, sizeof(so_t)); g_sos[out[i]]->sp = SAMP_P0; }
+    for (GLsizei i = 0; i < n; i++) out[i] = so_new();
 }
-GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // a deleted sampler is unbound from every unit it was on
+GL(glDeleteSamplers, void, GLsizei n, const GLuint *s) {   // OpenGL §5.1.2–3: unbind from current context; other shared contexts retain the sampler until unbound
     for (GLsizei i = 0; i < n; i++) {
-        if (!so_of(s[i])) continue;
-        free(g_sos[s[i]]); g_sos[s[i]] = NULL;
-        for (int u = 0; u < NUNITS; u++) if (S.units[u].samp == s[i]) S.units[u].samp = 0;
+        so_t *x = so_of(s[i]); if (!x) continue;
+        g_sos[s[i]] = NULL;
+        for (int u = 0; u < NUNITS; u++)
+            if (S.units[u].samp.obj == x) so_bind_set(&S.units[u].samp, 0, NULL);
+        so_release(x);
     }
 }
 GL(glIsSampler, uint32_t, GLuint s) { return so_of(s) != NULL; }
 GL(glBindSampler, void, GLuint unit, GLuint s) {
     if (unit >= NUNITS) { RED1("glBindSampler on unit %u: the layer has %d", unit, NUNITS); return; }
-    if (s && !so_of(s)) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
-    S.units[unit].samp = s;
+    so_t *o = so_of(s);
+    if (s && !o) { RED1("glBindSampler of sampler %u, which glGenSamplers did not give", s); return; }
+    so_bind_set(&S.units[unit].samp, s, o);
 }
 static void so_param(GLuint s, GLenum p, const float *v) {
     so_t *o = so_of(s);
@@ -3735,11 +3779,11 @@ GL(glDiscardFramebufferEXT, void, GLenum target, GLsizei n, const GLenum *att) {
 GL(glGenRenderbuffers, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = rb_new(); }
 GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
     // OpenGL §5.1.2–3 / §9.2.3–4: unbind from GL_RENDERBUFFER and detach from currently bound draw/read FBOs;
-    // unbound FBOs (and other contexts' FBOs) retain the renderbuffer until replaced or destroyed.
+    // other shared contexts and unbound FBOs retain the renderbuffer until replaced or destroyed.
     for (GLsizei i = 0; i < n; i++) {
         rb_t *x = rb_of(r[i]); if (!x) continue;
         g_rbs[r[i]] = NULL;
-        if (S.rb == r[i]) S.rb = 0;
+        if (S.rb.obj == x) rb_bind_set(&S.rb, 0, NULL);
         if (S.fb) fb_detach_obj(S.fb, 2, x);
         if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 2, x);
         rb_release(x);
@@ -3747,9 +3791,10 @@ GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
 }
 GL(glBindRenderbuffer, void, GLenum target, GLuint r) {   // a name glGenRenderbuffers never gave is made at its first bind, as glBindFramebuffer's
     (void)target;
-    if (r && !rb_of(r)) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } rb_at(r); }
-    if (r && rb_of(r)) rb_of(r)->bound = 1;
-    S.rb = r;
+    rb_t *x = rb_of(r);
+    if (r && !x) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } x = rb_at(r); }
+    if (x) x->bound = 1;
+    rb_bind_set(&S.rb, r, x);
 }
 GL(glIsRenderbuffer, uint32_t, GLuint r) { rb_t *rb = rb_of(r); return rb && rb->bound; }
 static void h_glRenderbufferStorage(GLenum target, GLenum ifmt, GLsizei w, GLsizei h);
@@ -3758,7 +3803,7 @@ GLB(glRenderbufferStorageMultisample, void, GLenum target, GLsizei samples, GLen
     h_glRenderbufferStorage(target, ifmt, w, h);
 }
 GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
-    (void)target; rb_t *r = rb_of(S.rb);
+    (void)target; rb_t *r = S.rb.obj;
     switch (p) {
         case GL_RENDERBUFFER_SAMPLES: *v = 0; return;
         case GL_RENDERBUFFER_WIDTH: *v = r ? (GLint)r->w : 0; return;
@@ -3770,7 +3815,7 @@ GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum p, GLint *v) {
     RED1("glGetRenderbufferParameteriv(%#x) not implemented", p); *v = 0;
 }
 GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei h) {
-    (void)target; rb_t *r = rb_of(S.rb);
+    (void)target; rb_t *r = S.rb.obj;
     int cv, f = fmt_pick((GLint)ifmt, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
     if (!r || f < 0 || w <= 0 || h <= 0) { RED1("glRenderbufferStorage(%#x, %dx%d) not implemented", ifmt, w, h); return; }
     @autoreleasepool {
@@ -3778,7 +3823,7 @@ GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei 
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
         r->linear_rt = nil; r->tex = [g_dev newTextureWithDescriptor:td]; r->fmt = f; r->ifmt = (GLint)ifmt; r->w = w; r->h = h; r->gen++;
     }
-    OLOG("renderbuffer %u: %dx%d %s", S.rb, w, h, g_fmt[f].name);
+    OLOG("renderbuffer %u: %dx%d %s", S.rb.name, w, h, g_fmt[f].name);
 }
 static int att_same(att_t a, att_t b) { return a.kind == b.kind && a.name == b.name && a.level == b.level && a.face == b.face && a.tex == b.tex && a.rb == b.rb; }
 static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, int level, int face, int dsa) {
@@ -5145,7 +5190,7 @@ static void context_free(gl_context *c) {
     gl_context *keep = g_loaded_context == c ? &g_default_context : g_loaded_context;
     context_activate(c);
     h_glUseProgram(0);
-    state_release_buffers(&S);
+    state_release_objects(&S);
     vao_release_buffers(&g_vao0);
     for (uint32_t i = 1; i < g_nfbs; i++) if (g_fbs[i]) { fb_release_attachments(g_fbs[i]); free(g_fbs[i]); }
     for (uint32_t i = 1; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
@@ -5161,7 +5206,7 @@ static void context_free(gl_context *c) {
         for (GLuint i = 1; i < g_ntexs; i++) h_glDeleteTextures(1, &i);
         for (GLuint i = 1; i < g_nrbs; i++) h_glDeleteRenderbuffers(1, &i);
         for (GLuint i = 1; i < g_nbufs; i++) h_glDeleteBuffers(1, &i);
-        for (GLuint i = 1; i < g_nsos; i++) free(g_sos[i]);
+        for (GLuint i = 1; i < g_nsos; i++) h_glDeleteSamplers(1, &i);
         free(g_sps); free(g_texs); free(g_rbs); free(g_bufs); free(g_sos);
         if (g_syncs) {
             CFSetApplyFunction(g_syncs, sync_free, NULL);

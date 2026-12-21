@@ -567,7 +567,7 @@ static void test_lod_bias(void) {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = rt; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:tex_sampler(ta, 0) atIndex:0];
+        [e setRenderPipelineState:bpso]; [e setFragmentTexture:ta->tex atIndex:0]; [e setFragmentSamplerState:tex_sampler(ta, NULL) atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         uint32_t px[16]; [rt getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
         assert(px[5] == (bias ? green[0] : red[0]));
@@ -616,15 +616,15 @@ static void test_sampler_objects(int gpu) {
     h_glSamplerParameteri(s[0], GL_TEXTURE_COMPARE_FUNC, 0x206); assert(o->sp.cfunc == 0x206 && !o->sp.cmode);   // a function set before the mode is kept
     h_glSamplerParameteri(s[0], GL_TEXTURE_COMPARE_MODE, 0); assert(o->sp.ws == GL_CLAMP_TO_EDGE && o->sp.border[3] == 1 && o->sp.lodbias == 1);
     // the texture's own parameters read level 0; the sampler bound to its unit (a mipmap filter, a bias of 1) level 1; unbound, level 0 again
-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
-    h_glBindSampler(2, s[0]); assert(S.units[2].samp == s[0] && !S.units[0].samp);
-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == green);
-    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp)) == red);   // another unit keeps the texture's own
-    h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
+    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
+    h_glBindSampler(2, s[0]); assert(S.units[2].samp.name == s[0] && S.units[2].samp.obj == o && !S.units[0].samp.obj);
+    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == green);
+    if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[0].samp.obj)) == red);   // another unit keeps the texture's own
+    h_glBindSampler(2, 0); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
     // a sampler's MAX_LOD below 1 keeps level 0 whatever the bias
-    h_glSamplerParameterf(s[0], GL_TEXTURE_MAX_LOD, 0); h_glBindSampler(2, s[0]); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp)) == red);
+    h_glSamplerParameterf(s[0], GL_TEXTURE_MAX_LOD, 0); h_glBindSampler(2, s[0]); if (gpu) assert(draw_texel(ta, tex_sampler(ta, S.units[2].samp.obj)) == red);
     // deleting a bound sampler unbinds it
-    h_glDeleteSamplers(1, &s[0]); assert(!so_of(s[0]) && !S.units[2].samp && !h_glIsSampler(s[0]));
+    h_glDeleteSamplers(1, &s[0]); assert(!so_of(s[0]) && !S.units[2].samp.name && !S.units[2].samp.obj && !h_glIsSampler(s[0]));
     h_glDeleteSamplers(1, &s[1]); h_glDeleteTextures(1, &t); h_glActiveTexture(GL_TEXTURE0);
 
     // Uniform locations: consecutive 1-based integers (OpenGL §7.6; never 0, since Mega Man Legacy Collection skips u_flip at 0, and compact enough for Core Engine's int8_t)
@@ -669,7 +669,7 @@ static void test_extension_names_and_egl(void) {
     GLint v = 0; h_glGetProgramivARB(0x8804, 0x88b6, &v); assert(v == 1);   // FRAGMENT_PROGRAM_ARB: within the native limits
     // a bind of a name never generated makes it (GL ES, the compatibility profile, EXT_framebuffer_object)
     assert(!rb_of(77) && !fb_of(78));
-    h_glBindRenderbuffer(GL_RENDERBUFFER, 77); assert(rb_of(77) && S.rb == 77);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, 77); assert(rb_of(77) && S.rb.name == 77 && S.rb.obj == rb_of(77));
     h_glBindFramebuffer(GL_FRAMEBUFFER, 78); assert(fb_of(78) && S.fb == 78 && S.read_fb == 78);
     h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glBindRenderbuffer(GL_RENDERBUFFER, 0);
     GLuint n = 78; h_glDeleteFramebuffers(1, &n); n = 77; h_glDeleteRenderbuffers(1, &n); assert(!rb_of(77) && !fb_of(78));
@@ -1238,6 +1238,122 @@ static void test_shared_buffer_lifetime(void) {
     puts("GL shared buffer lifetime: delete in A, read/write in B across name reuse, free on last unbind: OK");
 }
 
+static void test_shared_texture_sampler_renderbuffer_lifetime(void) {
+    dev_init();
+    EGLContext ctx_a = h_eglCreateContext(&g_egl, NULL, NULL, NULL);
+    EGLContext ctx_b = h_eglCreateContext(&g_egl, NULL, ctx_a, NULL);
+    assert(ctx_a && ctx_b);
+
+    // 1. Textures: delete in A keeps B's bound tex_t alive both before and after name reuse.
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    GLuint tex_id = 0; h_glGenTextures(1, &tex_id); assert(tex_id == 1);
+    h_glBindTexture(GL_TEXTURE_2D, tex_id);
+    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 3);
+    tex_t *orig_tex = tex_of(tex_id);
+    assert(orig_tex && orig_tex->refs == 2 && orig_tex->maxlv == 3);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    h_glBindTexture(GL_TEXTURE_2D, tex_id);
+    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && orig_tex->refs == 3);
+
+    // Delete in A: unbinds A, drops table slot, but B still holds orig_tex (even before reuse).
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    h_glDeleteTextures(1, &tex_id);
+    assert(!tex_of(tex_id) && !bound_tex(GL_TEXTURE_2D) && orig_tex->refs == 1);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && bound_tex(GL_TEXTURE_2D)->maxlv == 3);
+    GLint bound_name = -1; h_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &bound_name);
+    assert(bound_name == (GLint)tex_id);
+
+    // Reuse name 1 in A with maxlv = 7: B still observes and mutates orig_tex without touching A's replacement.
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    GLuint reused_tex = 0; h_glGenTextures(1, &reused_tex); assert(reused_tex == tex_id);
+    h_glBindTexture(GL_TEXTURE_2D, reused_tex);
+    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 7);
+    tex_t *new_tex = tex_of(reused_tex);
+    assert(new_tex && new_tex != orig_tex && new_tex->maxlv == 7);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    assert(bound_tex(GL_TEXTURE_2D) == orig_tex && bound_tex(GL_TEXTURE_2D)->maxlv == 3);
+    h_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
+    assert(orig_tex->maxlv == 5 && new_tex->maxlv == 7);
+    // Deleting A's replacement from B must not unbind B's older retained orig_tex sharing numeric name 1.
+    h_glDeleteTextures(1, &reused_tex);
+    assert(!tex_of(reused_tex) && bound_tex(GL_TEXTURE_2D) == orig_tex && orig_tex->refs == 1);
+    h_glBindTexture(GL_TEXTURE_2D, 0);   // releases last ref on orig_tex
+    assert(!bound_tex(GL_TEXTURE_2D));
+
+    // 2. Samplers: delete in A keeps B's bound so_t alive across name reuse.
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    GLuint so_id = 0; h_glGenSamplers(1, &so_id); assert(so_id == 1);
+    h_glSamplerParameteri(so_id, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    h_glBindSampler(0, so_id);
+    so_t *orig_so = so_of(so_id);
+    assert(orig_so && orig_so->refs == 2 && orig_so->sp.magf == GL_NEAREST);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    h_glBindSampler(0, so_id);
+    assert(S.units[0].samp.obj == orig_so && orig_so->refs == 3);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    h_glDeleteSamplers(1, &so_id);
+    assert(!so_of(so_id) && !S.units[0].samp.obj && orig_so->refs == 1);
+    GLuint reused_so = 0; h_glGenSamplers(1, &reused_so); assert(reused_so == so_id);
+    h_glSamplerParameteri(reused_so, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    so_t *new_so = so_of(reused_so);
+    assert(new_so && new_so != orig_so && new_so->sp.magf == GL_LINEAR);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    assert(S.units[0].samp.obj == orig_so && S.units[0].samp.obj->sp.magf == GL_NEAREST);
+    h_glDeleteSamplers(1, &reused_so);
+    assert(!so_of(reused_so) && S.units[0].samp.obj == orig_so && orig_so->refs == 1);
+    h_glBindSampler(0, 0);
+    assert(!S.units[0].samp.obj);
+
+    // 3. Renderbuffers: delete in A keeps B's bound rb_t alive across name reuse, and context teardown releases it.
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    GLuint rb_id = 0; h_glGenRenderbuffers(1, &rb_id); assert(rb_id == 1);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, rb_id);
+    rb_t *orig_rb = rb_of(rb_id);
+    orig_rb->w = 16; orig_rb->h = 16; orig_rb->ifmt = GL_RGBA8;
+    assert(orig_rb && orig_rb->refs == 2);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    h_glBindRenderbuffer(GL_RENDERBUFFER, rb_id);
+    assert(S.rb.obj == orig_rb && orig_rb->refs == 3);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    h_glDeleteRenderbuffers(1, &rb_id);
+    assert(!rb_of(rb_id) && !S.rb.obj && orig_rb->refs == 1);
+    GLuint reused_rb = 0; h_glGenRenderbuffers(1, &reused_rb); assert(reused_rb == rb_id);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, reused_rb);
+    rb_t *new_rb = rb_of(reused_rb);
+    new_rb->w = 32; new_rb->h = 32; new_rb->ifmt = GL_DEPTH_COMPONENT24;
+    assert(new_rb && new_rb != orig_rb);
+
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    GLint rb_w = 0, rb_bind = -1;
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rb_w);
+    h_glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb_bind);
+    assert(S.rb.obj == orig_rb && rb_w == 16 && rb_bind == (GLint)rb_id);
+    h_glDeleteRenderbuffers(1, &reused_rb);
+    assert(!rb_of(reused_rb) && S.rb.obj == orig_rb && orig_rb->refs == 1);
+
+    // Destroying ctx_b while it holds the last binding to orig_rb, a deleted texture, and a deleted sampler releases all cleanly.
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    GLuint dt = 0, ds = 0; h_glGenTextures(1, &dt); h_glBindTexture(GL_TEXTURE_2D, dt);
+    h_glGenSamplers(1, &ds); h_glBindSampler(1, ds);
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_b));
+    h_glBindTexture(GL_TEXTURE_2D, dt); h_glBindSampler(1, ds);
+    assert(h_eglMakeCurrent(&g_egl, NULL, NULL, ctx_a));
+    h_glDeleteTextures(1, &dt); h_glDeleteSamplers(1, &ds);
+    assert(h_eglDestroyContext(&g_egl, ctx_b));
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(&g_egl, ctx_a));
+    puts("GL shared texture/sampler/renderbuffer lifetime: delete in A, retain in B across name reuse, free on unbind/destroy: OK");
+}
+
 static PFNNVNDEVICEGETPROCADDRESSPROC nvn_loader(void) {
     unsigned long bytes;
     const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &bytes);
@@ -1480,7 +1596,7 @@ static void test_state_queries(void) {
     dev_init();
     const GLenum bsrc = S.bsrc, bdst = S.bdst, bsa = S.bsa, bda = S.bda, eqc = S.eqc, eqa = S.eqa, dfunc = S.dfunc;
     const stface_t st[2] = {S.st[0], S.st[1]};
-    const GLuint bound_rb = S.rb;
+    const GLuint bound_rb = S.rb.name;
     GLint v[4];
     static const struct { GLenum p; GLint initial; } initial[] = {
         {0x80c9, 1}, {0x80c8, 0}, {0x80cb, 1}, {0x80ca, 0}, {0x0be1, 1}, {0x0be0, 0},   // BLEND_SRC_RGB / DST_RGB / SRC_ALPHA / DST_ALPHA, BLEND_SRC / DST
@@ -2851,7 +2967,7 @@ static void test_framebuffer_attachment_ownership(void) {
         h_glBindTexture(GL_TEXTURE_2D, tex);
         h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
         tex_t *orig_tex = tex_of(tex);
-        assert(orig_tex && orig_tex->refs == 1);
+        assert(orig_tex && orig_tex->refs == 2);
 
         h_glGenFramebuffers(1, &fb_draw);
         h_glGenFramebuffers(1, &fb_read);
@@ -2863,7 +2979,7 @@ static void test_framebuffer_attachment_ownership(void) {
         h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
         h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
         h_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-        assert(orig_tex->refs == 4);
+        assert(orig_tex->refs == 5);
 
         // Queue a deferred clear on bound draw FBO before deleting the texture.
         h_glViewport(0, 0, 1, 1);
@@ -2899,16 +3015,17 @@ static void test_framebuffer_attachment_ownership(void) {
         // Attaching the recycled name replaces the old retained object (att_same compares pointers).
         h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
         h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, reused, 0);
-        assert(fb_of(fb_unbound)->col[0].tex == tex_of(reused) && tex_of(reused)->refs == 2);
+        assert(fb_of(fb_unbound)->col[0].tex == tex_of(reused) && tex_of(reused)->refs == 3);
         h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
         assert(!memcmp(got, magenta, sizeof magenta));
 
         h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
         h_glDeleteFramebuffers(1, &fb_unbound);
-        assert(tex_of(reused)->refs == 1);
+        assert(tex_of(reused)->refs == 2);
         h_glDeleteFramebuffers(1, &fb_draw);
         h_glDeleteFramebuffers(1, &fb_read);
         h_glBindTexture(GL_TEXTURE_2D, 0);
+        assert(tex_of(reused)->refs == 1);
         h_glDeleteTextures(1, &reused);
     }
 
@@ -2920,7 +3037,7 @@ static void test_framebuffer_attachment_ownership(void) {
         h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
         h_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1);
         rb_t *orig_rb = rb_of(rb);
-        assert(orig_rb && orig_rb->refs == 1);
+        assert(orig_rb && orig_rb->refs == 2);
 
         h_glGenFramebuffers(1, &fb_draw);
         h_glGenFramebuffers(1, &fb_read);
@@ -2933,7 +3050,7 @@ static void test_framebuffer_attachment_ownership(void) {
         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
         h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
         h_glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
-        assert(orig_rb->refs == 4);
+        assert(orig_rb->refs == 5);
 
         // Clear bound draw FBO to cyan (deferred), then delete the renderbuffer while bound.
         h_glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
@@ -2941,7 +3058,7 @@ static void test_framebuffer_attachment_ownership(void) {
         assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb_draw);
 
         h_glDeleteRenderbuffers(1, &rb);
-        assert(!rb_of(rb) && S.rb == 0 && !g_pend_clear.bits);
+        assert(!rb_of(rb) && S.rb.name == 0 && !S.rb.obj && !g_pend_clear.bits);
         assert(fb_of(fb_draw)->col[0].kind == 0 && !fb_of(fb_draw)->col[0].rb);
         assert(fb_of(fb_read)->col[0].kind == 0 && !fb_of(fb_read)->col[0].rb);
         assert(fb_of(fb_unbound)->col[0].kind == 2 && fb_of(fb_unbound)->col[0].rb == orig_rb && orig_rb->refs == 1);
@@ -2966,7 +3083,7 @@ static void test_framebuffer_attachment_ownership(void) {
         // Attaching reused_rb onto fb_unbound replaces orig_rb and now reads purple.
         h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, reused_rb);
-        assert(fb_of(fb_unbound)->col[0].rb == rb_of(reused_rb) && rb_of(reused_rb)->refs == 3);
+        assert(fb_of(fb_unbound)->col[0].rb == rb_of(reused_rb) && rb_of(reused_rb)->refs == 4);
         h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
         assert(!memcmp(got, purple, sizeof purple));
 
@@ -2977,7 +3094,7 @@ static void test_framebuffer_attachment_ownership(void) {
         h_glRenderbufferStorage(GL_RENDERBUFFER, 0x88f0 /* GL_DEPTH24_STENCIL8 */, 1, 1);
         rb_t *ds_ptr = rb_of(ds_rb);
         h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds_rb);
-        assert(ds_ptr->refs == 3);
+        assert(ds_ptr->refs == 4);
         h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
         h_glDeleteRenderbuffers(1, &ds_rb);
         assert(!rb_of(ds_rb) && ds_ptr->refs == 2);
@@ -3409,9 +3526,9 @@ static void test_core_gl_completeness(void) {
     h_glTexStorage2D(GL_TEXTURE_2D, 1, 0x8815, 4, 4);   // GL_RGB32F
     assert(tex_of(t[1])->fmt == F_RGBA32F && h_glGetError() == GL_NO_ERROR);
     h_glBindTextures(1, 2, t);
-    assert(S.units[1].t2d == t[0] && S.units[2].t2d == t[1]);
+    assert(S.units[1].t2d.name == t[0] && S.units[1].t2d.obj == tex_of(t[0]) && S.units[2].t2d.name == t[1] && S.units[2].t2d.obj == tex_of(t[1]));
     h_glBindTextures(1, 2, NULL);
-    assert(S.units[1].t2d == 0 && S.units[2].t2d == 0);
+    assert(S.units[1].t2d.name == 0 && !S.units[1].t2d.obj && S.units[2].t2d.name == 0 && !S.units[2].t2d.obj);
     h_glGenerateTextureMipmap(t[0]);
     h_glInvalidateTexImage(t[0], 0);
     h_glInvalidateTexSubImage(t[0], 0, 0, 0, 0, 4, 4, 1);
@@ -3597,6 +3714,7 @@ int main(int argc, char **argv) {
     test_egl_configs_dsa_pbo_and_state();
     test_egl_client_api();
     test_shared_buffer_lifetime();
+    test_shared_texture_sampler_renderbuffer_lifetime();
     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }
     test_program_validation();
     test_active_attributes();

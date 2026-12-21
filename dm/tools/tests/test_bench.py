@@ -219,7 +219,16 @@ esac
 import os, pathlib, signal
 pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t16\\n')
 pathlib.Path('shot_1s.png').write_bytes(b'old-png')
+save_parent = pathlib.Path(os.environ['DM_SAVE']).parent
+temp_parent = pathlib.Path(os.environ['DM_TEMP']).parent
 (pathlib.Path(os.environ['DM_TEMP']) / 'stale.tmp').write_text('old-temp')
+(save_parent / 'pso_user.tsv').write_text('R\\t00\\n')
+(save_parent / 'pso_archive').mkdir(exist_ok=True); (save_parent / 'pso_archive' / 'a.bin').write_bytes(b'arch')
+(save_parent / 'save.size').write_text('1024')
+(save_parent / 'save.users').write_text('user1')
+(save_parent / 'save_device').mkdir(exist_ok=True); (save_parent / 'save_device' / 'd').write_text('dev')
+(save_parent / 'save_user2').mkdir(exist_ok=True); (save_parent / 'save_user2' / 'u').write_text('u2')
+(temp_parent / 'temp_cache0').mkdir(exist_ok=True); (temp_parent / 'temp_cache0' / 'c').write_text('cache')
 pathlib.Path('keep.txt').write_text('unrelated')
 pathlib.Path('host.ready').touch()
 while True: signal.pause()
@@ -234,7 +243,7 @@ while True: signal.pause()
             silent_host.chmod(0o755)
             route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
 
-            # First run succeeds with 1 frame, screenshot, temp file, and an unrelated file.
+            # First run succeeds with 1 frame, screenshot, temp file, host sibling state, and an unrelated file.
             argv1 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={good_host}']
             with mock.patch.object(sys, 'argv', argv1), mock.patch.object(bench, 'routes', return_value={'test': route}), \
                  self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
@@ -243,10 +252,12 @@ while True: signal.pause()
             run_dir = out / 'base-1'
             self.assertTrue((run_dir / 'frames.tsv').is_file())
             self.assertTrue((run_dir / 'shot_1s.png').is_file())
-            self.assertTrue((run_dir / 'temp/stale.tmp').is_file())
+            for rel in ('state/temp/stale.tmp', 'state/pso_user.tsv', 'state/pso_archive/a.bin',
+                        'state/save.size', 'state/save.users', 'state/save_device/d', 'state/save_user2/u', 'state/temp_cache0/c'):
+                self.assertTrue((run_dir / rel).is_file(), rel)
             self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
 
-            # Second run with a host that stays alive without writing frames.tsv must NOT inherit stale frames.
+            # Second run with a host that stays alive without writing frames.tsv must NOT inherit stale frames or host state.
             argv2 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={silent_host}']
             with mock.patch.object(sys, 'argv', argv2), mock.patch.object(bench, 'routes', return_value={'test': route}), \
                  self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
@@ -256,7 +267,9 @@ while True: signal.pause()
             self.assertEqual(r2['frames'], 0)
             self.assertFalse((run_dir / 'frames.tsv').exists())
             self.assertFalse((run_dir / 'shot_1s.png').exists())
-            self.assertFalse((run_dir / 'temp/stale.tmp').exists())
+            for rel in ('state/temp/stale.tmp', 'state/pso_user.tsv', 'state/pso_archive',
+                        'state/save.size', 'state/save.users', 'state/save_device', 'state/save_user2', 'state/temp_cache0'):
+                self.assertFalse((run_dir / rel).exists(), rel)
             self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
 
             # Seed stale frames again, then rerun with /usr/bin/false: must report 0 frames and nonzero exit.

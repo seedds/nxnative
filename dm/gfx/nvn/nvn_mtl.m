@@ -2646,7 +2646,10 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
             int has_buf = vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi);
             uintptr_t want_lo = has_buf ? MAX(blo, clo) : (uintptr_t)addr;
             uintptr_t want_hi = (has_buf && bhi < chi) ? bhi : chi;
-            if (want_hi <= g_pools[bi].hi) {
+            // An indirect index buffer may be at the tail of a mesh spanning several
+            // segments. Never cache the earlier vertex range against the tail's Metal
+            // buffer. A subsequent vertex fetch would precede the buffer's base.
+            if (want_lo >= g_pools[bi].lo && want_hi <= g_pools[bi].hi) {
                 if (!g_pools[bi].res) {
                     int si = vspan_find_res_locked(want_lo, want_hi);
                     if (si >= 0) {

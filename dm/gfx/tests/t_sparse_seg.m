@@ -122,6 +122,15 @@ int main(void) { @autoreleasepool {
         const pc_ent *pc = pc_get(va + 0x2000, MTL_LEN_UNKNOWN);
         CHECK("small NVNbuffer MTL_LEN_UNKNOWN caches REACH_END in t_pc", pc && pc->buf == (__bridge id<MTLBuffer>)b0_before && pc->reach == REACH_END);
 
+        // RE4 binds the indirect indices in the last segment before the vertex data at the start.
+        CHECK("indirect indices in the last segment", mtl_gpu_addr_len_why(va + 9 * MB, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-indices"));
+        const pc_ent *vb = pc_get(va + 2 * MB, 8 * MB);
+        CHECK("index lookup never advertises vertices outside the cached Metal buffer",
+              !vb || (vb->base <= va + 2 * MB && va + 10 * MB - vb->base <= vb->blen));
+        CHECK("vertex stream after tail indices fits the backing buffer",
+              mtl_gpu_addr_len_why(va + 2 * MB, 8 * MB, &ub, &uo, &ug, &ulen, "test-vertices")
+              && uo <= ulen && 8 * MB <= ulen - uo);
+
         // MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates an 8 MiB REACH_SPAN (not 12 MiB!)
         CHECK("MTL_LEN_UNKNOWN inside 8 MiB NVNbuffer creates bounded REACH_SPAN", mtl_gpu_addr_len_why(va + 2 * MB + 0x1000, MTL_LEN_UNKNOWN, &ub, &uo, &ug, &ulen, "test-8m") && ulen == 8 * MB && uo == 0x1000 && count_span_entries() == 1);
         void *span_b = ub;

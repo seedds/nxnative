@@ -5165,6 +5165,143 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
                 with self.assertRaises(MatchError):
                     locate(bad_mod)
 
+    def test_snowdrop_histogram_clear_barrier_locator(self):
+        import types
+        import engine_patches as m
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+        rule, = [r for r in m.MATCH_STUBS['main'] if r['name'] == 'Snowdrop luminance histogram clear barrier']
+        validate_stub(rule)
+        locate = rule['locate']
+        stub = rule['stub']
+
+        nvn_init_fn, disp_fn, shared_init_fn, comp_fn = 0x100, 0x200, 0x300, 0x500
+        str_clr, str_fil, str_buf, str_stg, str_bar, str_disp = 0x2100, 0x2180, 0x2200, 0x2240, 0x2280, 0x22c0
+        g_bar, g_disp = 0x3108, 0x3110
+
+        def build(*, ctx_reg=20, disp_reg=8, cbuf_off=0x2828, clear_sh_off=0x18, fill_sh_off=0x20, buf_off=0x28,
+                  disp_vt_off=0x250, drop_clear_str=False, clear_has_barrier=False, add_mid_barrier=False,
+                  bad_fill_vt=False):
+            nvn_init_w = [
+                nso_asm.ADRP(1, nvn_init_fn, str_bar),
+                0x91000021 | ((str_bar & 0xfff) << 10),
+                0xd63f0260,  # blr x19
+                nso_asm.ADRP(8, nvn_init_fn + 12, g_bar),
+                nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8),
+                0xf9000100,  # str x0, [x8]
+                nso_asm.ADRP(1, nvn_init_fn + 24, str_disp),
+                0x91000021 | ((str_disp & 0xfff) << 10),
+                0xd63f0260,  # blr x19
+                nso_asm.ADRP(8, nvn_init_fn + 36, g_disp),
+                nso_asm.LDRX(8, 8, (g_disp & 0xfff) // 8),
+                0xf9000100,  # str x0, [x8]
+                0xd65f03c0,
+            ]
+            disp_w = [
+                0x52800008 | (cbuf_off << 5),   # movz w8, #cbuf_off
+                nso_asm.ADDR(19, 0, 8),         # add x19, x0, x8
+                nso_asm.ADRP(8, disp_fn + 8, g_disp),
+                nso_asm.LDRX(8, 8, (g_disp & 0xfff) // 8),
+                nso_asm.LDRX(8, 8),
+                0xd63f0100,                     # blr x8
+                0xd65f03c0,
+            ]
+            shared_init_w = [
+                nso_asm.ADRP(0, shared_init_fn, str_clr),
+                0x91000000 | ((str_clr & 0xfff) << 10),
+                0xf9000260 | ((clear_sh_off // 8) << 10),   # str x0, [x19, #clear_sh_off]
+                nso_asm.ADRP(0, shared_init_fn + 12, str_fil),
+                0x91000000 | ((str_fil & 0xfff) << 10),
+                0xf9000260 | ((fill_sh_off // 8) << 10),    # str x0, [x19, #fill_sh_off]
+                nso_asm.ADRP(2, shared_init_fn + 24, str_buf),
+                0x91000042 | ((str_buf & 0xfff) << 10),
+                0xf9000260 | ((buf_off // 8) << 10),        # str x0, [x19, #buf_off]
+                0xd65f03c0,
+            ]
+            comp_w = [
+                0xf9400101 | ((clear_sh_off // 8) << 10),   # ldr x1, [x8, #clear_sh_off]
+                0xd63f0100,                                 # blr x8 (SetComputeShader)
+                0xaa0003e0 | (ctx_reg << 16),               # mov x0, x<ctx_reg>
+                0x52800021,                                 # mov w1, #1
+                0x52800022,                                 # mov w2, #1
+                0x52800023,                                 # mov w3, #1
+                nso_asm.LDRX(disp_reg, 8, disp_vt_off // 8),
+                0x52800024 if clear_has_barrier else 0x2a1f03e4,  # mov w4, #1 / wzr
+            ]
+            clear_off = len(comp_w) * 4
+            comp_w.append(nso_asm.BLR(disp_reg))
+            comp_w.append(0xf9402e68)                       # ldr x8, [x19, #0x58] (overwrites x8)
+            if add_mid_barrier:
+                comp_w.append(nso_asm.ADRP(8, comp_fn + len(comp_w) * 4, g_bar))
+                comp_w.append(nso_asm.LDRX(8, 8, (g_bar & 0xfff) // 8))
+            comp_w.extend([
+                0xf9400102 | ((buf_off // 8) << 10),        # ldr x2, [x8, #buf_off]
+                0xf9400101 | ((fill_sh_off // 8) << 10),    # ldr x1, [x8, #fill_sh_off]
+                0xd63f0100,                                 # blr x8 (SetComputeShader)
+                0xaa0003e0 | (ctx_reg << 16),               # mov x0, x<ctx_reg>
+                nso_asm.LDRX(disp_reg, 8, ((disp_vt_off + 8) if bad_fill_vt else disp_vt_off) // 8),
+            ])
+            fill_off = len(comp_w) * 4
+            comp_w.extend([
+                nso_asm.BLR(disp_reg),
+                nso_asm.ADRP(2, comp_fn + (len(comp_w) + 1) * 4, str_stg),
+                0x91000042 | ((str_stg & 0xfff) << 10),
+                0xd65f03c0,
+            ])
+            cw = [(nvn_init_fn, nvn_init_w), (disp_fn, disp_w), (shared_init_fn, shared_init_w), (comp_fn, comp_w)]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            ro = [
+                (str_fil, b'shaders/modules/graphics/postfx/hdr/histogram_compute.mshader\x00'),
+                (str_buf, b'Gfx_Histogram/ComputeBuffer\x00'),
+                (str_stg, b'Gfx_Histogram/Staging\x00'),
+                (str_bar, b'nvnCommandBufferBarrier\x00'),
+                (str_disp, b'nvnCommandBufferDispatchCompute\x00'),
+            ]
+            if not drop_clear_str:
+                ro.append((str_clr, b'shaders/modules/graphics/postfx/hdr/histogram_compute_clear.mshader\x00'))
+            return _synth_module(funcs=funcs, code_writes=cw, ro_writes=ro), clear_off, fill_off
+
+        # Positive 1: canonical offsets/registers.
+        mod1, c1_off, f1_off = build()
+        start1, found1 = locate(mod1)
+        self.assertEqual(start1, comp_fn)
+        self.assertEqual(found1, {
+            'clear_call': c1_off, 'fill_call': f1_off, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+            'cbuf_off': 0x2828, 'bar_got': g_bar - comp_fn,
+        })
+
+        # Positive 2: shifted offsets/registers + stub emission check.
+        mod2, c2_off, f2_off = build(ctx_reg=22, disp_reg=9, cbuf_off=0x2830, clear_sh_off=0x28, fill_sh_off=0x30, buf_off=0x38, disp_vt_off=0x260)
+        start2, found2 = locate(mod2)
+        self.assertEqual((found2['ctx_reg'], found2['disp_reg'], found2['cbuf_off']), (22, 9, 0x2830))
+        emitted, puts = [], []
+        area = [0x10000]
+        def emit(w):
+            emitted.append(w)
+            area[0] += 4
+        ctx = types.SimpleNamespace(
+            here=lambda: area[0], emit=emit, base=start2, others={}, found=found2,
+            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
+        )
+        stub(ctx)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], start2 + c2_off)
+        self.assertEqual(emitted[1], nso_asm.BLR(9))
+        self.assertEqual(emitted[2], 0x52800008 | (0x2830 << 5))
+        self.assertEqual(emitted[3], nso_asm.ADDR(0, 22, 8))
+        self.assertEqual(emitted[4], 0x52800621)
+
+        # Fail-closed cases.
+        for label, bad_mod in (
+            ('missing_clear_str', build(drop_clear_str=True)[0]),
+            ('clear_already_has_barrier', build(clear_has_barrier=True)[0]),
+            ('existing_mid_barrier', build(add_mid_barrier=True)[0]),
+            ('mismatched_fill_vt', build(bad_fill_vt=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
 
 if __name__ == '__main__':
     unittest.main()

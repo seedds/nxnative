@@ -18,6 +18,19 @@ static int checks, fails;
 static VkDevice dev; static VkQueue queue; static VkCommandPool pool; static VkDeviceMemory mem; static VkDeviceSize mem_top;
 static id<MTLLibrary> lib;
 
+@interface VkFakeCmdBuf : NSObject
+@property (nonatomic) MTLCommandBufferStatus status;
+@property (nonatomic, strong) NSError *error;
+@property (nonatomic) uint64_t encodedVal;
+@property (nonatomic, copy) MTLCommandBufferHandler handler;
+@end
+@implementation VkFakeCmdBuf
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { (void)event; self.encodedVal = value; }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block { self.handler = block; }
+- (void)commit { if (self.handler) self.handler((id<MTLCommandBuffer>)self); }
+- (CFTimeInterval)GPUEndTime { return 0; }
+@end
+
 static VkBuffer new_buf(VkDeviceSize size, int fill) {   // host-visible memory, its bytes set to `fill`
     VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
@@ -1195,6 +1208,38 @@ int main(void) {
               dr_px[0], dr_px[1], dr_px[2], dr_px[3]);
         h_vkDestroyFence(dev, f2_sub, NULL);
         h_vkDestroyPipeline(dev, p_dr, NULL); h_vkDestroyPipeline(dev, p_dr_eq, NULL);
+    }
+    // ---- Failed command buffer raises g_ev.signaledValue so presentation/suspend waits cannot hang ----
+    @autoreleasepool {
+        h_vkQueueWaitIdle(queue);
+        uint64_t base_ev = g_ev.signaledValue;
+        // 1. Positive control: non-error completion does not prematurely raise g_ev from the CPU.
+        VkFakeCmdBuf *ok_cb = [VkFakeCmdBuf new];
+        ok_cb.status = MTLCommandBufferStatusCompleted;
+        subq_t *sq_ok = zalloc(sizeof *sq_ok);
+        uint64_t v_ok = submit_segment((id<MTLCommandBuffer>)ok_cb, sq_ok, NULL, 1);
+        CHECK(ok_cb.encodedVal == v_ok && atomic_load(&g_done) >= v_ok && g_ev.signaledValue == base_ev,
+              "non-error completion leaves g_ev to the GPU signal (ev=%llu, base=%llu)",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)base_ev);
+        // 2. Failed command buffer whose GPU encodeSignalEvent did not run raises g_ev and wakes waiters.
+        uint64_t target_v = g_ev_val + 1;
+        dispatch_semaphore_t woke = dispatch_semaphore_create(0);
+        MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+        [g_ev notifyListener:listener atValue:target_v block:^(id<MTLSharedEvent> e, uint64_t val) { (void)e; (void)val; dispatch_semaphore_signal(woke); }];
+        VkFakeCmdBuf *err_cb = [VkFakeCmdBuf new];
+        err_cb.status = MTLCommandBufferStatusError;
+        err_cb.error = [NSError errorWithDomain:@"VkTest" code:1 userInfo:@{NSLocalizedDescriptionKey: @"synthetic GPU fault"}];
+        subq_t *sq_err = zalloc(sizeof *sq_err);
+        uint64_t v_err = submit_segment((id<MTLCommandBuffer>)err_cb, sq_err, NULL, 1);
+        CHECK(v_err == target_v && err_cb.encodedVal == v_err && g_ev.signaledValue == v_err && atomic_load(&g_done) >= v_err,
+              "failed command buffer raises g_ev.signaledValue (%llu == %llu) and advances g_done",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
+        CHECK(dispatch_semaphore_wait(woke, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+              "MTLSharedEvent waiter on failed submission value wakes up");
+        // 3. Monotonicity: an older failed value never lowers g_ev.signaledValue.
+        done_advance(base_ev, 1);
+        CHECK(g_ev.signaledValue == v_err, "older failed value does not lower g_ev.signaledValue (%llu == %llu)",
+              (unsigned long long)g_ev.signaledValue, (unsigned long long)v_err);
     }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;

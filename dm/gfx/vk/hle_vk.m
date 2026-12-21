@@ -4312,8 +4312,9 @@ static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32
 
 // ---------- Queue, fences, semaphores ----------
 static int fence_done(VkFence f) { uint64_t v = atomic_load(&f->val); return v != FENCE_NONE && atomic_load(&g_done) >= v; }
-static void done_advance(uint64_t v) {
+static void done_advance(uint64_t v, int failed) {
     pthread_mutex_lock(&g_done_mu);
+    if (failed && g_ev && g_ev.signaledValue < v) g_ev.signaledValue = v;   // Metal may complete a failed command buffer without executing encodeSignalEvent:
     if (v > atomic_load(&g_done)) atomic_store(&g_done, v);
     pthread_cond_broadcast(&g_done_cv);
     pthread_mutex_unlock(&g_done_mu);
@@ -4325,6 +4326,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
     [cb encodeSignalEvent:g_ev value:v];
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        int failed = c.status == MTLCommandBufferStatusError || c.error != nil;
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
         uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
         const uint64_t *visibility = q->vis.contents;
@@ -4342,7 +4344,7 @@ static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence
             else w->q->val[w->idx] += visibility[w->slot];
         }
         if (last) { q->vis = nil; q->ts_buf = nil; free(q->writes); free(q); }
-        done_advance(v);   // publish completion only after the query writes
+        done_advance(v, failed);   // publish completion only after the query writes
     }];
     [cb commit];
     return v;

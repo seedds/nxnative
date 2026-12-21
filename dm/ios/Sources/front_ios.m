@@ -608,7 +608,9 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Choose a user" message:@"Choose who will play. Each user keeps separate progress." preferredStyle:UIAlertControllerStyleAlert];
         for (int i = 0; i < count; i++) {
             int slot = users[i].slot;
-            NSString *title = [NSString stringWithFormat:@"%s (user %d)%s", users[i].nickname, slot + 1, users[i].open ? " - in use" : ""];
+            // %s reads the C string in the system encoding, not UTF-8: a Japanese nickname came out garbled. Truncated mid-character (nil), the name shows empty
+            NSString *name = [NSString stringWithUTF8String:users[i].nickname] ?: @"";
+            NSString *title = [NSString stringWithFormat:@"%@ (user %d)%s", name, slot + 1, users[i].open ? " - in use" : ""];
             [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
                 (void)a; result = slot; dispatch_semaphore_signal(done);
             }]];

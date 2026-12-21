@@ -4,10 +4,12 @@
 //   1. The user selector over a floating game window: the alert rises above it and to at least the modal panel level; Select returns the chosen user's slot, Cancel cancels.
 //   2. modal_alert_run over a utility panel kept above the game window (the cheats panel's questions): the alert rises above the panel too.
 //   3. Without a window to rise above, the alert keeps AppKit's level.
+//   4. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
 #import "../user_select_mac.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 
 static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
@@ -16,9 +18,12 @@ typedef struct {
     NSWindow *over;
     NSInteger click_button;   // the button the timer clicks
     int selector;             // 1: user_select_mac over `over`; 0: a plain alert through modal_alert_run
+    const front_user *users;  // optional custom users for selector != 0
+    int user_count;
     _Atomic int done;
     NSWindowLevel level;      // the alert's level while it is up
     NSInteger result;
+    char title0[128], title1[128];   // popup item titles captured while the selector is up
 } modal_case;
 
 static void *worker(void *arg) {
@@ -36,7 +41,13 @@ static void *worker(void *arg) {
             NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:root];
             while (todo.count) {
                 NSView *v = todo.lastObject; [todo removeLastObject];
-                if ([v isKindOfClass:NSButton.class] && ((NSButton *)v).bezelStyle == NSBezelStylePush) [buttons addObject:(NSButton *)v];
+                if ([v isKindOfClass:NSPopUpButton.class]) {
+                    NSPopUpButton *p = (NSPopUpButton *)v;
+                    if (p.numberOfItems > 0) strlcpy(c->title0, [p itemTitleAtIndex:0].UTF8String ?: "", sizeof c->title0);
+                    if (p.numberOfItems > 1) strlcpy(c->title1, [p itemTitleAtIndex:1].UTF8String ?: "", sizeof c->title1);
+                } else if ([v isKindOfClass:NSButton.class] && ((NSButton *)v).bezelStyle == NSBezelStylePush) {
+                    [buttons addObject:(NSButton *)v];
+                }
                 [todo addObjectsFromArray:v.subviews];
             }
             NSArray<NSString *> *order = c->selector ? @[@"Select", @"Cancel"] : @[@"Yes", @"Cancel"];
@@ -46,8 +57,8 @@ static void *worker(void *arg) {
         }];
         [NSRunLoop.mainRunLoop addTimer:t forMode:NSRunLoopCommonModes];
         if (c->selector) {
-            front_user users[2] = {{.slot = 0, .nickname = "Ann"}, {.slot = 3, .nickname = "Bo"}};
-            c->result = user_select_mac(users, 2, 0, 0, c->over);
+            front_user def_users[2] = {{.slot = 0, .nickname = "Ann"}, {.slot = 3, .nickname = "Bo"}};
+            c->result = user_select_mac(c->users ?: def_users, c->users ? c->user_count : 2, 0, 0, c->over);
         } else {
             NSAlert *a = [NSAlert new];
             a.messageText = @"Import the cheat file?";
@@ -113,6 +124,16 @@ int main(void) {
         modal_case plain = {.over = nil, .click_button = 1, .selector = 0};
         run_case(&plain);
         CHECK(plain.level < NSModalPanelWindowLevel && plain.result == NSAlertSecondButtonReturn, "with no window to rise above, the alert keeps AppKit's level");
+
+        // UTF-8 Japanese nickname and truncated mid-character UTF-8 fallback (PR #4292)
+        const front_user utf8_users[2] = {
+            {.slot = 0, .open = 1, .nickname = "\xe5\xa4\xaa\xe9\x83\x8e"},
+            {.slot = 1, .open = 0, .nickname = "A\xe5\xa4"},
+        };
+        modal_case utf8 = {.over = game, .click_button = 0, .selector = 1, .users = utf8_users, .user_count = 2};
+        run_case(&utf8);
+        CHECK(strcmp(utf8.title0, "\xe5\xa4\xaa\xe9\x83\x8e (user 1) - in use") == 0, "UTF-8 nickname is preserved in the Mac user picker");
+        CHECK(strcmp(utf8.title1, " (user 2)") == 0, "truncated invalid UTF-8 nickname falls back to empty instead of garbled");
     }
     printf("t_user_select_mac: %d of %d checks failed\n", fails, checks);
     return fails != 0;

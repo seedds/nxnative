@@ -101,7 +101,8 @@ ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
 REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/re_engine_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
-HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
+PY_EXE = r'(?:python|pypy)(?:\d+(?:\.\d+)*t?)?'
+HEAVY_PY = r'(?<![\w.-])(?:dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py(?![\w.-])'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
 TOL = {'fps_pct': 10.0, 'p99_pct': 30.0, 'p99_ms': 4.0, 'footprint_pct': 15.0, 'footprint_mb': 300.0, 'prepare_s': 10.0, 'prepare_x': 1.5, 'prebuild_x': 1.5, 'prebuild_s': 30.0,
        'dhash_bits': 12, 'rgb_diff': 12.0,
@@ -1104,7 +1105,9 @@ def heavy_jobs():   # other builds now running: not this process's, not stopped,
         return False
     for pid, (parent, stat, cpu, cmd) in rows.items():
         words = cmd.split(); exe = os.path.basename(words[0]) if words else ''
-        if managed(pid) or stat.startswith('T') or not (exe in HEAVY_EXE or re.search(HEAVY_PY, cmd)): continue
+        # HEAVY_PY matches only Python interpreters running those scripts, not ssh clients, wrapper shells or editors whose arguments mention them.
+        heavy = exe in HEAVY_EXE or (re.fullmatch(PY_EXE, exe, re.I) is not None and re.search(HEAVY_PY, cmd) is not None)
+        if managed(pid) or stat.startswith('T') or not heavy: continue
         # MSBuild reuse workers outlive their build. A sleeping, zero-CPU orphan is idle; active or I/O-blocked workers and build commands still count.
         if exe == 'dotnet' and parent == 1 and stat.startswith('S') and cpu == 0 and any(w.endswith('/MSBuild.dll') for w in words[1:]) and '/nodemode:1' in words and '/nodeReuse:true' in words: continue
         out.append(f'{pid} {cmd}')

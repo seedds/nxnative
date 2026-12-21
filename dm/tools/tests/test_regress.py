@@ -847,6 +847,25 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
         with patch.object(regress, 'sh', return_value=NS(stdout=processes)), patch.object(regress.os, 'getpid', return_value=200):
             self.assertEqual(regress.heavy_jobs(), ['103 metal /another/build.metal', '104 make dmhost'])
 
+    def test_heavy_py_requires_python_interpreter_and_script_boundary(self):
+        processes = (
+            '400 1 S 0.1 /usr/bin/ssh -o AddressFamily=inet imac caffeinate -is sh -c "python3 dmsh_build.py"\n'
+            '401 1 S 0.0 /bin/sh -c ssh -o AddressFamily=inet imac "python3 dmsh_build.py"\n'
+            '402 1 S 0.0 caffeinate -is ssh imac "python3 dmsh_build.py"\n'
+            '403 1 S 0.0 /usr/bin/vim dm/gfx/tools/dmsh_build.py\n'
+            '404 1 S 0.0 python3 -m unittest dm/tools/tests/test_vk_shaders.py\n'
+            '405 1 S 0.0 python3 tail.py /tmp/dmsh_build.py.log\n'
+            '406 1 R 85.0 python3 /local/dmsh_build.py /pkg /out\n'
+            '407 1 R 70.0 /opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python /local/own_compilers.py /pkg /out\n'
+            '408 1 R 40.0 /opt/homebrew/bin/python3.15 -c sys.argv=["/trees/dm/gfx/tools/vk_shaders.py"]\n'
+        )
+        with patch.object(regress, 'sh', return_value=NS(stdout=processes)), patch.object(regress.os, 'getpid', return_value=200):
+            self.assertEqual(regress.heavy_jobs(), [
+                '406 python3 /local/dmsh_build.py /pkg /out',
+                '407 /opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python /local/own_compilers.py /pkg /out',
+                '408 /opt/homebrew/bin/python3.15 -c sys.argv=["/trees/dm/gfx/tools/vk_shaders.py"]',
+            ])
+
     def test_build_profile_runs_only_when_derived_or_unported(self):
         # A provisional profile the NSP script left from before the game's profile was added must not shadow dm/games' (it lacked OCTOPATH TRAVELER 0's tex_dyn_slots and fps_target)
         with tempfile.TemporaryDirectory() as td, patch.object(regress, 'REPO', Path(td) / 'repo'):

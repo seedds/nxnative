@@ -1445,7 +1445,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         geo_capture_one(re, &g_geo_run[n]);
         n++;
     }
-    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches();
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve();
     return n;
 }
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
@@ -1742,7 +1742,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         geo_gs_one(ce, &g_geo_run[i]);
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
-    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
+    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve(); }
     int small = 0;
     for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {

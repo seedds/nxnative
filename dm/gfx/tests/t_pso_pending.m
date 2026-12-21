@@ -502,6 +502,46 @@ static void test_prediction_restores_scissor(void) {
     g_exec_next = NULL;
 }
 
+static void test_geo_run_walk_resolves_evicted_combined_program(void) {
+    state_reset();
+    enum { EXTRA = 70 };
+    NvProg *vs_o = [NvProg new]; vs_o->sh[0] = test_vs;
+    NvProg *fs_o = [NvProg new]; fs_o->sh[1] = test_fs;
+    prog_t vs_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020001};
+    prog_t fs_p = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020002};
+    serial_put(vs_p.serial, vs_o); serial_put(fs_p.serial, fs_o);
+    prog_t extra_p[EXTRA];
+    NvShader *extra_sh[EXTRA];
+    for (int i = 0; i < EXTRA; i++) {
+        char name[48]; snprintf(name, sizeof name, "geo-wrap-fs-%d", i);
+        extra_sh[i] = fixture_shader(name, MTLFunctionTypeFragment);
+        NvProg *ep = [NvProg new]; ep->sh[1] = extra_sh[i];
+        extra_p[i] = (prog_t){.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = 0x7f020100u + (uint64_t)i};
+        serial_put(extra_p[i].serial, ep);
+    }
+    state_op(OP_BIND_PROGRAM, &(p_bind_program){&vs_p, 1});
+    state_op(OP_BIND_PROGRAM, &(p_bind_program){&fs_p, 2});
+    NvProg *before = S.prog ? prog_get(S.prog) : nil;
+    EXPECT_TRUE("separate VS+FS bind builds original combined program", before && before->sh[0] == test_vs && before->sh[1] == test_fs);
+
+    uint8_t stream[4096] = {0}; size_t used = 0;
+    for (int i = 0; i < EXTRA; i++) {
+        p_bind_program bp = {&extra_p[i], 2};
+        append_op(stream, &used, OP_BIND_PROGRAM, &bp, sizeof bp);
+    }
+    append_op(stream, &used, OP_END, NULL, 0);
+    memset(&g_geo_run[0].access, 0, sizeof g_geo_run[0].access);
+    g_exec_next = stream; g_ret_n = 0;
+    int walked = geo_run_walk(nil);
+    g_exec_next = NULL;
+
+    NvProg *after = S.prog ? prog_get(S.prog) : nil;
+    EXPECT_EQ("geo_run_walk without draws returns 1", 1, walked);
+    EXPECT_TRUE("geo_run_walk resolves S.prog after cp[NCMP] ring eviction", after && after->sh[0] == test_vs && after->sh[1] == test_fs);
+    for (int i = 0; i < EXTRA; i++) serial_del(extra_p[i].serial);
+    serial_del(vs_p.serial); serial_del(fs_p.serial);
+}
+
 static void test_prediction_only_reads_existing_targets(void) {
     reset_queue(); reset_pso_cache(); state_reset();
     GateDevice *dev = [[GateDevice alloc] initBlockingThrough:0 nilCall:0]; g_dev = (id<MTLDevice>)(id)dev;
@@ -557,6 +597,7 @@ int main(void) {
         test_completed_slot_kept_for_waiting_draw();
         test_nil_prediction_falls_back_then_predicts();
         test_prediction_restores_scissor();
+        test_geo_run_walk_resolves_evicted_combined_program();
         test_prediction_only_reads_existing_targets();
         test_prediction_at_first_new_miss();
         test_inflight_counter_snapshot();

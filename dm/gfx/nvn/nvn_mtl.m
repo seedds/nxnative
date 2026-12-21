@@ -11464,7 +11464,7 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
 static void sd_finish(void);
 static int g_cn_mode = -1;
-static uint64_t g_cn_passes, g_cn_slots, g_cn_saved_bytes;
+static uint64_t g_cn_passes, g_cn_slots;
 static int color_need_on(void) {
     if (g_cn_mode < 0) {
         g_cn_mode = sw_mode("DM_NVN_COLOR_NEED", 0);
@@ -12150,11 +12150,7 @@ static void *rp_begin_ex_(int clear_only) {
     uint8_t all_omit = (uint8_t)(dup_omit | color_omit);
     if (color_omit) {
         g_cn_passes++;
-        for (int i = 0; i < R.rt.n && i < 8; i++) if (color_omit >> i & 1) {
-            g_cn_slots++;
-            id<MTLTexture> mt = tex_made(R.rt.color[i]);
-            if (mt) g_cn_saved_bytes += att_bytes(mt, R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0);
-        }
+        g_cn_slots += (uint64_t)__builtin_popcount(color_omit);
         if (g_cn_passes == 1) MLOG("unwritten colour attachment elision (DM_NVN_COLOR_NEED): first case pass %llu, omit mask %#x", g_stat_pass + 1, color_omit);
         PD("L %llu unwritten colour attachment elision: omit mask %#x", g_stat_pass + 1, color_omit);
     }
@@ -30290,6 +30286,19 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             MLOG("same-pass feedback sampling: draw #%llu reads its attachments from the tile, %llu snapshots so far (frame %llu, shader %s, attachments %#x)", (unsigned long long)g_fb_tile_draws, (unsigned long long)g_fb_count,
                  (unsigned long long)atomic_load(&g_cur_frame), fs->key, g_fb_tdesc.fbmask); }
 }
+static int cn_draw_need(const prog_t *fs_prog, uint8_t bound, uint32_t chmask, uint8_t *need) {
+    if (!fs_prog) return 1;
+    __unsafe_unretained NvProg *pr = prog_get(fs_prog);
+    if (!pr) return 0;
+    __unsafe_unretained NvShader *fs = pr->sh[1];
+    if (!fs) return 1;
+    uint32_t sm = fs->rf.color_known ? fs->rf.color_mask : 0xffu;
+    uint32_t om = fs->rf.omap_known ? fs->rf.omap : 0xffffffffu;
+    uint32_t eff = chmask & om;
+    for (int i = 0; i < R.rt.n && i < 8; i++)
+        if ((bound >> i & 1) && (sm >> i & 1) && ((eff >> (4 * i)) & 0xf)) *need |= (uint8_t)(1u << i);
+    return 1;
+}
 // Scan upcoming ops of this pass to find which bound colour attachments are actually written
 // (pending clears, draws with non-zero channel mask && shader color output, or mid-pass colour clears).
 // Returns bitmask of bound, non-duplicate, non-cleared colour slots that no op in this pass writes.
@@ -30303,35 +30312,22 @@ static uint8_t pass_color_need_omit(uint8_t dup_omit) {
         if (R.clear_c[i]) need |= (uint8_t)(1u << i);
     }
     if (!bound || need == bound) return 0;
-    // Check the current draw that is opening this pass (S already holds its state).
-    if (!S.rast_discard) {
-        if (!S.prog) return 0;
-        __unsafe_unretained NvProg *pr0 = prog_get(S.prog);
-        if (!pr0) return 0;
-        __unsafe_unretained NvShader *fs0 = pr0->sh[1];
-        if (fs0) {
-            uint32_t sm = fs0->rf.color_known ? fs0->rf.color_mask : 0xffu;
-            uint32_t om = fs0->rf.omap_known ? fs0->rf.omap : 0xffffffffu;
-            for (int i = 0; i < R.rt.n && i < 8; i++)
-                if ((bound >> i & 1) && (sm >> i & 1) && (((S.chmask.mask & om) >> (4 * i)) & 0xf)) need |= (uint8_t)(1u << i);
-        }
-    }
-    if (need == bound) return 0;
-    op_cursor cur = {.p = g_exec_next};
-    for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
+    // Current draw opening this pass (S already holds its state).
     const prog_t *fs_prog = S.bst[1];
     uint32_t chmask = S.chmask.mask;
     int rast_discard = S.rast_discard;
+    if (!rast_discard && !cn_draw_need(fs_prog, bound, chmask, &need)) return 0;
+    if (need == bound) return 0;
+    op_cursor cur = {.p = g_exec_next};
+    for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
     int hit_guard = 1;
     for (int guard = 0; guard < 4096; guard++) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!op_next(&cur, &q, &hq, &aq)) { hit_guard = 0; break; }
         switch (hq.op) {
-            case OP_BIND_PROGRAM: {
-                const p_bind_program *b = aq;
-                if (gfx_stage_bits(b->stages) & 2) fs_prog = b->prog;
+            case OP_BIND_PROGRAM:
+                if (gfx_stage_bits(((const p_bind_program *)aq)->stages) & 2) fs_prog = ((const p_bind_program *)aq)->prog;
                 break;
-            }
             case OP_BIND_STATE: {
                 const p_bind_state *b = aq;
                 if (b->kind == 2) { chmask_st cm; memcpy(&cm, b->bytes, sizeof cm); chmask = cm.mask; }
@@ -30341,17 +30337,8 @@ static uint8_t pass_color_need_omit(uint8_t dup_omit) {
                 rast_discard = ((const p_rast_discard *)aq)->on;
                 break;
             case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW:
-                if (!rast_discard && fs_prog) {
-                    __unsafe_unretained NvProg *pr = prog_get(fs_prog);
-                    if (!pr) return 0;
-                    __unsafe_unretained NvShader *fs = pr->sh[1];
-                    if (fs) {
-                        uint32_t sm = fs->rf.color_known ? fs->rf.color_mask : 0xffu;
-                        uint32_t om = fs->rf.omap_known ? fs->rf.omap : 0xffffffffu;
-                        for (int i = 0; i < R.rt.n && i < 8; i++)
-                            if ((bound >> i & 1) && (sm >> i & 1) && (((chmask & om) >> (4 * i)) & 0xf)) need |= (uint8_t)(1u << i);
-                    }
-                    if (need == bound) return 0;
+                if (!rast_discard) {
+                    if (!cn_draw_need(fs_prog, bound, chmask, &need) || need == bound) return 0;
                 }
                 break;
             case OP_CLEAR_COLOR: {

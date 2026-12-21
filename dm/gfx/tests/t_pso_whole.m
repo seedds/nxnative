@@ -207,6 +207,44 @@ int main(void) {
                     EXPECT_EQ("base_epoch_uncontaminated", 0, atomic_load(&g_ep->wh));
                     EXPECT_EQ("whole_epoch_marked", 1, g_wh_ep->is_wh == 1 && atomic_load(&g_wh_ep->wh) == 1);
 
+                    // 8b. Headless timer flush defers while arch_recent_present() is true (no mid-run flush or QoS boost)
+                    EXPECT_EQ("headless_no_window", 0, mtl_has_window());
+                    atomic_store(&dm_present_ns, now_ns());
+                    EXPECT_EQ("headless_recent_present", 1, arch_recent_present());
+                    int defer_wh = arch_hand_over_wh(nil, ARCH_FLUSH_TIMER);
+                    EXPECT_EQ("headless_timer_defers_wh", 1, defer_wh);
+                    EXPECT_EQ("headless_timer_keeps_wh_ep", 1, g_wh_ep != nil);
+                    atomic_store(&dm_present_ns, now_ns() - (ARCH_FLUSH_INTERVAL_S + 1) * (uint64_t)NSEC_PER_SEC);
+                    EXPECT_EQ("headless_idle_present", 0, arch_recent_present());
+                    int idle_wh = arch_hand_over_wh(nil, ARCH_FLUSH_TIMER);
+                    EXPECT_EQ("headless_idle_timer_flushes_wh", 0, idle_wh);
+                    EXPECT_EQ("headless_idle_clears_wh_ep", 1, g_wh_ep == nil);
+
+                    // 8c. #4112 plain_rps_sparse fallback path (dm_sparse_off=true marked known-bad -> compiles with dm_sparse_off=false)
+                    NSString *spSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                                       "constant bool dm_sparse_off [[function_constant(219)]];\n"
+                                       "vertex float4 vsp(uint vid [[vertex_id]]) { return float4(float(vid), 0, 0, 1); }\n"
+                                       "fragment float4 fsp() { return dm_sparse_off ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1); }\n";
+                    id<MTLLibrary> spLib = [g_dev newLibraryWithSource:spSrc options:nil error:&le];
+                    if (spLib) spLib.label = @"t_pso_whole_sp_lib";
+                    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+                    fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
+                    id<MTLFunction> vsp = fn4_note([spLib newFunctionWithName:@"vsp"], spLib, @"vsp", nil);
+                    id<MTLFunction> fsp = fn4_note([spLib newFunctionWithName:@"fsp" constantValues:cv error:&le], spLib, @"fsp", cv);
+                    if (vsp && fsp) {
+                        MTLRenderPipelineDescriptor *dsp = [MTLRenderPipelineDescriptor new];
+                        dsp.vertexFunction = vsp; dsp.fragmentFunction = fsp;
+                        dsp.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                        dsp.label = PSO_WHOLE;
+                        MTL4RenderPipelineDescriptor *wsp = pso_desc4(dsp, 0, 0);
+                        EXPECT_EQ("sparse_fb_desc_built", 1, wsp != nil && mtl4_desc_sparse_off_false(wsp) != nil);
+                        sparse_desc_mark_bad(wsp);
+                        EXPECT_EQ("sparse_marked_known_bad", 1, sparse_desc_known_bad(wsp));
+                        NSError *spe = nil;
+                        id<MTLRenderPipelineState> ps_sp = plain_rps_sparse(wsp, &spe);
+                        EXPECT_EQ("plain_rps_sparse_fallback_ok", 1, ps_sp != nil);
+                    }
+
                     arch_flush_wait();
                     NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:adir error:nil];
                     int has_plain = 0, has_whole = 0;

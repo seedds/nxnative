@@ -19532,10 +19532,17 @@ static int fn_claim(const uint64_t *k, int n, int wait_ms) {
     struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += wait_ms / 1000; until.tv_nsec += (long)(wait_ms % 1000) * 1000000;
     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
     if (fn_busy(k, n)) atomic_fetch_add(&g_fn_waits, 1);
+    pthread_override_t ov[WH_SER_MAX]; int nov = 0;
+    if (wait_ms > 0 && (fn_busy(k, n) || g_fn_nbusy + n > FN_BUSY_MAX)) {
+        pthread_mutex_lock(&g_ser_mu);
+        nov = wh_ser_boost_locked(ov, WH_SER_MAX);
+        pthread_mutex_unlock(&g_ser_mu);
+    }
     while ((fn_busy(k, n) || g_fn_nbusy + n > FN_BUSY_MAX) && wait_ms > 0 && pthread_cond_timedwait(&g_fn_cv, &g_fn_mu, &until) != ETIMEDOUT) {}
     int ok = !fn_busy(k, n) && g_fn_nbusy + n <= FN_BUSY_MAX;
     if (ok) for (int i = 0; i < n; i++) g_fn_busy[g_fn_nbusy++] = k[i];
     pthread_mutex_unlock(&g_fn_mu);
+    if (nov) wh_ser_boost_end(ov, nov);
     return ok;
 }
 static void fn_release(const uint64_t *k, int n) {
@@ -20359,16 +20366,16 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
 static int arch_hand_over_wh(ArchEpoch *only, enum ArchFlush mode) {
     if (!g_arch_cap) return 0;
     if (mode == ARCH_FLUSH_TIMER && (g_pre_tool || atomic_load(&g_arch_batching) > 0)) return 0;
-    int windowed_timer = mode == ARCH_FLUSH_TIMER && mtl_has_window();
-    if (windowed_timer && arch_recent_present()) return 1;
+    int timer_flush = mode == ARCH_FLUSH_TIMER;
+    if (timer_flush && arch_recent_present()) return 1;
     os_unfair_lock_lock(&g_ep_lock);
     ArchEpoch *old = g_wh_ep;
     int active = old ? atomic_load(&old->active) : 0;
     int stale = old && (atomic_load(&old->crashed) || old->deaths != atomic_load(&g_arch_deaths));
     int any = old && (!only || old == only) && (atomic_load(&old->n) || active || stale);
-    if (!any || (windowed_timer && active)) { os_unfair_lock_unlock(&g_ep_lock); return windowed_timer && active; }
+    if (!any || (timer_flush && active)) { os_unfair_lock_unlock(&g_ep_lock); return timer_flush && active; }
     os_unfair_lock_unlock(&g_ep_lock);
-    if (windowed_timer && !ser_try_begin()) return 1;
+    if (timer_flush && !ser_try_begin()) return 1;
     uint64_t handover_gen = 0;
     os_unfair_lock_lock(&g_ep_lock);
     old = g_wh_ep;
@@ -20379,9 +20386,9 @@ static int arch_hand_over_wh(ArchEpoch *only, enum ArchFlush mode) {
         dispatch_group_enter(g_arch_pending);
     }
     os_unfair_lock_unlock(&g_ep_lock);
-    if (!any) { if (windowed_timer) ser_end(); return 0; }
-    if (mode != ARCH_FLUSH_FULL && !windowed_timer) atomic_fetch_add(&g_arch_flush_gen, 1);
-    if (windowed_timer) {
+    if (!any) { if (timer_flush) ser_end(); return 0; }
+    if (mode != ARCH_FLUSH_FULL && !timer_flush) atomic_fetch_add(&g_arch_flush_gen, 1);
+    if (timer_flush) {
         @autoreleasepool {
             old->comp = nil;
             if (!g_arch_batch) g_arch_batch = [NSMutableArray array];
@@ -21165,6 +21172,20 @@ static dispatch_queue_t wh_queue(void) {
     });
     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
 }
+static id<MTLRenderPipelineState> plain_rps_sparse(MTL4RenderPipelineDescriptor *d, NSError **e) {
+    MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(d);
+    if (fb && sparse_desc_known_bad(d)) return plain_rps(fb, e);
+    NSError *e1 = nil;
+    id<MTLRenderPipelineState> ps = plain_rps(d, &e1);
+    if (!ps && fb && err_compiler_died(e1)) {
+        NSError *e2 = nil; ps = plain_rps(fb, &e2);
+        if (ps) { sparse_desc_mark_bad(d); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
+        if (e) *e = e2 ?: e1;
+        return nil;
+    }
+    if (e && e1) *e = e1;
+    return ps;
+}
 static void pso_whole_kick(const pso_key *k, NvShader *vs, NvShader *fs) {
     if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) return;
     MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0);
@@ -21183,21 +21204,22 @@ static void pso_whole_kick(const pso_key *k, NvShader *vs, NvShader *fs) {
         uint64_t t0 = bp_now(); NSError *e = nil; id<MTLRenderPipelineState> ps = nil; int archived = 0;
         if (wh_arch_on()) {
             int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = d.vertexDescriptor.attributes[i].format != MTLVertexFormatInvalid;
-            ps = arch_lookup_sparse_ex(w, vd, NULL, NULL, NULL);
+            ps = arch_lookup_sparse_ex(w, 1, NULL, NULL, NULL);   // p*.mtl4a pulling bases never hold whole PSOs
             if (ps) { g_wh_arch_hit++; archived = 1; }
             else if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
             else if (arch_capturing()) {
-                int cap = 0;
+                int cap = 0, busy = 0;
                 wh_ser_register();
-                ps = arch_capture_sparse(w, &e, vd, &cap);
+                ps = arch_capture_sparse_try(w, &e, vd, &cap, 0, &busy, NULL);
                 wh_ser_unregister();
+                if (busy) { g_wh_run--; wh_pend_abort(slot, gen); return; }
                 if (cap) { g_wh_arch_cap++; archived = 1; arch_note_new(); }
             }
         }
         if (!ps) {
             if (atomic_load(&g_warm_stop) || atomic_load_explicit(&g_ser_want_a, memory_order_relaxed)) { g_wh_run--; wh_pend_abort(slot, gen); return; }
             wh_ser_register();
-            ps = plain_rps(w, &e);
+            ps = plain_rps_sparse(w, &e);
             wh_ser_unregister();
         }
         uint64_t dt = bp_now() - t0; g_wh_run--;
@@ -21772,10 +21794,10 @@ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t 
           if (wc) { atomic_fetch_add_explicit(&g_wh_hits, 1, memory_order_relaxed); return wc; }
           id<MTLRenderPipelineState> wp = nil;
           int st = nvn_hm_get(&g_wh_bad, &k) ? 3 : !wh_hot(&k) ? 4 : wh_pend_try(&k, &wp);
-          if (st == 2 && wp) { g_wh_taken++; pso_gen_put(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &k, wp, 1); return (__bridge void *)wp; }
+          if (st == 2 && wp) { atomic_fetch_add_explicit(&g_wh_taken, 1, memory_order_relaxed); pso_gen_put(&g_pso_whole, &g_pso_whole_evict, &g_pso_whole_warm, &k, wp, 1); return (__bridge void *)wp; }
           if (st == 2) hm_put_id(&g_wh_bad, &k, NSNull.null);
           else if (st == 0) pso_whole_kick(&k, vs, fs);
-          g_wh_base_draws++;
+          atomic_fetch_add_explicit(&g_wh_base_draws, 1, memory_order_relaxed);
       } }
     void *cached = pso_gen_get(&g_pso, &g_pso_evict, &g_pso_warm, &k);
     PD("J pipeline source=draw pass=%llu key=%016llx cache=%d vs=%s fs=%s depth=%u stencil=%u samples=%u", g_pass.serial,

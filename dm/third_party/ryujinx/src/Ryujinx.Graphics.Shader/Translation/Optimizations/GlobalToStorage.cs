@@ -110,7 +110,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // nxnative: same-base raw global load coalescing helpers and group table (BuildRawCoalesceGroups)
             public int RawBaseFunction = -1;
-            public readonly Dictionary<(StorageKind, int), int> RawOffFunctions = [];
+            public readonly Dictionary<(StorageKind, int, bool), int> RawOffFunctions = [];
             public readonly Dictionary<Operation, RawCoalesceMember> RawCoalesced = [];
 
             public int AddRawHelperFunction(Function function) => _hfm.AddFunction(function);
@@ -271,6 +271,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public readonly Operation Anchor;
             public readonly BasicBlock HoistBlock;
             public readonly bool ReconstructBindlessBase;
+            public int MemberCount;
 
             public Operand H0Lo;
             public Operand H0Hi;
@@ -2472,7 +2473,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     ExtractCandidateBase(key, anchor, out Operand groupBaseLo, out Operand groupBaseHi, out Operand groupDynOff, out int groupDynMask);
 
-                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, groupDynMask, minOff, maxOff, maxEnd, anchor.Op);
+                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, groupDynMask, minOff, maxOff, maxEnd, anchor.Op)
+                    {
+                        MemberCount = memberIndices.Count
+                    };
                     foreach (int idx in memberIndices)
                     {
                         used[idx] = true;
@@ -2554,7 +2558,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         continue;
                     }
 
-                    RawCoalesceGroup group = new(baseLo, baseHi, dynOff, dynMask, minOff, maxOff, maxEnd, seed.Op, curLca, reconstructBindless);
+                    RawCoalesceGroup group = new(baseLo, baseHi, dynOff, dynMask, minOff, maxOff, maxEnd, seed.Op, curLca, reconstructBindless)
+                    {
+                        MemberCount = memberIndices.Count
+                    };
                     foreach (int idx in memberIndices)
                     {
                         used[idx] = true;
@@ -2846,9 +2853,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // Zero-call inline load helper for coalesced raw loads: checks entry 0 (fast path), else entry 1 (4 KiB boundary straddle), else 0.
         // Takes no gmem_map binding and makes no noinline calls, so Metal/LLVM keeps all struct loads straight-line with zero register clobbers.
-        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, int mapBinding, StorageKind kind, int vectorCount)
+        // For giant groups (>64 members, e.g. PRAGMATA 171-184 back-to-back LoadRawOff), guarded=true emits a 1-branch BB barrier in FC=1/FC=2
+        // so LLVM's pre-RA superblock scheduler does not hoist 171+ 64-bit pointers simultaneously (+1.5 KB spill).
+        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, int mapBinding, StorageKind kind, int vectorCount, bool guarded)
         {
-            var key = (kind, vectorCount);
+            var key = (kind, vectorCount, guarded);
             if (gtsContext.RawOffFunctions.TryGetValue(key, out int id))
             {
                 return id;
@@ -2881,18 +2890,37 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), ptrLo, ptrHi, delta);
             }
 
+            Operand lblZero = Label();
             Operand lblV0 = Label();
             Operand lblV2 = Label();
             Operand gmemMode = EmitGmemV2Mode(context);
             context.BranchIfTrue(lblV0, context.ICompareEqual(gmemMode, Const(0)));
             context.BranchIfTrue(lblV2, context.ICompareEqual(gmemMode, Const(2)));
 
-            // FC=1: 0-diamond branchless 5-reg zero_bank LoadRawOff (uses only h0Lo, h0Hi, h1Lo, h1Hi, split; r0 & r1 dead)
+            // FC=1: branchless 5-reg zero_bank LoadRawOff (uses only h0Lo, h0Hi, h1Lo, h1Hi, split; r0 & r1 dead)
             {
                 Operand in0 = context.ICompareLessUnsigned(delta, split);
                 Operand useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
                 Operand useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
-                if (accessBytes > 1)
+                if (guarded)
+                {
+                    if (accessBytes > 1)
+                    {
+                        Operand need = context.IAdd(delta, Const(accessBytes));
+                        Operand diffBase = context.BitwiseOr(
+                            context.ICompareNotEqual(h0Lo, h1Lo),
+                            context.ICompareNotEqual(h0Hi, h1Hi));
+                        Operand badStraddle = context.BitwiseAnd(
+                            context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
+                            diffBase);
+                        context.BranchIfTrue(lblZero, badStraddle);
+                    }
+                    else
+                    {
+                        context.BranchIfFalse(lblZero, context.ICompareNotEqual(context.BitwiseOr(useLo, useHi), Const(0)));
+                    }
+                }
+                else if (accessBytes > 1)
                 {
                     Operand need = context.IAdd(delta, Const(accessBytes));
                     Operand diffBase = context.BitwiseOr(
@@ -2909,13 +2937,31 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.Return(EmitLoadAt(useLo, useHi));
             }
 
-            // FC=2: 0-diamond branchless Mode 1 LoadRawOff (handles both in-bounds tail and LCD-before-m1_lo straddles)
+            // FC=2: branchless Mode 1 LoadRawOff (handles both in-bounds tail and LCD-before-m1_lo straddles)
             context.MarkLabel(lblV2);
             {
                 Operand in0 = context.ICompareLessUnsigned(delta, split);
                 Operand useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
                 Operand useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
-                if (accessBytes > 1)
+                if (guarded)
+                {
+                    if (accessBytes > 1)
+                    {
+                        Operand need = context.IAdd(delta, Const(accessBytes));
+                        Operand diffBase = context.BitwiseOr(
+                            context.ICompareNotEqual(h0Lo, h1Lo),
+                            context.ICompareNotEqual(h0Hi, h1Hi));
+                        Operand badStraddle = context.BitwiseAnd(
+                            context.BitwiseAnd(in0, context.ICompareGreaterUnsigned(need, split)),
+                            diffBase);
+                        context.BranchIfTrue(lblZero, badStraddle);
+                    }
+                    else
+                    {
+                        context.BranchIfFalse(lblZero, context.ICompareNotEqual(context.BitwiseOr(useLo, useHi), Const(0)));
+                    }
+                }
+                else if (accessBytes > 1)
                 {
                     Operand need = context.IAdd(delta, Const(accessBytes));
                     Operand diffBase = context.BitwiseOr(
@@ -2941,7 +2987,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.ICompareLessOrEqualUnsigned(need0, r1));
             Operand valid = context.BitwiseOr(in0_v0, in1_v0);
 
-            Operand lblZero = Label();
             context.BranchIfFalse(lblZero, valid);
 
             Operand useLo0 = context.ConditionalSelect(in0_v0, h0Lo, h1Lo);
@@ -2955,7 +3000,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             context.Return(Const(0));
 
-            string name = "LoadRawOff" + RawKindSuffix(kind, vectorCount);
+            string name = "LoadRawOff" + RawKindSuffix(kind, vectorCount) + (guarded ? "_g" : string.Empty);
             Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, 8, 0);
             id = gtsContext.AddRawHelperFunction(function);
             gtsContext.RawOffFunctions[key] = id;
@@ -3121,7 +3166,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int vectorCount = (operation.StorageKind == StorageKind.GlobalMemory && operation.GlobalVectorCount > 1 && operation.GlobalVectorWord == 0)
                 ? operation.GlobalVectorCount
                 : 1;
-            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, mapBinding, operation.StorageKind, vectorCount);
+            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, mapBinding, operation.StorageKind, vectorCount, g.MemberCount > 64);
 
             Operand ret = Local();
             Operation callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta));

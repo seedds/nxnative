@@ -975,6 +975,9 @@ t_image_primitive_id: $(OBJ_DIR)/t/t_image_primitive_id.m.o $(MTL_T_OBJ)
 t_unwritten_store: $(OBJ_DIR)/t/t_unwritten_store.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_unwritten_store: RUN_ENV = MTL_DEBUG_LAYER=1
+t_color_need: $(OBJ_DIR)/t/t_color_need.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_color_need: RUN_ENV = MTL_DEBUG_LAYER=1
 t_upgrade_alias: $(OBJ_DIR)/t/t_upgrade_alias.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_upgrade_alias: RUN_ENV = MTL_DEBUG_LAYER=1

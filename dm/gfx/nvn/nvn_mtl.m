@@ -11262,7 +11262,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
 static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t has_color; NSUInteger tw, th; uint64_t serial; int layered;
-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit, color_omit; } g_pass;
 static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
 // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
 // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
@@ -11463,6 +11463,16 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
 
 static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
 static void sd_finish(void);
+static int g_cn_mode = -1;
+static uint64_t g_cn_passes, g_cn_slots, g_cn_saved_bytes;
+static int color_need_on(void) {
+    if (g_cn_mode < 0) {
+        g_cn_mode = sw_mode("DM_NVN_COLOR_NEED", 0);
+        if (g_cn_mode) MLOG("DM_NVN_COLOR_NEED=%s: unwritten colour attachments omitted before pass begin", getenv("DM_NVN_COLOR_NEED"));
+    }
+    return sw_on(g_cn_mode);
+}
+static uint8_t pass_color_need_omit(uint8_t dup_omit);
 static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
     switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
         case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float: case MTLPixelFormatRG11B10Float: return 1; default: return 0; }
@@ -12135,6 +12145,19 @@ static void *rp_begin_ex_(int clear_only) {
     else if (g_dual_c0) dup_prefer = 1;
     uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
     rt_dup_clear_transfer(dup_omit);
+    uint8_t color_omit = (!clear_only && !g_rp_whole && !g_geo_omit_colors && !g_dual_c0 && !g_fsp_plan.on && !g_sm_plan.on && color_need_on())
+                         ? pass_color_need_omit(dup_omit) : 0;
+    uint8_t all_omit = (uint8_t)(dup_omit | color_omit);
+    if (color_omit) {
+        g_cn_passes++;
+        for (int i = 0; i < R.rt.n && i < 8; i++) if (color_omit >> i & 1) {
+            g_cn_slots++;
+            id<MTLTexture> mt = tex_made(R.rt.color[i]);
+            if (mt) g_cn_saved_bytes += att_bytes(mt, R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0);
+        }
+        if (g_cn_passes == 1) MLOG("unwritten colour attachment elision (DM_NVN_COLOR_NEED): first case pass %llu, omit mask %#x", g_stat_pass + 1, color_omit);
+        PD("L %llu unwritten colour attachment elision: omit mask %#x", g_stat_pass + 1, color_omit);
+    }
     if (__builtin_expect(g_nrtmd != 0, 0)) {
         int alias = g_fsm_drain || (R.rt.depth && rtmd_overlaps_alias(R.rt.depth));
         for (int i = 0; i < R.rt.n && i < 8 && !alias; i++) if (R.rt.color[i] && rtmd_overlaps_alias(R.rt.color[i])) alias = 1;
@@ -12143,13 +12166,13 @@ static void *rp_begin_ex_(int clear_only) {
     g_fsm_drain = 0;
     if (g_imfit_npend) img_fit_upgrade();   // no pass is open here: the upgrade's copy may run (img_fit)
     g_zp_open = 1; g_zp_n = 0;   // new render targets resolved before zp_close are zeroed by this pass's load clear
-    rt_view_upgrade_all(clear_only, dup_omit);   // as above: before any slot is attached (rt_view_upgrade_all)
+    rt_view_upgrade_all(clear_only, all_omit);   // as above: before any slot is attached (rt_view_upgrade_all)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
     int any = 0;
     for (int i = 0; i < R.rt.n; i++) {
         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i]) || (g_dual_c0 && i >= 1)) continue;
-        if (dup_omit >> i & 1) continue;   // a duplicate slot omitted in favour of its active sibling (see rt_dup_omit)
+        if (all_omit >> i & 1) continue;   // a duplicate slot omitted in favour of its active sibling, or an unwritten slot omitted by pass_color_need_omit
         attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 1);
         if (!pd.colorAttachments[i].texture) continue;
         any = 1;
@@ -12393,7 +12416,7 @@ static void *rp_begin_ex_(int clear_only) {
                         (R.clear_s && pd.stencilAttachment.texture ? FB_DS_STENCIL : 0);
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
-        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
+        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit; g_pass.color_omit = color_omit;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1; } }
         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
@@ -30109,7 +30132,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     }
     if (!fs) { if (pool_was_active) args_dirty(1); fb_ds_before_write(dsw); g_fb_dwrote |= dsw; return; }   // vertex-only draws can still write either plane
     uint64_t fgen = fbc_gen_load();
-    uint8_t fb_omit = g_enc ? g_pass.dup_omit : rt_dup_omit(&R.rt, R.dup_prefer);
+    uint8_t fb_omit = g_enc ? (uint8_t)(g_pass.dup_omit | g_pass.color_omit) : rt_dup_omit(&R.rt, R.dup_prefer);
     int rt_same = g_fbsc.fs && fbc_rt_same(fgen, fb_omit);
     uint32_t rt_cmask;
     if (rt_same) rt_cmask = g_fbsc.cmask;
@@ -30266,6 +30289,99 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         if (g_fb_tile_draws == 1 || g_fb_tile_draws == 1000 || g_fb_tile_draws % 100000 == 0)
             MLOG("same-pass feedback sampling: draw #%llu reads its attachments from the tile, %llu snapshots so far (frame %llu, shader %s, attachments %#x)", (unsigned long long)g_fb_tile_draws, (unsigned long long)g_fb_count,
                  (unsigned long long)atomic_load(&g_cur_frame), fs->key, g_fb_tdesc.fbmask); }
+}
+// Scan upcoming ops of this pass to find which bound colour attachments are actually written
+// (pending clears, draws with non-zero channel mask && shader color output, or mid-pass colour clears).
+// Returns bitmask of bound, non-duplicate, non-cleared colour slots that no op in this pass writes.
+static uint8_t pass_color_need_omit(uint8_t dup_omit) {
+    if (!R.has_rt || R.rt.n <= 0 || !g_exec_next || g_ret_n > 8) return 0;
+    if (g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
+    uint8_t bound = 0, need = 0;
+    for (int i = 0; i < R.rt.n && i < 8; i++) {
+        if (!R.rt.color[i] || (dup_omit >> i & 1)) continue;
+        bound |= (uint8_t)(1u << i);
+        if (R.clear_c[i]) need |= (uint8_t)(1u << i);
+    }
+    if (!bound || need == bound) return 0;
+    // Check the current draw that is opening this pass (S already holds its state).
+    if (!S.rast_discard) {
+        if (!S.prog) return 0;
+        __unsafe_unretained NvProg *pr0 = prog_get(S.prog);
+        if (!pr0) return 0;
+        __unsafe_unretained NvShader *fs0 = pr0->sh[1];
+        if (fs0) {
+            uint32_t sm = fs0->rf.color_known ? fs0->rf.color_mask : 0xffu;
+            uint32_t om = fs0->rf.omap_known ? fs0->rf.omap : 0xffffffffu;
+            for (int i = 0; i < R.rt.n && i < 8; i++)
+                if ((bound >> i & 1) && (sm >> i & 1) && (((S.chmask.mask & om) >> (4 * i)) & 0xf)) need |= (uint8_t)(1u << i);
+        }
+    }
+    if (need == bound) return 0;
+    op_cursor cur = {.p = g_exec_next};
+    for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
+    const prog_t *fs_prog = S.bst[1];
+    uint32_t chmask = S.chmask.mask;
+    int rast_discard = S.rast_discard;
+    int hit_guard = 1;
+    for (int guard = 0; guard < 4096; guard++) {
+        const uint8_t *q; op_hdr hq; const void *aq;
+        if (!op_next(&cur, &q, &hq, &aq)) { hit_guard = 0; break; }
+        switch (hq.op) {
+            case OP_BIND_PROGRAM: {
+                const p_bind_program *b = aq;
+                if (gfx_stage_bits(b->stages) & 2) fs_prog = b->prog;
+                break;
+            }
+            case OP_BIND_STATE: {
+                const p_bind_state *b = aq;
+                if (b->kind == 2) { chmask_st cm; memcpy(&cm, b->bytes, sizeof cm); chmask = cm.mask; }
+                break;
+            }
+            case OP_RAST_DISCARD:
+                rast_discard = ((const p_rast_discard *)aq)->on;
+                break;
+            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW:
+                if (!rast_discard && fs_prog) {
+                    __unsafe_unretained NvProg *pr = prog_get(fs_prog);
+                    if (!pr) return 0;
+                    __unsafe_unretained NvShader *fs = pr->sh[1];
+                    if (fs) {
+                        uint32_t sm = fs->rf.color_known ? fs->rf.color_mask : 0xffu;
+                        uint32_t om = fs->rf.omap_known ? fs->rf.omap : 0xffffffffu;
+                        for (int i = 0; i < R.rt.n && i < 8; i++)
+                            if ((bound >> i & 1) && (sm >> i & 1) && (((chmask & om) >> (4 * i)) & 0xf)) need |= (uint8_t)(1u << i);
+                    }
+                    if (need == bound) return 0;
+                }
+                break;
+            case OP_CLEAR_COLOR: {
+                const p_clear_color *c = aq;
+                if (c->index >= 0 && c->index < 8 && (bound >> c->index & 1) && (c->mask & 0xf)) {
+                    need |= (uint8_t)(1u << c->index);
+                    if (need == bound) return 0;
+                }
+                break;
+            }
+            case OP_SET_RT: {
+                const p_set_rt *r = aq;
+                int empty = !r->depth; for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (empty) { if (rtc_on() && unb_on()) break; hit_guard = 0; goto cn_done; }
+                if (rtc_on() && rt_same(&R.rt, r)) break;
+                hit_guard = 0; goto cn_done;
+            }
+            case OP_DISPATCH: case OP_COPY_T2T: case OP_COPY_B2T: case OP_COPY_T2B:
+            case OP_CLEAR_TEX: case OP_CLEAR_DS: case OP_DLSS: case OP_RT_DISPATCH: case OP_AS_BUILD: case OP_AS_COPY:
+                hit_guard = 0; goto cn_done;
+            case OP_DRAW_TEX:
+                return 0;
+            default:
+                break;
+        }
+    }
+cn_done:
+    if (hit_guard || cur.bad) return 0;
+    if (!R.rt.depth && !need) return 0;   // avoid turning a colour-only pass into an attachment-less pass
+    return (uint8_t)(bound & ~need);
 }
 // ---------- Indirect draws Metal cannot take as they are ----------
 // Quads and triangle fans (DrawArraysIndirect), and indexed quads / fans / 8-bit indices (DrawElementsIndirect). The {count, instances, first, ...} record is usually written by the GPU earlier
@@ -32952,6 +33068,13 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                 if (conflict) { rp_begin_ex(1); rp_end(); }
             }
             R.dup_prefer = (uint8_t)~new_omit;
+        }
+    }
+    if (g_enc && __builtin_expect(g_pass.color_omit != 0, 0)) {
+        uint8_t want = rt_draw_write_slots(&R.rt, pr->sh[1]);
+        if (want & g_pass.color_omit) {
+            PD("M %llu omitted colour slot written (want %#x omit %#x); pass split here", g_stat_pass, want, g_pass.color_omit);
+            rp_end();
         }
     }
     int dual_c0 = draw_needs_dual_c0(pr);
@@ -36527,7 +36650,7 @@ static void clear_color_tri(const p_clear_color *c) {
     int slot = c->index, mask = c->mask & 0xf;
     if (!mask || slot < 0 || slot >= 8 || slot >= R.rt.n || !R.rt.color[slot]) return;
     id<MTL4RenderCommandEncoder> en = rp_begin();   // a clear outside a pass opens it as a draw would (pending clears land first)
-    if (en && !g_pass.cfmt[slot] && (g_enc_mode || g_enc_dual_c0)) { rp_end(); en = rp_begin(); }   // opened without this attachment (a clear-only or dual-source color-0-only pass): reopen with all of them
+    if (en && !g_pass.cfmt[slot] && (g_enc_mode || g_enc_dual_c0 || (g_pass.color_omit >> slot & 1))) { rp_end(); en = rp_begin(); }   // opened without this attachment (a clear-only, dual-source, or color-need-omitted pass): reopen with all of them
     if (!en) return;
     int at = slot;
     if (!g_pass.cfmt[at] && (g_pass.dup_omit >> slot & 1))   // a slot attached twice is attached only once (rt_dup_omit): clear whichever sibling is attached
@@ -36907,7 +37030,7 @@ void mtl_exec(const uint8_t *p) {
                         else { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); }
                         R.rt = *r; break;
                     }
-                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
+                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && !g_pass.color_omit && rt_prefix(cur_rt, r)) {
                         if (!g_rt_sub) g_rt_super = R.rt;
                         g_rt_sub = 1; g_rt_sub_ever = 1; g_rt_merged = 1; R.rt = *r; g_rt_sub_n++;
                         if (g_rt_sub_n == 1) MLOG("leading-target continuation: the game's targets are the first %d of the open pass's; it goes on (first case pass %llu)", rt_ncolor(r), g_stat_pass);
@@ -36932,7 +37055,7 @@ void mtl_exec(const uint8_t *p) {
                 // A scissored clear to 0 outside a pass with all channels (SMBW clears pyramid levels as sub-rectangles of 480×272 and other targets): copy from the zero buffer into the scissor rectangle in the replay stream
                 if (!g_enc && c->mask == 0xf && !c->rgba[0] && !c->rgba[1] && !c->rgba[2] && !c->rgba[3] && R.has_sc && c->index >= 0 && c->index < R.rt.n && R.rt.color[c->index]
                     && !scissor_full(R.rt.color[c->index], &R.rt.cview[c->index], R.rt.has_cview[c->index]) && clear_rect_zero(c->index)) break;
-                if (g_rt_merged || g_sm_pass || g_fsp_pass || (g_enc_dual_c0 && c->index >= 1)) rp_end();   // A clear arrived in a continued or color-0-only render pass: end it here, and the clear is attached to the start of the next render pass as usual
+                if (g_rt_merged || g_sm_pass || g_fsp_pass || (g_enc_dual_c0 && c->index >= 1) || (g_enc && c->index >= 0 && c->index < 8 && (g_pass.color_omit >> c->index & 1))) rp_end();   // A clear arrived in a continued, color-0-only, or color-need-omitted render pass: end it here, and the clear is attached to the start of the next render pass as usual
                 if (c->index < 0 || c->index >= R.rt.n || !R.rt.color[c->index]) { RED_ONCE(5, "color clear target %d invalid", c->index); break; }
                 if (g_enc || c->mask != 0xf || !scissor_full(R.rt.color[c->index], &R.rt.cview[c->index], R.rt.has_cview[c->index])) {
                     // Inside a pass, with a partial mask or a partial scissor: drawn as a triangle (clear_color_tri)

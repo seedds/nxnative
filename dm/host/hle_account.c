@@ -78,6 +78,28 @@ static unsigned excluded_users(const uint8_t *s) {
     for (int k = 0; s && k < DM_USERS; k++) { int i = dm_uid_user(s + 16 * k); if (i >= 0) mask |= 1u << i; }
     return mask;
 }
+static int selector_noninteractive(void) {
+    const char *keys = getenv("DM_KEYS"), *ctl = getenv("DM_CTL");
+    return !front_metal_layer() || (keys && *keys) || (ctl && *ctl);
+}
+// Non-interactive runs (no window, or scripted DM_KEYS / DM_CTL) cannot answer a modal picker.
+// Pick an already-registered eligible user without ever creating a new profile on disk:
+// prefer DM_USER if unopened, else the first unopened eligible user, else DM_USER if eligible,
+// else the first eligible user (cancel if none).
+static int select_user_noninteractive(const front_user *choices, int n) {
+    if (n <= 0) return FRONT_USER_CANCEL;
+    int pre = dm_account_preselected_user();
+    int pre_open = -1, first_closed = -1;
+    for (int i = 0; i < n; i++) {
+        if (choices[i].slot == pre) {
+            if (!choices[i].open) return pre;
+            pre_open = pre;
+        }
+        if (!choices[i].open && first_closed < 0) first_closed = choices[i].slot;
+    }
+    if (first_closed >= 0) return first_closed;
+    return pre_open >= 0 ? pre_open : choices[0].slot;
+}
 static pthread_mutex_t g_selector_lock = PTHREAD_MUTEX_INITIALIZER;
 static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     unsigned users = dm_account_users(); if (!users) return RES_FAIL;
@@ -96,13 +118,15 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     }
     int skip = settings && settings[0x82];
     if (!n && fresh < 0 && !skip) return RES_ACC_CANCELED;
-    int choice = front_user_select(choices, n, fresh >= 0, skip);
+    int auto_sel = selector_noninteractive();
+    int choice = auto_sel ? select_user_noninteractive(choices, n)
+                          : front_user_select(choices, n, fresh >= 0, skip);
     if (choice == FRONT_USER_SKIP && skip) { *out = (Uid){{0, 0}}; return RES_OK; }
     if (choice == FRONT_USER_CREATE && fresh >= 0) {
         if (dm_account_create_user(fresh)) return RES_FAIL;
         choice = fresh;
     } else if (choice < 0 || choice >= DM_USERS || !(eligible & (1u << choice))) return RES_ACC_CANCELED;
-    *out = user_uid(choice); LOG("account user selector: user %d selected", choice + 1); return RES_OK;
+    *out = user_uid(choice); LOG("account user selector: user %d selected%s", choice + 1, auto_sel ? " (auto)" : ""); return RES_OK;
 }
 static Result show_selector(Uid *out, const void *settings, int creator) {
     // A dialog is a blocking applet: peers must still run while the player chooses.

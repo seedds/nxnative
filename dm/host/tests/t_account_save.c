@@ -22,6 +22,7 @@ void hle_signal_system_event(void *g) { (void)g; }
 void dm_applet_enter(const char *name) { (void)name; }
 void dm_applet_leave(void) {}
 void dm_thread_native_wait(int entering) { (void)entering; }
+void *front_metal_layer(void) { return (void *)1; }
 int front_user_select(const front_user *users, int n, int create, int skip) {
     (void)users; (void)n; (void)skip;
     assert(selected != FRONT_USER_CREATE || create); return selected;
@@ -59,7 +60,7 @@ int main(int argc, char **argv) {
         child_user(argv[0], "--verify-isolation", save, NULL);
         assert(!rm_tree(root)); puts("t_account_save: OK (independent commits, preselected DM_USER, DM_SAVE override isolation, two fresh boots)"); return 0;
     }
-    setenv("DM_SAVE", argv[2], 1); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+    setenv("DM_SAVE", argv[2], 1); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT"); unsetenv("DM_KEYS"); unsetenv("DM_CTL");
     if (!strcmp(argv[1], "--preselect2")) {
         UserHandle h; Uid uid;
         assert(h_acc_OpenPre(&h) == RES_OK && h_acc_GetUserId(&uid, &h) == RES_OK && dm_uid_user(&uid) == 1);

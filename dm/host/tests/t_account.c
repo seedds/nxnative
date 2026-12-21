@@ -9,7 +9,8 @@ void hle_signal_system_event(void *g) { (void)g; }
 void dm_applet_enter(const char *name) { (void)name; }
 void dm_applet_leave(void) {}
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
-static int waiting;
+static int waiting, has_window = 1;
+void *front_metal_layer(void) { return has_window ? (void *)1 : NULL; }
 void dm_thread_native_wait(int entering) { waiting += entering ? 1 : -1; assert(waiting >= 0); }
 static int choice, calls, can_create, can_skip, shown, use_picker_default;
 static unsigned choices, shown_open;
@@ -53,6 +54,7 @@ static void child_env(const char *exe, const char *mode, const char *save, const
 }
 static void child(const char *exe, const char *mode, const char *save) { child_env(exe, mode, save, NULL); }
 int main(int argc, char **argv) {
+    unsetenv("DM_KEYS"); unsetenv("DM_CTL");
     if (argc == 3) {
         setenv("DM_SAVE", argv[2], 1);
         int n; Uid list[8], u2 = user_uid(1), out;
@@ -171,6 +173,61 @@ int main(int argc, char **argv) {
             use_picker_default = 1;
             assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && !can_create && calls == 8);
             for (int i = 0; i < DM_USERS; i++) h_acc_CloseUser(&h[i]);
+        } else if (!strcmp(argv[1], "--noninteractive")) {
+            // Non-interactive runs (headless or scripted DM_KEYS/DM_CTL) pick an existing eligible
+            // user without invoking front_user_select and never register new profiles on disk.
+            unsetenv("DM_USER"); unsetenv("DM_KEYS"); unsetenv("DM_CTL");
+            uint8_t settings[0x88] = {0};
+            UserHandle h0, h1;
+            // 1. Headless single user: selects user 1 without calling front_user_select.
+            has_window = 0; calls = 0;
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 0);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 2. Headless ShowUserCreator cancels without creating a profile on disk.
+            assert(h_acc_ShowCreator() == RES_ACC_CANCELED && calls == 0);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 3. Single user already open: returns user 1 and never creates user 2.
+            assert(h_acc_OpenPre(&h0) == RES_OK);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 0);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 4. All eligible users excluded (even with showSkipButton): cancels without creating or skipping.
+            memcpy(settings, &k_uid, 16); settings[0x82] = 1;
+            assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == 0);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 1);
+            // 5. Network-required with unqualified disallowed still fails.
+            memset(settings, 0, sizeof settings); settings[0x81] = 1;
+            assert(h_acc_ShowSel(&out, settings) == RES_FAIL && calls == 0);
+            h_acc_CloseUser(&h0);
+            // 6. Multiple users with DM_USER=2: prefers DM_USER when unopened, else unopened user, else DM_USER.
+            assert(dm_account_create_user(1) == 0);
+            memset(settings, 0, sizeof settings);
+            setenv("DM_USER", "2", 1);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 0);
+            // User 2 open, user 1 closed -> picks unopened user 1.
+            assert(h_acc_OpenPre(&h1) == RES_OK && dm_uid_user(&h1) == 1);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 0);
+            // Both open -> prefers DM_USER (user 2) without creating user 3.
+            assert(h_acc_OpenUser(&h0, &k_uid) == RES_OK);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 0);
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 2);
+            // DM_USER=2 excluded -> picks eligible user 1.
+            memcpy(settings, &u2, 16);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 0 && calls == 0);
+            h_acc_CloseUser(&h0); h_acc_CloseUser(&h1);
+            // 7. Windowed scripted runs (DM_KEYS / DM_CTL) also auto-select without calling front_user_select.
+            has_window = 1; memset(settings, 0, sizeof settings);
+            setenv("DM_KEYS", "1:A", 1);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 0);
+            assert(h_acc_ShowCreator() == RES_ACC_CANCELED && calls == 0);
+            unsetenv("DM_KEYS");
+            setenv("DM_CTL", "/nonexistent", 1);
+            assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == 0);
+            unsetenv("DM_CTL");
+            // Empty DM_KEYS / DM_CTL with a window stays interactive.
+            setenv("DM_KEYS", "", 1); setenv("DM_CTL", "", 1); choice = FRONT_USER_CANCEL;
+            assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == 1);
+            unsetenv("DM_KEYS"); unsetenv("DM_CTL"); unsetenv("DM_USER");
+            assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 2);
         } else {
             choice = FRONT_USER_CREATE;
             assert(h_acc_ShowCreator() == RES_FAIL); // missing parent, never publish an unpersisted user
@@ -304,6 +361,8 @@ int main(int argc, char **argv) {
     child(argv[0], "--corrupt", save);
     unlink(path);
     child(argv[0], "--picker-default", save);
+    unlink(path);
+    child(argv[0], "--noninteractive", save);
     unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
     rmdir(root);

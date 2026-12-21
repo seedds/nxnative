@@ -23768,6 +23768,7 @@ static uint64_t dummy_samp_rid(void) { static uint64_t rid; if (!rid) rid = dumm
 // A list holds as many IDs as one patch takes (pool_gpu): with 1,024 as its limit, each submission behind that menu built the table whole (1,927 of about 2,000 builds,
 // 1.4-1.6 a frame of 9 ms, 50-55 fps for five seconds; PR #2389)
 enum { POOL_IDS_MAX = 32768 };   // the IDs a patch takes at most, and a list holds
+_Static_assert(POOL_IDS_MAX < 65536, "pool_ids.pos stores 1-based uint16_t indices");
 typedef struct { int *v, n, cap; uint16_t *pos; int pos_cap; } pool_ids;   // pos[id]: 1-based index into v[] when maintained in place (DM_NVN_POOL_TRANS_INPLACE), 0 = absent
 typedef struct { __strong id<MTLBuffer> buf; uint64_t gpu, reg, ser, frame, sub, trans_gen, sync_sub; int samp, dtt, dpf, base, left, left_req; pool_ids dead, trans; int over; uint8_t handed_out; } pool_snap;   // sync_sub: last submission in which this table was validated; trans_gen: g_treg_trans_gen when owner-held retired views were taken; over: its last walk found the budget full, so what it left out has its stand-in (pool_stand); handed_out: 1 once returned to an argument buffer (0 = fresh fork, safe to patch in place)
 static pool_snap g_psnap[POOL_SNAPS]; static unsigned g_psnap_next;
@@ -23826,7 +23827,7 @@ static void ids_keep(int k, pool_ids *l, const pool_ids *old) {   // an earlier 
 // Wall #1 (T-360) opt-in switches: default-OFF (0|1|ab).
 // DM_NVN_POOL_TRANS_INPLACE: maintain pool_snap.trans (and .dead) in place across !stale/!pools patches instead of rebuilding via ids_add + realloc + free.
 // DM_NVN_POOL_ENTRY_FAST: pre-filter pool_entry by tex_reg_target(r) vs dtt when r->tt1 == 0, and stamp-deduplicate ids[] in pool_walk.
-static int g_pool_trans_mode = -1, g_pool_entry_fast_mode = -1;
+static _Atomic int g_pool_trans_mode = -1, g_pool_entry_fast_mode = -1;
 static _Atomic uint64_t g_pt_calls, g_pt_trans_kept, g_pt_dead_kept, g_pt_add, g_pt_del, g_pt_idx, g_pt_compact, g_pt_stale;
 static _Atomic uint64_t g_pef_prefilt_skip, g_pef_prefilt_bridge, g_pef_dedup_drop, g_pef_ids_kept;
 static void pool_trans_log(const char *tag) {
@@ -23850,27 +23851,33 @@ static void pool_entry_fast_log(const char *tag) {
 static void pool_trans_atexit(void) { pool_trans_log("end"); }
 static void pool_entry_fast_atexit(void) { pool_entry_fast_log("end"); }
 static int pool_trans_inplace_mode(void) {
-    if (__builtin_expect(g_pool_trans_mode < 0, 0)) {
-        g_pool_trans_mode = sw_mode("DM_NVN_POOL_TRANS_INPLACE", 0);
-        if (g_pool_trans_mode > 0) atexit(pool_trans_atexit);
+    int m = atomic_load_explicit(&g_pool_trans_mode, memory_order_relaxed);
+    if (__builtin_expect(m < 0, 0)) {
+        m = sw_mode("DM_NVN_POOL_TRANS_INPLACE", 0);
+        atomic_store_explicit(&g_pool_trans_mode, m, memory_order_relaxed);
+        if (m > 0) atexit(pool_trans_atexit);
     }
-    return g_pool_trans_mode;
+    return m;
 }
 static inline int pool_trans_inplace_on(void) { return sw_on(pool_trans_inplace_mode()); }
 static int pool_entry_fast_mode(void) {
-    if (__builtin_expect(g_pool_entry_fast_mode < 0, 0)) {
-        g_pool_entry_fast_mode = sw_mode("DM_NVN_POOL_ENTRY_FAST", 0);
-        if (g_pool_entry_fast_mode > 0) atexit(pool_entry_fast_atexit);
+    int m = atomic_load_explicit(&g_pool_entry_fast_mode, memory_order_relaxed);
+    if (__builtin_expect(m < 0, 0)) {
+        m = sw_mode("DM_NVN_POOL_ENTRY_FAST", 0);
+        atomic_store_explicit(&g_pool_entry_fast_mode, m, memory_order_relaxed);
+        if (m > 0) atexit(pool_entry_fast_atexit);
     }
-    return g_pool_entry_fast_mode;
+    return m;
 }
 static inline int pool_entry_fast_on(void) { return sw_on(pool_entry_fast_mode()); }
 static void pool_fast_frame(uint64_t f) {
     if (!f || f % 300 != 0) return;
-    if (g_pool_trans_mode > 0 || g_pool_entry_fast_mode > 0) {
+    int tm = atomic_load_explicit(&g_pool_trans_mode, memory_order_relaxed);
+    int em = atomic_load_explicit(&g_pool_entry_fast_mode, memory_order_relaxed);
+    if (tm > 0 || em > 0) {
         char tag[32]; snprintf(tag, sizeof tag, "f%llu", (unsigned long long)f);
-        if (g_pool_trans_mode > 0) pool_trans_log(tag);
-        if (g_pool_entry_fast_mode > 0) pool_entry_fast_log(tag);
+        if (tm > 0) pool_trans_log(tag);
+        if (em > 0) pool_entry_fast_log(tag);
     }
 }
 static inline int pool_treg_is_trans(int id_) {
@@ -24979,7 +24986,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
             if ((cnt) == (cap)) { \
                 size_t nc_ = (cap) * 2; \
                 int *nb_ = (arr) == (stk) ? malloc(nc_ * sizeof *nb_) : realloc((arr), nc_ * sizeof *nb_); \
-                if (!nb_) ODIE("the pool table patch delta"); \
+                if (!nb_) MDIE("the pool table patch delta"); \
                 if ((arr) == (stk)) memcpy(nb_, (stk), (cnt) * sizeof *nb_); \
                 (arr) = nb_; (cap) = nc_; \
             } \

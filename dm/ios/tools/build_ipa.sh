@@ -227,7 +227,7 @@ if [ -f Gen/dm/env.txt ]; then
   mv Gen/dm/env.txt.tmp Gen/dm/env.txt || die "install filtered environment"
 fi
 if [ "$GAME" = "010071800BA98000" ] && grep -q '^# BUILD_ID[[:space:]]*173e2edea9e5d9408b125f2cb3436422$' "$PATCHED/main.fixups.tsv"; then
-  printf '%s\\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
+  printf '%s\n' 'DM_DS2_CAMERA_TOUCH=1' >> Gen/dm/env.txt || die "write Darksiders II camera flag"
 else
   t "Darksiders II native camera touch: disabled (not the verified game/build)"
 fi

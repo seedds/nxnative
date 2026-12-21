@@ -84,7 +84,7 @@ static uint64_t ubc_push(void *d, const void *s, size_t n) {
 }
 
 enum {
-    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
+    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_COMMIT_REAL_Q1, RO_Q2_COMMIT, RO_Q2_WAIT, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
     RO_RE_BEGIN, RO_CE_BEGIN, RO_END,
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
@@ -265,6 +265,39 @@ static void rec_exec(const rec_t *r) {
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
         rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
+        break; }
+    case RO_COMMIT_REAL_Q1: {   // upload batch targeting the second Metal 4 queue (DM_NVN_MTLQ2)
+        rx_flush();
+        id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
+        pthread_mutex_lock(&g_res_commit_mu);
+        [g_q4b commit:buffers count:1 options:o];
+        pthread_mutex_unlock(&g_res_commit_mu);
+        break; }
+    case RO_Q2_WAIT: {   // cross-queue wait on g_q4 (a[0]==0) or g_q4b (a[0]==1) for g_evq[a[1]] >= a[2]
+        rx_flush();
+        id<MTL4CommandQueue> tq = a[0] ? g_q4b : g_q4;
+        pthread_mutex_lock(&g_res_commit_mu);
+        [tq waitForEvent:g_evq[a[1]] value:a[2]];
+        pthread_mutex_unlock(&g_res_commit_mu);
+        break; }
+    case RO_Q2_COMMIT: {   // DM_NVN_MTLQ2 main command buffer: a[0] fb, a[1] fence, a[2] ubc, a[3] mq, a[4] wait_v (on 1-mq), a[5] lost_test
+        rx_flush();
+        DmCommitFB *fb = rec_id(a[0]);
+        uint64_t fence = a[1], ubc = a[2], wait_v = a[4];
+        int mq = (int)a[3], lost_test = (int)a[5];
+        id<MTL4CommandQueue> tq = mq ? g_q4b : g_q4;
+        ubc_wait(ubc);
+        id<MTL4CommandBuffer> buffers[] = {g_rx_cb};
+        MTL4CommitOptions *co = commit_opts(fb);
+        pthread_mutex_lock(&g_res_commit_mu);
+        if (wait_v) [tq waitForEvent:g_evq[1 - mq] value:wait_v];
+        if (fb) gpu_tag_commit(fb, commit_now());
+        if (co) [tq commit:buffers count:1 options:co]; else [tq commit:buffers count:1];
+        if (mq == 0) rx_mark_locked();
+        if (!lost_test) [tq signalEvent:g_evq[mq] value:fence];
+        pthread_mutex_unlock(&g_res_commit_mu);
+        atomic_fetch_sub_explicit(&g_rx_queued, 1, memory_order_release);
+        g_rx_cb = nil;
         break; }
     case RO_SIGNAL:
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = rec_id(a[0]); g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }   // its command buffer is not committed yet
@@ -581,6 +614,38 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
     rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
     q4_commit_slow(elapsed, "rec_commit_upload (upload batch)");
+}
+// An upload batch targeting the second Metal 4 queue (DM_NVN_MTLQ2)
+static void rec_commit_upload_q1(id cb, MTL4CommitOptions *o) {
+    if (rec_on() && g_rb_started) {
+        rec_t *r = rec_put(RO_COMMIT_REAL_Q1, 2);
+        r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (upload batch q1)";
+        return;
+    }
+    id<MTL4CommandBuffer> buffers[] = {cb};
+    pthread_mutex_lock(&g_res_commit_mu);
+    [g_q4b commit:buffers count:1 options:o];
+    pthread_mutex_unlock(&g_res_commit_mu);
+}
+// Deduplicate cross-queue waits per Metal queue on the submit stream (strictly FIFO with RO_Q2_WAIT / RO_Q2_COMMIT)
+static uint64_t g_q2_waited[2];
+static inline int q2_wait_claim(int mq, uint64_t v) {
+    if (!v || v <= g_q2_waited[mq]) return 0;
+    g_q2_waited[mq] = v;
+    return 1;
+}
+// A cross-queue event wait on g_q4 (mq=0) or g_q4b (mq=1) for g_evq[k] >= v, ordered with recorded commits
+static int rec_q2_wait(int mq, int k, uint64_t v) {
+    if (!q2_wait_claim(mq, v)) return 0;
+    if (rec_on() && g_rb_started) {
+        rec_t *r = rec_put(RO_Q2_WAIT, 0); r->a[0] = (uint64_t)mq; r->a[1] = (uint64_t)k; r->a[2] = v;
+        return 1;
+    }
+    id<MTL4CommandQueue> tq = mq ? g_q4b : g_q4;
+    pthread_mutex_lock(&g_res_commit_mu);
+    [tq waitForEvent:g_evq[k] value:v];
+    pthread_mutex_unlock(&g_res_commit_mu);
+    return 1;
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch
 // committed after it and after the command buffers committed before it
